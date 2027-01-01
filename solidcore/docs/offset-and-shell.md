@@ -889,7 +889,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   passes it by. The rule holds for the faces that are the inset of a wall, and only they are
   measured: each lies the wall from its own wall, and any other wall's inset would have cut it
   off before it came nearer. A face is taken as an inset where a point inside it lies the wall
-  behind the whole surface of some wall (`cavity::on_an_inset`). The other faces of a hollow can
+  behind the whole surface of some wall (`cavity::on_an_inset`) and on no opening's surface
+  (`cavity::on_an_opening`): the face that closes the hollow at an opening can lie the wall behind
+  a wall too, as over a boss as high as the wall beside the open face, whose top's inset falls on
+  the open face's plane. Nor is a wall measured whose nearest point lies in front of an opening's
+  whole surface while the hollow's point lies behind it or on it (`cavity::past_an_opening`): the
+  hollow ends on the opening before it reaches that wall, as at the tip two leaning openings cut
+  an inset to. The other faces of a hollow can
   rightly be nearer and are passed by: those that close it at an opening, on the open face's
   surface also where it runs on into the part and crosses the whole thickness of a second wall
   standing on the open face (a bar through the flat end of another); an end on a wall's own

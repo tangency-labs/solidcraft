@@ -528,10 +528,11 @@ pub(super) fn hollow_lost_behind_a_piece(
 /// an opening the hollow ends square to it, and may be nearer.
 ///
 /// Only a face that is the inset of a wall is measured: one whose inside point lies the wall
-/// behind the whole surface of some wall ([`on_an_inset`]). Every point of such a face should lie
-/// the wall or more from every wall: its own wall is the wall behind it, and the inset of any other
-/// wall that came nearer would have cut it off there. The other faces of a hollow are passed by,
-/// as they can rightly lie nearer to a wall than any tenth of it:
+/// behind the whole surface of some wall ([`on_an_inset`]) and on no opening's surface
+/// ([`on_an_opening`]). Every point of such a face should lie the wall or more from every wall: its
+/// own wall is the wall behind it, and the inset of any other wall that came nearer would have cut
+/// it off there. The other faces of a hollow are passed by, as they can rightly lie nearer to a
+/// wall than any tenth of it:
 ///
 /// - the faces that close the hollow at an opening, on the open face's own surface, also where it
 ///   runs on into the part and crosses the whole thickness of a second wall that stands on the
@@ -539,6 +540,17 @@ pub(super) fn hollow_lost_behind_a_piece(
 /// - an end of the hollow on a wall's own surface run on, as over a ledge narrower than the wall
 ///   between an opening and a window;
 /// - the step from an open face down to the inset of a round at the round's tangent edge.
+///
+/// A face that closes the hollow at an opening can lie the wall behind a wall as well, and is
+/// still no inset: a boss as high as the wall, standing beside the open face, has its top's inset
+/// on the open face's plane, and the hollow closes there on the opening, the wall above the boss's
+/// side walls and nearer to them than it. So a point on an opening's surface is passed by whatever
+/// lies the wall in front of it.
+///
+/// Nor is a wall measured from behind an opening ([`past_an_opening`]): where the nearest point of
+/// the wall lies in front of an open face's whole surface and the hollow's point behind it or on
+/// it, the hollow ends on the opening before it reaches that wall, as at the tip two leaning
+/// openings cut an inset to, beside a wall that runs on past them.
 ///
 /// Nor is a point measured that the hollow's own face does not hold ([`off_its_face`]): it says
 /// nothing about the hollow. Whether a face is an inset is read from the whole surfaces of
@@ -570,6 +582,12 @@ pub(super) fn reaches_into_a_wall(
         boxes.push(ignored(face_bounding_box(kernel, body, g, false))?);
     }
     let rims = open_rims(body, &walls, open)?;
+    let (mut run_on, mut openings) = (Vec::new(), Vec::new());
+    for &f in open {
+        let surface = body.face(f)?.surface.as_ref();
+        run_on.push(surface.and_then(AnalyticSupport::of).map(|s| s.implicit()));
+        openings.extend(whole_wall(kernel, body, f)?);
+    }
     let mut read = body.clone_standing_for_self()?;
     let mut hollow = cavity.clone_standing_for_self()?;
     for f in bp1::faces(cavity, None)? {
@@ -577,7 +595,9 @@ pub(super) fn reaches_into_a_wall(
         let Some(p) = ignored(face::calculate_an_internal_point(kernel, &mut hollow, f))? else {
             continue;
         };
-        if !on_an_inset(&whole, p, wall, margin) || off_its_face(kernel, &mut hollow, f, p, margin)?
+        if !on_an_inset(&whole, p, wall, margin)
+            || on_an_opening(kernel, &mut read, open, &run_on, p, margin)?
+            || off_its_face(kernel, &mut hollow, f, p, margin)?
         {
             continue;
         }
@@ -601,7 +621,7 @@ pub(super) fn reaches_into_a_wall(
             let Some((distance, foot)) = nearest(kernel, &mut read, g, p)? else {
                 continue;
             };
-            if distance >= near {
+            if distance >= near || past_an_opening(&openings, p, foot, margin) {
                 continue;
             }
             let shared: Vec<EdgeId> = rims.iter().filter(|r| r.0 == g).map(|r| r.1).collect();
@@ -640,6 +660,52 @@ fn on_an_inset(whole: &[WholeWall], p: Point3, wall: f64, margin: f64) -> bool {
         .any(|(on, out)| (-out * on.signed_distance(p) - wall).abs() <= margin)
 }
 
+/// Whether `p`, a point inside a face of a hollow, lies on the surface of one of the faces `open`
+/// of `body`: on the open face itself, or on its whole surface `run_on` where that is a plane,
+/// cylinder, cone, sphere or torus. The face then closes the hollow at that opening and is
+/// measured as the inset of no wall.
+///
+/// A hollow lies inside the body and ends at its openings, so an inset of a wall has a point on
+/// an open face's surface only along the edge where it meets the face that closes the hollow
+/// there, never inside it; a point inside a face, on that surface to `margin`, is the closing
+/// face's. That face can lie the wall behind a wall all the same, where the wall's inset falls on
+/// the opening's surface (the top of a boss as high as the wall, beside an open face), so this is
+/// asked beside [`on_an_inset`], not in its place. Where an opening's surface is of another kind,
+/// how it runs on is not known, and only the open face itself counts.
+fn on_an_opening(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    open: &[FaceId],
+    run_on: &[Option<Implicit>],
+    p: Point3,
+    margin: f64,
+) -> Result<bool> {
+    for (&f, whole) in open.iter().zip(run_on) {
+        let on = match whole {
+            Some(whole) => whole.signed_distance(p).abs() <= margin,
+            None => nearest(kernel, body, f, p)?.is_some_and(|(distance, _)| distance <= margin),
+        };
+        if on {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the way from `p`, a point of the hollow, to `foot`, the nearest point of a wall,
+/// crosses the whole surface of one of the `openings`: `p` lies behind it or on it to `margin`,
+/// and `foot` more than `margin` in front of it.
+///
+/// A hollow ends at its openings, so it has nothing in front of an opening's surface: between
+/// such a point and the wall lies the opening, not the wall's thickness, and the hollow is open
+/// there however near the wall comes. Only an opening on a plane, cylinder, cone, sphere or torus
+/// whose side can be read is asked; behind one of another kind every wall is measured.
+fn past_an_opening(openings: &[WholeWall], p: Point3, foot: Point3, margin: f64) -> bool {
+    openings.iter().any(|(on, out)| {
+        out * on.signed_distance(p) <= margin && out * on.signed_distance(foot) > margin
+    })
+}
+
 /// Whether `p`, given as a point inside face `f` of `b`, is known not to lie inside it: its
 /// parameters there, to `within`, classify on an edge, a vertex or off the face. A point whose
 /// parameters or classification cannot be read is taken as given.
@@ -659,30 +725,36 @@ type WholeWall = (Implicit, f64);
 fn whole_walls(kernel: &Kernel, body: &Brep, walls: &[FaceId]) -> Result<Option<Vec<WholeWall>>> {
     let mut whole = Vec::new();
     for &f in walls {
-        let mut found = None;
-        let surface = body.face(f)?.surface.as_ref();
-        if let Some((surface, support)) = surface.zip(surface.and_then(AnalyticSupport::of)) {
-            let on = support.implicit();
-            if let Some(out) = face::outer_faceuse(body, f)? {
-                let domain = body.face(f)?.uv_domain;
-                for (s, t) in [(0.5, 0.5), (0.3, 0.4), (0.7, 0.6)] {
-                    let uv = domain.evaluate(s, t);
-                    let normal = ignored(face_normal_at_uv(kernel, body, f, uv, out))?;
-                    let at = ignored(surface.evaluate_point(kernel, uv))?;
-                    if let Some((normal, at)) = normal.zip(at) {
-                        let grows = growth(&on, at).dot(normal.value);
-                        found = (grows != 0.0).then(|| (on, grows.signum()));
-                        break;
-                    }
-                }
-            }
-        }
-        let Some(found) = found else {
+        let Some(found) = whole_wall(kernel, body, f)? else {
             return Ok(None);
         };
         whole.push(found);
     }
     Ok(Some(whole))
+}
+
+/// Face `f` of `body` as a [`WholeWall`]; `None` where it is on no plane, cylinder, cone, sphere
+/// or torus, or the side of the body cannot be read.
+fn whole_wall(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<WholeWall>> {
+    let surface = body.face(f)?.surface.as_ref();
+    let Some((surface, support)) = surface.zip(surface.and_then(AnalyticSupport::of)) else {
+        return Ok(None);
+    };
+    let on = support.implicit();
+    let Some(out) = face::outer_faceuse(body, f)? else {
+        return Ok(None);
+    };
+    let domain = body.face(f)?.uv_domain;
+    for (s, t) in [(0.5, 0.5), (0.3, 0.4), (0.7, 0.6)] {
+        let uv = domain.evaluate(s, t);
+        let normal = ignored(face_normal_at_uv(kernel, body, f, uv, out))?;
+        let at = ignored(surface.evaluate_point(kernel, uv))?;
+        if let Some((normal, at)) = normal.zip(at) {
+            let grows = growth(&on, at).dot(normal.value);
+            return Ok((grows != 0.0).then(|| (on, grows.signum())));
+        }
+    }
+    Ok(None)
 }
 
 /// A vector along which `on`'s signed distance grows at `at`, a point of it: read from its data,
