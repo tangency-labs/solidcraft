@@ -224,6 +224,8 @@ pub enum PlaneRef {
     AxisPoint { axis: Box<GeoRef>, point: Box<GeoRef> },
     /// Through three points.
     ThreePoints { a: Box<GeoRef>, b: Box<GeoRef>, c: Box<GeoRef> },
+    /// Nearest three or more points (least squares), points of a scan among them (#32190).
+    BestFit { points: Vec<GeoRef> },
     /// Tangent to a face (cylinder, cone, sphere, torus) where the point `at` lies over it. With
     /// a `reference` (a plane or planar face), it touches where the face turns towards the
     /// reference instead, turned by `angle` about the face's axis, on the side of `at` (#8822).
@@ -242,10 +244,13 @@ pub enum PlaneRef {
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
-    /// all of them (#26900).
+    /// all of them (#26900). `distance` (a length, either sign) goes on from there along the path
+    /// (#14695).
     AlongPath {
         path: Box<GeoRef>,
         t: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance: Option<Expr>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
         /// The plane lies along the path instead of across it: it holds the path's tangent and
@@ -259,8 +264,14 @@ pub enum PlaneRef {
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },
     /// Through a picked point, square to a straight edge (or line, axis): with the point on the
     /// line, Plane Along Path at that position; with it off the line, the plane keeps the line's
-    /// direction and passes through the point.
-    SquareToLine { line: Box<GeoRef>, point: Box<GeoRef> },
+    /// direction and passes through the point. `distance` (a length, either sign) moves it from
+    /// the point along the line (#14695).
+    SquareToLine {
+        line: Box<GeoRef>,
+        point: Box<GeoRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance: Option<Expr>,
+    },
     /// A planar body face. Certified attachments resolve only their exact source and report
     /// an error when it is lost; `plane` then supplies a repair guide. Legacy references without
     /// an anchor try the persistent `name`, then the nearest parallel face at `at`, and retain
@@ -6511,7 +6522,7 @@ pub struct LoftConnectorPoint {
 /// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
 /// positive from the section plane's normal towards the outside of the section) and its pull
 /// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
-/// a feature saves as no value.
+/// a feature saves as no value. An end whose `continuity` is above g0 takes a strength alone.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftEndLeave {
     pub angle: f64,
@@ -12786,6 +12797,7 @@ impl Document {
             | PlaneRef::TwoEdges { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
+            | PlaneRef::BestFit { .. }
             | PlaneRef::Tangent { .. }
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }

@@ -922,6 +922,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   The executives come after these and can still build one of a strip's two rounds and drop the
   other pick, as with a boss on the strip or a pocket under the ball's contact. That is refused
   where the dropped edge's round would take more or one ball fits both (`leaves_sharp`).
+  At a corner, a dropped edge whose own round would still take something gets it afterwards
+  (`taken_whole::with_taken_edges`). Where that fails, or the result still holds
+  material the edge's round takes (`runs_through`), and no round beside the edge runs past it
+  (`rounds_end_within`), the blend is refused. An own round that does not build alone counts as failed.
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
@@ -1507,6 +1511,25 @@ its section past the narrow side, kept at the far circle or rolled past it and t
 floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
+A convex round wider than a face beside its edge can also run into the wall or floor past that face's
+concave far edge. Rolled past, it is the round on the faces carried on, trimmed at its crease with the
+wall's plane, so it takes the whole narrow face and ends on the wall (solidcraft#22150):
+
+- **A boss's top.** A round boss sticks out of a flat wall by less than the radius, and the arc round
+  its flat top is rounded. The ball's contact circle on the top's plane, `rho - r` about the axis, lies
+  wholly behind the wall. The round's section is turned about the axis, as a whole rim's is, and cut
+  off by the wall's plane (`blend::run_out::plan_past_narrow_side`, `RunOut::wall`). The boss's side must hold the ball's other contact, and
+  `r < rho`. Kept edges are not built here. Test: `blend_room.rs`
+  `an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`.
+- **A bore's wall above its floor.** The rim of a slot or groove in a bore is rounded wider than the
+  strip of the bore down to its flat floor. The bore is carried on below the floor, the round built
+  there, and the body's material below the floor given back (`blend::round_into_wall::plan_bores`,
+  `WallColumn::bore`), tried after the walls on flat faces, whether or not one was planned. Every
+  other picked edge is rounded after that (`blend::round_into_wall::turns`): the material given back
+  reaches past the round and would undo a round on the part's outside. Tests: `blend_room.rs`
+  `a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`,
+  `a_bore_round_past_its_floor_keeps_the_round_of_the_cup_s_outer_edge`.
 
 What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
 material under it, so that it does not come loose: its sides run on to the blend's face
