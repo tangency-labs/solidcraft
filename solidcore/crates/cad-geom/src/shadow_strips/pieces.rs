@@ -16,7 +16,7 @@
 //! double until the pieces are flat enough. How many triangles they give is worked out before any is
 //! made, and before a line is read finer, so the doubling ends, and no more than about seven corners
 //! are held for each triangle allowed. A face that still isn't flat enough then is not told. For each
-//! number of steps, two more places are read in each step of a line and two in each cell between two
+//! number of steps, two more places are read in each step of a line and four in each cell between two
 //! lines, at most once.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
@@ -41,10 +41,11 @@ const FIRST_STEPS: usize = 4;
 
 /// Where between two corners the surface is read as well, as parts of the way, once it is flat at all
 /// places that halving finds. Ribs as even as those, an even number of them from one corner to the
-/// next, are all met at the same spot there. Here one of the two places lies at least 0.08 of a rib
-/// from that spot for up to 100 ribs, and 0.015 for up to 4,096. Rounder numbers would be as blind
-/// again: 100 ribs hide from any two whole hundredths.
-const ASIDE: [f64; 2] = [0.337_839, 0.731_281];
+/// next, are all met at the same spot there. Here one of the two places lies at least 0.09 of a rib
+/// from that spot for up to 100 ribs, 0.015 for up to 4,096 and 0.0009 for up to 1,000,000: each even
+/// number was tried. They are (3 √23 - 13) / 4 and (2 √7 - 1) / 6, among the best of some hundred
+/// such roots each. A short decimal would be as blind again: 100 ribs hide from any whole hundredths.
+const ASIDE: [f64; 2] = [0.34687364248453934, 0.7152504370215302];
 
 /// What a face's surface is at one place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,8 +88,9 @@ pub struct Corner {
 
 /// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
 /// lines, and between two corners of a line, the surface is within `chord` of flat and turns by
-/// no more than `turn` radians, as far as the places looked at tell. Two lines as close as they get
-/// are only asked to lie within `chord` of each other, and so is what is read between them.
+/// no more than `turn` radians, as far as the places looked at tell. Between two lines as close as
+/// they get only the `chord` is asked, of the lines and of what is read between them, and not the
+/// `turn`: a sharp bend may run there, which no halving makes flat.
 ///
 /// `Ok(None)` when the face answered `None` anywhere, or gave a number that can't be used: it is
 /// unreadable, not smaller. So it is when `chord` or `turn` is not a finite number above 0.
@@ -611,9 +613,9 @@ impl<'a> Surface<'a> {
         Ok((all, split))
     }
 
-    /// Whether each cell of a column is flat at two places that are neither on its lines nor at a
-    /// place that halving finds along them: each [`ASIDE`] of the way from the one on the left line
-    /// to the one on the right line, which were found to lie on the way themselves.
+    /// Whether each cell of a column is flat at four places that are neither on its lines nor at a
+    /// place that halving finds along them: each [`ASIDE`] of the way from each place beside a step on
+    /// the left line to its like on the right line, which were found to lie on the way themselves.
     fn inside(
         &self,
         left: &Line,
@@ -624,12 +626,14 @@ impl<'a> Surface<'a> {
     ) -> Result<bool, End> {
         for (a, b) in left.spans.iter().zip(&right.spans) {
             for (step, (at_a, at_b)) in a.aside.iter().zip(&b.aside).enumerate() {
-                for (way, (at_a, at_b)) in ASIDE.into_iter().zip(at_a.iter().zip(at_b)) {
-                    let u = part([left.u, right.u], way);
-                    let v = [a, b].map(|span| span.place(step, way, steps));
-                    let corner = self.corner(u, part(v, way), poll)?;
-                    if !flat.on_the_way([at_a, at_b], way, &corner) {
-                        return Ok(false);
+                for (along, (at_a, at_b)) in ASIDE.into_iter().zip(at_a.iter().zip(at_b)) {
+                    let v = [a, b].map(|span| span.place(step, along, steps));
+                    for way in ASIDE {
+                        let u = part([left.u, right.u], way);
+                        let corner = self.corner(u, part(v, way), poll)?;
+                        if !flat.on_the_way([at_a, at_b], way, &corner) {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -818,7 +822,7 @@ mod tests {
     use super::super::strips::tests::{near, tolerances, v};
     use super::super::walls::is_wall;
     use super::super::{Halt, Part, Patch, Poll, Shade, Shape, outline_area, shade};
-    use super::{Corner, Reading, Trimmed, patches, triangles};
+    use super::{ASIDE, Corner, Reading, Trimmed, patches, triangles};
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
 
@@ -1262,6 +1266,64 @@ mod tests {
         let off = furthest(&got, |p| p.z - height(p.x / 1000.0) * height(p.y / 1000.0));
         // The chord along the lines, and as much across them.
         assert!(off <= 2.0 * CHORD, "{off}");
+    }
+
+    /// Bumps 1 high in each of the first 8 columns, which rise from level lines, and are level too at
+    /// one place read off the lines across the column and at the other one along it.
+    #[test]
+    fn bumps_between_the_places_read_in_a_cell_are_found() {
+        for [a, b] in [ASIDE, [ASIDE[1], ASIDE[0]]] {
+            // Level where u is an 8th, and b of the way to the next.
+            let across = move |u: f64| {
+                let (edge, place) = (det::sin(8.0 * PI * u), det::sin(PI * (8.0 * u - b)));
+                let height = edge * edge * place * place;
+                let slope = det::sin(16.0 * PI * u) * place * place
+                    + edge * edge * det::sin(2.0 * PI * (8.0 * u - b));
+                (height, 8.0 * PI * slope)
+            };
+            // Level where v is a quarter, and at a.
+            let along = move |v: f64| {
+                let (edge, far) = (det::sin(4.0 * PI * v), v - a);
+                let slope = 4.0 * PI * det::sin(8.0 * PI * v) * far * far + 2.0 * edge * edge * far;
+                (edge * edge * far * far, slope)
+            };
+            let most = |height: &dyn Fn(f64) -> (f64, f64)| {
+                let places = (0..=4000).map(|i| height(f64::from(i) / 4000.0).0);
+                places.fold(0.0, f64::max)
+            };
+            let scale = 1.0 / (most(&across) * most(&along));
+            let height = move |u: f64, v: f64| scale * across(u).0 * along(v).0;
+            let bumpy = over_the_unit_square(move |p, q| {
+                let ((f, df), (g, dg)) = (across(p), along(q));
+                let out = v(-scale * df * g / 1000.0, -scale * f * dg / 1000.0, 1.0);
+                let at = v(1000.0 * p, 1000.0 * q, scale * f * g);
+                (at, out / out.len(), 1e6 * out.len())
+            });
+            let got = within(bumpy, 200_000).unwrap();
+            // A triangle may be as wide as a column here, and the bump on it far smaller: it is looked
+            // at in 20 parts each way.
+            let parts = (0..20).flat_map(|i| (0..20 - i).map(move |j| [i, j]));
+            let parts: Vec<[f64; 2]> = parts
+                .map(|p| p.map(|n| (f64::from(n) + 0.3) / 20.0))
+                .collect();
+            let places = got.iter().flat_map(|[a, b, c]| {
+                let place = |[i, j]: &[f64; 2]| a.at * (1.0 - i - j) + b.at * *i + c.at * *j;
+                parts.iter().map(place)
+            });
+            let off = places.map(|p| (p.z - height(p.x / 1000.0, p.y / 1000.0)).abs());
+            let off = off.fold(0.0, f64::max);
+            // The chord along the lines, and as much across them.
+            assert!(off <= 2.0 * CHORD, "{off} in {} triangles", got.len());
+        }
+    }
+
+    /// 1,000,000 ribs are met at their feet by any two places given in six decimals. They take more
+    /// triangles than allowed.
+    #[test]
+    fn a_million_ribs_are_not_taken_for_none() {
+        for along_v in [true, false] {
+            assert_eq!(within(ribs(1e6, 0.3, along_v), MOST), None, "{along_v}");
+        }
     }
 
     /// At the foot of 32,768 ribs the lines are as close as they get. What lies between them is

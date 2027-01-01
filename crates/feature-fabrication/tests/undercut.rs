@@ -824,6 +824,12 @@ fn ribbed(x: f64, count: usize, height: f64) -> Region2 {
     Region2 { outer: Loop2 { segs }, holes: Vec::new() }
 }
 
+/// How much longer a flank of these ribs is than upright. It rises by h over 300 / `count` = 16.67 h in the tests
+/// below, as 3t² - 2t³, so its slope is s = 0.06 × 6t(1 - t). The mean of s² is 0.06² × 6/5 = 0.00432 and that of s⁴
+/// 0.06⁴ × 72/35 = 0.0000267, so √(1 + s²) is 1 + 0.00432 / 2 - 0.0000267 / 8 in the mean. The tests allow 0.5% either
+/// way for the pieces.
+const LONGER: f64 = 1.002_156_7;
+
 const UPRIGHT: Plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
 
 /// The face with the ribs: the only one that is neither level nor upright.
@@ -845,15 +851,10 @@ fn a_shaft_with_even_ribs_is_stuck_along_its_axis() {
         let shaft = revolve_whole_sides(&UPRIGHT, &[section], Vec2::ZERO, Vec2::new(0.0, 1.0), TAU, &|_, _| true).unwrap().remove(0);
         let report = check(&shaft, Z);
         let face = ribbed_face(&shaft, &report);
-        // The stuck part of a cylinder of radius 200, 2π × 200 × 600 = 753,982, is less than that of the face.
-        // One of the radius of the ribs' tops is more, if made longer as the flanks are: each rises by
-        // `height` over 300 / `count` = 16.67 `height`, as 3t² - 2t³, whose slope squared is 6/5 / 16.67² =
-        // 0.00432 in the mean, and half of that longer.
-        let stuck = 1.0 - 1.0 / count as f64;
-        let least = TAU * 200.0 * 600.0 * stuck;
-        let most = TAU * (200.0 + height) * 600.0 * 1.00216 * stuck;
-        // 1% less for the pieces.
-        assert!((0.99 * least..=most).contains(&face.undercut), "{count}: {} of {least} to {most}", face.undercut);
+        // Round the middle of the ribs, 200 + `height` / 2, as the flanks are alike on either side of it. Each
+        // flank takes 1 / (2 `count`) of the 600, and is LONGER than that.
+        let want = TAU * (200.0 + 0.5 * height) * 600.0 * LONGER * (1.0 - 1.0 / count as f64);
+        near(face.undercut, want, 0.005 * want);
         assert_eq!((face.reason, face.unchecked), (None, 0.0), "{count}: {face:?}");
     }
 }
@@ -866,9 +867,8 @@ fn a_wall_with_even_ribs_is_stuck_across_them() {
         let wall = extrude_whole_sides(&UPRIGHT, &[ribbed(20.0, count, height)], 0.0, 40.0, &|_, _| true).unwrap().remove(0);
         let report = check(&wall, Z);
         let face = ribbed_face(&wall, &report);
-        // As above, of 600 × 40.
-        let least = 24_000.0 * (1.0 - 1.0 / count as f64);
-        assert!((0.99 * least..=1.00216 * least).contains(&face.undercut), "{count}: {} of {least}: {face:?}", face.undercut);
+        let want = 24_000.0 * LONGER * (1.0 - 1.0 / count as f64);
+        near(face.undercut, want, 0.005 * want);
         assert!(face.possible == 0.0 && face.unchecked < 0.01, "{count}: {face:?}");
     }
 }
