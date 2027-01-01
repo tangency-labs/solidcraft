@@ -795,6 +795,89 @@ fn freecad_shown_tip_and_binders_are_not_imported_twice() {
     }
 }
 
+/// [`BASED_FCSTD`] with a PartDesign Boolean for each `(holder, tool)`: it lists `tool` in its
+/// `Group` as FreeCAD lists a tool body, and `holder`, when not empty, is the body it is in, with
+/// the dependencies FreeCAD records for both. The file still marks the tool visible.
+fn based_with_booleans(booleans: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BASED_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        for (n, (holder, tool)) in booleans.iter().enumerate() {
+            let name = format!("Boolean{n}");
+            let mut deps = format!(r#"<Dep Name="{tool}"/>"#);
+            if !holder.is_empty() {
+                deps += &format!(r#"<Dep Name="{holder}"/>"#);
+                let start = format!(r#"<ObjectDeps Name="{holder}" Count=""#);
+                let (before, after) = xml.split_once(&start).unwrap();
+                let (count, after) = after.split_once(r#"">"#).unwrap();
+                let count = count.parse::<usize>().unwrap() + 1;
+                xml = format!(r#"{before}{start}{count}"><Dep Name="{name}"/>{after}"#);
+            }
+            let count = 1 + usize::from(!holder.is_empty());
+            let deps = format!(r#"<ObjectDeps Name="{name}" Count="{count}">{deps}</ObjectDeps>"#);
+            let object = format!(r#"<Object type="PartDesign::Boolean" name="{name}" id="{}" />"#, 9000 + n);
+            let data = format!(
+                r#"<Object name="{name}"><Properties Count="1" TransientCount="0"><Property name="Group" type="App::PropertyLinkList"><LinkList count="1"><Link value="{tool}"/></LinkList></Property></Properties></Object>"#
+            );
+            xml = xml
+                .replacen("</Objects>", &format!("{object}</Objects>"), 1)
+                .replacen("<Object type=", &format!("{deps}<Object type="), 1)
+                .replacen("</ObjectData>", &format!("{data}</ObjectData>"), 1);
+        }
+        let count = 25 + booleans.len();
+        for tag in ["Objects", "ObjectData"] {
+            xml = xml.replacen(&format!(r#"<{tag} Count="25""#), &format!(r#"<{tag} Count="{count}""#), 1);
+        }
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// The volumes of the bodies an import of `bytes` builds, smallest first.
+fn built_volumes(bytes: &[u8], reader: crate::StepReader) -> Vec<f64> {
+    let sf = read(bytes, "tools.FCStd", reader);
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let mut out: Vec<f64> = sf
+        .import
+        .bodies
+        .iter()
+        .zip(0u64..)
+        .filter(|(_, i)| !skip.contains(i))
+        .map(|(b, _)| solidcraft_kernel::measure(&b.body).unwrap().volume)
+        .collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// #45426: the bodies a PartDesign Boolean uses as tools are not imported beside its result,
+/// though the file marks them visible; a body no Boolean uses stays, as does the body a Boolean is
+/// in. A tool that is itself a Boolean's result is left out too. Only bodies are tools: the Part box
+/// "Bar", which a Boolean depends on here, stays.
+#[test]
+fn freecad_boolean_tool_bodies_are_not_imported() {
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    let all: &[f64] = &[3000.0, 3000.0, bracket];
+    let cases: [(&[(&str, &str)], &[f64]); 4] =
+        [(&[], all), (&[("Body", "Stock")], &[3000.0, bracket]), (&[("Body", "Stock"), ("", "Body")], &[3000.0]), (&[("Body", "Bar")], all)];
+    for reader in READERS {
+        for (booleans, expected) in cases {
+            let volumes = built_volumes(&based_with_booleans(booleans), reader);
+            let same = volumes.len() == expected.len() && volumes.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.05);
+            assert!(same, "{reader:?}, {booleans:?}: {volumes:?}, not {expected:?}");
+        }
+    }
+}
+
 /// What an import built, body by body, ordered by volume: whether it is whole (not a surface body
 /// of the faces that read), its faces, volume and bounding box.
 fn built(imp: &solidcraft_kernel::StepImport) -> Vec<(bool, usize, f64, [f64; 6])> {

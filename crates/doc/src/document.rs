@@ -4207,6 +4207,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Convert a body to sheet metal (#6748): every face of the body, a solid's or a surface
     /// body's, less the faces at `skip`, each a panel of the rule's thickness, however thin the
@@ -4238,6 +4243,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Recognize sheet metal (#6748): a body that is sheet metal already (a shell, a plate, an
     /// imported part) becomes the rule's sheet. Its surface is the side of the face at `face`, or
@@ -9185,6 +9195,12 @@ pub struct Document {
     /// Saved only while that is still to be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rounds_named_before: bool,
+    /// IDs of Unstitch features without explicit face picks read from a format before
+    /// `unstitch-piece-order`, whose piece names have not yet been settled against the saved model
+    /// (#42831). Settled active Unstitches are removed on open; suppressed or post-marker ones
+    /// stay listed until brought back; ignored by equality.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstitch_names_unsettled: Vec<u64>,
     /// The names that gave them, for a copy of the design edited meanwhile. Never saved; ignored by
     /// equality.
     #[serde(skip)]
@@ -10146,6 +10162,7 @@ impl Document {
             faces_renumbered: false,
             pieces_named_before: false,
             rounds_named_before: false,
+            unstitch_names_unsettled: Vec::new(),
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             threads_as_symbols: false,
@@ -10700,6 +10717,7 @@ impl Document {
             faces_renumbered: _,
             pieces_named_before: _,
             rounds_named_before: _,
+            unstitch_names_unsettled: _,
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
@@ -11142,6 +11160,20 @@ impl Document {
     /// from several seeds takes no seed's mass.
     pub fn propagate_copy_masses(&mut self, changed: &[(&str, MassChoice)]) -> Vec<String> {
         self.propagate_to_copies(changed, Self::mass_choice, Self::set_mass_choice, |_| MassChoice::default())
+    }
+
+    /// [`Self::propagate_copy_masses`] for the collision shape (`(body_name, previous_shape)`).
+    pub fn propagate_copy_collision_shapes(&mut self, changed: &[(&str, CollisionShape)]) -> Vec<String> {
+        self.propagate_to_copies(changed, Self::collision_shape, Self::set_collision_shape, |_| CollisionShape::Auto)
+    }
+
+    /// Set what [`Self::collision_shape`] reads.
+    pub fn set_collision_shape(&mut self, body: &str, shape: CollisionShape) {
+        if shape == CollisionShape::Auto {
+            self.collision_shapes.remove(body);
+        } else {
+            self.collision_shapes.insert(body.to_string(), shape);
+        }
     }
 
     /// Passes a changed property of the bodies `changed` (with its previous value) on to their
