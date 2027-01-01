@@ -13,6 +13,8 @@ crates/engine/src/cmd/file_split_step.rs the names already in the output folder,
 crates/engine/src/cmd/link_reads_cache.rs the app's own cache of linked designs
 crates/engine/src/cmd/plugin.rs the installed plugins' folder
 crates/engine/src/cmd/split_files.rs whether a file is already there
+crates/engine/src/cmd/weld_library.rs the app's own weld library, its lock file and the copy it keeps of an older one
+crates/engine/src/cmd/weld_papers.rs whether the app's own weld library is there
 crates/engine/src/crash.rs the app's own crash reports and session journals, and the design open in the crash
 crates/engine/src/crash_symbols.rs the symbol index beside the app
 crates/engine/src/generator/installed.rs the installed generators' folders

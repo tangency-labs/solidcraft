@@ -5884,6 +5884,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
             | PlaneRef::TwoEdges { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
+            | PlaneRef::BestFit { .. }
             | PlaneRef::Tangent { .. }
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }
@@ -5908,6 +5909,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
                 | GeoRef::PlacedEdge { .. }
                 | GeoRef::Plane { .. }
                 | GeoRef::ConstructPoint { .. }
+                | GeoRef::CloudPoint { .. }
                 | GeoRef::SketchPoint { .. }
                 | GeoRef::SketchPlane { .. }
                 | GeoRef::Snap { .. } => true,
@@ -6581,9 +6583,9 @@ impl Document {
     }
 
     fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution) -> bool {
-        // Joints and occurrences are indexed once (the first of each id, as a search finds):
-        // searching them for each of a large design's thousands of values and occurrences took
-        // 20 ms on every change to the design.
+        // Joints are indexed and occurrences put in order once (the first of each id, as a search
+        // finds): searching them for each of a large design's thousands of values and occurrences
+        // took 20 ms on every change to the design.
         let mut joint_at = std::collections::HashMap::new();
         for (i, j) in doc.read().assembly.joints.iter().enumerate() {
             joint_at.entry(j.id).or_insert(i);
@@ -6596,41 +6598,39 @@ impl Document {
             }
         }
         let design = doc.read();
-        let parents: BTreeMap<u64, u64> = design.occurrences.iter().map(|o| (o.id, o.parent)).collect();
-        let inactive = design.inactive_pattern_occurrences();
-        let (mut occurrence_at, mut first_of) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for (i, o) in design.occurrences.iter().enumerate() {
-            occurrence_at.entry(o.id).or_insert(i);
-            if !inactive.contains(&o.id) {
-                first_of.entry(o.component).or_insert(i);
-            }
+        let ids = placed::ById::of(&design.occurrences);
+        // Where two occurrences have one id, the last one's parent.
+        let parent_of = |occ: u64| ids.last(&design.occurrences, occ).and_then(|i| design.occurrences.get(i)).map_or(0, |o| o.parent);
+        // Each component's first occurrence that is placed now: asked only for what is inside a component.
+        let mut components = Vec::new();
+        if sol.world.keys().any(|&occ| parent_of(occ) != 0) {
+            let inactive = design.inactive_pattern_occurrences();
+            let active = design.occurrences.iter().enumerate().filter(|(_, o)| !inactive.contains(&o.id));
+            components = placed::by_key(active.map(|(i, o)| (o.component, i)));
         }
+        let first_of = |component: u64| placed::first_of(&components, component);
         // Outer occurrences first: each one is stored in its parent's frame as this loop has left
         // it, so a parent the solution also moves must be moved before the parts inside it. In id
         // order, a part with a lower id than its parent was stored in the frame the parent was
         // leaving, and then moved again with the parent (#17305).
         let depth = |occ: u64| {
-            let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
+            let (mut c, mut d) = (parent_of(occ), 0usize);
             while c != 0 && d < 1000 {
                 d += 1;
-                c = first_of.get(&c).and_then(|&i| design.occurrences.get(i)).map_or(0, |o| o.parent);
+                c = first_of(c).and_then(|i| design.occurrences.get(i)).map_or(0, |o| o.parent);
             }
             d
         };
-        let mut order: Vec<(usize, u64, &Mat)> = sol.world.iter().map(|(occ, world)| (depth(*occ), *occ, world)).collect();
-        order.sort_by_key(|&(d, occ, _)| (d, occ));
-        for (_, occ, world) in order {
-            let occ = &occ;
-            let parent = parents.get(occ).copied().unwrap_or(0);
+        // How deep each one is, its id and its parent, where it is in the list, and its place.
+        let mut order: Vec<(usize, u64, u64, Option<usize>, &Mat)> =
+            sol.world.iter().map(|(&occ, world)| (depth(occ), occ, parent_of(occ), ids.first(&design.occurrences, occ), world)).collect();
+        order.sort_by_key(|&(d, occ, ..)| (d, occ));
+        for (_, _, parent, at, world) in order {
             // Through the active parent transforms as this loop has left them, as the solver read them.
             let occurrences = &doc.read().occurrences;
-            let pw = if parent == 0 {
-                IDENTITY
-            } else {
-                crate::assembly::transform_through(parent, |c| first_of.get(&c).and_then(|&i| occurrences.get(i)))
-            };
+            let pw =
+                if parent == 0 { IDENTITY } else { crate::assembly::transform_through(parent, |c| first_of(c).and_then(|i| occurrences.get(i))) };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
-            let at = occurrence_at.get(occ).copied();
             let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| placement_moved(&o.transform, &local));
             if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
                 // A placement composed of rounded ones is stored as the exact rotation nearest

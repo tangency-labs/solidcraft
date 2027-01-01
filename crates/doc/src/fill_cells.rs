@@ -207,6 +207,8 @@ impl FillInputs {
 /// place keeps what it had.
 pub fn fill_cells(doc: &Document, st: &ModelState, f: &Feature, old: Option<&Feature>) -> Vec<FillCell> {
     let FeatureKind::BoundaryFill { tools, planes, cells, .. } = &f.kind else { return Vec::new() };
+    // A plane on a face that comes after the fill is where the fill is built with it.
+    let st = &*doc.state_to_build(st, f);
     let (had, had_planes): (&[FillCell], &[PlaneRef]) = match old.map(|o| &o.kind) {
         Some(FeatureKind::BoundaryFill { cell_sides, planes, .. }) => (cell_sides, planes),
         _ => (&[], &[]),

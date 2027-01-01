@@ -262,3 +262,25 @@ fn a_fill_keeps_its_side_of_a_plane_when_a_turned_tool_comes_first() {
         assert_fill(&s, 18.0 * 16.0 * (later - 2.0), &format!("only the tools changed, the point at {z}, the plane at {later}"));
     }
 }
+
+/// Plane `P` at z = 20 stands on the post's top and comes after the fill, as an older design can hold it:
+/// the fill uses it where it was saved. A cell picked anew by an edit is kept there too, and stays when
+/// the block grows over its point.
+#[test]
+fn an_edited_fill_on_a_later_plane_on_a_face_keeps_its_cell() {
+    let mut s = block_and_post(INSIDE, json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [50, 10, 25]}, "offset": -5, "name": "P"}));
+    run(&mut s, "timeline.delete", json!({"feature": "F"}));
+    let fill = json!({"tools": ["Block", "Post"], "planes": ["P"], "cells": [INSIDE], "operation": "new", "body_name": "Fill", "name": "F"});
+    run(&mut s, "solid.boundary_fill", fill);
+    run(&mut s, "timeline.reorder", json!({"feature": "P", "position": 3, "allow_errors": true}));
+    let order: Vec<&str> = s.doc.features.iter().rev().take(2).map(|f| f.name.as_str()).collect();
+    assert_eq!(order, ["P", "F"]);
+    assert_fill(&s, 1500.0, "the plane behind it");
+    run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"cells": [OUTSIDE]}}));
+    // The post below the plane, 50 x 10 x 15 mm, less the 10 x 5 mm it shares with the block.
+    let below = |w: f64| 7500.0 - (w - 10.0) * 50.0;
+    assert_fill(&s, below(40.0), "another cell");
+    set(&mut s, "W", 52.0);
+    assert_fill(&s, below(52.0), "the block over its point");
+}

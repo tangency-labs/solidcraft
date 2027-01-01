@@ -16,12 +16,12 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    BuiltWeld, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, all_touch, arr, direct, dot, faced_section, foot, joint_faces, root_arc,
-    sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
+    BuiltWeld, END_FIT, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces, leg_room,
+    root_arc, sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, Row};
-use crate::weld_tolerance::{Deviation, Family, Level};
+use crate::weld_tolerance::{Deviation, Level};
 
 type P3 = [f64; 3];
 
@@ -48,7 +48,7 @@ struct Fit {
     share: f64,
     ends: [Reached; 2],
     /// What the user is told where it is not the bead asked for.
-    told: Option<WeldNotice>,
+    told: Vec<WeldNotice>,
 }
 
 fn dip(face: FilletFace) -> f64 {
@@ -99,15 +99,31 @@ impl Rounded {
         both_ends(&self.lines, self.legs(size, face), dip(face))
     }
 
-    /// The bead asked for, or the largest whose face clears the rounding: the concave face less deep, else
-    /// a smaller size. `None` where neither leg asked runs onto one.
+    /// The bead asked for, or the largest whose legs stay on their parts ([`leg_room`]: a plate too narrow in
+    /// front of a rounded toe, W487) and whose face clears the rounding ([`Self::clearing`]). `None` where
+    /// neither leg runs onto one.
     fn fit(&self, pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<Fit> {
         let asked = self.legs(size, face);
-        if self.lines.iter().zip(asked).all(|(line, leg)| leg <= line.flat) {
+        let Some(room) = leg_room(pick, parts, size, face).filter(|room| room.asked - room.fits > TOUCH) else {
+            return self.clearing(pick, parts, size, face, asked);
+        };
+        let mut fit = self.clearing(pick, parts, scaled(size, room.share), face, asked)?;
+        if fit.share >= 1.0 {
+            let part = parts[room.part].0.to_owned();
+            fit.told.push(WeldNotice::LegCapped { part, rising: room.rising, asked: room.asked, legs: room.fits });
+        }
+        fit.share *= room.share;
+        Some(fit)
+    }
+
+    /// The bead of `size`, or the largest whose face clears the rounding: the concave face less deep, else
+    /// a smaller size, told against the legs `asked`. `None` where neither leg runs onto one.
+    fn clearing(&self, pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, asked: [f64; 2]) -> Option<Fit> {
+        if self.lines.iter().zip(self.legs(size, face)).all(|(line, leg)| leg <= line.flat) {
             return None;
         }
         if let Some(ends) = self.ends(size, face) {
-            return Some(Fit { size, face, share: 1.0, ends, told: None });
+            return Some(Fit { size, face, share: 1.0, ends, told: Vec::new() });
         }
         if let FilletFace::Concave { depth } = face {
             let shallower = |k: f64| FilletFace::Concave { depth: k * depth };
@@ -117,7 +133,7 @@ impl Rounded {
                     "A concave face {depth:.2} mm deep does not clear the rounded edge its leg runs onto: it is laid {laid:.2} mm deep, \
                      the most that fits."
                 );
-                return Some(Fit { size, face, share: 1.0, ends: self.ends(size, face)?, told: Some(WeldNotice::Curved(told)) });
+                return Some(Fit { size, face, share: 1.0, ends: self.ends(size, face)?, told: vec![WeldNotice::Curved(told)] });
             }
         }
         let share = most(|k| self.ends(scaled(size, k), face).is_some())?;
@@ -129,19 +145,21 @@ impl Rounded {
         let (part, on, _) = self.on[i];
         let rising = foot::rises(pick, parts, (part, on));
         let told = WeldNotice::LegCapped { part: parts[part].0.to_owned(), rising, asked: asked[i], legs: legs[i] };
-        Some(Fit { size, face, share, ends: self.ends(size, face)?, told: Some(told) })
+        Some(Fit { size, face, share, ends: self.ends(size, face)?, told: vec![told] })
     }
 
-    /// The section of `fit`. `None` where a leg does not lie on its part at both ends and in the middle, or
-    /// the face cannot be built.
+    /// The section of `fit`. `None` where a leg's toe lies nowhere on its part (over an opening under a stretch of
+    /// it the bead runs on), or the face cannot be built.
     fn section(&self, parts: &[(&str, &Body)], fit: &Fit) -> Option<Region2> {
         let c = &self.c;
         let short = both_ends(&self.lines, self.legs(fit.size, fit.face).map(|leg| 0.98 * leg), 0.0)?;
-        let along = [c.from + 0.05, 0.5 * (c.from + c.to), c.to - 0.05].map(|t| vadd(c.root, vscale(c.along, t)));
+        const PLACES: u32 = 32;
+        let at = |k: u32| c.from + 0.05 + (c.to - c.from - 0.1) * f64::from(k) / f64::from(PLACES);
+        let along: Vec<P3> = (0..=PLACES).map(|k| vadd(c.root, vscale(c.along, at(k)))).collect();
         let held = |i: usize| {
             let toe = short[i].at;
             let toe = vadd(vscale(arr(c.frame.x), toe.x), vscale(arr(c.frame.y), toe.y));
-            all_touch(parts[self.on[i].0].1, &along.map(|p| vadd(p, toe)))
+            direct::some_touch(parts[self.on[i].0].1, &along.iter().map(|&p| vadd(p, toe)).collect::<Vec<P3>>())
         };
         if !held(0) || !held(1) {
             return None;
@@ -151,10 +169,27 @@ impl Rounded {
     }
 }
 
+/// Whether a leg `leg` long along the joint `pick` ends where one of its faces starts to round off: a kernel's
+/// refusal naming that leg names no end of the part.
+pub(super) fn starts_at(pick: &FilletPick, parts: &[(&str, &Body)], leg: f64) -> bool {
+    Rounded::of(pick, parts).is_some_and(|joint| joint.lines.iter().any(|line| (line.flat - leg).abs() <= END_FIT))
+}
+
+/// Whether a leg of `size` along the straight corner `pick` ends on a rounding beside one of its faces. `None` where
+/// the bead is not laid as asked: a leg has no room, or the face between them does not clear the rounding.
+pub(super) fn ends_on_one(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<bool> {
+    if leg_room(pick, parts, size, face).is_some_and(|room| room.asked - room.fits > TOUCH) {
+        return None;
+    }
+    let Some(joint) = Rounded::of(pick, parts) else { return Some(false) };
+    joint.ends(size, face)?;
+    Some(joint.lines.iter().zip(joint.legs(size, face)).any(|(line, leg)| leg > line.flat))
+}
+
 /// The rounding that face `face` (its place in `body` and its normal) runs on into square to the joint
 /// through `root` along `along`, all along it from `from` to `to`: how far up `way` it starts, its radius
 /// and its turn.
-fn rounding(body: &Body, (face, n): (usize, P3), [root, along]: [P3; 2], way: P3, [from, to]: [f64; 2]) -> Option<[f64; 3]> {
+pub(super) fn rounding(body: &Body, (face, n): (usize, P3), [root, along]: [P3; 2], way: P3, [from, to]: [f64; 2]) -> Option<[f64; 3]> {
     let edges = body.edge_faces_and_points();
     let place = |p: Vec3| {
         let w = vsub(arr(p), root);
@@ -199,7 +234,7 @@ pub(super) fn most(fits: impl Fn(f64) -> bool) -> Option<f64> {
 /// The fillet along the joint `pick`, whole and with square ends, where a leg runs onto a rounding: the
 /// bead, the share of the size it has and what is told where it is not the one asked. `None` for any
 /// other joint.
-pub(super) fn quick(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<(Body, f64, Option<WeldNotice>)> {
+pub(super) fn quick(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<(Body, f64, Vec<WeldNotice>)> {
     let _span = solidcraft_profile::span("weld", "fillet_over_round");
     let joint = Rounded::of(pick, parts)?;
     let fit = joint.fit(pick, parts, size, face)?;
@@ -239,11 +274,17 @@ fn rooted(region: Region2, fit: &Fit, deep: f64) -> std::result::Result<Region2,
     // the leg out of the corner, up to its toe, and the leg into it, back to its own
     let out = segs.iter().position(|s| on_toe(s.end())).ok_or(NOT_DRAWN)?;
     let back = segs.iter().rposition(|s| on_toe(s.start())).filter(|back| *back > out).ok_or(NOT_DRAWN)?;
-    let arc = root_arc(segs[back].start(), segs[out].end(), corner, fit.face, deep)?;
+    let (from, to) = (segs[back].start(), segs[out].end());
+    let arc = root_arc(from, to, corner, [from, to], fit.face, deep)?;
     let around = segs.drain(out + 1..back).chain([arc]).collect();
     Ok(Region2 { outer: Loop2 { segs: around }, holes: region.holes })
 }
 
+/// The fillet along the straight corner `pick` in `row`'s lengths, laid from `start`, or whole, its ends
+/// shaped as `ends`, and the start chosen afresh ([`super::fillet_side`]): the kernel's bead has no
+/// shaped end with a toe on a rounding (B8-11). `second`: the other side's row. `None` where no leg runs
+/// onto a rounding.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn laid(
     s: &WeldSettings,
     parts: &[(&str, &Body)],
@@ -263,11 +304,11 @@ pub(super) fn laid(
     let c = &joint.c;
     // what is told of the joint whichever way it is laid, as a whole bead's
     let told = direct::told(s, parts, pick, &c.prisms(&region)?, fit.size, fit.face, level, 1)?;
-    let mut notices: Vec<WeldNotice> = fit.told.clone().into_iter().collect();
+    let mut notices: Vec<WeldNotice> = fit.told.clone();
     notices.extend(told.notices.into_iter().chain(told.stops).map(WeldNotice::Fillet));
     let own = s.tolerances.get(Deviation::Concavity.key()).copied();
     let angle = std::f64::consts::PI - dot(joint.on[0].2, joint.on[1].2).clamp(-1.0, 1.0).det_acos();
-    let family = Family::of_weld(&s.symbol_standard, s.quality.as_deref());
+    let family = s.family();
     notices.extend(crate::weld_fillet::concavity_told(family, level, own, fit.size, fit.face, angle, 1).map(WeldNotice::Fillet));
     let length = c.to - c.from;
     notices.push(WeldNotice::PathLength { length });

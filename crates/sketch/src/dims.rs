@@ -262,6 +262,16 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
                     cad_values::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
                     _ => return None,
                 },
+                // The circular round a lead-in round touches, over the angle between its sides.
+                CurveKind::Spline { .. } => {
+                    let (center, radius) = sk.lead_in_round(c)?;
+                    let points = sk.curves.get(c)?.kind.lead_in()?;
+                    let [from, to] = points.ends();
+                    let (start, sweep) = cad_geom::lead_in::round_arc(sk.point(points.corner)?, center, sk.point(from)?, sk.point(to)?);
+                    // Anticlockwise, as an arc's.
+                    let arc = if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) };
+                    return Some(DimFrame::Radial { center, radius, diameter: matches!(k, Diameter { .. }), arc: Some(arc) });
+                }
                 _ => (sk.radius(c)?, None),
             };
             DimFrame::Radial { center: sk.center(c)?, radius, diameter: matches!(k, Diameter { .. }), arc }
