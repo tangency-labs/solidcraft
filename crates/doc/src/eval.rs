@@ -12218,6 +12218,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 for (parent_id, _) in doc.route_ancestors(r) {
                     if let Some(parent) = doc.cable_route(parent_id) {
                         serde_json::to_string(parent).unwrap_or_default().hash(&mut h);
+                        // A branch's wires start where the trunk's own run there, which the
+                        // trunk's corners, its parts and its guide say.
+                        if !r.wires.is_empty() && !parent.wires.is_empty() {
+                            doc.cable_corner_radius(parent_id).map(f64::to_bits).hash(&mut h);
+                            let on = parent.anchors.iter().map(|a| &a.occurrence).chain(parent.support.as_ref().map(|s| &s.occurrence));
+                            reads.paths.extend(on.filter(|path| !path.is_empty()).cloned());
+                        }
                     } else {
                         "parent gone".hash(&mut h);
                     }
@@ -44763,7 +44770,7 @@ fn eval_feature_kind(
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning, history),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
         FeatureKind::CableBody { route, corner_radius } => {
-            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+            apply_traced(doc, st, f, cable_body::tools(doc, f, *route, *corner_radius, warning)?, Operation::NewBody, &[])
         }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }

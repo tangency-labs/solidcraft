@@ -81,6 +81,7 @@ pub mod flat_loop;
 pub mod forms;
 pub mod frame;
 pub mod half_spaces;
+pub mod harness_bundle;
 pub mod hash;
 pub mod heavier_glyph;
 pub mod helix;

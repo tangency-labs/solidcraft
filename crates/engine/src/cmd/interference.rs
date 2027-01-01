@@ -1328,7 +1328,8 @@ impl Session {
 /// - a Combine feature takes both bodies (as its target and a tool, or two tools), wherever it
 ///   stands in the timeline, so the overlap is the one it joins, cuts or keeps;
 /// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`);
-/// - two `CableBody` solids meet right at their shared branch split anchor (`CableJunctions`).
+/// - two `CableBody` solids are the wires and sheath of one bundle, or meet right at their shared
+///   branch split anchor (`CableJunctions`).
 ///
 /// The design has no other press fit to read: a joint holds no fit or interference allowance.
 struct Intents<'a> {

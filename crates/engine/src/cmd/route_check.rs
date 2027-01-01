@@ -40,7 +40,7 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0): \
      it sizes the fold check of the turns and the rounded corners (a radius under half of it folds the cable), and with \
      against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
-     checked for overlap. A saved route's own diameter stands in \
+     checked for overlap. A saved route's own diameter, its wires and sheath counted, stands in \
      when `od` is left out (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); against: [parts] the tube around the anchor polyline is checked \
      against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
@@ -65,7 +65,7 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      ignoring uncaptured moves and exploded views (omit study, joint, from, to, index and samples). Otherwise give \
      study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
-     or 100) → anchors, samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
+     or 100) → anchors, effective_od_mm? and wire_count? (a saved route with `wires` or a `sheath`), samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
      bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
      rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
      length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
@@ -266,7 +266,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, "`lengths` lists one length a span, each a number of mm, 0 or more (smaller than 1e7)"));
     }
-    let explicit_od = radius(params.od, cmd, "`od`")?;
+    // The call's diameter, or how thick the saved route is with its wires and sheath.
+    let known_od = radius(params.od, cmd, "`od`")?.or(saved.and_then(CableRoute::effective_od));
+    let (effective_od_mm, wire_count) = saved.map_or((None, None), super::routes::bundle_size);
     let cut_length = radius(params.cut_length, cmd, "`cut_length`")?;
     let budget_s = match params.budget_s {
         None => None,
@@ -305,7 +307,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             if p.get("solved_against").is_some() {
                 return Err(bad(cmd, "give `against` or `solved_against`, not both: check the sketch tube and the solved cable in two calls"));
             }
-            let od = explicit_od.or(saved.and_then(|route| route.od));
+            let od = known_od;
             let Some(od) = radius(od, cmd, "`od`")? else {
                 return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
             };
@@ -357,7 +359,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         // a linked source re-read under the guide breaks it by name, and the check refuses
         // to measure geometry the installed route refuses to build.
         super::routes::saved_support_at(&t, route, support, cmd)?;
-        let od = explicit_od.or(route.od);
+        let od = known_od;
         let Some(od) = radius(od, cmd, "`od`")? else {
             return Err(bad(cmd, "the route's own `guide` needs the route's `od` to hold the centreline a cable radius off the surface"));
         };
@@ -386,7 +388,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(super::routes::turned(&inverse, unit))
         };
         let normal = direction("normal", normal)?;
-        let od = explicit_od.or(saved.and_then(|route| route.od));
+        let od = known_od;
         let Some(od) = radius(od, cmd, "`od`")? else {
             return Err(bad(cmd, format!("a `{key}` needs `od` to hold the centreline a cable radius off the surface")));
         };
@@ -418,7 +420,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // pose then places them by its own frame.
     let solved_targets = match p.get("solved_against") {
         Some(raw) => {
-            let od = explicit_od.or(saved.and_then(|route| route.od));
+            let od = known_od;
             let Some(od) = radius(od, cmd, "`od`")? else {
                 return Err(bad(cmd, "give `od` and `solved_against` together: the swept body's size, and the parts it is checked against"));
             };
@@ -615,7 +617,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // whose arc at the anchor's radius is shorter than this is straight: anchors in line give a
     // turn of rounding noise, not a bend (mm).
     const STRAIGHT_ARC_MM: f64 = 1e-6;
-    let half_od = explicit_od.or(saved.and_then(|route| route.od)).map(|od| od / 2.0);
+    let half_od = known_od.map(|od| od / 2.0);
     let turns: Vec<RouteTurn> = measured
         .turns
         .into_iter()
@@ -648,7 +650,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 &flags,
                 lengths,
                 default_radius,
-                explicit_od.or(saved.and_then(|r| r.od)),
+                known_od,
                 accepted_seed.as_ref(),
                 followed_accepted,
                 &supports,
@@ -692,6 +694,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         RouteChecked {
             anchors: count,
+            effective_od_mm,
+            wire_count,
             samples: sampled.len(),
             lengths_mm: measured.lengths_mm,
             routed_mm,
@@ -773,7 +777,7 @@ impl<'a> HarnessRoute<'a> {
             Some(_) if model_keys => return None,
             Some(support) => {
                 let (point, along, normal) = super::routes::saved_support_at(t, self.route, support, cmd).ok()?;
-                Some(Support::Guide(GuideProfile::over_edge(point, along, normal, support.radius, self.route.od? / 2.0)?))
+                Some(Support::Guide(GuideProfile::over_edge(point, along, normal, support.radius, self.route.effective_od()? / 2.0)?))
             }
             None => None,
         };

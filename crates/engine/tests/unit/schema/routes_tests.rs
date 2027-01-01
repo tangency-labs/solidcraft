@@ -7,8 +7,14 @@ use crate::schema::{input_schema_for, output_schema_for};
 
 #[test]
 fn route_params_list_their_keys() {
-    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "cut_length", "from", "guide", "lengths", "name", "od", "section"]);
-    assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "cut_length", "from", "guide", "lengths", "name", "od", "route", "section"]);
+    assert_keys(
+        input_schema_for::<RouteCreateParams>(),
+        &["anchors", "cut_length", "from", "guide", "lay", "lengths", "name", "od", "section", "sheath", "wires"],
+    );
+    assert_keys(
+        input_schema_for::<RouteEditParams>(),
+        &["anchors", "cut_length", "from", "guide", "lay", "lengths", "name", "od", "route", "section", "sheath", "wires"],
+    );
     let list = input_schema_for::<RouteListParams>();
     assert_eq!(list.as_value()["type"], "object");
     assert_keys(list, &[]);
@@ -71,6 +77,45 @@ fn route_edit_schema_distinguishes_absent_null_and_numeric_od() {
     let invalid = json!({"route": 3, "od": "6.5"});
     assert!(!conforms(root, root, &invalid));
     assert!(serde_json::from_value::<RouteEditParams>(invalid).is_err());
+}
+
+#[test]
+fn route_bundle_schema_takes_wires_lay_and_sheath_and_edit_null() {
+    let wires = json!([{"gauge": "22 AWG"}, {"id": "B", "gauge": "0.5 mm2", "insulation": "silicone", "color": "RD", "od_mm": 2, "shielded": true}]);
+    let sheath = json!({"kind": "heatshrink", "wall_mm": 0.4, "color": "BK", "bare_ends_mm": [5, 5], "windows_mm": [[20, 30]], "cuff_mm": 10});
+    let create = input_schema_for::<RouteCreateParams>();
+    let root = create.as_value();
+    let anchors = json!([{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [200, 0, 0]}]);
+    for lay in [json!({"kind": "parallel"}), json!({"kind": "twisted"}), json!({"kind": "braided", "pitch_mm": 40})] {
+        let example = json!({"anchors": anchors, "wires": wires, "lay": lay, "sheath": sheath});
+        assert!(conforms(root, root, &example), "{example}");
+        assert!(serde_json::from_value::<RouteCreateParams>(example).is_ok());
+    }
+    for (key, wrong) in [("wires", json!([{"color": "RD"}])), ("wires", json!([{"gauge": "22 AWG", "colour": "RD"}])), ("sheath", json!({"wall": 1}))]
+    {
+        let mut example = json!({"anchors": anchors});
+        example[key] = wrong;
+        assert!(!conforms(root, root, &example), "{example}");
+        assert!(serde_json::from_value::<RouteCreateParams>(example).is_err());
+    }
+    // `conforms` does not read `oneOf`, which the kinds of a lay and a sheath are in.
+    let kinds = root["$defs"]["RouteLayParam"]["oneOf"].as_array().unwrap();
+    let kinds: Vec<&Value> = kinds.iter().map(|lay| &lay["properties"]["kind"]["const"]).collect();
+    assert_eq!(kinds, ["parallel", "twisted", "braided"]);
+    for (key, wrong) in [("lay", json!({"kind": "knitted"})), ("lay", json!({"kind": "twisted", "pitch": 30})), ("sheath", json!({"kind": "lace"}))] {
+        let mut example = json!({"anchors": anchors});
+        example[key] = wrong;
+        assert!(serde_json::from_value::<RouteCreateParams>(example.clone()).is_err(), "{example}");
+    }
+
+    let edit = input_schema_for::<RouteEditParams>();
+    let root = edit.as_value();
+    let cleared = json!({"route": 3, "wires": null, "lay": null, "sheath": null});
+    assert!(conforms(root, root, &cleared), "{cleared}");
+    let cleared = serde_json::from_value::<RouteEditParams>(cleared).unwrap();
+    assert!(matches!((cleared.wires, cleared.lay, cleared.sheath), (Some(None), Some(None), Some(None))));
+    let kept = serde_json::from_value::<RouteEditParams>(json!({"route": 3})).unwrap();
+    assert!(matches!((kept.wires, kept.lay, kept.sheath), (None, None, None)));
 }
 
 #[test]

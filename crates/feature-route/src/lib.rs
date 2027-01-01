@@ -3,7 +3,9 @@
 
 use cad_geom::det::DetMath;
 
+pub mod bundle;
 pub mod shape;
+pub mod wire_table;
 
 use std::f64::consts::PI;
 
@@ -408,6 +410,28 @@ pub enum LaidError {
 /// that do not fit, are refused ([`LaidError`]).
 pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
     laid_path(pose, corners, false).map(|(path, _)| path)
+}
+
+/// [`laid_arcs`], with how far along it each anchor lies (mm): a rounded corner halfway round its
+/// arc.
+///
+/// # Errors
+///
+/// As [`laid_arcs`].
+pub fn laid_stations(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<(Vec<shape::PathSpan>, Vec<f64>), LaidError> {
+    let (split, places) = laid_path(pose, corners, true)?;
+    let mut starts = vec![0.0];
+    let mut run = 0.0;
+    for span in &split {
+        run += span.length().ok_or(LaidError::Invalid)?;
+        starts.push(run);
+    }
+    let start = |span: usize| starts.get(span).copied().unwrap_or(run);
+    let stations = places.iter().map(|place| match *place {
+        AnchorPlace::Joint(span) => start(span),
+        AnchorPlace::Arc(span) => 0.5 * (start(span) + start(span + 1)),
+    });
+    Ok((laid_arcs(pose, corners)?, stations.collect()))
 }
 
 /// Where an anchor lies on a path [`laid_path`] split at its anchors.
@@ -1102,5 +1126,19 @@ mod tests {
         // Up to anchor 3 (full length): 30 + 5*pi/2.
         let full = super::prefix_length(&bent, &corners, 3).unwrap();
         assert!((full - (30.0 + 5.0 * PI / 2.0)).abs() < 1e-12, "{full}");
+    }
+
+    #[test]
+    fn stations_say_how_far_along_each_anchor_is() {
+        let (at, half_arc) = (|x, y| Vec3::new(x, y, 0.0), 2.5 * std::f64::consts::PI);
+        let pose = [at(0.0, 0.0), at(40.0, 0.0), at(100.0, 0.0), at(100.0, 100.0)];
+        let (path, stations) = super::laid_stations(&pose, &[(2, 10.0)]).unwrap();
+        // The straight anchor at 40 has a station but no joint of its own.
+        assert_eq!(path.len(), 3);
+        for (got, want) in stations.iter().zip([0.0, 40.0, 90.0 + half_arc, 180.0 + 2.0 * half_arc]) {
+            assert!((got - want).abs() < 1e-9, "{stations:?}");
+        }
+        assert_eq!(stations.len(), 4);
+        assert!(matches!(super::laid_stations(&pose, &[]), Err(super::LaidError::Sharp { corner: 2 })));
     }
 }

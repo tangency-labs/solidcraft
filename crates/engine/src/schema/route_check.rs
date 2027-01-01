@@ -182,7 +182,8 @@ pub struct RouteCheckParams {
     #[serde(default)]
     pub radius: Option<f64>,
     /// The cable's outside diameter, in mm (above 0). A `wall` or `guide` holds the cable's
-    /// centreline half this distance from its surface. Defaults to the saved route's diameter.
+    /// centreline half this distance from its surface. Defaults to the saved route's diameter, with
+    /// its wires and sheath.
     #[serde(default)]
     pub od: Option<f64>,
     /// Check clearance against these parts and their descendants. Give `od` or use the saved
@@ -442,6 +443,13 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
+    /// How thick a saved route with `wires` or a `sheath` is, in mm: what the folds and the
+    /// clearance are checked at, unless the call gives `od`. Omitted for any other route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_od_mm: Option<f64>,
+    /// How many wires the saved route carries; omitted without `wires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_count: Option<usize>,
     /// How many samples were taken. One for `current_pose`, at sample 0.
     pub samples: usize,
     /// The straight polyline's length through the anchors at every sample, in mm: the anchors'

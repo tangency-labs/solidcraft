@@ -8348,6 +8348,9 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
@@ -8383,7 +8386,7 @@ mod tests {
     #[test]
     fn a_branched_route_round_trips_through_json_and_container() {
         use cad_values::Vec3;
-        use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteBranch};
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteBranch, RouteLay, RouteSheath, RouteWire, SheathKind};
 
         let mut doc = Document::new("Y-Harness");
         let trunk_id = doc.allocate_id().unwrap();
@@ -8409,6 +8412,9 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
         });
         doc.cable_routes.push(CableRoute {
             id: branch_id,
@@ -8420,11 +8426,46 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw["cable_routes"][0].get("from").is_none());
         assert_eq!(raw["cable_routes"][1]["from"], serde_json::json!({"route": trunk_id, "anchor": 1}));
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
+        // A route without wires and a sheath has no keys for them.
+        for route in raw["cable_routes"].as_array().unwrap() {
+            assert!(["wires", "lay", "sheath"].iter().all(|key| route.get(key).is_none()), "{route}");
+        }
+
+        // With them, every number comes back as it was given.
+        let wire = |id: &str, gauge: &str| RouteWire {
+            id: id.into(),
+            gauge: gauge.into(),
+            insulation: None,
+            color: "GNYE".into(),
+            od_mm: None,
+            shielded: false,
+        };
+        let silicone = RouteWire { insulation: Some("silicone".into()), od_mm: Some(1.0 / 3.0), shielded: true, ..wire("B", "0.1234567 mm2") };
+        doc.cable_routes[0].wires = vec![wire("A", "36 AWG"), silicone];
+        doc.cable_routes[0].lay = Some(RouteLay::Twisted { pitch_mm: Some(31.7) });
+        doc.cable_routes[0].sheath = Some(RouteSheath {
+            kind: SheathKind::Heatshrink,
+            wall_mm: Some(0.35),
+            color: Some("BK".into()),
+            bare_ends_mm: [4.5, 6.0],
+            windows_mm: vec![[20.0, 30.25]],
+            cuff_mm: 12.0,
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(raw["cable_routes"][0]["wires"][1]["gauge"], "0.1234567 mm2");
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
             assert_eq!(reopened.cable_routes, doc.cable_routes);

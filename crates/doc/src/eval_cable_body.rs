@@ -16,31 +16,46 @@
 //! anchors sit as before relative to that part, the cable is the one before, moved with it: a
 //! joint drive that carries a whole leg moves the leg's cables rather than laying them again
 //! ([`CABLES_KEPT`]).
+//!
+//! A route that carries wires or a sheath makes a body for each wire, sleeve and cuff instead of
+//! the one tube ([`bundle_tools`]), along the same centreline.
 
 use super::*;
-use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
+use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection, RouteSheath};
+use cad_geom::harness_bundle::{fit_points, round_section};
 use cad_geom::lean_geom::GuideProfile;
 use cad_geom::ribbon::{Lay, Station};
+use solidcraft_feature_route::bundle::{SheathPart, SheathSpan};
 use solidcraft_feature_route::shape::{
     Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, WallError, shape, shape_along_guide,
 };
-use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs};
+use solidcraft_feature_route::wire_table::wire_color;
+use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs, laid_stations};
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
 }
 
-/// The body of Cable feature `f` along route `route`, rounding the corners a route without
+/// The bodies of Cable feature `f` along route `route`, rounding the corners a route without
 /// lengths leaves sharp at `corner_radius` where the feature gives one; `warning` names the
-/// corners rounded smaller to fit.
-pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Traced> {
+/// corners rounded smaller to fit. One body, but for a route with wires or a sheath
+/// ([`bundle_tools`]).
+pub(super) fn tools(doc: &Document, f: &Feature, route: u64, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Vec<Traced>> {
     if f.component != 0 {
         return Err(invalid("a cable's body is made in the top assembly, where its route's anchors are placed"));
     }
     let route = doc.cable_routes.iter().find(|r| r.id == route).ok_or_else(|| invalid("the cable route this body follows was deleted"))?;
     if let Some(RouteSection::Ribbon { width, thickness }) = route.section {
-        return ribbon_tool(doc, route, width, thickness, corner_radius, warning);
+        return Ok(vec![ribbon_tool(doc, route, width, thickness, corner_radius, warning)?]);
     }
+    if route.is_bundle() {
+        return bundle_tools(doc, route, corner_radius, warning);
+    }
+    Ok(vec![single_tube_tool(doc, route, corner_radius, warning)?])
+}
+
+/// The one tube of a route without wires and a sheath.
+fn single_tube_tool(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Traced> {
     let radius = route
         .od
         .filter(|d| d.is_finite() && *d > 0.0)
@@ -88,6 +103,154 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
         }
     };
     Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len()))
+}
+
+/// A route's centreline where the parts are placed now, for wires and a sheath to be laid along.
+struct RoutePath {
+    spans: Vec<kernel::PathSeg>,
+    /// How far along it each anchor lies, in mm: one the route rounds past, halfway round its arc.
+    stations: Vec<f64>,
+    /// The corners rounded smaller than the corner radius asked for, each anchor and radius.
+    smaller: Vec<(usize, f64)>,
+}
+
+/// The centreline [`single_tube_tool`] sweeps a tube along, with where on it the anchors are.
+fn route_path(doc: &Document, route: &CableRoute, corner_radius: Option<f64>) -> Result<RoutePath> {
+    let anchors = effective_anchors(doc, route)?;
+    let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let Some(lengths) = &route.lengths else {
+        let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
+        let (corners, smaller) = corners(route, &anchors, &pose, corner_radius)?;
+        let (spans, stations) = laid_stations(&pose, &corners).map_err(|e| laid_error(&route.name, e))?;
+        return Ok(RoutePath { spans, stations, smaller });
+    };
+    let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
+    let frame = first_part_frame(doc, &anchors, &placed);
+    let shape = solved_shape(doc, route, &anchors, &placed, lengths, accepted.as_ref(), frame)?;
+    let spans = swept_arcs(route, &shape)?;
+    // The arcs run a little off the lengths they were fitted to. The shape's lengths, not the
+    // route's: cable slides between spans.
+    let swept: f64 = spans.iter().filter_map(kernel::PathSeg::length).sum();
+    let scale = swept / shape.spans.iter().map(|s| s.length_mm).sum::<f64>();
+    let mut at = 0.0;
+    let stations = std::iter::once(0.0).chain(shape.spans.iter().map(|span| {
+        at += span.length_mm * scale;
+        at
+    }));
+    Ok(RoutePath { spans, stations: stations.collect(), smaller: Vec::new() })
+}
+
+/// Where the wires of `route` start, measured from the start of its centreline, where it branches
+/// from a route with wires of its own: on the trunk's wires, as the trunk's Cable feature lays
+/// them ([`CableRoute::wires_continued`]). Empty where there is no such trunk, or its wires cannot
+/// be laid now, which its own feature says: the branch then starts packed.
+fn wire_starts(doc: &Document, route: &CableRoute) -> Vec<Option<Vec3>> {
+    // Up to the first trunk whose wires start packed, each with the anchor the one below leaves at.
+    let mut trunks: Vec<(&CableRoute, usize)> = Vec::new();
+    let mut below = route;
+    while let Some((id, anchor)) = below.from.and_then(|from| doc.route_resolved_split(from)) {
+        let seen = id == route.id || trunks.iter().any(|(trunk, _)| trunk.id == id);
+        let Some(trunk) = doc.cable_route(id).filter(|trunk| !seen && !trunk.wires.is_empty()) else { break };
+        trunks.push((trunk, anchor));
+        below = trunk;
+    }
+    // Then back down, each laid from where the one above it has its wires.
+    let mut starts = Vec::new();
+    for (i, &(trunk, anchor)) in trunks.iter().enumerate().rev() {
+        let branch = if i == 0 { route } else { trunks[i - 1].0 };
+        starts = continued_from(doc, trunk, anchor, &starts, branch).unwrap_or_default();
+    }
+    starts
+}
+
+/// Where the wires of `branch` start that go on from `trunk`'s at its `anchor`, the trunk's own
+/// laid from `starts`. `None` where the trunk cannot be laid, or the branch not placed.
+fn continued_from(doc: &Document, trunk: &CableRoute, anchor: usize, starts: &[Option<Vec3>], branch: &CableRoute) -> Option<Vec<Option<Vec3>>> {
+    let path = route_path(doc, trunk, doc.cable_corner_radius(trunk.id)).ok()?;
+    let places = trunk.bundle().ok()??.places_at(&path.spans, starts, *path.stations.get(anchor)?).ok()?;
+    let first = effective_anchors(doc, branch).ok()?.into_iter().next()?;
+    let (from, _) = placed_anchor(doc, branch, 0, &first).ok()?;
+    Some(branch.wires_continued(trunk, &places, from))
+}
+
+/// The bodies of a route with wires or a sheath: each wire in its colour (without wires, the one
+/// cable of the route's `od`), then each sleeve and cuff of the sheath. The wires are laid by
+/// [`solidcraft_feature_route::bundle`]; those of a branch start where the trunk has them.
+fn bundle_tools(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Vec<Traced>> {
+    let failed = |why: String| invalid(format!("cable route `{}`: {why}", route.name));
+    let core_od = route.core_od().map_err(failed)?;
+    let path = route_path(doc, route, corner_radius)?;
+    if let Some(said) = smaller_corners_warning(route, corner_radius, &path.smaller) {
+        *warning = Some(said);
+    }
+    let rigor = kernel::rigor::for_design(doc.certify_geometry);
+    let mut out = Vec::new();
+    if let Some(bundle) = route.bundle().map_err(failed)? {
+        let laid = bundle.lay_along(&path.spans, &wire_starts(doc, route)).map_err(|e| failed(e.to_string()))?;
+        for ((wire, spec), spans) in route.wires.iter().zip(&bundle.wires).zip(&laid) {
+            let (body, sides) =
+                swept_round_body(None, spec.outer_od_mm() / 2.0, spans, rigor).map_err(|e| failed(format!("wire `{}`: {e}", wire.id)))?;
+            let (rgb, name) = wire_color(&wire.color).map_or((UNKNOWN_COLOR, "Wire"), |c| (c.rgb, c.name));
+            out.push(crate::lineage::pipe_tool(painted(body, rgb, name), sides));
+        }
+    } else {
+        let radius = core_od / 2.0;
+        out.push(crate::lineage::pipe_tool(swept_cable_body(radius, &path.spans)?, Loop2::circle(Vec2::ZERO, radius).segs.len()));
+    }
+    if let Some(sheath) = &route.sheath {
+        let covers = sheath.spec().spans(&path.spans).map_err(|e| failed(format!("its sheath: {e}")))?;
+        for cover in &covers {
+            out.push(cover_tool(sheath, core_od, cover, rigor).map_err(|e| failed(format!("its sheath: {e}")))?);
+        }
+    }
+    Ok(out)
+}
+
+/// How a wire is drawn whose colour code is not known, and a sleeve and a cuff without one (sRGB).
+const UNKNOWN_COLOR: [u8; 3] = [40, 44, 52];
+const SLEEVE_COLOR: [u8; 3] = [46, 48, 54];
+const CUFF_COLOR: [u8; 3] = [24, 25, 29];
+
+/// A sleeve or cuff of `sheath` round a core `core_od` thick.
+fn cover_tool(sheath: &RouteSheath, core_od: f64, cover: &SheathSpan, rigor: kernel::rigor::Rigor) -> Result<Traced> {
+    let (inner, outer) = sheath.spec().radii_mm(cover.part, core_od);
+    let (rgb, name) = match cover.part {
+        SheathPart::Sleeve => (sheath.color.as_deref().and_then(wire_color).map_or(SLEEVE_COLOR, |c| c.rgb), "Sheath"),
+        SheathPart::Cuff => (CUFF_COLOR, "Heat-shrink cuff"),
+    };
+    let (body, sides) = swept_round_body(Some(inner), outer, &cover.spans, rigor)?;
+    Ok(crate::lineage::pipe_tool(painted(body, rgb, name), sides))
+}
+
+/// `body` in a colour (sRGB) of this name.
+fn painted(body: kernel::Body, rgb: [u8; 3], name: &str) -> kernel::Body {
+    let paint = kernel::Paint { opacity: 1.0, faces: Vec::new(), name: Some(name.to_string()), layer: None };
+    body.with_color(Some(rgb.map(|c| f32::from(c) / 255.0))).with_paint(Some(paint))
+}
+
+/// A wire, or with `inner` a sleeve, swept along `segs`, and how many sides its section has. Its
+/// circle is two arcs, as a pipe's is; where that gives no body that passes its check (on a tight
+/// helix, or where many short spans meet), the same circle is tried in 8 arcs, those turned half
+/// an arc, and last along one smooth curve through points of the path. The error is the first's.
+fn swept_round_body(inner: Option<f64>, outer: f64, segs: &[kernel::PathSeg], rigor: kernel::rigor::Rigor) -> Result<(kernel::Body, usize)> {
+    let first = segs.first().ok_or_else(|| invalid("it has no length"))?;
+    let (t, _) = first.tangents().ok_or_else(|| invalid("it has no direction at its start"))?;
+    let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("its section plane"))?;
+    let sweep = |piece: kernel::PointPiece, arcs: u32, phase: f64| -> Result<(kernel::Body, usize)> {
+        let section = round_section(inner, outer, arcs, phase);
+        let path = kernel::PointPath { pieces: vec![piece] };
+        let body = kernel::sweep_point_path_with(&plane, &section, &path, &kernel::SweepOptions::default())?;
+        kernel::with_rigor(rigor, || kernel::check_kept(&body))?;
+        Ok((body, section.outer.segs.len()))
+    };
+    let spans = || kernel::PointPiece::Spans(segs.to_vec());
+    let half = std::f64::consts::FRAC_PI_8;
+    sweep(spans(), 2, 0.0).or_else(|refused| {
+        sweep(spans(), 8, 0.0)
+            .or_else(|_| sweep(spans(), 8, half))
+            .or_else(|_| sweep(kernel::PointPiece::Spline { fit: fit_points(segs), reversed: false }, 8, half))
+            .map_err(|_| refused)
+    })
 }
 
 /// The cable's body: a round section of `radius` swept along `segs`, starting square to the path
@@ -286,7 +449,12 @@ fn solved(
     seed: Option<&Shape>,
     frame: Option<Rigid3>,
 ) -> Result<Vec<kernel::PathSeg>> {
-    solved_shape(doc, route, anchors, placed, lengths, seed, frame)?
+    swept_arcs(route, &solved_shape(doc, route, anchors, placed, lengths, seed, frame)?)
+}
+
+/// The solved cable of `route` as tangent arcs.
+fn swept_arcs(route: &CableRoute, shape: &Shape) -> Result<Vec<kernel::PathSeg>> {
+    shape
         .arcs(SWEEP_ARC_TURN)
         .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
 }
@@ -363,7 +531,7 @@ fn support_placed(doc: &Document, route: &CableRoute) -> Result<Option<GuideProf
         return Err(broken("is on a linked source that changed or could not be verified: update the link or attach it again"));
     }
     let radius = route
-        .od
+        .effective_od()
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d / 2.0)
         .ok_or_else(|| broken("needs the cable's outside diameter to hold the centreline a cable radius off the surface"))?;
@@ -626,6 +794,9 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
         };
         let home = Rigid3::IDENTITY;
         let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();

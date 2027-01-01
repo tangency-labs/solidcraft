@@ -9177,6 +9177,321 @@ fn a_split_goes_with_the_cable_bodies_moved_together() {
     assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(1), "{clear}");
 }
 
+/// A point of the top assembly as a route's anchor.
+fn at_point(x: f64, y: f64) -> Value {
+    json!({"occurrence": "root", "point": [x, y, 0]})
+}
+
+/// Wires 2 mm thick of these ids.
+fn wires_2mm(ids: &[&str]) -> Value {
+    Value::from(ids.iter().map(|id| json!({"id": id, "gauge": "22 AWG", "od_mm": 2})).collect::<Vec<_>>())
+}
+
+/// The names of the bodies the last feature made.
+fn last_bodies(s: &Session) -> Vec<String> {
+    let feature = s.doc.features.last().unwrap().id;
+    s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()
+}
+
+/// The middle of the end of body `name` that lies square to X at `x`.
+fn end_at(s: &Session, name: &str, x: f64) -> Vec3 {
+    let st = s.model.state();
+    let body = &st.body(name).unwrap().body;
+    let query = crate::kernel::query::Query::of(body);
+    let rings = (0..body.edge_count()).filter_map(|e| query.edge_points(e, 1e-3));
+    let on: Vec<Vec3> = rings
+        .map(|ring| ring.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .filter(|ring| ring.iter().all(|p| (p.x - x).abs() < 1e-5))
+        .flatten()
+        .collect();
+    assert!(!on.is_empty(), "{name} has no end at x = {x}");
+    let (min, max) = on.iter().fold((on[0], on[0]), |(min, max), p| (min.min(*p), max.max(*p)));
+    (min + max) * 0.5
+}
+
+/// #42348: a route's wires, their lay and its sheath are saved as given, set its thickness, and
+/// are cleared by `null`.
+#[test]
+fn a_routes_wires_lay_and_sheath_are_saved_listed_and_cleared() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let wires = json!([
+        {"id": "A", "gauge": "0.1425 mm2", "insulation": "silicone", "color": "RD", "od_mm": 2},
+        {"gauge": "36 AWG", "od_mm": 2, "shielded": false}
+    ]);
+    let made = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Loom", "od": 9, "anchors": [at_point(0.0, 0.0), at_point(100.0, 0.0)], "wires": wires,
+            "lay": {"kind": "twisted", "pitch_mm": 30}, "sheath": {"kind": "pet_braid", "bare_ends_mm": [5, 8], "windows_mm": [[40, 50]], "cuff_mm": 6}}),
+    );
+    // Two wires of 2 mm, 0.08 apart, in 0.6 mm of braid.
+    assert!((made["effective_od_mm"].as_f64().unwrap() - 5.28).abs() < 1e-6, "{made}");
+    assert_eq!(made["wire_count"], 2, "{made}");
+    let listed = run(&mut s, "route.list", json!({}));
+    let shown = &listed["routes"][0];
+    assert_eq!(shown["od"], 9.0, "{listed}");
+    assert_eq!((&shown["effective_od_mm"], &shown["wire_count"]), (&made["effective_od_mm"], &json!(2)), "{listed}");
+    assert_eq!(shown["wires"][0], json!({"id": "A", "gauge": "0.1425 mm2", "insulation": "silicone", "color": "RD", "od_mm": 2.0}), "{listed}");
+    assert_eq!(shown["wires"][1], json!({"id": "W2", "gauge": "36 AWG", "color": "BK", "od_mm": 2.0}), "{listed}");
+    assert_eq!(shown["lay"], json!({"kind": "twisted", "pitch_mm": 30.0}), "{listed}");
+    assert_eq!(shown["sheath"]["windows_mm"], json!([[40.0, 50.0]]), "{listed}");
+
+    // What a listing gives back is what an edit takes: written back, it changes nothing.
+    let before = s.doc.cable_routes.clone();
+    run(&mut s, "route.edit", json!({"route": "Loom", "wires": shown["wires"], "lay": shown["lay"], "sheath": shown["sheath"]}));
+    assert_eq!(s.doc.cable_routes, before);
+
+    let edited = run(&mut s, "route.edit", json!({"route": "Loom", "sheath": null}));
+    assert!((edited["effective_od_mm"].as_f64().unwrap() - 4.08).abs() < 1e-6, "{edited}");
+    assert_eq!(edited["wire_count"], 2, "an edit keeps what it leaves out: {edited}");
+    run(&mut s, "route.edit", json!({"route": "Loom", "lay": null}));
+    assert_eq!(s.doc.cable_routes[0].lay, None);
+    let plain = run(&mut s, "route.edit", json!({"route": "Loom", "wires": null}));
+    assert!(plain.get("effective_od_mm").is_none() && plain.get("wire_count").is_none(), "{plain}");
+    let saved = serde_json::to_value(&s.doc.cable_routes[0]).unwrap();
+    assert!(["wires", "lay", "sheath"].iter().all(|key| saved.get(key).is_none()), "{saved}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.cable_routes[0].wires.len(), 2);
+}
+
+/// #42348: what cannot be a bundle is refused by name, and nothing is saved of it.
+#[test]
+fn a_route_refuses_wires_and_sheaths_it_cannot_lay() {
+    let mut s = Session::default();
+    let wire = |id: &str, gauge: &str| json!({"id": id, "gauge": gauge});
+    let many = |n: usize| Value::from((0..n).map(|_| json!({"gauge": "30 AWG", "od_mm": 1})).collect::<Vec<_>>());
+    for (given, want) in [
+        (json!({"wires": many(1025)}), "at most 1024"),
+        (json!({"wires": [wire("A", "22 AWG"), wire("A", "22 AWG")]}), "two `wires` are called `A`"),
+        (json!({"wires": [wire("A", "37 AWG")]}), "0 to 36 AWG"),
+        (json!({"wires": [wire("A", "0 mm2")]}), "0 to 36 AWG"),
+        (json!({"wires": [wire("A", "thick")]}), "0 to 36 AWG"),
+        (json!({"wires": [{"gauge": "22 AWG", "od_mm": 0}]}), "`od_mm`"),
+        (json!({"wires": [{"gauge": "22 AWG", "color": "ultraviolet"}]}), "colour code"),
+        (json!({"wires": wires_2mm(&["A", "B"]), "lay": {"kind": "twisted", "pitch_mm": 0}}), "`pitch_mm`"),
+        (json!({"od": 4, "sheath": {"wall_mm": -1}}), "`wall_mm`"),
+        (json!({"od": 4, "sheath": {"cuff_mm": -1}}), "`cuff_mm`"),
+        (json!({"od": 4, "sheath": {"color": "ultraviolet"}}), "colour code"),
+        (json!({"od": 4, "sheath": {"windows_mm": [[20, 10]]}}), "`windows_mm`"),
+        (json!({"od": 4, "sheath": {"windows_mm": vec![[1, 2]; 65]}}), "at most 64"),
+        (json!({"section": {"kind": "ribbon", "width": 8, "thickness": 0.3}, "wires": wires_2mm(&["A"])}), "ribbon"),
+        (json!({"section": {"kind": "ribbon", "width": 8, "thickness": 0.3}, "sheath": {}}), "ribbon"),
+    ] {
+        let mut params = given;
+        params["anchors"] = json!([at_point(0.0, 0.0), at_point(100.0, 0.0)]);
+        let e = s.execute("route.create", &params).unwrap_err().to_string();
+        assert!(e.contains(want), "{want}: {e}");
+        assert!(s.doc.cable_routes.is_empty(), "{want}");
+    }
+    let most = json!({"anchors": [at_point(0.0, 0.0), at_point(100.0, 0.0)], "wires": many(1024)});
+    assert_eq!(run(&mut s, "route.create", most)["wire_count"], 1024);
+}
+
+/// #42348: the Cable feature of a route with wires and a sheath makes one body a wire, in its
+/// colour, and one each sleeve and cuff; it is rebuilt when any of them changes.
+#[test]
+fn a_cable_body_has_a_body_for_each_wire_sleeve_and_cuff() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Loom", "anchors": [at_point(0.0, 0.0), at_point(100.0, 0.0)],
+            "wires": [{"id": "A", "gauge": "22 AWG", "od_mm": 2, "color": "RD"}, {"id": "B", "gauge": "22 AWG", "od_mm": 2, "color": "GN"}],
+            "sheath": {"kind": "pet_braid", "bare_ends_mm": [5, 10], "windows_mm": [[40, 50]], "cuff_mm": 0}}),
+    );
+    run(&mut s, "route.body", json!({"route": "Loom", "body_name": "Loom"}));
+    let volumes = |s: &Session| {
+        let st = s.model.state();
+        last_bodies(s).iter().map(|name| crate::kernel::measure(&st.body(name).unwrap().body).unwrap().volume).collect::<Vec<f64>>()
+    };
+    let near = |got: &[f64], want: &[f64]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3 * w), "{got:?} against {want:?}");
+    };
+    let pi = std::f64::consts::PI;
+    // Each wire π · 1² · 100; the braid from 2.09 (0.05 clear of them) to 2.64 mm
+    // off the middle, 5 to 40 and 50 to 90.
+    let braid = pi * (2.64 * 2.64 - 2.09 * 2.09);
+    near(&volumes(&s), &[pi * 100.0, pi * 100.0, braid * 35.0, braid * 40.0]);
+    let st = s.model.state();
+    let colors: Vec<_> = last_bodies(&s).iter().map(|name| st.body(name).unwrap().body.color()).collect();
+    drop(st);
+    assert!(colors.iter().all(Option::is_some) && colors[0] != colors[1] && colors[2] == colors[3], "{colors:?}");
+
+    // Cuffs: one at each end of each of the two sleeves.
+    run(&mut s, "route.edit", json!({"route": "Loom", "sheath": {"bare_ends_mm": [5, 10], "windows_mm": [[40, 50]], "cuff_mm": 6}}));
+    assert_eq!(last_bodies(&s).len(), 8);
+    // No sheath, and a twist: each wire longer than the route.
+    run(&mut s, "route.edit", json!({"route": "Loom", "sheath": null, "lay": {"kind": "twisted", "pitch_mm": 25}}));
+    let twisted = volumes(&s);
+    // It starts and stops over 24 mm, which leaves 76 for three whole turns 1.04 mm off the middle:
+    // the integral of √(1 + (1.04 · rate)²) is 102.29 mm of wire.
+    near(&twisted, &[pi * 102.29, pi * 102.29]);
+    // No wires: the one cable of its `od`, as on any route.
+    run(&mut s, "route.edit", json!({"route": "Loom", "od": 4, "wires": null, "lay": null}));
+    near(&volumes(&s), &[pi * 400.0]);
+    // A sheath round that one cable.
+    run(&mut s, "route.edit", json!({"route": "Loom", "sheath": {"kind": "corrugated_loom"}}));
+    near(&volumes(&s), &[pi * 400.0, pi * (3.5 * 3.5 - 2.05 * 2.05) * 100.0]);
+}
+
+/// #42348: where a branch leaves its trunk, each of its wires starts on the trunk's wire of the
+/// same id, whatever their order and however the trunk's wires are turned there.
+#[test]
+fn a_branchs_wires_go_on_from_its_trunks() {
+    for lay in [json!({"kind": "parallel"}), json!({"kind": "twisted", "pitch_mm": 40})] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Trunk", "anchors": [at_point(0.0, 0.0), at_point(90.0, 0.0)], "wires": wires_2mm(&["A", "B", "C"]), "lay": lay}),
+        );
+        run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "Trunk"}));
+        let trunk = last_bodies(&s);
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [at_point(150.0, 0.0)], "wires": wires_2mm(&["C", "A"])}),
+        );
+        run(&mut s, "route.body", json!({"route": "Branch", "body_name": "Branch"}));
+        let branch = last_bodies(&s);
+        assert_eq!((trunk.len(), branch.len()), (3, 2), "{lay}");
+        let same = |s: &Session| {
+            for (wire, from) in [(0, 2), (1, 0)] {
+                let (start, end) = (end_at(s, &branch[wire], 90.0), end_at(s, &trunk[from], 90.0));
+                let off = (start.y - end.y).abs().max((start.z - end.z).abs());
+                assert!(off < 1e-4, "{lay}: {start:?} on {end:?}");
+            }
+        };
+        same(&s);
+        // The branch follows an edit of the trunk's wires alone.
+        let before = end_at(&s, &branch[0], 90.0);
+        run(&mut s, "route.edit", json!({"route": "Trunk", "wires": wires_2mm(&["C", "A", "B"])}));
+        let (start, end) = (end_at(&s, &branch[0], 90.0), end_at(&s, &trunk[0], 90.0));
+        assert!((start.y - end.y).abs() < 1e-4 && (start.z - end.z).abs() < 1e-4, "{lay}: {start:?} on {end:?}");
+        assert!((start.y - before.y).abs() + (start.z - before.z).abs() > 0.5, "{lay}: {before:?} → {start:?}");
+    }
+}
+
+/// #42348: `route.check` takes a saved route at the thickness its wires and sheath give it, for
+/// its folds and its clearance; the call's own `od` still goes first.
+#[test]
+fn route_check_takes_a_bundle_at_its_thickness() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 3, -10], "length": 40, "width": 5, "height": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let corner = json!({"occurrence": "root", "point": [100, 0, 0], "radius": 2.3, "round": true});
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Loom", "od": 1, "anchors": [at_point(0.0, 0.0), corner, at_point(100.0, 60.0)], "wires": wires_2mm(&["A", "B"])}),
+    );
+    let check = json!({"route": "Loom", "current_pose": true, "against": ["Wall:1"]});
+    // The gap reads under its size by the tube's chord, 0.02 of its radius.
+    let clear = |r: &Value, want: f64| (want - r["clearance"]["min_mm"].as_f64().unwrap()).abs() < 0.06;
+    // 4.08 mm thick: a 2.3 mm corner does not fold it, and the wall 3 mm off is 0.96 from it.
+    let r = run(&mut s, "route.check", check.clone());
+    assert!(r["turns"][0]["folds"].is_null(), "{r}");
+    assert!(clear(&r, 0.96), "{r}");
+    assert!((r["effective_od_mm"].as_f64().unwrap() - 4.08).abs() < 1e-6 && r["wire_count"] == 2, "{r}");
+    // 5.28 mm with its braid: the corner folds it, and 0.36 is left to the wall.
+    run(&mut s, "route.edit", json!({"route": "Loom", "sheath": {}}));
+    let r = run(&mut s, "route.check", check.clone());
+    assert_eq!(r["turns"][0]["folds"], true, "{r}");
+    assert!(clear(&r, 0.36), "{r}");
+    let mut thin = check;
+    thin["od"] = json!(2);
+    let r = run(&mut s, "route.check", thin);
+    assert!(r["turns"][0]["folds"].is_null() && clear(&r, 2.0), "{r}");
+}
+
+/// #42348: the wires and sheath of one bundle touch on purpose all along it; anything else they
+/// meet is a clash, and a decision on two of them goes before that.
+#[test]
+fn a_bundles_own_bodies_are_meant_to_touch_and_others_are_not() {
+    let mut s = Session::default();
+    // 1 mm into the 5.28 mm bundle from above, near its end.
+    run(&mut s, "solid.box", json!({"corner": [70, 1.64, -10], "length": 10, "width": 10, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Loom", "anchors": [at_point(0.0, 0.0), at_point(100.0, 0.0)], "wires": wires_2mm(&["A", "B"]), "sheath": {"cuff_mm": 6}}),
+    );
+    run(&mut s, "route.body", json!({"route": "Loom", "body_name": "Loom"}));
+    let bodies = last_bodies(&s);
+    assert_eq!(bodies.len(), 5);
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": bodies, "clearance": 0.5}));
+    assert_eq!((&clear["overlaps"], &clear["near"], &clear["unchecked_count"]), (&json!([]), &json!([]), &json!(0)), "{clear}");
+    let intended = clear["intended"].as_array().unwrap();
+    assert!(!intended.is_empty() && intended.iter().all(|pair| pair["reason"] == "wires and sheath of one bundle (Loom)"), "{clear}");
+    let found = run(&mut s, "inspect.interference", json!({"bodies": bodies}));
+    assert!(found["interferences"].as_array().unwrap().iter().all(|hit| hit["intent"] != "unintended"), "{found}");
+
+    // The block is none of the bundle's.
+    let found = run(&mut s, "inspect.interference", json!({}));
+    let clash: Vec<&Value> = found["interferences"].as_array().unwrap().iter().filter(|hit| hit["intent"] == "unintended").collect();
+    assert!(!clash.is_empty() && clash.iter().all(|hit| hit["a"] == "Block" || hit["b"] == "Block"), "{found}");
+    let clear = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(clash.len()), "{clear}");
+
+    // Two wires marked to fix are back among the findings.
+    run(&mut s, "assembly.clash_review.set", json!({"a": bodies[0], "b": bodies[1], "state": "to_fix", "clearance": 0.5}));
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": [bodies[0], bodies[1]], "clearance": 0.5}));
+    assert_eq!(clear["near"].as_array().map(Vec::len), Some(1), "{clear}");
+    assert!(clear.get("intended").is_none(), "{clear}");
+
+    // A wire moved out of its bundle clashes with the sheath it is pushed through.
+    run(&mut s, "solid.move", json!({"bodies": [bodies[0]], "translate": [0, 0, -1]}));
+    let found = run(&mut s, "inspect.interference", json!({"bodies": [bodies[0], bodies[2]]}));
+    assert_eq!(found["interferences"][0]["intent"], "unintended", "{found}");
+}
+
+/// #42348: a trunk and a branch of several wires each join at their split and nowhere else: a
+/// branch laid back across its trunk, or back to just beside it, is still reported.
+#[test]
+fn bundles_join_at_their_split_and_clash_away_from_it() {
+    let corner = |x: f64, y: f64| json!({"occurrence": "root", "point": [x, y, 0], "round": true, "radius": 10});
+    for (end, want) in [(None, "clear"), (Some(-20.0), "overlap"), (Some(6.0), "near")] {
+        let mut s = Session::default();
+        let sheath = json!({"bare_ends_mm": [0, 0]});
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Trunk", "anchors": [at_point(0.0, 0.0), at_point(120.0, 0.0)], "wires": wires_2mm(&["A", "B"]), "sheath": sheath}),
+        );
+        let anchors = match end {
+            Some(end) => json!([corner(120.0, 40.0), corner(50.0, 40.0), at_point(50.0, end)]),
+            None => json!([at_point(120.0, 60.0)]),
+        };
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Back", "from": {"route": "Trunk", "anchor": 1}, "anchors": anchors, "wires": wires_2mm(&["B", "A"]), "sheath": sheath}),
+        );
+        run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "Trunk"}));
+        run(&mut s, "route.body", json!({"route": "Back", "body_name": "Back"}));
+        let found = run(&mut s, "inspect.interference", json!({}));
+        let clash = found["interferences"].as_array().unwrap().iter().filter(|hit| hit["intent"] == "unintended").count();
+        let split = |hit: &&Value| hit["intent"] == "intended: cable branch junction (Trunk anchor 1)";
+        let joined = found["interferences"].as_array().unwrap().iter().filter(split).count();
+        assert_eq!(joined > 0, want != "overlap", "{want}: {found}");
+        assert_eq!(clash > 0, want == "overlap", "{want}: {found}");
+        // 6 mm off and 2.64 mm thick on the trunk's side: the sheaths are 3.36 apart.
+        let clear = run(&mut s, "inspect.clearance", json!({"clearance": 3.5}));
+        let rows = |key: &str| clear[key].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            (rows("overlaps") > 0, rows("near") > 0 || clear["unchecked_count"] != 0),
+            (want == "overlap", want != "clear"),
+            "{want}: {clear}"
+        );
+        if want == "near" {
+            let least = clear["near"].as_array().unwrap().iter().filter_map(|near| near["distance_mm"].as_f64()).fold(f64::MAX, f64::min);
+            assert!((least - 3.36).abs() < 1e-3, "{clear}");
+        }
+    }
+}
+
 /// Branching guards: cycles (self, direct, indirect), out-of-range split anchors, deleting a
 /// parent route while children still branch from it, shrinking a parent route past a child's split
 /// anchor, T-breakout interior prefix lengths, different branch `od`, detaching via `from: null`,

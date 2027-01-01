@@ -1401,6 +1401,20 @@ runs from the start of the harness, along every trunk before the branch, to the 
 - **Elsewhere:** breakout, branch, harness leg.
 - **For translators:** not a branch of a design's version history.
 
+### wire bundle
+
+The wires one cable route carries together, each a body of its own, with an optional *sheath* round
+them.
+
+Its *lay* is how the wires run along each other: parallel, twisted or braided. Its diameter comes
+from the wires, their lay and the sheath's wall, not from the route's `od`.
+
+- **In SolidCraft:** `wires`, `lay` and `sheath` of `route.create` and `route.edit`;
+  `effective_od_mm` and `wire_count` in the replies of `route.list` and `route.check`.
+- **Don't use:** cable bunch, loom (for the wires; a loom is one kind of sheath).
+- **Elsewhere:** bundle, harness segment, multi-conductor cable.
+- **For translators:** a sheath here covers a whole run of wires, not one wire's insulation.
+
 ### reference edge
 
 A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base

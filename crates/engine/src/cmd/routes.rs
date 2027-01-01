@@ -11,7 +11,12 @@ use std::collections::HashMap;
 use cad_geom::cable_split::{departure, junction_box, ribbon_radius};
 use cad_geom::lean_geom::{GuideProfile, LeanWall, normal_share};
 use serde_json::{Value, json};
-use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteSection, RouteSupport};
+use solidcraft_doc::routes::{
+    AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteLay, RouteSection, RouteSheath, RouteSupport,
+    RouteWire, SheathKind,
+};
+use solidcraft_feature_route::bundle::MAX_CONDUCTORS;
+use solidcraft_feature_route::wire_table::{WireGauge, wire_color};
 use solidcraft_geom::{Aabb3, Vec3Geom};
 use solidcraft_kernel::{self as kernel, BodyDistance, EdgeCurveKind, FaceSurface};
 
@@ -21,7 +26,8 @@ use crate::schema::route_check::RouteGuideParam;
 use crate::schema::routes::{
     RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteBranchListed, RouteBranchParam,
     RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteGuideReadParams, RouteGuideShown,
-    RouteGuided, RouteListed, RouteSectionParam, RouteShown, RouteSupportShown,
+    RouteGuided, RouteLayParam, RouteListed, RouteSectionParam, RouteSheathKindParam, RouteSheathParam, RouteShown, RouteSupportShown,
+    RouteWireParam,
 };
 use crate::{Result, Session, Vec3};
 
@@ -39,9 +45,13 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      guide?: {occurrence, point: [x,y,z] on the edge before rounding, along: [x,y,z] pointing over the edge, normal: [x,y,z] out of \
      the support face, radius: mm} — the rounded corner the installed cable wraps (the guide `route.check` reads): solving, \
      `route.accept` and the Cable body keep the cable around it as the parts move — pushed, never pulled. Needs `od` and \
-     `lengths` or `cut_length`; not with a ribbon `section`. One undo step";
+     `lengths` or `cut_length`; not with a ribbon `section`. A bundle: wires?: [{gauge: \"22 AWG\"|\"0.5 mm2\", id?, insulation?, \
+     color?: IEC 60757 code, od_mm?, shielded?}…] (1…1024; the route's thickness then comes from them and `od` is not read), \
+     lay?: {kind: parallel|twisted|braided, pitch_mm?}, sheath?: {kind: pet_braid|corrugated_loom|heatshrink|tape|pvc_sleeve|custom, \
+     wall_mm?, color?, bare_ends_mm?: [start, end], windows_mm?: [[from, to]…] peeled open, cuff_mm?} (round the wires, or the one \
+     cable of `od`) → also effective_od_mm, wire_count. One undo step";
 
-pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, from?, branches?, segment_length_mm?, conductor_length_mm?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
+pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, effective_od_mm?, wire_count?, wires?, lay?, sheath?, section?, from?, branches?, segment_length_mm?, conductor_length_mm?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
      {state: broken, anchor, reason: path|point|component|source|parent}], support?: {state: at, occurrence, path, at, along, normal, radius} | \
      {state: broken, reason}}]: every saved route, each anchor where it sits now or why it cannot be read, its rounded \
      support where it sits, plus breakout parent/child links and per-branch and end-to-end conductor lengths. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
@@ -49,8 +59,9 @@ pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, fro
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
      `route.create`'s form); from? ({route, anchor} to branch from a parent anchor, null to detach; omit to keep); a branch of this route stays with the place it starts from as anchors are added, taken out or reordered, and goes with that anchor when it is moved; an edit that takes it out, or makes it `round` or `slides`, is refused; name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
      them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it); \
-     guide? (null clears the support; omit to keep it; changing it clears the acceptance) → \
-     route (unchanged), name. One undo step";
+     guide? (null clears the support; omit to keep it; changing it clears the acceptance); \
+     wires? (replace them all), lay?, sheath? (`route.create`'s forms; null clears each; omit to keep it) → \
+     route (unchanged), name, effective_od_mm?, wire_count?. One undo step";
 
 pub(super) const GUIDE_DOC: &str = "route: id|name; edge: [x,y,z] a world point within 0.001 mm of just one edge as shown. \
      Pick an end arc or tangent edge of an outside quarter round to read its radius, or a sharp convex right angle with \
@@ -59,11 +70,12 @@ pub(super) const GUIDE_DOC: &str = "route: id|name; edge: [x,y,z] a world point 
      interference: use `route.check` with `solved_against`. Needs the route's `od` and `lengths`. \
      → route, name, guide: {occurrence, point, normal, along, radius}. Kept like `route.edit`'s `guide`. One undo step";
 
-pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
+pub(super) const BODY_DOC: &str = "route: id|name (a route with its od or wires, or a ribbon section); name?, body_name? → the Cable \
 feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
 route.check solves; one without, its anchors with their rounded corners; corner_radius? (mm, a route without lengths) also \
 rounds every corner it leaves sharp, for the body only, smaller where that does not fit (named in the warning). A ribbon \
-sweeps its rectangle, its face turned as its anchors hold it. Top assembly only";
+sweeps its rectangle, its face turned as its anchors hold it. A route with wires or a sheath gives one body a wire, in its \
+colour, and one each sleeve and cuff; a branch's wires go on from the trunk's of the same id. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
 solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
@@ -418,6 +430,133 @@ fn section_inputs(section: Option<&RouteSection>, od: Option<f64>, lengths: Opti
     Ok(())
 }
 
+/// A colour code as the design saves it, refused when it names no colour.
+fn color_code(given: &str, cmd: &str, what: impl std::fmt::Display) -> Result<String> {
+    let code = given.trim();
+    if wire_color(code).is_none() {
+        return Err(bad(cmd, format!("{what} must be an IEC 60757 colour code such as `RD`, `BK` or `GNYE`, not `{code}`")));
+    }
+    Ok(code.to_string())
+}
+
+/// The wires a route carries, as the design saves them.
+fn wires_of(given: Vec<RouteWireParam>, cmd: &str) -> Result<Vec<RouteWire>> {
+    if given.len() > MAX_CONDUCTORS {
+        return Err(bad(cmd, format!("a route carries at most {MAX_CONDUCTORS} `wires`")));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    given
+        .into_iter()
+        .enumerate()
+        .map(|(i, wire)| {
+            let id = wire.id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map_or_else(|| format!("W{}", i + 1), str::to_string);
+            if !ids.insert(id.clone()) {
+                return Err(bad(cmd, format!("two `wires` are called `{id}`: give each its own `id`")));
+            }
+            let gauge = wire.gauge.trim().to_string();
+            if WireGauge::parse(&gauge).is_none() {
+                return Err(bad(cmd, format!("wire `{id}`'s `gauge` must be 0 to 36 AWG, or above 0 and at most 60 mm2, not `{gauge}`")));
+            }
+            if wire.od_mm.is_some_and(|od| !(od > 0.0 && od <= 1000.0)) {
+                return Err(bad(cmd, format!("wire `{id}`'s `od_mm` must be above 0 and at most 1000 mm")));
+            }
+            let color = match wire.color.as_deref() {
+                Some(given) => color_code(given, cmd, format_args!("wire `{id}`'s `color`"))?,
+                None => RouteWire::black(),
+            };
+            let insulation = wire.insulation.map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+            Ok(RouteWire { id, gauge, insulation, color, od_mm: wire.od_mm, shielded: wire.shielded })
+        })
+        .collect()
+}
+
+/// How a route's wires run, as the design saves it.
+fn lay_of(given: RouteLayParam, cmd: &str) -> Result<RouteLay> {
+    let pitch = |pitch_mm: Option<f64>| match pitch_mm {
+        Some(pitch) if !(pitch > 0.0 && pitch <= 1e6) => Err(bad(cmd, "`lay`'s `pitch_mm` must be above 0 and at most 1e6 mm")),
+        pitch => Ok(pitch),
+    };
+    Ok(match given {
+        RouteLayParam::Parallel => RouteLay::Parallel,
+        RouteLayParam::Twisted { pitch_mm } => RouteLay::Twisted { pitch_mm: pitch(pitch_mm)? },
+        RouteLayParam::Braided { pitch_mm } => RouteLay::Braided { pitch_mm: pitch(pitch_mm)? },
+    })
+}
+
+/// A route's sheath, as the design saves it.
+fn sheath_of(given: RouteSheathParam, cmd: &str) -> Result<RouteSheath> {
+    const MOST_WINDOWS: usize = 64;
+    let length = |mm: f64| (0.0..=1e6).contains(&mm);
+    if given.wall_mm.is_some_and(|wall| !(0.0..=100.0).contains(&wall)) {
+        return Err(bad(cmd, "`sheath`'s `wall_mm` must be 0 to 100 mm"));
+    }
+    if !given.bare_ends_mm.into_iter().all(length) || !length(given.cuff_mm) {
+        return Err(bad(cmd, "`sheath`'s `bare_ends_mm` and `cuff_mm` must be 0 to 1e6 mm"));
+    }
+    if given.windows_mm.len() > MOST_WINDOWS {
+        return Err(bad(cmd, format!("`sheath` takes at most {MOST_WINDOWS} `windows_mm`")));
+    }
+    if !given.windows_mm.iter().all(|&[from, to]| length(from) && length(to) && from < to) {
+        return Err(bad(cmd, "each of `sheath`'s `windows_mm` must be [from, to] along the route, 0 to 1e6 mm, `from` before `to`"));
+    }
+    let kind = match given.kind {
+        RouteSheathKindParam::PetBraid => SheathKind::PetBraid,
+        RouteSheathKindParam::CorrugatedLoom => SheathKind::CorrugatedLoom,
+        RouteSheathKindParam::Heatshrink => SheathKind::Heatshrink,
+        RouteSheathKindParam::Tape => SheathKind::Tape,
+        RouteSheathKindParam::PvcSleeve => SheathKind::PvcSleeve,
+        RouteSheathKindParam::Custom => SheathKind::Custom,
+    };
+    let color = given.color.map(|code| color_code(&code, cmd, "`sheath`'s `color`")).transpose()?;
+    Ok(RouteSheath { kind, wall_mm: given.wall_mm, color, bare_ends_mm: given.bare_ends_mm, windows_mm: given.windows_mm, cuff_mm: given.cuff_mm })
+}
+
+/// A saved wire as a listing gives it back.
+fn wire_param(wire: &RouteWire) -> RouteWireParam {
+    let RouteWire { id, gauge, insulation, color, od_mm, shielded } = wire.clone();
+    RouteWireParam { id: Some(id), gauge, insulation, color: Some(color), od_mm, shielded }
+}
+
+/// How the saved wires run, as a listing gives it back.
+fn lay_param(lay: RouteLay) -> RouteLayParam {
+    match lay {
+        RouteLay::Parallel => RouteLayParam::Parallel,
+        RouteLay::Twisted { pitch_mm } => RouteLayParam::Twisted { pitch_mm },
+        RouteLay::Braided { pitch_mm } => RouteLayParam::Braided { pitch_mm },
+    }
+}
+
+/// A saved sheath as a listing gives it back.
+fn sheath_param(sheath: &RouteSheath) -> RouteSheathParam {
+    let RouteSheath { kind, wall_mm, color, bare_ends_mm, windows_mm, cuff_mm } = sheath.clone();
+    let kind = match kind {
+        SheathKind::PetBraid => RouteSheathKindParam::PetBraid,
+        SheathKind::CorrugatedLoom => RouteSheathKindParam::CorrugatedLoom,
+        SheathKind::Heatshrink => RouteSheathKindParam::Heatshrink,
+        SheathKind::Tape => RouteSheathKindParam::Tape,
+        SheathKind::PvcSleeve => RouteSheathKindParam::PvcSleeve,
+        SheathKind::Custom => RouteSheathKindParam::Custom,
+    };
+    RouteSheathParam { kind, wall_mm, color, bare_ends_mm, windows_mm, cuff_mm }
+}
+
+/// What a reply says of a route with wires or a sheath: how thick it is, and its count of wires.
+pub(super) fn bundle_size(route: &CableRoute) -> (Option<f64>, Option<usize>) {
+    let wires = route.wires.len();
+    (route.effective_od().filter(|_| route.is_bundle()), (wires > 0).then_some(wires))
+}
+
+/// What a route as it would be saved asks of its wires and sheath.
+fn bundle_inputs(route: &CableRoute, cmd: &str) -> Result<()> {
+    if route.section.is_some() && (route.is_bundle() || route.lay.is_some()) {
+        return Err(bad(cmd, "a flat (ribbon) route carries no `wires`, `lay` or `sheath`: leave them out, or the `section` off"));
+    }
+    if !route.wires.is_empty() {
+        route.core_od().map_err(|e| bad(cmd, format!("the `wires` cannot be laid: {e}")))?;
+    }
+    Ok(())
+}
+
 impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
     /// centreline — its marked corners' arcs where they construct and fit at that pose,
@@ -619,12 +758,10 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     section_inputs(section.as_ref(), od, given_lengths, normals_given, cmd)?;
     let lengths = cable_lengths(s, &effective, params.lengths, params.cut_length, cmd)?;
     shape_inputs(&flags(&effective), lengths.as_deref(), cmd)?;
-    guide_inputs(guide.as_ref(), section.as_ref(), od, lengths.as_deref(), cmd)?;
     let count = effective.len();
-    let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute {
-        id,
+    let mut route = CableRoute {
+        id: 0,
         name: name.clone(),
         anchors: own_anchors,
         from,
@@ -633,8 +770,17 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         section,
         support: guide,
         accepted: None,
-    });
-    super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
+        wires: params.wires.map(|given| wires_of(given, cmd)).transpose()?.unwrap_or_default(),
+        lay: params.lay.map(|given| lay_of(given, cmd)).transpose()?,
+        sheath: params.sheath.map(|given| sheath_of(given, cmd)).transpose()?,
+    };
+    bundle_inputs(&route, cmd)?;
+    guide_inputs(&route, cmd)?;
+    let (effective_od_mm, wire_count) = bundle_size(&route);
+    let id = s.doc_mut().allocate_id()?;
+    route.id = id;
+    s.doc_mut().cable_routes.push(route);
+    super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, effective_od_mm, wire_count, param_warnings: Vec::new() })
 }
 
 /// A support as the design saves it, from `route.check`'s guide form: resolved to the part
@@ -680,20 +826,20 @@ fn make_support(s: &Session, given: RouteGuideParam, cmd: &str) -> Result<RouteS
 
 /// What a route's guide asks of the rest: the support holds the solved shape, so the route
 /// needs its diameter and its lengths, and a ribbon (whose shape is not solved) takes none.
-fn guide_inputs(guide: Option<&RouteSupport>, section: Option<&RouteSection>, od: Option<f64>, lengths: Option<&[f64]>, cmd: &str) -> Result<()> {
-    let Some(_) = guide else { return Ok(()) };
-    if !od.is_some_and(|d| d.is_finite() && d > 0.0) {
+fn guide_inputs(route: &CableRoute, cmd: &str) -> Result<()> {
+    let Some(guide) = &route.support else { return Ok(()) };
+    let od = route.effective_od();
+    if route.section.is_none() && od.is_none() {
         return Err(bad(cmd, "a `guide` holds the centreline a cable radius off the surface: give the route its `od`"));
     }
-    if lengths.is_none() {
+    if route.lengths.is_none() {
         return Err(bad(cmd, "a `guide` holds the solved shape: give the route `lengths` or `cut_length`"));
     }
-    if section.is_some() {
+    if route.section.is_some() {
         return Err(bad(cmd, "a ribbon route's shape is not solved yet: leave `guide` out, or the `section` off"));
     }
     // The guide as the solve will build it: the directions' relationship and the radius are
     // checked here, so nothing is saved that `route.check` and `route.accept` would refuse.
-    let Some(guide) = guide else { return Ok(()) };
     GuideProfile::over_edge(guide.point, guide.along, guide.normal, guide.radius, od.unwrap_or(0.0) / 2.0)
         .ok_or_else(|| bad(cmd, "a `guide`'s `along` must be perpendicular to its `normal`"))?;
     Ok(())
@@ -777,6 +923,7 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
             let branches = branch_children(s, route);
             let segment_length_mm = shown_segment_length(s, route);
             let conductor_length_mm = route.from.and_then(|_| shown_conductor_length(s, route));
+            let (effective_od_mm, wire_count) = bundle_size(route);
             Ok(RouteShown {
                 route: route.id,
                 name: route.name.clone(),
@@ -807,6 +954,11 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                 branches,
                 segment_length_mm,
                 conductor_length_mm,
+                effective_od_mm,
+                wire_count,
+                wires: route.wires.iter().map(wire_param).collect(),
+                lay: route.lay.map(lay_param),
+                sheath: route.sheath.as_ref().map(sheath_param),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -825,6 +977,9 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
     let section = params.section.map(|given| given.map(|given| section_of(given, cmd)).transpose()).transpose()?;
     let guide = params.guide.map(|given| given.map(|given| make_support(s, given, cmd)).transpose()).transpose()?;
+    let wires = params.wires.map(|given| wires_of(given.unwrap_or_default(), cmd)).transpose()?;
+    let lay = params.lay.map(|given| given.map(|given| lay_of(given, cmd)).transpose()).transpose()?;
+    let sheath = params.sheath.map(|given| given.map(|given| sheath_of(given, cmd)).transpose()).transpose()?;
     let normals_given = params.anchors.as_ref().is_some_and(|anchors| anchors.iter().any(|anchor| anchor.normal.is_some()));
     let route_id = s.doc.cable_routes[index].id;
     let route_name = s.doc.cable_routes[index].name.clone();
@@ -880,7 +1035,6 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let od = od.unwrap_or(route.od);
     section_inputs(section.as_ref(), od, lengths.as_deref(), normals_given, cmd)?;
     let guide = guide.unwrap_or_else(|| route.support.clone());
-    guide_inputs(guide.as_ref(), section.as_ref(), od, lengths.as_deref(), cmd)?;
     // An acceptance answers the route's anchors and lengths as they were: replacing either
     // clears it, and so does a changed support (the acceptance was solved against the old
     // one). A name or diameter edit keeps it, and so does an edit that changes nothing.
@@ -895,8 +1049,14 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         support: guide,
         section,
         accepted,
+        wires: wires.unwrap_or_else(|| route.wires.clone()),
+        lay: lay.unwrap_or(route.lay),
+        sheath: sheath.unwrap_or_else(|| route.sheath.clone()),
     };
-    let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
+    bundle_inputs(&updated, cmd)?;
+    guide_inputs(&updated, cmd)?;
+    let (effective_od_mm, wire_count) = bundle_size(&updated);
+    let reply = RouteEdited { route: updated.id, name: updated.name.clone(), effective_od_mm, wire_count, param_warnings: Vec::new() };
     // An identical edit must leave the document shared, or it adds an empty undo step.
     if updated != *route {
         let descendants = if re_anchored || re_branched { s.doc.route_descendants(route.id) } else { Vec::new() };
@@ -1136,8 +1296,16 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     if s.active_component != 0 {
         return Err(bad(cmd, "a cable's body is made in the top assembly: activate it first"));
     }
-    if route.section.is_none() && !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
-        return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
+    if route.section.is_none()
+        && let Err(reason) = route.core_od()
+    {
+        return Err(bad(
+            cmd,
+            match route.wires.is_empty() {
+                true => format!("route `{}` has no outside diameter: give it one with route.edit od, or its `wires`", route.name),
+                false => format!("route `{}`'s wires cannot be laid: {reason}", route.name),
+            },
+        ));
     }
     if let Some(r) = params.corner_radius {
         if !(r.is_finite() && r > 0.0 && r <= solidcraft_doc::format::MAX_REAL) {
@@ -1163,17 +1331,19 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     super::super::features::add_feature(s, p, kind)
 }
 
-/// The splits where the Cable bodies of a branching harness join, for `inspect.interference` and
-/// `inspect.clearance`: a branch's body overlaps its trunk's where it leaves it, which is meant,
-/// while the two meeting again anywhere else is a clash.
+/// Where Cable bodies are meant to touch, for `inspect.interference` and `inspect.clearance`: the
+/// wires and sheath of one bundle all along it, and the bodies of a branching harness at the split
+/// where a branch leaves its trunk. Two cables that meet anywhere else clash.
 pub(crate) struct CableJunctions<'a> {
     s: &'a Session,
-    /// Each live Cable body by name; empty where no route branches.
+    /// Each live Cable body by name; empty where no route branches or is a bundle.
     bodies: HashMap<String, CableLine>,
 }
 
 /// The cable a Cable body is swept along.
 struct CableLine {
+    /// The Cable feature that made it. The bodies of a bundle share one.
+    feature: u64,
     route: u64,
     corner_radius: Option<f64>,
     /// Where the body stands from where its route lays it: the Moves made of it since. `None`:
@@ -1191,6 +1361,8 @@ struct Joined<'l> {
     split: Vec3,
     lines: [&'l [Vec3]; 2],
     radii: [f64; 2],
+    /// How far off its centreline each body may run: a wire of a bundle stays within the bundle.
+    off_line: [f64; 2],
 }
 
 impl Joined<'_> {
@@ -1219,39 +1391,61 @@ pub(crate) enum Elsewhere {
 impl<'a> CableJunctions<'a> {
     pub(crate) fn new(s: &'a Session, st: &solidcraft_doc::ModelState) -> Self {
         let mut bodies = HashMap::new();
-        if s.doc.cable_routes.iter().any(|r| r.from.is_some()) {
+        if s.doc.cable_routes.iter().any(|r| r.from.is_some() || r.is_bundle()) {
             for b in &st.bodies {
                 if let Some(solidcraft_doc::FeatureKind::CableBody { route, corner_radius }) = s.doc.feature(b.feature).map(|f| &f.kind) {
                     let moved = solidcraft_doc::mat_inverse(&b.source_transform).map(|laid| solidcraft_doc::mat_mul(&b.support_frame(), &laid));
-                    bodies.insert(b.name.clone(), CableLine { route: *route, corner_radius: *corner_radius, moved, line: OnceCell::new() });
+                    bodies.insert(
+                        b.name.clone(),
+                        CableLine { feature: b.feature, route: *route, corner_radius: *corner_radius, moved, line: OnceCell::new() },
+                    );
                 }
             }
         }
         Self { s, bodies }
     }
 
-    /// Why an overlap of bodies `a` and `b` bounded by `[min, max]` is the split where the two
-    /// cables join; `None`: they share no split, or the overlap reaches past it (a branch that
-    /// loops back into its trunk).
+    /// What to call bodies `a` and `b` touching as the wires and sheath of one bundle; `None`:
+    /// they are not, or one was moved from where the other still is.
+    fn same_bundle(&self, a: &str, b: &str) -> Option<String> {
+        let (body_a, body_b) = (self.bodies.get(a)?, self.bodies.get(b)?);
+        let route = self.s.doc.cable_route(body_a.route).filter(|r| r.is_bundle())?;
+        let (moved_a, moved_b) = (body_a.moved.as_ref()?, body_b.moved.as_ref()?);
+        let together = moved_a.iter().flatten().zip(moved_b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
+        (body_a.feature == body_b.feature && together).then(|| format!("wires and sheath of one bundle ({})", route.name))
+    }
+
+    /// Why an overlap of bodies `a` and `b` bounded by `[min, max]` is meant to be there: they are
+    /// of one bundle, or it is the split where the two cables join. `None`: neither, or the overlap
+    /// reaches past the split (a branch that loops back into its trunk).
     pub(crate) fn why_overlap(&self, a: &str, b: &str, min: [f64; 3], max: [f64; 3]) -> Option<String> {
+        if let Some(bundle) = self.same_bundle(a, b) {
+            return Some(bundle);
+        }
         let joined = self.joined(a, b)?;
         let junction = joined.junction()?;
         (junction.contains(min.into()) && junction.contains(max.into())).then_some(joined.label)
     }
 
-    /// Why bodies `a` and `b` being `distance_mm` apart between `from` and `to` is the split
-    /// where the two cables join; `None`: it is not.
+    /// Why bodies `a` and `b` being `distance_mm` apart between `from` and `to` is meant, as
+    /// [`CableJunctions::why_overlap`]; `None`: it is not.
     pub(crate) fn why_near(&self, a: &str, b: &str, from: [f64; 3], to: [f64; 3], distance_mm: f64) -> Option<String> {
+        if let Some(bundle) = self.same_bundle(a, b) {
+            return Some(bundle);
+        }
         let joined = self.joined(a, b)?;
         let junction = joined.junction()?.inflated(distance_mm.max(0.0));
         (junction.contains(from.into()) && junction.contains(to.into())).then_some(joined.label)
     }
 
     /// Whether bodies `a` and `b`, which join at a split, come nearer than `gap` to each other
-    /// again away from it. The centrelines say whether they may; how near they come is measured on
-    /// the bodies' own faces that are clear of the split.
+    /// again away from it; those of one bundle have no such place. The centrelines say whether they
+    /// may; how near they come is measured on the bodies' own faces that are clear of the split.
     pub(crate) fn elsewhere(&self, (a, body_a): (&str, &kernel::Body), (b, body_b): (&str, &kernel::Body), gap: f64) -> Elsewhere {
         let unknown = |why: &str| Elsewhere::Unknown(format!("the cables join at a split, and whether they come near each other away from it {why}"));
+        if self.same_bundle(a, b).is_some() {
+            return Elsewhere::Clear;
+        }
         let Some(joined) = self.joined(a, b) else {
             return unknown("cannot be told: their routes cannot be laid");
         };
@@ -1294,8 +1488,9 @@ impl<'a> CableJunctions<'a> {
         // come anywhere else.
         let within =
             |p: Vec3, faces: &[usize], boxes: &[Aabb3], by: f64| faces.iter().filter_map(|&i| boxes.get(i)).any(|b| b.inflated(by).contains(p));
-        let hidden = [(&from_a, ra), (&from_b, rb)].iter().any(|(from, radius)| {
-            let (own, reach) = (from.step + margin, radius + gap + from.step + margin);
+        let [off_a, off_b] = joined.off_line;
+        let hidden = [(&from_a, ra, off_a), (&from_b, rb, off_b)].iter().any(|(from, radius, off)| {
+            let (own, reach) = (off + from.step + margin, radius + gap + from.step + margin);
             let (in_a, in_b) = if std::ptr::eq(*from, &from_a) { (own, reach) } else { (reach, own) };
             from.again.iter().any(|&p| within(p, &at_a, &boxes_a, in_a) && within(p, &at_b, &boxes_b, in_b))
         });
@@ -1338,13 +1533,15 @@ impl<'a> CableJunctions<'a> {
         }
         let radius = |r: &CableRoute| match r.section {
             Some(RouteSection::Ribbon { width, thickness }) => ribbon_radius(width, thickness),
-            None => r.od.unwrap_or(0.0) * 0.5,
+            None => r.widest_od().unwrap_or(0.0) * 0.5,
         };
+        let off_line = |r: &CableRoute| if r.is_bundle() { radius(r) } else { 0.0 };
         Some(Joined {
             label: format!("cable branch junction ({} anchor {anchor})", parent.name),
             split,
             lines: [self.line(body_a)?, self.line(body_b)?],
             radii: [radius(ra), radius(rb)],
+            off_line: [off_line(ra), off_line(rb)],
         })
     }
 }
