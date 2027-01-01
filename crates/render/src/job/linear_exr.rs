@@ -55,9 +55,10 @@ pub(super) fn native_header(bytes: &[u8], width: u32, height: u32) -> Result<Vec
 }
 const RAW_COMMENT:&[u8]=b"Raw scene-linear sRGB/D65; RGB coverage-premultiplied; before exposure, denoising, finishing, backdrop and tone mapping. Relative radiance, not calibrated SI units.";
 fn header_for(width: u32, height: u32, software: &[u8]) -> Result<Vec<u8>> {
-    header_for_kind(width, height, software, RAW_COMMENT)
+    header_for_kind(width, height, software, RAW_COMMENT, false)
 }
-fn header_for_kind(width: u32, height: u32, software: &[u8], comment: &[u8]) -> Result<Vec<u8>> {
+/// `lat_long` declares the public format's latitude-longitude environment map.
+fn header_for_kind(width: u32, height: u32, software: &[u8], comment: &[u8], lat_long: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(4096).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "EXR header allocation failed"))?;
     out.extend_from_slice(&20_000_630_u32.to_le_bytes());
@@ -93,6 +94,9 @@ fn header_for_kind(width: u32, height: u32, software: &[u8], comment: &[u8]) -> 
     attribute(&mut out, b"chromaticities", b"chromaticities", &chromaticities)?;
     attribute(&mut out, b"software", b"string", software)?;
     attribute(&mut out, b"comments", b"string", comment)?;
+    if lat_long {
+        attribute(&mut out, b"envmap", b"envmap", &[0])?;
+    }
     out.push(0);
     Ok(out)
 }
@@ -179,7 +183,13 @@ impl ExrTask {
     pub(super) fn new_filtered(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
         encoded_limit(width, height)?;
         const DERIVATIVE:&[u8]=b"Filtered derivative; scene-linear sRGB/D65; RGB coverage-premultiplied; original alpha retained; before presentation. Not the raw master.";
-        let h = header_for_kind(width, height, b"SolidCraft filtered EXR derivative", DERIVATIVE)?;
+        let h = header_for_kind(width, height, b"SolidCraft filtered EXR derivative", DERIVATIVE, false)?;
+        Self::with_header(width, height, pixels, cancel, h)
+    }
+    /// Incident light from every direction (`lighting::panorama`), with what it is as its comment.
+    pub(crate) fn new_panorama(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken, comment: &str, lat_long: bool) -> Result<Self> {
+        encoded_limit(width, height)?;
+        let h = header_for_kind(width, height, b"SolidCraft incident light", comment.as_bytes(), lat_long)?;
         Self::with_header(width, height, pixels, cancel, h)
     }
     #[cfg(feature = "raytrace-cpu")]
