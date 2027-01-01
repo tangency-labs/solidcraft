@@ -36404,3 +36404,45 @@ fn a_flat_moved_past_the_round_of_a_leg_on_a_ball_cuts_the_round() {
         assert_eq!(report.failures, 0, "by {d}: {}", report.text);
     }
 }
+
+/// The same cut leaves the body's rounds their definitions: the block with its two uprights away
+/// from the side rounded 4 and its bottom edges but the side's rounded 2, which makes an exact
+/// circular round at each of the two corners. A move by `d` takes, besides what
+/// [`cut_boss_volume`] counts, `2 (4 - pi)` less by each millimetre: the bottom edges' rounds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_side_that_cuts_a_round_leaves_the_rounds_their_definitions() {
+    use solidcore::surface::procedural_blend::BlendRef;
+    all_fixes();
+    let b = block_with_a_rounded_boss(None);
+    let uprights = [[0.0, 0.0, 5.0], [0.0, 40.0, 5.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    let bottom = [
+        [20.0, 0.0, 0.0],
+        [20.0, 40.0, 0.0],
+        [0.0, 20.0, 0.0],
+        [1.6, 0.8, 0.0],
+        [1.6, 39.2, 0.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &bottom, &[2.0], &[], Corners::Filled).unwrap();
+    let defined = |b: &Body| {
+        let brep = b.lock();
+        let surfaces = brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+        surfaces
+            .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::Exact { .. })))
+            .count()
+    };
+    let rounds = defined(&b);
+    assert!(rounds >= 2, "{rounds} before the move");
+    let d = 5.0;
+    let want =
+        volume(&b) + cut_boss_volume(d) - cut_boss_volume(4.0) - 3200.0 + 2.0 * (4.0 - PI) * d;
+    let o = order(&b);
+    let side = b.face_at(&o, [40.0, 5.0, 10.0], 1e-6).unwrap().unwrap();
+    offset_faces(&b, &o, &[side], -d).unwrap();
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-6, "volume {got}, want {want}");
+    assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(defined(&b), rounds, "after the move");
+}

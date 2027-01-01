@@ -87,13 +87,13 @@ fn cut_off(k: &mut Kernel, b: &Brep, side: FaceId, distance: f64) -> Result<Opti
     };
     k.check_cancelled(OP)?;
     let front = beyond(k, b, side, was, 0.0)?;
-    let ahead = boolean_intersection(k, b.clone_standing_for_self()?, front)?;
+    let ahead = boolean_intersection(k, b.clone_standing_for_self_keeping_definitions()?, front)?;
     if bounded(&ahead)? != 0 {
         return Ok(None);
     }
     k.check_cancelled(OP)?;
     let cutter = beyond(k, b, side, was, distance)?;
-    let mut marked = b.clone_standing_for_self()?;
+    let mut marked = b.clone_standing_for_self_keeping_definitions()?;
     let all = b.face_list().to_vec();
     for (i, &f) in all.iter().enumerate() {
         let Ok(index) = i64::try_from(i) else {
@@ -111,7 +111,7 @@ fn cut_off(k: &mut Kernel, b: &Brep, side: FaceId, distance: f64) -> Result<Opti
         return Ok(None);
     }
     k.check_cancelled(OP)?;
-    let mut left = boolean_difference(k, b.clone_standing_for_self()?, cutter)?;
+    let mut left = boolean_difference(k, b.clone_standing_for_self_keeping_definitions()?, cutter)?;
     left.refresh_cached_topology();
     Ok(is_manifold_solid(&left)?.then_some(left))
 }
