@@ -1,1 +1,0 @@
-make: Ruled Surface strips off curved edges are cut back where they overlap at an inside corner, instead of built on a smoother edge or refused (#40960)

@@ -311,8 +311,9 @@ finds none of them as planar 3D loops; with it, it finds the loops that are flat
 
 The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
 sketches start with the choice you made last, in other designs and after a restart too. A sketch
-you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
-menu decides: with it off, selecting a plane shows no grid either.
+you already have keeps its own choice. **Grid on Faces**, right below it, shows the
+grid on the face you sketch on, which hides it otherwise. Outside a sketch, **Grid** in the view bar's
+**Display** menu decides: with it off, selecting a plane shows no grid either.
 
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
@@ -399,6 +400,8 @@ that names no parameter is the number it comes to. The same two commands refuse 
 not two numbers or expressions, a `height` or `angle` that is neither (or a `height` that is not positive) and an
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
+Both commands return the text's `size`, the `width` and `height` of its outlines in mm, so a script can fit
+a label into a gap. A turned text is measured along its own lines, a text on a path along the sketch's X and Y.
 
 To share a font across labels, create a text parameter called `LabelFont` and set its value to
 an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under

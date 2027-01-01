@@ -59,6 +59,10 @@ fn merge_lines(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = frame_sketch.map(|id| follow_frames(doc, id, &line, &removed)).unwrap_or_default();
         Ok((line, removed, frames))
     })?;
+    if frame_sketch.is_some() {
+        // The parameters of the pieces' lengths, which went with them.
+        s.doc_mut().prune_model_params_without_users();
+    }
     let reply = MergeLinesResult { line, removed, frames, sketch: info, created: None, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

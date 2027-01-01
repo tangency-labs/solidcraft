@@ -271,6 +271,7 @@ fn reads_only(id: &str) -> bool {
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "scan.mesh_source"
                 | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"

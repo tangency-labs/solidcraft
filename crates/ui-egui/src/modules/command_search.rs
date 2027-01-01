@@ -4,14 +4,57 @@ use crate::shortcut_box::{self, DesignRow, DesignTarget, MAX_RESULTS};
 use crate::ui_intent::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+/// `text` as it is searched: lower case, and Latin and Greek letters without their accents, so
+/// that "zmenit" finds "Změnit". Other scripts keep their marks, which make other letters.
+pub(crate) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    // Whether a mark that follows sits on a Latin or Greek letter.
+    let mut accented = false;
+    // Composed first, so that a letter typed as two code points is the same letter.
+    for c in text.chars().flat_map(char::to_lowercase).nfc() {
+        match c {
+            '\u{300}'..='\u{36f}' if accented => {}
+            // Latin and Greek.
+            '\0'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1fff}' => {
+                accented = c.is_alphabetic();
+                for d in std::iter::once(c).nfd().filter(|d| !matches!(d, '\u{300}'..='\u{36f}')) {
+                    match d {
+                        // Letters with no accent to take off, typed like this on an English keyboard.
+                        'ı' => out.push('i'),
+                        'ł' => out.push('l'),
+                        'ø' => out.push('o'),
+                        'đ' => out.push('d'),
+                        'ß' => out.push_str("ss"),
+                        'œ' => out.push_str("oe"),
+                        'æ' => out.push_str("ae"),
+                        'ς' => out.push('σ'),
+                        d => out.push(d),
+                    }
+                }
+            }
+            c => {
+                accented = false;
+                // Russian is commonly typed with е for ё.
+                out.push(if c == 'ё' { 'е' } else { c });
+            }
+        }
+    }
+    out
+}
 
 /// How well `q` matches `s` (0 = not at all): a prefix beats a word start beats a substring
-/// beats the letters in order with gaps.
+/// beats the letters in order with gaps. Case and accents don't count ([`fold`]).
 pub fn score(q: &str, s: &str) -> u32 {
     if q.is_empty() {
         return 1;
     }
-    let s = s.to_lowercase();
+    let (q, s) = (fold(q), fold(s));
+    let q = q.as_str();
     if s.starts_with(q) {
         return 1000 - s.len().min(500) as u32;
     }
@@ -81,6 +124,8 @@ fn keyword_score(q: &str, keywords: &str) -> u32 {
 
 /// Longer queries need a contiguous match or a close spelling, not just scattered letters.
 pub(crate) fn command_score(q: &str, label: &str) -> u32 {
+    let (q, label) = (fold(q), fold(label));
+    let (q, label) = (q.as_str(), label.as_str());
     let rank = score(q, label);
     let len = q.chars().count();
     if rank >= 500 || len <= 3 {
@@ -226,7 +271,7 @@ impl Ranking {
 /// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.
 pub(crate) fn edit_distance(q: &[char], label: &str) -> usize {
     let mut prev: Vec<_> = (0..=q.len()).collect();
-    for (j, ch) in label.to_lowercase().chars().take(128).enumerate() {
+    for (j, ch) in fold(label).chars().take(128).enumerate() {
         let mut next = vec![j + 1];
         for (i, qc) in q.iter().enumerate() {
             next.push(
