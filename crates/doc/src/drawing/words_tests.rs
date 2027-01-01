@@ -64,7 +64,7 @@ fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
     for saved in [&saved, &inline["drawings"][0]] {
         for list in ["sheets", "tables", "views"] {
             walk(&saved[list], &mut |key, value| {
-                assert!(!["message", "date_format"].contains(&key), "{list}: {key} {value}");
+                assert!(!["message", "date_format", "qr_code"].contains(&key), "{list}: {key} {value}");
                 assert!(key != "align" || ["left", "centre", "right"].iter().any(|side| value == side), "{list}: {key} {value}");
             });
         }
@@ -128,6 +128,7 @@ fn random_words_are_the_same_bytes_saved_opened_and_saved_again() {
             }
             if let CellKind::Text(text) = &mut cell.kind {
                 (text.align, text.date_format) = (sides.next().unwrap(), (at + case) % 3 == 0);
+                text.qr_code = (at * 5 + case) % 4 == 0;
                 // Some cells read the file's name, the drawing's number or both, in any order.
                 let read = |key: &str| Part::Field { source: Source::Drawing, key: key.into(), format: Default::default() };
                 let (name, number) = (read("file_name"), read("number"));

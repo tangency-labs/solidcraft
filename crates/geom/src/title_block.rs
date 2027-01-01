@@ -121,6 +121,10 @@ pub struct TextCell {
     /// field, and prints as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_format: bool,
+    /// The cell shows its text as a QR code too, with the text beside or under it (#25100). A logo is
+    /// shown in place of both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qr_code: bool,
 }
 
 impl TextCell {
@@ -144,6 +148,8 @@ pub struct TitleBlockLayout {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellLayout {
     pub rect: Aabb2,
+    /// `rect` inside the lines drawn on it, and inside the drawing border's.
+    pub inside: Aabb2,
     /// Where the label's baseline starts, when the cell has one.
     pub label_at: Option<Vec2>,
     pub value_box: Aabb2,
@@ -282,7 +288,7 @@ fn field(source: Source, key: &str) -> Part {
 
 /// A built-in block's text value.
 fn text_value(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
-    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
+    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false, qr_code: false })
 }
 
 /// At most `n` characters.
@@ -355,7 +361,7 @@ impl TitleBlock {
                 }
             };
             let label_at = cell.label.as_ref().map(|label| cell::label_at(inside, label.cap_mm));
-            Ok(CellLayout { rect, label_at, value_box, symbol_mm })
+            Ok(CellLayout { rect, inside, label_at, value_box, symbol_mm })
         };
         self.cells.iter().map(place).collect()
     }

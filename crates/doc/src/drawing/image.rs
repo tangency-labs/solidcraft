@@ -28,7 +28,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::{MAX_IMAGE_PIXELS, MAX_SIDE_MM};
-use solidcraft_geom::title_block::{Cell, CellKind};
+use solidcraft_geom::title_block::{Cell, CellKind, TextCell};
 use solidcraft_image_orientation::{Header, header, shown};
 
 use super::by_id::Record;
@@ -178,6 +178,41 @@ impl Drawing {
     /// `file` in place of its text; with none, its text again. Answers the sheets it set, each once,
     /// and the file's id. Every sheet is checked before any changes, so a refusal changes nothing.
     pub fn set_logo(&mut self, sheets: Option<&[u64]>, cell: &str, file: Option<ImageFile>) -> Result<(Vec<u64>, Option<u64>)> {
+        let chosen = self.sheets_with_text_cell(sheets, cell)?;
+        let shown = file.map(|file| self.keep_file(file));
+        self.edit_text_cells(&chosen, cell, |text| {
+            text.image = shown;
+            text.qr_code &= shown.is_none();
+        });
+        Ok((chosen, shown))
+    }
+
+    /// Text cell `cell` of the title blocks of `sheets`, or of every sheet whose block has it, shows
+    /// its text as a QR code too, or its text alone again (#25100). A code takes a logo's place. Answers
+    /// the sheets it set, each once; a refusal changes nothing.
+    pub fn set_qr_code(&mut self, sheets: Option<&[u64]>, cell: &str, on: bool) -> Result<Vec<u64>> {
+        let chosen = self.sheets_with_text_cell(sheets, cell)?;
+        self.edit_text_cells(&chosen, cell, |text| {
+            text.qr_code = on;
+            text.image = text.image.filter(|_| !on);
+        });
+        Ok(chosen)
+    }
+
+    /// Edits text cell `cell` of the title blocks of `chosen`, and takes out the files no cell shows now.
+    fn edit_text_cells(&mut self, chosen: &[u64], cell: &str, edit: impl Fn(&mut TextCell)) {
+        for sheet in self.sheets.iter_mut().filter(|sheet| chosen.contains(&sheet.id)) {
+            let found = Arc::make_mut(sheet).title_block.as_mut().and_then(|block| block.cells.iter_mut().find(|c| c.name == cell));
+            if let Some(CellKind::Text(text)) = found.map(|c| &mut c.kind) {
+                edit(text);
+            }
+        }
+        self.drop_unused_images();
+    }
+
+    /// `sheets`, each once, or every sheet whose title block has a cell named `cell`: each has it, and it
+    /// is a text cell.
+    fn sheets_with_text_cell(&self, sheets: Option<&[u64]>, cell: &str) -> Result<Vec<u64>> {
         /// The cell named `cell` of `sheet`'s title block.
         fn named<'a>(sheet: &'a super::Sheet, cell: &str) -> Option<&'a Cell> {
             sheet.title_block.as_ref().and_then(|block| block.cells.iter().find(|c| c.name == cell))
@@ -203,15 +238,7 @@ impl Drawing {
                 None => return Err(DocError::Invalid(format!("sheet {} has no title block cell named `{cell}`", ids::encode(*id)))),
             }
         }
-        let shown = file.map(|file| self.keep_file(file));
-        for sheet in self.sheets.iter_mut().filter(|sheet| chosen.contains(&sheet.id)) {
-            let found = Arc::make_mut(sheet).title_block.as_mut().and_then(|block| block.cells.iter_mut().find(|c| c.name == cell));
-            if let Some(CellKind::Text(text)) = found.map(|c| &mut c.kind) {
-                text.image = shown;
-            }
-        }
-        self.drop_unused_images();
-        Ok((chosen, shown))
+        Ok(chosen)
     }
 
     /// Takes out each image file nothing uses now.

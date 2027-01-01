@@ -61,3 +61,34 @@ pub struct LogoResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// What `drawing.title_block.qr_code` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct QrCodeParams {
+    /// A text cell's name in a sheet's title block.
+    pub cell: String,
+    /// Whether the cell shows its text as a QR code too. A code takes a logo's place.
+    pub on: bool,
+    /// The sheets, by id or name: every sheet whose block has the cell when not given.
+    #[serde(default)]
+    pub sheets: Option<Vec<String>>,
+}
+
+/// What `drawing.title_block.qr_code` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct QrCodeResult {
+    /// The sheets it set.
+    pub sheets: Vec<String>,
+    /// The side of the code's squares in millimetres, when they are under 0.33 mm: too small to print
+    /// and scan well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small_qr_code_mm: Option<f64>,
+    /// Why the cell shows its text without a code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_qr_code: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
