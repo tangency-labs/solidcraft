@@ -835,8 +835,8 @@ outside corners before it, so the wall keeps its thickness there.
 
 **When Parting Draft refuses**, the dialog lists the refused faces by reason, with advice under each
 reason. A feature with several refused faces gets one line, such as "OilHoles · 10 faces": click it
-to show or hide its faces. Point at a line to highlight its faces on the part. The list in **Draft**
-reads the same way.
+to show or hide its faces. Point at a line to highlight its faces on the part. When **Draft** can name
+the face it can't draft, it shows it the same way.
 
 Where leaving a face undrafted can help, as with undercuts and holes that may need a core, click the
 face in the list to add it to **Keep undrafted**, or click the **+** beside the reason to add all its
