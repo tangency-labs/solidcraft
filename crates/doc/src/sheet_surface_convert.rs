@@ -9333,7 +9333,9 @@ mod settled_again_tests {
                 let held = settled(&mut sheet, &places, gap);
                 // The rip's plane's own setback, as `settle` works it out.
                 let (bent, rips) = in_space(&sheet, &places);
-                let (Some(b), Some(m)) = (bent.first(), rips.first().and_then(|r| r.2.first().copied().flatten())) else { panic!("no bend or rip") };
+                let (Some(b), Some(m)) = (bent.first(), rips.first().and_then(|r| r.planes.first().copied().flatten())) else {
+                    panic!("no bend or rip")
+                };
                 let [start, end] = b.ends;
                 let into = (start - end).normalized().unwrap_or_else(|| panic!("no edge"));
                 let most = bend_cut(end, into, m, b.normals, b.toward, b.radius, sheet.thickness, gap).unwrap_or_else(|| panic!("no cut"));
