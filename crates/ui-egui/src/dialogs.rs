@@ -12419,8 +12419,15 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         }
         None => {}
     }
-    if let Some(&(saved, id)) = app.session.section_sources.get(&plane.id)
-        && let Some(p) = app.session.saved_section_plane(saved, id)
+    as_on_show(app, d, plane.id);
+    open_shown_box(app, d);
+}
+
+/// The dialog's plane, opened from plane `id` of the section on show: what that one follows, and its
+/// thickness if it is a slice.
+fn as_on_show(app: &SolveApp, d: &mut Dialog, id: u64) {
+    if let Some(&(saved, plane)) = app.session.section_sources.get(&id)
+        && let Some(p) = app.session.saved_section_plane(saved, plane)
         && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
         section::follow::restore(&app.session, d, saved, p);
@@ -12428,10 +12435,9 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         section::follow::detach(d);
     }
     // A slice opens as one, with its thickness.
-    if let Some(&t) = app.session.section_slices.get(&plane.id) {
+    if let Some(&t) = app.session.section_slices.get(&id) {
         set_section_slice(d, &app.session.doc, t);
     }
-    open_shown_box(app, d);
 }
 
 /// Three slices square to each other open as the box they leave, saved again under the name the
@@ -12620,12 +12626,13 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
 /// plane through the origin, as the Section status shows it, and no plane picked.
 /// Keep the draft in sync when the section list shows a saved cut.
-pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
+pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog, name: &str) {
     let planes = app.session.section.iter().chain(&app.session.section_hidden);
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
-    let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
-    section_from_geometry(&app.session, d, *plane, app.session.section_hatch, edit);
+    section_from_geometry(&app.session, d, *plane, app.session.section_hatch, Some(plane.id));
+    as_on_show(app, d, plane.id);
     open_shown_box(app, d);
+    section::picked_saved(&app.session, d, name);
 }
 
 fn section_from_geometry(s: &Session, d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -14756,10 +14763,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["flip"] = json!(false);
             }
             let edit = section::edited(s, d, *edit);
-            match edit {
-                Some(id) => p["replace"] = json!(id),
-                None => p["add"] = json!(true),
-            }
             // A saved section of several planes keeps the others.
             let over = match edit {
                 Some(id) => saved_plane_of(app, &name, id),
@@ -14767,6 +14770,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             if let Some(over) = over {
                 p["save_plane"] = json!(over);
+            }
+            match edit {
+                // None of the saved section's planes: another cut took its place on show.
+                _ if over.is_none() && section::would_drop_planes(s, d, edit) => {
+                    p["add"] = json!(true);
+                    p["save"] = json!(next_section_name(s));
+                }
+                Some(id) => p["replace"] = json!(id),
+                None => p["add"] = json!(true),
             }
             ("inspect.section", p)
         }

@@ -3208,20 +3208,26 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         let deleted = cmd == "inspect.section.delete";
         // A section of an older design has no id to find it by under its new name.
         let no_id = d.extra.get("saved_id").and_then(Value::as_u64) == Some(0);
-        let opened = d.extra.get("saved").filter(|name| no_id && cmd == "inspect.section.rename" && params.get("section") == Some(*name));
-        let renamed = opened.and_then(|_| params.get("name")).and_then(Value::as_str).map(|name| name.trim().to_string());
+        let opened = no_id
+            && cmd == "inspect.section.rename"
+            && crate::dialogs::section::saved_now(&app.session, d)
+                .is_some_and(|x| params.get("section").and_then(Value::as_str) == Some(x.name.as_str()));
+        let renamed = params.get("name").filter(|_| opened).and_then(Value::as_str).map(|name| name.trim().to_string());
+        let picked = params.get("section").filter(|_| cmd == "inspect.section.show").and_then(Value::as_str).map(str::to_string);
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
                 if cmd == "inspect.section.show" {
                     // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
+                    if let Some(name) = &picked {
+                        crate::dialogs::load_shown_section(app, d, name);
+                    }
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
                 }
                 if let Some(name) = renamed {
-                    crate::dialogs::section::open_saved(&app.session, d, &name);
+                    crate::dialogs::section::renamed_without_id(&app.session, d, &name);
                 }
                 if deleted {
                     crate::dialogs::section::saved_deleted(&app.session, d);
