@@ -17,7 +17,7 @@ use crate::body::Body;
 /// Most edges weighed, each against every other. With more, the loop is left to the nearest bodies.
 const MAX_EDGES: usize = 500;
 
-/// Most choices of the picks' bodies that close no loop before the search is given up.
+/// Most choices of the picks' bodies that close no loop before a search is given up.
 const MAX_DEAD_ENDS: usize = 200;
 
 /// An edge a pick may be on.
@@ -146,6 +146,7 @@ pub fn patched_bodies(bodies: &[&Body], at: &[Vec3]) -> Vec<usize> {
 /// An edge stays in question while edges of other picks go on from both its ends, or while it is
 /// closed in itself. Where a pick is left with edges of several bodies, the first body's is tried
 /// first, then those of bodies another pick is on alone, then the others, each in the bodies' order.
+/// The bodies are chosen one at a time for all the picks, and then, if that finds none, pick by pick.
 pub(super) fn closing_patch_parts(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
     if bodies.len() < 2 || at.len() > MAX_EDGES {
         return None;
@@ -215,33 +216,48 @@ pub(super) fn closing_patch_parts(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<u
         }
         on
     };
-    // The choices still to be looked at, the next one last.
-    let mut open = vec![vec![true; edges.len()]];
-    let mut dead_ends = 0;
-    while dead_ends < MAX_DEAD_ENDS {
-        let Some(kept) = closing(open.pop()?) else {
-            dead_ends += 1;
-            continue;
-        };
-        let on = on_each(&kept);
-        let several = || on.iter().enumerate().filter(|(_, bodies)| bodies.len() > 1);
-        let Some((pick, bodies_there)) = several().find(|(_, bodies)| bodies.first() == Some(&0)).or_else(|| several().next()) else {
-            let mut parts = on.concat();
-            parts.sort_unstable();
-            parts.dedup();
-            if closes(&edges, &kept, at.len(), &parts) {
-                return Some(parts);
+    let search = |body_by_body: bool| -> Option<Vec<usize>> {
+        // The choices still to be looked at, the next one last.
+        let mut open = vec![vec![true; edges.len()]];
+        let mut dead_ends = 0;
+        while dead_ends < MAX_DEAD_ENDS {
+            let Some(kept) = closing(open.pop()?) else {
+                dead_ends += 1;
+                continue;
+            };
+            let on = on_each(&kept);
+            let several = || on.iter().enumerate().filter(|(_, bodies)| bodies.len() > 1);
+            let Some((pick, bodies_there)) = several().find(|(_, bodies)| bodies.first() == Some(&0)).or_else(|| several().next()) else {
+                let mut parts = on.concat();
+                parts.sort_unstable();
+                parts.dedup();
+                if closes(&edges, &kept, at.len(), &parts) {
+                    return Some(parts);
+                }
+                dead_ends += 1;
+                continue;
+            };
+            let likely = |body: &usize| *body == 0 || on.iter().any(|others| others[..] == [*body]);
+            let (first, then): (Vec<usize>, Vec<usize>) = bodies_there.iter().copied().partition(likely);
+            let mut in_turn = first.into_iter().chain(then);
+            let those = |stays: &dyn Fn(&Edge) -> bool| -> Vec<bool> { edges.iter().zip(&kept).map(|(e, kept)| *kept && stays(e)).collect() };
+            if body_by_body {
+                // Each pick the body has an edge left at is on it, or none is.
+                let body = in_turn.next()?;
+                let is_at = |pick: usize| on.get(pick).is_some_and(|bodies| bodies.contains(&body));
+                open.push(those(&|e: &Edge| e.body != body));
+                open.push(those(&|e: &Edge| e.body == body || !is_at(e.pick)));
+            } else {
+                open.extend(in_turn.rev().map(|body| those(&|e: &Edge| e.pick != pick || e.body == body)));
             }
-            dead_ends += 1;
-            continue;
-        };
-        let likely = |body: &usize| *body == 0 || on.iter().any(|others| others[..] == [*body]);
-        let (first, then): (Vec<usize>, Vec<usize>) = bodies_there.iter().copied().partition(likely);
-        for body in first.into_iter().chain(then).rev() {
-            open.push(edges.iter().zip(&kept).map(|(e, kept)| *kept && (e.pick != pick || e.body == body)).collect());
         }
-    }
-    None
+        None
+    };
+    // A body splits the walls it ends on whichever pick it is sewn in for. Pick by pick, one bent
+    // round many corners is sewn in again for every choice of the picks along it, twice as many
+    // with each corner. Body by body, one that is a wall of the loop and lies on part of the next
+    // wall takes the pick there too, and may end where only that wall's own edge goes on.
+    search(true).or_else(|| search(false))
 }
 
 #[cfg(test)]
@@ -285,6 +301,12 @@ mod tests {
     /// A surface 9 high that stands on the last wall's top edge from y = 6 to y = 21.
     fn flap() -> Body {
         wall([0.0, 6.0], [0.0, 21.0], [17.0, 26.0])
+    }
+
+    /// A surface 9 high that stands on the walls' top edges along `points`.
+    fn bent(points: &[[f64; 2]]) -> Body {
+        let side = |w: &[[f64; 2]]| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) };
+        extrude_sheet(&Plane::XY, &[points.windows(2).map(side).collect()], 17.0, 26.0).unwrap()
     }
 
     fn patches(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Vec<(Body, PatchReport)>> {
@@ -364,10 +386,6 @@ mod tests {
     fn a_loop_closes_along_the_walls_and_not_a_surface_bent_round_a_corner() {
         let ([a, b, c, d], tops) = box_walls();
         let stitched = stitch(&[&a, &b, &c, &d], 0.0).unwrap();
-        let bent = |points: &[[f64; 2]]| {
-            let side = |w: &[[f64; 2]]| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) };
-            extrude_sheet(&Plane::XY, &[points.windows(2).map(side).collect()], 17.0, 26.0).unwrap()
-        };
         let round_one = bent(&[[44.0, 0.0], [0.0, 0.0], [0.0, 21.0]]);
         let round_two = bent(&[[36.0, 28.0], [0.0, 28.0], [0.0, 0.0], [16.0, 0.0]]);
         for (what, standing) in [("one corner", &round_one), ("two corners", &round_two)] {
@@ -392,6 +410,55 @@ mod tests {
             assert!((area - 1232.0).abs() < 1e-9, "both pieces: {area}");
             let e = patches(&bodies, &tops, &PatchSpec::default()).map(|made| made.len()).unwrap_err();
             assert!(e.to_string().contains("the edges do not form a closed loop"), "{e}");
+        }
+    }
+
+    /// A surface bent round nine of a loop's ten corners is as near as the wall at every pick, and
+    /// ends partway along a wall. The loop is filled on the walls, each its own body or stitched to
+    /// one, with one such surface or two and whichever body comes first. Four steps, 10 wide each:
+    /// 400 + 300 + 200 + 100 = 1000 mm² (#46229).
+    #[test]
+    fn a_loop_closes_along_the_walls_and_not_surfaces_bent_round_many_corners() {
+        let treads = [[40.0, 0.0], [40.0, 10.0], [30.0, 10.0], [30.0, 20.0], [20.0, 20.0], [20.0, 30.0], [10.0, 30.0], [10.0, 40.0]];
+        let corners = [&[[0.0, 0.0]][..], &treads, &[[0.0, 40.0]]].concat();
+        let sides: Vec<[[f64; 2]; 2]> = (0..10).map(|k| [corners[k], corners[(k + 1) % 10]]).collect();
+        let walls: Vec<Body> = sides.iter().map(|[from, to]| wall(*from, *to, [0.0, 17.0])).collect();
+        let tops: Vec<Vec3> = sides.iter().map(|[a, b]| Vec3::new(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 17.0)).collect();
+        let walls: Vec<&Body> = walls.iter().collect();
+        let stitched = stitch(&walls, 0.0).unwrap();
+        // One starts at the first corner and the other partway along the first wall; both end partway along the last.
+        let from_the_corner = bent(&[&corners[..], &[[0.0, 12.0]]].concat());
+        let past_the_corner = bent(&[&[[5.0, 0.0]][..], &corners[1..], &[[0.0, 8.0]]].concat());
+        let (one, two) = ([&from_the_corner], [&from_the_corner, &past_the_corner]);
+        for standing in [&one[..], &two[..]] {
+            for walls in [&walls[..], &[&stitched]] {
+                for (k, bodies) in each_first(&[standing, walls].concat()).iter().enumerate() {
+                    let what = format!("{} surfaces on {} bodies, body {k} first", standing.len(), walls.len());
+                    let area = filled(&what, bodies, &tops, &PatchSpec::default());
+                    assert!((area - 1000.0).abs() < 1e-9, "{what}: {area}");
+                    let is_standing = |k: &usize| standing.iter().any(|s| std::ptr::eq(bodies[*k], *s));
+                    let on = patched_bodies(bodies, &tops);
+                    assert!(on.len() == walls.len() && !on.iter().any(is_standing), "{what}: {on:?}");
+                }
+            }
+        }
+    }
+
+    /// A bent surface that is a wall of the loop ends partway along the next wall, and both pieces
+    /// of that one are picked. Where it ends, another starts, bent round the next corner, which no
+    /// loop closes with. The loop is filled without that one, whichever body comes first: 1232 mm².
+    #[test]
+    fn a_wall_is_picked_on_both_pieces_where_two_bent_surfaces_meet_on_it() {
+        let ([_, b, c, d], tops) = box_walls();
+        let in_a_walls_place = bent(&[[44.0, 0.0], [0.0, 0.0], [0.0, 21.0]]);
+        let from_its_end = bent(&[[0.0, 21.0], [0.0, 28.0], [10.0, 28.0]]);
+        let both = [&tops[..], &[Vec3::new(0.0, 25.0, 17.0)]].concat();
+        let bodies = [&in_a_walls_place, &from_its_end, &b, &c, &d];
+        // Chosen for every pick it is near, the first surface ends where only the second goes on.
+        assert_eq!(closing_patch_parts(&bodies, &both), Some(vec![0, 2, 3, 4]));
+        for (k, bodies) in each_first(&bodies).iter().enumerate() {
+            let area = filled(&format!("body {k} first"), bodies, &both, &PatchSpec::default());
+            assert!((area - 1232.0).abs() < 1e-9, "body {k} first: {area}");
         }
     }
 
