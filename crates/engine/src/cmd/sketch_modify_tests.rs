@@ -8075,7 +8075,8 @@ fn an_offset_side_takes_a_constraint_only_it_can_meet() {
     run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
     let sk = sketch(&s);
     let fixed = Vec2::new(0.0, 2.0);
-    let corner = sk.points.iter().filter(|q| q.pos.dist(fixed) > 1e-6).min_by(|a, b| a.pos.dist(fixed).total_cmp(&b.pos.dist(fixed))).unwrap().id.clone();
+    let corner =
+        sk.points.iter().filter(|q| q.pos.dist(fixed) > 1e-6).min_by(|a, b| a.pos.dist(fixed).total_cmp(&b.pos.dist(fixed))).unwrap().id.clone();
     run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": "x"}));
     let sk = sketch(&s);
     assert!(sk.point(sk.point_index(&corner).unwrap()).unwrap().y.abs() < 1e-6, "the offset's corner is on the axis");
