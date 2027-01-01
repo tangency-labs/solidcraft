@@ -24,6 +24,17 @@ fn piece_names_parse_into_stem_and_bounding_faces() {
     assert_eq!(strip_piece("#[]"), "#[]");
 }
 
+/// The pieces a Split Face or a Fold makes had names told by the rims around them, and are told by
+/// their side of the cut now: those rims are no earlier name of a converted sheet's rim (#42684).
+#[test]
+fn a_cut_pieces_neighbours_are_no_rim_by_the_bend() {
+    let piece = "F2:top#[F3:end0:F1:-y]";
+    assert!(names_rim_by_bend(piece, "F2:top#[F3:side(F1:+x|F1:-y)]"));
+    assert!(!names_rim_by_bend(piece, "F2:top:split:1"));
+    assert!(!names_rim_by_bend(piece, "F2:top:fold:3"));
+    assert!(names_rim_by_bend("F3:far:F1:-y", "F3:side(F1:+z|F1:-y)"));
+}
+
 fn named(names: &[&str]) -> Vec<Named> {
     names.iter().map(|n| Named { name: n.to_string(), verified: true, ..Named::default() }).collect()
 }
@@ -77,6 +88,20 @@ fn a_pattern_copys_piece_names_match_as_the_originals_do() {
     assert_eq!(matches(&names, 4, stored), None, "the original");
     assert_eq!(matches(&names, 0, "top@F9.1"), Some(Match::Piece), "a piece of the copy's face");
     assert_eq!(matches(&names, 0, "top#[left,slot:a]@F9.1"), Some(Match::Exact));
+    // A copy's face split after it was copied has its instance before the qualifier (#41120).
+    let split = qualify(named(&["top@F9.1#[left]", "top@F9.1#[right]", "top@F9.2#[left]", "top#[left]"]), &[]);
+    for (name, found) in [("top@F9.1", [true, true, false, false]), ("top@F9.2", [false, false, true, false]), ("top", [false, false, false, true])] {
+        for (face, found) in found.into_iter().enumerate() {
+            assert_eq!(matches(&split, face, name), found.then_some(Match::Piece), "{name}, face {face}");
+        }
+        // The index saved colors are looked up in finds the same pieces, joined or not.
+        let expected: Vec<usize> = (0..found.len()).filter(|face| found[*face]).collect();
+        let lookup = crate::name_lookup::FaceNameLookup::new(&split);
+        assert_eq!(lookup.look_faces(name, found.len()), expected, "{name}");
+        assert_eq!(lookup.matching_faces(name, found.len()), expected, "{name}");
+    }
+    let whole = qualify(named(&["top@F9.1", "top@F9.2", "top"]), &[]);
+    assert_eq!([0, 1, 2].map(|face| matches(&whole, face, "top@F9.1#[left]")), [Some(Match::Stem), None, None]);
     // Copies of copies carry one instance after another.
     let names = qualify(named(&["top#[left]@F9.1@F12.2", "top#[left]@F9.1@F12.1"]), &[]);
     assert_eq!(matches(&names, 0, "top#[slot:c]@F9.1@F12.2"), Some(Match::Stem));
@@ -184,6 +209,40 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
 }
 
+/// A blend saved before a side of its edge was in pieces is found as the one blend beside a piece of
+/// that side, whichever side it is and however deep it is in the name (#45384). A name that fits a blend
+/// on each piece finds both, so its caller takes neither.
+#[test]
+fn a_blend_is_found_once_either_side_of_its_edge_is_in_pieces() {
+    let saved = "F5:blend(F2:+x#[F6:-y]|F2:+z)";
+    let faces = [
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:+y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:-z#[F7:-y])",
+        "F8:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1#[F2:-x]",
+        "F5:blend(F2:-y#[F7:-y]|F2:+z#[F6:-y])",
+        "F9:blend(F5:blend(F2:-y#[F7:-y]|F2:+z)|F2:-x)",
+        "F5:blend(F2:+y#[F6:-x]|F2:-x)",
+        "F5:blend(F2:+y#[F6:+x]|F2:-x)",
+    ];
+    let names = qualify(named(&faces), &[]);
+    let found = |saved: &str| crate::split_since::blends(&names, &crate::persistent_name::FaceName::parse(saved).unwrap());
+    // Not beside another piece of the first side, nor of another edge or feature, nor on a copy.
+    assert_eq!(found(saved), [0], "the second side is in pieces since");
+    assert_eq!(found("F5:blend(F2:+x#[F6:-y]|F2:+z)@F9.1"), [4, 5], "on the copy alone");
+    assert_eq!(found("F5:blend(F2:-y|F2:+z#[F6:-y])"), [6], "the first side is");
+    assert_eq!(found("F5:blend:F2:-y|F2:+z#[F6:-y]"), Vec::<usize>::new(), "the older form's qualifier is the blend's own");
+    assert_eq!(found("F9:blend(F5:blend(F2:-y|F2:+z)|F2:-x)"), [7], "a side of the blend it stands beside is");
+    assert_eq!(found("F5:blend(F2:+y|F2:-x)"), [8, 9], "a blend on each piece");
+    for other in ["F2:+x", "F5:blend(F2:+x#[F6:-x]|F2:+z)", "F5:blend(F2:+z|F2:+x#[F6:-y])", "F5:blend:0", "?"] {
+        assert_eq!(found(other), Vec::<usize>::new(), "{other}");
+    }
+    // The comparison every body is asked with first still says no: a copy with the very face is found.
+    assert_eq!(matches(&names, 0, saved), None);
+}
+
 /// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
 /// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
 /// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A
@@ -289,6 +348,25 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     let other = "F5:blend(F2:side:l1|F2:side:l2)";
     let m = merged(named(&[other, a]), 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
+/// A round keeps the names it had before its wall was laid out anew (#26530) when it is joined with
+/// its twin, as it keeps its own; where both took part of the place of one round, the joined one is
+/// still a part. A face joined that is no twin leaves its earlier names behind.
+#[test]
+fn two_rounds_made_one_face_keep_the_earlier_names_of_both() {
+    let (a, b, wall) = ("F3:blend(F2:side:s4|F2:top)", "F3:blend(F2:side:s5|F2:top)", "F8:side:s7");
+    let (was_a, was_b, shared) = ("F3:blend(F2:side:s1|F2:top)", "F3:blend(F2:side:s2|F2:top)", "F3:blend(F2:side:s3|F2:top)");
+    let mut faces = named(&[b, a, wall]);
+    faces[0].earlier = [(was_b.to_string(), true), (shared.to_string(), false)].into();
+    faces[1].earlier = [(was_a.to_string(), true), (shared.to_string(), false)].into();
+    faces[2].earlier = [("F8:side:s6".to_string(), true)].into();
+    let names = qualify(vec![merged(faces, 9).unwrap()], &[]);
+    assert_eq!(names.faces[0], a);
+    for (saved, level) in [(b, Match::Exact), (was_a, Match::Exact), (was_b, Match::Exact), (shared, Match::Piece), (wall, Match::Alias)] {
+        assert_eq!(matches(&names, 0, saved), Some(level), "{saved}");
+    }
+    assert_eq!(matches(&names, 0, "F8:side:s6"), None);
 }
 
 /// Two rounds joined into one face, named after the first and answering to the second.
@@ -935,7 +1013,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {
@@ -1150,7 +1228,7 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         "counters": {"c": 1, "k": 1},
     });
     let xy = json!({"type": "origin", "name": "XY"});
-    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+    let doc = json!({"format": "solidcraft/107", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
         {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
         {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
         {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],

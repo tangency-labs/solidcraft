@@ -530,6 +530,30 @@ fn trimmed_crossing_sheets_keep_their_halves_cut_back_to_the_fillet() {
     }
 }
 
+/// The quarter cylinder meets each plane tangentially. With certification off the
+/// fillet still measures both rails, but those stations say nothing between them.
+#[test]
+fn a_sheet_fillet_measures_both_rails_even_when_their_proof_is_off() {
+    use solidcore_ops::continuity::G1AllAlong;
+    use solidcore_ops::session::certifying;
+
+    let (a, b) = cross();
+    let how = crossing(SIDES[0], Section::Radius(5.0), true);
+    for prove in [false, true] {
+        let f = certifying(prove, || fillet_crossing(&a, &b, &how)).unwrap();
+        assert_eq!(f.seams.len(), 2);
+        for seam in &f.seams {
+            assert_eq!(seam.stations.len(), how.fillet.stations);
+            holds(seam, 1);
+            if prove {
+                assert_eq!(seam.g1_all_along, G1AllAlong::Tangent);
+            } else {
+                assert!(matches!(seam.g1_all_along, G1AllAlong::NotDecided(_)));
+            }
+        }
+    }
+}
+
 /// The curvature-continuous fillet between crossing sheets: G2 at both seams.
 #[test]
 fn a_g2_fillet_between_crossing_sheets_is_curvature_continuous() {

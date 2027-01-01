@@ -3,6 +3,7 @@
 use solidcore::eval::{CurveEval, EvalError};
 use solidcore_convert::record_vec3;
 use solidcore_record::{brep::Curve, Vec3};
+use std::cmp::Ordering;
 
 use crate::{Error, Result};
 
@@ -100,6 +101,33 @@ impl ExactCurve {
         )
     }
 
+    /// The point of the curve over `range` that lies farthest along `direction`, where the curve
+    /// turns back along it ([`solidcore::query::curve_folds::farthest_turn`]). `None` for a straight
+    /// curve, where the curve is only cut off at its farthest point, where it runs square to the
+    /// direction all along, and where its turns are not known.
+    #[must_use]
+    pub fn farthest_turn(&self, range: [f64; 2], direction: Vec3) -> Option<Vec3> {
+        solidcore::query::curve_folds::farthest_turn(
+            &self.0,
+            range,
+            solidcore_convert::vec3(direction),
+        )
+        .map(record_vec3)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both
+    /// ([`solidcore::query::curve_folds::turn_side`]). `None` when that is not known.
+    #[must_use]
+    pub fn turn_side(&self, range: [f64; 2], way: Vec3, picked: Vec3) -> Option<Ordering> {
+        solidcore::query::curve_folds::turn_side(
+            &self.0,
+            range,
+            solidcore_convert::vec3(way),
+            solidcore_convert::vec3(picked),
+        )
+    }
+
     /// The point, unit tangent and curvature vector at `t` ([`CurveEval::jet`]).
     pub fn jet(&self, t: f64) -> Option<CurveJet> {
         self.jet_from(t, false)
@@ -124,5 +152,54 @@ impl ExactCurve {
         self.0
             .derivatives(t, order, below)
             .map(|d| d.into_iter().map(record_vec3).collect())
+    }
+}
+
+/// Certifies that a spline or rational spline curve of the record lies on the sphere of `centre`
+/// and `radius`, as [`crate::eval_surface::on_sphere`] does a surface, with the same tolerance and
+/// answer: solidcore's [`solidcore::eval::sphere::curve_on_sphere`].
+///
+/// # Errors
+///
+/// Those of the kernel's certificate, which say what is off the sphere and by how much; a record
+/// the kernel cannot read is [`EvalError::Invalid`].
+pub fn on_sphere(
+    curve: &Curve,
+    centre: [f64; 3],
+    radius: f64,
+) -> std::result::Result<f64, EvalError> {
+    use solidcore::eval::sphere::{curve_on_sphere, ON_SPHERE_REL_TOL};
+    let curve = solidcore_convert::curve(curve).map_err(|e| EvalError::Invalid(e.0.to_string()))?;
+    curve_on_sphere(&curve, centre, radius, ON_SPHERE_REL_TOL).map(|()| ON_SPHERE_REL_TOL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_circle_is_on_the_spheres_through_it() {
+        // A quarter of the circle of radius 3 about (0, 0, 4), square to z: on the sphere of
+        // radius 5 about the origin, and on the one of radius 3 about its own centre.
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [3.0, 0.0, 4.0, 1.0],
+                [3.0 * half, 3.0 * half, 4.0 * half, half],
+                [0.0, 3.0, 4.0, 1.0],
+            ],
+        };
+        for (centre, radius) in [([0.0; 3], 5.0), ([0.0, 0.0, 4.0], 3.0)] {
+            let tolerance = on_sphere(&quarter, centre, radius).unwrap();
+            assert!(tolerance > 0.0 && tolerance <= 1e-11, "{tolerance}");
+            assert!(on_sphere(&quarter, centre, radius + 1e-6).is_err());
+        }
+        // Its chord has both ends on the sphere and nothing between them.
+        let chord = Curve::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[3.0, 0.0, 4.0], [0.0, 3.0, 4.0]],
+        };
+        assert!(on_sphere(&chord, [0.0; 3], 5.0).is_err());
     }
 }

@@ -75,3 +75,17 @@ fn a_prism_0_72_0_turned_about_a_leaning_axis_still_builds() {
     run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "7"}}));
     assert!(rel(volume(&mut s), 1061.199341) < 1e-6, "{}", volume(&mut s));
 }
+
+/// #40044: `crooked-path-wide-profile-0.76.0.sc`, saved by SolidCraft 0.76.0, is a profile far
+/// wider than the bends of its path (`S`). 0.76.0 built it with material missing and no message;
+/// the sweep is refused now. The design still opens with the body as it was saved, and says why
+/// the sweep no longer builds.
+#[test]
+fn a_crooked_sweep_0_76_0_saved_short_stays_as_saved_when_opened() {
+    let mut s = opened("crooked-path-wide-profile-0.76.0.sc");
+    let saved = 1009.7795655398246;
+    assert!(rel(volume_of(&mut s, "S").unwrap(), saved) < 1e-9, "shown as 0.76.0 saved it: {:?}", volume_of(&mut s, "S"));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("S came out differently") && said.contains("too wide for the path at its corner"), "{said}");
+    assert!(rel(volume_of(&mut s, "S").unwrap(), saved) < 1e-9, "kept as saved: {:?}", volume_of(&mut s, "S"));
+}

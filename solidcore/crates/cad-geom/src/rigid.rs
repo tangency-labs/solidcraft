@@ -280,6 +280,32 @@ impl Rigid3 {
         })
     }
 
+    /// The motion a matrix is, given by its columns (the images of the axes, then the shift). `None`
+    /// where it is none: `x` and `y` as for [`Rigid3::frame`], and `z` within `tol` of `x × y`, which
+    /// a mirror's is not.
+    #[must_use]
+    pub fn from_columns(m: &[[f64; 4]; 4], tol: f64) -> Option<Rigid3> {
+        let [x, y, z, shift] = m.map(|[x, y, z, _]| Vec3::new(x, y, z));
+        Rigid3::frame(shift, x, y).filter(|f| f.z.dist(z) <= tol)
+    }
+
+    /// The frame at `origin` that runs along `way` on a surface facing `out`, a unit vector square
+    /// to `way`: its axes are `way` made unit length, `out` × `way` and `out`. `None` when `way`
+    /// has no length or is not square to `out` (see [`Rigid3::frame`]).
+    #[must_use]
+    pub fn on_surface(origin: Vec3, way: Vec3, out: Vec3) -> Option<Rigid3> {
+        let way = way.normalized()?;
+        Rigid3::frame(origin, way, out.cross(way))
+    }
+
+    /// How far, at most, this motion puts a point within `reach` of the origin from where `other`
+    /// puts it.
+    #[must_use]
+    pub fn farthest_off(&self, other: &Rigid3, reach: f64) -> f64 {
+        let turned = self.x.dist(other.x) + self.y.dist(other.y) + self.z.dist(other.z);
+        self.shift.dist(other.shift) + reach * turned
+    }
+
     /// The frame of an axis placement as STEP has it (ISO 10303-42, `axis2_placement_3d`), at
     /// `origin`: its z along `axis`, +Z when none is given, and its x the part of `ref_direction`
     /// square to z. With no `ref_direction`, x is the part of +X, or of +Y where z is along X

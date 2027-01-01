@@ -58,10 +58,16 @@ pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
 /// says.
 pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
-    imp::blend(body, "fillet", Kind::Round(turn), edges, radii)
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, radii, false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
@@ -183,6 +189,12 @@ pub(crate) fn fillet_measured_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 /// ([`crate::fillet_hold_line`]).
 pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[Vec3], on: Vec3) -> Result<Vec<[f64; 3]>> {
     imp::hold_line_radii(body, edges, start, hold, on)
+}
+
+/// Each of `chains`, the edges of one tangent chain, rounded with the radius `spline` (checked by
+/// the caller) along it, all in one blend ([`crate::fillet_variable_spline_chains`]).
+pub(crate) fn fillet_variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chains(body, chains, start, spline)
 }
 
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
@@ -475,6 +487,11 @@ mod imp {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
+        if let (Kind::Round(_), [radius, rest @ ..]) = (kind, sizes)
+            && rest.iter().all(|r| r == radius)
+        {
+            crate::blend::check_opposite_rounds(body, &picked.edges, *radius)?;
+        }
         let sizes_of = |group: &[usize]| -> Vec<f64> { group.iter().filter_map(|&i| sizes.get(i).copied()).collect() };
         let closing = crate::blend::closing_groups(body, &picked.edges)?;
         let turns = in_turns(body, &picked, closing, |b, group, at| blend_dropping(b, what, kind, at, &sizes_of(group), square_walls))?;
@@ -960,6 +977,27 @@ mod imp {
         })
     }
 
+    pub(super) fn variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+        body.require_brep("fillet")?;
+        let (mut edges, mut counts, mut points) = (Vec::new(), Vec::with_capacity(chains.len()), Vec::with_capacity(chains.len()));
+        for chain in chains {
+            let picked = resolve(body, chain)?;
+            counts.push(picked.edges.len());
+            edges.extend(picked.edges);
+            points.push(picked.points);
+        }
+        let tol = pick_tolerance(body);
+        run(body, "variable fillet", &edges, |b, edge_ids| match edge_ids {
+            // one index per edge, in the chains' order
+            Some(edge_ids) => {
+                let mut ids = edge_ids.iter().copied();
+                let chains: Vec<Vec<usize>> = counts.iter().map(|&n| ids.by_ref().take(n).collect()).collect();
+                b.fillet_variable_chains_edges(&chains, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii)
+            }
+            None => b.fillet_variable_chains(&points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        })
+    }
+
     /// Maps `edges` (in `body`'s record edge order) into SMLib's edge order for `op` when
     /// `order` is known; `None` falls back to midpoint spatial picking.
     pub(super) fn smlib_edges_for_blend(edges: &[usize], order: Option<&solidcraft_smlib::history::Order>) -> Option<Vec<usize>> {
@@ -1119,6 +1157,20 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // The same refusal, where the kernel names the corner no patch builds and the cause: the
+                // same first words, which the Fillet dialog and the search for a smaller radius read.
+                SmError::Refused(solidcore_ops::Error::SetbackUncertified { at, why, .. }) => {
+                    let corner = at.map(|[x, y, z]| format!("the corner at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_else(|| "a corner".into());
+                    let reach = match why {
+                        solidcore_ops::UncertifiedWhy::RailsReach { reach } => format!(" to {} mm", crate::blend::trimmed_mm(reach)),
+                        _ => String::new(),
+                    };
+                    KernelError::TooLarge(format!(
+                        "the {what} is larger than the faces beside its edges allow at {corner}: its rounds stop short of it for a patch that \
+                         joins them, and {}{reach}",
+                        why.words()
+                    ))
+                }
                 // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
                 // says it, where and why (in solidcore's own words where it states them), with no
                 // size after it
@@ -1140,7 +1192,23 @@ mod imp {
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
+                    if why == Some(solidcraft_smlib::RoomReason::TooLargeForRoundFace) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, TOO_LARGE_FOR_ROUND_FACE};
+                        return KernelError::TooLarge(format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, Some(TOO_LARGE_FOR_ROUND_FACE))));
+                    }
+                    if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
+                        if size > 0.0 {
+                            let note = chamfer_distance_note(&message, size);
+                            message.push_str(&format!("; {note}"));
+                        }
+                        return KernelError::TooLarge(message);
+                    }
                     let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
+                    // The size at which the blend stays on its faces, which larger ones may pass (#36093).
+                    let stays = why.is_some_and(solidcraft_smlib::RoomReason::sized_on_its_faces);
+                    let noted = |note| if stays { crate::blend::on_its_faces(note) } else { note };
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
@@ -1148,9 +1216,11 @@ mod imp {
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
                             kind.word(), crate::blend::trimmed_mm(limit)
                         )).unwrap_or_default(),
+                        // (no scale is built here: the caller's search names the largest that builds)
+                        solidcraft_smlib::FitKind::Scale if stays => String::new(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
-                        kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
-                        kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
+                        kind if builds => format!("; {}", noted(crate::blend::built_fit_note(kind.word(), size))),
+                        kind => format!("; {}", noted(crate::blend::largest_fit_note(kind.word(), size))),
                     };
                     KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}{fits}"))
                 }

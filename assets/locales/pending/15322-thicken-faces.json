@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.thicken_faces_tip": "Faces of a body to thicken without making a surface of them first. The wall follows the faces when the body changes."
+  },
+  "ar": {
+    "ui.thicken_faces_tip": "أوجه جسم تُعطى سماكة دون إنشاء سطح منها أولًا. يتبع الجدار الأوجه عندما يتغير الجسم."
+  },
+  "de": {
+    "ui.thicken_faces_tip": "Flächen eines Körpers, die ohne vorher erstellte Oberfläche verdickt werden. Die Wand folgt den Flächen, wenn sich der Körper ändert."
+  },
+  "he": {
+    "ui.thicken_faces_tip": "פאות של גוף לעיבוי, בלי ליצור מהן קודם משטח. הדופן עוקבת אחרי הפאות כשהגוף משתנה."
+  },
+  "ja": {
+    "ui.thicken_faces_tip": "先にサーフェスを作らずに厚みを付けるボディの面。ボディが変わると壁も面に追従します。"
+  },
+  "ko": {
+    "ui.thicken_faces_tip": "서피스를 먼저 만들지 않고 두께를 줄 바디의 면입니다. 바디가 바뀌면 벽도 면을 따라갑니다."
+  },
+  "vi": {
+    "ui.thicken_faces_tip": "Các mặt của thân khối cần làm dày mà không phải tạo mặt cong trước. Thành khối đi theo các mặt khi thân khối thay đổi."
+  },
+  "zh": {
+    "ui.thicken_faces_tip": "无需先创建曲面即可加厚的实体面。实体更改时，壁会跟随这些面。"
+  }
+}

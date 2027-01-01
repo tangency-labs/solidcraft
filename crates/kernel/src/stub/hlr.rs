@@ -53,6 +53,12 @@ impl Prepared {
         match self.never {}
     }
 
+    /// Whether `face` is made ready for its silhouettes.
+    #[must_use]
+    pub fn prepared_face(&self, face: usize) -> bool {
+        match self.never {}
+    }
+
     /// Leave the named record edges out of the drawing.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
         let _ = edges.into_iter();
@@ -117,6 +123,14 @@ pub fn view(d: Vec3, up: Vec3) -> Result<View, HlrError> {
 /// # Errors
 /// Always: no kernel.
 pub fn prepare(b: &Brep, opts: &Options) -> Result<Prepared, HlrError> {
+    Err(REFUSED)
+}
+
+/// The body `b` prepared for the silhouettes of `face` alone: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn prepare_face(b: &Brep, face: usize, prior: Option<&Prepared>, opts: &Options) -> Result<Prepared, HlrError> {
     Err(REFUSED)
 }
 
@@ -214,6 +228,14 @@ pub fn hidden_lines_of_on(
 /// # Errors
 /// None: no prepared body exists.
 pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
+    match def.never {}
+}
+
+/// [`silhouettes`] for one face: no prepared body exists to draw.
+///
+/// # Errors
+/// None: no prepared body exists.
+pub fn face_silhouettes(def: &Prepared, face: usize, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
     match def.never {}
 }
 

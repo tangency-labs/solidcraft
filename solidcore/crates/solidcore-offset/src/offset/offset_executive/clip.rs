@@ -44,7 +44,7 @@ pub(in crate::offset) fn projection(q: Point3, origin: Point3, direction: Vec3) 
     (d - rounding, d + rounding)
 }
 
-pub(super) fn edge_hull(
+pub(in crate::offset) fn edge_hull(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
