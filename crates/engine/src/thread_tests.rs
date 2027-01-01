@@ -1823,6 +1823,40 @@ fn a_chamfer_on_a_threaded_holes_rim_is_the_countersink_of_the_bore_before_the_t
     }
 }
 
+/// A modelled taper pipe thread's crests are a 1:16 cone (3.58° included), which `inspect.holes`
+/// reported as a countersink of the hole. It is the thread: the hole reads as its cosmetic twin
+/// does, with no countersink and no stages, through and blind. A real countersink is still listed.
+#[test]
+fn a_modelled_taper_threads_crests_are_no_countersink() {
+    let holes = |modeled: bool, countersunk: bool, depth: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
+        let mut hole = json!({"position": [20, 20, 20], "thread": "1/4-18 NPT", "modeled": modeled});
+        if let Some(depth) = depth {
+            hole["depth"] = json!(depth);
+        }
+        if countersunk {
+            hole["type"] = json!("countersink");
+            hole["cs_diameter"] = json!(16);
+            hole["cs_angle"] = json!(90);
+        }
+        run(&mut s, "solid.hole", hole);
+        run(&mut s, "inspect.holes", json!({}))["holes"].clone()
+    };
+    for depth in [None, Some(15.0)] {
+        for modeled in [false, true] {
+            let got = holes(modeled, false, depth);
+            assert_eq!(got.as_array().map(Vec::len), Some(1), "{got}");
+            assert!(got[0]["countersink"].is_null(), "modeled {modeled}, depth {depth:?}: {got}");
+            assert!(got[0]["stages"].as_array().is_none_or(Vec::is_empty), "modeled {modeled}, depth {depth:?}: {got}");
+            let want = depth.unwrap_or(20.0);
+            assert!((got[0]["depth"].as_f64().unwrap() - want).abs() < 1e-3, "modeled {modeled}: {got}");
+        }
+        let got = holes(false, true, depth);
+        assert_eq!(got[0]["countersink"]["angle_deg"].as_f64(), Some(90.0), "depth {depth:?}: {got}");
+    }
+}
+
 /// #12993 on a shaft: a chamfer on the top rim of an M12 boss after its modelled thread is the
 /// shaft's chamfer before it was threaded, the boss kept within the cone at 45° to the axis
 /// through the circle d in from the crest's circle (the shaft as the thread left it) on its top

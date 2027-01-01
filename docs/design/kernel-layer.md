@@ -434,7 +434,8 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **scx's adapter is in this tree, in progress** (#42580). `crates/kernel-scx` is a workspace
   member on `kernel-api` and scx's own crates. `compiled_kernels` adds it only with
   `solidcraft-cli`'s `kernel-scx` feature, off by default, and `cargo xtask layers` lets no other
-  crate name it (`ROOT_KERNELS`).
+  crate name it (`ROOT_KERNELS`). The crate's own `scx` feature brings scx in: without it the crate
+  is empty and a build of the workspace compiles no scx crate.
 
 ### Save files stay kernel-neutral
 
@@ -1363,7 +1364,12 @@ results:
    - `identical`;
    - `verified names differ`, with the diff;
    - `only unverified names differ`;
+   - `names alike, picks find something else`;
    - `fails to build`, with the step and the error.
+
+   It then lists what a pick on each face and edge solidcore built finds on that backend by the
+   app's own look-up: the same, nothing (the app asks), or another one, which the app takes without
+   a message (#42580). A face of another shape under the same name counts as another one.
 
 `cargo xtask kernel-compare out/solidcore out/<name> …` joins the runs into one table, written to
 `target/kernel-compare/table.md` and `.json`. It has one row per `OpKind` and one column group

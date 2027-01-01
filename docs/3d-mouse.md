@@ -24,6 +24,12 @@ versions. Two preferences opt into holding the model:
   rest: during a turn the centre stays where it was, so a part swinging across the middle of the
   view goes on round instead of stopping there (#32316).
 
+Preferences › Input › 3D mouse › **Orbit style** says how the cap turns the view. **Same as mouse**
+(the default, as in earlier versions) follows **Orbit** on the Navigation page. **Free**
+(`space_mouse_orbit_style: "free"`) turns about the screen's axes and goes on through the top and
+bottom views, and **Turntable** (`"turntable"`) stops at them, whatever the mouse does. The mouse
+keeps its own setting. Device apps follow the 3D mouse's.
+
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target
 camera** (`space_mouse_motion: "target_camera"`) moves the camera that way instead, around the
@@ -36,8 +42,8 @@ adjust the view with the view navigator, the cap can rotate it too. Turn on **Tu
 the 3D mouse** (`space_mouse_sketch_orbit: true`) to let the cap rotate a sketch seen square on as
 well, as the mouse can. Turn on **Keep the horizon level with the 3D mouse**
 (`space_mouse_horizon_lock: true`) and the view never rolls: Tilt turns it up and down, Roll and
-Spin turn it about the world's up axis, and a view that is already rolled is eased level. With
-**Free orbit** on as well, the tilt goes on over the poles and the horizon stays level. The Navigation
+Spin turn it about the world's up axis, and a view that is already rolled is eased level. When the
+3D mouse orbits freely as well, the tilt goes on over the poles and the horizon stays level. The Navigation
 page in Preferences has an on/off switch, a speed control and, for each of the cap's six axes, an
 invert switch and a speed for the 3D mouse. The cap's zoom direction comes from its own invert
 switch; **Reverse zoom direction** under Wheel and trackpad reverses the wheel only (#8993). The web app reads
@@ -153,7 +159,7 @@ is. Only the window with focus moves, and not on the start page or while a file 
 
 Every device app goes through the same 3D mouse settings as a 3D mouse on USB: whatever a program
 sends, over this bridge or over OpenAxis (below), reaches the view as a 3D mouse's reading, so the
-Motion model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall
+Motion model, Orbit (Classic or Traced), Orbit style, each axis's assignment, Invert and speed, the overall
 speed, Keep the horizon level, Turn sketches with the 3D mouse and **Navigate with the 3D mouse**
 apply to it, and its standard views are the ones a 3D mouse key shows.
 

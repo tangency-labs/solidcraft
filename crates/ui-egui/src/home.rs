@@ -850,8 +850,7 @@ pub(crate) fn remember_source(h: &mut HomeState, s: &Session, key: &str) {
         let snapshot = s.scratch();
         let source = key.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new()
-            .name("saved-thumbnail".into())
+        if solidcraft_engine::kernel::kernel_thread("saved-thumbnail")
             .spawn(move || {
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remember_at(&snapshot, &source, identity))).ok().flatten();
                 let _ = tx.send((source, img, None));
@@ -973,6 +972,12 @@ fn make_begun(key: &str, stop: &std::sync::Arc<solidcraft_engine::doc::progress:
     made.unwrap_or_else(|_| (key.to_string(), None, None))
 }
 
+/// What a card's design is built in. A sample's is the design a person gets when they open it
+/// ([`open_sample`]); a file's is only for its picture.
+fn empty_for(sample: Option<usize>) -> Session {
+    if sample.is_some() { Session::new_design("Sample") } else { Session::default() }
+}
+
 /// [`make`], with no picture once `stopped` says so: a build stopped part way is not the design,
 /// and its picture must not be cached as the design's. `begin` is asked right before a design is read, and `not_drawn` told
 /// that the renderer failed on its picture, or that its file can't be read just now.
@@ -984,7 +989,7 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, 
     {
         return (key.to_string(), Some(img), None);
     }
-    let mut s = Session::default();
+    let mut s = empty_for(sample);
     // The file as it is before it is read: one saved over meanwhile does not take this picture as its own.
     #[cfg(not(target_arch = "wasm32"))]
     let identity = sample.is_none().then(|| cache_path(key)).flatten();
@@ -1109,7 +1114,7 @@ fn start_jobs(h: &mut HomeState) {
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
-    let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("thumbnails").spawn(move || {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         build_cold(cold, &tx, &stop, &budget);
     });
@@ -1203,8 +1208,7 @@ fn start_sample(h: &mut HomeState) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = h.sample_stop.clone();
-    if std::thread::Builder::new()
-        .name("selected-sample".into())
+    if solidcraft_engine::kernel::kernel_thread("selected-sample")
         .spawn(move || {
             let made = make_watched(&format!("sample:{i}"), &stop);
             let _ = tx.send(made);
@@ -3651,6 +3655,17 @@ mod tests {
         assert!(!app.home.open);
         assert_eq!(app.session.doc.name, "Sample Plate");
         assert!(!app.session.is_dirty());
+    }
+
+    /// A sample is a new design, on the kernel named for designs; a picture of a file is the program's work.
+    #[test]
+    fn a_sample_runs_on_the_designs_kernel() {
+        let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+        solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || {
+            assert_eq!(empty_for(Some(0)).doc.runs_on.name(), Some("probe"));
+            assert_eq!(empty_for(None).doc.runs_on.name(), None);
+        });
+        assert_eq!(empty_for(Some(0)).doc.runs_on.name(), None, "no kernel is named for designs");
     }
 
     /// The gear, Ctrl+, and Home's own links open Preferences over Home, not after leaving it.

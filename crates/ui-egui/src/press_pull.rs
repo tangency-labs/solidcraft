@@ -32,7 +32,7 @@ pub(crate) fn open(app: &mut SolveApp) {
     }
     // The panel is the Extrude or the Offset Face one, but Press Pull is the command that runs: the
     // ribbon shows Press Pull as the running command, and Repeat repeats it (#14359).
-    if let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
+    if let Some(spec) = solidcraft_engine::find_command("solid.press_pull") {
         app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
     }
 }
