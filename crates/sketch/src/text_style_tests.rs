@@ -294,6 +294,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
             vertical_align: TextVerticalAlign::Bottom,
             letter_spacing: -0.5,
             line_spacing: 1.5,
+            width: 42.0,
             path: Some("l3".into()),
             reverse: true,
         },
@@ -564,5 +565,113 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert_eq!(geom, sk.text_source_geometry(&make_src(&clean, None)).unwrap());
         assert!(missing.is_empty(), "{clean:?}: {missing:?}");
         assert_eq!(missing_glyph_warning(None, &missing), None);
+    }
+}
+
+/// Curves count to their farthest point, which is neither an end nor a control point.
+#[test]
+fn a_text_size_reaches_the_farthest_point_of_each_curve() {
+    let close = |size: Option<Vec2>, x: f64, y: f64| {
+        let size = size.unwrap();
+        assert!((size.x - x).abs() < 1e-12 && (size.y - y).abs() < 1e-12, "{size:?} for {x} x {y}");
+    };
+    let conic = |a, apex, b, rho| LinkGeom::Conic { a, apex, b, rho };
+    // The top of a conic with its apex at 2 is at 2 rho.
+    close(text_size(&[conic(v(0.0, 0.0), v(1.0, 2.0), v(2.0, 0.0), 0.5)], 0.0), 2.0, 1.0);
+    close(text_size(&[conic(v(0.0, 0.0), v(1.0, 2.0), v(2.0, 0.0), 0.75)], 0.0), 2.0, 1.5);
+    // Seen from the side: the slope is a line, and the apex lies outside.
+    close(text_size(&[conic(v(0.0, 0.0), v(2.0, 1.0), v(0.0, 2.0), 0.5)], 0.0), 1.0, 2.0);
+    let cubic = |pts: [Vec2; 4]| LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None };
+    close(text_size(&[cubic([v(0.0, 0.0), v(0.0, 4.0), v(4.0, 4.0), v(4.0, 0.0)])], 0.0), 4.0, 3.0);
+    // One that goes up and down: y = 3t(1-t)(1-2t) turns at (3 +- sqrt 3) / 6, sqrt(3) / 6 from the middle.
+    close(text_size(&[cubic([v(0.0, 0.0), v(1.0, 1.0), v(2.0, -1.0), v(3.0, 0.0)])], 0.0), 3.0, 3f64.sqrt() / 3.0);
+    // A slanted line measured along itself.
+    close(text_size(&[LinkGeom::Line(v(1.0, 1.0), v(4.0, 5.0))], 4f64.det_atan2(3.0)), 5.0, 0.0);
+    assert_eq!(text_size(&[], 0.0), None);
+    assert_eq!(text_size(&[LinkGeom::Circle(Vec2::ZERO, 1.0)], 0.0), None);
+}
+
+/// Turning a text does not change its size, and capitals are as high as the text's height.
+#[test]
+fn a_text_size_does_not_depend_on_its_angle_or_place() {
+    let size = |text: &str, at: Vec2, angle: f64| {
+        let geom = text_geometry_styled(None, text, at, 10.0, angle, &TextStyle::default(), None).unwrap();
+        text_size(&geom, angle).unwrap()
+    };
+    let h = size("H", Vec2::ZERO, 0.0);
+    assert!((h.y - 10.0).abs() < 1e-3, "{h:?}");
+    for text in ["H", "SOg&", "two\nlines"] {
+        let level = size(text, Vec2::ZERO, 0.0);
+        for (at, angle) in [(v(30.0, -12.0), 0.0), (Vec2::ZERO, 0.7), (v(-5.0, 8.0), -2.4)] {
+            let other = size(text, at, angle);
+            assert!((other.x - level.x).abs() < 1e-9 && (other.y - level.y).abs() < 1e-9, "{text}: {level:?}, {other:?} at {angle}");
+        }
+    }
+    // Round letters stand a little above and below the line.
+    assert!(size("O", Vec2::ZERO, 0.0).y > h.y);
+}
+
+/// A box (#16738): lines break between words to fit its width, as they would if they were typed
+/// that way, and the alignment sets them inside it.
+#[test]
+fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
+    let font = font_data(None).unwrap();
+    let metrics = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let wide = |line: &str| metrics.line_width(line, 10.0).unwrap();
+    let boxed = |text: &str, width: f64, align| styled(text, &TextStyle { width, align, ..TextStyle::default() }, None);
+    let left = |text: &str, width: f64| boxed(text, width, TextAlign::Left);
+    let plain = |text: &str| styled(text, &TextStyle::default(), None);
+    // Just wide enough for two words, or a hair less.
+    let two = wide("HH HH");
+    assert_eq!(left("HH HH HH", two), plain("HH HH\nHH"));
+    assert_eq!(left("HH HH HH", two - 1e-3), plain("HH\nHH\nHH"));
+    assert_eq!(left("HH HH HH", 1e6), plain("HH HH HH"));
+    // Typed line breaks stay, empty lines too, and the spaces at a break go.
+    assert_eq!(left("HH\n\nHH   HH HH", two), plain("HH\n\nHH\nHH HH"));
+    // A word wider than the box stays whole on a line of its own.
+    assert_eq!(left("H HHHHHH H", wide("HH")), plain("H\nHHHHHH\nH"));
+    // So does one whose row a long word set closer than its letters are wide would make narrower again.
+    let close = |text: &str, width: f64| styled(text, &TextStyle { width, letter_spacing: -4.0, ..TextStyle::default() }, None);
+    assert_eq!(close("WW iiiiiiiiii", 20.0), close("WW\niiiiiiiiii", 0.0));
+    assert_eq!(close("iiiiiiiiii WW", 20.0), close("iiiiiiiiii\nWW", 0.0));
+    assert_eq!(close("i iiiiiiiiii WW i", 20.0), close("i iiiiiiiiii\nWW\ni", 0.0));
+    assert_eq!(close("i WW iiiiiiiiii", 20.0), close("i\nWW\niiiiiiiiii", 0.0));
+    // Every line lies inside: centred, both lines are about the box's middle; right, they end at its side.
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Center));
+    assert!((lo.x + hi.x - two).abs() < 0.05, "{lo:?} {hi:?}");
+    let bearing = extent(&plain("H")).0.x;
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Right));
+    assert!((lo.x - bearing).abs() < 1e-9 && hi.x < two && two - hi.x < 2.0, "{lo:?} {hi:?}");
+    let (last, _) = extent(&boxed("H", two, TextAlign::Right));
+    assert!((last.x - (two - wide("H") + bearing)).abs() < 1e-9, "{last:?}");
+    // The block counts the lines it was broken into.
+    let top = TextStyle { width: two, vertical_align: TextVerticalAlign::Bottom, ..TextStyle::default() };
+    assert!((extent(&styled("HH HH HH", &top, None)).0.y - metrics.descent(10.0).unwrap()).abs() < 1e-9);
+    for width in [-1.0, 2e6, f64::NAN, f64::INFINITY] {
+        let style = TextStyle { width, ..TextStyle::default() };
+        assert!(text_geometry_styled(None, "H", Vec2::ZERO, 10.0, 0.0, &style, None).is_err(), "{width}");
+    }
+}
+
+/// The widest box a text can have is still one after a group kept it as a part of its axis' length.
+#[test]
+fn the_widest_box_survives_a_groups_rounding() {
+    let scaled = crate::text::scaled_box_width;
+    assert!(std::hint::black_box(1e6) / 30.0 * 30.0 > 1e6, "the rounding this is about");
+    assert_eq!(scaled(1e6 / 30.0, 30.0), Some(1e6));
+    assert_eq!((scaled(0.0, 30.0), scaled(4.0, 10.0)), (Some(0.0), Some(40.0)));
+    assert_eq!((scaled(1e6, 1.0 + 1e-6), scaled(-1.0, 1.0), scaled(f64::NAN, 1.0)), (None, None, None));
+}
+
+/// The longest text in the narrowest box, and words of any script, are laid out in good time.
+#[test]
+fn a_box_takes_any_text() {
+    for text in ["a ".repeat(499) + "a", "W".repeat(1000), " ".repeat(999) + "a", "\u{5e9}\u{5dc} ".repeat(300), "\u{7ed3}\u{679c} ".repeat(300)] {
+        for width in [1e-9, 5.0, 1e6] {
+            let start = std::time::Instant::now();
+            let made = text_geometry_styled(None, &text, Vec2::ZERO, 1.0, 0.0, &TextStyle { width, ..TextStyle::default() }, None);
+            assert!(made.is_ok() || matches!(made, Err(SketchError::TooLarge)), "{width}: {made:?}");
+            assert!(start.elapsed().as_secs() < 20, "{width}: {:?}", start.elapsed());
+        }
     }
 }

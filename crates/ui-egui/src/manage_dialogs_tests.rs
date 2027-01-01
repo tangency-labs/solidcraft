@@ -972,6 +972,57 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
     }
 }
 
+/// A tool's window opens at its first row, also to edit a feature, wherever the last one was
+/// scrolled to; an open one stays where the user scrolled it.
+#[test]
+fn a_tool_window_opens_at_its_top_and_retains_user_scroll() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":520}));
+    h.app.run("solid.chamfer", json!({"edges":[[5,0,10]],"distance":1})).unwrap();
+    let open = |h: &mut Harness, edit: bool| {
+        if edit {
+            h.call("ui.editFeature", json!({"feature":"Chamfer1"}));
+        } else {
+            h.app.start("solid.chamfer");
+        }
+        h.frames(8);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some() == edit));
+        scenario::count_of("dialog:body:scroll_y")
+    };
+    for (first, then) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(open(&mut h, first), Some(0.0), "editing {first}");
+        scroll_card(&mut h, -400.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "the form must be taller than its window");
+        h.frames(8);
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_eq!(open(&mut h, then), Some(0.0), "editing {then} after {first}");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    }
+}
+
+/// Move/Copy starts over when its Object changes between bodies and faces: at its first row too.
+#[test]
+fn move_copy_goes_to_its_top_when_its_object_changes() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":420}));
+    h.app.start("solid.move");
+    h.frames(8);
+    for object in ["Faces", "Bodies"] {
+        // Little enough that the Object row stays in view.
+        scroll_card(&mut h, -12.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "{object}: the form must be taller than its window");
+        h.step(&json!({"click":{"handle":"dialog:Object"}})).unwrap();
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset), "{object}: opening the list moves nothing");
+        h.step(&json!({"click":{"handle":format!("dialog:Object:{object}")}})).unwrap();
+        h.frames(8);
+        assert_eq!(h.app.dialog.as_ref().is_some_and(crate::dialogs_move::moving_faces), object == "Faces");
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(0.0), "{object}");
+    }
+}
+
 #[test]
 fn parameters_header_drag_retains_offset_and_bounds_the_card() {
     for layout in [LayoutMode::Docked, LayoutMode::Floating] {
@@ -1256,6 +1307,62 @@ fn physical_material_duplicate_preserves_visual_values_and_keeps_builtin_immutab
     assert_eq!(h.app.session.doc.materials, assignments);
     let after = h.app.session.execute("material.list", &json!({})).unwrap();
     assert_eq!(&after["materials"].as_array().unwrap()[..14], builtins["materials"].as_array().unwrap().as_slice());
+}
+
+/// #33493: a material is given its look where it is defined: colour, opacity and surface response.
+/// A body made of it shows that look, a body with an appearance of its own keeps that, and the look
+/// can be changed and taken away again.
+#[test]
+fn a_material_gets_its_own_look_in_its_editor_and_its_bodies_show_it() {
+    let mut h = fixture();
+    let shown = |h: &Harness| {
+        let body = h.app.session.model.state().body("Body1").expect("the body").clone();
+        h.app.session.doc.model_body_look(&body).map(|l| (l.color, l.opacity, l.pbr))
+    };
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    physical_type(&mut h, "name", "Customer brass");
+    physical_type(&mut h, "density", "8.4");
+    let draft = physical_editor(&mut h).draft.clone().unwrap();
+    let (_, params) = draft.command(&h.app.session.doc).unwrap().unwrap();
+    assert!(!draft.look_enabled && params.get("color").is_none(), "no look unless one is asked for: {params}");
+    assert!(scenario::handle_at("appearance:pbr").is_none());
+    h.step(&json!({"click":{"handle":"material:look"}})).unwrap();
+    h.frames(2);
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().look_enabled);
+    h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+    h.frames(2);
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    assert_eq!(draft.look.pbr, Some(Default::default()), "the surface response of the Appearance window");
+    draft.look.color = [200, 160, 60];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"material:save"}})).unwrap();
+    assert_eq!(physical_editor(&mut h).error(), None);
+    let look = h.app.session.doc.user_material("Customer brass").unwrap().appearance.clone().expect("a look");
+    assert_eq!((look.color, look.opacity, look.pbr), ([200, 160, 60], 1.0, Some(Default::default())));
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run("material.assign", json!({"bodies":["Body1"],"material":"Customer brass"})).unwrap();
+    assert_eq!(shown(&h), Some(([200, 160, 60], 1.0, Some(Default::default()))), "the body shows its material's look");
+
+    // Changed in the editor, with the surface response off: the opacity counts again.
+    let mut editor = crate::material_editor::Editor::default();
+    editor.begin(&h.app.session.doc, Some("Customer brass"), false);
+    let draft = editor.draft.as_mut().unwrap();
+    assert!(draft.look_enabled && draft.command(&h.app.session.doc).unwrap().is_none(), "nothing to save yet");
+    (draft.look.pbr, draft.look.opacity) = (None, 0.5);
+    editor.save(&mut h.app, &mut 0).unwrap();
+    assert_eq!(shown(&h), Some(([200, 160, 60], 0.5, None)));
+    // The body's own appearance comes first.
+    h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#102030"})).unwrap();
+    assert_eq!(shown(&h).map(|l| l.0), Some([16, 32, 48]));
+    h.app.run("edit.undo", json!({})).unwrap();
+    // Taken away: the material has no look, and its body shows none.
+    editor.begin(&h.app.session.doc, Some("Customer brass"), false);
+    editor.draft.as_mut().unwrap().look_enabled = false;
+    editor.save(&mut h.app, &mut 0).unwrap();
+    assert_eq!(h.app.session.doc.user_material("Customer brass").unwrap().appearance, None);
+    assert_eq!(shown(&h), None);
 }
 
 #[test]

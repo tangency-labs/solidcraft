@@ -61,7 +61,8 @@ enum Path {
     Slide { pts: Vec<(usize, Vec2)>, d: Vec2 },
     /// A circle's radius or an ellipse's minor radius follows the cursor.
     Radius { c: usize, from: f64, to: f64 },
-    /// An arc's ends move along their rays from the centre `o` to the cursor's radius.
+    /// An arc's ends move along their rays from the centre `o` to the cursor's radius (a
+    /// curvature-continuous round's points along theirs from its corner).
     ArcRadius { o: Vec2, ends: Vec<(usize, Vec2)>, from: f64, to: f64 },
     /// A conic's `rho` follows the cursor, read off its position between the chord's midpoint
     /// and the apex (see [`solidcraft_sketch::conic_rho_from_point`]). `a`, `b` and `apex` stay
@@ -936,6 +937,20 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
             let free = |q: &usize| !locked.get(*q).copied().unwrap_or(true);
             // A cursor on the centre leaves the radius as it is.
             let radius_to = |o: Vec2, r: f64| Some(o.dist(to)).filter(|x| *x > 1e-9).unwrap_or(r);
+            // A curvature-continuous round sizes as an arc does, about its corner: the point of it
+            // under the cursor stays there.
+            if let Some(round) = kind.lead_in() {
+                let o = sk.point(round.corner)?;
+                let reach = sk.point(round.ends()[0])?.dist(o);
+                let grabbed = from.dist(o);
+                if reach <= 1e-9 || grabbed <= 1e-9 {
+                    return None;
+                }
+                hold.points.extend(round.sides);
+                hold.points.push(round.corner);
+                let ends = round.sides.into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o) * (1.0 / reach)))).collect();
+                return Some((Path::ArcRadius { o, ends, from: reach, to: reach * radius_to(o, grabbed) / grabbed }, hold));
+            }
             match kind {
                 CurveKind::Circle { c: cc, r } => {
                     let to_r = sk.point(cc).map_or(r, |o| radius_to(o, r));

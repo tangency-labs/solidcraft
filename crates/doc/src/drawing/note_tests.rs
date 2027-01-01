@@ -57,6 +57,7 @@ fn noted() -> (Drawing, [u64; 3]) {
             rotation: 0.0,
             branches: Vec::new(),
             hardware: None,
+            joint: None,
             format: false,
         })]);
     }
@@ -113,6 +114,20 @@ fn notes_save_what_they_say_and_read_back_as_saved() {
         "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
     });
     assert!(Drawing::from_json(&older.to_string()).unwrap().notes.is_empty());
+}
+
+/// A file cannot attach a joint to the sheet or claim a process without a designation.
+#[test]
+fn joint_callout_is_checked_when_reading_a_drawing() {
+    let (d, [sheet, _, edge]) = noted();
+    let no_edge = refused(&d, |v| note(v, &ids::encode(sheet))["joint"] = json!("pressed"));
+    assert!(no_edge.contains("edge anchor"), "{no_edge}");
+    let blank = refused(&d, |v| {
+        let n = note(v, &ids::encode(edge));
+        n["joint"] = json!("folded");
+        n["content"] = json!([{"text": " "}]);
+    });
+    assert!(blank.contains("designation"), "{blank}");
 }
 
 /// An edge branch as a file saves it.

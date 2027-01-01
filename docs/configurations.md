@@ -79,6 +79,13 @@ coordinates is that point where this occurrence shows the component. When a row 
 occurrence of the active component, world coordinates are taken at its first occurrence as the
 design has it, and what is made shows there once a row places it again.
 
+## Suppress a weld
+
+**Add Column** lists the design's welds as **Suppress Weld: …**, each by its name and number with
+the components it is on. Pointing at an entry lights the weld and its parts in the model. The
+column stays with its weld when the weld is renamed, and removing the column leaves the weld in
+the design.
+
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked
@@ -243,11 +250,12 @@ unit; explicit units and nonliteral source expressions retain their text. A matc
 row rederives its driven values when units change. User parameters retain their own units.
 
 Rules recompute on configured edits, **Apply**, and **Preview Row**. An ordinary parameter edit
-runs only the rules that switch a feature's suppression and whose condition reads a parameter whose
-value changed (or a feature such a rule just switched), in their order, so a switch parameter alone
-turns its features on and off; `parameters.change` lists them as `switched`. It does not drive
-parameters or enforce restrictions: those, and a matching configuration, wait for an edit of the
-configuration or an activation.
+(`parameters.change` or `parameters.import`) runs only the rules that switch a feature's suppression
+and whose condition reads a parameter whose value changed (or a feature such a rule just switched),
+in their order, so a switch parameter alone turns its features on and off; the reply lists them as
+`switched`. A restriction marked `enforce_on_edit` refuses an edit that breaks it. The edit does not
+drive parameters or enforce other restrictions: those, and a matching configuration, wait for an
+edit of the configuration or an activation.
 Cross-unit drives store effective numeric lengths; their saved source expressions reevaluate
 on the next Apply or Preview rather than following later ordinary parameter edits live.
 Saved source cells are preserved: disabling a drive restores the row's original choice.

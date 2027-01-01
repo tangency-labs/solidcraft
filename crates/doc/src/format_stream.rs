@@ -4334,6 +4334,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         section_whole_sides: bool,
@@ -4381,6 +4383,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
@@ -4394,10 +4397,12 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                names_by_pick: false,
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
+                link_face_numbers: Default::default(),
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
@@ -4406,6 +4411,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: None,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
         }
@@ -4458,6 +4464,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         closed_surface_models: bool,
@@ -4473,6 +4481,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         made_component: Option<u64>,
         #[serde(default)]
         link_faces: std::sync::Arc<Vec<Vec<String>>>,
+        #[serde(default)]
+        link_face_numbers: crate::linked_face_numbers::LinkedFaceNumbers,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4517,6 +4527,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
@@ -4530,10 +4541,12 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 complex_unit_factors: w.complex_unit_factors,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                names_by_pick: false,
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
+                link_face_numbers: w.link_face_numbers,
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
@@ -4542,6 +4555,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: None,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
                     step: w.step,
@@ -4556,6 +4570,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
 
     #[derive(serde::Deserialize)]
     struct MeshImportWire {
+        #[serde(default)]
+        scan_mesh_source: Option<std::sync::Arc<crate::scan_mesh::ScanMeshSource>>,
         id: u64,
         name: String,
         #[serde(default)]
@@ -4600,6 +4616,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         guessed_side_names: bool,
         #[serde(default)]
         numbered_piece_order: bool,
+        #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
         #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
@@ -4648,6 +4666,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 least_face_piece_order: w.least_face_piece_order,
                 guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
@@ -4661,10 +4680,12 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                names_by_pick: false,
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
+                link_face_numbers: Default::default(),
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
@@ -4673,6 +4694,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: w.scan_mesh_source,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
         }
