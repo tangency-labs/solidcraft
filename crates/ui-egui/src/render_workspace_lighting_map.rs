@@ -313,11 +313,12 @@ fn origin(app: &mut SolveApp, ui: &mut egui::Ui, centre: [f64; 3]) {
         });
         crate::scenario::publish_target("render:lighting:map:origin", menu.rect);
     });
+    let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let mut point = given.unwrap_or(centre);
     for (index, (value, axis)) in point.iter_mut().zip(["X", "Y", "Z"]).enumerate() {
         let label = format!("{} {axis}", crate::tr!(app, "render.map_origin"));
         ui_kit::row(ui, &label, |ui| {
-            let response = ui_kit::compact_number_field(ui, value, -FURTHEST_MM..=FURTHEST_MM, 0.1, " mm");
+            let response = ui_kit::bounded_length_field(ui, value, &units, decimals, -FURTHEST_MM..=FURTHEST_MM, 1.0);
             crate::scenario::publish_target(&format!("render:lighting:map:origin:{index}"), response.rect);
             if response.changed() && value.is_finite() {
                 let mut moved = given.unwrap_or(centre);

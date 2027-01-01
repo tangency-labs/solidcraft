@@ -4974,3 +4974,54 @@ fn the_lighting_map_previews_and_exports_the_shots_light_without_changing_the_de
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
 }
+
+/// The point of the lighting map is shown and typed in the design's unit, and the command gets it
+/// in millimetres, as every render command does.
+#[test]
+fn the_lighting_maps_point_follows_the_designs_unit() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1440,"height":3000}));
+    h.app.start("render.environment.export");
+    // The product's middle is 10, 7.5, 5 mm.
+    assert_eq!(lighting_preview(&mut h).origin_mm, [10.0, 7.5, 5.0]);
+    let field = |h: &Harness, index: usize| {
+        let at = crate::scenario::rect_of(&format!("render:lighting:map:origin:{index}")).unwrap();
+        let inside = |b: egui::accesskit::Rect| at.expand(1.0).contains(egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().find_map(|(_, n)| n.bounds().is_some_and(inside).then(|| n.value()).flatten()).unwrap().to_owned()
+    };
+    // The number and the unit a field shows, and the millimetres it stands for.
+    let shows = |h: &Harness, index: usize, want: f64, unit: &str| {
+        let text = field(h, index);
+        let number = text.strip_suffix(unit).and_then(|n| n.trim().parse::<f64>().ok());
+        assert!(number.is_some_and(|n| (n - want).abs() < 6e-3), "{index}: {text}, not {want} {unit}");
+    };
+    h.frames(20);
+    shows(&h, 0, 10.0, "mm");
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    // Another unit is no other point, and neither is a click into a field and out of it.
+    h.frames(20);
+    shows(&h, 0, 0.3937, "in");
+    h.step(&json!({"click":{"handle":"render:lighting:map:origin:0"}})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert_eq!(lighting_preview(&mut h).origin_mm, [10.0, 7.5, 5.0]);
+    for (unit, index, typed, shown, mm) in [
+        ("in", 0, "1.5", 1.5, 38.1),
+        ("in", 2, "-2", -2.0, -50.8),
+        ("in", 1, "12.7 mm", 0.5, 12.7),
+        ("cm", 1, "3", 3.0, 30.0),
+        ("mm", 1, "4.5", 4.5, 4.5),
+    ] {
+        h.app.run("document.units", json!({"units":unit})).unwrap();
+        h.frames(20);
+        h.step(&json!({"click":{"handle":format!("render:lighting:map:origin:{index}")}})).unwrap();
+        h.step(&json!({"text":typed})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let got = lighting_preview(&mut h).origin_mm;
+        assert!((got[index] - mm).abs() < 1e-9, "{typed} in {unit}: {got:?}");
+        h.frames(20);
+        shows(&h, index, shown, unit);
+    }
+    let got = lighting_preview(&mut h).origin_mm;
+    assert!(got.iter().zip([38.1, 4.5, -50.8]).all(|(got, want)| (got - want).abs() < 1e-9), "{got:?}");
+}
