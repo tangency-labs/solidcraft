@@ -6331,6 +6331,98 @@ mod g2_tests {
         }
     }
 
+    /// Half of a ball r 20 about the origin, the half with `x <= 0` or the one with `x >= 0`; the
+    /// second's poles lie at `(0, 12, 16)` and `(0, -12, -16)`, the first's on the z axis.
+    #[allow(clippy::unwrap_used)]
+    fn half_ball(k: &mut Kernel, right: bool) -> Brep {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::topology::brep::mirror::transform_matrix;
+        let mut ball = create_sphere(k, Point3::new(0.0, 0.0, 0.0), 20.0).unwrap();
+        if right {
+            let turn = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.8, -0.6, 0.0],
+                [0.0, 0.6, 0.8, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            transform_matrix(k, &mut ball, &turn, false).unwrap();
+        }
+        let x = if right { -30.0 } else { 0.0 };
+        let block = create_box(k, Point3::new(x, -30.0, -30.0), 30.0, 60.0, 60.0).unwrap();
+        boolean_difference(k, ball, block).unwrap()
+    }
+
+    /// solidcraft#45970: a ball joined from two halves turned against each other. They meet round
+    /// the circle r 20 in the plane `x = 0`, which runs through the poles of both and along a knot
+    /// line of each net, so no piece of it is one cell and none that reaches a pole is proved. Both
+    /// faces are the same sphere, turned about the circle's axis as about any line through its
+    /// centre, so they have one normal all along and one point proves it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_circle_between_two_pieces_of_a_ball_is_proved_smooth_at_one_point() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let (left, right) = (half_ball(&mut k, false), half_ball(&mut k, true));
+        let mut b = boolean_union(&mut k, left, right).unwrap();
+        let mut round = 0;
+        for e in get_edges(&b).unwrap() {
+            let at = edge::curve(&b, e).unwrap().unwrap();
+            let ivl = edge::interval(&b, e).unwrap();
+            let on_circle = [0.0, 0.5, 1.0]
+                .iter()
+                .all(|&f| at.evaluate_point(&k, ivl.evaluate(f)).unwrap().x.abs() <= 1e-9);
+            if !on_circle {
+                continue;
+            }
+            round += 1;
+            for (certify, angle) in [(true, 1e-4), (true, 0.03), (false, 1e-4), (false, 0.03)] {
+                k.certify_geometry = certify;
+                let mut counts = Counts::default();
+                assert_eq!(
+                    decide(&k, &mut b, e, angle, &mut counts).unwrap(),
+                    Some(Tangency::Tangent),
+                    "{e:?}, {angle}, certified {certify}"
+                );
+                if certify {
+                    assert_eq!(counts.points(), 1, "{e:?}, {angle}");
+                }
+            }
+        }
+        // the circle, cut at the poles of both halves
+        assert_eq!(round, 4);
+    }
+
+    /// The flat side of half a ball meets it square all round, along a circle through the ball's
+    /// poles: one point decides either side of a right angle.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_ball_cut_through_its_poles_meets_the_cut_square_all_round() {
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let mut b = half_ball(&mut k, false);
+        let edges = get_edges(&b).unwrap();
+        // the circle, cut at the two poles
+        assert_eq!(edges.len(), 2);
+        let square = std::f64::consts::FRAC_PI_2;
+        for e in edges {
+            for (asked, want) in [
+                (square - 1e-4, Tangency::NotTangent),
+                (square + 1e-4, Tangency::Tangent),
+            ] {
+                let mut counts = Counts::default();
+                assert_eq!(
+                    decide(&k, &mut b, e, asked, &mut counts).unwrap(),
+                    Some(want),
+                    "{e:?}, {asked}"
+                );
+                assert_eq!(counts.points(), 1, "{e:?}, {asked}");
+            }
+        }
+    }
+
     /// The one-point answer is only for a circle about both faces' axis: a wall's straight
     /// tangent line is left to the pieces.
     #[test]
