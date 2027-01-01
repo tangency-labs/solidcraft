@@ -1016,9 +1016,12 @@ fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
     }
 }
 
-/// Whether two volumes (mm³) differ by more than a millionth.
+/// Whether two volumes (mm³) are worth telling: they differ by more than a millionth, or in the three
+/// decimals they are given with at least, as a large part's do that lost a small hole. Less than a
+/// billionth between them is rounding.
 fn volumes_differ(x: f64, y: f64) -> bool {
-    (x - y).abs() > 1e-6 * x.abs().max(y.abs()).max(1.0)
+    let (apart, size) = ((x - y).abs(), x.abs().max(y.abs()));
+    apart > 1e-6 * size.max(1.0) || (apart > 1e-9 * size && format!("{x:.3}") != format!("{y:.3}"))
 }
 
 /// The volume or area a body had `saved` and has `rebuilt`, in `unit`: with three decimals, or as many
@@ -1066,7 +1069,25 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
         && (a.volume - b.volume).abs() <= 1e-9 * a.volume.abs().max(b.volume.abs()).max(1.0)
         && a.bbox.min.dist(b.bbox.min) <= tol
         && a.bbox.max.dist(b.bbox.max) <= tol;
-    (!same).then(|| format!("{} triangles saved, {} rebuilt; volume {}", a.faces, b.faces, both_sizes(a.volume, b.volume, "mm³")))
+    if same {
+        return None;
+    }
+    let mut said = format!("{} triangles saved, {} rebuilt", a.faces, b.faces);
+    // The volume where it changed. Where it did not and the triangles are as many as they were, what
+    // did: mostly the place (#46203).
+    let reach = |m: &solidcraft_kernel::BodyMeasure, n: usize| {
+        let (min, max) = (m.bbox.min, m.bbox.max);
+        format!("from ({:.n$}, {:.n$}, {:.n$}) to ({:.n$}, {:.n$}, {:.n$})", min.x, min.y, min.z, max.x, max.y, max.z)
+    };
+    if volumes_differ(a.volume, b.volume) {
+        said.push_str(&format!("; volume {}", both_sizes(a.volume, b.volume, "mm³")));
+    } else if a.faces == b.faces {
+        match (3..=6).find(|&n| reach(&a, n) != reach(&b, n)) {
+            Some(n) => said.push_str(&format!("; it reaches {} saved, {} rebuilt", reach(&a, n), reach(&b, n))),
+            None => said.push_str(&format!("; volume {}", both_sizes(a.volume, b.volume, "mm³"))),
+        }
+    }
+    Some(said)
 }
 
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
@@ -1792,7 +1813,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
             let why = why.as_deref().unwrap_or_default();
             let now = rebuilt.body(&body.name);
             let volumes = match (volume(body), now.and_then(volume)) {
-                // `why` mostly has them where they differ, and always for a mesh.
+                // `why` mostly has them where they differ.
                 _ if why.contains(" mm³ rebuilt") || why.starts_with(IN_PIECES) => String::new(),
                 (Some(x), Some(y)) if volumes_differ(x, y) => format!("; volume {}", both_sizes(x, y, "mm³")),
                 (Some(x), None) => format!("; volume {x:.3} mm³ saved"),

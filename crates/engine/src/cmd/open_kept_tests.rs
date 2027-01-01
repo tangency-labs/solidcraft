@@ -517,6 +517,8 @@ fn a_volume_is_told_where_it_changed_and_with_the_decimals_that_show_it() {
         ("in", [0.1, 0.1, 0.2], 0.0004, "; volume 32.7741 mm³ saved, 32.7740 mm³ rebuilt"),
         // 6000 mm³ less 8.584
         ("mm", [20.0, 30.0, 10.0], 2.0, "; volume 6000.000 mm³ saved, 5991.416 mm³ rebuilt"),
+        // 100,000,000 mm³ less 85.841, not a millionth of it, and yet another number
+        ("mm", [1000.0, 1000.0, 100.0], 2.0, "; volume 100000000.000 mm³ saved, 99999914.159 mm³ rebuilt"),
         // 8193.532 mm³ less 17.583 (2.54 mm round on a 12.7 mm edge)
         ("in", [1.0, 1.0, 0.5], 0.1, "; volume 8193.532 mm³ saved, 8175.949 mm³ rebuilt"),
     ] {
@@ -527,6 +529,38 @@ fn a_volume_is_told_where_it_changed_and_with_the_decimals_that_show_it() {
              (6 faces saved, 7 rebuilt, 12 edges saved, 15 rebuilt, 8 vertices saved, 10 rebuilt{volumes}): the rebuilt body is used"
         );
         assert_eq!(lines, [want], "{size:?} {units}, {radius}");
+    }
+}
+
+/// A mesh of the volume and the triangles it had is told by where it lies, or by nothing but its
+/// triangles where those are others: the one volume given twice said nothing (#46203).
+#[test]
+fn a_mesh_that_only_moved_is_told_by_where_it_lies() {
+    let dir = tempfile::tempdir().unwrap();
+    // A block of 10 x 20 x 30 mm that starts at `x`, `height` high.
+    let block = |name: &str, x: f64, height: f64| {
+        let corners =
+            [0.0, height].map(|z| [[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 20.0], [x, 20.0]].map(|[x, y]| format!("v {x} {y} {z}\n")).concat());
+        let sides = "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
+        let path = dir.path().join(format!("{name}.obj"));
+        std::fs::write(&path, format!("o Cast\n{}{sides}", corners.concat())).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_mesh", &json!({"path": path})).unwrap();
+        s
+    };
+    let saved = block("saved", 0.0, 30.0);
+    let saved = saved.model.saved(&saved.doc).unwrap();
+    for (now, said) in [
+        (
+            block("moved", 25.0, 30.0),
+            "it reaches from (0.000, 0.000, 0.000) to (10.000, 20.000, 30.000) saved, from (25.000, 0.000, 0.000) to (35.000, 20.000, 30.000) rebuilt",
+        ),
+        (block("lower", 0.0, 29.0), "volume 6000.000 mm³ saved, 5800.000 mm³ rebuilt"),
+    ] {
+        let want = format!(
+            "Cast came out differently when this version of SolidCraft rebuilt the design (12 triangles saved, 12 rebuilt; {said}): the rebuilt body is used"
+        );
+        assert_eq!(now.rebuilt_differently(&saved), [want]);
     }
 }
 
