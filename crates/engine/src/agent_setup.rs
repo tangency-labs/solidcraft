@@ -63,6 +63,7 @@ enum Shape {
     /// Zed's `settings.json`: `"context_servers": {name: {"command": exe, "args": [...]}}`.
     Zed,
     /// OpenCode: `"mcp": {name: {"type": "local", "command": [exe, ...], "enabled": true}}`.
+    /// OpenCode V2 also reads `"mcp": {"servers": {name: ...}}` (see [`opencode_v2_list`]).
     OpenCode,
     /// Codex: `[mcp_servers.name]` with `command` and `args`, in `config.toml`.
     Codex,
@@ -577,6 +578,58 @@ enum Mode {
     Remove,
 }
 
+/// Where OpenCode V2 keeps its servers: the object at `mcp.servers`, if the `mcp` object at `mcp`
+/// has one. With a `"type"` of `"local"` or `"remote"` it is instead a V1 server that is named
+/// `servers`, which is how OpenCode tells them apart.
+fn opencode_v2_list(text: &str, mcp: usize) -> Result<Option<usize>, String> {
+    let b = text.as_bytes();
+    let Some(open) = scan_object(b, mcp, 0)?.members.iter().find(|m| m.key == "servers").map(|m| m.val.0) else { return Ok(None) };
+    if b.get(open) != Some(&b'{') {
+        return Ok(None);
+    }
+    let v1_server =
+        scan_object(b, open, 0)?.members.iter().any(|m| m.key == "type" && matches!(text.get(m.val.0..m.val.1), Some("\"local\"" | "\"remote\"")));
+    Ok((!v1_server).then_some(open))
+}
+
+/// Whether the object at `list` has a member `name`.
+fn has_member(text: &str, list: usize, name: &str) -> Result<bool, String> {
+    Ok(scan_object(text.as_bytes(), list, 0)?.members.iter().any(|m| m.key == name))
+}
+
+/// Set (or take out) the entry `name` in the object at `list`, `new` being what setup writes.
+/// `None`: there was none to take out.
+fn edit_entry(text: &mut String, list: usize, name: &str, new: &Value, exe: &str, args: &[&str], mode: Mode) -> Result<Option<Change>, String> {
+    let obj = scan_object(text.as_bytes(), list, 0)?;
+    let existing = obj.members.iter().find(|m| m.key == name);
+    let parsed = existing.and_then(|m| serde_json::from_str::<Value>(text.get(m.val.0..m.val.1).unwrap_or_default()).ok());
+    // An entry that is not even valid JSON (a comment inside it) is the user's.
+    let verdict = match (existing, &parsed) {
+        (Some(_), None) => Verdict::Custom,
+        _ => judge(parsed.as_ref(), exe, args),
+    };
+    Ok(Some(match (verdict, existing) {
+        (Verdict::Add, _) if mode == Mode::Remove => return Ok(None),
+        (Verdict::Same | Verdict::Stale, Some(_)) if mode == Mode::Remove => {
+            let at = obj.members.iter().position(|m| m.key == name).unwrap_or(0);
+            remove_member(text, &obj, at);
+            Change::Removed
+        }
+        (Verdict::Add, _) => {
+            insert_member(text, &obj, name, new);
+            Change::Added
+        }
+        (Verdict::Stale, Some(m)) => {
+            let updated = with_command(parsed.as_ref().unwrap_or(new), exe, args);
+            let indent = line_indent(text, m.val.0);
+            text.replace_range(m.val.0..m.val.1, &pretty_at(&updated, &indent));
+            Change::Updated
+        }
+        (Verdict::Same, _) => Change::Unchanged,
+        _ => Change::Custom,
+    }))
+}
+
 /// Set the entries in the JSON text, in the object under the top-level `list_key`.
 fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode) -> Result<Vec<(&'static str, Change)>, String> {
     let mut out = Vec::new();
@@ -598,36 +651,27 @@ fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode)
         }
     };
     for (name, args) in servers(live) {
-        let new = shape.entry(exe, &full_args(exe, &args));
-        let obj = scan_object(text.as_bytes(), list_open, 0)?;
-        let existing = obj.members.iter().find(|m| m.key == name);
-        let parsed = existing.and_then(|m| serde_json::from_str::<Value>(text.get(m.val.0..m.val.1).unwrap_or_default()).ok());
-        // An entry that is not even valid JSON (a comment inside it) is the user's.
-        let verdict = match (existing, &parsed) {
-            (Some(_), None) => Verdict::Custom,
-            _ => judge(parsed.as_ref(), exe, &args),
+        let mut new = shape.entry(exe, &full_args(exe, &args));
+        let native = if shape == Shape::OpenCode { opencode_v2_list(text, list_open)? } else { None };
+        let change = match native {
+            // Both places can hold an entry of ours (an older setup added a second one), so
+            // removing looks in each. `native` is inside the list, which therefore stays put.
+            Some(native) if mode == Mode::Remove => {
+                let first = edit_entry(text, native, name, &new, exe, &args, mode)?;
+                let second = edit_entry(text, list_open, name, &new, exe, &args, mode)?;
+                if second == Some(Change::Removed) { second } else { first.or(second) }
+            }
+            // OpenCode uses the V2 entry over a V1 one of the same name. With neither, the new one
+            // goes in the V2 list, which spells on/off as `disabled` (on when absent).
+            Some(native) if has_member(text, native, name)? || !has_member(text, list_open, name)? => {
+                if let Some(o) = new.as_object_mut() {
+                    o.remove("enabled");
+                }
+                edit_entry(text, native, name, &new, exe, &args, mode)?
+            }
+            _ => edit_entry(text, list_open, name, &new, exe, &args, mode)?,
         };
-        let change = match (verdict, existing) {
-            (Verdict::Add, _) if mode == Mode::Remove => continue,
-            (Verdict::Same | Verdict::Stale, Some(_)) if mode == Mode::Remove => {
-                let at = obj.members.iter().position(|m| m.key == name).unwrap_or(0);
-                remove_member(text, &obj, at);
-                Change::Removed
-            }
-            (Verdict::Add, _) => {
-                insert_member(text, &obj, name, &new);
-                Change::Added
-            }
-            (Verdict::Stale, Some(m)) => {
-                let updated = with_command(parsed.as_ref().unwrap_or(&new), exe, &args);
-                let indent = line_indent(text, m.val.0);
-                text.replace_range(m.val.0..m.val.1, &pretty_at(&updated, &indent));
-                Change::Updated
-            }
-            (Verdict::Same, _) => Change::Unchanged,
-            _ => Change::Custom,
-        };
-        out.push((name, change));
+        out.extend(change.map(|c| (name, c)));
     }
     if !text.ends_with('\n') {
         text.push('\n');
@@ -1000,6 +1044,53 @@ mod tests {
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!(v["mcp"]["solidcraft"]["command"], json!([EXE, "mcp"]));
         assert_eq!(v["mcp"]["solidcraft"]["enabled"], false);
+    }
+
+    /// #46288: OpenCode V2 keeps servers in `mcp.servers`; a registration there is the one it uses.
+    #[test]
+    fn an_opencode_v2_registration_is_not_duplicated() {
+        let v2 = |entry: &str| format!("{{\n  \"mcp\": {{\n    // mine\n    \"servers\": {{{entry}}}\n  }}\n}}\n");
+        let parse = |t: &str| serde_json::from_str::<Value>(&t.replace("// mine", "")).unwrap();
+        // Right, disabled and customised entries: the file stays byte for byte.
+        for (entry, change) in [
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}"#), Change::Unchanged),
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"], "disabled": true}}"#), Change::Unchanged),
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp", "--allow-any-path"]}}"#), Change::Custom),
+        ] {
+            let src = v2(&entry);
+            let (t, c) = edit(&src, Shape::OpenCode);
+            assert_eq!((t, c), (src, vec![("solidcraft", change)]), "{entry}");
+        }
+
+        // An old path is updated where it is.
+        let (t, c) = edit(&v2(r#""solidcraft": {"type": "local", "command": ["/old/solidcraft-cli", "mcp"], "disabled": true}"#), Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Updated)]);
+        assert_eq!(parse(&t), json!({"mcp": {"servers": {"solidcraft": {"type": "local", "command": [EXE, "mcp"], "disabled": true}}}}));
+
+        // With only other servers there, the new one joins them; removing gives the file back.
+        let src = v2(r#""other": {"type": "local", "command": ["o"]}"#);
+        let (mut t, c) = edit(&src, Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        assert_eq!(parse(&t)["mcp"]["servers"]["solidcraft"], json!({"type": "local", "command": [EXE, "mcp"]}));
+        assert!(parse(&t)["mcp"].get("solidcraft").is_none(), "{t}");
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert_eq!(t, src);
+
+        // A V1 entry beside the list, with none in it, is still the registration.
+        let beside = format!(r#"{{"mcp": {{"servers": {{}}, "solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}}}}}"#);
+        let (t, c) = edit(&beside, Shape::OpenCode);
+        assert_eq!((t.trim_end(), c), (beside.as_str(), vec![("solidcraft", Change::Unchanged)]));
+
+        // The second entry an earlier setup added goes with the first when turned off.
+        let entry = format!(r#"{{"type": "local", "command": ["{EXE}", "mcp"]}}"#);
+        let mut both = format!(r#"{{"mcp": {{"solidcraft": {entry}, "servers": {{"solidcraft": {entry}}}}}}}"#);
+        assert_eq!(edit_json(&mut both, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert_eq!(parse(&both), json!({"mcp": {"servers": {}}}));
+
+        // A V1 server that happens to be called `servers` is not the V2 list.
+        let (t, _) = edit(r#"{"mcp": {"servers": {"type": "local", "command": ["o"]}}}"#, Shape::OpenCode);
+        assert_eq!(parse(&t)["mcp"]["servers"], json!({"type": "local", "command": ["o"]}));
+        assert_eq!(parse(&t)["mcp"]["solidcraft"], json!({"type": "local", "command": [EXE, "mcp"], "enabled": true}));
     }
 
     #[test]
