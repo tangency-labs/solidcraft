@@ -12644,10 +12644,10 @@ fn blend_session(
         let mut apart = false;
         let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
-            let asked = match kind {
-                Blend::Chamfer => Some(b.clone_standing_for_self()?),
-                _ => None,
-            };
+            // (a body that can't be copied is chamfered without that check)
+            let asked = (kind == Blend::Chamfer)
+                .then(|| b.clone_standing_for_self().ok())
+                .flatten();
             let made = blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
