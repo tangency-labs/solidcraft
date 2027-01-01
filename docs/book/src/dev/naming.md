@@ -78,6 +78,14 @@ curve the profile segment lies on exactly; nothing is sampled.
   solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
   the ids and face names of the copied features. A cut or a join pasted without the feature that made
   the body chooses the largest piece anew.
+- **Pieces of an Unstitch.** An Unstitch of a whole body makes a body of every face. Each piece has the
+  name kept for its face (`Feature::pieces_by_face`, #46046), so it stays the same piece when a feature
+  before the Unstitch is switched off, added or moved. The list keeps the pieces whose face is gone: they
+  have their names when it is back, and until then a step on one says that the face it was made from is
+  gone, cut into several or part of another. A face of its own that is not in the list gets a name no
+  piece had. Faces that have only a number are counted among themselves, as every piece was before. The
+  session stores the list with an edit, never when a design opens; a list that does not give the pieces
+  the names stored in `body_names` was saved by a version that counts them, and is dropped.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 

@@ -1570,6 +1570,13 @@ pub(super) fn eval(
             if faces.is_empty() {
                 order_unstitch_pieces(&mb, f, &mut pieces, &mut rest);
             }
+            // Each piece of a whole body has the name of the face it is made from (#46046).
+            let by_face = (!f.pieces_by_face.is_empty())
+                .then(|| {
+                    let from: Vec<Option<usize>> = pieces.iter().map(only_source_face).collect();
+                    crate::piece_faces::piece_names(doc, st, f, &crate::naming::names(&mb), &from)
+                })
+                .flatten();
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -1592,7 +1599,10 @@ pub(super) fn eval(
                 None => (pieces, Vec::new()),
             };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
+                let name = match by_face.as_ref().and_then(|names| names.get(k)) {
+                    Some(name) => name.clone(),
+                    None => new_name(st, f, slots.get(k).copied().unwrap_or(k)),
+                };
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -5906,6 +5916,16 @@ impl Ord for UnstitchGeomKey {
 /// Finite exact bounding box of `piece`, or `None` if unavailable or non-finite.
 fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3> {
     piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+}
+
+/// The face of its source body that `piece`, one face taken out of it, was.
+fn only_source_face(piece: &kernel::Body) -> Option<usize> {
+    let history = piece.history()?;
+    let mut from = history.faces.iter().flat_map(|prov| &prov.origins).filter_map(|origin| match *origin {
+        kernel::history::FaceOrigin::Face { operand: 0, face } => Some(face),
+        _ => None,
+    });
+    from.next().filter(|_| from.next().is_none())
 }
 
 /// First non-fallback face name carried by `piece` from its source body `source_names`, in the order

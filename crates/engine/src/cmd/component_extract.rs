@@ -739,6 +739,17 @@ fn follow_drawings(
 /// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
 /// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
 fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
+    // An Unstitch names its pieces by the faces' names of before: it counts them, as they are all there
+    // under the names stored in their order, until the edit ends and stores today's (#46046).
+    let unstitched: Vec<u64> = next.doc.features.iter().filter(|f| !ids.contains(&f.id) && !f.pieces_by_face.is_empty()).map(|f| f.id).collect();
+    for id in &unstitched {
+        if let Some(f) = next.doc_mut().feature_mut(*id) {
+            f.pieces_by_face.clear();
+        }
+    }
+    if !unstitched.is_empty() {
+        next.refresh();
+    }
     let recorded = |f: &&solidcraft_doc::Feature| !ids.contains(&f.id) && f.name_kept_by.as_ref().is_some_and(|record| !record.is_empty());
     let features: Vec<u64> = next.doc.features.iter().filter(recorded).map(|f| f.id).collect();
     for id in features {
