@@ -53,6 +53,9 @@ pub(crate) struct Counts {
     /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
     pub edge_lookups: usize,
     pub measures: usize,
+    /// Points asked for inside a tool's faces ([`super::a_tool_face_lies_off`]), each of which takes
+    /// a second kernel form of the whole body.
+    pub tool_face_points: usize,
     pub body_searches: usize,
     /// Bodies walked to tell what a feature changed of them ([`crate::eval::placement_reuse`]'s proof).
     pub placement_body_walks: usize,
@@ -154,6 +157,7 @@ thread_local! {
             smooth_edges: 0,
             edge_lookups: 0,
             measures: 0,
+            tool_face_points: 0,
             body_searches: 0,
             placement_body_walks: 0,
             step_body_walks: 0,
@@ -392,6 +396,7 @@ pub(crate) fn add(delta: Counts) {
         smooth_edges,
         edge_lookups,
         measures,
+        tool_face_points,
         body_searches,
         placement_body_walks,
         step_body_walks,
@@ -455,6 +460,7 @@ pub(crate) fn add(delta: Counts) {
         c.smooth_edges += smooth_edges;
         c.edge_lookups += edge_lookups;
         c.measures += measures;
+        c.tool_face_points += tool_face_points;
         c.body_searches += body_searches;
         c.placement_body_walks += placement_body_walks;
         c.step_body_walks += step_body_walks;
@@ -4673,8 +4679,51 @@ fn slots_and_studs_in_line_with_others_are_told_without_measuring() {
         let result = model.result(fourth).unwrap();
         assert!(result.error.is_none() && result.warning.is_none(), "{operation:?} at {z}: {:?} {:?}", result.error, result.warning);
         assert_eq!(work.measures, 0, "{operation:?} at {z}: {work:?}");
+        // Nor is a second form of the body made to find a point inside one: an edge tells (#33108).
+        assert_eq!(work.tool_face_points, 0, "{operation:?} at {z}: {work:?}");
         let expected = 8000.0 + 4.0 * change;
         assert!((volume(&model, "A") - expected).abs() < 1e-6, "{operation:?} at {z}: {}", volume(&model, "A"));
+    }
+}
+
+/// An edge tells that a cut or a join changed the body only where it did (#33108): a tool in the
+/// open, one that touches a face, an edge or a hole's wall, one that fills a hole made before, and
+/// one that overlaps a wall by less than the edges' tolerance all leave the material as it was.
+/// The tools that take or add some are told by an edge, straight or round.
+#[test]
+fn a_tools_edge_tells_only_where_the_material_changed() {
+    let brick = |min: [f64; 3], size: [f64; 3]| {
+        let min = Vec3::new(min[0], min[1], min[2]);
+        kernel::box_solid(min, min + Vec3::new(size[0], size[1], size[2])).unwrap()
+    };
+    let rod = |x: f64, y: f64, r: f64| kernel::cylinder(Vec3::new(x, y, -1.0), Vec3::Z, r, 12.0).unwrap();
+    let plate = brick([0.0; 3], [40.0, 20.0, 10.0]);
+    let plate = kernel::boolean(&plate, &brick([5.0, 3.0, -1.0], [3.0, 5.0, 12.0]), kernel::BoolOp::Cut).unwrap().unwrap();
+    let plate = kernel::boolean(&plate, &rod(30.0, 10.0, 2.0), kernel::BoolOp::Cut).unwrap().unwrap();
+    let tools = [
+        ("in the open", brick([50.0, 0.0, 0.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("on the top", brick([20.0, 3.0, 10.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("on a side", brick([40.0, 3.0, 2.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("along an edge", brick([40.0, 3.0, 10.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("in the slot", brick([5.0, 3.0, -1.0], [3.0, 5.0, 12.0]), kernel::BoolOp::Cut, false),
+        ("in part of the slot", brick([5.0, 4.0, 2.0], [3.0, 2.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("in the hole", rod(30.0, 10.0, 2.0), kernel::BoolOp::Cut, false),
+        ("a hair into the top", brick([20.0, 3.0, 10.0 - 1e-7], [3.0, 5.0, 4.0]), kernel::BoolOp::Cut, false),
+        ("inside, joined", brick([20.0, 3.0, 2.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Union, false),
+        ("a slot", brick([20.0, 3.0, -1.0], [3.0, 5.0, 12.0]), kernel::BoolOp::Cut, true),
+        ("a pocket", brick([20.0, 3.0, 6.0], [3.0, 5.0, 8.0]), kernel::BoolOp::Cut, true),
+        ("a longer slot", brick([5.0, 3.0, -1.0], [3.0, 9.0, 12.0]), kernel::BoolOp::Cut, true),
+        ("a round hole", rod(20.0, 10.0, 2.0), kernel::BoolOp::Cut, true),
+        ("a wider hole", rod(30.0, 10.0, 3.0), kernel::BoolOp::Cut, true),
+        ("a stud", brick([20.0, 3.0, 10.0], [3.0, 5.0, 4.0]), kernel::BoolOp::Union, true),
+    ];
+    for (name, tool, op, changed) in tools {
+        let made = kernel::boolean(&plate, &tool, op).unwrap().unwrap();
+        let (was, is) = (kernel::measure(&plate).unwrap().volume, kernel::measure(&made).unwrap().volume);
+        assert_eq!((was - is).abs() > 1e-3, changed, "{name}: {was} to {is}");
+        let faces: Vec<usize> = (0..made.face_count()).collect();
+        let told = faces.iter().any(|&f| super::a_tool_edge_lies_off(&plate, &made, &[f]));
+        assert_eq!(told, changed, "{name}");
     }
 }
 
