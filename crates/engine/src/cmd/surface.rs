@@ -2901,6 +2901,50 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
+    /// SolidCraft #44305: Surface Fillet between a leaning flat sheet and a 5 mm trough near the
+    /// largest radius that fits must decrease smoothly in area across `0.885..=0.920 mm`, without
+    /// jumping at radii where the rational spine subdivides a segment to unfold its control net.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn surface_fillet_near_largest_radius_changes_smoothly_across_radii() {
+        let mut prev_area = f64::INFINITY;
+        let mut prev_step: Option<f64> = None;
+        for r in [0.885, 0.890, 0.895, 0.900, 0.905, 0.910, 0.915, 0.920] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S1", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0.0, -5.0], "sweep": 90, "id": "arc1"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S1", "curves": ["arc1"], "distance": 6, "body_name": "Trough"}));
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"name": "SS", "plane": {"origin": [0, 2, -1], "x_dir": [1, 0, 0], "y_dir": [0, 0.9486832980505138, -0.31622776601683794]}}),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [[0, 0], [5.498979485566355, 0], [4.6, 6.324555320336759], [0, 6.324555320336759]], "closed": true}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SS", "body_name": "Sheet"}));
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "Sheet", "point": [1.0, 5.0, -2.0]}, "b": {"body": "Trough", "point": [1, 5, -4.898979485566356]}, "radius": r, "extend": true}),
+            );
+            let got = area(&s, "Sheet");
+            if prev_area.is_finite() {
+                let step = prev_area - got;
+                assert!(step > 0.05 && step < 0.08, "r={r:.3}: non-smooth area step {step:.4} (prev={prev_area:.4}, got={got:.4})");
+                if let Some(ps) = prev_step {
+                    assert!((step - ps).abs() < 0.01, "r={r:.3}: second difference jump {step:.4} vs {ps:.4}");
+                }
+                prev_step = Some(step);
+            }
+            prev_area = got;
+        }
+    }
+
     /// Surface Fillet with a hold line (#30367): the sheets of
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets` (A in XY, B in XZ, kept at y > 0 and
     /// z > 0), the round held to the line y = 2 + (x + 10) / 10 on A, drawn from x = -10 to 10. A
@@ -22758,6 +22802,51 @@ mod tests {
         }
     }
 
+    /// `blend-surface-corner-chains-0.69.0.sc` was saved by SolidCraft 0.69.0 from #30968's script:
+    /// two rounded corners, one patch 10 above the other, each a line-arc-line chain, blended G2.
+    /// 0.69.0 built the blend with the warning "the blend's boundary lies up to 0.0571 mm from the
+    /// edges it was built on". Opened beside a window it shows that; the rebuild (the square
+    /// pairing's make pending file and the blend-fit salt) refines the stations until the boundary
+    /// lies within 0.001 mm of the edges, so BlendChain is said to have come out differently and is
+    /// kept as saved. Undo shows the rebuilt blend, with no warning, and Stitch sews it to both
+    /// patches, leaving only their 6 outer edges open.
+    #[test]
+    fn a_blend_between_corner_chains_saved_by_0_69_0_rebuilds_on_its_edges() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-surface-corner-chains-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let blend = |s: &Session| s.model.results.iter().find(|r| r.name == "Blend1").map(|r| (r.error.clone(), r.warning.clone()));
+        let saved = blend(&s).and_then(|(_, w)| w).unwrap_or_default();
+        assert!(saved.contains("0.0571 mm"), "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("BlendChain came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(blend(&s), Some((None, None)), "the rebuilt blend fits its edges");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["PatchA", "PatchB", "BlendChain"]}));
+        assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
+    }
+
+    /// `blend-surface-flat-jog-0.70.0.sc` was saved by SolidCraft 0.70.0: at one height, a box's rim
+    /// sloping from y 0 to -12 over 100, and a rim jogging from y 16 to 19 at x = 38, both corners
+    /// rounded 1, blended G0. The flat sheet between them is 100 x 16 + 62 x 3 + 100 x 12 / 2 = 2386
+    /// mm², the two rounds' corners cancelling. 0.70.0's rounds the jog off by up to 0.33 mm, but
+    /// not a quarter, half or three quarters along its edge, and the area moves by 0.003 %: it is
+    /// kept as saved with a note, and Undo shows the rebuilt sheet.
+    #[test]
+    fn a_flat_blend_beside_a_jog_saved_by_0_70_0_is_said_to_differ() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-surface-flat-jog-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let area = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Blend").unwrap().body).unwrap().area;
+        assert!((area(&s) - 2385.927199).abs() < 1e-5, "0.70.0's own sheet: {}", area(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Blend came out differently") && said.contains("its edge through ("), "{said}");
+        assert!((area(&s) - 2385.927199).abs() < 1e-5, "kept as saved: {}", area(&s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s) - 2386.0).abs() < 1e-4, "rebuilt: {}", area(&s));
+    }
+
     /// Crowning a blend with `bulge` shapes its middle and leaves its boundary on the rims: the
     /// blend's own boundary rows are the Hermite rows the `g1` condition set, and only the
     /// interior is shaped, so the seam's continuity cannot change. Measured here by the sewn
@@ -22807,6 +22896,34 @@ mod tests {
             let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
             assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 15.0).abs() < 1e-9, "the rims stay the boxes' tops at bulge {bulge}: {bb:?}");
         }
+    }
+
+    /// `surface.blend` between two line-arc-line chains, the corners of two flat patches rounded
+    /// r 15, 10 mm apart (#30968): the blend fits its edges within `BLEND_FIT`, so it carries no
+    /// warning, and Stitch sews it to both patches, leaving only their 6 outer edges open.
+    #[test]
+    fn a_blend_between_rounded_corner_chains_fits_them_and_stitches() {
+        let mut s = Session::default();
+        for (name, z, w, h) in [("B", 0, 68, 153), ("A", 10, 42, 126)] {
+            run(&mut s, "sketch.create", json!({"name": format!("Sketch{name}"), "plane": "XY", "offset": z}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, h], [0, h], [0, 0]]}));
+            run(&mut s, "sketch.fillet", json!({"a": "l2", "b": "l3", "radius": 15}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"body_name": format!("Patch{name}"), "profiles": [0], "sketch": format!("Sketch{name}")}));
+        }
+        let r = run(
+            &mut s,
+            "surface.blend",
+            json!({
+                "body_name": "BlendChain",
+                "continuity": ["g2", "g2"],
+                "from": {"body": "PatchA", "edges": [[42, 55, 10], [37.6066, 121.6066, 10], [13.5, 126, 10]]},
+                "to": {"body": "PatchB", "edges": [[68, 69, 0], [63.6066, 148.6066, 0], [26.5, 153, 0]]},
+            }),
+        );
+        assert_eq!(r["warning"], json!(null), "{r}");
+        let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["PatchA", "PatchB", "BlendChain"]}));
+        assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
     }
 
     /// `surface.blend`: the top rims of two boxes facing each other across a 10 mm gap, bridged

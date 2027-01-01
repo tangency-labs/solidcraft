@@ -248,6 +248,8 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// Each body an Align moves, with its move in the world (`dialogs_align::shown_moves`).
+    pub align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     /// The box of each body the ground shadow lies under in place of the `replaced` ones
     /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
     /// (a tool shown alone), and the design's bodies keep their shadows.
@@ -259,6 +261,14 @@ pub struct Built {
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
     /// takes its build of a round or chamfer and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
+    /// The checks of a previewed Joint Plate (`dialogs_frame::joint_plate_checks`).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
+    /// The preview plate (and packer) body names of a previewed Joint Plate, grouped by ticked
+    /// joint index (`0..n_ticked`). Their meshes live in `plates`.
+    pub joint_plate_groups: Vec<(usize, Vec<String>)>,
+    /// The preview meshes of frame tubes modified (drilled) by a previewed Joint Plate, so
+    /// hovering a Member Reach row can light the live previewed tube.
+    pub joint_plate_tubes: Vec<(String, Arc<Mesh>)>,
 }
 
 /// A preview's evaluation ([`Built::evaluated`]).
@@ -404,6 +414,8 @@ struct AlignEase {
     start: f64,
     from: solidcraft_engine::doc::Mat,
     to: solidcraft_engine::doc::Mat,
+    /// The Match frames picks `built` was computed for: the shown ones from its first step on.
+    picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     built: Built,
 }
 
@@ -418,6 +430,8 @@ pub struct PreviewState {
     ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
+    /// The move of each body the shown Align moves, for one that is not eased.
+    align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
     frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
@@ -551,6 +565,12 @@ pub struct PreviewState {
     /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
     /// body's mesh under the pointer only where the ray meets its box.
     row_boxes: Vec<(String, Aabb3)>,
+    /// The checks of the previewed Joint Plate, for its dialog (see [`Built::joint_plate_checks`]).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
+    /// The preview plate body names of a Joint Plate, grouped by ticked joint index.
+    pub joint_plate_groups: Vec<(usize, Vec<String>)>,
+    /// The preview meshes of frame tubes modified by a previewed Joint Plate.
+    pub joint_plate_tubes: Vec<(String, Arc<Mesh>)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -694,6 +714,15 @@ impl PreviewState {
             .map(|body| (body.name.as_str(), &body.mesh, &body.bounds))
     }
 
+    /// The preview mesh of a frame tube modified by a previewed Joint Plate, while the preview
+    /// shows without an error.
+    pub(crate) fn joint_plate_tube_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.joint_plate_tubes.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    }
+
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
     pub(crate) fn layer_shown(&self) -> Option<u64> {
         self.layer.map(|(key, _)| key)
@@ -765,6 +794,8 @@ impl PreviewState {
         self.plates.clear();
         self.members.clear();
         self.row_boxes.clear();
+        self.joint_plate_groups.clear();
+        self.joint_plate_tubes.clear();
         self.casts = None;
         if self.active || !self.replaced.is_empty() {
             self.active = false;
@@ -780,6 +811,7 @@ impl PreviewState {
         self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
+        self.align_moves.clear();
         self.retain_joint_pose = false;
         self.frame_picks = None;
         self.shown_frame_picks = None;
@@ -817,6 +849,7 @@ impl PreviewState {
         self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
+        self.joint_plate_checks = None;
         self.sketches.clear();
         self.busy = false;
         self.rolled_back = false;
@@ -888,7 +921,28 @@ impl PreviewState {
         Some(JointPose { source, generation: self.generation, joints })
     }
 
+    /// The move in the world the preview draws an Align's `body` at now, part of the way while it
+    /// eases. `None` while no preview shows, or where the move is not known.
+    pub(crate) fn align_body_at(&self, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+        let known = || self.align_moves.iter().find(|(name, _)| name == body).map(|(_, m)| *m);
+        self.align_pose.or_else(known).filter(|_| self.active && !self.rolled_back)
+    }
+
+    /// [`PreviewState::align_body_at`] of all the bodies an Align moves, when they move as one.
+    pub(crate) fn align_all_at(&self) -> Option<solidcraft_engine::doc::Mat> {
+        let mut at = self.effective_replaced().iter().map(|body| self.align_body_at(body));
+        let first = at.next()??;
+        at.all(|m| m.is_some_and(|m| crate::dialogs_align::near_pose(&m, &first))).then_some(first)
+    }
+
+    /// The Match frames picks the shown Align was computed for.
+    pub(crate) fn shown_align_picks(&self) -> Option<&crate::dialogs_align::frames::Picks> {
+        self.shown_frame_picks.as_deref()
+    }
+
     fn apply(&mut self, key: u64, job: Job) {
+        // The picks of the result on screen.
+        let before = self.shown_frame_picks.clone();
         self.note_fit(self.stream_now, &job);
         // An Align result is accepted only for its own command key. Its
         // animation can still paint after the user picks a different frame.
@@ -907,12 +961,17 @@ impl PreviewState {
             let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
             let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
             self.shown_key = Some(key);
-            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            // This frame still shows the result before it: the new picks go with the ease.
+            let picks = std::mem::replace(&mut self.shown_frame_picks, before);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, picks, built });
             return;
         }
-        // Anything else ends an eased move, and the part is shown where it stands again.
+        // Anything else ends an eased move, and the part is shown where it stands again, unless
+        // it stays up where it is for a refused change.
         self.align_ease = None;
-        self.align_pose = None;
+        if job.is_ok() || !self.keep_pose() {
+            self.align_pose = None;
+        }
         self.show(key, job);
     }
 
@@ -944,6 +1003,7 @@ impl PreviewState {
             Ok(b) => {
                 self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
+                self.align_moves = b.align_moves;
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
@@ -977,6 +1037,9 @@ impl PreviewState {
                 self.members = b.members;
                 let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
                 self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
+                self.joint_plate_checks = b.joint_plate_checks;
+                self.joint_plate_groups = b.joint_plate_groups;
+                self.joint_plate_tubes = b.joint_plate_tubes;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -1030,6 +1093,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.joint_plate_checks = None;
             }
         }
     }
@@ -1307,6 +1371,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sweep" => &["twist", "scale"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
+            // The sheet metal sizes dragged (#37089), a flange's own also for each edge, segment,
+            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line picked, the choices
+            // (Bend Position, Height From, the relief shapes), the side and the rule are the setup.
+            "sheet.flange" => FLANGE_SIZES,
+            "sheet.hem" => &["length", "gap"],
+            "sheet.jog" => &["offset", "angle", "radius"],
+            "sheet.fold" => &["angle", "radius"],
+            "sheet.path_flange" => &["radius"],
+            "sheet.corner_join" => &["overlap", "gap"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1340,8 +1413,60 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                 *value = Value::Null;
             }
         }
+        if command == "sheet.flange" {
+            for list in FLANGE_LISTS {
+                if let Some(rows) = params.get_mut(list) {
+                    blank_sizes(rows, fields);
+                }
+            }
+        }
     }
     Some(job_key(&setup, revision, colors))
+}
+
+/// The sizes of a flange that stream ([`stream_key`]), under the names they have on the flange
+/// itself and in the rows of its [`FLANGE_LISTS`].
+const FLANGE_SIZES: &[&str] = &[
+    "distance",
+    "height",
+    "angle",
+    "radius",
+    "offset",
+    "start_setback",
+    "end_setback",
+    "start_extension",
+    "end_extension",
+    "corner_relief",
+    // A segment's ends along its edge, and its relief's size.
+    "from",
+    "to",
+    "width",
+    "depth",
+    // A corner's.
+    "overlap",
+    "gap",
+];
+
+/// A flange's lists whose rows have sizes of their own: its edges (with their segments), its
+/// further bends and its corners.
+const FLANGE_LISTS: [&str; 3] = ["edges", "then", "corners"];
+
+/// Blanks the values named in `sizes` in `value` and everything it holds. The names stay: a row
+/// that gains or loses a size of its own is another setup.
+fn blank_sizes(value: &mut Value, sizes: &[&str]) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(|row| blank_sizes(row, sizes)),
+        Value::Object(row) => {
+            for (name, value) in row.iter_mut() {
+                if sizes.contains(&name.as_str()) {
+                    *value = Value::Null;
+                } else {
+                    blank_sizes(value, sizes);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The colours the open dialog's preview is drawn in.
@@ -1630,6 +1755,7 @@ fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some(ease) = app.preview.align_ease.take() else { return };
+    app.preview.shown_frame_picks = ease.picks.clone();
     let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
     let bodies = ease.built.replaced.clone();
     let centre = {
@@ -1907,12 +2033,32 @@ fn compute_visible(s: &Session, cmds: &[(String, Value)], colors: Colors, corner
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
 /// show their result in place of the bodies they change. When the feature fails (a boolean the
-/// kernel can't do yet), the tool body is still shown, with the error.
+/// kernel can't do yet), the tool body is still shown, with the error. A Joint Plate's checks come
+/// with it, even when the plate is refused: nothing is drawn then, and the error stands.
 pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let outcome = compute_scene(s, cmds, colors);
+    // Reuse checks recorded during evaluation when the Joint Plate built cleanly; only fall back
+    // to the standalone layout pass when the feature failed (or came from a cache without checks).
+    if let Ok(ref b) = outcome.job
+        && b.joint_plate_checks.is_some()
+    {
+        return outcome;
+    }
+    let Some(checks) = crate::dialogs_frame::joint_plate_checks(s, cmds) else { return outcome };
+    let mut b = match outcome.job {
+        Ok(b) => b,
+        // Empty states: a scene with nothing in it.
+        Err(e) => Built { error: Some(e), ..build_tool(&ModelState::default(), &ModelState::default(), colors, "join") },
+    };
+    b.joint_plate_checks = Some(checks);
+    WorkerResult { job: Ok(b), unretried: outcome.unretried }
+}
+
+fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -2084,6 +2230,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     b.centrelines = crate::dialogs_frame::centrelines(&p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
+    b.align_moves = crate::dialogs_align::shown_moves(s, &p, cmds, &b.replaced);
     if let Some((command, params)) = cmds.first() {
         let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
@@ -2145,8 +2292,73 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
+    let jp_id = joint_plate_feature_id(cmds, &p);
+    b.joint_plate_checks = jp_id.and_then(|id| result(id)?.joint_plate_checks(id).map(<[_]>::to_vec));
+    let (jp_plates, jp_groups, jp_tubes) = joint_plate_bodies(jp_id, &p, &b.replaced);
+    b.plates.extend(jp_plates);
+    b.joint_plate_groups = jp_groups;
+    b.joint_plate_tubes = jp_tubes;
     b.members = crate::dialogs_frame::member_bodies(&p);
     WorkerResult::settled(Ok(b))
+}
+
+/// The feature id of a previewed `FrameJointPlate` (either newly created or redefined).
+fn joint_plate_feature_id(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<u64> {
+    use solidcraft_engine::doc::FeatureKind;
+    p.replies
+        .iter()
+        .filter_map(|r| r.get("feature").and_then(Value::as_u64))
+        .chain(cmds.iter().filter_map(|(c, params)| (c == "timeline.redefine").then(|| params.get("feature").and_then(Value::as_u64)).flatten()))
+        .find(|&id| matches!(p.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::FrameJointPlate { .. })))
+}
+
+/// The bodies created by a previewed `FrameJointPlate` (grouped by ticked joint index `0..n_ticked`)
+/// together with any cut member tubes in `replaced` whose updated meshes live in `p.after`.
+#[allow(clippy::type_complexity)]
+fn joint_plate_bodies(
+    feature_id: Option<u64>,
+    p: &solidcraft_engine::Preview,
+    replaced: &[String],
+) -> (Vec<(String, Arc<Mesh>)>, Vec<(usize, Vec<String>)>, Vec<(String, Arc<Mesh>)>) {
+    use solidcraft_engine::doc::{FeatureKind, joint_plate::Sides};
+    let Some(id) = feature_id else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Some(FeatureKind::FrameJointPlate { joints, sides, .. }) = p.doc.feature(id).map(|f| &f.kind) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let created: Vec<_> = p.after.bodies.iter().filter(|b| b.feature == id).collect();
+    let per_joint = if matches!(sides, Sides::Both) { 2 } else { 1 };
+    let mut plates = Vec::new();
+    let mut groups = Vec::new();
+    let mut cursor = 0usize;
+    for joint_idx in 0..joints.len() {
+        let mut names = Vec::new();
+        let mut got_plates = 0usize;
+        while let Some(body) = created.get(cursor) {
+            if got_plates >= per_joint {
+                break;
+            }
+            names.push(body.name.clone());
+            plates.push((body.name.clone(), body.mesh()));
+            got_plates += 1;
+            cursor += 1;
+        }
+        // Any packers immediately following this joint's plates belong to the same joint.
+        while let Some(body) = created.get(cursor) {
+            if !body.name.starts_with("Joint plate packer ") {
+                break;
+            }
+            names.push(body.name.clone());
+            plates.push((body.name.clone(), body.mesh()));
+            cursor += 1;
+        }
+        if !names.is_empty() {
+            groups.push((joint_idx, names));
+        }
+    }
+    let tubes = replaced.iter().filter_map(|name| p.after.body(name).filter(|mb| mb.feature != id).map(|mb| (mb.name.clone(), mb.mesh()))).collect();
+    (plates, groups, tubes)
 }
 
 /// The bodies a report's `ends` name (an Endplate Connector's plates), with their meshes in
@@ -2424,10 +2636,14 @@ fn preview_scene(sc: GpuScene) -> Built {
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
+        joint_plate_groups: Vec::new(),
+        joint_plate_tubes: Vec::new(),
     }
 }
 
@@ -3092,10 +3308,14 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
+        joint_plate_groups: Vec::new(),
+        joint_plate_tubes: Vec::new(),
     }
 }
 
@@ -3379,7 +3599,13 @@ impl SurfaceIndex {
     fn contains(&self, p: Vec3) -> bool {
         let (x, y, z) = (self.cell_of(p.x, 0), self.cell_of(p.y, 1), self.cell_of(p.z, 2));
         let Some(cell) = self.cells.get((x * self.res + y) * self.res + z) else { return false };
+        // A cell can hold many triangles much smaller than itself (the rims of holes in a large
+        // plate). Where `p` is past a triangle's box by more than the tolerance, the distance is
+        // not worked out: that was most of the time of a preview (#42198).
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
+            if cad_geom::simplify::is_past_triangle_box(p, *a, *b, *c, self.tol) {
+                return false;
+            }
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
             cad_geom::simplify::closest_on_triangle(p, *a, *b, *c).dist(p) < self.tol
@@ -3727,6 +3953,12 @@ mod tests {
         let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
         pv.apply(1, Ok(pose()));
         assert!(pv.keep_pose());
+        // A refused change leaves the part up where it is shown, and what is lit on it there.
+        let shown = solidcraft_engine::doc::rigid(cad_values::Vec3::X, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        pv.align_pose = Some(shown);
+        pv.apply(1, Err("invalid alignment".into()));
+        assert!(pv.active && pv.align_body_at("Lid") == Some(shown));
+        pv.error = None;
         h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
         pv.frame_picks = preview_picks(&h.app);
         pv.show(1, Ok(pose()));
@@ -3918,10 +4150,14 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: None,
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,
+            joint_plate_checks: None,
+            joint_plate_groups: Vec::new(),
+            joint_plate_tubes: Vec::new(),
         }
     }
 
@@ -5185,6 +5421,37 @@ mod tests {
             assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
         }
         assert!(SurfaceIndex::new(&Mesh::default()).is_none());
+    }
+
+    /// #42198: a grid cell that holds many small triangles measures a point only against those
+    /// beside it, and answers as a scan does. 800 triangles of a sheet lie in one cell, as a
+    /// triangle far away makes the grid coarse: a point off the sheet was measured against all 800,
+    /// at every step of a drag.
+    #[test]
+    fn a_crowded_cell_measures_only_the_triangles_beside_the_point() {
+        let mut m = sheet(20, 0.0);
+        let first = m.positions.len() as u32;
+        m.positions.extend([Vec3::new(1000.0, 1000.0, 0.0), Vec3::new(1001.0, 1000.0, 0.0), Vec3::new(1000.0, 1001.0, 0.0)]);
+        m.normals.extend([Vec3::Z; 3]);
+        m.triangles.push([first, first + 1, first + 2]);
+        m.tri_face.push(400);
+        let index = SurfaceIndex::new(&m).unwrap();
+        for k in 0..2000 {
+            let f = k as f64;
+            let p = Vec3::new((f * 0.37).rem_euclid(30.0) - 5.0, (f * 0.61).rem_euclid(30.0) - 5.0, (f * 0.13).rem_euclid(8.0) - 4.0);
+            assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
+        }
+        let measured = |z: f64| {
+            let before = TRIANGLES_MEASURED.with(std::cell::Cell::get);
+            for k in 0..400 {
+                let p = Vec3::new(f64::from(k % 20) + 0.5, f64::from(k / 20) + 0.5, z);
+                assert_eq!(index.contains(p), z == 0.0, "{p:?}");
+            }
+            TRIANGLES_MEASURED.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(measured(5.0), 0, "a point 5 above the sheet, past the tolerance, is beside no triangle");
+        let on = measured(0.0);
+        assert!(on <= 10 * 400, "400 points on the sheet measured {on} triangles, not a few each");
     }
 
     /// How many triangles classifying the faces of a sheet of `n × n` squares, against an old

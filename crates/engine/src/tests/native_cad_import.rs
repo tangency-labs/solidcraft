@@ -93,8 +93,9 @@ fn freecad_and_rhino_files_come_in_as_a_component_named_after_the_file() {
         assert_eq!(s.doc.feature(feature).unwrap().kind.type_name(), "BaseFeature", "{name}");
         assert_eq!(s.doc.feature(feature).unwrap().component, r["component"].as_u64().unwrap(), "{name}");
         assert!((volume(&mut s) - (6000.0 + 125.0)).abs() < 1e-6, "{name}");
-        // Rhino keeps the object's name; cadmpeg leaves FreeCAD's label out, so it is the file's.
+        // Rhino keeps the object's name, FreeCAD its label.
         assert!(body_names(&s).iter().any(|n| n == "Block" || n == "block"), "{name}: {:?}", body_names(&s));
+        assert!(body_names(&s).iter().any(|n| n == "Block"), "{name}: {:?}", body_names(&s));
         assert_eq!(s.active_component, 0, "{name}: the active component is unchanged");
 
         // As written the block spans 10 × 20 × 30; up: y stands it up, (x, y, z) → (x, -z, y).
@@ -446,6 +447,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         split_names: Vec::new(),
         profile_frame: None,
         added_by_open: None,
+        scan_mesh_source: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             sketch: solidcraft_doc::sketch::Sketch::new(),
