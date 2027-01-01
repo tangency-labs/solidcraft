@@ -560,7 +560,7 @@ struct Writer {
     /// earlier features too; writing it with every state grew with the square of the features
     /// (88 % of a 5,484-feature design's records, past the manifest's limit, #43320).
     feature_bodies: Vec<Json>,
-    feature_body_index: HashMap<u64, HashMap<Vec<String>, usize>>,
+    feature_body_index: HashMap<u64, HashMap<Arc<[String]>, usize>>,
     /// What features say on their rows ([`FeatureNotes`]), each distinct value of a feature once: a
     /// state holds those of every feature before it too.
     feature_notes: Vec<Json>,
@@ -697,6 +697,12 @@ impl Writer {
             names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
         if !parted.is_empty() {
             record["parted"] = json!(parted);
+        }
+        // The names other bodies lent faces in builds before (`FaceInfo::lent`), by face, beside
+        // `info` as well.
+        let lent: Vec<(usize, &String)> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.lent.as_ref()?))).collect();
+        if !lent.is_empty() {
+            record["lent"] = json!(lent);
         }
         // The names faces had before a projected curve was laid out anew, beside `info` as well.
         let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
@@ -1021,6 +1027,9 @@ impl Writer {
         if self.keep_moved && !st.moved.is_empty() {
             r["moved"] = serde_json::to_value(&st.moved).ok()?;
         }
+        if !st.joint_welds.is_empty() {
+            r["joint_welds"] = serde_json::to_value(&st.joint_welds).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1193,6 +1202,10 @@ impl Model {
                         if let Some(code) = &r.error_code {
                             f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
                         }
+                        // What was picked on its faces says so ([`FeatureResult::failed_itself`]).
+                        if r.failed_itself {
+                            f["failed_itself"] = json!(true);
+                        }
                         if let Some(w) = &r.warning {
                             f["warning"] = json!(w);
                         }
@@ -1274,11 +1287,11 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
-            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
-                records["rib_draft_records"] = json!(1);
+            if let Some(needed) = rib_draft_records(doc) {
+                records["rib_draft_records"] = json!(needed);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
-                records["rim_anchor_records"] = json!(1);
+                records["rim_anchor_records"] = json!(rim_records(doc));
             }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
@@ -1366,6 +1379,18 @@ fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
 }
 
+/// What a build must know of drafted walls to have computed `doc`'s: 1 for the draft itself, 2
+/// where a wall has its thickness on its support ([`crate::RibThicknessAt`]). An older build keeps
+/// that choice in the file and builds the wall with its thickness at the sketch.
+fn rib_draft_records(doc: &Document) -> Option<u64> {
+    let needed = |f: &crate::Feature| match f.kind {
+        FeatureKind::Rib { draft: Some(_), thickness_at: crate::RibThicknessAt::Support, .. } => Some(2),
+        FeatureKind::Rib { draft: Some(_), .. } => Some(1),
+        _ => None,
+    };
+    doc.features.iter().filter_map(needed).max()
+}
+
 fn has_inclined_walls(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }))
 }
@@ -1444,6 +1469,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(lent) = n.get("lent") {
+                let lent: Vec<(usize, String)> = decode(lent).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in lent {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.lent = Some(name);
                 }
             }
             if let Some(earlier) = n.get("earlier") {
@@ -1634,12 +1665,12 @@ impl SavedModel {
         }
         // The bodies features made or changed. A model saved by 0.68 to 0.76 has no such list: its
         // states hold the entries themselves.
-        let mut feature_bodies: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut feature_bodies: Vec<(u64, Arc<[String]>)> = Vec::new();
         let mut feature_body_weight = vec![0usize];
         if records.get("feature_bodies").is_some() {
             for r in list("feature_bodies")? {
-                let (feature, names): (u64, Vec<String>) = decode(r).map_err(|_| bad("saved model: feature bodies"))?;
-                // What each entry costs to clone: itself, its names and their text.
+                let (feature, names): (u64, Arc<[String]>) = decode(r).map_err(|_| bad("saved model: feature bodies"))?;
+                // Keep charging the full expansion budget even though states now share the names.
                 let text = names.iter().fold(0usize, |n, name| n.saturating_add(name.len())) / 64;
                 let weight = names.len().saturating_add(text).saturating_add(1);
                 feature_body_weight.push(feature_body_weight.last().copied().unwrap_or(0).saturating_add(weight));
@@ -1825,6 +1856,7 @@ impl SavedModel {
                 },
                 first_box_pick: false,
                 exact_box_pick: false,
+                building: None,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1876,6 +1908,19 @@ impl SavedModel {
                         map
                     }
                     None => BTreeMap::new(),
+                },
+                // Kept since joint plate welds (#21885); a model saved before has none.
+                joint_welds: match s.get("joint_welds") {
+                    None => Vec::new(),
+                    Some(v) => {
+                        let welds: Vec<crate::joint_plate::JointWeld> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if welds.len() > crate::joint_plate::MAX_WELD_RUNS
+                            || welds.iter().any(|w| w.points.len() > crate::joint_plate::MAX_RUN_POINTS)
+                        {
+                            return Err(bad("saved model: weld run"));
+                        }
+                        welds
+                    }
                 },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
@@ -1946,6 +1991,8 @@ impl SavedModel {
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 mating: BTreeMap::new(),
+                // A Joint Plate's checks are computed when the feature evaluates.
+                joint_plate_checks: BTreeMap::new(),
                 plane_trim_pieces: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
@@ -2079,8 +2126,7 @@ impl SavedModel {
     }
 
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
-        self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
-            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
+        rib_draft_records(doc).is_none_or(|needed| self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(needed))
     }
 
     /// Whether the build that computed this model reads the distances `doc`'s features have beside
@@ -2146,6 +2192,18 @@ impl SavedModel {
         let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
         let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
         Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
+    }
+
+    /// The features whose saved result the kernel's making of bodies (`make`) has changed since: their
+    /// record's tag has a lower number for that family than this build. A feature without a tag, or
+    /// that made nothing, is not among them.
+    #[must_use]
+    pub fn made_by_older_kernel(&self) -> std::collections::BTreeSet<u64> {
+        use kernel::result_versions::{Family, version};
+        let own = u64::from(version(Family::Make));
+        let made = |f: &Json| f.get("results").and_then(|tag| tag.get(Family::Make.name())).and_then(Json::as_u64);
+        let features = self.records.get("features").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+        features.iter().filter(|f| made(f).is_some_and(|n| n < own)).filter_map(|f| f.get("id").and_then(Json::as_u64)).collect()
     }
 
     /// The features of `doc` that this model has built and that fail in `model`, the same design
@@ -2503,6 +2561,7 @@ impl Model {
                 name: f.name.clone(),
                 error: None,
                 error_code: None,
+                failed_itself: false,
                 internal: false,
                 warning: None,
                 unsettled_warning: None,
@@ -2609,7 +2668,7 @@ impl Model {
         }
         // Another build's model is still shown as saved while it rebuilds. An extension held by an
         // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
-        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(rim_records(doc));
         if rim_anchors_missing && fingerprints_match {
             return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
@@ -2710,7 +2769,7 @@ impl Model {
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
         let mut prepared_states = std::collections::HashSet::new();
-        let mut known_feature_bodies: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut known_feature_bodies = BTreeMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
         let mut stepper = super::CaptureStepper::new(doc, &vals);
@@ -2781,10 +2840,7 @@ impl Model {
                 && prepared_states.insert(at)
             {
                 prepared_now = true;
-                let original = matches!(
-                    &f.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                );
+                let original = crate::naming::makes_body_alone(&f.kind);
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
@@ -2826,6 +2882,7 @@ impl Model {
                 name: f.name.clone(),
                 error: error.filter(|_| failed),
                 error_code: error_code.filter(|_| failed),
+                failed_itself: failed && r.get("failed_itself").and_then(Json::as_bool).unwrap_or(false),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 unsettled_warning: None,
@@ -2986,6 +3043,11 @@ impl Model {
             if stale {
                 model.stamped_records = Some(doc.body_components.clone());
             }
+            // A failure the file kept stands only on the key of the components it reached, worked
+            // out here from the state it left, the one it failed on. Without it the failure would
+            // be evaluated again, and with it every kept feature after it (#37085).
+            let failures = doc.features.iter().zip(&model.results).filter(|(_, r)| !r.unkept && r.error.is_some());
+            model.component_keys = failures.map(|(f, r)| (f.id, component_digests.reachable_digest(doc, f, &r.state))).collect();
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state
             // in a thinned file written before `feature_bodies` was saved.
@@ -3060,6 +3122,7 @@ impl Model {
         model.leave_out_repaired_imports(doc);
         // Last, with the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
+        crate::eval::note_left_behind(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -3067,7 +3130,7 @@ impl Model {
 /// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
 /// designs saved before `feature_bodies` existed resolve modifying features (Combine, Fillet,
 /// Shell, Move, etc.) immediately without waiting for an upstream rebuild.
-fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Vec<String>>, state: &mut Arc<ModelState>) {
+fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Arc<[String]>>, state: &mut Arc<ModelState>) {
     if let Some(saved) = state.feature_bodies.get(&f.id) {
         known.insert(f.id, saved.clone());
     } else {
@@ -3075,7 +3138,7 @@ fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTr
         if touched.is_empty() {
             known.remove(&f.id);
         } else {
-            known.insert(f.id, touched);
+            known.insert(f.id, touched.into());
         }
     }
     let needs_update = known.keys().any(|fid| !state.feature_bodies.contains_key(fid));
@@ -3160,6 +3223,13 @@ fn has_rim_source(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
 }
 
+/// Which sheets of `doc`'s saved model have their place around the rim: 1 as a sketch made them, 2
+/// also after a step that keeps their sides (#40636), where `doc` has one.
+fn rim_records(doc: &Document) -> u64 {
+    let keeps_sides = |f: &Feature| matches!(f.kind, FeatureKind::SurfaceExtend { .. } | FeatureKind::ReverseNormal { .. });
+    if doc.features.iter().any(keeps_sides) { 2 } else { 1 }
+}
+
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
 /// a fold's or a jog's staying side or a numbered pick of an extension
 /// ([`Document::with_settled_sheet_picks`]), or the sheet a feature that names no body took
@@ -3232,6 +3302,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // A rebuild that takes the spline's cuts from the last few kept (`change_kept`) runs no
+        // operation, so a tag saved then leaves the cuts' family out.
+        FeatureKind::ShaftSpline { .. } => Some(Family::Boolean),
         // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
         // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
         // pattern's copies are moved, not made, so no operation of the kernel tags them.
@@ -3350,6 +3423,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),
@@ -4584,6 +4658,47 @@ mod tests {
         let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
         assert!(another_build.last_recomputed > 0);
         assert!(!another_build.has_unkept());
+    }
+
+    /// A saved model holding the one state `st`, as [`Model::saved_now`] writes it.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn saved_state(st: ModelState) -> SavedModel {
+        let mut w = Writer::default();
+        assert_eq!(w.state(&Arc::new(st)), Some(0));
+        let records = json!({
+            "features": [], "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
+            "surface_sheets": w.surface_sheets, "threads": w.threads, "rounds": w.rounds,
+            "sketch_key_sets": w.sketch_key_sets, "named_faces": w.named_faces,
+        });
+        SavedModel { records, bodies: w.bodies }
+    }
+
+    /// A state's joint plate weld runs are written and read back as they were; a run of more
+    /// points than the kernel gives is refused, as bad data.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn joint_welds_round_trip_through_a_saved_model() {
+        use crate::joint_plate::{JointWeld, JointWeldKind};
+        let run = |points: usize| JointWeld {
+            feature: 7,
+            plate: "Joint plate".into(),
+            kind: JointWeldKind::Flare,
+            size: None,
+            length: 12.5,
+            member: Some(1),
+            hidden: true,
+            points: (0..points).map(|i| Vec3::new(i as f64, 0.5, -50.0)).collect(),
+        };
+        let welds = vec![run(2), JointWeld { kind: JointWeldKind::Fillet, size: Some(6.0), member: None, hidden: false, ..run(3) }];
+        let saved = saved_state(ModelState { joint_welds: welds.clone(), ..Default::default() });
+        let states = saved.states().unwrap();
+        assert_eq!(states.first().map(|s| &s.joint_welds), Some(&welds));
+        // A state without runs writes no key, and reads back none.
+        let saved = saved_state(ModelState::default());
+        assert!(saved.records["states"][0].get("joint_welds").is_none());
+        assert!(saved.states().unwrap()[0].joint_welds.is_empty());
+        let saved = saved_state(ModelState { joint_welds: vec![run(crate::joint_plate::MAX_RUN_POINTS + 1)], ..Default::default() });
+        assert!(saved.states().is_err());
     }
 
     /// #35622: a model saved by 0.72.0 or before says nothing of its sketches' side names, which were guessed.

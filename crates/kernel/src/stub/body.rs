@@ -373,6 +373,14 @@ impl Body {
         }
     }
 
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors
@@ -729,6 +737,20 @@ impl Body {
         true
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
     /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
     /// to compare, so `false` (counted), the answer for a shape that was changed.
     #[must_use]
@@ -827,6 +849,14 @@ impl Body {
         self.held.vertex_point(id)?.ok().map(Vec3::from)
     }
 
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
+    }
+
     /// Its pieces.
     ///
     /// # Errors
@@ -880,6 +910,14 @@ impl Body {
         _face: Option<solidcraft_kernel_api::points::PointNormalFace>,
     ) -> Result<Vec<ClassifiedPoint>> {
         refused("classifying points with their normals")
+    }
+
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
     }
 
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
@@ -2241,6 +2279,14 @@ pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) 
     refused("a face chain")
 }
 
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("a face chain")
+}
+
 /// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
 /// can't take.
 ///
@@ -2333,12 +2379,22 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of a solid whose gaps are measured at many placements.
+pub struct GapSolid;
+
+impl GapSolid {
+    pub fn new(_body: &Body) -> Self {
+        Self
+    }
+}
+
 /// Stub of the bounded gap query between placed B-rep bodies.
 pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
+    _a: (&GapSolid, &[[f64; 4]; 4]),
+    _b: (&GapSolid, &[[f64; 4]; 4]),
     _precision: f64,
     _cutoff: f64,
+    _settle: (f64, usize),
     _remaining: &mut usize,
 ) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
     refused("the gap between solids")

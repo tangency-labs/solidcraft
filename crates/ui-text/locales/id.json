@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Seret tombol tengah memutar orbit, Shift+tombol tengah menggeser, Ctrl+seret tombol tengah secara vertikal memperbesar/memperkecil (ke bawah untuk memperbesar); gulir roda untuk zoom",
-  "nav.free_orbit.snap_help": "Mouse dan mouse 3D berputar melewati kedua kutub dan mempertahankan roll. Tahan Shift saat menyeret orbit untuk menjepret arah tampilan dan roll.",
+  "nav.free_orbit.snap_help": "Mouse berputar melewati kedua kutub dan mempertahankan roll. Mouse 3D mengikuti pengaturan ini, kecuali jika Anda memilih gaya orbit lain di halamannya sendiri. Tahan Shift saat menyeret orbit untuk menjepret arah tampilan dan roll.",
   "nav.free_orbit_upright.help": "Seret mouse ke samping memutar model mengelilingi sumbu vertikal dunia; seret ke atas dan bawah memiringkan model melewati puncak tanpa batas.",
   "nav.free_orbit_upright.label": "Putar mengelilingi sumbu vertikal",
   "nav.right_drag_orbits.label": "Seret kanan untuk orbit",
