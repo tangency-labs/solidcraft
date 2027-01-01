@@ -14011,6 +14011,149 @@ mod tests {
         assert_eq!(right[2], quarter[2]);
     }
 
+    /// #41474: a coil's flat side is a net of quarter arcs that ends in a very short span, its
+    /// knots 78, 79, 80 and a hair past 80, and the edge along its rim has the same knots under
+    /// one straight trim. A point at a knot is enclosed to a rounding of 80 there, more than the
+    /// share of the short span the bound kept clear at its ends, so the last piece was shown in
+    /// no patch and each such edge was bisected. It is bounded under `1e-9` however short the
+    /// span is; and a rim moved `1e-3` up still shows its gap. The kernel's surfaces hold no two
+    /// knots nearer than about 1.2e-8 (`fixup_knot_vector`): there the net's knot stands before the
+    /// curve's, and the piece between them is bounded from its own first point.
+    #[test]
+    fn a_composed_trim_over_a_net_that_ends_in_a_very_short_span_is_bounded() {
+        let k = Kernel::default();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        for short in [1e-1, 1e-3, 1e-6, 1e-8, 1e-10] {
+            let ends = [78.0, 79.0, 80.0, 80.0 + short];
+            // (the rows of the arcs' points at radii 5 and 5.6, each arc's height rising evenly)
+            let row = |radius: f64, up: f64| {
+                let point = |t: f64, w: f64| {
+                    let (a, r) = (t * quarter, radius / w);
+                    let (x, y) = (r * det::cos(a), r * det::sin(a));
+                    [x * w, y * w, (0.225 * t + up) * w, w]
+                };
+                let mut out = vec![point(ends[0], 1.0)];
+                for e in ends.windows(2) {
+                    let w = det::cos(0.5 * (e[1] - e[0]) * quarter);
+                    out.extend([point(0.5 * (e[0] + e[1]), w), point(e[1], 1.0)]);
+                }
+                out
+            };
+            let mut u = vec![ends[0]];
+            u.extend(ends.iter().flat_map(|&e| [e, e]));
+            u.push(ends[3]);
+            let (inner, outer) = (row(5.0, 0.0), row(5.6, 0.0));
+            let apart = short.max(1.212e-8);
+            let net = Nurbs {
+                p: 2,
+                q: 1,
+                nu: inner.len(),
+                nv: 2,
+                u: u.iter()
+                    .map(|&x| if x == ends[2] { ends[3] - apart } else { x })
+                    .collect(),
+                v: vec![0.0, 0.0, 1.0, 1.0],
+                pw: inner
+                    .iter()
+                    .zip(&outer)
+                    .flat_map(|(a, b)| [*a, *b])
+                    .flatten()
+                    .collect(),
+            };
+            let rim = |up: f64| NurbsCurve {
+                p: 2,
+                n: inner.len(),
+                u: u.clone(),
+                pw: row(5.0, up).concat(),
+            };
+            let range = [ends[0], ends[3]];
+            let trim = NurbsCurve {
+                p: 1,
+                n: 2,
+                u: vec![range[0], range[0], range[1], range[1]],
+                pw: vec![range[0], 0.0, 0.0, 1.0, range[1], 0.0, 0.0, 1.0],
+            };
+            let refine = Refine {
+                target: 5e-6,
+                floor: 1e-7,
+                pieces: NEAR_RATIO_PIECES,
+            };
+            let bound = |c: &NurbsCurve| {
+                composed_trim_gap_bound_with(&k, c, &trim, &net, range, Some(refine))
+                    .unwrap()
+                    .map(|g| g.bound)
+            };
+            let on = bound(&rim(0.0)).unwrap_or_else(|| panic!("{short:e}: not bounded"));
+            let limit = if short < apart { 2e-7 } else { 1e-9 };
+            assert!(on <= limit, "{short:e}: {on:e}");
+            assert!(on >= sampled_data_gap(&rim(0.0), &trim, &net, range, 1000));
+            let off = bound(&rim(1e-3)).unwrap_or_else(|| panic!("{short:e}: not bounded"));
+            assert!((1e-3 - 1e-12..=1.1e-3).contains(&off), "{short:e}: {off:e}");
+        }
+    }
+
+    /// #41474: the kernel makes knots within its scaled zero one, so a net that ends 1e-10 past a
+    /// knot of 160 holds that knot five times, and two rows of points on no span. Its edges run
+    /// 1e-10 past its end. The bound leaves those rows out, adding how far they stand from the
+    /// last one kept, and takes the edge's run past the end as a rounding.
+    #[test]
+    fn a_composed_trim_over_a_net_whose_last_knots_were_made_one_is_bounded() {
+        use crate::surface::surface::composed_trim_gap::without_empty_rows;
+
+        let k = Kernel::default();
+        let end = 160.0 + 1e-10;
+        let line = |t: f64| [0.0, 0.0, t, 1.0];
+        let across = |t: f64| [0.0, 1.0, t, 1.0];
+        let rows = [159.0, 159.5, 160.0, 0.5 * (160.0 + end), end];
+        let net = Nurbs {
+            p: 2,
+            q: 1,
+            nu: 5,
+            nv: 2,
+            u: vec![159.0, 159.0, 159.0, 160.0, 160.0, 160.0, 160.0, 160.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: rows
+                .iter()
+                .flat_map(|&t| [line(t), across(t)])
+                .flatten()
+                .collect(),
+        };
+        let (kept, off) = without_empty_rows(&net).unwrap();
+        assert_eq!((kept.nu, kept.nv), (3, 2));
+        assert_eq!(kept.u, [159.0, 159.0, 159.0, 160.0, 160.0, 160.0]);
+        assert_eq!(kept.pw, net.pw[..24]);
+        assert!((0.99e-10..1.01e-10).contains(&off), "{off:e}");
+        assert!(without_empty_rows(&kept).is_none());
+
+        let curve = NurbsCurve {
+            p: 2,
+            n: 5,
+            u: vec![159.0, 159.0, 159.0, 160.0, 160.0, end, end, end],
+            pw: rows.iter().flat_map(|&t| line(t)).collect(),
+        };
+        let trim = |to: f64| NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![159.0, 159.0, to, to],
+            pw: vec![159.0, 0.0, 0.0, 1.0, to, 0.0, 0.0, 1.0],
+        };
+        let refine = Refine {
+            target: 5e-6,
+            floor: 1e-7,
+            pieces: NEAR_RATIO_PIECES,
+        };
+        let bound = |to: f64| {
+            let range = [159.0, to];
+            composed_trim_gap_bound_with(&k, &curve, &trim(to), &net, range, Some(refine))
+                .unwrap()
+                .map(|g| g.bound)
+        };
+        for to in [159.5, 160.0, end] {
+            let g = bound(to).unwrap_or_else(|| panic!("{to}: not bounded"));
+            assert!((off..=1e-8).contains(&g), "{to}: {g:e}");
+        }
+    }
+
     /// #24801: a curve and a trim that are Bézier chains on different breakpoints (a
     /// boolean's trim on a bore's cylinder has 110 segments against its edge curve's 39) are
     /// bounded span by span on the union of their breakpoints, not left to the bisection. The

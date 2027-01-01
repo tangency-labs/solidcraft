@@ -1,6 +1,7 @@
 //! Messages (#2763): every status message of this run, kept so it can be read and copied after
-//! the status chip has faded. Help › Messages… and a click on the chip open the window; the
-//! control channel reads them as `ui.messages`.
+//! the status chip has faded. Help › Messages… and a click on the chip open the window (a click on
+//! a running tool's own hint goes to the tool instead); the control channel reads them as
+//! `ui.messages`.
 
 use std::collections::VecDeque;
 

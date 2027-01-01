@@ -465,6 +465,9 @@ impl MovePreview {
             routes: None,
             evaluated: None,
             report: None,
+            joint_plate_checks: None,
+            joint_plate_groups: Vec::new(),
+            joint_plate_tubes: Vec::new(),
             tapered: Vec::new(),
             grown: None,
             flange_corners: Vec::new(),
@@ -484,6 +487,7 @@ impl MovePreview {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: Some(boxes),
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of

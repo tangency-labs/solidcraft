@@ -810,37 +810,26 @@ fn the_list_names_every_public_function_of_the_sources() {
 #[test]
 fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
     use cad_values::Vec3;
-    // Run the 8 sweeps plus each `k in 0..HOSTILE.len()` of `sweep_refusals_and_bodies` in one
-    // unified work-stealing pool so every worker stays busy across the kernel cylinder probes.
+    // Keep the five Dice-driven sweeps sequential on one `Dice(0x5EED)` stream so every generated
+    // input matches the original sequence identically, while running them concurrently with the
+    // independent sweeps and each `k in 0..HOSTILE.len()` of `sweep_refusals_and_bodies`.
     let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
     let body_ref = body.as_ref();
-    let sweeps: [fn(&mut Sweep); 9] = [
-        |s| {
-            let mut d = Dice(0x5EED ^ 0x3333_4444);
-            sweep_outline_mesh_pair(s, &mut d);
-        },
-        |s| {
-            let mut d = Dice(0x5EED ^ 0x5555_6666);
-            sweep_master_spline(s, &mut d);
-        },
-        |s| {
-            let mut d = Dice(0x5EED ^ 0x7777_8888);
-            sweep_shaft_spline(s, &mut d);
-        },
-        sweep_fit,
+    let sweeps: [fn(&mut Sweep); 5] = [
         |s| {
             let mut d = Dice(0x5EED);
             sweep_involute(s, &mut d);
-        },
-        |s| {
-            let mut d = Dice(0x5EED ^ 0x1111_2222);
             sweep_straight(s, &mut d);
+            sweep_outline_mesh_pair(s, &mut d);
+            sweep_master_spline(s, &mut d);
+            sweep_shaft_spline(s, &mut d);
         },
+        sweep_fit,
         sweep_seat_and_section,
         sweep_round_face,
         sweep_refusal_quantities,
     ];
-    let total_jobs = HOSTILE.len() + sweeps.len();
+    let total_jobs = sweeps.len() + HOSTILE.len();
     let merged = std::sync::Mutex::new(Sweep::default());
     let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total_jobs).clamp(1, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -853,10 +842,10 @@ fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
                         let mut local = Sweep::default();
                         loop {
                             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx < HOSTILE.len() {
-                                sweep_refusals_and_bodies_at(&mut local, body_ref, idx);
+                            if idx < sweeps.len() {
+                                sweeps[idx](&mut local);
                             } else if idx < total_jobs {
-                                sweeps[idx - HOSTILE.len()](&mut local);
+                                sweep_refusals_and_bodies_at(&mut local, body_ref, idx - sweeps.len());
                             } else {
                                 break;
                             }
