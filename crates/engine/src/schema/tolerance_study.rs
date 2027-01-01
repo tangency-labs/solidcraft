@@ -132,6 +132,18 @@ pub enum StudyBoundedShape {
     Triangular,
 }
 
+/// A declaration about the process centre. Omit for the stated process.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyCentre {
+    /// The measured normal standard deviation includes drift. No further shift.
+    Overall,
+    /// Assume a fixed mean 1.5 standard deviations below the limits’ midpoint.
+    LongTermLow,
+    /// Assume a fixed mean 1.5 standard deviations above the limits’ midpoint.
+    LongTermHigh,
+}
+
 /// One physical size that differs from build to build. Two parts made to one drawing are two
 /// variables.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -156,6 +168,9 @@ pub struct StudyVariableInput {
     /// reads it.
     #[serde(default)]
     pub draw_number: Option<u32>,
+    /// Optional overall spread declaration or long-term scenario. Excludes bounded drift.
+    #[serde(default)]
+    pub centre: Option<StudyCentre>,
 }
 
 /// One row of a sum.
@@ -251,6 +266,10 @@ pub struct StudySharedEffectInput {
     /// The variables it moves, at least 1.
     #[schemars(length(min = 1))]
     pub acts_on: Vec<StudyActsOnInput>,
+    /// A zero-mean normal drift already included in the stated spreads. One independent
+    /// draw per effect, shared by the listed variables with their signed factors.
+    #[serde(default)]
+    pub random_drift: bool,
 }
 
 /// A complete study: the sizes that vary and what they result in.
@@ -277,6 +296,9 @@ pub struct StudyDefinition {
     #[serde(default)]
     #[schemars(range(min = 1.0, max = 10.0))]
     pub planning_factor: Option<f64>,
+    /// Why this planning factor was chosen, up to 200 characters. Requires a factor.
+    #[serde(default)]
+    pub planning_reason: Option<String>,
 }
 
 /// `tolerance.study.evaluate`: nominal value and worst case of the gaps a study describes, checked
@@ -422,6 +444,15 @@ pub struct StudyOutsideLimits {
 /// numbers.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyProcessReport {
+    /// Explicit centre assumption. The reported mean includes any fixed shift.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centre: Option<StudyCentre>,
+    /// Number of standard deviations in the remaining half width assumed from limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma_level: Option<f64>,
+    /// Fraction given to the bounded shift, including an explicit zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift_share: Option<f64>,
     /// The variable's id.
     pub variable: String,
     /// The variable's name.
@@ -451,7 +482,7 @@ pub struct StudyProcessReport {
 }
 
 /// The share of a measure's variance that a variable or a shared effect makes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StudyVarianceShare {
     /// The variable's id. What it shares with others is in the effect's share and not in this one.
     /// Absent in the row of a shared effect.
@@ -467,9 +498,23 @@ pub struct StudyVarianceShare {
     pub share: f64,
 }
 
+/// How to read the predicted failure rates of a linear measure.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyFailureBasis {
+    /// Normal processes with fixed means.
+    Normal,
+    /// Normal residuals with drift or variables known only by their limits.
+    UpperBound,
+    /// A uniform or triangular process makes the normal approximation an estimate, even with drift.
+    Estimate,
+}
+
 /// Expected failures in a million assemblies.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyExpectedOutside {
+    /// Applies to all three rates. The planning factor has no part in them.
+    pub basis: StudyFailureBasis,
     /// Below the lower limit of the requirement. 0 without one.
     pub below_ppm: f64,
     /// Above the upper limit of the requirement. 0 without one.
@@ -479,20 +524,51 @@ pub struct StudyExpectedOutside {
     pub outside_ppm: f64,
 }
 
+/// How far one variable's drifting mean moves this measure.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyDriftContribution {
+    /// Variable id, as in the measure's contributions.
+    pub variable: String,
+    /// Movement in mm to each side, after combining the variable's signed factors.
+    pub half_width: f64,
+}
+
 /// What production is expected to give, the variables independent of each other but for the study's
 /// `shared_effects`. A prediction: it cannot promise that every pair fits, as the worst case does.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyPrediction {
+    /// The conditional linear model, even without a requirement.
+    pub basis: StudyFailureBasis,
+    /// True when shares and the effective count refer to independent sources after
+    /// separating shared variation, rather than independent dimensions.
+    pub shared_sources: bool,
+    /// For comparison with shared sources, the standard deviation in mm if the variables
+    /// varied independently at their original spreads. Omitted on overflow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independent_std_dev: Option<f64>,
+    /// Names of the random drift sources used by this equation, including those that cancel.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub random_drifts: Vec<String>,
+    /// Largest nonzero variance share, first in report order on ties. No normality test.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dominant: Option<StudyVarianceShare>,
     /// The mean. Its ends differ only when `limits_only` names variables, which may sit anywhere in
     /// their limits, or means drift.
     pub mean: StudyRange,
     /// How much of the mean's range comes from drift, in mm to each side. Absent when no mean drifts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<f64>,
+    /// Nonzero contributions to drift in equation order. Their half widths add up to `drift`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drift_contributions: Vec<StudyDriftContribution>,
     /// Standard deviation in mm of the variables not in `limits_only`.
     pub std_dev: f64,
-    /// How many standard deviations `range` reaches beyond the mean.
+    /// How many standard deviations the statistical half width covers before any cap.
     pub std_devs: f64,
+    /// `std_devs` times `std_dev`, in mm, before applying process bounds or the planning factor.
+    /// Absent if the product overflows even though the bounded range fits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_half_width: Option<f64>,
     /// The statistical range, no wider than bounded processes allow.
     pub range: StudyRange,
     /// Whether every variable has a normal process with a fixed mean, which makes `expected_outside`
@@ -519,10 +595,14 @@ pub struct StudyPrediction {
 /// about how often anything happens.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyPlanning {
+    /// Modified RSS widens only the residual allowance. It changes no tail probability.
+    pub reason: String,
     /// The factor used.
     pub factor: f64,
     /// `factor` times 3 standard deviations, in mm to each side of the mean.
     pub allowance: f64,
+    /// Only the increase over `prediction.residual_half_width`, in mm to each side.
+    pub extra_allowance: f64,
     /// The prediction's mean with the allowance to each side.
     pub range: StudyRange,
     /// Whether this range is wider than the worst case. That is then the better number to plan with as

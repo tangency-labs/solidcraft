@@ -37,6 +37,7 @@ pub(crate) mod section_box;
 pub(crate) mod split_trim;
 #[path = "dialogs_targets.rs"]
 pub(crate) mod targets;
+pub mod tolerance_budget;
 pub mod tool_body;
 #[path = "tool_definitions.rs"]
 mod tool_definitions;
@@ -674,6 +675,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// Measure one or two items, a length total, hole spacing or an enclosed area.
             Measure {
+                budget: Box<tolerance_budget::Draft>,
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Show signed offsets along the axes of the part that owns both faces.
@@ -2153,6 +2155,7 @@ impl Dialog {
             ),
             "inspect.measure" => Dialog::new(
                 Kind::Measure {
+                    budget: Box::default(),
                     dual_units: false,
                     part_axes: false,
                     spacing: false,

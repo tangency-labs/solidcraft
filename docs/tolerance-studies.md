@@ -89,9 +89,13 @@ deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie wit
 A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then
 taken at the worst mean for it, so `outside_ppm` may be less than the two sides added up.
 
-`all_normal: false` says that the numbers are not exact. With `limits_only` variables or drift they are an
-upper bound, as long as every other variable is normal. A uniform or triangular process makes them an
-estimate, also together with `limits_only` variables or drift: more parts can fail than they say.
+When a requirement has limits, `prediction.expected_outside.basis` explains how to read each rate.
+
+- `normal` applies when the processes that move the measure are normal with fixed means (`all_normal: true`).
+- `upper_bound` applies when the residuals are normal and drift or `limits_only` lets the mean move.
+  Each rate uses the least favourable mean for that rate.
+- `estimate` applies when a uniform or triangular process moves the measure. The normal approximation
+  can underestimate failures, even with drift or `limits_only`.
 
 The variables are taken as independent of each other unless `shared_effects` says otherwise.
 
@@ -155,6 +159,21 @@ the gap reaches this far to each side of 0.4 mm:
 | 0.5 | 0.35 mm | 0.25 mm | 0.6 mm |
 | 1 | 0.7 mm | 0 | 0.7 mm, the worst case |
 
+To see where the 0.6 mm comes from, set `default_process` in the example to
+`{"from_limits": {"shift_share": 0.5}}`. The gap's `prediction` gives the following values in mm.
+
+- `drift_contributions` lists the housing (`half_width` 0.15) and insert (0.20). Each entry names
+  the `variable` in `contributions`. Add its signed factors first. Multiply the absolute value of
+  that sum by the variable's drift. A variable that cancels has no entry. The list is absent
+  when no drift moves the gap.
+- The two half widths add to `drift` 0.35. This is already in `mean`, from 0.05 to 0.75. A size
+  in `limits_only` also moves the mean by its full range and contributes no drift or variance.
+- `residual_half_width` is three standard deviations about a given mean. Here the remaining
+  independent spreads give √(0.15² + 0.20²) = 0.25. With shared effects this uses the combined
+  standard deviation. The gap's `range` runs from 0.05 − 0.25 to 0.75 + 0.25, or −0.20 to 1.00.
+  Bounded processes can cap the range before it reaches three standard deviations. If the
+  uncapped half width overflows, only that field is omitted.
+
 Known production has a spread of its own, which the limits do not divide; give `drift` there. A
 `std_dev` measured over a long run already contains the drift, so give none beside it.
 `tolerance.study.simulate` refuses a drifting mean; give a `mean_offset` to try one.
@@ -168,6 +187,11 @@ worst case of -0.3 to 1.1 mm, so `wider_than_worst_case` is true. The worst case
 number, as long as the parts keep to their limits. It does not bound the parts that `outside_limits`
 counts: with limits of ±0.01 mm and a standard deviation of 0.02 mm, 62 % are outside. No failure rate
 reads the factor, and it does not widen a drift.
+
+With the 0.5 shift share above, the same factor of 1.5 gives a `planning.allowance` of
+1.5 × 0.25 = 0.375 mm per side. Of this, only 0.375 − 0.25 = 0.125 mm is extra
+(`planning.extra_allowance`). Apply the 0.375 mm once to the ends of the mean range.
+The planning range is −0.325 to 1.125 mm. The predicted failure rates stay the same.
 
 ## Simulating assemblies
 
@@ -209,3 +233,66 @@ refused, so that a misspelt limit cannot pass for a met one.
 
 [`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with statistics and links to drawing
 dimensions. It calls parts that can just touch binding, where a study calls them at the limit.
+
+## Compare a clearance in Measure
+
+Open **Tolerance budget** in Measure. Enter two nominal lengths and their symmetric
+half widths. This manual case checks A − B ≥ 0 mm. For example, enter 30 mm and
+29.6 mm with half widths 0.3 mm and 0.4 mm. Evaluate and keep the result as a
+reference. Choose a bounded shift for each row and enter 0.5 for each fraction.
+The reference stays at ±0.5 mm around 0.4 mm. The new prediction reaches ±0.6 mm.
+The arithmetic half width stays 0.7 mm. Choosing **Limits only** for A with a normal B
+also gives ±0.7 mm at this coverage. Only B contributes variance in that case.
+
+The planning factor is optional. Give a reason when entering it in the form, for
+example a Bender-style 1.5 margin during tooling trials. A command may omit
+`definition.planning_reason` for compatibility. The reply then describes a
+user-selected residual margin. A reason alone, blank text, control characters or
+more than 200 characters are refused.
+
+For other signed equations paste the JSON **definition** alone in the study field.
+This replaces the manual inputs for that calculation. The copy button on each case
+exports its request, result, model revision, units and method as JSON. Replay the
+request with the same design parameters. Check the measure ids, signs, units and
+requirements before comparing. The dialog discards the current result on an input
+edit and both cases on a design change or close. It saves nothing in the drawing.
+
+### Choose how the centre moves
+
+- A normal process assumed from limits starts at their midpoint. `sigma_level`
+  converts the remaining half width to σ. The reported coverage stays at 3σ.
+- Set a variable's `centre` to `long_term_low` or `long_term_high` to study a
+  fixed displacement of −1.5σ or +1.5σ from the midpoint. This convention is a
+  scenario, separate from a 1.5 planning factor. It requires a normal process
+  without bounded drift or an existing offset.
+- For a normal standard deviation measured over the whole run, declare
+  `"centre":"overall"`. A measured mean offset is allowed. Further drift is refused.
+- For random motion, mark a named shared effect as `"random_drift":true`.
+  Each name denotes one independent centred normal source included in the stated
+  marginal spreads. One affected variable models independent drift. For dependence
+  use one name with multiple signed loadings. Do not combine a tagged source with
+  another centre assumption or a bounded shift on the same variable.
+
+For example, add this field to the definition of the original gap with fixed means.
+
+```json
+{"shared_effects": [{
+  "name": "Batch", "std_dev": "0.1 mm", "random_drift": true,
+  "acts_on": [{"variable": "housing", "factor": 1}, {"variable": "insert", "factor": 1}]
+}]}
+```
+
+The covariance is +0.01 mm². The common part cancels in the difference.
+Its 3σ half width is √(0.3² + 0.4² − 2 × 0.3²) = √0.07 mm.
+Changing the second loading to −1 gives √0.43 mm. Compare `prediction.std_dev`
+with `independent_std_dev` at the same marginal spreads. Only the former
+enters the prediction. The latter is omitted if there are no shared sources or
+the reference cannot be represented.
+
+With `shared_sources`, the shares and effective count refer to independent residuals
+and named sources. For independent input variances after weighting by the equation,
+the count is (Σvᵢ)² / Σvᵢ². The first largest nonzero share appears in `dominant`.
+Zero variance omits both diagnostics. Even four equal contributors establish
+nothing about normality. Read `prediction.basis` even without a requirement.
+Normal tails may leave the drawing limits. An upper bound uses adverse centres,
+and an estimate for another shape can err in either direction.

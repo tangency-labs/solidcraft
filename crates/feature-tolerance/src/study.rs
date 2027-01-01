@@ -57,7 +57,7 @@ pub use refusal::{ClosingRefusal, NameRefusal, StudyRefusal, VariableRefusal, ef
 pub use requirement::{Cause, Check, Requirement, RequirementRefusal, Status, Violation};
 pub use shared_effect::{ActsOn, MAX_SHARED_EFFECTS, SharedEffect, SharedEffectRefusal};
 pub use spread::{ClosingSpread, EffectShare, FailureRates, RANGE_SIGMAS, VarianceShare};
-pub use variable::Variable;
+pub use variable::{Centre, Variable};
 
 /// Most variables of one study.
 pub const MAX_VARIABLES: usize = 256;

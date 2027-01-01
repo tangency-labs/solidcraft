@@ -3030,7 +3030,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::JointPlate(_) => enter |= crate::dialogs_joint_plate::rows(app, host, d),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, at, budget } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -3053,6 +3053,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if labels.hovered_axis != drawn {
                 host.request_repaint();
             }
+            budget.rows(app, host);
             if let Some(params) = kept {
                 crate::kept_measurements::keep(app, d, params);
             }

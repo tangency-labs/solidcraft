@@ -1995,3 +1995,66 @@ fn measure_picks_a_covered_center_only_with_pick_through_enabled() {
         }
     }
 }
+
+/// Exercise the same fields as the Measure host, including the report copy buttons.
+#[test]
+fn tolerance_budget_keeps_the_reference_and_drops_invalid_or_stale_results() {
+    use crate::dialogs::tolerance_budget::Draft;
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_ui_intent::form::{Accessory, Element, Field};
+
+    #[derive(Default)]
+    struct Host {
+        click: &'static str,
+        copies: Vec<Value>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Action { clicked, .. } if field.id == self.click => *clicked = true,
+                    Element::Accessory(Accessory::Readouts { rows, .. }) => {
+                        for row in rows.iter().filter(|row| row.copy) {
+                            self.copies.push(serde_json::from_str(&row.copy_text).unwrap());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut h = Harness::new();
+    let mut draft = Draft::default();
+    let before = h.app.session.undo.len();
+    draft.inputs.sizes = ["30 mm".into(), "29.6 mm".into()];
+    draft.inputs.widths = ["0.3 mm".into(), "0.4 mm".into()];
+    let show = |h: &mut Harness, draft: &mut Draft, click| {
+        let mut host = Host { click, ..Host::default() };
+        draft.rows(&mut h.app, &mut host);
+        host.copies
+    };
+    let original = show(&mut h, &mut draft, "budget_run");
+    assert_eq!(original.len(), 1);
+    show(&mut h, &mut draft, "budget_pin");
+    draft.inputs.modes = [1, 1];
+    draft.inputs.shares = ["0.5".into(), "0.5".into()];
+    draft.inputs.factor = "1.5".into();
+    draft.inputs.reason = "First build".into();
+    assert_eq!(show(&mut h, &mut draft, ""), original);
+    let reports = show(&mut h, &mut draft, "budget_run");
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0], original[0]);
+    let changed = &reports[1];
+    assert_eq!(changed["request"]["definition"]["variables"][0]["process"]["from_limits"]["shift_share"], 0.5);
+    let gap = &changed["result"]["measures"][0];
+    assert_eq!(gap["prediction"]["basis"], "upper_bound");
+    assert_eq!(gap["planning"]["reason"], "First build");
+    assert!((gap["planning"]["allowance"].as_f64().unwrap() - 0.375).abs() < 1e-12);
+    draft.inputs.shares[0] = "NaN".into();
+    assert_eq!(show(&mut h, &mut draft, "budget_run"), original);
+    assert_eq!(h.app.session.undo.len(), before);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    assert!(show(&mut h, &mut draft, "").is_empty());
+}

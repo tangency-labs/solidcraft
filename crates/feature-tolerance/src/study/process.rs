@@ -8,7 +8,7 @@ use cad_geom::normal_tail::Normal;
 use cad_geom::process_spread::ProcessKind;
 use thiserror::Error;
 
-use super::{Drift, Range, Variable};
+use super::{Centre, Drift, Range, Variable};
 
 /// Standard deviations assumed between the middle of the limits and either one.
 const DEFAULT_LEVEL: f64 = 3.0;
@@ -92,6 +92,10 @@ pub enum ProcessRefusal {
     ShareOfKnown,
     #[error("a drifting mean needs a normal process")]
     DriftWithoutNormal,
+    #[error("overall data already includes drift: remove the shift and give the measured standard deviation")]
+    Overall,
+    #[error("a long-term shift needs a normal process without drift or a mean offset")]
+    LongTerm,
     #[error("`lower` and `upper` must be finite")]
     Ends,
     #[error("`lower` ({lower}) must be <= `upper` ({upper})")]
@@ -129,6 +133,18 @@ impl Variable {
         let half = 0.5 * (self.limits.upper - self.limits.lower);
         if matches!((self.drift, self.process), (Drift::Share(_), Process::Normal { .. })) {
             return Err(ProcessRefusal::ShareOfKnown);
+        }
+        match self.centre {
+            Centre::Overall if self.drift != Drift::None || !matches!(self.process, Process::Normal { width: NormalWidth::StdDev(_), .. }) => {
+                return Err(ProcessRefusal::Overall);
+            }
+            Centre::LongTermHigh | Centre::LongTermLow
+                if self.drift != Drift::None
+                    || !matches!(self.process, Process::FromLimits { shape: Shape::Normal, .. } | Process::Normal { mean_offset: 0.0, .. }) =>
+            {
+                return Err(ProcessRefusal::LongTerm);
+            }
+            _ => {}
         }
         let split = self.drift.split(half)?;
         let sigma = |kind: ProcessKind, half: f64, level: f64| kind.sigma(half, level).ok_or(ProcessRefusal::Overflow);
@@ -177,6 +193,11 @@ impl Variable {
         if self.drift != Drift::None && kind != ProcessKind::Normal {
             return Err(ProcessRefusal::DriftWithoutNormal);
         }
+        let mean = match self.centre {
+            Centre::AsGiven | Centre::Overall => mean,
+            Centre::LongTermHigh => mean + 1.5 * sigma,
+            Centre::LongTermLow => mean - 1.5 * sigma,
+        };
         let outside_limits = if kind == ProcessKind::Normal {
             let made = |mean: f64| Normal::new(mean, sigma).map_err(|_| ProcessRefusal::Overflow);
             // A part on its limit keeps it, also where rounding moves the size: the mean and the
