@@ -705,12 +705,13 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
+        let has_sheet = geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
         let eligible = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_TILES").is_some_and(|v| v == "1")
             && adaptive.is_none()
             && caustic_data.is_none()
             && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0 && !t.passive_stage);
         let (geo, node) = match layout {
-            Some((cache, eligible)) => cache.pack(geometry, eligible)?,
+            Some((cache, eligible)) => cache.pack(geometry, eligible && !has_sheet)?,
             None => pack(geometry)?,
         };
         let empty_bounds = if eligible { empty_tiles::Bounds::root(&node) } else { None };

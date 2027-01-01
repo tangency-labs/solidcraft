@@ -14,7 +14,7 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
+    optical_upper: vec4<u32>, // high straight-shadow slots, shell precision, remaining reserved
 
 };
 const HDR_ENABLED: bool = false;
@@ -24,7 +24,7 @@ struct Triangle {
     color: vec4<f32>, // w is emitted radiance multiplier
     brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
     na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
-    glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
+    glass: vec4<f32>, // w>0: extinction/mm and IOR; w<0: sheet optical depth and -IOR; w==0: opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
 struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
@@ -1088,6 +1088,107 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
 }
 
+// Explicit authored smooth thin sheet. glass.xyz is normal optical depth,
+// glass.w = -IOR; no closed boundary slot and no interior state.
+const SHEET_GEOMETRY_ERROR:u32=64u;
+const SHEET_UNSUPPORTED_ERROR:u32=128u;
+struct ThinSheetFrame { ng:vec3<f32>, n:vec3<f32> };
+fn thin_sheet_frame(t:Triangle,point:vec3<f32>,d:vec3<f32>)->ThinSheetFrame {
+    let a=t.b.xyz-t.a.xyz;
+    let b=t.c.xyz-t.a.xyz;
+    let face=cross(a,b);
+    let face2=dot(face,face);
+    if !(face2>0.0 && face2<3.402823e38) {return ThinSheetFrame(vec3(0.0),vec3(0.0));}
+    let unit=face/sqrt(face2);
+    let back=dot(unit,d)>=0.0;
+    let ng=select(unit,-unit,back);
+    var n=ng;
+    // The optical normal must agree with the geometric side. Select before
+    // calculating the slab response, not after sampling a forbidden reflection.
+    let margin=9.5367431640625e-7;
+    if dot(t.na.xyz,t.na.xyz)>0.0 && -dot(ng,d)>margin {
+        let q=point-t.a.xyz;
+        let ia=dot(cross(q,b),face)/face2;
+        let ib=dot(cross(a,q),face)/face2;
+        let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
+        let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
+        let m2=dot(m,m);
+        if m2>1e-12 && m2<3.402823e38 {
+            let ns=select(m/sqrt(m2),-m/sqrt(m2),back);
+            if -dot(ns,d)>margin && dot(ns,ng)>0.0 && dot(reflect(d,ns),ng)>margin {n=ns;}
+        }
+    }
+    return ThinSheetFrame(ng,n);
+}
+struct ThinSheetResponse { reflection:vec3<f32>, transmission:vec3<f32> };
+struct ThinSheetPol { r:f32, passage:f32 };
+fn thin_sheet_pol(x:f32,y:f32)->ThinSheetPol {
+    let sum=x+y;
+    let dx=(x-y)/sum;
+    // Compute interface passage directly (not 1-r, which cancels at grazing).
+    return ThinSheetPol(clamp(dx*dx,0.0,1.0),clamp(4.0*(x/sum)*(y/sum),0.0,1.0));
+}
+struct ThinSheetOptics { ct:f32, s:ThinSheetPol, p:ThinSheetPol };
+fn thin_sheet_optics(ci:f32,eta:f32)->ThinSheetOptics {
+    // eta >= 1; host admits no dispersion or advanced glass model.
+    let eta_ct=sqrt((eta-1.0)*(eta+1.0)+ci*ci);
+    let ct=eta_ct/eta;
+    return ThinSheetOptics(ct,thin_sheet_pol(ci,eta_ct),thin_sheet_pol(eta*ci,ct));
+}
+fn thin_sheet_pass_factor(pol:ThinSheetPol,a:vec3<f32>)->vec3<f32> {
+    if pol.passage<=0.0 {return vec3(0.0);}
+    // 1-(r*a)^2 = (passage+r*(1-a))*(1+r*a). Compute
+    // ratio before multiplying the very small passage a second time.
+    return (pol.passage/(vec3(pol.passage)+pol.r*(vec3(1.0)-a)))*(pol.passage/(vec3(1.0)+pol.r*a));
+}
+fn thin_sheet_response(ci:f32,eta:f32,tau:vec3<f32>)->ThinSheetResponse {
+    if eta==1.0 {
+        if ci==0.0 {return ThinSheetResponse(vec3(0.0),select(vec3(0.0),vec3(1.0),tau==vec3(0.0)));}
+        return ThinSheetResponse(vec3(0.0),exp(-tau/ci));
+    }
+    if ci==0.0 {return ThinSheetResponse(vec3(1.0),vec3(0.0));}
+    let optical=thin_sheet_optics(ci,eta);
+    let a=exp(-tau/optical.ct);
+    let ts=a*thin_sheet_pass_factor(optical.s,a);
+    let tp=a*thin_sheet_pass_factor(optical.p,a);
+    let t=clamp(0.5*(ts+tp),vec3(0.0),vec3(1.0));
+    // Average the complete s and p slab series, not the interface R first.
+    let r=0.5*((vec3(optical.s.r)+ts*optical.s.r*a)+(vec3(optical.p.r)+tp*optical.p.r*a));
+    // Do not use 1-t as a cap: a clear, nearly matched sheet can have a
+    // real small reflection while t rounds to one. Preserve both lobes.
+    // The energy bound holds analytically; independent rounding is within f32 error.
+    return ThinSheetResponse(clamp(r,vec3(0.0),vec3(1.0)),t);
+}
+fn thin_sheet_probability(response:ThinSheetResponse)->f32 {
+    let r=max(response.reflection.x,max(response.reflection.y,response.reflection.z));
+    let t=max(response.transmission.x,max(response.transmission.y,response.transmission.z));
+    if r==0.0 {return 0.0;}
+    if t==0.0 {return 1.0;}
+    // random() returns exact multiples of 2^-24; choose and divide by
+    // the same quantized mass, keeping both representable lobes reachable.
+    let q=1.0/16777216.0;
+    return clamp(round((r/(r+t))*16777216.0)*q,q,1.0-q);
+}
+// Advance to the plane and a small bounded offset on the geometric side.
+// Do not use the interpolated N to place the origin across an adjacent face.
+// Report a diagnostic instead of silently shifting by a macroscopic float ULP.
+struct ThinSheetOrigin { p:vec3<f32>, ok:bool };
+fn thin_sheet_origin(t:Triangle,hit:vec3<f32>,ng:vec3<f32>,reflected:bool)->ThinSheetOrigin {
+    let absolute=abs(ng);
+    let xy=select(0u,1u,absolute.y>absolute.x);
+    let k=select(xy,2u,absolute.z>absolute[xy]);
+    var delta=hit-t.a.xyz;
+    delta[k]=0.0;
+    delta[k]=-dot(delta,ng)/ng[k];
+    var p=t.a.xyz+delta;
+    let saved=p[k];
+    let side=select(-1.0,1.0,reflected);
+    p[k]+=side*(2.0*EPS)/ng[k];
+    let clearance=dot(p-t.a.xyz,ng)*side;
+    let ok=clearance>0.0 && clearance<=8.0*EPS && abs(p[k]-saved)<=8.0*EPS/absolute[k];
+    return ThinSheetOrigin(p,ok);
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1201,6 +1302,54 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let primary_hit=ray.value.w==0.0;
     if primary_hit {ray.o.w=occurrence;}
     ray.value.w=1.0;
+    if glass.w<0.0 {
+        // This is authored zero-geometry slab transport, not closed-volume
+        // refraction. Its transmitted ray keeps direction and medium.
+        if ray.medium.w!=0.0 {ray.state.w|=8u;rays[i]=ray;return;}
+        let t=triangles[ray.state.y];
+        // P1 supports smooth authored sheets but not marked straight shadows.
+        // Host refuses that option before dispatch. Invalid packed data is a
+        // diagnostic, not silent fallback to ordinary opaque visibility.
+        if t.brush.w!=0.0 {ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;}
+        let frame=thin_sheet_frame(t,ray.hit.xyz,ray.d.xyz);
+        if !(dot(frame.ng,frame.ng)>0.0 && -dot(frame.ng,ray.d.xyz)>0.0) {
+            ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;
+        }
+        let response=thin_sheet_response(clamp(-dot(frame.n,ray.d.xyz),0.0,1.0),-glass.w,glass.xyz);
+        let probability=thin_sheet_probability(response);
+        var rng=ray.state.x;
+        let reflected=random(&rng)<probability;
+        var weight=vec3(0.0);
+        if reflected {
+            weight=response.reflection/probability;
+            ray.d=vec4(normalize(reflect(ray.d.xyz,frame.n)),1.0);
+            ray.weight.w=1.0;
+        } else {
+            weight=response.transmission/(1.0-probability);
+            // P1 sheets block straight NEE visibility, so the sampled
+            // continuation may see the rectangle or HDR environment.
+            ray.d.w=1.0;
+            ray.weight.w=1.0;
+        }
+        ray.state.x=rng;
+        ray.weight=vec4(ray.weight.xyz*weight,ray.weight.w);
+        if any(ray.weight.xyz>vec3(0.0)) {
+            if reflected {
+                let origin=thin_sheet_origin(t,ray.hit.xyz,frame.ng,true);
+                if !origin.ok || !(dot(ray.d.xyz,frame.ng)>0.0) {ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;}
+                ray.o=vec4(origin.p,ray.o.w);
+            } else {
+                // Keep the actual straight line, as the NEE shadow does.
+                // The traversal excludes the previous primitive and uses EPS;
+                // do not move sideways and risk missing an adjacent sheet.
+                if all(ray.hit.xyz==ray.o.xyz) {ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;}
+                ray.o=vec4(ray.hit.xyz,ray.o.w);
+            }
+            let q=atomicAdd(&outgoing.size,1u);
+            if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        }
+        rays[i]=ray;return;
+    }
     if glass.w>0.0 {
         let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w==0.0,analytic_hit);
         if (entering && ray.medium.w!=0.0) || (!entering && ray.medium.w!=occurrence) {
@@ -1627,6 +1776,10 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     // Only opaque shade schedules a shadow ray. The same source
     // triangle cannot occlude its outward segment, but any other
     // triangle (even on the same captured body) still can.
+    if camera.optical_upper.w!=0u {
+        // Reserved in P1. Any unsupported dispatch fails closed.
+        ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;
+    }
     if (camera.optical_meta.w|camera.optical_upper.x)!=0u {
         let visibility=straight_shadow_visibility(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
         ray.state.w|=visibility.error;

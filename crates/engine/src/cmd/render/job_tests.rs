@@ -4454,3 +4454,115 @@ fn cpu_raytrace_decal_only_with_filtering_and_reflection_override_both_succeed()
     let status_ref = s.render_job_handle(id_ref).unwrap().wait_timeout(std::time::Duration::from_secs(60)).unwrap();
     assert_eq!(status_ref.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status_ref.error);
 }
+
+/// Protocol-only test: a reviewed saved sheet arrives at the explicit native executor intact,
+/// and the Check receipt describes the admitted sheet, not a legacy producer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_wavefront_check_reports_the_admitted_saved_sheet() {
+    use solidcraft_render::job::{Admission, CancelToken, ImageExecutor, ImageHost, ImageRequest, ImageWork, JobOptions};
+    struct SheetCheck {
+        id: &'static str,
+        permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ImageExecutor for SheetCheck {
+        fn descriptor(&self) -> solidcraft_render::job::Result<solidcraft_render::ExecutorDescriptor> {
+            let mut descriptor = CpuHost::cooperative().descriptor()?;
+            descriptor.id = solidcraft_render::ExecutorId::new(self.id).unwrap();
+            for feature in
+                [solidcraft_render::RenderFeature::Progressive, solidcraft_render::RenderFeature::Pbr, solidcraft_render::RenderFeature::Refraction]
+            {
+                if !descriptor.profiles[0].features.contains(&feature) {
+                    descriptor.profiles[0].features.push(feature);
+                }
+            }
+            Ok(descriptor)
+        }
+        fn admit(&self, scene: &solidcraft_render::ProductScene, _: &ImageRequest, options: JobOptions) -> solidcraft_render::job::Result<Admission> {
+            assert_eq!(self.id, solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID, "a different producer must never admit this explicit job");
+            options.validate()?;
+            assert_eq!(scene.meshes.len(), 1);
+            let body = &scene.meshes[0];
+            assert_eq!(body.mesh.triangles.len(), 2);
+            let medium = body.transmission.expect("the authored optical override reached this executor");
+            assert_eq!(medium.thin_wall_thickness_mm(), Some(2.0));
+            assert_eq!(medium.extinction(), cad_values::Vec3::new(0.1, 0.2, 0.0));
+            assert!(!medium.shadow_transmission());
+            assert_eq!(body.surface.unwrap().dielectric_ior(), 1.51);
+            if !self.permit.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(solidcraft_render::job::JobError::new(solidcraft_render::job::ErrorCode::InvalidScene, "fixture sheet refused"));
+            }
+            Ok(Admission {
+                triangles: 2,
+                face_appearances: body.faces.len() as u64,
+                projected_pixel_tests: None,
+                estimated_work_units: None,
+                caustic_work: None,
+                cpu_workers: None,
+                host_memory: None,
+                geometry_bytes: 4096,
+                pixel_scratch_bytes: 4096,
+                preparation_bytes: 4096,
+                estimated_total_bytes: 16 * 1024,
+                encoded_limit: 4096,
+            })
+        }
+        fn begin(
+            &self,
+            _: solidcraft_render::ProductScene,
+            _: ImageRequest,
+            _: JobOptions,
+            _: CancelToken,
+        ) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
+            panic!("Check must not render; this fixture is a protocol check, not a GPU oracle")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Sheet.obj");
+    std::fs::write(&source, "o Sheet\nv -10 -10 0\nv 10 -10 0\nv 10 10 0\nv -10 10 0\nf 1 2 3\nf 1 3 4\n").unwrap();
+    let mut s = Session::default();
+    s.execute("file.insert_mesh", &json!({"path":source})).unwrap();
+    let scene = s.execute("render.scene", &json!({})).unwrap();
+    let name = scene["bodies"][0]["name"].as_str().unwrap();
+    let mut camera = solidcraft_viewport::Camera { distance: 30.0, fov: 0.8, ..Default::default() };
+    camera.set_view(solidcraft_viewport::StandardView::Top);
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"Sheet","set":{"camera":camera,"width":8,"height":8,
+        "job":{"method":"gpu_path","options":{"samples":16,"max_depth":4}}}}),
+    )
+    .unwrap();
+    s.execute(
+        "render.optics.bind",
+        &json!({"name":"Sheet","body_index":0,"body_name":name,"expected_revision":s.revision,
+        "optics":{"boundary":"thin_sheet","thickness_mm":2.0,"ior":1.51,"absorption_per_mm":[0.1,0.2,0.0],"shadow_transmission":false}}),
+    )
+    .unwrap();
+    let setup = s.doc.render.setups["Sheet"].clone();
+    let persisted = solidcraft_io::write_design_container(&s.doc).unwrap();
+    std::fs::remove_file(source).unwrap();
+    s = Session::new(solidcraft_io::read_design(&persisted).unwrap());
+    assert_eq!(s.doc.render.setups["Sheet"], setup);
+    let params = json!({"setup":"Sheet","experimental_executor":"wavefront_v2"});
+    let permit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let legacy = ImageHost::with_executor(Arc::new(SheetCheck { id: "gpu-path", permit: Arc::clone(&permit) })).unwrap();
+    s.register_render_job_host(legacy).unwrap();
+    let missing = s.execute("render.preflight", &params).unwrap_err().to_string();
+    assert!(missing.contains("Wavefront V2"), "{missing}");
+    let allowed =
+        ImageHost::with_executor(Arc::new(SheetCheck { id: solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID, permit: Arc::clone(&permit) })).unwrap();
+    s.register_render_job_host(allowed.clone()).unwrap();
+    let refused = s.execute("render.preflight", &params).unwrap_err().to_string();
+    assert!(refused.contains("fixture sheet refused"), "{refused}");
+    permit.store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = Arc::clone(&s.doc);
+    let history = (s.revision, s.evaluations, s.undo.len(), s.redo.len());
+    let checked = s.execute("render.preflight", &params).unwrap();
+    assert_eq!(checked["resolved"]["executor"], solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID);
+    assert_eq!(checked["dielectric_boundaries"], json!(["thin_sheet"]));
+    assert_eq!(checked["transparency"], "physical_transmission");
+    assert_eq!(checked["refraction"], true);
+    assert_eq!(allowed.admitted_bytes(), 0);
+    assert!(Arc::ptr_eq(&before, &s.doc));
+    assert_eq!(history, (s.revision, s.evaluations, s.undo.len(), s.redo.len()));
+}
