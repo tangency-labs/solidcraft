@@ -3602,6 +3602,42 @@ fn a_rib_ending_over_a_hole_in_the_wall_builds() {
     }
 }
 
+/// #46248: OK takes what the preview of a Mirror built, but not the copy of a rib with a step beside a
+/// hole's edge: with "Certify geometry" off OK leaves that step to a certified run, which a preview
+/// does not have. OK then builds the copy itself, and the part is the one without a preview.
+#[test]
+fn ok_builds_the_mirrored_rib_over_a_hole_itself() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let bracket = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[-9,-30,-4],"length":49,"width":60,"height":4,"body_name":"Bracket"}));
+            run(&mut s, "solid.box", json!({"corner":[-9,-30,-1],"length":9,"width":60,"height":27,"operation":"join"}));
+            for y in [-12, 12] {
+                run(&mut s, "solid.cylinder", json!({"base":[-10,y,8],"axis":[1,0,0],"radius":3,"height":11,"operation":"cut"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-12,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+            let line = run(&mut s, "sketch.line", json!({"points":[[19, 1], [2, 18]]}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":3,"extend":true,"name":"Rib"}));
+            run(&mut s, "document.certify_geometry", json!({"on": false}));
+            s
+        };
+        let mirror = ("solid.mirror", json!({"features":["Rib"],"plane":"XZ"}));
+        let (mut plain, mut s) = (bracket(), bracket());
+        run(&mut plain, mirror.0, mirror.1.clone());
+        let (_, previewed) = s.preview_evaluated(&[(mirror.0.to_string(), mirror.1.clone())]).unwrap();
+        let built = |s: &Session| s.model.cache.lock().unwrap().built;
+        let shown = built(&s);
+        s.prime_also(&previewed);
+        run(&mut s, mirror.0, mirror.1);
+        s.unprime();
+        // (the copy of the fast run, which its check refuses, and the certified one)
+        assert_eq!(built(&s) - shown, 2, "OK took the copy of the preview");
+        let part = |s: &mut Session| (volume(s), run(s, "model.faces", json!({"body":"Bracket"})));
+        assert_eq!(part(&mut s), part(&mut plain));
+    });
+}
+
 /// A rib at 45° over a shelf standing out of the wall keeps its whole volume (#43908): it has a
 /// step at the shelf's front edge, with no material behind it, and builds with the step there.
 /// The rib is `t` thick and runs from (0, c) on the wall down to (c, 0) on the floor, t c²/2 before

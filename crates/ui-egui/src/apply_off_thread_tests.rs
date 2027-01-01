@@ -1137,6 +1137,95 @@ fn the_ok_button_applies_the_previews_shell() {
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
 }
 
+/// Block `A` past both sides of the YZ plane, with the cut `Pocket` in its top, and block `B`
+/// overlapping its far end.
+fn block_to_copy() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"corner": [-10, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "A"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [-5, 5, 10], "radius": 1.5, "height": 20, "operation": "cut", "name": "Pocket"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [25, 5, 5], "length": 20, "width": 10, "height": 10, "body_name": "B"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// #46248: OK in the windows of Combine, Mirror and Rectangular Pattern takes what the live preview
+/// built and builds nothing, and the design is the one the same commands make without a preview: the
+/// same faces by name, sizes and warnings, one Undo step, Undo and Redo, and the same when saved and
+/// opened again.
+#[test]
+fn ok_takes_the_previews_combine_mirror_and_pattern() {
+    use solidcraft_engine::Sel;
+    if one_core("ok_takes_the_previews_combine_mirror_and_pattern") {
+        return;
+    }
+    let part = |h: &mut Harness| {
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let faces: Vec<_> = names.iter().map(|name| h.app.run("model.faces", json!({"body": name})).unwrap()).collect();
+        let told: Vec<_> = h.app.session.model.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect();
+        (names, faces, h.app.run("inspect.measure", json!({})).unwrap()["total"].clone(), told)
+    };
+    let body = |name: &str| vec![Sel::Body { name: name.into() }];
+    for window in ["solid.combine", "solid.mirror", "solid.pattern.rectangular"] {
+        let mut h = block_to_copy();
+        let (undo, before) = (h.app.session.undo.len(), part(&mut h));
+        let pocket = h.app.session.doc.find_feature("Pocket").unwrap().id;
+        h.app.start(window);
+        h.frames(4);
+        if window == "solid.pattern.rectangular" {
+            h.step(&json!({"click": {"handle": "dialog:Object Type"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:Object Type:Features"}})).unwrap();
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        match &mut d.kind {
+            crate::dialogs::Kind::PatternRect { spacing, .. } => {
+                *spacing = "7".into();
+                d.inputs[0].items = vec![Sel::Feature { id: pocket }];
+                d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+            }
+            _ if window == "solid.mirror" => {
+                d.inputs[0].items = body("A");
+                d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+                d.extra.insert("combine".into(), json!(true));
+            }
+            _ => {
+                d.inputs[0].items = body("A");
+                d.inputs[1].items = body("B");
+            }
+        }
+        until_previewed(&mut h);
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let ok = built(&h);
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{window}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(built(&h), ok, "{window}: OK built it again");
+        let made = part(&mut h);
+        assert_ne!(made.2, before.2, "{window}: the part changed");
+        assert!(made.3.iter().all(|(error, _)| error.is_none()), "{window}: {:?}", made.3);
+
+        let mut by_command = block_to_copy();
+        for (command, params) in &cmds {
+            by_command.app.session.execute(command, params).unwrap();
+        }
+        assert_eq!(made, part(&mut by_command), "{window}");
+
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{window}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(part(&mut h), before, "{window}");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(part(&mut h), made, "{window}");
+
+        let path = h.dir.join("copied.solidcraft");
+        h.app.session.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut opened = Harness::new();
+        opened.app.session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(part(&mut opened), made, "{window}: saved and opened again");
+    }
+}
+
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
 /// its face) previews, unchecked; OK takes that build, its check refuses it, and the window says
 /// exactly what OK says when it builds the round itself.

@@ -257,7 +257,7 @@ pub struct Built {
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
-    /// takes its build of a round, chamfer, face offset or shell and only checks it (#27101).
+    /// takes its build of a feature that allows it and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
 }
 

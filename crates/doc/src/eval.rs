@@ -472,8 +472,7 @@ impl ModelBody {
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
     fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
-        // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
-        // check here: only features that never cut this way record it (`takes_unchecked_build`).
+        // A certified retry must rebuild a fast cut.
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (recipe, bop == BoolOp::Cut, &self.name, validation.id(), build_digest(kernel::rigor::rigor())).hash(&mut h);
@@ -487,6 +486,11 @@ impl ModelBody {
             && (validation != kernel::Validation::EachFeature
                 || c.left.as_ref().is_some_and(|b| kernel::failing_check(&b.body).is_ok_and(|check| check.passed())))
         {
+            // With checks off, the cut may never have been checked, and taking it leaves the
+            // feature no check: OK builds such a feature itself ([`UncheckedBuild`]).
+            if validation == kernel::Validation::Off {
+                kernel::not_recordable();
+            }
             return Ok(c.left);
         }
         let mut left = Some(self.traced());
@@ -3930,11 +3934,23 @@ fn same_context_but_checks(previous: u64, ctx: u64, validation: kernel::Validati
 }
 
 /// Features whose recorded preview build an `each_feature` evaluation can check and adopt
-/// ([`UncheckedBuild`]): rounds, chamfers, face offsets and shells. (The kernel checks the walls
-/// of a shell as it makes them, in a preview too: only what the feature does with them afterwards
-/// leaves a check.)
+/// ([`UncheckedBuild`]): rounds, chamfers, face offsets, shells, combined bodies, and patterns and
+/// mirrors of features or bodies. (The kernel checks the walls of a shell as it makes them, in a
+/// preview too: only what the feature does with them afterwards leaves a check.) A build that took
+/// another way than an `each_feature` one, or a cut a body remembers, says so itself
+/// ([`kernel::not_recordable`]).
 fn takes_unchecked_build(f: &Feature) -> bool {
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::OffsetFace { .. } | FeatureKind::Shell { .. })
+    match &f.kind {
+        FeatureKind::Fillet { .. }
+        | FeatureKind::Chamfer { .. }
+        | FeatureKind::OffsetFace { .. }
+        | FeatureKind::Shell { .. }
+        | FeatureKind::Mirror { .. } => true,
+        // (tools placed by constraints, copied faces and placed components build other ways)
+        FeatureKind::Combine { placement, .. } => placement.is_empty(),
+        FeatureKind::Pattern { faces, components, .. } => faces.is_empty() && components.is_empty(),
+        _ => false,
+    }
 }
 
 impl EvalCache {
@@ -13754,12 +13770,12 @@ impl Model {
         self.preview == PreviewRigor::CertifiedDirect
     }
 
-    /// Under `Validation::Off`, build the rounds, chamfers, face offsets and shells as `each_feature` builds them, with
-    /// what each step combined kept on its result, unchecked ([`kernel::validating_recorded`]): a
-    /// live preview's. An `each_feature` model offered this one's results
-    /// ([`Model::prime_also`]) then takes such a build for the same feature on the same model
-    /// and only checks it, as its own build would have been checked (#27101): OK after a preview
-    /// does not build the feature again.
+    /// Under `Validation::Off`, build the features an `each_feature` evaluation may take
+    /// ([`takes_unchecked_build`]) as it builds them, with what each step combined kept on its
+    /// result, unchecked ([`kernel::validating_recorded`]): a live preview's. An `each_feature`
+    /// model offered this one's results ([`Model::prime_also`]) then takes such a build for the
+    /// same feature on the same model and only checks it, as its own build would have been checked
+    /// (#27101): OK after a preview does not build the feature again.
     pub fn set_records_unchecked(&mut self, on: bool) {
         self.records_unchecked = on;
     }
