@@ -1598,7 +1598,7 @@ const WITHIN_RADIUS: f64 = 0.99;
 /// from their edge `id`, each in the section square to the edge, would have to pass the
 /// cylinder's own radius, past which there is no such ball.
 ///
-/// On a shaft's slanted end that station is the rim's lowest or highest point, and the section
+/// On a shaft's slanted end the widest station is the rim's lowest or highest point; the section
 /// there runs along the shaft: a line on both faces, so the ball that touches both at `setback`
 /// has the radius `setback tan(wedge / 2)`. Inside the shaft a ball can't be larger than the shaft.
 /// A chamfer held at every station then has no section there (solidcraft#40576), which its trace
@@ -1633,7 +1633,7 @@ fn no_ball_at_widest(k: &Kernel, b: &mut crate::Brep, id: EdgeId, setback: f64) 
     else {
         return Ok(false);
     };
-    if !on_plane(b, flat)? || !(gap.is_finite() && gap > 0.0) {
+    if !(on_plane(b, flat)? && gap.is_finite() && gap > 0.0) {
         return Ok(false);
     }
     let (start, end) = edge::start_end_vertices(b, id)?;
