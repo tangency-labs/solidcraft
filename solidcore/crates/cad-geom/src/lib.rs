@@ -81,6 +81,7 @@ pub mod emboss_patch;
 pub mod endpoint_incidence;
 pub mod exact;
 pub mod expected_measure;
+pub mod export_mesh;
 pub mod extrude;
 pub mod facet_side;
 pub mod facing;
@@ -169,6 +170,9 @@ pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
 pub mod rigid_match;
+pub mod rim_pairing;
+#[cfg(test)]
+mod rim_pairing_tests;
 pub mod ring;
 pub mod ring_passes;
 pub mod ring_section;
