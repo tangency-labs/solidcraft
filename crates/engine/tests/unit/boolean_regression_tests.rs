@@ -10536,8 +10536,8 @@ fn a_ball_notched_beside_its_poles_keeps_its_names_and_colours() {
     };
     for (target, tool) in [("A", "K"), ("K", "A")] {
         let plain = made(1.0, target, tool);
-        // the target's painted face; a cut leaves the tool's colour behind
-        assert_eq!(plain.1.iter().filter(|(_, colour)| colour.is_some()).count(), 1, "{plain:?}");
+        // the target's painted face, and the one the tool's painted face cut (Transfer appearance)
+        assert_eq!(plain.1.iter().filter(|(_, colour)| colour.is_some()).count(), 2, "{plain:?}");
         for g in [0.00002, -0.00002] {
             assert_eq!(made(g, target, tool), plain, "g = {g}, target {target}");
         }

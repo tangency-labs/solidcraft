@@ -1086,7 +1086,7 @@ fn remove_member(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.refresh();
-    super::features::feature_reply(s, f.id, &before, true)
+    super::features::feature_reply(s, f.id, &before, true, true)
 }
 
 /// `frame.multi_trim`: one corner override of a Frame Member set, changed or (`remove`) taken away, in place: the
@@ -1185,7 +1185,7 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.doc_mut().name_feature_inputs(id);
     s.refresh();
-    super::features::feature_reply(s, id, &before, true)
+    super::features::feature_reply(s, id, &before, true, true)
 }
 
 /// The Frame Member feature (its id) and line that made member body `body`.

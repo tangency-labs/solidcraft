@@ -2101,7 +2101,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    let mut reply = feature_reply(s, id, &before, false)?;
+    let mut reply = feature_reply(s, id, &before, false, transfer)?;
     // A script that goes on with the name it gave would find no body.
     if !renumbered.is_empty() {
         let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(renumbered);
@@ -2236,8 +2236,9 @@ fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, sh
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
 /// error if it fails, else the bodies it made and the ones it changed or removed since `before`. An existing
-/// feature's bodies count as made only when they are new, and as changed when their geometry is.
-pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool) -> Result<Value> {
+/// feature's bodies count as made only when they are new, and as changed when their geometry is. A Combine
+/// takes over the painted faces of its tools unless `transfer` is off (its Transfer appearance).
+pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool, transfer: bool) -> Result<Value> {
     let r = s.model.result(id).cloned();
     // A session that keeps failed features (#34504) keeps a new one that fails, and says why.
     let mut failure = None;
@@ -2277,7 +2278,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let pieces: Vec<(String, String)> =
         st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
-    let taken_in = taken_in_by_join(s, id, before, &changes.removed);
+    let taken_in = taken_in_by_join(s, id, before, &changes.removed, transfer);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -2619,10 +2620,12 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
-/// Combine's tools, which it may keep. Empty for any other feature.
-fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String]) -> Vec<String> {
+/// Combine's tools, which it may keep. Empty for any other feature, and for a Combine told not to `transfer`
+/// appearances.
+fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String], transfer: bool) -> Vec<String> {
     let Some(f) = s.doc.feature(id) else { return Vec::new() };
     let tools = match &f.kind {
+        FeatureKind::Combine { .. } if !transfer => return Vec::new(),
         FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, tool_features, .. } => {
             let mut all = solidcraft_doc::plain(tools);
             all.extend(tool_features.iter().flat_map(|f| before.feature_body_names(f.0)).map(str::to_string));
