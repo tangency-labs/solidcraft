@@ -6,7 +6,8 @@
 //!
 //! - between two rails: it draws the loft in where they turn round it, and turns it over where they pass
 //!   each other;
-//! - along a rail with a corner, which the sections don't say how to go round (scx issues 3674 and 4397);
+//! - between sections along a rail that bends, which they don't say how to follow (scx issues 3674 and 4397):
+//!   it may size them, carry them aside or wind round them;
 //! - through three or more sections with curves: it spaces them by their control points, and solidcore by
 //!   points on the curves.
 //!
@@ -32,7 +33,7 @@ use crate::drawn::{invalid, segment};
 use crate::frame::{frame, point};
 use crate::primitive::{cap, side};
 use crate::refusal::{fault, not_asked};
-use crate::sweep::{corner, fit, solid};
+use crate::sweep::{SMOOTH, corner, fit, solid};
 use crate::warned;
 
 const WHAT: &str = "loft";
@@ -40,8 +41,6 @@ const WHAT: &str = "loft";
 const NEAR_RAIL: f64 = 1e-2;
 /// How far a rail may miss a section and still be on it, as a part of the loft's size: solidcore's.
 const RAIL_REACH: f64 = 1e-4;
-/// How far apart the unit directions of two chords of a rail may be that is a curve drawn in chords: 10°.
-const CHORDS_TURN: f64 = 0.1743;
 
 /// The loft through the closed `sections`, along `rails` if any.
 ///
@@ -51,8 +50,8 @@ pub(crate) fn through(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], how: Rai
     if sections.len() > 2 && sections.iter().any(|(_, lp)| lp.segs.iter().any(|s| !matches!(s, Seg2::Line { .. }))) {
         return Err(not_asked(WHAT, "scx spaces three or more sections with curves in another way"));
     }
-    if rails.iter().any(|rail| has_corner(rail)) {
-        return Err(not_asked(WHAT, "scx can't tell from the sections how to go round a corner of a guide rail"));
+    if rails.iter().any(|rail| bends(rail)) {
+        return Err(not_asked(WHAT, "scx can't tell from the sections how to follow a guide rail that bends"));
     }
     let given: Vec<(&Plane, &Loop2)> = sections.iter().map(|(plane, lp)| (plane, lp)).collect();
     let read = given.iter().map(|(plane, lp)| section(plane, lp)).collect::<Result<Vec<_>, _>>()?;
@@ -130,14 +129,14 @@ fn guides(sections: &[(&Plane, &Loop2)], rails: &[Vec<Vec3>]) -> Result<Vec<Nurb
         .collect()
 }
 
-/// Whether the chords of `rail` turn a corner anywhere.
-fn has_corner(rail: &[Vec3]) -> bool {
+/// Whether `rail` is anything but straight.
+fn bends(rail: &[Vec3]) -> bool {
     let chord = |w: &[Vec3]| match *w {
         [a, b] if a != b => Some(PathSpan::Line { a, b }),
         _ => None,
     };
     let chords: Vec<PathSpan> = rail.windows(2).filter_map(chord).collect();
-    corner(&chords, CHORDS_TURN)
+    corner(&chords, SMOOTH)
 }
 
 /// The polyline through `points` as a curve of degree 1, by its length.

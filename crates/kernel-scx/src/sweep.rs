@@ -39,7 +39,7 @@ const LEAST_CROSSING: f64 = 5.0 * std::f64::consts::PI / 180.0;
 const LEAST_SINE: f64 = 1e-3;
 /// How far apart the directions of two pieces of a path may be where it runs on smoothly: a path has a
 /// corner too rather than none.
-const SMOOTH: f64 = 1e-6;
+pub(crate) const SMOOTH: f64 = 1e-6;
 
 /// `region` on `plane` swept along `path` as `options` say.
 ///

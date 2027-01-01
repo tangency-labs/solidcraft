@@ -340,7 +340,7 @@ fn both_kernels_loft_the_same_solid_through_very_different_squares() {
 /// What this adapter doesn't ask of scx says so by name, and where solidcore may step in it makes it.
 #[test]
 fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
-    let cases: [(&str, &str, Build); 15] = [
+    let cases: [(&str, &str, Build); 16] = [
         ("flat walls that lean", "as nets, and not as planes", || {
             sweep_with(&TOP, &full(square(5.0)), &[line(Vec3::ZERO, v(0.0, 0.0, 50.0))], &half())
         }),
@@ -379,13 +379,13 @@ fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
         ("a loft through three circles", "three or more sections with curves", || {
             loft(&[(TOP, circle(20.0)), (at(5.0), circle(10.0)), (at(40.0), circle(20.0))])
         }),
-        // A bar whose rail turns by 30 degrees and back (scx issue 3674).
-        ("a loft along a rail with corners", "a corner of a guide rail", || {
-            let (c, s) = (30.0_f64.to_radians().cos(), 30.0_f64.to_radians().sin());
-            let end = v(20.0 * s, 0.0, 60.0 + 20.0 * c);
-            let rail =
-                vec![Vec3::ZERO, v(0.0, 0.0, 30.0), v(20.0 * s, 0.0, 30.0 + 20.0 * c), end].into_iter().map(|p| p + v(5.0, 0.0, 0.0)).collect();
-            loft_with_rails(&[(TOP, square(5.0)), (Plane { origin: end, ..TOP }, square(5.0))], &[rail], RailFit::Scale)
+        ("a loft along a rail with corners", "a guide rail that bends", || beside(&[(0.0, 30.0), (30.0, 20.0), (0.0, 30.0)])),
+        ("a loft along a rail with rounded corners", "a guide rail that bends", || {
+            // Each corner in seven chords of a radius of 1, no two of them more than 5 degrees apart.
+            let turn = (0..7).map(|i| (5.0 * f64::from(i), 5.0_f64.to_radians()));
+            let way: Vec<(f64, f64)> =
+                [(0.0, 30.0)].into_iter().chain(turn.clone()).chain([(30.0, 20.0)]).chain(turn.rev()).chain([(0.0, 30.0)]).collect();
+            beside(&way)
         }),
         ("a loft of rings", "a section has holes", || {
             let ring = Region2 { outer: circle(10.0), holes: vec![circle(5.0)] };
@@ -423,6 +423,28 @@ fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
         let made = asked::with(Arc::new(ScxKernel), build).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(made.held_body().is_none(), "{what}");
     }
+}
+
+/// A bar of 10 by 10 between level squares, along a rail 5 beside its middle whose chords lean from straight up
+/// by so many degrees and are so long (scx issue 3674).
+fn beside(way: &[(f64, f64)]) -> solidcraft_kernel::Result<Body> {
+    let mut end = Vec3::ZERO;
+    let mut rail = vec![v(5.0, 0.0, 0.0)];
+    for (lean, long) in way {
+        end += v(lean.to_radians().sin(), 0.0, lean.to_radians().cos()) * *long;
+        rail.push(end + v(5.0, 0.0, 0.0));
+    }
+    loft_with_rails(&[(TOP, square(5.0)), (Plane { origin: end, ..TOP }, square(5.0))], &[rail], RailFit::Scale)
+}
+
+/// To a point a rail only sizes the one section, also round a corner: 20 wide at the foot, 16 at half the height of
+/// 30 and nothing at its end, which is 15 (400 + 320 + 256) / 3 and 15 (256) / 3.
+#[test]
+fn a_loft_to_a_point_follows_a_rail_with_a_corner() {
+    let rail = vec![v(10.0, 0.0, 0.0), v(8.0, 0.0, 15.0), v(0.0, 0.0, 30.0)];
+    let made = by_scx(|| loft_to_point_with_rails(&TOP, &square(10.0), v(0.0, 0.0, 30.0), &[rail], RailFit::Scale)).unwrap();
+    let volume = measure_mass(&made).unwrap().volume;
+    assert!((volume - 6160.0).abs() < 1e-5 * 6160.0, "{volume}");
 }
 
 /// The same bar along a path that comes back beside its start about two centres: half a circle of radius 30,
