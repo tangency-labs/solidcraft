@@ -81,6 +81,9 @@ mod navigator_controls;
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
+#[path = "viewport_ground.rs"]
+mod ground;
+
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
@@ -762,6 +765,8 @@ pub struct ViewportState {
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
+    /// The ground under the bodies while some of them move.
+    pub(crate) ground: ground::Ground,
     /// A free part being dragged to a new place (#2804).
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
@@ -4664,6 +4669,7 @@ fn shared_mesh(
 /// Build the model scene (whose key is `key`) and hand it to the renderer, keeping it to fill in
 /// levels of detail made later ([`publish_levels`]).
 fn publish_model_scene(app: &mut SolveApp, key: u64) {
+    ground::scene_built(app);
     // Levels made while it is built are filled in afterwards.
     let lods = app.viewport.mesh_lods.generation();
     let world = crate::open_meshing::shown_world(app);
@@ -6725,9 +6731,11 @@ struct ShadowGeometry {
     projection: Option<std::sync::Arc<solidcraft_viewport_gpu::view::ground_shadow::Projection>>,
 }
 
-/// Where a preview shows its bodies, for the keys of what holds the ground shadow: a move's step
-/// changes only that.
+/// Where a preview shows its bodies and whether the ground keeps its height while some move, for
+/// the keys of what holds the ground shadow: a move's step changes only the one, letting go only
+/// the other.
 fn hash_shadow_casts(app: &SolveApp, h: &mut impl std::hash::Hasher) {
+    ground::moving(app).hash(h);
     let casts = app.preview.shadow_casts();
     casts.is_some().hash(h);
     for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
@@ -6819,6 +6827,7 @@ fn box_corners(bb: &solidcraft_engine::geom::Aabb3) -> [Vec3; 8] {
 /// camera's frame is `bounds`; none in Wireframe.
 fn ground_ao(app: &SolveApp, bounds: solidcraft_engine::geom::Aabb3) -> Option<solidcraft_viewport_gpu::view::GroundAo> {
     if app.ui.visual_style == 2 {
+        ground::forget(app);
         return None;
     }
     let radius = (bounds.diagonal() * 0.04).clamp(1e-4, 1e6) as f32;
@@ -6839,11 +6848,10 @@ fn frame_bounds(app: &SolveApp, corners: impl Iterator<Item = Vec3>) -> solidcra
 fn ground_height(app: &SolveApp, bounds: solidcraft_engine::geom::Aabb3) -> f64 {
     // Raised bodies cast onto the origin. Keep the plane below lower bodies, and
     // retain the former floating ground when requested.
-    let ground = if app.preferences.ground_shadow_follows_model { bounds.min.z } else { bounds.min.z.min(0.0) };
-    ground - 1e-3 * (1.0 + bounds.diagonal())
+    ground::level(app, bounds.min.z) - 1e-3 * (1.0 + bounds.diagonal())
 }
 
-/// A soft dark ellipse on the ground under each group of shown bodies (darkest in the middle).
+/// A soft dark ellipse on the ground under each shown body ([`cad_geom::ground_shadow`]).
 fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engine::geom::Aabb3>) {
     let first = sc.shadow.len();
     let all = framed.iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, b| a.union(b));
@@ -6852,88 +6860,24 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
     }
     // Every ellipse lies on the lowest body's ground, so none floats beside a lower body.
     let z = ground_height(app, all);
-    let dark = if solidcraft_theme::viewport_dark() { 150 } else { 80 };
-    for b in shadow_groups(framed) {
-        let (c, (rx, ry)) = (b.center(), shadow_radii(&b));
-        if !(rx > 0.0 && ry > 0.0) {
-            continue;
-        }
-        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)).to_f32();
-        shadow_ellipse(sc, dark, at);
+    let dark: u8 = if solidcraft_theme::viewport_dark() { 150 } else { 80 };
+    for corner in cad_geom::ground_shadow::triangles(&framed, f64::from(dark) / 255.0).into_iter().flatten() {
+        let [x, y] = corner.at;
+        // (rounded down, but for what its own rounding took off a whole step)
+        let colour = sc.color([0, 0, 0, (corner.opacity * 255.0 + 1e-6) as u8]);
+        sc.shadow_tri(app.cam.from_frame(Vec3::new(x, y, z)).to_f32(), colour);
     }
     if app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected
         && let Some(mut projection) = solidcraft_viewport_gpu::view::ground_shadow::Projection::new(
             solidcraft_engine::render::view_bounds(&all),
             z,
             &app.cam,
-            dark as f32 / 255.0 * 0.8,
+            f32::from(dark) / 255.0 * 0.8,
             Vec::new(),
         )
     {
         projection.fallback = sc.shadow.split_off(first);
         sc.projected_shadow = Some(std::sync::Arc::new(projection));
-    }
-}
-
-/// The half-axes of the ground shadow's ellipse under a box (in the camera's Z-up frame).
-fn shadow_radii(b: &solidcraft_engine::geom::Aabb3) -> (f64, f64) {
-    let size = b.size();
-    (size.x * 0.62 + size.z * 0.15, size.y * 0.62 + size.z * 0.15)
-}
-
-/// The boxes the ground shadow draws one ellipse under each (#10442): bodies whose boxes meet on
-/// the ground share one, and bodies apart get one each. One ellipse over all of them was darkest
-/// in its middle, which for two bodies side by side is the empty gap between them.
-fn shadow_groups(mut boxes: Vec<solidcraft_engine::geom::Aabb3>) -> Vec<solidcraft_engine::geom::Aabb3> {
-    // More groups than this is a crowd (an array, an assembly): one ellipse under it all, as
-    // before, keeps the scene small.
-    const MOST: usize = 64;
-    let meet = |a: &solidcraft_engine::geom::Aabb3, b: &solidcraft_engine::geom::Aabb3| {
-        a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
-    };
-    // Merge until no two groups meet: a merged box can reach a group it missed before.
-    let mut merged = true;
-    while merged && boxes.len() > 1 {
-        merged = false;
-        let mut out: Vec<solidcraft_engine::geom::Aabb3> = Vec::with_capacity(boxes.len());
-        for b in boxes {
-            match out.iter_mut().find(|o| meet(o, &b)) {
-                Some(o) => {
-                    *o = o.union(&b);
-                    merged = true;
-                }
-                None => out.push(b),
-            }
-            if out.len() > MOST {
-                return vec![out.iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, b| a.union(b))];
-            }
-        }
-        boxes = out;
-    }
-    boxes
-}
-
-/// One soft ellipse of shadow triangles, `at(r, angle)` placing a point `r` (0 middle, 1 rim)
-/// of the way out.
-fn shadow_ellipse(sc: &mut GpuScene, dark: u32, at: impl Fn(f64, f64) -> [f32; 3]) {
-    // Rings from the middle out, fading to nothing.
-    let rings = [(0.0, dark), (0.55, dark * 3 / 4), (0.85, dark / 3), (1.0, 0)];
-    let n = 48;
-    let angle = |k: usize| k as f64 / n as f64 * std::f64::consts::TAU;
-    for w in rings.windows(2) {
-        let ((r0, a0), (r1, a1)) = (w[0], w[1]);
-        let (c0, c1) = (sc.color([0, 0, 0, a0 as u8]), sc.color([0, 0, 0, a1 as u8]));
-        for k in 0..n {
-            let (p00, p01, p10, p11) = (at(r0, angle(k)), at(r0, angle(k + 1)), at(r1, angle(k)), at(r1, angle(k + 1)));
-            sc.shadow_tri(p00, c0);
-            sc.shadow_tri(p10, c1);
-            sc.shadow_tri(p11, c1);
-            if r0 > 0.0 {
-                sc.shadow_tri(p00, c0);
-                sc.shadow_tri(p11, c1);
-                sc.shadow_tri(p01, c0);
-            }
-        }
     }
 }
 
@@ -8054,10 +7998,10 @@ pub(crate) fn body_bounds(
     std::sync::Arc::new(Vec::new())
 }
 
-/// `boxes` are the boxes of `st`'s bodies (worked out without its meshes).
-fn known_body_bounds(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, boxes: Vec<(String, solidcraft_engine::geom::Aabb3)>) {
+/// `boxes` are the boxes of `st`'s bodies, those at `cold` only until their meshes are made.
+fn known_body_bounds(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, boxes: BodyBoxes, cold: Vec<usize>) {
     if let Ok(mut g) = app.viewport.pick_bounds.lock() {
-        *g = Some((st.clone(), std::sync::Arc::new(boxes), Vec::new()));
+        *g = Some((st.clone(), boxes, cold));
     }
 }
 
@@ -14698,6 +14642,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::tool_modifiers::set_manipulator_free(crate::prefs::manipulator_free_held(app, mods));
     let manipulator_dragging = crate::tool_modifiers::manipulator_dragging();
     crate::tool_modifiers::set_manipulator_dragging(false);
+    app.viewport.ground.dragging = manipulator_dragging;
     crate::dialog_drag_undo::track(app, ui.ctx(), primary_pressed, primary_down, manipulator_dragging);
     {
         let platform = crate::tool_modifiers::Platform::of(ui.ctx());
@@ -15122,7 +15067,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             ),
             moving,
             motions: joint_motions::motions(app),
-            ground: joint_motions::ground(app),
+            ground: joint_motions::ground(app).or_else(|| ground::settled(app)),
         };
         match crate::view_tiles::paint_slot(app) {
             // A tile is its own paint callback: it does not go through the blur's source.
@@ -21820,37 +21765,30 @@ mod tests {
         Ok(())
     }
 
-    /// Two bodies apart get a shadow each, and the gap between them gets none of the darkest
-    /// middle (#10442); bodies that meet keep sharing one.
+    /// Each body gets a shadow of its own, and the gap between two gets none of the dark middle
+    /// (#10442), nor does it when they touch: no step of a body moved against another changes two
+    /// shadows into one (#46160). The ellipses are `cad_geom::ground_shadow`'s, tested there.
     #[test]
     fn ground_shadow_leaves_the_gap_between_bodies_apart() -> Result<(), Box<dyn std::error::Error>> {
-        use solidcraft_engine::geom::Aabb3;
-        let block = |x0: f64| Aabb3 { min: Vec3::new(x0, -30.0, 0.0), max: Vec3::new(x0 + 40.0, 30.0, 20.0) };
-        let (left, right) = (block(-60.0), block(20.0));
-        let groups = shadow_groups(vec![left, right]);
-        assert_eq!(groups, vec![left, right], "bodies 40 apart cast a shadow each");
-        let gap = Vec3::new(0.0, 0.0, 0.0);
-        for g in &groups {
-            let ((rx, ry), c) = (shadow_radii(g), g.center());
-            let r = (((gap.x - c.x) / rx).det_powi(2) + ((gap.y - c.y) / ry).det_powi(2)).sqrt();
-            assert!(r > 0.85, "the gap's middle is in a shadow's faint rim at most, not its dark middle: {r}");
+        for (gap, clear) in [(40.0, 16.0), (10.0, 1.0), (0.0, 0.0)] {
+            let mut session = solidcraft_engine_app::session();
+            for x in [-40.0 - gap / 2.0, gap / 2.0] {
+                session.execute("solid.box", &json!({"length": 40, "width": 60, "height": 20, "corner": [x, -30, 0], "operation": "new"}))?;
+            }
+            let app = SolveApp::new(session, crate::Services::default());
+            let mut scene = GpuScene::default();
+            ground_shadow(&mut scene, &app, ground_boxes(&app, &app.session.world_state()?));
+            let corners = scene.shadow.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
+            assert!(corners.len() > 48 * 5 * 3, "gap {gap}: an ellipse under each body");
+            for v in corners {
+                let x = f32::from_le_bytes(v[..4].try_into()?);
+                let alpha = scene.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(v[24..28].try_into()?))).map_or(0, |c| c[3]);
+                assert!(alpha <= 50 || x.abs() > clear, "gap {gap}: {alpha} of 150 at {x}, between the bodies");
+            }
+            if gap == 40.0 {
+                assert_eq!(corners.len(), 2 * 48 * 5 * 3, "one ellipse under each body, the same as alone");
+            }
         }
-        // Touching, and a third body reaching both through a merged box: one shadow.
-        assert_eq!(shadow_groups(vec![block(-40.0), block(0.0)]).len(), 1);
-        let bridge = Aabb3 { min: Vec3::new(-25.0, 25.0, 0.0), max: Vec3::new(25.0, 40.0, 5.0) };
-        assert_eq!(shadow_groups(vec![left, right, bridge]).len(), 1, "a body touching both joins them");
-        // A crowd falls back to one shadow under it all.
-        let crowd: Vec<_> = (0..100).map(|i| block(f64::from(i) * 100.0)).collect();
-        assert_eq!(shadow_groups(crowd).len(), 1);
-
-        let mut session = solidcraft_engine_app::session();
-        for x in [-60, 20] {
-            session.execute("solid.box", &json!({"length": 40, "width": 60, "height": 20, "corner": [x, -30, 0], "operation": "new"}))?;
-        }
-        let app = SolveApp::new(session, crate::Services::default());
-        let mut scene = GpuScene::default();
-        ground_shadow(&mut scene, &app, ground_boxes(&app, &app.session.world_state()?));
-        assert_eq!(scene.shadow.len(), 2 * 48 * 5 * 3 * crate::gpu::TRI_SIZE, "one ellipse under each body");
         Ok(())
     }
 

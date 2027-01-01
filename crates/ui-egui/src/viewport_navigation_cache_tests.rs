@@ -800,6 +800,8 @@ fn moving_a_block(gpu: bool) -> crate::scenario::Harness {
     for x in [0, 100] {
         h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new"})).unwrap();
     }
+    // (without a GPU no frame builds the shadow)
+    shadow_ellipses(&h.app);
     h.app.start("solid.move");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     h.frames(3);
@@ -856,6 +858,32 @@ fn the_ground_shadow_follows_a_move_preview() {
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.settle();
         assert!(same_shadow(&before, &shadow_ellipses(&h.app)), "Cancel puts the shadow back");
+    }
+}
+
+/// #46160: a body Move/Copy shows under the ground leaves the ground, and the other body's shadow,
+/// where they were; OK takes the ground under it, and Cancel leaves all as before.
+#[test]
+fn the_ground_stays_while_move_copy_shows_a_body_under_it() {
+    for (gpu, button) in [false, true].into_iter().flat_map(|gpu| ["ok", "cancel"].map(|b| (gpu, b))) {
+        let mut h = moving_a_block(gpu);
+        let before = shadow_ellipses(&h.app);
+        for z in ["-5 mm", "-30 mm"] {
+            let Some(crate::dialogs::Kind::Move { z: field, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Move/Copy is open") };
+            *field = z.into();
+            h.settle();
+            h.frames_after_preview(3);
+            assert!(h.app.preview.shadow_casts().is_some_and(|c| c.iter().any(|b| b.min.z < -4.9)), "shown {z} down");
+            let shown = shadow_ellipses(&h.app);
+            let off = before.iter().flatten().zip(shown.iter().flatten()).flat_map(|(a, b)| [0, 1, 2].map(|i| (a[i] - b[i]).abs()));
+            // (the gap between a body and its ground is a thousandth of the model's diagonal)
+            assert!(off.fold(0.0, f32::max) < 0.05, "gpu {gpu}: {z}");
+        }
+        h.step(&json!({"click": {"handle": format!("dialog:{button}")}})).unwrap();
+        h.settle();
+        let height = shadow_ellipses(&h.app)[0][0][2];
+        let lowest = if button == "ok" { -30.0 } else { 0.0 };
+        assert!((height - lowest).abs() < 0.2, "gpu {gpu}, {button}: {height}");
     }
 }
 

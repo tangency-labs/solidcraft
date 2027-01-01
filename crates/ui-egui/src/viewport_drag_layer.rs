@@ -18,6 +18,7 @@ use std::sync::Arc;
 use solidcraft_engine::doc::{Document, Mat, ModelState};
 use solidcraft_engine::geom::Aabb3;
 
+use super::ground::{MeshTrees, MovedBody};
 use super::{GpuScene, SolveApp};
 use crate::gpu::MovingLayer;
 
@@ -48,6 +49,9 @@ pub(crate) struct DragLayer {
     key: u64,
     /// The drag's motion from `from` to the world shown now.
     delta: Mat,
+    /// What gives the dragged bodies' boxes where they are moved to, by their place in `from`.
+    bodies: Vec<Option<MovedBody>>,
+    trees: MeshTrees,
     /// The model scene without the dragged bodies (built once).
     statics: Option<GpuScene>,
 }
@@ -152,12 +156,22 @@ fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
         Some(l) => l.boxes.clone(),
         None => super::body_bounds(app, &from.world),
     };
-    if let Some(now_boxes) = moved_boxes(&boxes, &moved) {
-        super::known_body_bounds(app, &now, now_boxes);
-    }
     let key = layer_key(app, &from, &moved.moving);
-    let statics = before.filter(|l| l.key == key).and_then(|l| l.statics);
-    Some(DragLayer { from, shown: now, boxes, moving: moved.moving, key, delta: moved.delta, statics })
+    let (statics, mut bodies, mut trees) = match before {
+        Some(l) if l.moving == moved.moving => (l.statics.filter(|_| l.key == key), l.bodies, l.trees),
+        _ => (None, Vec::new(), MeshTrees::default()),
+    };
+    if bodies.is_empty() {
+        let found = from.world.bodies.iter().zip(boxes.iter()).zip(&moved.moving);
+        bodies = found.map(|((b, (_, bb)), moving)| moving.then(|| MovedBody::new(app, b, *bb, &mut trees))).collect();
+    }
+    bodies.iter_mut().flatten().for_each(|b| b.measure(app, &mut trees));
+    if let Some(now_boxes) = moved_boxes(&boxes, &moved, &mut bodies) {
+        let cold = |i: &usize| bodies.get(*i).and_then(Option::as_ref).is_some_and(MovedBody::cold);
+        let cold = moved.from.iter().enumerate().filter_map(|(k, i)| cold(i).then_some(k)).collect();
+        super::known_body_bounds(app, &now, Arc::new(now_boxes), cold);
+    }
+    Some(DragLayer { from, shown: now, boxes, moving: moved.moving, key, delta: moved.delta, bodies, trees, statics })
 }
 
 /// The world shown now as the layer's world with some of its bodies moved.
@@ -217,21 +231,15 @@ fn still_dragged(moved: Moved, dragged: &[bool]) -> Moved {
     Moved { moving: dragged.to_vec(), ..moved }
 }
 
-/// The boxes of the world shown now from `boxes`, those of the layer's world: the moved bodies'
-/// moved (each the box around its moved corners).
-fn moved_boxes(boxes: &[(String, Aabb3)], moved: &Moved) -> Option<Vec<(String, Aabb3)>> {
-    let shifted = |bb: &Aabb3| {
-        let mut b = Aabb3::EMPTY;
-        super::box_corners(bb).into_iter().for_each(|p| b.add(solidcraft_engine::doc::apply_point(&moved.delta, p)));
-        b
-    };
+/// The boxes of the world shown now from `boxes`, those of the layer's world, and its moved
+/// `bodies`.
+fn moved_boxes(boxes: &[(String, Aabb3)], moved: &Moved, bodies: &mut [Option<MovedBody>]) -> Option<Vec<(String, Aabb3)>> {
     moved
         .from
         .iter()
         .map(|&i| {
             let (name, bb) = boxes.get(i)?;
-            let m = moved.moving.get(i).copied().unwrap_or(false);
-            Some((name.clone(), if m && !bb.is_empty() { shifted(bb) } else { *bb }))
+            Some((name.clone(), bodies.get_mut(i).and_then(Option::as_mut).map_or(*bb, |b| b.moved(&moved.delta))))
         })
         .collect()
 }
@@ -294,15 +302,8 @@ pub(super) fn scenes(app: &mut SolveApp) -> Option<MovingLayer> {
     {
         let mut sc = statics.clone();
         if ground {
-            let shown = layer.from.world.bodies.iter().zip(layer.boxes.iter()).enumerate();
-            let corners = shown
-                .filter(|(_, (b, (_, bb)))| !bb.is_empty() && app.body_drawn(&b.name))
-                .flat_map(|(i, (_, (_, bb)))| {
-                    let moved = layer.moving.get(i).copied().unwrap_or(false);
-                    super::box_corners(bb).map(|p| if moved { solidcraft_engine::doc::apply_point(&layer.delta, p) } else { p })
-                })
-                .collect::<Vec<_>>();
-            sc.ground_ao = super::ground_ao(app, super::frame_bounds(app, corners.into_iter()));
+            sc.ground_ao = super::ground_ao(app, super::ground_bounds(app, &layer.shown));
+            super::ground::scene_built(app);
         }
         if let Ok(mut slot) = app.viewport.slot.lock() {
             *slot = Some(sc);
@@ -542,7 +543,11 @@ mod tests {
         assert!((moved.delta[3][0] - 3.0).abs() < 1e-9 && moved.delta[3][1].abs() < 1e-9);
 
         let boxes: Vec<(String, Aabb3)> = meshed.bodies.iter().map(|b| (b.name.clone(), b.mesh_bounds())).collect();
-        let shown = moved_boxes(&boxes, &moved).unwrap();
+        let mut trees = MeshTrees::default();
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let found = meshed.bodies.iter().zip(&boxes).zip(&moved.moving);
+        let mut bodies: Vec<_> = found.map(|((b, (_, bb)), m)| m.then(|| MovedBody::new(&app, b, *bb, &mut trees))).collect();
+        let shown = moved_boxes(&boxes, &moved, &mut bodies).unwrap();
         for (i, ((name, bb), b)) in shown.iter().zip(&now.bodies).enumerate() {
             assert_eq!(name, &b.name);
             let was = boxes[moved.from[i]].1;

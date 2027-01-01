@@ -1440,31 +1440,52 @@ impl ModelBody {
     /// build has no threads: there it is made now. At `q`, the display quality the window asking
     /// draws at (another window in the process may have set the process-wide level since).
     pub fn plan_mesh_soon(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
-        let cell = self.plan_mesh.get(q.index())?;
-        if let Some(mesh) = cell.get() {
+        if let Some(mesh) = self.plan_mesh.get(q.index())?.get() {
             return mesh.clone();
         }
+        let key = Arc::as_ptr(&self.plan_mesh) as usize + q.index();
+        if self.warming(key, move |body| drop(body.plan_mesh_at(q))) { None } else { self.plan_mesh_at(q) }
+    }
+
+    /// [`ModelBody::plan_mesh_in_place_at`] if it is made already; otherwise it is made on a worker
+    /// thread, as [`ModelBody::plan_mesh_soon`] makes the body's own.
+    pub fn plan_mesh_in_place_soon(&self, q: crate::display_quality::DisplayQuality) -> Option<(Arc<Mesh>, crate::Mat)> {
+        let cells = match self.mesh_placement.as_deref() {
+            Some(placed) => placed.plan_mesh_cells(),
+            None => &self.plan_mesh,
+        };
+        let key = std::ptr::from_ref(cells.get(q.index())?) as usize;
+        if !self.plan_mesh_in_place_made(q) && self.warming(key, move |body| drop(body.plan_mesh_in_place_at(q))) {
+            return None;
+        }
+        self.plan_mesh_in_place_at(q)
+    }
+
+    /// Whether a worker thread runs `make` on the body, one at a time for each `key` (the address
+    /// of what it makes, which the body it holds keeps); `false` where there are no threads.
+    fn warming(&self, key: usize, make: impl FnOnce(&ModelBody) + Send + 'static) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
             static WARMING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-            let key = Arc::as_ptr(&self.plan_mesh) as usize + q.index();
-            let Ok(mut warming) = WARMING.lock() else { return None };
+            let Ok(mut warming) = WARMING.lock() else { return true };
             if warming.contains(&key) {
-                return None;
+                return true;
             }
             let body = self.clone();
             let started = kernel::kernel_thread("plan-mesh").spawn(kernel::held_kernel::carrying(move || {
-                let _ = body.plan_mesh_at(q);
+                make(&body);
                 if let Ok(mut warming) = WARMING.lock() {
                     warming.retain(|k| *k != key);
                 }
             }));
             if started.is_ok() {
                 warming.push(key);
-                return None;
+                return true;
             }
         }
-        self.plan_mesh_at(q)
+        #[cfg(target_arch = "wasm32")]
+        let _ = (key, make);
+        false
     }
 
     /// The display plan in the form the GPU evaluates ([`ModelBody::gpu_plan_at`]) and its mesh

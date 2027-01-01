@@ -1,0 +1,147 @@
+//! What the ground under the shown bodies needs while some of them move (#46160): a height that
+//! stays, and each moving body's box where it is drawn.
+//!
+//! The ground lies under the lowest body. While a body is dragged, previewed or played through a
+//! motion, its lowest point goes up and down, and a ground that followed it took the shadows of
+//! the bodies that stay along. So the ground keeps the height it had until the motion is over.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use cad_geom::moved_bounds::{Farthest, PointBoxes};
+use solidcraft_engine::doc::{IDENTITY, Mat, ModelBody, apply_point, is_identity, mat_mul};
+use solidcraft_engine::geom::{Aabb3, Mesh};
+use solidcraft_viewport::UpAxis;
+
+use super::SolveApp;
+
+/// A view's ground while bodies move.
+#[derive(Default)]
+pub(crate) struct Ground {
+    /// The ground when nothing moved last.
+    rest: std::sync::Mutex<Option<Rest>>,
+    /// A manipulator (a triad's arrow or ring, a distance arrow) is being dragged.
+    pub(super) dragging: bool,
+    /// The model scene has the ground of a motion: once it is over, [`settled`] has the ground.
+    moving_scene: bool,
+}
+
+struct Rest {
+    design: u64,
+    up: UpAxis,
+    follows_model: bool,
+    level: f64,
+}
+
+/// Something the view shows is on the move: dragged by a joint, a triad or by itself, shown where
+/// a dialog's preview puts it, or played through a motion.
+pub(super) fn moving(app: &SolveApp) -> bool {
+    app.viewport.ground.dragging
+        || super::joint_motions::shows_frames(app)
+        || app.preview.shadow_casts().is_some()
+        || crate::occurrence_drag::active(app)
+        || crate::occurrence_rotate::active(app)
+}
+
+/// The height the ground lies at under bodies down to `lowest` (in the camera's Z-up frame): the
+/// origin's for raised bodies unless the ground follows the model. While something moves it stays
+/// where it was before.
+pub(super) fn level(app: &SolveApp, lowest: f64) -> f64 {
+    let follows_model = app.preferences.ground_shadow_follows_model;
+    let level = if follows_model { lowest } else { lowest.min(0.0) };
+    let Ok(mut rest) = app.viewport.ground.rest.lock() else { return level };
+    let (design, up) = (app.session.uid, app.cam.up);
+    if moving(app) {
+        let same = |r: &&Rest| r.design == design && r.up == up && r.follows_model == follows_model;
+        return rest.as_ref().filter(same).map_or(level, |r| r.level);
+    }
+    *rest = lowest.is_finite().then_some(Rest { design, up, follows_model, level });
+    level
+}
+
+/// The view shows no ground, so the height it had says nothing any more.
+pub(super) fn forget(app: &SolveApp) {
+    if let Ok(mut rest) = app.viewport.ground.rest.lock() {
+        *rest = None;
+    }
+}
+
+/// The model scene was built or put together again just now.
+pub(super) fn scene_built(app: &mut SolveApp) {
+    app.viewport.ground.moving_scene = moving(app);
+}
+
+/// The ground for the ambient occlusion when the model scene still has the one of a motion that is
+/// over: letting go changes nothing else the scene is built from.
+pub(super) fn settled(app: &SolveApp) -> Option<solidcraft_viewport_gpu::view::GroundAo> {
+    if !app.viewport.ground.moving_scene || moving(app) {
+        return None;
+    }
+    super::ground_ao(app, super::ground_bounds(app, &crate::open_meshing::shown_world(app)))
+}
+
+/// A body a drag moves, with what gives its box wherever it is moved to.
+pub(super) struct MovedBody {
+    body: ModelBody,
+    /// Its box where the drag found it.
+    found: Aabb3,
+    points: Option<Points>,
+}
+
+/// A body's mesh and where it is placed, with the tree of its points, made when it first turns.
+struct Points {
+    mesh: Arc<Mesh>,
+    placed: Mat,
+    tree: Arc<OnceLock<PointBoxes>>,
+    farthest: Farthest,
+}
+
+/// The trees of the meshes a drag moves, by address: placements of one part share theirs.
+#[derive(Default)]
+pub(super) struct MeshTrees(HashMap<usize, (Arc<Mesh>, Arc<OnceLock<PointBoxes>>)>);
+
+impl MeshTrees {
+    fn of(&mut self, mesh: &Arc<Mesh>) -> Arc<OnceLock<PointBoxes>> {
+        self.0.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| (mesh.clone(), Arc::default())).1.clone()
+    }
+}
+
+impl MovedBody {
+    /// `body`, whose box is `found`.
+    pub(super) fn new(app: &SolveApp, body: &ModelBody, found: Aabb3, trees: &mut MeshTrees) -> MovedBody {
+        let mut b = MovedBody { body: body.clone(), found, points: None };
+        b.measure(app, trees);
+        b
+    }
+
+    /// Its box is that of its outline, for want of a mesh at the quality it is drawn at.
+    pub(super) fn cold(&self) -> bool {
+        self.points.is_none()
+    }
+
+    /// Takes its points from the mesh [`super::body_bounds`] measures it by, when that is made; one
+    /// that is not is made beside the drag.
+    pub(super) fn measure(&mut self, app: &SolveApp, trees: &mut MeshTrees) {
+        if self.points.is_some() {
+            return;
+        }
+        let q = crate::prefs::drawn_quality(app);
+        let made = if self.body.mesh_in_place_made() { Some(self.body.mesh_in_place()) } else { self.body.plan_mesh_in_place_soon(q) };
+        self.points = made.map(|(mesh, placed)| Points { tree: trees.of(&mesh), mesh, placed, farthest: Farthest::default() });
+    }
+
+    /// The box round the body moved by `by` from where the drag found it.
+    pub(super) fn moved(&mut self, by: &Mat) -> Aabb3 {
+        if is_identity(by) || self.found.is_empty() {
+            return self.found;
+        }
+        let only_shifted = is_identity(&[by[0], by[1], by[2], IDENTITY[3]]);
+        match &mut self.points {
+            Some(p) if !only_shifted => {
+                let tree = p.tree.get_or_init(|| PointBoxes::new(&p.mesh.positions));
+                tree.moved(&mat_mul(by, &p.placed), &mut p.farthest)
+            }
+            _ => self.found.image_bounds(|p| apply_point(by, p)),
+        }
+    }
+}

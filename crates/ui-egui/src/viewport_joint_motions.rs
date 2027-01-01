@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use cad_values::Vec3;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelState, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
 
 use super::SolveApp;
+use super::ground::{MeshTrees, MovedBody};
 use crate::gpu::{MotionRows, Motions, UNMOVED_SLOT};
 
 /// An occurrence path the drag moves bodies by: down to the deepest occurrence it moves.
@@ -45,8 +45,8 @@ struct Moving {
     carrier: usize,
     /// Its slot in the motion table (`BodySlots::motion`).
     slot: u32,
-    /// Its box where the drag began.
-    bounds: Aabb3,
+    /// What gives its box where a frame draws it.
+    body: MovedBody,
 }
 
 /// A joint drag drawn by moving its bodies on the GPU: the world it began on, and the bodies the
@@ -83,9 +83,11 @@ pub(crate) struct DragMotions {
     /// order they are sorted on the CPU, they are sorted where they were built, so the frame is
     /// the world's there.
     see_through: bool,
-    /// The box round the still shown bodies, and each of their boxes (for the ground shadow).
-    still_bounds: Aabb3,
+    /// The boxes of the still shown bodies, and then of the moving ones where this frame draws
+    /// them (for the ground).
     still_boxes: Vec<Aabb3>,
+    moved_boxes: Vec<Aabb3>,
+    trees: MeshTrees,
     /// This frame is drawn by moving the bodies.
     on: bool,
 }
@@ -150,6 +152,11 @@ fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeM
         .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
 }
 
+/// The view shows bodies where a drag or a motion has them, however the frame is drawn.
+pub(super) fn shows_frames(app: &SolveApp) -> bool {
+    began_on(app).is_some() || playing_preview(app)
+}
+
 /// The steps `motion.play` previews, while one is shown on this design over the moves it began on.
 fn play_preview(app: &SolveApp) -> Option<&solidcraft_engine::PlayPreview> {
     let s = &app.session;
@@ -184,15 +191,19 @@ fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
     // The previous motion state is detached during follow(). Use the drag's starting world
     // for the edge mask so a scene key lookup cannot place the drag preview on the CPU.
     let shown = super::base_scene_key(app, &l.world);
-    if moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != shown {
+    let sorted = moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != shown;
+    if sorted {
         l.moved.extend(moves.keys().copied());
         l.sort(app, shown);
     }
     l.on = !l.bodies.is_empty() && !l.slotless && drawable(app, &l);
     if l.on {
+        let mut stepped = sorted;
         for c in &mut l.carriers {
-            c.delta = delta(&c.path, &c.start, &l.transforms, moves);
+            let now = delta(&c.path, &c.start, &l.transforms, moves);
+            stepped |= std::mem::replace(&mut c.delta, now) != now;
         }
+        l.place_boxes(app, stepped);
     }
     Some(l)
 }
@@ -243,8 +254,9 @@ impl DragMotions {
             slotless: false,
             scene: 0,
             see_through: false,
-            still_bounds: Aabb3::EMPTY,
             still_boxes: Vec::new(),
+            moved_boxes: Vec::new(),
+            trees: MeshTrees::default(),
             on: false,
         })
     }
@@ -260,7 +272,6 @@ impl DragMotions {
         self.bodies.clear();
         self.slotless = false;
         self.see_through = false;
-        self.still_bounds = Aabb3::EMPTY;
         self.still_boxes.clear();
         for (i, path) in self.paths.iter().enumerate() {
             let prefix = path.iter().rposition(|o| self.moved.contains(o)).and_then(|k| path.get(..=k));
@@ -291,12 +302,9 @@ impl DragMotions {
                     // opaque is drawn as the body is.
                     self.see_through |= self.doc.model_body_opacity(body) * app.display_opacity(&body.name) < 0.999
                         || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999);
-                    self.bodies.push(Moving { carrier, slot, bounds });
+                    self.bodies.push(Moving { carrier, slot, body: MovedBody::new(app, body, bounds, &mut self.trees) });
                 }
-                None => {
-                    self.still_bounds = self.still_bounds.union(&bounds);
-                    self.still_boxes.push(bounds);
-                }
+                None => self.still_boxes.push(bounds),
             }
         }
         drop(arena);
@@ -322,15 +330,24 @@ impl DragMotions {
         self.carried.get(i).is_some_and(Option::is_none)
     }
 
-    /// The corners of each shown body's box where this frame draws it: the still bodies' where
-    /// the drag began, each moving body's moved by its carrier's move.
-    fn drawn_corners(&self) -> impl Iterator<Item = [Vec3; 8]> + '_ {
-        let still = self.still_boxes.iter().map(super::box_corners);
-        let moved = self.bodies.iter().map(|b| {
-            let delta = self.carriers.get(b.carrier).map_or(IDENTITY, |c| c.delta);
-            super::box_corners(&b.bounds).map(|p| apply_point(&delta, p))
-        });
-        still.chain(moved)
+    /// Each moving body's box where its carrier's move has it, again when that has `stepped` or a
+    /// body has got its mesh since.
+    fn place_boxes(&mut self, app: &SolveApp, stepped: bool) {
+        let mut measured = false;
+        for b in self.bodies.iter_mut().filter(|b| b.body.cold()) {
+            b.body.measure(app, &mut self.trees);
+            measured |= !b.body.cold();
+        }
+        if !stepped && !measured {
+            return;
+        }
+        let moved = |b: &mut Moving| b.body.moved(&self.carriers.get(b.carrier).map_or(IDENTITY, |c| c.delta));
+        self.moved_boxes = self.bodies.iter_mut().map(moved).collect();
+    }
+
+    /// The box of each shown body where this frame draws it.
+    fn drawn_boxes(&self) -> impl Iterator<Item = &Aabb3> {
+        self.still_boxes.iter().chain(&self.moved_boxes)
     }
 }
 
@@ -427,27 +444,20 @@ pub(crate) fn key(app: &SolveApp) -> u64 {
 /// shadow; none when the frame is not drawn by moving the bodies.
 pub(crate) fn ground_boxes(app: &SolveApp) -> Option<Vec<Aabb3>> {
     let l = drawn(app)?;
-    Some(l.drawn_corners().map(|corners| super::frame_bounds(app, corners.into_iter())).collect())
+    Some(l.drawn_boxes().map(|b| super::frame_bounds(app, super::box_corners(b).into_iter())).collect())
 }
 
 /// The ground the ambient occlusion darkens under the bodies where this frame draws them; none
 /// when the frame is not drawn by moving the bodies (the model scene's own then).
 pub(crate) fn ground(app: &SolveApp) -> Option<solidcraft_viewport_gpu::view::GroundAo> {
     let l = drawn(app)?;
-    super::ground_ao(app, super::frame_bounds(app, l.drawn_corners().flatten()))
+    super::ground_ao(app, super::frame_bounds(app, l.drawn_boxes().flat_map(super::box_corners)))
 }
 
 /// The box round the shown bodies where a frame drawn by moving them shows them.
 pub(crate) fn bodies_bounds(app: &SolveApp) -> Option<Aabb3> {
     let l = drawn(app)?;
-    let mut b = l.still_bounds;
-    for p in l.bodies.iter().flat_map(|m| {
-        let delta = l.carriers.get(m.carrier).map_or(IDENTITY, |c| c.delta);
-        super::box_corners(&m.bounds).map(move |p| apply_point(&delta, p))
-    }) {
-        b.add(p);
-    }
-    Some(b)
+    Some(l.drawn_boxes().fold(Aabb3::EMPTY, |a, b| a.union(b)))
 }
 
 /// `m` as the motion table takes a move: its three rows, single precision.
