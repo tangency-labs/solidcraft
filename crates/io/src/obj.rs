@@ -317,10 +317,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                     let normal = fields.next().filter(|v| !v.is_empty()).and_then(|v| index(v, normals.len()));
                     corners_buf.push(Corner { vertex, normal });
                 }
-                if valid_face
-                    && corners_buf.len() >= 3
-                    && corners_buf.iter().all(|i| verts.get(i.vertex as usize).is_some_and(|v| v.is_finite()))
-                {
+                if valid_face && corners_buf.len() >= 3 && corners_buf.iter().all(|i| verts.get(i.vertex as usize).is_some_and(|v| v.is_finite())) {
                     let added = corners_buf.len() - 2;
                     triangles = triangles.checked_add(added).ok_or_else(|| IoError::Invalid("OBJ triangle count overflow".into()))?;
                     if triangles > MAX_TRIANGLES {
@@ -340,9 +337,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                                 places.extend((1..corners_buf.len() - 1).map(|k| [0, k, k + 1]));
                             }
                             for &[i, j, k] in &places {
-                                if let (Some(&ci), Some(&cj), Some(&ck)) =
-                                    (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k))
-                                {
+                                if let (Some(&ci), Some(&cj), Some(&ck)) = (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k)) {
                                     tris.push(Face { corners: [ci, cj, ck], smoothing });
                                 }
                             }
@@ -363,9 +358,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                             }
                             // Two triangles share each diagonal: it is listed once.
                             for &[i, j, k] in &places {
-                                if let (Some(ci), Some(cj), Some(ck)) =
-                                    (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k))
-                                {
+                                if let (Some(ci), Some(cj), Some(ck)) = (corners_buf.get(i), corners_buf.get(j), corners_buf.get(k)) {
                                     for (a, b) in [(ci.vertex, cj.vertex), (cj.vertex, ck.vertex), (ck.vertex, ci.vertex)] {
                                         if a != b && side.insert((a.min(b), a.max(b))) {
                                             diags.push([a.min(b), a.max(b)]);
