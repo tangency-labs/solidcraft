@@ -1100,7 +1100,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::dialogs_move::direction_row(app, d, host);
         let n = d.inputs.len();
         let start = if crate::dialogs_move::coordinates::pivot_input(d) { 1 } else { 2 };
-        picks_range(host, d, &app.session, start..n, PickLayout::Inline);
+        if crate::dialogs_move::from_pivot::active(d) {
+            picks_range(host, d, &app.session, 1..3, PickLayout::Inline);
+            enter |= crate::dialogs_move::from_pivot::rows(app, d, host);
+        } else {
+            picks_range(host, d, &app.session, start..n, PickLayout::Inline);
+        }
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         let mode = if transform_face::pivot_input(d).is_some() {
@@ -2233,8 +2238,7 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
-/// Each compact menu covers all eight subsets of the three source axes.
-/// Keep only the command's six booleans with the dialog, even on tool repeat.
+/// Align's Match frames: the switch, the U picks and the six axes.
 fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     use crate::dialogs_align::frames;
     let mut on = frames::enabled(d);
@@ -2242,18 +2246,7 @@ fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     frames::configure(d, on);
     if on {
         picks_range(host, d, &app.session, 3..5, PickLayout::Inline);
-        let mut enabled = frames::axes(d);
-        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr!("None")];
-        let masks = [7u8, 1, 2, 4, 3, 5, 6, 0];
-        for (start, id, label) in [(0, "align_travel", tr!("align.travel")), (3, "align_turn", tr!("align.turn"))] {
-            let bits = |m: u8| [m & 1 != 0, m & 2 != 0, m & 4 != 0];
-            let mut selected = masks.iter().position(|m| bits(*m) == enabled[start..start + 3]).unwrap_or(0);
-            render(host, [Field::choice(id, label, &mut selected, &directions).with_help(tr!("align.axes_tip"))]);
-            if let Some(&m) = masks.get(selected) {
-                enabled[start..start + 3].copy_from_slice(&bits(m));
-            }
-        }
-        d.extra.insert("match_axes".into(), json!(enabled));
+        frames::axis_rows(host, d, None);
     }
     on
 }
@@ -2272,16 +2265,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     let blocked = crate::dialogs_align::flip_blocked(app, d);
     let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
     let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
-    // Flip is drawn off and disabled with the reason it has no effect; its ticked value is kept.
-    let mut off = false;
-    let flip_field = Field::toggle("flip", "Flip", if blocked.is_some() { &mut off } else { &mut on }).enabled(blocked.is_none());
-    render(
-        host,
-        [match blocked {
-            Some(why) => flip_field.with_help(solidcraft_ui_text::tr_by_id(why)),
-            None => flip_field,
-        }],
-    );
+    crate::dialogs_align::frames::flip_row(host, &mut on, blocked.map(solidcraft_ui_text::tr_by_id));
     let matching = align_frame_rows(app, d, host);
     // A turn about the target's direction after the move (#6257).
     let may_turn = !matching || crate::dialogs_align::frames::axes(d)[3..].contains(&true);

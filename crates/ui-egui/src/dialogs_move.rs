@@ -12,6 +12,7 @@
 
 pub(crate) mod contact;
 pub(crate) mod coordinates;
+pub(crate) mod from_pivot;
 
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
@@ -263,12 +264,12 @@ fn stale_pivot(app: &SolveApp, d: &Dialog) -> bool {
 // Switching types folds the current step into a numeric matrix. Never freeze a parameter this way.
 fn can_start_from_pivot(d: &Dialog) -> bool {
     let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return false };
-    d.editing.is_none()
-        && !bodies_empty(d)
-        && !d.extra.contains_key("drag0")
-        && [x, y, z, rx, ry, rz].into_iter().all(|s| {
-            !s.contains('=') && solidcraft_engine::doc::expr::references(s).is_empty() && solidcraft_engine::doc::expr::point_members(s).is_empty()
-        })
+    d.editing.is_none() && !bodies_empty(d) && !d.extra.contains_key("drag0") && [x, y, z, rx, ry, rz].into_iter().all(|s| is_fixed(s))
+}
+
+/// Does a value name no parameter, so that folding it into numbers loses nothing?
+fn is_fixed(s: &str) -> bool {
+    !s.contains('=') && solidcraft_engine::doc::expr::references(s).is_empty() && solidcraft_engine::doc::expr::point_members(s).is_empty()
 }
 
 fn live_point(app: &SolveApp, d: &Dialog, pick: &Sel) -> bool {
@@ -298,12 +299,10 @@ fn start_from_pivot(app: &SolveApp, d: &mut Dialog) -> Result<(), String> {
     }
     let point = triad(app, d).map(|t| t.center).filter(|p| p.is_finite()).ok_or(tr!("move.from_pivot_invalid"))?;
     let selection = pivot_selection(app, d);
+    // Read before the switch folds the turns and distances typed here into the chain.
+    let source = from_pivot::source(app, d, point);
     switch_type(app, d, POINT_TO_POINT);
-    // A bodyless snap point is already in the preview frame, even when the pivot is in empty space.
-    if let [_, from, to] = d.inputs.as_mut_slice() {
-        from.items = vec![Sel::Vertex { body: String::new(), point }];
-        to.multi = false;
-    }
+    from_pivot::begin(d, source);
     d.extra.insert(FROM_PIVOT.into(), selection);
     d.active = 2;
     d.focus = false;
@@ -377,6 +376,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED, FOLLOW_OFFSET, FOLLOW_POINT] {
         d.extra.remove(key);
     }
+    from_pivot::clear(d);
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
 }
 
@@ -619,10 +619,15 @@ fn current_move(app: &SolveApp, body: &str) -> Option<Mat> {
 pub(crate) fn from_shown(app: &SolveApp, sel: Sel) -> Sel {
     let (Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. }) = &sel else { return sel };
     let Some(back) = current_move(app, body).and_then(|m| mat_inverse(&m)) else { return sel };
+    moved_pick(sel, &back)
+}
+
+/// A pick on a body with its point moved by `back`.
+fn moved_pick(sel: Sel, back: &Mat) -> Sel {
     match sel {
-        Sel::Edge { body, index, point } => Sel::Edge { body, index, point: apply_point(&back, point) },
-        Sel::Face { body, index, point } => Sel::Face { body, index, point: apply_point(&back, point) },
-        Sel::Vertex { body, point } => Sel::Vertex { body, point: apply_point(&back, point) },
+        Sel::Edge { body, index, point } => Sel::Edge { body, index, point: apply_point(back, point) },
+        Sel::Face { body, index, point } => Sel::Face { body, index, point: apply_point(back, point) },
+        Sel::Vertex { body, point } => Sel::Vertex { body, point: apply_point(back, point) },
         other => other,
     }
 }
@@ -1937,13 +1942,15 @@ fn clean_length(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
-        .map_err(|e| e.to_string())
-        .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
+    number(&app.session.doc, s, ValueKind::Length)
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
+    number(&app.session.doc, s, ValueKind::Angle)
+}
+
+fn number(doc: &solidcraft_engine::doc::Document, s: &str, kind: ValueKind) -> Result<f64, String> {
+    crate::length_input::eval_or_zero(doc, s, kind)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -2126,8 +2133,14 @@ enum Step {
 
 /// The rigid transform of solid.move parameters: the turn about the supplied origin, then the translation.
 fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
-    let value = |v: &Value, f: fn(&SolveApp, &str) -> Result<f64, String>| match v {
-        Value::String(e) => f(app, e),
+    transform_in(&app.session.doc, p)
+}
+
+/// [`transform`] with the parameters of `doc`.
+pub(crate) fn transform_in(doc: &solidcraft_engine::doc::Document, p: &Value) -> Result<Mat, String> {
+    let (len, ang) = (ValueKind::Length, ValueKind::Angle);
+    let value = |v: &Value, kind: ValueKind| match v {
+        Value::String(e) => number(doc, e, kind),
         Value::Number(n) => n.as_f64().ok_or_else(|| "not a number".to_string()),
         _ => Err("not a number".into()),
     };
@@ -2166,6 +2179,12 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
     p
 }
 
+/// Picked points already use millimetres. Keep their precision and tell the dialog's
+/// parameter conversion which unit these distances use.
+fn point_delta(t: Vec3) -> Value {
+    json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")))
+}
+
 /// The current type's own move, from where the earlier types leave the bodies.
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     if parameter_after_zero(app, d) && chain(d).is_some() {
@@ -2181,9 +2200,6 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
     let num = |t: Vec3| json!([mm(t.x), mm(t.y), mm(t.z)]);
-    // Picked points already use millimetres. Keep their precision and tell the dialog's
-    // parameter conversion which unit these distances use.
-    let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
     let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
     let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
@@ -2276,9 +2292,12 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
         }
         POINT_TO_POINT => {
             if d.extra.contains_key(FROM_PIVOT)
-                && (stale_pivot(app, d) || items(d, 1).iter().chain(items(d, 2)).any(|pick| !live_point(app, d, pick)))
+                && (stale_pivot(app, d) || items(d, 1).iter().chain(items(d, 2)).any(|pick| !from_pivot::live(app, d, pick)))
             {
                 return Err(tr!("move.from_pivot_invalid").into());
+            }
+            if from_pivot::active(d) && !items(d, 1).is_empty() && !items(d, 2).is_empty() {
+                return from_pivot::placed(app, d, p).map(Step::Made);
             }
             let (from, to) = match (need_point(1, "the point to move from"), need_point(2, "the point to move to")) {
                 (Ok(from), Ok(to)) => (from, to),

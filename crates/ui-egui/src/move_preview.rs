@@ -449,7 +449,12 @@ impl MovePreview {
         };
         // the carried welds' beads are drawn moved, so the view leaves out where they stood
         let mut replaced = if copy { Vec::new() } else { bodies };
-        replaced.extend(cache.welds.iter().flat_map(|(weld, _)| weld.beads.iter().map(|b| b.name.clone())));
+        let mut moves: Vec<(String, Mat)> = replaced.iter().cloned().zip(motions.iter().copied()).collect();
+        let beads = cache.welds.iter().flat_map(|(weld, _)| weld.beads.iter().map(|b| b.name.clone()));
+        replaced.extend(beads.clone());
+        if let Some(motion) = common(&motions) {
+            moves.extend(beads.map(|name| (name, motion)));
+        }
         let built = |scene: GpuScene, boxes: Vec<Aabb3>, layer: Option<Layer>| Built {
             interaction: None,
             scene,
@@ -484,6 +489,7 @@ impl MovePreview {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: moves,
             casts: Some(boxes),
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of
