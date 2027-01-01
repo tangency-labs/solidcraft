@@ -1,0 +1,1 @@
+offset: Offset Face and Transform Face read the arc of a turned wall that is almost straight to the rounding of its points, so the wall carries on round its arc where it ran on straight or the move was refused (#41154)

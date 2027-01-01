@@ -248,7 +248,7 @@ pub fn run(
     net: &Net,
     staging: &Path,
     progress: &Progress,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, Stopped> {
     // Honour Cancel before each network wait: feed refresh and checksum fetches used to run
     // without looking at the flag, so Cancel looked dead until the body download started (#8908).
     if progress.cancel.load(Ordering::Relaxed) {
@@ -265,18 +265,18 @@ pub fn run(
     let (release, fallback) = match super::fetch_approved(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref(), net.cap.as_ref()) {
         Ok(latest) if latest.from_feed => {
             if !super::is_newer(&latest.tag, super::current_version()) {
-                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag).into());
             }
             (latest, false)
         }
         Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::approved(&latest, net.cap.as_ref()) && super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
-        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed").into()),
         Err(_) => (release.clone(), true),
     };
     if !super::approved(&release, net.cap.as_ref()) {
-        return Err(tr!("update.exceeds_approval").to_string());
+        return Err(tr!("update.exceeds_approval").to_string().into());
     }
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
     if progress.cancel.load(Ordering::Relaxed) {
@@ -284,7 +284,7 @@ pub fn run(
     }
     let asset = release.asset_for(kind, arch).ok_or_else(|| format!("this release has no package for a {} on {arch}", kind.label()))?;
     if asset.size > MAX_PACKAGE {
-        return Err(format!("{} is too large ({} bytes)", asset.name, asset.size));
+        return Err(format!("{} is too large ({} bytes)", asset.name, asset.size).into());
     }
     let sums_url = release.assets.iter().find(|a| a.name == SUMS).map(|a| a.url.clone()).ok_or_else(|| format!("this release has no {SUMS}"))?;
     let sums = get_unless_cancelled(net, progress, &sums_url).map_err(|e| format!("{SUMS}: {e}"))?;
@@ -325,13 +325,13 @@ pub fn run(
     };
     (net.download)(&asset.url, &part, &report).map_err(|e| cleanup(format!("{}: {e}", asset.name)))?;
     if progress.cancel.load(Ordering::Relaxed) {
-        return Err(cleanup("cancelled".into()));
+        return Err(cleanup("cancelled".into()).into());
     }
     let actual = sha256_file(&part).map_err(cleanup)?;
     if actual != expected {
-        return Err(cleanup(format!("{} doesn't match {SUMS} (got {actual}, expected {expected}); it was deleted", asset.name)));
+        return Err(cleanup(format!("{} doesn't match {SUMS} (got {actual}, expected {expected}); it was deleted", asset.name)).into());
     }
-    let outcome = apply(method, &part).map_err(cleanup)?;
+    let outcome = apply(method, &part).map_err(|stopped| Stopped { why: cleanup(stopped.why), left: stopped.left })?;
     // Goes with the portable zip; an installer or a disk image still waits in its folder.
     remove_empty_download_dir(&part, staging);
     Ok(match (method, outcome) {
@@ -391,8 +391,42 @@ pub fn release_named(path: &Path, version: &str, arch: &str) -> PathBuf {
     }
 }
 
+/// Why an update stopped. It reads as its reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stopped {
+    pub why: String,
+    /// The files that could not be put back, by name ([`put_back`]). Empty: nothing was changed.
+    pub left: Vec<String>,
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Self {
+        Self { why, left: Vec::new() }
+    }
+}
+
+impl From<&str> for Stopped {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::ops::Deref for Stopped {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.why
+    }
+}
+
 /// Put a verified package in place.
-pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
+pub fn apply(method: &Method, package: &Path) -> Result<Outcome, Stopped> {
     match method {
         Method::AppImage(target) => {
             make_executable(package)?;
@@ -423,13 +457,13 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
                 let to = dir.join(format!("{file}.update"));
                 match unzip_one(package, file, &to) {
                     Ok(true) => extracted.push((dir.join(file), to)),
-                    Ok(false) if file == name => return Err(format!("the portable zip has no {file}")),
+                    Ok(false) if file == name => return Err(format!("the portable zip has no {file}").into()),
                     Ok(false) => {}
                     Err(e) => {
                         for (_, t) in &extracted {
                             let _ = std::fs::remove_file(t);
                         }
-                        return Err(e);
+                        return Err(e.into());
                     }
                 }
             }
@@ -461,7 +495,7 @@ fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, String> {
 /// Replace `target` (possibly the running executable) with `new`: `target` becomes
 /// `target.old` (or the next free name, [`free_old_name`]), `new` takes its name; on failure the
 /// old file is put back.
-pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
+pub fn swap(target: &Path, new: &Path) -> Result<(), Stopped> {
     place(target, new)?;
     // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
     remove_moved_aside(target);
@@ -470,19 +504,15 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
 
 /// [`swap`] for the files of one update (target, new): all of them or none. When one can't be
 /// replaced, those before it are put back and the new files are deleted.
-fn swap_all(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+fn swap_all(files: &[(PathBuf, PathBuf)]) -> Result<(), Stopped> {
     let mut placed = Vec::new();
     for (target, new) in files {
         match place(target, new) {
             Ok(old) => placed.push((target, old)),
-            Err(e) => {
+            Err(mut e) => {
                 for (target, old) in placed.into_iter().rev() {
                     // The old file takes its name back from the new one, which nothing runs yet.
-                    let _ = match old {
-                        Some(old) => std::fs::rename(old, target),
-                        None => std::fs::remove_file(target),
-                    };
-                    remove_moved_aside(target);
+                    e.left.extend(put_back(target, old.as_deref()));
                 }
                 for (_, new) in files {
                     let _ = std::fs::remove_file(new);
@@ -497,8 +527,24 @@ fn swap_all(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
+/// Give `old`, moved aside from `target`, its name back; `None`: there was no file at `target`, so
+/// the new one there goes. What could not be put back, for the message: `solidcraft.exe.old →
+/// solidcraft.exe`. The file moved aside is then kept.
+pub(super) fn put_back(target: &Path, old: Option<&Path>) -> Option<String> {
+    let done = match old {
+        Some(old) => std::fs::rename(old, target),
+        None => std::fs::remove_file(target),
+    };
+    if done.is_ok() {
+        remove_moved_aside(target);
+        return None;
+    }
+    let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Some(old.map_or_else(|| name(target), |old| format!("{} → {}", name(old), name(target))))
+}
+
 /// Move `target` aside and give `new` its name. Where the old file is now; `None`: there was none.
-fn place(target: &Path, new: &Path) -> Result<Option<PathBuf>, String> {
+fn place(target: &Path, new: &Path) -> Result<Option<PathBuf>, Stopped> {
     remove_moved_aside(target);
     let old = free_old_name(target)?;
     let had = target.exists();
@@ -507,11 +553,8 @@ fn place(target: &Path, new: &Path) -> Result<Option<PathBuf>, String> {
         std::fs::rename(target, &old).map_err(|e| format!("moving {} aside: {e}", target.display()))?;
     }
     if let Err(e) = std::fs::rename(new, target) {
-        if had {
-            let _ = std::fs::rename(&old, target);
-            remove_moved_aside(target);
-        }
-        return Err(format!("putting the new {} in place: {e}", target.display()));
+        let left = if had { put_back(target, Some(&old)).into_iter().collect() } else { Vec::new() };
+        return Err(Stopped { why: format!("putting the new {} in place: {e}", target.display()), left });
     }
     Ok(had.then_some(old))
 }
