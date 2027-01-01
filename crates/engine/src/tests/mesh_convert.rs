@@ -905,6 +905,55 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
     assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 
+/// #45543: two 10 mm cubes that meet along one edge, which has four facets. Repaired, they became
+/// a solid of 1833.333 mm3 for 2000, and nothing was said. They are refused, saying that the two
+/// share an edge, and the design stays as it was; without the repair the refusal does not send
+/// the user to it, as it cannot close them either.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cubes_that_share_an_edge_are_refused_with_and_without_repair() {
+    let mut s = mesh_of_facets(&[box_facets([0.; 3], [10.; 3]), box_facets([10., 10., 0.], [20., 20., 10.])].concat());
+    let before = s.doc.to_json();
+    let checked = run(&mut s, "mesh.check", json!({"body": "Mesh"}));
+    assert_eq!(checked["repair"]["closed"], false, "{checked}");
+    assert_eq!(checked["repair"]["crowded_edges"], 1, "{checked}");
+    assert_eq!(checked["repair"]["triangles_removed"], 0, "{checked}");
+    for method in ["standard", "reconstruct"] {
+        let convert = json!({"body": "Mesh", "method": method, "repair": true});
+        let refused = s.execute("mesh.convert", &convert).unwrap_err().to_string();
+        assert!(refused.contains("closed shells appear to share edges"), "{method}: {refused}");
+        let as_given = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        assert!(!as_given.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {as_given}");
+    }
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+}
+
+/// #45543: the cubes 1/2048 mm apart, and two boxes of 756 and 528 mm3, convert to the two boxes
+/// with the repair as without it. The cubes came back as 2166.723 mm3 with it.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_boxes_a_hair_apart_along_an_edge_convert_as_given_with_and_without_repair() {
+    let gap = 1. / 2048.;
+    let boxes = |a: [f64; 3], b: [f64; 3]| {
+        let far = [a[0] + gap + b[0], a[1] + gap + b[1], b[2]];
+        [box_facets([0.; 3], a), box_facets([a[0] + gap, a[1] + gap, 0.], far)].concat()
+    };
+    for (facets, volume) in [(boxes([10.; 3], [10.; 3]), 2000.), (boxes([14., 9., 6.], [8., 11., 6.]), 1284.)] {
+        for repair in [false, true] {
+            let mut s = mesh_of_facets(&facets);
+            run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh(), "{volume}, repair {repair}");
+            assert!(solid.validity().is_empty(), "{volume}, repair {repair}");
+            assert_eq!(solid.face_count(), 12, "{volume}, repair {repair}");
+            let got = solidcraft_kernel::measure(solid).unwrap().volume;
+            assert!((got - volume).abs() < 1e-6, "{got} for {volume}, repair {repair}");
+        }
+    }
+}
+
 /// The `repair` field the Convert Mesh feature is saved with, if any.
 fn saved_repair(s: &Session) -> Option<serde_json::Value> {
     let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
