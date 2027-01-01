@@ -225,7 +225,8 @@ fn invalid_rough(host: &solidcraft_render::job::ImageHost, bytes: &[u8]) -> R<()
             .expect_err("rough sheet not admitted by smooth-only transport");
         // Preserve the actual error, not a made-up pass. This is separate
         // from the positive clear/tinted frames below.
-        eprintln!("{command}: {error}");
+        assert!(error.to_string().contains("require smooth nondispersive whole-body optics"), "{command}: {error}");
+        solidcraft_geom::note!("{command}: {error}");
         assert!(s.render_queue_state().job.is_none());
     }
     assert!(s.render_retained_results()?.is_empty());
