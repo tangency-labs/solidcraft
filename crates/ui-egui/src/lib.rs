@@ -4404,6 +4404,11 @@ impl SolveApp {
             view_gizmo::set_home(self);
             return;
         }
+        // A rendered result pans and zooms only: rolling would turn the model's view, which it hides.
+        if (id == "view.level" || crate::navigation::rolls_view(id).is_some()) && render_workspace::result_active(self) {
+            self.set_status(tr!(self, "render.result_navigation"), false);
+            return;
+        }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
         // command search and the VIEW tab's menus must not move the tab either (#10540).
@@ -4411,6 +4416,7 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.level"
                 | "view.roll_left"
                 | "view.roll_right"
                 | "select.dimensions_on_click"
