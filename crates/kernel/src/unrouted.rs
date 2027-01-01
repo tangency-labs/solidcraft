@@ -1407,35 +1407,89 @@ mod tests {
         assert!((report.movement - 0.5).abs() < 1e-9 && report.energy_before > 1e-3 && report.energy_after < 1e-12, "{report:?}");
         out.push(("fair", 150.0, [2, 1], faired));
 
-        // A 10 mm square 2 mm beside another, and a wall 3 high standing on its far side. Matched, the
-        // square reaches over the gap to the other one's edge at x = 0: 12 x 10. The wall stays, or not.
-        let target = given(&|| flat([-10.0, 0.0], [0.0, 10.0], 0.0));
-        let strip = given(&|| {
-            let at = solidcraft_kernel_api::record::Vec2::new;
-            let foot = vec![Seg2::Line { a: at(12.0, 0.0), b: at(12.0, 10.0) }];
-            let wall = crate::extrude_sheet(&Plane::XY, &[foot], 0.0, 3.0).expect("a wall");
-            crate::stitch(&[&flat([2.0, 0.0], [12.0, 10.0], 0.0), &wall], 1e-6).expect("the square and the wall, sewn")
-        });
-        let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
-        for (what, keep_others, by_hand, faces) in [("match", true, 150.0, [2, 1]), ("match, its face alone", false, 120.0, [1, 1])] {
-            let (made, lost) =
-                match_surface(&strip, &on, &target, &edge, Continuity::G1.into(), true, keep_others).unwrap_or_else(|e| panic!("{what}: {e}"));
+        // Matched, the square reaches over the gap to the other one's edge at x = 0: 12 x 10. The wall
+        // on its far side stays.
+        let [target, strip, alone, turned, upright] = match_sheets(&of);
+        let (on, edge) = MATCH_PICKS;
+        let g1 = MatchSeam::Continue(Continuity::G1);
+        let mirror = MatchSeam::Mirror(Some(Plane { origin: Vec3::ZERO, x: v(0.0, 1.0, 0.0), y: v(0.0, 0.0, 1.0) }));
+        for (what, body, target, seam, up, by_hand, faces) in [
+            ("match", &strip, &target, g1, true, 150.0, [2, 1]),
+            // Matched to the other square turned over, it shows the side that one shows.
+            ("match, turned over", &alone, &turned, g1, false, 120.0, [1, 1]),
+            // Matched to the upper edge of a wall in the plane x = 0, with that plane as the mirror, it
+            // leaves the plane square: flat again, where going on from the wall would bend it.
+            ("match, a mirror plane", &strip, &upright, mirror, true, 150.0, [2, 1]),
+        ] {
+            let (made, lost) = match_surface(body, &on, target, &edge, seam, true, true).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(lost, None, "{what}");
+            assert_eq!(shows_up(&made), up, "{what}");
             out.push((what, by_hand, faces, made));
         }
-        // Matched to the other square turned over, it shows the side that one shows, or the side of
-        // its surface where the turn is not read.
-        let turned = given(&|| crate::reverse_faces(&flat([-10.0, 0.0], [0.0, 10.0], 0.0), &[]).expect("turned over"));
-        let alone = given(&|| flat([2.0, 0.0], [12.0, 10.0], 0.0));
-        for (what, turned_side, up) in [("match, turned over", true, -1.0), ("match, the turn not read", false, 1.0)] {
-            let (made, lost) =
-                match_surface(&alone, &on, &turned, &edge, Continuity::G1.into(), turned_side, true).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(lost, None, "{what}");
-            let normal = made.face_normal_at(0, v(5.0, 5.0, 0.0)).expect("asked").expect("a normal");
-            assert!((normal.z - up).abs() < 1e-9, "{what}: {normal}");
-            out.push((what, 120.0, [1, 1], made));
-        }
         out
+    }
+
+    /// Where [`match_sheets`] are picked: the square to match, and the edge at x = 0.
+    const MATCH_PICKS: ([Vec3; 1], [Vec3; 1]) = ([Vec3 { x: 7.0, y: 5.0, z: 0.0 }], [Vec3 { x: 0.0, y: 5.0, z: 0.0 }]);
+
+    /// The sheets of the matches, as `of` gives them: a 10 mm square up to x = 0; another 2 mm beside
+    /// it, sewn to a wall 3 high on its far side; that square alone; the first turned over; and a wall
+    /// 5 high below the edge at x = 0.
+    fn match_sheets(of: &dyn Fn(Body) -> Body) -> [Body; 5] {
+        let at = solidcraft_kernel_api::record::Vec2::new;
+        let wall = |x: f64, from: f64, to: f64| {
+            let foot = vec![Seg2::Line { a: at(x, 0.0), b: at(x, 10.0) }];
+            crate::extrude_sheet(&Plane::XY, &[foot], from, to).expect("a wall")
+        };
+        let made = crate::held_kernel::WorkKernel::solidcore().run(|| {
+            let (target, alone) = (flat([-10.0, 0.0], [0.0, 10.0], 0.0), flat([2.0, 0.0], [12.0, 10.0], 0.0));
+            let strip = crate::stitch(&[&alone, &wall(12.0, 0.0, 3.0)], 1e-6).expect("the square and the wall, sewn");
+            let turned = crate::reverse_faces(&target, &[]).expect("turned over");
+            [target, strip, alone, turned, wall(0.0, -5.0, 0.0)]
+        });
+        made.map(of)
+    }
+
+    /// Whether the matched square shows its front upwards, in the middle of the gap it crosses, where
+    /// it is flat.
+    fn shows_up(made: &Body) -> bool {
+        let at = solidcraft_kernel_api::record::Vec3::new(1.0, 5.0, 0.0);
+        let face = (0..made.face_count()).find(|f| made.planar_face(*f).is_none_or(|p| p.normal().z.abs() > 0.5)).expect("the square");
+        let normal = made.face_normal_at(face, at).expect("asked").expect("a normal");
+        assert!((normal.z.abs() - 1.0).abs() < 1e-9, "flat: {normal}");
+        normal.z > 0.0
+    }
+
+    /// The two matches only saved designs and scripts still ask for, on bodies `of` gives: the
+    /// rebuilt face alone, and the side of the target's surface where its turn is not read.
+    #[allow(clippy::type_complexity)]
+    fn saved_matches(of: impl Fn(Body) -> Body) -> [(&'static str, Result<(Body, Option<String>)>); 2] {
+        let [target, strip, alone, turned, _] = match_sheets(&of);
+        let (on, edge) = MATCH_PICKS;
+        let g1 = MatchSeam::Continue(Continuity::G1);
+        [
+            ("match, its face alone", match_surface(&strip, &on, &target, &edge, g1, true, false)),
+            ("match, the turn not read", match_surface(&alone, &on, &turned, &edge, g1, false, true)),
+        ]
+    }
+
+    /// Each of [`saved_matches`] is the 12 x 10 square, facing up, and solidcore's own.
+    fn assert_saved_matches(made: [(&'static str, Result<(Body, Option<String>)>); 2]) {
+        for (what, made) in made {
+            let (made, lost) = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(lost, None, "{what}");
+            let area = crate::measure::measure_mass(&made).unwrap_or_else(|e| panic!("{what}: {e}")).area;
+            assert!((area - 120.0).abs() < 1e-9 * 120.0, "{what}: {area}, by hand 120");
+            assert_eq!(([made.face_count(), made.shell_count()], shows_up(&made)), ([1, 1], true), "{what}");
+            assert!(made.held_body().is_none(), "{what}: solidcore's own");
+        }
+    }
+
+    /// A match saved before the other faces were kept, or before the target's turn was read, gives
+    /// what it gave, on solidcore's bodies.
+    #[test]
+    fn matches_as_saved_before_give_solidcores_shapes() {
+        assert_saved_matches(saved_matches(|b| b));
     }
 
     /// Surface Offset, Fair and Match give the shapes worked out by hand on solidcore's bodies.
@@ -1580,14 +1634,7 @@ mod tests {
             fn fair_faces(&self, _: &dyn HeldBody, _: &[u64], _: &FairOptions) -> Made<(Held, Report)> {
                 self.decline()
             }
-            fn match_surface(
-                &self,
-                _: &dyn HeldBody,
-                _: &[Vec3],
-                _: &dyn HeldBody,
-                _: &[Vec3],
-                _: MatchSeam,
-            ) -> Made<(Held, Option<String>)> {
+            fn match_surface(&self, _: &dyn HeldBody, _: &[Vec3], _: &dyn HeldBody, _: &[Vec3], _: MatchSeam) -> Made<(Held, Option<String>)> {
                 self.decline()
             }
         }
@@ -1609,10 +1656,17 @@ mod tests {
         for ((what, .., left), (.., ours)) in left.iter().zip(&ours) {
             assert_eq!((left.record(), left.history()), (ours.record(), ours.history()), "{what}: solidcore makes it");
         }
+        // The matches as saved before are solidcore's, whatever kernel holds the bodies.
+        assert_saved_matches(crate::held_kernel::with(kernel.clone(), || saved_matches(hold)));
+        assert_eq!(asked(), ours.len(), "not asked for a match as saved before");
 
         let [_, sheet, target] = &held;
         let refused = |e: Option<crate::KernelError>| matches!(e, Some(crate::KernelError::Refused { .. }));
-        WorkKernel::only(kernel).run(|| {
+        WorkKernel::only(kernel.clone()).run(|| {
+            for (what, made) in saved_matches(hold) {
+                assert!(refused(made.err()), "{what}");
+            }
+            assert_eq!(asked(), ours.len(), "refused without asking the kernel");
             for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
                 assert!(refused(offset_surface_with(sheet, &[0], 1.0, 0.01, corners).err()), "{corners:?}");
             }
