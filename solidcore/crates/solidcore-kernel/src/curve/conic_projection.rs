@@ -194,10 +194,23 @@ pub fn project_control_between(
     )
 }
 
+/// How far, as a part of its length, a straight image's controls may lie off its line: the tilt
+/// between two planes that are square to each other but each computed (a face's plane from the
+/// face, a sketch's from that face).
+const STRAIGHT_TILT: f64 = 1e-10;
+/// The most [`STRAIGHT_TILT`] allows, in mm, however long the image.
+const STRAIGHT_BOW: f64 = 1e-9;
+
+/// How far a straight image `length` long may lie off its line.
+fn tilt(length: f64) -> f64 {
+    (length * STRAIGHT_TILT).min(STRAIGHT_BOW)
+}
+
 /// Preserve a control spline, or certify its point/line image and complete extent.
 ///
-/// A rank collapse is accepted only within a coordinate-roundoff budget, never a
-/// modelling tolerance. The scalar range is the whole-curve certified range.
+/// A rank collapse is accepted only within a coordinate-roundoff budget or the tilt of two
+/// computed planes ([`STRAIGHT_TILT`]), never a modelling tolerance. The scalar range is the
+/// whole-curve certified range.
 pub fn classify_control(
     points: Vec<Vec2>,
     degree: usize,
@@ -232,12 +245,15 @@ pub fn classify_control(
         let scale = points
             .iter()
             .fold(world_scale.max(1.0), |s, p| s.max(length2(*p)));
+        let length = points.first().map_or(0.0, |a| {
+            points.iter().fold(0.0_f64, |l, p| l.max(distance2(*a, *p)))
+        });
         if let Some([a, b]) = fit_projection::linear_image(
             &points,
             evaluation_degree,
             &knots,
             &weights,
-            scale * f64::EPSILON * 64.0,
+            (scale * f64::EPSILON * 64.0).max(tilt(length)),
         )? {
             if !representable(&a) || !representable(&b) {
                 return Err(invalid(
@@ -364,7 +380,8 @@ pub fn coalesce_linear(geometry: Vec<Projection>) -> Vec<Projection> {
         return vec![Projection::Point(a)];
     }
     let axis = Vec2::new(delta.x / len, delta.y / len);
-    let tol = points.iter().fold(1.0_f64, |s, p| s.max(length2(*p))) * f64::EPSILON * 128.0;
+    let scale = points.iter().fold(1.0_f64, |s, p| s.max(length2(*p)));
+    let tol = (scale * f64::EPSILON * 128.0).max(tilt(len));
     if points.iter().any(|p| {
         let d = *p - a;
         (axis.x * d.y - axis.y * d.x).abs() > tol
@@ -644,6 +661,66 @@ mod tests {
             projected,
             vec![Projection::Line(Vec2::new(4., 0.), Vec2::new(-2., 0.))]
         );
+    }
+
+    /// #6022: an arc in a plane square to the sketch's, both computed, bowed 9e-12 mm over
+    /// 20 mm in the sketch. It was kept as a spline, and a midpoint constraint on it failed.
+    #[test]
+    fn an_edge_bowed_by_the_tilt_of_computed_planes_is_a_line() {
+        let bowed = |length: f64, bow: f64| {
+            let at = |t: f64, off: f64| Vec2::new(508. + length * t, 17.5 + off);
+            // The curve's middle is 3/4 of the middle controls' offset from the chord.
+            let off = bow / 0.75;
+            let pts = vec![at(0., 0.), at(0.25, off), at(0.75, off), at(1., 0.)];
+            classify_control(pts, 3, None, 520., true, 1e9).unwrap()
+        };
+        for bow in [9e-12, 5e-11, 5e-10] {
+            let projected = bowed(20., bow);
+            let [Projection::Line(a, b)] = projected.as_slice() else {
+                panic!("{bow}: {projected:?}")
+            };
+            assert!(a.distance(Vec2::new(508., 17.5)) < 2e-9, "{bow}: {a:?}");
+            assert!(b.distance(Vec2::new(528., 17.5)) < 2e-9, "{bow}: {b:?}");
+        }
+        // A real bow stays a curve, however slight, also on a long edge and on a short one.
+        for (length, bow) in [(20., 1e-8), (1e5, 1e-8), (0.01, 1e-10)] {
+            let projected = bowed(length, bow);
+            assert!(
+                matches!(projected.as_slice(), [Projection::Spline { .. }]),
+                "{length} long, bow {bow}: {projected:?}"
+            );
+        }
+    }
+
+    /// #6022: a full circle of radius 20 whose plane is 1e-11 off square to the sketch's is projected
+    /// in quarters. They are one line as long as the circle is wide, 40, wherever the circle starts.
+    #[test]
+    fn a_circle_seen_edge_on_between_computed_planes_is_one_line() {
+        let source = frame([0., 0., 0.], [1., 0., 0.], [0., 1., 0.]);
+        let target = frame([0., 0., 0.], [1., 0., 0.], [0., 1e-11, 1.]);
+        for start in [0., 0.4, 2.] {
+            let arc = PlanarPiece::Seg(Seg2::Arc {
+                center: Vec2::new(5., 3.),
+                radius: 20.,
+                start,
+                sweep: std::f64::consts::TAU,
+            });
+            let projected = project_arcs(&target, &source, &[arc], 1e9)
+                .unwrap()
+                .unwrap();
+            let [Projection::Line(a, b)] = projected.as_slice() else {
+                panic!("{start}: {projected:?}")
+            };
+            let (left, right) = if a.x < b.x { (a, b) } else { (b, a) };
+            assert!(
+                left.distance(Vec2::new(-15., 0.)) < 1e-8,
+                "{start}: {left:?}"
+            );
+            assert!(
+                right.distance(Vec2::new(25., 0.)) < 1e-8,
+                "{start}: {right:?}"
+            );
+        }
     }
 
     #[test]

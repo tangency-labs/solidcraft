@@ -109,7 +109,7 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
     OpenWindow {
         commands: &["document.metadata", "document.metadata.set"],
-        open: |app| app.design_properties.is_some(),
+        open: |app| app.design_properties.as_ref().is_some_and(|d| !d.edits_component()),
         close: |app| app.design_properties = None,
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
@@ -739,7 +739,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        let params = crate::prefs::drawing_started_in_app(app, json!({}));
+        app.run("drawing.create", params).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -846,6 +847,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
     cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
+    cad.push(row("export_iges_options", tr!(app, "file_menu.iges_options"), "", "export", shown && FileAction::Export("igs").enabled(app)));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
         visible_only,
@@ -881,6 +883,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             ],
         ),
         Item::sep(),
+        row("export_scad", tr!(app, "file_menu.openscad"), "", "export", shown),
         row("export_json", tr!(app, "file_menu.design_json"), "", "export", shown),
     ];
     let plugin_exports = crate::plugin_slots::export_slots(app)
@@ -1035,19 +1038,13 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             }
         }
         "export_step_options" => {
-            if !FileAction::Export("step").enabled(app) {
-                return;
-            }
-            if app.dialog.is_some() {
-                crate::dialogs::cancel(app);
-            }
-            app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
-                Vec::new(),
-            ));
+            let pmi = step_pmi_default(app);
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, unit: 0, sketch_curves: false });
         }
+        "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
+        "export_scad" => FileAction::Export("scad").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
@@ -1073,9 +1070,47 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+    sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
+}
+
+/// Whether `key` begins a two-key shortcut that works here: over the model (`shown`), or on a
+/// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
+/// sheet by itself does so at once.
+fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
+}
+
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+    if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
+        return false;
+    }
+    if let Some(tool) = sheet_tool(app, sheet, both) {
+        app.start(tool);
+        return true;
+    }
+    match crate::keymap::command_for(app, both) {
+        Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
+        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
+        None if !shown => return false,
+        _ => crate::keymap::press(app, both, false),
+    }
+    true
+}
+
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -1136,6 +1171,8 @@ pub fn save(app: &mut SolveApp) {
     if app.disk_prompt {
         return;
     }
+    // A file that is writable again is saved to, with no question.
+    crate::open_elsewhere::recheck_shown(app);
     if app.session.path.is_none() {
         save_as(app);
     } else if app.session.read_only {
@@ -1267,12 +1304,19 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
     match result {
-        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
-        Err(e) => app.set_status(format!("Download design: {e}"), true),
+        Ok(()) => app.set_localized_status(tr!(app, "file.downloaded", name = &name), false),
+        Err(e) => app.set_localized_status(tr!(app, "file.download_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
+    // These formats write bodies, and `file.export` refuses them without one: say so before
+    // asking for options or a file, in its words. Not SDF: it writes the links and joints too,
+    // as URDF and MJCF do, so a design without bodies has something to export.
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm") && app.session.model.state().bodies.is_empty() {
+        app.set_status("nothing to export: the design has no bodies", true);
+        return;
+    }
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
@@ -1338,49 +1382,118 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
-const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
-/// structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
-    if !named_selections && !pmi && edition == 0 {
+/// What STEP options asks of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepOptions {
+    named_selections: bool,
+    pmi: bool,
+    /// An index into [`STEP_EDITIONS`].
+    edition: usize,
+    /// An index into `LengthUnit::ALL`.
+    unit: usize,
+    /// File › Export › Visible bodies only (#26619).
+    visible_only: bool,
+    instance_suffix: bool,
+    sketch_curves: bool,
+}
+
+impl StepOptions {
+    /// The dialog's choices with the preferences every STEP export follows.
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) -> Self {
+        let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
+        Self { named_selections, pmi, edition, unit, visible_only, instance_suffix, sketch_curves }
+    }
+
+    /// `file.export_step`'s parameters for the design of `session`, without the path.
+    pub(crate) fn params(self, session: &solidcraft_engine::Session) -> Value {
+        let mut params = json!({"instance_suffix": self.instance_suffix});
+        if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
+            params["ap242_edition"] = json!(edition);
+        }
+        if let Some(unit) = solidcraft_kernel::LengthUnit::ALL.get(self.unit).filter(|_| self.unit > 0) {
+            params["units"] = json!(unit.symbol());
+        }
+        if self.sketch_curves {
+            params["sketch_curves"] = json!(true);
+        }
+        if self.named_selections {
+            params["named_selections"] = json!(true);
+        }
+        if self.pmi {
+            params["pmi"] = json!(true);
+            // A flat file of a design with components names the placed bodies it holds.
+            if !self.named_selections && !self.visible_only && !session.doc.occurrences.is_empty() {
+                let world = crate::open_meshing::session_world(session);
+                params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+            }
+        }
+        // Named faces on hidden bodies are left out with their bodies.
+        if self.visible_only {
+            params["visible_only"] = json!(true);
+        }
+        params
+    }
+}
+
+/// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
+/// progress.
+fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::Kind) {
+    if !FileAction::Export(ext).enabled(app) {
+        return;
+    }
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
+    app.dialog = Some(crate::dialogs::Dialog::new(kind, Vec::new()));
+}
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]), another length `unit` (an index into
+/// `LengthUnit::ALL`, millimetres first) and the curves of sketches. Leave the user's usual writer
+/// and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && unit == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
-            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
-                params["ap242_edition"] = json!(edition);
-            }
-            if named_selections {
-                params["named_selections"] = json!(true);
-            }
-            if pmi {
-                params["pmi"] = json!(true);
-                // A flat file of a design with components names the placed bodies it holds.
-                if !named_selections && !app.preferences.export_visible_only && !app.session.doc.occurrences.is_empty() {
-                    let world = crate::open_meshing::session_world(&app.session);
-                    params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
-                }
-            }
-            // File › Export › Visible bodies only (#26619): named faces on hidden bodies are left
-            // out with their bodies.
-            if app.preferences.export_visible_only {
-                params["visible_only"] = json!(true);
-            }
-            crate::file_load::export_command(app, &path, "file.export_step", params, true);
+            let params = StepOptions::of(app, named_selections, pmi, edition, unit, sketch_curves).params(&app.session);
+            crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
+        }
+    });
+}
+
+/// Export to an IGES file, with the curves of the visible sketches when `sketch_curves` is set:
+/// SolidCraft's own writer writes those, so the user's usual writer is left aside then.
+pub(crate) fn export_iges(app: &mut SolveApp, sketch_curves: bool) {
+    export_with(app, "igs", None, sketch_curves);
+}
+
+/// Export the curves of the sketch `id` alone, as STEP or IGES by the extension chosen.
+pub(crate) fn export_sketch(app: &mut SolveApp, id: u64) {
+    let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    app.pick_save(&format!("{name}.step"), &["step", "igs"], move |app, path| {
+        if let Some(path) = path {
+            let params = json!({"path": path, "sketch_curves": [id], "sketch_curves_only": true});
+            crate::file_load::export(app, &path, params, true);
         }
     });
 }
 
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
+    export_with(app, ext, format, false);
+}
+
+/// [`export_as`], with the curves of the visible sketches when `sketch_curves` is set.
+fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curves: bool) {
     let name = export_filename(app, ext);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
@@ -1392,7 +1505,11 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         if let Some(format) = &format {
             params["format"] = json!(format);
         }
-        with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        if sketch_curves {
+            params["sketch_curves"] = json!(true);
+        } else {
+            with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        }
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
@@ -1418,7 +1535,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -1866,8 +1983,9 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// The folded ribbon's tab, clicked: its panels open over the view, as the whole ribbon would
-/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them,
-/// Escape is pressed or the open tab is clicked again (#10112).
+/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them, a
+/// finger taps elsewhere (one lifted has not left them: [`pointer_or_last_touch`]), Escape is
+/// pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
     let layout = app.ui.layout;
@@ -1910,12 +2028,48 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = pointer_or_last_touch(&ctx).is_none_or(|p| !r.expand(t.space_4).contains(p));
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
         ctx.request_repaint();
     }
+}
+
+/// Where the pointer is, or where the last finger was lifted: a lifted finger leaves egui no pointer,
+/// as a mouse leaving the window does (#39090). Called on each frame the folded ribbon's panels are
+/// open, the one whose tap opened them included. `None` once a mouse has left the window.
+fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("sc_ribbon_last_touch");
+    let mut last_touch = ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    let pointer = ctx.input(|i| {
+        let pointer = i.pointer.latest_pos();
+        let mut finger_down = i.any_touches();
+        if pointer.is_some() && !finger_down {
+            // A mouse has taken over from the finger.
+            last_touch = None;
+        }
+        // In order, as a mouse can come and leave the window within one frame. A finger moves the
+        // pointer too, but only while it is down, or to the place where it was lifted.
+        for event in &i.events {
+            match event {
+                egui::Event::Touch { phase, pos, .. } => {
+                    finger_down = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move);
+                    last_touch = Some(*pos);
+                }
+                egui::Event::PointerMoved(to) if !finger_down && last_touch != Some(*to) => last_touch = None,
+                _ => {}
+            }
+        }
+        pointer
+    });
+    ctx.data_mut(|d| match last_touch {
+        Some(at) => {
+            d.insert_temp(id, at);
+        }
+        None => d.remove::<egui::Pos2>(id),
+    });
+    pointer.or(last_touch)
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -2144,10 +2298,8 @@ impl<'n> RibbonPanels<'n> {
             .last()
             .is_some_and(|p| children(p.section).iter().any(|s| matches!(s.kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. })));
         let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
-        // Declared plugin group buttons remain as upstream; only individual commands
-        // use the personal unpinned list.
-        let buttons: Vec<_> =
-            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        // The personal unpinned list takes commands and declared groups off; a screen's button stays.
+        let buttons: Vec<_> = all.iter().filter(|b| b.pin.as_deref().is_none_or(|pin| app.toolbar_custom.plugin_pinned(pin))).cloned().collect();
         let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
             tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),
@@ -3550,6 +3702,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
         || crate::browser_canvas::cancel_drag(app)
+        // While an apply computes, Esc ends that instead (#14205).
+        || (app.applying.is_none() && app.dialog.as_mut().is_some_and(crate::dialog_drag_undo::cancel_pull))
     {
         return true;
     }
@@ -3588,8 +3742,23 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
+    // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
+    // closed the dialog.
+    let waiting = crate::sketch_text::waiting(app);
+    crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
+    // An Escape that closed something else ends the wait for a second key too.
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
+        crate::keymap::take_first(app);
+    }
     if let Some(tool) = held
+        && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
     {
@@ -3613,7 +3782,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         || (matches!(chord.as_str(), "Shift+V" | "Alt+V" | "Alt+Shift+V")
                             && crate::keymap::effective(app, "ui.toggle_visibility").as_deref() == Some("V")
                             && crate::keymap::commands_for(app, &chord).is_empty());
-                let tag = if key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
+                let tag = if !app.embedded && key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
                     Some("F2")
                 } else if visibility {
                     Some("V")
@@ -3654,12 +3823,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker, an open Search commands box, and the
-    // card of an export that quitting waits for (`cad_ui`) handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, the question about a network server, an
+    // open Search commands box, and the card of an export that quitting waits for (`cad_ui`) handle
+    // Escape before clean view.
     if crate::view_windows::is_clean(app)
         && !app.ui.palette_open
         && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
+        && app.network_prompt.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
@@ -3767,6 +3938,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner
         && !inline_editor
         && !chat_owner
+        && !app.embedded
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open
@@ -3790,9 +3962,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 handled.push((press.key, press.raw));
             }
         }
-        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
-        // typed value they are typing, as a key that can start a value (a letter, a digit, a
-        // decimal point) always is, whatever it is bound to.
+        // `]` and `[` step the drawing snap while the box shows the cursor's value, and so does a
+        // key given to Switch Line and Arc. In a box with a typed value they are typing, as a key
+        // that can start a value (a letter, a digit, a decimal point) always is, whatever it is
+        // bound to.
         if crate::sketch_dims::unlocked_box_focused(app, ctx) {
             let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
             let mut ran = Vec::new();
@@ -3801,8 +3974,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
-                    drop(app.run(id, json!({})));
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous", crate::snap_cycle::HOLD];
+                if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
+                    // Held down, the switch happens once; the snap steps on.
+                    if id == crate::snap_cycle::HOLD {
+                        crate::snap_cycle::press(app, &key, press.repeat);
+                    } else if id != "sketch.line.segment_kind" || !press.repeat {
+                        drop(app.run(id, json!({})));
+                    }
                     ran.push(index);
                 }
             }
@@ -3848,7 +4027,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    let clipboard_resets = if shown {
+    let clipboard_resets = if shown && !app.embedded {
         crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
@@ -3867,10 +4046,44 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
         use egui::Key;
+        // The view-only embed: Escape as everywhere, any other key only for looking.
+        if app.embedded && k != Key::Escape {
+            app.last_escape = None;
+            // The Browser, drawn later in the frame, has the keyboard and takes this key.
+            if shown && !crate::browser::takes_key(app, ctx, k) && viewer_key(app, ctx, k, repeat, mods) {
+                ran.push(index);
+            }
+            continue;
+        }
+        let name = crate::keymap::key_name(k, mods);
+        // The second key of a two-key shortcut (#12190). Escape only ends the wait; a key that
+        // completes no shortcut ends it too, and then does what it does alone.
+        if let Some(first) = crate::keymap::waiting_first(app) {
+            if crate::keymap::is_modifier(k) {
+                continue;
+            }
+            let both = format!("{first} {name}");
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
+                crate::keymap::take_first(app);
+            }
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+                if k == Key::Escape {
+                    app.esc_handled = true;
+                    app.escape_owner = Some(crate::EscapeOwner::Overlay);
+                }
+                app.last_escape = None;
+                ran.push(index);
+                consumed.push(index);
+                continue;
+            }
+        }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
@@ -3912,6 +4125,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
+        // Tab takes the model line under a centre annotation the Dimension tool shades, and back (#32487).
+        if drawing && k == Key::Tab && mods.is_none() && crate::drawing_workspace::dimension::cycle_pick(app) {
+            continue;
+        }
         // Delete and Backspace delete the selection through the model's own path.
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
@@ -3920,6 +4137,16 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         // Only Esc pressed twice in a row finishes a sketch: any other key in between resets it.
         if k != Key::Escape {
             app.last_escape = None;
+        }
+        // The Browser, drawn later in the frame, has the keyboard and takes this key.
+        if crate::browser::takes_key(app, ctx, k) {
+            continue;
+        }
+        if !repeat && begins_two_keys(app, shown, drawing_history, &name) {
+            crate::keymap::wait_for_second(app, name, ctx.input(|i| i.time));
+            ran.push(index);
+            consumed.push(index);
+            continue;
         }
         if shown
             && (crate::keymap::drag_zoom_key(app, k, mods)
@@ -4156,7 +4383,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
-                    crate::dialogs::cancel(app);
+                    crate::dialogs::escape(app);
                 } else if crate::thickness_job::cancel(app) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
@@ -4169,6 +4396,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -4213,9 +4441,30 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
+}
+
+/// A key in the view-only embed: the camera's own keys, else a command that only changes what is
+/// shown or selected ([`crate::keymap::command_for`] offers no other there). True when the key ran
+/// a command, so the character it typed goes nowhere.
+fn viewer_key(app: &mut SolveApp, ctx: &egui::Context, k: egui::Key, repeat: bool, mods: egui::Modifiers) -> bool {
+    if crate::keymap::drag_zoom_key(app, k, mods)
+        || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
+        || crate::navigation::view_key(app, ctx, k, mods, repeat)
+    {
+        return false;
+    }
+    if k == egui::Key::F6 && !mods.command {
+        app.animate_view("fit");
+        return false;
+    }
+    let key = crate::keymap::key_name(k, mods);
+    let runs = crate::keymap::command_for(app, &key).is_some();
+    crate::keymap::press(app, &key, repeat);
+    runs
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
@@ -4744,7 +4993,7 @@ mod header_report_tests {
     }
 
     /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
-    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    /// writes. Choosing Edition 2, 3 or 4 sets the declaration with or without the other options.
     #[test]
     fn step_options_choose_the_edition_the_file_declares() {
         let mut h = crate::scenario::Harness::new();
@@ -4774,9 +5023,120 @@ mod header_report_tests {
         let plain = export(&mut h, "file.export_step", None);
         assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
         assert_eq!(export(&mut h, "export_step_options", None), plain);
-        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+        for (edition, declared) in [
+            ("step_export.edition_2", "{ 1 0 10303 442 3 1 4 }"),
+            ("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"),
+            ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }"),
+        ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #34015: STEP options › Length unit: as it starts the file is the one the plain STEP… row
+    /// writes; another unit is what the file is then written in, with the box the same size.
+    #[test]
+    fn step_options_choose_the_length_unit_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("block.step");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        run_file_row(&mut h.app, "file.export_step");
+        h.settle();
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for unit in [None, Some("cm"), Some("m"), Some("in"), Some("ft")] {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if let Some(unit) = unit {
+                h.step(&json!({"click":{"handle":"dialog:step:unit"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:Length unit:step_export.unit_{unit}")}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text == plain, unit.is_none(), "{unit:?}");
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), unit == Some("in"));
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), unit == Some("ft"));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+            assert!((volume - 12_000.0).abs() < 1e-3, "{unit:?}: {volume}");
+        }
+    }
+
+    /// #40200: STEP options and IGES options › Sketch curves starts off, and the file is then the one
+    /// the plain row writes. Ticked, a design with nothing but a sketch exports its curves, with
+    /// the writer that has them also when exports go through cadmpeg.
+    #[test]
+    fn export_options_write_the_curves_of_sketches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("sketch.create3d", json!({"name":"Rim line"})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[1,2,3],[11,22,23]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, file: &str, tick: bool| {
+            let path = h.dir.join(file);
+            let _ = std::fs::remove_file(&path);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            // In a small window the tick is further down the card, which scrolls.
+            for _ in 0..if tick { 12 } else { 0 } {
+                if h.step(&json!({"click":{"handle":"dialog:export:sketch_curves"}})).is_ok() {
+                    break;
+                }
+                let card = crate::scenario::rect_of("dialog:card").unwrap().center();
+                h.call("ui.scroll", json!({"x":card.x,"y":card.y,"delta":-30}));
+                h.frames(3);
+            }
+            if row.ends_with("_options") {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).ok()
+        };
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let rows = [
+            ("file.export_step", "export_step_options", "rim.step", "GEOMETRIC_CURVE_SET('Rim line'"),
+            ("export_iges", "export_iges_options", "rim.igs", "8HRim line"),
+        ];
+        for (_, options, file, _) in rows {
+            assert_eq!(export(&mut h, options, file, false), None);
+            assert!(status(&h).contains("no bodies"), "{}", status(&h));
+        }
+        // The IGES window says which format it is for, not only the name of the command.
+        run_file_row(&mut h.app, "export_iges_options");
+        h.frames(3);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Export IGES")));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        for (width, height, lang, cadmpeg) in [(1280, 720, "en", false), (640, 480, "de", true)] {
+            h.app.preferences.language = lang.into();
+            h.app.preferences.cadmpeg_export = cadmpeg;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            for (_, options, file, set) in rows {
+                let text = export(&mut h, options, file, true).unwrap_or_else(|| panic!("{file}: {}", status(&h)));
+                assert!(text.contains(set), "{text}");
+            }
+        }
+        h.app.preferences.cadmpeg_export = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        for (plain, options, file, set) in rows {
+            let before = export(&mut h, plain, file, false).unwrap();
+            assert!(!before.contains(set));
+            // But for the time in the header, which may be a second later.
+            let same = |text: &str| {
+                text.lines().filter(|l| !l.starts_with("FILE_NAME(") && l.as_bytes().get(72) != Some(&b'G')).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(same(&export(&mut h, options, file, false).unwrap()), same(&before));
+            assert!(export(&mut h, options, file, true).unwrap().contains(set));
         }
     }
 
@@ -5034,6 +5394,40 @@ mod header_report_tests {
         assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
     }
 
+    /// A format that writes bodies is refused on a design with none before anything is asked, in
+    /// the words `file.export` refuses it with.
+    #[test]
+    fn an_export_with_no_bodies_to_write_is_refused_before_anything_is_asked() {
+        let mut h = crate::scenario::Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        for ext in ["step", "igs", "obj", "glb", "usd", "3dm"] {
+            h.app.status = None;
+            crate::toolbar::export(&mut h.app, ext);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{ext}: no file asked for");
+            assert!(h.app.dialog.is_none(), "{ext}: no options asked for");
+            let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(said, Some(("nothing to export: the design has no bodies".to_string(), true)), "{ext}");
+            let refused = h.app.session.execute("file.export", &json!({"path": h.dir.join(format!("empty.{ext}"))})).unwrap_err().to_string();
+            assert!(refused.contains("nothing to export: the design has no bodies"), "{ext}: {refused}");
+        }
+        // SDF writes a model of a design without bodies, so its options are asked for as before.
+        crate::toolbar::export(&mut h.app, "sdf");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::SdfExport(_))));
+        let model = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &h.dir.join("empty").to_string_lossy());
+        h.app.session.execute("file.export", &model).unwrap();
+        assert!(h.dir.join("empty").join("model.sdf").is_file());
+        h.app.dialog = None;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        crate::toolbar::export(&mut h.app, "step");
+        assert_eq!(asked.get(), 1, "with a body the file is asked for, as before");
+    }
+
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
     /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
     /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
@@ -5056,6 +5450,8 @@ mod header_report_tests {
             run_file_row(&mut h.app, "file.export_sdf");
             let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
             assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
+            // The panel is headed by File > Export SDF Model, not by File > Export.
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.export_sdf"));
             h.app.dialog = None;
             crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
@@ -5479,7 +5875,7 @@ mod header_report_tests {
                 || item.id.starts_with("file.insert_")
                 || matches!(
                     item.id.as_str(),
-                    "export_json" | "export_iges" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
+                    "export_json" | "export_iges" | "export_scad" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
                 )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
@@ -5581,6 +5977,17 @@ mod header_report_tests {
         let first = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["id"].clone();
         assert!(first.is_string());
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
+    }
+
+    /// With the app in French, File › New Drawing makes a French drawing (#19884).
+    #[test]
+    fn file_menu_new_drawing_in_french_is_a_french_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        assert_eq!(h.app.session.drawing("drawing.inspect").ok().map(|d| d.language.as_str()), Some("fr"));
     }
 
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design
@@ -6235,6 +6642,97 @@ mod header_report_tests {
         assert_eq!(told(&h), ours);
     }
 
+    /// A part turning on a grounded one, with no effort or velocity given for its joint: a robot
+    /// whose URDF has something to warn about. The exports go to the folder returned.
+    fn jointed_pair(h: &mut crate::scenario::Harness) -> std::path::PathBuf {
+        for (name, x) in [("H", 0), ("A", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let (a, b) = (json!({"occurrence": "H:1", "face": [5, 5, 10]}), json!({"occurrence": "A:1", "face": [25, 5, 0]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Hinge"})).unwrap();
+        let out = h.dir.join("robots");
+        std::fs::create_dir_all(&out).unwrap();
+        out
+    }
+
+    /// The Export button of Export SDF Model (`sdf`) or of Export URDF with Options, the file
+    /// chosen being `file`, until the export is held on the file worker. Sending lets it go on.
+    fn held_robot_export(h: &mut crate::scenario::Harness, file: &std::path::Path, sdf: bool) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        if sdf {
+            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport::default()).unwrap();
+        } else {
+            crate::dialogs_urdf::run(&mut h.app, &crate::dialogs_urdf::UrdfExport::default()).unwrap();
+        }
+        held_export(h, &started);
+        release
+    }
+
+    /// Export URDF with Options and Export SDF Model are written on the file worker as File ›
+    /// Export is (#39406): the window goes on drawing meanwhile, and the file, the status line,
+    /// Messages and the log line are those of the same command run on the window.
+    #[test]
+    fn urdf_with_options_and_sdf_are_written_off_the_window_as_the_window_wrote_them() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        let folder = out.join("Robot");
+        for (chosen, written, sdf) in [("arm.urdf", out.join("arm.urdf"), false), ("Robot.sdf", folder.join("model.sdf"), true)] {
+            let file = out.join(chosen);
+            let release = held_robot_export(&mut h, &file, sdf);
+            h.frames(3);
+            assert!(h.app.file_load.busy() && !written.exists(), "{chosen}: the window draws while the file is still to be written");
+            release.send(()).unwrap();
+            h.settle();
+            let bytes = std::fs::read(&written).unwrap();
+            let ours = told(&h);
+            let (line, error) = ours.0.clone().expect("a status line");
+            if sdf {
+                // The folder made, not the name typed.
+                assert!(line.contains(&*folder.to_string_lossy()) && !line.contains(chosen) && !error, "{line}");
+            } else {
+                assert!(line.starts_with("Exported ") && error, "a warning: {line}");
+                assert!(h.app.session.log.iter().any(|l| l.starts_with("URDF: joint effort")), "each warning in the output");
+            }
+
+            h.app.messages.clear();
+            let path = file.to_string_lossy().into_owned();
+            if sdf {
+                let params = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &path);
+                let result = h.app.run("file.export", params).unwrap();
+                exported(&mut h.app, &folder.to_string_lossy(), &result, false);
+            } else {
+                let params = crate::dialogs_urdf::params(&crate::dialogs_urdf::UrdfExport::default(), &path).unwrap();
+                let result = h.app.run("file.export", params).unwrap();
+                crate::dialogs_urdf::report(&mut h.app, &path, &result);
+            }
+            h.settle();
+            assert_eq!(std::fs::read(&written).unwrap(), bytes, "{chosen}: the bytes written on the window");
+            assert_eq!(told(&h), ours, "{chosen}");
+        }
+    }
+
+    /// Cancel stops both as it stops File › Export: nothing is written and nothing says it was.
+    #[test]
+    fn cancelling_urdf_with_options_or_sdf_writes_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        for (chosen, sdf) in [("arm.urdf", false), ("Robot", true)] {
+            let release = held_robot_export(&mut h, &out.join(chosen), sdf);
+            h.app.file_load.cancel();
+            release.send(()).unwrap();
+            h.settle();
+            assert!(h.app.file_load.idle());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{chosen}: nothing written");
+            assert!(!h.app.messages.iter().any(|m| m.text.starts_with("Exported ")), "{chosen}");
+        }
+    }
+
     /// A second export asked for while the first is written waits its turn and is written after it;
     /// one that fails says on the status line, in Messages and in the log what main said (#29139).
     #[test]
@@ -6404,12 +6902,17 @@ mod header_report_tests {
         quits_in_time(&mut h);
         assert!(first.exists() && second.exists(), "both are on disk before the app may close");
 
+        // The same quit again (the app that is closing takes no new export).
+        h.app.quit_requested = false;
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
         export(&mut h.app, "step");
         held_export(&mut h, &started);
-        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested && !h.app.ready_to_quit(), "the export is still to be written");
         h.app.file_load.cancel();
         quits_in_time(&mut h);
         drop(release);
@@ -7278,6 +7781,35 @@ mod dropdown_tests {
         assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
     }
 
+    /// A large icon's tooltip says what the command does under its name, as its row in the list does: with a
+    /// shortcut, without one, and in another language (#33801).
+    #[test]
+    fn a_grid_icons_tooltip_shows_the_commands_help() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains(expected),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        for (language, grid) in [("en", false), ("en", true), ("de", true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.call("ui.prefs", json!({"language": language, "ribbon_icon_grid": grid}));
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            for id in ["solid.extrude", "solid.dome"] {
+                let at = crate::scenario::handle_at(&format!("dropdown:{id}")).expect(id);
+                h.step(&json!({"move":[at.x, at.y]})).unwrap();
+                h.frames(60);
+                let help = h.app.tr_by_id(&format!("help.{id}")).to_owned();
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &help)), "{language}, large icons {grid}: {id} shows {help:?}");
+            }
+        }
+    }
+
     /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
     /// opened near the window's right edge (Construct), whose groups stack or move left to fit.
     #[test]
@@ -7930,6 +8462,62 @@ mod dropdown_toggle_tests {
             assert!(h.app.run("view.ribbon_tabs_only", json!({"on": true})).is_ok());
             assert!(h.app.preferences.ribbon_tabs_only, "{layout}: `on` sets it");
             assert!(h.app.session.undo.is_empty(), "{layout}: a window setting, not a design change");
+        }
+    }
+
+    /// #39090: a finger's tap on a folded ribbon's tab opens its panels, and they stay open once the
+    /// finger is lifted, until a tap elsewhere. A mouse that leaves the window still closes them.
+    #[test]
+    fn ribbon_tabs_only_stays_open_after_a_tap_until_a_tap_elsewhere() {
+        fn finger(at: egui::Pos2, down: bool) -> Vec<egui::Event> {
+            let phase = if down { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None }];
+            events.extend(crate::test_support::pointer(at, down));
+            if !down {
+                events.push(egui::Event::PointerGone);
+            }
+            events
+        }
+        for layout in ["compact", "floating"] {
+            // The press and the lift in a frame each, or a tap so quick that one frame has both.
+            for quick in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+                h.app.start("view.ribbon_tabs_only");
+                h.frames(3);
+                let tap = |h: &mut Harness, at: egui::Pos2| {
+                    if quick {
+                        h.frame_with([finger(at, true), finger(at, false)].concat());
+                    } else {
+                        h.frame_with(finger(at, true));
+                        h.frame_with(finger(at, false));
+                    }
+                    h.frames(3);
+                };
+                let tab = rect_of("toolbar_tab:SURFACE").unwrap().center();
+                tap(&mut h, tab);
+                assert_eq!(h.app.ui.tab, "SURFACE");
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: the panels stay open once the finger is lifted");
+                assert!(rect_of("panel:SURFACE:CREATE").is_some(), "{layout}, quick: {quick}: the panels are drawn");
+
+                let away = h.app.viewport.rect.unwrap().center() + egui::vec2(0.0, 150.0);
+                tap(&mut h, away);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a tap elsewhere closes the panels");
+
+                h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+                h.frames(2);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse opens them after a finger");
+                h.frame_with(vec![egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+
+                tap(&mut h, tab);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a finger opens them after a mouse");
+                h.frame_with(vec![egui::Event::PointerMoved(tab + egui::vec2(2.0, 0.0)), egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse that comes and leaves in one frame closes the panels");
+            }
         }
     }
 
@@ -9254,7 +9842,7 @@ mod app_bar_tests {
         let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
         download_design(&mut h.app);
         let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
-        assert_eq!(status, format!("Downloaded {name}"));
+        assert_eq!(status, format!("{name} heruntergeladen"));
     }
 }
 
@@ -9765,6 +10353,35 @@ mod ribbon_label_tests {
             assert_eq!(ja.label(comp.label), "新規コンポーネント");
         });
         output.textures_delta.clear();
+    }
+
+    /// #22947: in a Chinese interface the ribbon's tab labels read centred in their tabs. A Chinese
+    /// face leads the row with a metrics box taller than its glyphs, so centring that box alone
+    /// leaves the glyphs high.
+    #[test]
+    fn chinese_ribbon_tab_labels_read_centred_in_their_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "zh".into();
+        h.app.home.open = false;
+        crate::fonts::setup_fonts_for(&h.ctx, "zh", &h.app.preferences.ui_font);
+        h.frames(3);
+        for tab in crate::workspace::TABS {
+            let tab_rect = crate::scenario::rect_of(&format!("toolbar_tab:{tab}")).unwrap_or_else(|| panic!("{tab} is drawn"));
+            let label = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if tab_rect.contains(text.pos + text.galley.size() / 2.0) => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{tab}'s label"));
+            // A capital in the label's font, laid out alone: where its ink sits in a row.
+            let font = label.galley.job.sections[0].format.font_id.clone();
+            let job = egui::text::LayoutJob::single_section("H".to_owned(), egui::TextFormat::simple(font, Color32::WHITE));
+            let probe = h.ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let ink = label.pos.y + probe.mesh_bounds.center().y;
+            assert!((ink - tab_rect.center().y).abs() <= 0.5, "{tab}: the label's ink at {ink}, the tab's middle at {}", tab_rect.center().y);
+        }
     }
 }
 
@@ -10465,6 +11082,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }

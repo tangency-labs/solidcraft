@@ -15,7 +15,8 @@
 //!   heavier line group hatches more openly.
 //! - **The lines come from the drawing's hatcher** ([`Pattern::marks`], #7064), one
 //!   plain family per body. Most outlines are followed to within [`FLATTEN_MM`] on paper as a
-//!   closed polygon. Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
+//!   closed polygon, with no more sides along a sampled spline than it needs ([`thinned`]).
+//!   Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
 //!   solid by default. A section can opt into clipped lines on these faces.
@@ -23,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
+use cad_geom::affine::directions_parallel;
 use cad_geom::vec_geom::{run_along, side_on};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::hatch::Pattern;
@@ -31,12 +33,13 @@ use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{ArcMap, EPS, Similarity2};
+use solidcraft_geom::{Aabb2, ArcMap, EPS, Similarity2};
+use solidcraft_kernel::api::record::brep::Surface;
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, EdgeProv, FaceOrigin, History};
 use solidcraft_kernel::hlr::{SilhouetteClip, Source};
-use solidcraft_kernel::{Body, EdgeCurveKind, PlanarPiece};
+use solidcraft_kernel::{Body, EdgeCurveKind, PlanarPiece, edge_circle, face_edge_indices};
 use solidcraft_viewport::hatch::{CutPart, HATCH_COLOURS, hatches as pick, seed};
 
 use super::{SectionEdges, ShownSet};
@@ -255,12 +258,19 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
     ring.segs = closed;
 }
 
-/// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
-/// polygon. Offset faces of one body share a phase that gives their boundary vertices clearance.
+/// Plain lines at `angle`, `spacing_mm` apart across the cut faces, keeping exact canonical
+/// circular regions and circular holes intact while following other curves to [`FLATTEN_MM`].
+/// Offset faces of one body share a phase that gives their boundary vertices clearance.
 fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
-    let polygons: Vec<_> = regions.iter().map(polygonal).collect();
-    let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
-    clipped_lines(&polygons, angle, spacing_mm, origin)
+    let boundaries: Vec<_> = regions.iter().map(|r| circular_boundary(r).unwrap_or_else(|| polygonal(&thinned(r)))).collect();
+    let origin = if offset { offset_hatch_origin(&boundaries, angle, spacing_mm) } else { Vec2::ZERO };
+    let mut out = Vec::new();
+    for (region, boundary) in regions.iter().zip(&boundaries) {
+        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't.
+        let lines = |boundary: &Region2| clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, origin);
+        out.extend(lines(boundary).or_else(|_| lines(&polygonal(region)))?);
+    }
+    Ok(out)
 }
 
 /// A full turn or one ordered partition of it. The kernel's arc partition check
@@ -295,20 +305,15 @@ fn full_circle(ring: &Loop2) -> Option<(Vec2, f64)> {
 
 /// Flattening two almost coincident circles independently can make the polygons cross.
 /// A full turn has the same boundary at any seam. Give the clipper its canonical encoding
-/// for discs and concentric rings, retaining the original radii and centre exactly.
+/// for discs, annuli (concentric or eccentric) and circular flanges with circular holes,
+/// retaining the original radii and centres exactly.
 fn circular_boundary(region: &Region2) -> Option<Region2> {
     let (center, radius) = full_circle(&region.outer)?;
-    let holes = match region.holes.as_slice() {
-        [] => Vec::new(),
-        [hole] => {
-            let (inner, r) = full_circle(hole)?;
-            if inner != center {
-                return None;
-            }
-            vec![Loop2::circle(inner, r).reversed()]
-        }
-        _ => return None,
-    };
+    let mut holes = Vec::with_capacity(region.holes.len());
+    for hole in &region.holes {
+        let (inner, r) = full_circle(hole)?;
+        holes.push(Loop2::circle(inner, r).reversed());
+    }
     Some(Region2 { outer: Loop2::circle(center, radius), holes })
 }
 
@@ -323,15 +328,20 @@ fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_m
         }
         // Loop2::polyline joins each edge directly to the next start. Once the gaps are
         // certified, this closes the polygon without adding tiny overlapping return edges.
-        let boundary = circular_boundary(region).unwrap_or_else(|| polygonal(region));
-        let mut lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, Vec2::ZERO)?;
-        if lines.is_empty() {
-            lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, boundary.bounds().center())?;
-        }
-        if lines.is_empty() {
-            return Err("no reliable thin-section hatch could be drawn".into());
-        }
-        all.extend(lines);
+        let across = |boundary: &Region2| {
+            let mut lines = clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, Vec2::ZERO)?;
+            if lines.is_empty() {
+                lines = clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, boundary.bounds().center())?;
+            }
+            if lines.is_empty() {
+                return Err(String::from("no reliable thin-section hatch could be drawn"));
+            }
+            Ok(lines)
+        };
+        all.extend(match circular_boundary(region) {
+            Some(boundary) => across(&boundary)?,
+            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region)))?,
+        });
     }
     Ok(all)
 }
@@ -362,8 +372,19 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
     Vec2::new(x, y)
 }
 
-/// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly
-/// where the last one ends; a point repeated in a row once.
+/// `region` with each run of straight sides thinned to within [`OUTLINE_MM`]. A spline edge comes as
+/// up to [`MAX_SPLINE_SAMPLES`] sides however flat it is, and the hatcher's work grows with the square
+/// of their number, so two such edges can use up its budget (#39111).
+fn thinned(region: &Region2) -> Region2 {
+    let ring = |l: &Loop2| Loop2 { segs: crate::drawing_scene::simplify_stroke_path(&l.segs, OUTLINE_MM) };
+    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
+}
+
+/// `region` with each curved loop followed to within [`FLATTEN_MM`] by straight sides.
+/// Canonical full-circle holes are preserved as exact single-turn circles whenever their
+/// bounding box is clear of every curved segment of `region.outer` (padded by [`FLATTEN_MM`]),
+/// so interior holes in polygonal or filleted plates clip analytically while holes close to a
+/// flattened outer curve stay topology-consistent with it.
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
@@ -373,7 +394,26 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
         }
         Loop2::polygon(&points)
     };
-    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
+    let curved_boxes: Vec<cad_geom::Aabb2> = region
+        .outer
+        .segs
+        .iter()
+        .filter(|seg| !matches!(seg, Seg2::Line { .. }))
+        .map(|seg| {
+            let b = seg.bounds();
+            cad_geom::Aabb2 { min: Vec2::new(b.min.x - FLATTEN_MM, b.min.y - FLATTEN_MM), max: Vec2::new(b.max.x + FLATTEN_MM, b.max.y + FLATTEN_MM) }
+        })
+        .collect();
+    let hole = |l: &Loop2| {
+        if let Some((center, radius)) = full_circle(l) {
+            let hb = cad_geom::Aabb2 { min: Vec2::new(center.x - radius, center.y - radius), max: Vec2::new(center.x + radius, center.y + radius) };
+            if !curved_boxes.iter().any(|cb| cb.meets(&hb)) {
+                return Loop2::circle(center, radius).reversed();
+            }
+        }
+        ring(l)
+    };
+    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(hole).collect() }
 }
 
 /// Whether `region` is narrower than `spacing` everywhere: it would get one hatch line at most.
@@ -398,6 +438,13 @@ pub(super) fn cut_faces(uncut: &Body, section: &Body, planes: &[Plane]) -> Optio
     cut_legs().next()?;
     if let Some(history) = traced(section) {
         return Some(match coplanar_faces(uncut, section, planes, history) {
+            // A line can cross a round part's box and still miss the part: every face is left
+            // and none is the cut's. A removed lump leaves fewer faces and no cut face.
+            Ok(parts)
+                if parts.is_empty() && section.face_count() == uncut.face_count() && !(0..history.faces.len()).any(|i| made_by_cut(history, i)) =>
+            {
+                return None;
+            }
             Ok(parts) if parts.is_empty() => CutFaces::Traced,
             Ok(parts) => CutFaces::Coplanar(parts),
             Err(why) => CutFaces::Refused(why),
@@ -575,8 +622,8 @@ fn traced(section: &Body) -> Option<&History> {
 /// as every command reads it on the whole part.
 #[derive(Debug, Default)]
 pub(crate) struct PartNames {
-    /// By the cut body's edges: the part's edge each one is a piece of, or the curved face of the part
-    /// whose outline it is where the cut crosses that face.
+    /// By the cut body's edges: the part's edge each one is a piece of or, seen end-on, is drawn on, or
+    /// the curved face of the part whose outline it is where the cut crosses that face.
     edges: Vec<Option<PartLine>>,
     /// By the cut body's faces: the part's face each one is a piece of.
     faces: Vec<Option<usize>>,
@@ -603,15 +650,16 @@ impl PartNames {
     }
 }
 
-/// [`PartNames`] of `section`, read from its history once, as the cut is made: an edge that is a
-/// piece of the part's edge names that edge; an edge the cut made on a curved face of the part names
+/// [`PartNames`] of `section`, cut from `part`, read from its history once, as the cut is made: an edge
+/// that is a piece of the part's edge names that edge; an edge the cut made on a curved face of the part names
 /// the face's outline where the view sees the face side on there (its normal square to the cut face's,
 /// as on a cylinder cut through its axis), so the bore's two walls read as the bore does in any other
-/// view. Anything else names nothing.
-pub(super) fn part_names(section: &Body) -> PartNames {
+/// view; cut straight across, a cylinder names its own round edge, drawn on the same circle
+/// ([`round_edge`]). Anything else names nothing.
+pub(super) fn part_names(part: &Body, section: &Body) -> std::result::Result<PartNames, solidcraft_kernel::KernelError> {
     #[cfg(test)]
     part_names_made::count();
-    let Some(history) = traced(section) else { return PartNames::default() };
+    let Some(history) = traced(section) else { return Ok(PartNames::default()) };
     let part_face = |cut: usize| {
         let mut faces = history.faces.get(cut)?.origins.iter().map(|origin| match origin {
             FaceOrigin::Face { operand: 0, face } => Some(*face),
@@ -629,43 +677,87 @@ pub(super) fn part_names(section: &Body) -> PartNames {
     };
     // The cut body's edges as points, read only if the cut crosses a wall side on.
     let mut points: Option<Vec<Vec<Vec3>>> = None;
-    // The line where the cut face `cap` meets `wall`, a face of the part, seen side on: a curved
-    // wall's outline, or a flat wall's own edge that runs furthest along it (all its edges lie on it).
-    let mut cut_line = |edge: usize, wall: usize, cap: usize| -> Option<PartLine> {
-        let across = section.planar_face(cap)?.normal();
+    // Cache each face's plane so a cut cap meeting many walls does not re-scan the shell per edge.
+    let mut face_planes: BTreeMap<usize, Option<Plane>> = BTreeMap::new();
+    let mut curved: Vec<(usize, usize, usize, Vec3, Vec3)> = Vec::new();
+    let mut edges: Vec<Option<PartLine>> = vec![None; history.edges.len()];
+    for (edge, prov) in history.edges.iter().enumerate() {
+        if let Some(part) = piece(prov) {
+            if let Some(slot) = edges.get_mut(edge) {
+                *slot = Some(PartLine::Edge(part));
+            }
+            continue;
+        }
+        let &[a, b] = prov.faces.as_slice() else { continue };
+        let (wall, cap) = match (made_by_cut(history, a), made_by_cut(history, b)) {
+            (false, true) => (a, b),
+            (true, false) => (b, a),
+            _ => continue,
+        };
+        let Some(across) = (*face_planes.entry(cap).or_insert_with(|| section.planar_face(cap))).map(|p| p.normal()) else {
+            continue;
+        };
         let points = points.get_or_insert_with(|| section.edge_polylines(OUTLINE_MM).unwrap_or_default());
-        let line = points.get(edge)?;
-        let Some(flat) = section.planar_face(wall) else {
-            let normal = section.face_normal_at(wall, *line.get(line.len() / 2)?).ok()??;
-            return if side_on(normal, across, SIDE_ON) { part_face(wall).map(PartLine::Outline) } else { None };
+        let Some(line) = points.get(edge) else { continue };
+        let flat = *face_planes.entry(wall).or_insert_with(|| section.planar_face(wall));
+        let Some(flat) = flat else {
+            // Defer curved-wall normals so all curved cut edges share one kernel batch/snapshot.
+            if let (Some(&mid), Some(face)) = (line.get(line.len() / 2), part_face(wall)) {
+                curved.push((edge, wall, face, mid, across));
+            }
+            continue;
         };
         if !side_on(flat.normal(), across, SIDE_ON) {
-            return None;
+            continue;
         }
-        let (start, end) = (*line.first()?, *line.last()?);
+        let (Some(&start), Some(&end)) = (line.first(), line.last()) else { continue };
         let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
         // How far each edge of the wall runs along the cut line.
         let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
-        runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| PartLine::Edge(part))
-    };
-    let edges = history
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(edge, prov)| {
-            if let Some(part) = piece(prov) {
-                return Some(PartLine::Edge(part));
+        if let Some((_, part)) = runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0))
+            && let Some(slot) = edges.get_mut(edge)
+        {
+            *slot = Some(PartLine::Edge(part));
+        }
+    }
+    if !curved.is_empty() {
+        let queries: Vec<(usize, Vec3)> = curved.iter().map(|&(_, wall, _, mid, _)| (wall, mid)).collect();
+        match section.face_normals_at(&queries) {
+            Ok(normals) => {
+                // Each face's round edge is read once, however many cut edges cross the face.
+                let mut round: BTreeMap<usize, Option<(usize, Vec3)>> = BTreeMap::new();
+                for (&(edge, _, face, _, across), normal) in curved.iter().zip(normals) {
+                    if let Some(normal) = normal
+                        && side_on(normal, across, SIDE_ON)
+                        && let Some(slot) = edges.get_mut(edge)
+                    {
+                        let end_on = round
+                            .entry(face)
+                            .or_insert_with(|| round_edge(part, face))
+                            .filter(|(_, axis)| directions_parallel((*axis).into(), across.into(), SIDE_ON));
+                        *slot = Some(end_on.map_or(PartLine::Outline(face), |(rim, _)| PartLine::Edge(rim)));
+                    }
+                }
             }
-            let &[a, b] = prov.faces.as_slice() else { return None };
-            match (made_by_cut(history, a), made_by_cut(history, b)) {
-                (false, true) => cut_line(edge, a, b),
-                (true, false) => cut_line(edge, b, a),
-                _ => None,
-            }
-        })
-        .collect();
+            Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
     let faces = (0..history.faces.len()).map(part_face).collect();
-    PartNames { edges, faces }
+    Ok(PartNames { edges, faces })
+}
+
+/// The round edge of `part`'s face `face` that a cut straight across it is drawn on, with its axis:
+/// none unless the face is a cylinder. A circle on a cylinder is always square to the cylinder's axis
+/// and of its radius, so a cut seen along that axis is drawn on each round edge of the face; the
+/// longest is taken, on whichever side of the cut it lies. Reads this face and its edges alone:
+/// `face_surface` would also search the whole body for the side the face faces, once per hole.
+fn round_edge(part: &Body, face: usize) -> Option<(usize, Vec3)> {
+    if !matches!(part.face_exact(face)?.surface, Surface::Cylinder { .. }) {
+        return None;
+    }
+    let circles = face_edge_indices(part, face).into_iter().filter_map(|edge| Some((edge, edge_circle(part, edge)?)));
+    circles.max_by(|a, b| a.1.angle.total_cmp(&b.1.angle)).map(|(edge, circle)| (edge, Vec3::from(circle.axis)))
 }
 
 /// How far from square to the cut face a wall's normal may be where the cut crosses it, for the line
@@ -702,6 +794,127 @@ fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
     section::faces_out_of(plane, on, tol)
 }
 
+/// One body's cut faces as a view that shows them alone draws them ([`face_outlines`]).
+#[derive(Clone, Debug)]
+pub(super) struct FaceOutline {
+    /// The body's index among the shown set's.
+    pub shown: usize,
+    /// The edges round its cut faces, by their index in the cut body.
+    pub edges: Vec<(usize, EdgeRun)>,
+    /// The outline of each cut face that merged with a wall of the body's own, on its cutting plane:
+    /// the cut body has no edge between the two, so these name none.
+    pub merged: Vec<(Plane, Seg2)>,
+    /// The box of them all, on the view's plane.
+    pub bounds: Aabb2,
+}
+
+/// An edge as it runs on the view's plane, in model millimetres.
+#[derive(Clone, Debug)]
+pub(super) struct EdgeRun {
+    pub segs: Vec<Seg2>,
+    /// For a rational spline, which has no segments of its own: a distance the chords through points
+    /// along it leave it by at most. `None` when `segs` are the edge itself.
+    pub sampled_mm: Option<f64>,
+}
+
+/// The outline of the cut faces of every body `set` shows that the section `cut` cut, on the view's
+/// plane `basis`, in the shown set's order: every edge round a cut face, but none that has cut faces on
+/// both sides. They are the faces [`hatches`] hatches, told by the same rule, so an outline and its
+/// hatching never part. A free-form edge with no exact segments is followed to within `chord_mm`.
+/// With each body whose cut faces don't read exactly, and why: none of it is drawn.
+pub(super) fn face_outlines(set: &ShownSet, cut: &Cut, basis: &Plane, chord_mm: f64) -> (Vec<FaceOutline>, Vec<(usize, String)>) {
+    let Ok(planes) = cut.line.planes(&cut.parent) else { return (Vec::new(), Vec::new()) };
+    let told: Vec<_> = set
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, shown)| !shown.reference)
+        .filter_map(|(at, shown)| Some((at, set.body(shown)?, set.cut.get(&shown.index)?)))
+        .collect();
+    let read = solidcraft_kernel::map_on_threads(&told, crate::mesh_lines::WORKERS, |&(at, body, telling)| {
+        face_outline(at, &body.body, telling, &planes, basis, chord_mm)
+    });
+    let (mut outlines, mut refused) = (Vec::new(), Vec::new());
+    for ((at, ..), read) in told.iter().zip(read) {
+        match read {
+            Some(Ok(outline)) if outline.bounds.is_empty() => {}
+            Some(Ok(outline)) => outlines.push(outline),
+            Some(Err(why)) => refused.push((*at, why)),
+            None => refused.push((*at, "reading its cut faces failed".into())),
+        }
+    }
+    (outlines, refused)
+}
+
+fn face_outline(shown: usize, body: &Body, telling: &CutFaces, planes: &[Plane], basis: &Plane, chord_mm: f64) -> Result<FaceOutline, String> {
+    let mut merged = Vec::new();
+    let mut bounds = Aabb2::EMPTY;
+    let parts = match telling {
+        CutFaces::Refused(why) => return Err(why.clone()),
+        CutFaces::Coplanar(parts) => Some(parts),
+        CutFaces::Traced | CutFaces::All | CutFaces::InDoubt => None,
+    };
+    for part in parts.into_iter().flat_map(BTreeMap::values) {
+        for seg in part.material.iter().flat_map(Region2::loops).flat_map(|ring| &ring.segs) {
+            bounds = bounds.union(&part.project(seg, basis).bounds());
+            merged.push((part.plane, *seg));
+        }
+    }
+    let tol = body.planar_edges_tolerance();
+    let history = traced_faces(body, telling);
+    // How many cut faces each edge runs round: two of them share an edge that lies inside the cut.
+    let mut round: BTreeMap<usize, usize> = BTreeMap::new();
+    let whole = (0..body.face_count()).filter(|face| parts.is_none_or(|parts| !parts.contains_key(face)));
+    for face in whole.filter(|face| told_face(body, history, planes, *face, tol)) {
+        let loops = body.topology().face_edge_loops(face).ok_or_else(|| unread(tol))?;
+        loops.iter().flatten().for_each(|(edge, _)| *round.entry(*edge as usize).or_default() += 1);
+    }
+    let edges: Vec<usize> = round.into_iter().filter(|(_, faces)| *faces == 1).map(|(edge, _)| edge).collect();
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
+    let mut runs = Vec::with_capacity(edges.len());
+    for (edge, pieces) in edges.iter().copied().zip(body.planar_edges_within(basis, &edges, &mut nets)) {
+        let run = pieces.and_then(|pieces| edge_run(&pieces, chord_mm)).ok_or_else(|| unread(tol))?;
+        bounds = run.segs.iter().fold(bounds, |all, seg| all.union(&seg.bounds()));
+        runs.push((edge, run));
+    }
+    Ok(FaceOutline { shown, edges: runs, merged, bounds })
+}
+
+/// An edge's `pieces` as one run: their own segments, or, for a rational spline with none, chords
+/// within `chord_mm` of it.
+fn edge_run(pieces: &[PlanarPiece], chord_mm: f64) -> Option<EdgeRun> {
+    let mut run = EdgeRun { segs: Vec::new(), sampled_mm: None };
+    for piece in pieces {
+        if let Some(segs) = piece_segs(piece, true) {
+            run.segs.extend(segs);
+            continue;
+        }
+        let PlanarPiece::Spline(spline) = piece else { return None };
+        let degree = u8::try_from(spline.degree).ok()?;
+        let nurbs = solidcraft_sketch::Nurbs { knots: spline.knots.clone(), weights: spline.weights.clone() };
+        let (points, off) = nurbs.chords(&spline.points, degree, chord_mm)?;
+        run.segs.extend(points.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
+        run.sampled_mm = Some(run.sampled_mm.unwrap_or(0.0).max(off));
+    }
+    Some(run)
+}
+
+/// The history a section tells its cut faces by, when `telling` says it does.
+fn traced_faces<'a>(body: &'a Body, telling: &CutFaces) -> Option<&'a History> {
+    traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)))
+}
+
+/// Whether face `index` of `body` is a cut face: in the plane of a leg and facing out of the side the
+/// section keeps, and made by the cut where there is a `history` to say.
+fn told_face(body: &Body, history: Option<&History>, planes: &[Plane], index: usize, tol: f64) -> bool {
+    history.is_none_or(|h| made_by_cut(h, index)) && planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol))
+}
+
+/// Why a body with a cut face that doesn't read exactly is refused.
+fn unread(tol: f64) -> String {
+    format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)")
+}
+
 /// The cut faces of `body`, a section, told as `telling` says ([`cut_faces`]): its faces that lie in
 /// a leg's plane and face against its normal (out of the side the section keeps), each as a region
 /// in `basis`'s coordinates ([`region`]). A cut face with an edge that doesn't read exactly is
@@ -709,7 +922,7 @@ fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
 fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[Plane], basis: &Plane) -> Result<Vec<Region2>, String> {
     let telling = telling.borrow();
     let tol = body.planar_edges_tolerance();
-    let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
+    let history = traced_faces(body, telling);
     let mut out = Vec::new();
     // One budget for the big spline nets of every face of the body: its faces share edges and curves.
     let mut nets = solidcraft_kernel::projection::NET_WORK;
@@ -725,13 +938,10 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             );
             continue;
         }
-        if history.is_some_and(|h| !made_by_cut(h, index)) || !planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol)) {
+        if !told_face(body, history, planes, index, tol) {
             continue;
         }
-        out.push(
-            face_region(body, index, basis, false, &mut nets)
-                .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
-        );
+        out.push(face_region(body, index, basis, false, &mut nets).ok_or_else(|| unread(tol))?);
     }
     Ok(out)
 }
@@ -886,6 +1096,45 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    /// A rational spline with a knot span a millionth of its length, a loop 30 mm high there: the run
+    /// goes round it, and says how far it leaves the curve at most.
+    #[test]
+    fn an_edges_run_follows_a_short_knot_span() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        let spline = solidcraft_kernel::PlanarSpline {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0],
+            points: vec![at(0.0, 0.0), at(5.0, 1.0), at(10.0, 0.0), at(15.0, 40.0), at(20.0, 0.0), at(25.0, 1.0), at(30.0, 0.0)],
+            weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0],
+        };
+        // Read as conics it is exact; raised off them by one weight it has no pieces of its own.
+        let raised = solidcraft_kernel::PlanarSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.500_001, 0.500_001, 0.500_001, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                at(0.0, 0.0),
+                at(3.0, 1.0),
+                at(7.0, 1.0),
+                at(10.0, 0.0),
+                at(13.0, 40.0),
+                at(17.0, 40.0),
+                at(20.0, 0.0),
+                at(23.0, 1.0),
+                at(27.0, 1.0),
+                at(30.0, 0.0),
+            ],
+            weights: vec![1.0, 2.0, 1.0, 1.0, 3.0, 1.0, 1.0, 2.0, 1.0, 1.0],
+        };
+        let high = |run: &EdgeRun| run.segs.iter().fold(Aabb2::EMPTY, |all, seg| all.union(&seg.bounds())).max.y;
+        let exact = edge_run(&[PlanarPiece::Spline(spline)], 0.01).unwrap();
+        assert!(exact.sampled_mm.is_none() && (high(&exact) - 30.0).abs() < 1e-6, "{exact:?}");
+        let run = edge_run(&[PlanarPiece::Spline(raised)], 0.01).unwrap();
+        let left = run.sampled_mm.unwrap();
+        assert!(left > 0.0 && left <= 0.01, "{left}");
+        assert!(high(&run) > 30.0, "{}", high(&run));
+        assert!(run.segs.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-9), "one run");
+    }
 
     #[test]
     fn thin_section_hatches_cross_strips_and_small_islands() {
@@ -1062,7 +1311,7 @@ mod tests {
 
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(320.0, 10.0)], ArrowSide::Left).unwrap();
-        let mut cut = Cut { parent, line, hatch_thin_faces: false };
+        let mut cut = Cut { parent, line, hatch_thin_faces: false, faces_only: None };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let mut model_bodies = Vec::new();
@@ -1088,6 +1337,7 @@ mod tests {
             state,
             bodies: shown_bodies,
             uncut: None,
+            uncut_placements: Vec::new(),
             closed: None,
             cut: cut_map,
             section_edges: BTreeMap::new(),
@@ -1144,5 +1394,165 @@ mod tests {
         let opted_in = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
         assert_eq!(opted_in, serial);
         assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
+    }
+
+    #[test]
+    fn thin_eccentric_annulus_and_filleted_plate_holes_hatch_consistently() {
+        // Outer circle R=10 at (0,0) and inner circle R=9.98 at (0.005,0): wall thickness
+        // is 0.015 mm (< FLATTEN_MM = 0.05 mm). `circular_boundary` keeps both circles exact
+        // and `thin_face_lines` hatches the eccentric annulus analytically with zero flattening.
+        let eccentric = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::new(0.005, 0.0), 9.98).reversed()] };
+        assert!(circular_boundary(&eccentric).is_some());
+        let strokes = thin_face_lines(std::slice::from_ref(&eccentric), FRAC_PI_4, 2.5, EPS).expect("eccentric annulus must hatch analytically");
+        assert!(!strokes.is_empty());
+
+        // Filleted rectangle (straight sides + one R=5 corner arc at top-right):
+        // an interior circular hole clear of the corner arc stays analytic, while a hole
+        // whose box meets the corner arc's FLATTEN_MM-padded box is flattened consistently.
+        let filleted_outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 35.0) },
+                Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+                Seg2::Line { a: Vec2::new(35.0, 40.0), b: Vec2::new(0.0, 40.0) },
+                Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let filleted_plate = Region2 {
+            outer: filleted_outer,
+            holes: vec![Loop2::circle(Vec2::new(15.0, 15.0), 3.0).reversed(), Loop2::circle(Vec2::new(35.0, 35.0), 3.0).reversed()],
+        };
+        let converted = polygonal(&filleted_plate);
+        assert!(matches!(converted.holes[0].segs.first(), Some(Seg2::Arc { .. })));
+        assert!(matches!(converted.holes[1].segs.first(), Some(Seg2::Line { .. })));
+        let strokes = lines_across(std::slice::from_ref(&filleted_plate), FRAC_PI_4, 2.5, false)
+            .expect("filleted plate with interior and corner-adjacent circular holes must hatch");
+        assert!(!strokes.is_empty());
+    }
+
+    #[test]
+    fn perforated_sheet_with_500_circular_holes_hatches_to_exact_circle_endpoints() {
+        // 20 x 25 = 500 circular holes (R = 3 mm, 10 mm pitch) exceeds the ~455-hole
+        // ceiling of 18-gon flattening (500 * 18 = 9,000 > MAX_INPUT_PIECES = 8,192).
+        let mut holes = Vec::with_capacity(500);
+        for row in 0..25 {
+            for col in 0..20 {
+                let c = Vec2::new(10.0 + f64::from(col) * 10.0, 10.0 + f64::from(row) * 10.0);
+                holes.push(Loop2::circle(c, 3.0).reversed());
+            }
+        }
+        let plate =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(210.0, 0.0), Vec2::new(210.0, 260.0), Vec2::new(0.0, 260.0)]), holes };
+        let strokes =
+            lines_across(std::slice::from_ref(&plate), 0.0, 2.5, false).expect("500-hole perforated sheet must hatch through drawing_view_hatch");
+        // Each of the 25 rows is crossed by 3 horizontal lines (y_c - 2.5, y_c, y_c + 2.5),
+        // each crossing 20 holes -> 21 strokes per crossing line, plus uncrossed lines.
+        assert!(strokes.len() > 1500, "expected >1500 clipped strokes, got {}", strokes.len());
+        // Line y = 12.5 lies 2.5 mm above row 0's centres (y_c = 10.0, R = 3.0), so the
+        // first hole at (10.0, 10.0) cuts it at x = 10.0 - sqrt(3.0^2 - 2.5^2) = 10.0 - sqrt(2.75).
+        let expected_x = 10.0 - (3.0_f64 * 3.0 - 2.5 * 2.5).sqrt();
+        let hits_exact_circle = strokes.iter().any(|seg| match *seg {
+            Seg2::Line { a, b } => (a.y - 12.5).abs() < 1e-9 && (b.y - 12.5).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(hits_exact_circle, "expected a horizontal hatch stroke at y=12.5 ending on the exact circle at x={expected_x}");
+
+        // Circular outer with a polygonal (rectangular) hole falls back cleanly to polygonal().
+        let circ_with_rect_hole = Region2 {
+            outer: Loop2::circle(Vec2::ZERO, 20.0),
+            holes: vec![Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)])],
+        };
+        assert!(circular_boundary(&circ_with_rect_hole).is_none());
+        let mixed_strokes = lines_across(std::slice::from_ref(&circ_with_rect_hole), FRAC_PI_4, 2.5, false)
+            .expect("circular outer with polygonal hole must hatch cleanly");
+        assert!(!mixed_strokes.is_empty());
+    }
+
+    /// Batched curved-wall normal lookups and cached cap planes in `part_names` map every
+    /// through-hole cut edge on a multi-hole plate: cut straight across, to a round edge of its
+    /// cylindrical wall, and cut through a row's axes, to the walls' silhouettes. Every outer
+    /// side-wall cut edge maps to the part's edge.
+    #[test]
+    fn part_names_maps_curved_and_flat_cut_walls_on_a_multi_hole_plate() {
+        let mut plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let mut tools = Vec::new();
+        for ix in 0..4 {
+            for iy in 0..3 {
+                let cx = 10.0 + ix as f64 * 12.0;
+                let cy = 8.0 + iy as f64 * 12.0;
+                tools.push(solidcraft_kernel::cylinder(Vec3::new(cx, cy, -2.0), Vec3::Z, 2.0, 14.0).unwrap());
+            }
+        }
+        let tool_refs: Vec<&Body> = tools.iter().collect();
+        let holes = solidcraft_kernel::union_all(&tool_refs).unwrap();
+        plate = boolean(&plate, &holes, BoolOp::Cut).unwrap().unwrap();
+        let across = Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap();
+        let through = Plane::from_normal(Vec3::new(0.0, 8.0, 0.0), Vec3::Y).unwrap();
+        let distinct = |named: &[usize]| named.iter().collect::<std::collections::BTreeSet<_>>().len();
+
+        let [silhouettes, rounds, flats] = named_by_cut_edges(&plate, &across);
+        assert!(silhouettes.is_empty(), "a hole cut straight across has no outline: {silhouettes:?}");
+        assert!(rounds.len() >= 12, "expected at least 12 round hole cut edges, got {}", rounds.len());
+        assert_eq!(distinct(&rounds), 12, "expected all 12 distinct cylindrical hole faces");
+        assert_eq!(flats.len(), 4, "expected 4 outer side-wall cut edges");
+        assert_eq!(distinct(&flats), 4, "expected 4 distinct outer wall part edges");
+
+        let [silhouettes, rounds, _] = named_by_cut_edges(&plate, &through);
+        assert_eq!(silhouettes.len(), 8, "expected two walls of each of the row's 4 holes");
+        assert_eq!(distinct(&silhouettes), 4, "expected the row's 4 distinct cylindrical hole faces");
+        assert!(rounds.is_empty(), "a hole cut through its axis shows no round edge there: {rounds:?}");
+    }
+
+    /// What the edges a cut of `plate` by `plane` makes name on the plate, each checked to be of its own
+    /// wall: the curved walls named by their silhouette, the curved walls named by a round edge, and
+    /// the flat walls' edges.
+    fn named_by_cut_edges(plate: &Body, plane: &Plane) -> [Vec<usize>; 3] {
+        let (kept, _) = half_space(plate, plane, true).unwrap();
+        let section = kept.unwrap();
+
+        let names = part_names(plate, &section).unwrap();
+        let history = traced(&section).unwrap();
+        let [mut silhouettes, mut rounds, mut flats] = [const { Vec::new() }; 3];
+        for (edge, prov) in history.edges.iter().enumerate() {
+            if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { operand: 0, .. })) {
+                continue;
+            }
+            let &[a, b] = prov.faces.as_slice() else { continue };
+            let wall = match (made_by_cut(history, a), made_by_cut(history, b)) {
+                (false, true) => a,
+                (true, false) => b,
+                _ => continue,
+            };
+            let expected_wall_face = history.faces[wall].origins.iter().find_map(|o| match o {
+                FaceOrigin::Face { operand: 0, face } => Some(*face),
+                _ => None,
+            });
+            match names.of(Source::Edge { edge, tangent: false }) {
+                Some(Source::Silhouette { face }) => {
+                    assert_eq!(Some(face), expected_wall_face, "cut edge {edge} mapped to wrong curved wall face");
+                    assert!(plate.planar_face(face).is_none(), "expected cylindrical wall face {face}");
+                    silhouettes.push(face);
+                }
+                Some(Source::Edge { edge: part_edge, .. }) => {
+                    let wall_face = expected_wall_face.expect("the cut wall has an operand-0 face");
+                    assert!(
+                        plate
+                            .topology()
+                            .face_edge_loops(wall_face)
+                            .is_some_and(|loops| loops.iter().flatten().any(|&(e, _)| e as usize == part_edge)),
+                        "cut edge {edge} mapped to edge {part_edge} not on wall face {wall_face}"
+                    );
+                    if plate.planar_face(wall_face).is_some() {
+                        flats.push(part_edge);
+                    } else {
+                        let circle = edge_circle(plate, part_edge).expect("a hole's round edge");
+                        assert!((circle.radius - 2.0).abs() < 1e-9, "cut edge {edge} mapped to a circle of radius {}", circle.radius);
+                        rounds.push(wall_face);
+                    }
+                }
+                None => {}
+            }
+        }
+        [silhouettes, rounds, flats]
     }
 }
