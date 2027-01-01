@@ -31,6 +31,7 @@ annotation.plane.add              model annotations: no geometry, tested in crat
 annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.query                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -374,6 +375,7 @@ form.prototype.redo              Forms history: history_availability_tracks_real
 form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_surface_vertices  Forms pulling: surface_pulling_uses_authored_work_budget_independently_of_cached_preview_density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_vertices      Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.slide_edge        Forms shaping: slide_moves_a_row_along_the_cage_edges_by_a_share_or_a_length_in_one_undo_step in crates/engine/src/cmd/forms_prototype/slide_tests.rs
 form.prototype.smooth            Forms shaping: smooth_steps_points_toward_their_neighbours_in_one_undo_step in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.symmetry          Forms symmetry: mirrored_local_refinement_pulls_deletion_and_base_creases_preserve_symmetry in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.tool.apply        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
@@ -400,6 +402,7 @@ frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
 frame.joint_plate                 plates, packers and refusals tested in crates/engine/src/cmd/frame_tests.rs
 frame.joint_plate.check           a joint plate's checks; tested in crates/engine/src/cmd/frame_tests.rs
+frame.joint_plate.joints          the joints in a face's plane; tested in crates/engine/src/cmd/frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
@@ -669,6 +672,8 @@ route.edit                        saved assembly route lifecycle: crates/engine/
 route.guide                       reads a saved support from a placed edge: crates/engine/src/cmd/motion_tests.rs: a_guide_is_read_off_a_rounded_corner
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
+scan.mesh                         open patches, gaps and rejected height samples tested in crates/engine/tests/scan_mesh.rs
+scan.mesh_source                  saved sample rows and stale or missing scans tested in crates/engine/tests/scan_mesh.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes
 select.clear                      the selection

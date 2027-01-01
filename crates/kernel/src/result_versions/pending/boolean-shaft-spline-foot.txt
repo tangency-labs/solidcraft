@@ -1,0 +1,1 @@
+boolean: a Shaft Spline resizing a shaft carries its foot fillet or chamfer with the round face, or keeps the former step with a warning when the support cannot follow

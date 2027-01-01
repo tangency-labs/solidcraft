@@ -40,6 +40,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.query",
+            reason: "reads the annotations of a model for a script or an agent, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.save_check",
             reason: "takes measured points from a program and saves their flatness check",
         })
@@ -187,6 +193,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "route.guide",
             reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "scan.mesh",
+            reason: "a script supplies the cloud, direction and edge limit to preview or create the mesh",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "scan.mesh_source",
+            reason: "reports the measurements that produced a saved mesh",
         })
     },
     || {

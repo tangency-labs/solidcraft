@@ -59,6 +59,31 @@ use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
+
+/// Parameters, ascending, at which an edge's angle about a periodic surface is followed from one
+/// sample to the next: [`SAMPLES`] even steps over the interval, and the start and middle of each
+/// piece of a spline within it. A step is taken the shorter way round, so it must stay under half a
+/// period: a helix of 24 turns sampled 16 times stepped a turn and a half each time and was counted
+/// as winding the other way. Knots may be bunched, so the pieces are sampled where they are.
+fn angle_samples(curve: &BCurve, [lo, hi]: [f64; 2]) -> Vec<f64> {
+    let joints: Vec<f64> = match curve {
+        BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } => knots.clone(),
+        BCurve::Polyline { .. } => (lo.floor() as i64..=hi.ceil() as i64).map(|i| i as f64).collect(),
+        BCurve::SurfaceIntersection { leader, .. } => return angle_samples(leader, [lo, hi]),
+        BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } => Vec::new(),
+    };
+    let mut at: Vec<f64> = (0..=SAMPLES).map(|k| lo + (hi - lo) * k as f64 / SAMPLES as f64).collect();
+    let mut from = lo;
+    for to in joints.into_iter().filter(|k| *k > lo && *k < hi).chain([hi]) {
+        if to > from {
+            at.extend([from, 0.5 * (from + to)]);
+            from = to;
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    at
+}
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
 /// arcs before its edge is taken to reach every angle.
 const MAX_HALVINGS: u32 = 4;
@@ -806,9 +831,7 @@ impl Assembly<'_> {
                 for &(e, _) in es {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [a, b] = edge.interval;
-                    for k in 0..=SAMPLES {
-                        let t = a + (b - a) * k as f64 / SAMPLES as f64;
+                    for t in angle_samples(&edge.curve, edge.interval) {
                         let Some(q) = c.point(t).and_then(|p| eval.project(p, None, f64::INFINITY)) else { continue };
                         let u = last.map_or(q[0], |x| x + wrap_by(q[0] - x, period));
                         (lo, hi) = (lo.min(u), hi.max(u));
@@ -1392,11 +1415,12 @@ impl Assembly<'_> {
                 for &(e, forward) in es {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [a, b] = edge.interval;
                     let reach = self.tol.max(edge.tolerance);
-                    for k in 0..=SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
-                        let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
+                    let mut at = angle_samples(&edge.curve, edge.interval);
+                    if !forward {
+                        at.reverse();
+                    }
+                    for t in at {
                         let p = c.point(t).ok_or("edge point")?;
                         if poles.iter().any(|q| p.dist(*q) <= reach) {
                             continue;
@@ -1541,12 +1565,14 @@ impl Assembly<'_> {
         for (i, &(e, forward)) in es.iter().enumerate() {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let [lo, hi] = edge.interval;
             let reach = self.tol.max(edge.tolerance);
-            for k in 0..=SAMPLES {
-                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == SAMPLES);
-                let s = k as f64 / SAMPLES as f64;
-                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+            let mut at = angle_samples(&edge.curve, edge.interval);
+            if !forward {
+                at.reverse();
+            }
+            let n = at.len() - 1;
+            for (k, t) in at.into_iter().enumerate() {
+                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == n);
                 let p = c.point(t).ok_or("edge point")?;
                 if poles.iter().any(|q| p.dist(*q) <= reach) {
                     closed &= !end;
@@ -2184,10 +2210,13 @@ impl Assembly<'_> {
                 for &(e, forward) in l {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [lo, hi] = edge.interval;
-                    for k in 0..SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
-                        let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+                    let mut at = angle_samples(&edge.curve, edge.interval);
+                    if !forward {
+                        at.reverse();
+                    }
+                    // The next edge starts where this one ends.
+                    at.pop();
+                    for t in at {
                         let q = angles(c.point(t).ok_or("edge point")?);
                         samples.push(q);
                         let q = match path.last() {
@@ -3593,19 +3622,23 @@ impl Assembly<'_> {
     fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3, radius: f64) -> R<Option<(Vec<Vec3>, Option<f64>)>> {
         let z = x.cross(y);
         let mut through_pole = false;
-        let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
+        // Even along each edge: the mean of these points is where the sphere's pole is turned to, and
+        // for a circle that is its middle.
+        let points = self.loop_samples(l)?;
+        let mut path: Vec<[f64; 2]> = Vec::new();
         for &(e, forward) in l {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let [lo, hi] = edge.interval;
             for pole in [o + z * radius, o - z * radius] {
                 through_pole = through_pole || self.at(self.start((e, forward))?, pole)? || self.through_at(e, pole)?.is_some();
             }
-            for k in 0..SAMPLES {
-                let s = k as f64 / SAMPLES as f64;
-                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+            let mut at = angle_samples(&edge.curve, edge.interval);
+            if !forward {
+                at.reverse();
+            }
+            at.pop();
+            for t in at {
                 let p = c.point(t).ok_or("edge point")?;
-                points.push(p);
                 let d = p - o;
                 let h = d.dot(z);
                 let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];
@@ -4701,7 +4734,8 @@ impl Assembly<'_> {
     /// of a helix, the next quarter of a circle) has the piece across the joint come that near
     /// without crossing: where both run one way round the axis the loop passes the ruling once
     /// there, and that piece is the loop going on from the seam's end, no matter unless it reaches
-    /// back along the seam from there by more than the tolerance. Vertices are tried in loop order,
+    /// back along the seam from there by more than the tolerance; nor is a wall along the ruling
+    /// that starts where the seam ends. Vertices are tried in loop order,
     /// `la`'s first.
     fn wound_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
@@ -4792,7 +4826,9 @@ impl Assembly<'_> {
                 // from there. It is on the seam only where it reaches back along it.
                 let goes_on = crossed.is_some_and(|(at, way)| {
                     let apart = at.abs_diff(place);
-                    way.is_some() && way == runs && (apart == 1 || apart.checked_add(1) == Some(count))
+                    // (or a piece that runs no one way, a wall along the ruling, from the
+                    // vertex where the seam ends)
+                    way.is_some() && (way == runs || runs.is_none()) && (apart == 1 || apart.checked_add(1) == Some(count))
                 });
                 if !(goes_on && reach > d - self.tol) {
                     other = other.min(reach);
