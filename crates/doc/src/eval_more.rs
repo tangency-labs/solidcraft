@@ -4327,7 +4327,7 @@ fn side_called_otherwise(st: &ModelState, sheet: &crate::SurfaceSheet, name: &st
     let (side, line) = crate::sheet_side_pieces::side_line(name)?;
     let side = format!("{side}{line}");
     let body = st.body(&sheet.body)?;
-    if sheet.parts.len() != body.body.face_count() || crate::naming::face_names(body).iter().any(|n| *n == side) {
+    if sheet.parts.len() != body.body.face_count() || crate::naming::face_names(body).contains(&side) {
         return None;
     }
     let middle = sheet.free_edge_middle(&piece_edge(st, sheet, name, near)?).ok()?;
