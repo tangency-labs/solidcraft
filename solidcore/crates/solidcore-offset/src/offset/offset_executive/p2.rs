@@ -6506,8 +6506,10 @@ pub struct SimpleShell {
 ///
 /// (not upstream) An inward shell leaves out of its inset the chamfers beside curved faces that
 /// close up in it (`curved_strip`, solidcraft#38322). One refused so, or that fails the validity
-/// check ([`passes_its_check`]), is made again with them left in, as it was before: a hollow without
-/// the chamfer need not close where one with it does. That shell, or its refusal, stands.
+/// check ([`passes_its_check`]), or whose wall is somewhere thinner than asked
+/// ([`crate::offset::wall_room::wall_kept_closely`]), is made again with them left in, as it was
+/// before: a hollow without the chamfer need not close where one with it does. That shell, or its
+/// refusal, stands.
 ///
 /// # Errors
 ///
@@ -6527,7 +6529,18 @@ pub fn shell_brep_simple_reporting(
         return made;
     }
     match made {
-        Ok(made) if passes_its_check(kernel, &made.shell)? => Ok(made),
+        Ok(made)
+            if passes_its_check(kernel, &made.shell)?
+                && crate::offset::wall_room::wall_kept_closely(
+                    kernel,
+                    original,
+                    &made.shell,
+                    faces,
+                    -options.offset.distance,
+                )? =>
+        {
+            Ok(made)
+        }
         Err(e) if e.is_cancelled() => Err(e),
         _ => shell_or_completed(kernel, original, options, faces),
     }
