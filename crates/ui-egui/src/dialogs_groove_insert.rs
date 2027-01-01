@@ -374,6 +374,32 @@ fn result(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         true => tr!("dialog.groove_insert_overlap", depth = &mm(-room)),
         false => tr!("dialog.groove_insert_clear", room = &mm(room)),
     };
+    // What it comes to stands first, in sight in a small window too; the numbers are below it.
+    let (text, why) = match holder["clearance"].as_str() {
+        Some("clear") => (room(number(&holder["clearance_mm"])), None),
+        Some("blocked") => {
+            let (depth, clearance) = (number(&holder["depth_reached_mm"]), number(&holder["clearance_mm"]));
+            (room(clearance), Some(tr!("dialog.groove_insert_held", depth = &mm(depth), short = &mm(-clearance))))
+        }
+        _ => {
+            let why = if holder["shank_width_mm"].is_null() { None } else { holder["reason"].as_str().map(str::to_string) };
+            (tr!("dialog.groove_insert_no_holder").to_string(), why)
+        }
+    };
+    if let Some(why) = why {
+        host.show([Field::warning("groove_insert_held", &why)]);
+    }
+    if insert["clearance"] == "unchecked" {
+        host.show([Field::warning("groove_insert_unchecked", insert["reason"].as_str().unwrap_or_default())]);
+    } else if insert["clearance"] == "blocked" {
+        let why = if insert["material_radius_mm"].is_null() { tr!("dialog.groove_insert_blocked") } else { tr!("dialog.groove_insert_material") };
+        host.show([Field::warning("groove_insert_blocked", why)]);
+    } else if insert["width_fit"] == "narrower" {
+        let travel = mm(number(&insert["travel_mm"]));
+        host.show([Field::hint("groove_insert_narrow", &tr!("dialog.groove_insert_narrower", travel = &travel))]);
+    } else {
+        host.show([Field::hint("groove_insert_same", tr!("dialog.groove_insert_same"))]);
+    }
     host.show([
         Field::value("groove_insert_width", "Groove width", &mm(number(&groove["width_mm"]))),
         Field::value("groove_insert_depth", "Radial depth", &mm(number(&groove["radial_depth_mm"]))),
@@ -388,33 +414,7 @@ fn result(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         };
         host.show([Field::value(&format!("groove_insert_side_{i}"), label, &text)]);
     }
-    if insert["clearance"] == "unchecked" {
-        host.show([Field::warning("groove_insert_unchecked", insert["reason"].as_str().unwrap_or_default())]);
-    } else if insert["clearance"] == "blocked" {
-        let why = if insert["material_radius_mm"].is_null() { tr!("dialog.groove_insert_blocked") } else { tr!("dialog.groove_insert_material") };
-        host.show([Field::warning("groove_insert_blocked", why)]);
-    } else if insert["width_fit"] == "narrower" {
-        let travel = mm(number(&insert["travel_mm"]));
-        host.show([Field::hint("groove_insert_narrow", &tr!("dialog.groove_insert_narrower", travel = &travel))]);
-    } else {
-        host.show([Field::hint("groove_insert_same", tr!("dialog.groove_insert_same"))]);
-    }
-    // The row has the short answer, the line under it what it means.
-    let (text, why) = match holder["clearance"].as_str() {
-        Some("clear") => (room(number(&holder["clearance_mm"])), None),
-        Some("blocked") => {
-            let (depth, clearance) = (number(&holder["depth_reached_mm"]), number(&holder["clearance_mm"]));
-            (room(clearance), Some(tr!("dialog.groove_insert_held", depth = &mm(depth), short = &mm(-clearance))))
-        }
-        _ => {
-            let why = if holder["shank_width_mm"].is_null() { None } else { holder["reason"].as_str().map(str::to_string) };
-            (tr!("dialog.groove_insert_no_holder").to_string(), why)
-        }
-    };
     host.show([Field::value("groove_insert_holder", "Holder clearance", &text)]);
-    if let Some(why) = why {
-        host.show([Field::warning("groove_insert_held", &why)]);
-    }
 }
 
 /// What the viewport fills, in the order drawn: both shoulders, the space the tool takes and the
