@@ -113,7 +113,8 @@
 //!
 //! **One angle all round.** Where the edge is an arc of a circle about the axis both faces are
 //! turned about, the angle is one value along it, and one point decides it (`circle_tangency`),
-//! with a margin for how far the edge, the pcurves and the axes are from exact.
+//! with a margin for how far the edge, the pcurves and the axes are from exact. A ball is turned
+//! about every line through its centre, so any circle it shares with a ball or a plane is one.
 //!
 //! **The cost.** Each piece between the pcurves' knots is decided on a budget of `MAX_POINTS`
 //! evaluations; a piece past it is [`Tangency::Undecided`], not an error.
@@ -2240,17 +2241,24 @@ fn sampled_tangency(
 }
 
 /// [`decide`] on an arc of a circle between two surfaces turned about the circle's axis (a
-/// cylinder or cone, a sphere, a torus; one may be a plane square to it): turned about the axis,
+/// cylinder or cone, a sphere, a torus; one may be a plane square to it). A sphere is turned about
+/// every line through its centre, not only the one through its net's poles. Turned about the axis,
 /// the edge and both faces go into themselves and the normals with them, so their angle is one
 /// value all along, and one point decides it. The pieces' bounds cannot do this where the circle
 /// lies along a knot line of a net (a half ball's equator): no piece of it is one cell, however
 /// short, and the enclosures' width takes a number of pieces that grows as `1 / max_angle`
-/// (solidcraft#40889). `None` for any other edge, and where the bound below leaves it open.
+/// (solidcraft#40889). Nor can they where it runs through a pole of a ball's net, whose normal is
+/// zero there: no piece that reaches the pole has a bound (solidcraft#45970). `None` for any other
+/// edge, and where the bound below leaves it open.
+///
+/// **The point.** The middle of the edge, unless a pole lies there. A circle meets each ball's two
+/// poles once at most, so of five points of it one at least is a pole of neither face.
 ///
 /// **The bound.** Let `o` be the arc's centre, `rho` its radius, `a` the first face's axis. The
 /// arc is exact within `eps` ([`exact_circle_about`]), and a face's point at `t` (its pcurve's) is
 /// within the edge's tolerance of the edge's, so within `d0 = tolerance + eps` of the arc's. Face
-/// `f`'s axis passes `o` at a distance `off` and leans from `a` by an angle of sine `s`. Turning
+/// `f`'s axis passes `o` at a distance `off` and leans from `a` by an angle of sine `s` (a ball's is
+/// the line through its centre along `a`, so it leans by nothing). Turning
 /// about the one axis or the other takes a point of the arc to places at most
 /// `2 (off + s (rho + off))` apart and a direction at most `2 s`. So `f`'s normal at `t` is within
 /// `kappa (pi / 2) (2 d0 + 2 (off + s (rho + off)))` and those `2 s` (`pi / 2` of them, an angle
@@ -2274,28 +2282,51 @@ fn circle_tangency(
     let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
         return Ok(None);
     };
-    // the axis: of a surface that is not a plane (two planes make a line, not a circle)
-    let (origin, axis) = match (sa.2, sc.2) {
-        (true, true) => return Ok(None),
-        (true, false) => (sc.0, sc.1),
-        _ => (sa.0, sa.1),
-    };
     let Some(cn) = edge_nurbs(b, e)? else {
         return Ok(None);
+    };
+    let is_ball = |f| -> Result<bool> {
+        let surface = crate::topology::face::p2::surface(b, f)?;
+        Ok(matches!(
+            surface.map(Surface::kind),
+            Some(SurfaceKind::Sphere(_))
+        ))
+    };
+    let (ball_a, ball_c) = (is_ball(fa)?, is_ball(fc)?);
+    // the axis: of a surface that has one line for it; else, of a ball and a plane, the plane's
+    // normal through the ball's centre; of two balls, the arc's own axis through a centre
+    let (origin, axis) = if !sa.2 && !ball_a {
+        (sa.0, sa.1)
+    } else if !sc.2 && !ball_c {
+        (sc.0, sc.1)
+    } else {
+        match (ball_a, ball_c) {
+            (true, true) => match arc_normal(&cn) {
+                Some(normal) => (sa.0, normal),
+                None => return Ok(None),
+            },
+            (true, false) => (sa.0, sc.1),
+            (false, true) => (sc.0, sa.1),
+            // two planes make a line, not a circle
+            (false, false) => return Ok(None),
+        }
     };
     if !exact_circle_about(&cn, origin, axis) {
         return Ok(None);
     }
     let ivl = edge::interval(b, e)?;
-    let mid = 0.5 * (ivl.min() + ivl.max());
     let at = edge::curve(b, e)?
         .ok_or_else(|| invalid("an edge without curve"))?
-        .evaluate_point(k, mid)?;
+        .evaluate_point(k, ivl.evaluate(0.5))?;
     let centre = origin + axis * (at - origin).dot(axis);
     let rho = (at - centre).length();
     let eps = 1e-10 * rho + 8.0 * f64::EPSILON * (at.length() + origin.length());
     let mut margin = 0.0;
-    for (f, (o, a, plane), tolerance) in [(fa, sa, pair.a.tolerance), (fc, sc, pair.c.tolerance)] {
+    for (f, (o, own, plane), ball, tolerance) in [
+        (fa, sa, ball_a, pair.a.tolerance),
+        (fc, sc, ball_c, pair.c.tolerance),
+    ] {
+        let a = if ball { axis } else { own };
         let lean = axis.cross(a).length();
         let d0 = tolerance + eps;
         let (off, kappa) = if plane {
@@ -2322,13 +2353,51 @@ fn circle_tangency(
     }
     // (the sum's own rounding, a few dozen operations)
     margin *= 1.0 + gamma(64);
-    let node = pair.node(mid)?;
-    if node.angle_lo.is_some_and(|lo| lo > max_angle) {
-        return Ok(Some(Tangency::NotTangent));
+    for along in [0.5, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 6.0, 5.0 / 6.0] {
+        let node = pair.node(ivl.evaluate(along))?;
+        // no normal at a pole: read at the next point
+        let Some(lo) = node.angle_lo else {
+            continue;
+        };
+        if lo > max_angle {
+            return Ok(Some(Tangency::NotTangent));
+        }
+        return Ok(box_bound(node.p, node.q)
+            .is_some_and(|angle| angle + margin <= max_angle)
+            .then_some(Tangency::Tangent));
     }
-    Ok(box_bound(node.p, node.q)
-        .is_some_and(|angle| angle + margin <= max_angle)
-        .then_some(Tangency::Tangent))
+    Ok(None)
+}
+
+/// The unit normal of the plane of a circle's arc, from the first span of its rational quadratic
+/// form `cn`: `None` where its three control points lie on one line. Whether `cn` is such an arc
+/// is [`exact_circle_about`]'s to say.
+fn arc_normal(cn: &NurbsCurve) -> Option<Vec3> {
+    let (p0, p1, p2) = (
+        control_point(cn, 0)?.0,
+        control_point(cn, 1)?.0,
+        control_point(cn, 2)?.0,
+    );
+    let n = (p1 - p0).cross(p2 - p1);
+    let len = n.length();
+    (len.is_finite() && len > 0.0).then(|| n * (1.0 / len))
+}
+
+/// Control point `j` of `cn` and its weight; `None` past the last or where the weight is not
+/// positive.
+fn control_point(cn: &NurbsCurve, j: usize) -> Option<(Vec3, f64)> {
+    let w = *cn.pw.get(4 * j + 3)?;
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    Some((
+        Vec3::new(
+            *cn.pw.get(4 * j)? / w,
+            *cn.pw.get(4 * j + 1)? / w,
+            *cn.pw.get(4 * j + 2)? / w,
+        ),
+        w,
+    ))
 }
 
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
@@ -4022,21 +4091,7 @@ fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
             _ => return false,
         }
     }
-    let point = |j: usize| -> Option<(Vec3, f64)> {
-        let w = *cn.pw.get(4 * j + 3)?;
-        if !(w.is_finite() && w > 0.0) {
-            return None;
-        }
-        Some((
-            Vec3::new(
-                *cn.pw.get(4 * j)? / w,
-                *cn.pw.get(4 * j + 1)? / w,
-                *cn.pw.get(4 * j + 2)? / w,
-            ),
-            w,
-        ))
-    };
-    let Some((first, _)) = point(0) else {
+    let Some((first, _)) = control_point(cn, 0) else {
         return false;
     };
     let off = first - o;
@@ -4049,9 +4104,11 @@ fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
     // axis from `o`, which any point of the axis may be)
     let eps = 1e-10 * rho + 8.0 * f64::EPSILON * first.length();
     for i in 0..spans {
-        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
-            (point(2 * i), point(2 * i + 1), point(2 * i + 2))
-        else {
+        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) = (
+            control_point(cn, 2 * i),
+            control_point(cn, 2 * i + 1),
+            control_point(cn, 2 * i + 2),
+        ) else {
             return false;
         };
         let centre = o + a * height;
