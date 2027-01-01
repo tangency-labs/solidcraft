@@ -2665,23 +2665,33 @@ impl Opening {
         sides - 2.0 * corner
     }
 
-    /// What it leaves open of a round of `size` at the wall's foot, or of a `chamfer`: its area within
-    /// the blend's reach at each height, summed over the angle the round's arc turns through.
-    fn leaves_open(&self, size: f64, chamfer: bool) -> f64 {
+    /// What it leaves open of a blend at the wall's foot, `section`: the blend's height, how far off the
+    /// wall it reaches there, and how fast the height goes up with the share from 0 to 1 that it is given.
+    fn leaves_open(&self, section: impl Fn(f64) -> [f64; 3]) -> f64 {
         let strips = 20_000_u32;
         (0..strips)
             .map(|i| {
-                let share = (f64::from(i) + 0.5) / f64::from(strips);
-                let (z, reach, up) = if chamfer {
-                    (size * share, size * (1.0 - share), size)
-                } else {
-                    let (sin, cos) = (0.5 * PI * share).det_sin_cos();
-                    (size * (1.0 - cos), size * (1.0 - sin), size * sin * 0.5 * PI)
-                };
+                let [z, reach, up] = section((f64::from(i) + 0.5) / f64::from(strips));
                 self.within(reach, z) * up / f64::from(strips)
             })
             .sum()
     }
+}
+
+/// The section of a round of `r` for [`Opening::leaves_open`], by the share of the angle its arc turns
+/// through: a quarter, or at a wall only `high` high, where the ball rolls on the wall's top edge, less.
+fn round_section(r: f64, high: f64) -> impl Fn(f64) -> [f64; 3] {
+    let turn = (1.0 - high.min(r) / r).det_acos();
+    let off = r * turn.det_sin();
+    move |share| {
+        let (sin, cos) = (turn * share).det_sin_cos();
+        [r * (1.0 - cos), off - r * sin, r * sin * turn]
+    }
+}
+
+/// The section of a chamfer that takes `floor` along the floor and `wall` up the wall.
+fn chamfer_section(floor: f64, wall: f64) -> impl Fn(f64) -> [f64; 3] {
+    move |share| [wall * share, floor * (1.0 - share), wall]
 }
 
 /// A floor 30 deep and 10 thick with a wall 12 high and 10 thick on it, 40 long.
@@ -2777,7 +2787,8 @@ fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
                 ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": size}), size * size * (1.0 - PI / 4.0))
             };
             run(&mut s, command, blend);
-            let want = before + 40.0 * section - opening.leaves_open(size, chamfer);
+            let want = before + 40.0 * section
+                - if chamfer { opening.leaves_open(chamfer_section(size, size)) } else { opening.leaves_open(round_section(size, size)) };
             let (got, now) = (volume(&mut s), faces(&mut s));
             if (got - want).abs() > 1e-5 || now != had + 1 {
                 wrong.push(format!("{what}, {command}: {got} mm³ against {want}, {now} faces from {had}"));
@@ -2786,6 +2797,47 @@ fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same at a wall 4 high, lower than the round of 5: it rolls on the wall's top edge. And a chamfer
+/// that takes 3 along the floor and 6 up the wall, by its two distances and by its angle: the opening goes
+/// on up through all of it, twice as high as the distance along the floor.
+///
+/// By hand as above. The round's section there is the area under its arc from the wall to where it
+/// touches the floor.
+#[test]
+fn a_foot_blend_of_another_height_over_a_bent_pocket_ends_on_its_leaning_walls() {
+    let bent = [[14.0, -20.0], [24.0, -20.0], [24.0, -15.0], [18.0, -15.0], [18.0, -11.0], [14.0, -11.0]];
+    let lean = 10.0_f64.to_radians().det_tan();
+    let pocket = Opening { near: 1.0, far: 10.0, wide: [4.0, 10.0], widens: 5.0, round: 0.0, out: [lean; 2] };
+    let under = |section: &dyn Fn(f64) -> [f64; 3]| -> f64 {
+        let strips = 20_000_u32;
+        (0..strips)
+            .map(|i| {
+                let [_, reach, up] = section((f64::from(i) + 0.5) / f64::from(strips));
+                reach * up / f64::from(strips)
+            })
+            .sum()
+    };
+    let tall = || stepped_over(&bent, 0.0, 2.0, -10.0);
+    let mut cut_down = tall();
+    run(&mut cut_down, "solid.box", json!({"corner": [-1, -11, 14], "length": 42, "width": 12, "height": 20, "operation": "cut"}));
+    let low = round_section(5.0, 4.0);
+    let steep = chamfer_section(3.0, 6.0);
+    let by_angle = json!({"edges": [[3, -10, 10]], "distance": 3, "angle": format!("{} deg", 2.0_f64.det_atan().to_degrees())});
+    let by_two = json!({"edges": [[3, -10, 10]], "distance": 3, "distance2": 6});
+    let parts: [(&str, Session, &str, serde_json::Value, &dyn Fn(f64) -> [f64; 3]); 3] = [
+        ("a low wall", cut_down, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}), &low),
+        ("an angle", tall(), "solid.chamfer", by_angle, &steep),
+        ("two distances", tall(), "solid.chamfer", by_two, &steep),
+    ];
+    for (what, mut s, command, blend, section) in parts {
+        let before = volume(&mut s);
+        run(&mut s, command, blend);
+        let want = before + 40.0 * under(section) - pocket.leaves_open(section);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "{what}: {got} against {want}");
+    }
 }
 
 /// Over a pocket with straight walls and a chamfer round its mouth the blend stays open straight up
@@ -2802,7 +2854,7 @@ fn a_foot_blend_over_a_pocket_with_a_chamfered_mouth_is_open_straight_over_it() 
     let before = volume(&mut s);
     let mouth = Opening { near: 1.0, far: 10.0, wide: [4.0, 10.0], widens: 5.0, round: 0.0, out: [0.0; 2] };
     run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
-    let want = before + 1000.0 * (1.0 - PI / 4.0) - mouth.leaves_open(5.0, false);
+    let want = before + 1000.0 * (1.0 - PI / 4.0) - mouth.leaves_open(round_section(5.0, 5.0));
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-5, "{got} against {want}");
 }
