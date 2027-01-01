@@ -787,7 +787,7 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     for path in app.copied_placements.clone() {
         let Some(placement) = app.session.occurrence_placement(&path).ok() else { continue };
         // Placed by that placement: a component placed more than once gets it in each.
-        let source = json!({ "occurrence": placement.occurrence, "path": path, "parent": active, "parent_path": base, "in_place": true });
+        let source = json!({ "occurrence": placement.occurrence, "path": path.clone(), "parent": active, "parent_path": base, "in_place": true });
         if new_copy {
             let mut p = source;
             p["component"] = json!(placement.component);
@@ -798,9 +798,11 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         // A paste that can't be done (into itself) has said why.
         let Ok(out) = app.run("occurrence.copy", source) else { return false };
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
+            let from = path;
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
             // Pasted components arrive folded.
             crate::browser::close_placement(app, &path);
+            copies.push(json!({ "from": from, "to": path.clone() }));
             made.push(Sel::Occurrence { path });
         }
         names.push(placement.name);
@@ -811,6 +813,11 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     }
     if new_copy {
         return crate::paste_job::components(app, copies, names, base);
+    }
+
+    // The welds between parts pasted together (#24180 W59); each paste took those inside its own.
+    if copies.len() > 1 && !app.session.doc.welds.is_empty() {
+        let _ = app.run("weld.along", json!({ "copies": copies }));
     }
     let _ = app.run("select.set", json!({ "items": made }));
     app.set_status(format!("Pasted a new instance of {}", names.join(", ")), false);

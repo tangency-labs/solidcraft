@@ -1,0 +1,16 @@
+{
+  "de": {
+    "ui.weld.joins": "Verbindet",
+    "ui.weld.joins.change": "Nicht das gemeinte Teil? Stattdessen je eine Fläche der beiden Teile wählen.",
+    "ui.weld.joins.found": "{part} (gefunden)",
+    "ui.weld.joins.only": "nur {part}",
+    "ui.weld.pick.part_gone": "Teil fehlt"
+  },
+  "ko": {
+    "ui.weld.joins": "접합 부품",
+    "ui.weld.joins.change": "원하는 부품이 아닌가요? 대신 두 부품에서 면을 하나씩 선택하세요.",
+    "ui.weld.joins.found": "{part}(찾음)",
+    "ui.weld.joins.only": "{part}만",
+    "ui.weld.pick.part_gone": "부품 없음"
+  }
+}

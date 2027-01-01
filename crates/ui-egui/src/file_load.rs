@@ -42,6 +42,17 @@ use crate::control::ControlResponse;
 use crate::operations::Outcome;
 use crate::ui_kit;
 
+/// What the window says once an export is written ([`say_export`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportReport {
+    /// Where the chosen file went, with what it leaves out.
+    File,
+    /// The same for a model written as a folder, which the reply names (`.sdf` dropped).
+    Folder,
+    /// Export URDF with Options: each warning in the output as well ([`crate::dialogs_urdf::report`]).
+    Urdf,
+}
+
 /// What a file operation does with its file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -66,7 +77,8 @@ pub enum Kind {
     /// when writing saved selections as face names). With
     /// `status_error`, a failure is said again on the status line after the command's own
     /// message, as File › Export always said it; the right-click one leaves the command's.
-    Export { command: &'static str, status_error: bool },
+    /// `report` is how the written file is said.
+    Export { command: &'static str, status_error: bool, report: ExportReport },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -1254,12 +1266,14 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
 /// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
 /// a tab showing its saved model while it rebuilds, it goes through `run`.
 pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
-    export_command(app, path, "file.export", params, status_error);
+    export_command(app, path, "file.export", params, status_error, ExportReport::File);
 }
 
-pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool) {
+/// [`export`] with another export `command`, or said in another way (`report`): the exports with a
+/// dialog of their own (STEP, URDF with options, SDF).
+pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool, report: ExportReport) {
     let Value::Object(options) = params else { return };
-    let mut request = Request::new(path, Kind::Export { command, status_error });
+    let mut request = Request::new(path, Kind::Export { command, status_error, report });
     request.options = options;
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
@@ -1281,13 +1295,20 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
 /// `has_pmi`: the exported design has GD&T or dimensions; it need not be the one shown now.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>, has_pmi: bool) {
-    let Kind::Export { status_error, .. } = request.kind else { return };
+    let Kind::Export { status_error, report, .. } = request.kind else { return };
     match r {
         // Waiting for the rebuild: the status line keeps saying so, and the export is said when it runs.
         Ok(result) if waits_for_rebuild(result) => {}
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
-            crate::toolbar::exported_design(app, &request.path, result, visible_only, has_pmi)
+            match report {
+                ExportReport::File => crate::toolbar::exported_design(app, &request.path, result, visible_only, has_pmi),
+                ExportReport::Folder => {
+                    let folder = result.get("path").and_then(Value::as_str).unwrap_or(&request.path);
+                    crate::toolbar::exported_design(app, folder, result, visible_only, has_pmi)
+                }
+                ExportReport::Urdf => crate::dialogs_urdf::report(app, &request.path, result),
+            }
         }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
@@ -1796,7 +1817,7 @@ fn start(app: &mut SolveApp) {
         progress.want_partial();
         let (partial_tx, partial_rx) = std::sync::mpsc::channel();
         let (watch, finished) = (progress.clone(), finished.clone());
-        let _ = std::thread::Builder::new().name("file-load-picture".into()).spawn(move || {
+        let _ = solidcraft_engine::kernel::kernel_thread("file-load-picture").spawn(move || {
             let stop = || finished.load(Ordering::Relaxed) || watch.is_cancelled();
             while !stop() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1828,7 +1849,7 @@ fn start(app: &mut SolveApp) {
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
-    let spawned = std::thread::Builder::new().name("file-load".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("file-load").spawn(move || {
         let _language = solidcraft_ui_text::scope(&language);
         #[cfg(test)]
         if let Some((started, release)) = worker_gate {
@@ -2695,18 +2716,33 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
         say_dropped(app, params);
     }
     let tab = app.docs.current_tab();
-    if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
+    // (one of them waits for a weld's bead: the ones after it stay here until it is done)
+    // (nor while a save is written, which would refuse them)
+    if app.session.provisional || app.file_load_holds() || app.file_picker_busy() || crate::weld_wait::waiting(app) || !rebuild_pending(app) {
         return;
     }
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
-    for (_, id, params) in mine {
+    let mut mine = mine.into_iter();
+    while !crate::weld_wait::waiting(app)
+        && let Some((_, id, params)) = mine.next()
+    {
         match app.run(&id, params.clone()) {
             Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
             Ok(_) => {}
-            Err(e) => app.set_status(crate::friendly_error(&id, &e), true),
+            Err(e) => {
+                app.set_status(crate::friendly_error(&id, &e), true);
+                crate::weld_wait::failed(app);
+            }
         }
     }
+    app.rebuild_queue.extend(mine);
+}
+
+/// Whether commands asked for during the active design's rebuild are still to run ([`run_after_rebuild`]).
+pub(crate) fn rebuild_pending(app: &SolveApp) -> bool {
+    let tab = app.docs.current_tab();
+    app.rebuild_queue.iter().any(|(t, _, _)| *t == tab)
 }
 
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
@@ -3105,6 +3141,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
             app.say_link_open_warning(&result);
+            crate::timeline::keep_warnings(app, &result);
             request.answer(Ok(result));
         }
         Err(e) => {
@@ -3207,6 +3244,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
+            crate::timeline::keep_warnings(app, &made.result);
             running.request.answer(Ok(made.result));
             crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         } else {
@@ -3339,6 +3377,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.open_meshing_next = true;
                     crate::frame_watch::step(app, "before the open");
                     let tabs = app.docs.count();
+                    let cut_off = crate::documents::cuts_off_ok(app);
                     let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                     if request.insert() {
                         let before = app.session.doc.clone();
@@ -3394,7 +3433,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         }
                         // Edit in place rejected the newly opened design (missing/replaced or broken
                         // configuration row) and closed its tab back to the assembly: keep that error status.
-                        if pending_edit && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path)) {
+                        // (one still pending waits for the part's weld beads, and the part stays open: W966)
+                        if pending_edit
+                            && !app.edit_in_place.pending_matches(&request.path)
+                            && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path))
+                        {
                             app.open_meshing_next = false;
                             let err = app
                                 .edit_in_place
@@ -3477,7 +3520,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             } else {
                                 "file_load.opened"
                             };
-                            app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            // (an OK the new tab cut off was told, `switch`: that stays)
+                            if !cut_off || app.docs.count() == tabs {
+                                app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            }
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
@@ -6422,7 +6468,7 @@ M30
         // The toolbar's STEP export with options goes through `file.export_step`.
         let step = h.dir.join("named.step").to_string_lossy().into_owned();
         h.app.session.provisional = true;
-        export_command(&mut h.app, &step, "file.export_step", json!({}), true);
+        export_command(&mut h.app, &step, "file.export_step", json!({}), true, ExportReport::File);
         assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"));
         assert!(!std::path::Path::new(&step).exists());
         h.app.session.provisional = false;

@@ -129,6 +129,24 @@ pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Re
     patch_edges_report(&adapter::stitch(&parts, 0.0)?, at, spec)
 }
 
+/// [`patch_edges_across`] on picks that may lie on several closed loops apart from each other, a
+/// patch for each ([`adapter::patch_loops_across_with`]), each step by the kernel that holds the
+/// surfaces.
+///
+/// # Errors
+/// As [`patch_edges_across`], and points to pass through with several loops.
+pub fn patch_loops_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Vec<(Body, PatchReport)>> {
+    let sew = |parts: &[&Body]| {
+        if parts.iter().any(|b| b.held_body().is_some()) {
+            crate::held_kernel::one_kernel(parts, "patch")?;
+            return stitch(parts, 0.0);
+        }
+        crate::held_kernel::only_solidcore(parts, "patch")?;
+        adapter::stitch(parts, 0.0)
+    };
+    adapter::patch_loops_across_with(bodies, at, spec, patch_edges_across, sew)
+}
+
 /// One rim of `body` closed on `support`'s face `face`, to `tolerance`
 /// ([`adapter::patch_edges_on_face`]).
 ///
@@ -356,7 +374,8 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::E
 /// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
 /// where it could not be met all along the edge; a tangent extension that follows the surface,
 /// bending, where it could not run off flat; one that could not be checked for running back
-/// through the face it extends; one up to a whole body that ends past it).
+/// through the face it extends; a face back on its bounds left apart from the faces beside it; one
+/// up to a whole body that ends past it).
 ///
 /// # Errors
 /// Those of [`extend_surface`].

@@ -349,7 +349,7 @@ pub(crate) fn run<B: Backend>(
         };
         Ok(export_one(backend, &made, Some(operands))?.map(Some))
     });
-    match answer {
+    match answer.map(|made| made.map_err(BackendError::into_kind)) {
         Ok(Ok(body)) => Some(Ok(body)),
         Ok(Err(BackendError::Unsupported(why))) => {
             log::debug!("{what}: {} doesn't take it ({why}); solidcore runs it", B::ID);
@@ -431,7 +431,7 @@ pub(crate) fn run_parts<B: Backend>(
         }
         Ok(finish(bodies))
     });
-    match answer {
+    match answer.map(|made| made.map_err(BackendError::into_kind)) {
         Ok(Ok(bodies)) => Some(Ok(bodies)),
         Ok(Err(BackendError::Unsupported(why))) => {
             log::info!("{what}: {} doesn't take it ({why}); solidcore runs it", B::ID);

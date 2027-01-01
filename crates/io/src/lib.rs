@@ -55,6 +55,7 @@ pub use design::design_content_sha256;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
 pub use design::design_text;
+pub use design::exceeds_expanded_limits;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
@@ -89,7 +90,6 @@ pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
-pub use design::read_stale_model;
 pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
@@ -107,6 +107,7 @@ pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use design::{DesignPreview, PreviewInstance};
+pub use design::{read_kept_model, read_kept_on_solidcore, read_kept_on_solidcore_bytes, read_stale_model};
 pub use formats::Format;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -127,7 +128,12 @@ mod native_cad;
 pub use native_cad::CadmpegOptions;
 pub use native_cad::CouplingForm;
 pub use native_cad::DecalPlan;
+pub use native_cad::Exported;
+pub use native_cad::FileJoint;
+pub use native_cad::FileSide;
+pub use native_cad::FileValue;
 pub use native_cad::Hidden;
+pub use native_cad::JointSetting;
 pub use native_cad::NATIVE_CAD_EXTS;
 pub use native_cad::NativeDesign;
 pub use native_cad::OpticsPlan;
@@ -136,6 +142,7 @@ pub use native_cad::Simulation;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::WrittenJoint;
 pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
@@ -146,6 +153,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::match_joints;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_history;
@@ -154,7 +162,9 @@ pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
 pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
+pub use native_cad::read_usd_joints;
 pub use native_cad::usd_from_design;
+pub use native_cad::usd_joint_values;
 pub use native_cad::usd_records;
 pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
@@ -370,7 +380,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
+use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -1676,6 +1686,17 @@ pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], a
     triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
 }
 
+/// What an export says of the welded mesh of body `name`: the defect `note` tells of, if any. A body
+/// with no facet left in the file is told as skipped, as one that could not be meshed is, so that
+/// the replies count it among the bodies left out.
+fn welded_note(name: &str, note: Option<String>, positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    if has_surviving_facets(positions, triangles, as_f32) {
+        return note.map(|note| format!("{name}: {note}"));
+    }
+    let why = note.unwrap_or_else(|| "its mesh has no triangle to write".into());
+    Some(format!("{name}: skipped: {why}"))
+}
+
 /// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
 pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
     bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
@@ -1893,9 +1914,7 @@ pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: im
         let source: Vec<u32> = (0..count).collect();
         let (positions, triangles, origin, _, _, note) =
             weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
-        if let Some(note) = note {
-            n.push(format!("{}: {note}", b.name));
-        }
+        n.extend(welded_note(&b.name, note, &positions, &triangles, false));
         let faces: Vec<u32> = origin.iter().map(|t| m.tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
         Ok(((Mesh { positions, triangles, ..Mesh::default() }, faces), n))
     })?;
@@ -2238,6 +2257,15 @@ fn exact_bodies_named<'a>(
     Ok((exact, notes))
 }
 
+/// What a STEP file says of itself, with the same model in each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepForm {
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
+    /// The unit the file states its lengths in.
+    pub length_unit: LengthUnit,
+}
+
 /// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
 /// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
 /// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
@@ -2290,14 +2318,16 @@ fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: 
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+/// A body that `folders` names is in a product for each of its folders.
 pub fn export_step_products(
     state: &ModelState,
     bodies: &[String],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    folders: &Folders,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_products_with_curves(state, bodies, &[], name, meta, edition)
+    export_step_products_with_curves(state, bodies, &[], name, meta, folders, form)
 }
 
 /// [`export_step_products`] with the curves of sketches, placed as the bodies are, in the top
@@ -2308,28 +2338,66 @@ pub fn export_step_products_with_curves(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    folders: &Folders,
+    form: StepForm,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, true)
+}
+
+/// The folders of placed bodies, by body name: the names from the top level down.
+pub type Folders = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Write the selected bodies (all when `bodies` is empty) as the bodies of one STEP product, those
+/// that `folders` names in a product for each of their folders. Otherwise as [`export_step_products`].
+pub fn export_step_in_folders(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    form: StepForm,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, false)
+}
+
+fn step_in_folders(
+    state: &ModelState,
+    (bodies, curves): (&[String], &[CurveSet]),
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    form: StepForm,
+    product_each: bool,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, mut notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
+    let unnumbered =
+        |name: String| ExportProduct { part_number: String::new(), revision: String::new(), name, bodies: Vec::new(), children: Vec::new() };
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
-        name: name.to_string(),
-        bodies: Vec::new(),
-        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+        ..unnumbered(name.to_string())
     }];
-    products.extend(bodies.iter().zip(&exchange).map(|(b, body)| ExportProduct {
-        part_number: String::new(),
-        revision: String::new(),
-        name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
-        children: Vec::new(),
-    }));
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let mut made = std::collections::HashMap::new();
+    for (b, body) in bodies.iter().zip(&exchange) {
+        let mut at = in_folders(&mut products, &mut made, 0, folders.get(&b.name).cloned().unwrap_or_default());
+        if product_each {
+            let own = products.len();
+            products.push(unnumbered(b.name.clone()));
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((own, solidcraft_doc::IDENTITY, b.name.clone()));
+            }
+            at = own;
+        }
+        if let Some(p) = products.get_mut(at) {
+            p.bodies.push(ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() });
+        }
+    }
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
@@ -2339,7 +2407,7 @@ pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BT
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face. With neither, the faces are unnamed. The file declares `edition`.
+/// names a face. With neither, the faces are unnamed. The file is written as `form` says.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2347,9 +2415,9 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, edition)
+    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, form)
 }
 
 /// [`export_named_step`] with the curves of sketches beside the bodies, placed as they are.
@@ -2362,11 +2430,11 @@ pub fn export_named_step_with_curves(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
     let bodies = selected_beside(state, bodies, curves)?;
-    export_step_bodies(&bodies, curves, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&bodies, curves, name, meta, form, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2383,7 +2451,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
@@ -2394,7 +2462,7 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, form, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2444,12 +2512,12 @@ fn export_step_bodies(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
@@ -3250,9 +3318,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
     let source: Vec<u32> = (0..n).collect();
     let (positions, triangles, origin, _, _, note) =
         weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
-    if let Some(note) = note {
-        notes.push(format!("{}: {note}", b.name));
-    }
+    notes.extend(welded_note(&b.name, note, &positions, &triangles, !tagged));
     Ok((positions, triangles, origin))
 }
 
@@ -3320,13 +3386,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
-    /// The AP242 edition the file declares.
-    pub edition: Ap242Edition,
+    /// The edition and the length unit the file is written in.
+    pub form: StepForm,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true, edition: Ap242Edition::default() }
+        Self { instance_suffix: true, form: StepForm::default() }
     }
 }
 
@@ -3356,10 +3422,42 @@ pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrenc
 /// part, built where the file placed it) is taken into its component's frame by that offset,
 /// as the world placement does, so the occurrences above it place it only once.
 ///
+/// Welds converted to bodies keep their folder: a product for each browser group that holds one
+/// ([`in_folders`]). Other groups are the browser's alone.
+///
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
     step_assembly_with_options(doc, local, name, StepAssemblyOptions::default())
+}
+
+/// The product for the folders `path` under product `at`, each made once (`made`: by the product
+/// it is in and its name).
+fn in_folders(
+    products: &mut Vec<solidcraft_kernel::ExportProduct<'_>>,
+    made: &mut std::collections::HashMap<(usize, String), usize>,
+    mut at: usize,
+    path: Vec<String>,
+) -> usize {
+    for name in path {
+        let there = made.get(&(at, name.clone())).copied();
+        at = there.unwrap_or_else(|| {
+            let folder = products.len();
+            products.push(solidcraft_kernel::ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: name.clone(),
+                bodies: Vec::new(),
+                children: Vec::new(),
+            });
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((folder, solidcraft_doc::IDENTITY, name.clone()));
+            }
+            made.insert((at, name), folder);
+            folder
+        });
+    }
+    at
 }
 
 /// [`step_assembly`] with explicit export options.
@@ -3413,13 +3511,17 @@ pub fn step_assembly_from(
     if root == StepAssemblyRoot::Component && curves.get(&0).is_some_and(|sets| !sets.is_empty()) {
         return Err(IoError::Invalid("`structure: component` needs a design with no sketch curves at the root".into()));
     }
+    let filed = weld_components(doc, local, &owners);
+    let mut folders = std::collections::HashMap::new();
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, mut notes) = exact_bodies(&all, "STEP", curves.values().any(|sets| !sets.is_empty()))?;
-    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
+    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(&owners) {
         if b.body.is_mesh() {
             continue;
         }
-        let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
+        let Some(&at) = index.get(comp) else { continue };
+        let at = in_folders(&mut products, &mut folders, at, doc.weld_body_group_path(b));
+        let Some(p) = products.get_mut(at) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
@@ -3433,6 +3535,8 @@ pub fn step_assembly_from(
         }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
+        let path = if filed.contains(&o.component) { doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+        let parent = in_folders(&mut products, &mut folders, parent, path);
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
@@ -3454,7 +3558,11 @@ pub fn step_assembly_from(
         }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     // A part's file says which part it is, and has the design's author.
     if let StepAssemblyRoot::Part { component, .. } = root
         && let Some(part) = doc.components.iter().find(|c| c.id == component)
@@ -3462,7 +3570,8 @@ pub fn step_assembly_from(
         header = solidcraft_kernel::StepHeader {
             author: header.author,
             organization: header.organization,
-            edition: options.edition,
+            edition: options.form.edition,
+            length_unit: options.form.length_unit,
             ..step_header(header.file_name, &part.metadata)
         };
     }
@@ -3475,6 +3584,17 @@ pub fn step_assembly_from(
         }
     }
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
+}
+
+/// The components of `doc` that hold nothing but converted welds: they go in the welds' folder
+/// themselves. `owners`: the component of each body of `local`.
+fn weld_components(doc: &Document, local: &ModelState, owners: &[u64]) -> std::collections::HashSet<u64> {
+    let copies: std::collections::HashSet<u64> = doc.weld_bodies.iter().map(|b| b.feature).collect();
+    let owned = |copy: bool| -> std::collections::HashSet<u64> {
+        local.bodies.iter().zip(owners).filter(|(b, _)| copies.contains(&b.feature) == copy).map(|(_, c)| *c).collect()
+    };
+    let others = owned(false);
+    owned(true).into_iter().filter(|c| !others.contains(c)).collect()
 }
 
 /// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
@@ -3544,6 +3664,8 @@ impl PlacedCurves {
 /// `curves` go into the products of their placements alone. A placement with curves and no chosen
 /// body is written as well, and placements share a product only where their curves are the same.
 ///
+/// Converted welds keep their folder as in [`step_assembly`], but for a body chosen alone.
+///
 /// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
 /// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
 /// Nothing chosen and no curves is [`IoError::Empty`], as for a STEP of bodies.
@@ -3590,6 +3712,8 @@ pub fn step_assembly_of(
         }],
         sets: vec![Vec::new()],
         made: std::collections::HashMap::new(),
+        made_folders: std::collections::HashMap::new(),
+        weld_components: if chosen.len() > 1 { weld_components(doc, local, &owners) } else { Default::default() },
         placements: 0,
         instance_suffix: options.instance_suffix,
     };
@@ -3601,7 +3725,11 @@ pub fn step_assembly_of(
         root.children = content.children;
         *set = own;
     }
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
@@ -3623,12 +3751,21 @@ struct ChosenContent {
     /// The curves, as indices in [`PlacedCurves::sets`].
     curves: Vec<usize>,
     /// The occurrences, as [`solidcraft_kernel::ExportProduct::children`] lists them.
-    children: Vec<(usize, solidcraft_doc::Mat, String)>,
+    children: Vec<Child>,
 }
 
 /// What makes two placements one product: the component, the bodies, the curves and the children,
 /// each child's placement by its bits ([`mat_bits`]).
-type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<(usize, [u64; 16], String)>);
+type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<ChildKey>);
+
+/// A child of a product by its number, its placement's bits and its name.
+type ChildKey = (usize, [u64; 16], String);
+
+/// A child as [`solidcraft_kernel::ExportProduct::children`] lists it.
+type Child = (usize, solidcraft_doc::Mat, String);
+
+/// Items of a placement, each with the folders it is in there, from the top level down.
+type Filed<T> = Vec<(std::collections::VecDeque<String>, T)>;
 
 /// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
 struct ChosenTree<'d, 'a> {
@@ -3647,6 +3784,10 @@ struct ChosenTree<'d, 'a> {
     /// The product made for each component with the same content, so placements that keep the
     /// same bodies, curves and children share it.
     made: std::collections::HashMap<ChosenKey, usize>,
+    /// The product made for each folder with the same name and content.
+    made_folders: std::collections::HashMap<(String, Vec<usize>, Vec<ChildKey>), usize>,
+    /// The components that go in the welds' folder themselves ([`weld_components`]).
+    weld_components: std::collections::HashSet<u64>,
     /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
     placements: usize,
     /// Whether exported occurrence names keep their `:n` instance suffix.
@@ -3658,12 +3799,14 @@ impl<'a> ChosenTree<'_, 'a> {
     /// occurrence in it that keeps something, with the product made for that occurrence's
     /// component there.
     fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
-        let bodies: Vec<usize> = self
+        // (a body chosen alone is one plain part, in no folder)
+        let folders = |i: usize| self.local.bodies.get(i).filter(|_| self.chosen.len() > 1).map(|b| self.doc.weld_body_group_path(b));
+        let bodies: Filed<usize> = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
-            .map(|(i, _)| i)
+            .map(|(i, _)| (folders(i).unwrap_or_default().into(), i))
             .collect();
         let curves = self.curves.at.get(path.as_slice()).cloned().unwrap_or_default();
         let mut children = Vec::new();
@@ -3689,9 +3832,51 @@ impl<'a> ChosenTree<'_, 'a> {
                 continue;
             }
             let child = self.product(o.component, kept);
-            children.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+            let filed = self.weld_components.contains(&o.component);
+            let folders = if filed { self.doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+            children.push((folders.into(), (child, placement, step_occurrence_name(self.doc, o, self.instance_suffix))));
         }
+        let (bodies, children) = self.in_folders(bodies, children);
         Ok(ChosenContent { bodies, curves, children })
+    }
+
+    /// The `bodies` and `children` of a placement that are in no folder, with a child for each folder the
+    /// others are in, the folders in it made the same way.
+    fn in_folders(&mut self, bodies: Filed<usize>, children: Filed<Child>) -> (Vec<usize>, Vec<Child>) {
+        let (mut own, mut kept) = (Vec::new(), Vec::new());
+        let mut folders: std::collections::BTreeMap<String, (Filed<usize>, Filed<Child>)> = std::collections::BTreeMap::new();
+        for (mut path, body) in bodies {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().0.push((path, body)),
+                None => own.push(body),
+            }
+        }
+        for (mut path, child) in children {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().1.push((path, child)),
+                None => kept.push(child),
+            }
+        }
+        for (name, (bodies, children)) in folders {
+            let (bodies, children) = self.in_folders(bodies, children);
+            let folder = self.folder(name.clone(), bodies, children);
+            kept.push((folder, solidcraft_doc::IDENTITY, name));
+        }
+        (own, kept)
+    }
+
+    /// The product for the folder `name` holding `bodies` and `children`, one already made where it is the same.
+    fn folder(&mut self, name: String, bodies: Vec<usize>, children: Vec<Child>) -> usize {
+        let key = (name.clone(), bodies, child_keys(&children));
+        if let Some(made) = self.made_folders.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let bodies = key.1.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, part_number: String::new(), revision: String::new(), bodies, children });
+        self.sets.push(Vec::new());
+        self.made_folders.insert(key, at);
+        at
     }
 
     /// The curves a product keeps, as the writer takes them.
@@ -3702,8 +3887,7 @@ impl<'a> ChosenTree<'_, 'a> {
     /// The product for `component` keeping `content`: one already made with the same content,
     /// else a new one with the component's name.
     fn product(&mut self, component: u64, ChosenContent { bodies, curves, children }: ChosenContent) -> usize {
-        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
-        let key = (component, bodies.clone(), curves, key_children);
+        let key = (component, bodies.clone(), curves, child_keys(&children));
         if let Some(made) = self.made.get(&key) {
             return *made;
         }
@@ -3720,6 +3904,11 @@ impl<'a> ChosenTree<'_, 'a> {
         self.made.insert(key, at);
         at
     }
+}
+
+/// `children` as a product's key holds them.
+fn child_keys(children: &[Child]) -> Vec<ChildKey> {
+    children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect()
 }
 
 /// A placement's numbers as bits, so two placements that are the same number for number are
@@ -4997,6 +5186,24 @@ mod tests {
         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
     }
 
+    /// (#36380 review) With a solid per face too, a body whose triangles all go when they are welded (two
+    /// that lie on each other, facing apart) is told as skipped, as in the plain STL: the reply counts it
+    /// among the bodies left out and not in what the row takes. Before, only the weld's own note was told.
+    #[test]
+    fn a_body_left_without_triangles_is_told_as_skipped_with_a_solid_per_face() {
+        let (_, m) = model();
+        let mut state = (*m.state()).clone();
+        let corners = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let mut folded = state.bodies[0].clone();
+        folded.name = "Folded".into();
+        folded.body = solidcraft_kernel::mesh_body(&corners, &[[0, 1, 2], [0, 2, 1]]).unwrap();
+        state.bodies.push(folded);
+        let (bytes, notes) = export_stl_face_solids(&state, &[], MeshQuality::Standard).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("Folded: skipped: ")), "{notes:?}");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("solid ") && !text.contains("solid Folded"), "the other body alone is written");
+    }
+
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
     /// with a note naming it; when every body asked for is a mesh, the refusal names them.
     #[test]
@@ -5022,11 +5229,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).is_err());
     }
 
     /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
@@ -5038,8 +5245,8 @@ mod tests {
         let every_step = |doc: &Document, st: &ModelState| {
             let meta = Metadata::default();
             let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
-            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, Ap242Edition::default()).unwrap().1;
-            let products = export_step_products(st, &[], "t", &meta, Ap242Edition::default()).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, StepForm::default()).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta, &Folders::new(), StepForm::default()).unwrap().1;
             let assembly = step_assembly(doc, st, "t").unwrap().1;
             [flat, named, products, assembly]
         };
@@ -5368,7 +5575,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, &Folders::new(), StepForm::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);

@@ -151,6 +151,13 @@ pub const JOINT_ORIGINS: Accept = 16_777_216;
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a direction input takes (Rectangular Pattern, Sweep, Ruled Surface, Split Face): an origin
+/// or construction axis, a straight sketch line and an edge of the model, a round one standing for
+/// its axis (`dialogs::axis_of`).
+pub const DIRECTION_PICKS: Accept = AXES | EDGES;
+/// What a plane input takes (Create Sketch, Mirror, Offset Plane, Draft's Neutral plane): an
+/// origin or construction plane, and a flat face of the model.
+pub const PLANE_PICKS: Accept = PLANES | PLANAR_FACES;
 /// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
 /// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
 /// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
@@ -172,12 +179,18 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
-    /// One direction in space ([`SelInput::direction`]).
+    /// One axis in space, or the direction square to a flat face ([`SelInput::axis_or_face`]).
+    AxisOrFace,
+    /// One direction in space ([`SelInput::direction`]). Where the pick lies does not count.
     Direction,
+    /// One plane ([`SelInput::plane`]).
+    Plane,
     /// One point of the model ([`SelInput::point`]).
     Point,
     /// A position with a direction ([`SelInput::frame`]).
     Frame,
+    /// A plane, a flat face or a cylinder ([`SelInput::plane_or_cylinder`]).
+    PlaneOrCylinder,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -265,16 +278,35 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
-    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// A field for one direction as Translate takes it: an axis field ([`SelInput::axis`]) that also takes a flat face,
     /// for the direction square to it, out of the material.
+    pub fn axis_or_face(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::AxisOrFace, ..SelInput::axis(label) }
+    }
+
+    /// A field for one direction: it takes [`DIRECTION_PICKS`]. A field that also uses where the
+    /// line lies is not one (Perpendicular Plane's Line).
     pub fn direction(label: &'static str) -> SelInput {
-        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+        SelInput { purpose: Purpose::Direction, ..SelInput::new(label, DIRECTION_PICKS, false) }
+    }
+
+    /// A field for one plane: it takes [`PLANE_PICKS`], a face only where it is flat
+    /// (`Dialog::candidate_on`).
+    pub fn plane(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Plane, ..SelInput::new(label, PLANE_PICKS, false) }
     }
 
     /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
     /// what was picked, or that says it keeps the place alone.
     pub fn point(label: &'static str) -> SelInput {
         SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// A field for what a Tangent Plane is lined up with: a plane, a flat face, or the round face
+    /// of a second cylinder, which the plane then touches too. Of the curved faces it takes
+    /// cylinders only (`dialogs::takes_as_plane_or_cylinder`).
+    pub fn plane_or_cylinder(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::PlaneOrCylinder, ..SelInput::new(label, PLANES | FACES, false) }
     }
 
     /// A field for a position and a direction: it takes [`FRAME_PICKS`], and
@@ -288,9 +320,9 @@ impl SelInput {
         self.purpose == Purpose::Frame
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
+    /// Is this a field for an axis ([`SelInput::axis`], [`SelInput::axis_or_face`])?
     pub fn is_axis(&self) -> bool {
-        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
+        matches!(self.purpose, Purpose::Axis | Purpose::AxisOrFace)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -627,6 +659,16 @@ impl BoxSel {
 
     /// Does the marquee take the rectangular footprint of an on-screen selection target?
     pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        if !self.crossing {
+            // Both a window and a lasso must enclose all four corners. A concave lasso
+            // can still cross an edge, so keep its full test for candidates.
+            let contained = self.rect.contains_rect(rect);
+            if !contained || !self.is_lasso() {
+                return contained;
+            }
+        } else if !self.rect.intersects(rect) && self.rect.is_finite() && self.rect.is_positive() && rect.is_finite() && rect.is_positive() {
+            return false;
+        }
         self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
     }
 
@@ -637,8 +679,8 @@ impl BoxSel {
         if n < 3 || !pts.iter().all(|p| self.rect.contains(*p) && inside_polygon(*p, &self.lasso)) {
             return false;
         }
-        let edges: Vec<(Pos2, Pos2)> = self.lasso.iter().copied().zip(self.lasso.iter().copied().cycle().skip(1)).collect();
-        !pts.windows(2).any(|w| edges.iter().any(|&(r, s)| segments_cross(w[0], w[1], r, s)))
+        let edges = self.lasso.iter().zip(self.lasso.iter().cycle().skip(1));
+        !pts.windows(2).any(|w| edges.clone().any(|(&r, &s)| segments_cross(w[0], w[1], r, s)))
     }
 }
 
@@ -719,6 +761,24 @@ mod tests {
         let c = BoxSel::from_drag(pos2(100.0, 100.0), pos2(0.0, 0.0));
         assert!(c.crossing);
         assert!(c.takes(&inside) && c.takes(&partly) && c.takes(&through) && !c.takes(&away));
+    }
+
+    #[test]
+    fn rectangular_selection_matches_the_original_closed_path() {
+        let lasso = BoxSel::lasso(&[pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(40.0, 40.0), pos2(100.0, 100.0), pos2(0.0, 100.0)]);
+        let a = pos2(0.0, 0.0);
+        let b = pos2(100.0, 100.0);
+        for select in [BoxSel::from_drag(a, b), BoxSel::from_drag(b, a), lasso] {
+            for x in [-20.0, 0.0, 10.0, 40.0, 100.0, 101.0] {
+                for y in [-10.0, 0.0, 50.0, 100.0] {
+                    for (w, h) in [(0.0, 0.0), (30.0, 0.0), (30.0, 40.0), (140.0, 120.0)] {
+                        let r = Rect::from_two_pos(pos2(x, y), pos2(x + w, y + h));
+                        let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                        assert_eq!(select.takes_rect(r), select.takes(&path), "{select:?} {r:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// #4376: a freehand lasso takes what is wholly inside it, whichever way it was drawn. An L

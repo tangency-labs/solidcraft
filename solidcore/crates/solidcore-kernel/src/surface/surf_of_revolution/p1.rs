@@ -3800,6 +3800,47 @@ mod tests {
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// solidcraft#42740: the cubic profile `x = (-1, 0.328667, 0.328667, -1)`,
+    /// `z = (0, 4/3, 8/3, 4)` lies behind the axis, 3.5e-3 from it at its middle. Elevated to
+    /// degree 11, its controls run from -1 to 0.0871, across the axis. Its side is still -1, and
+    /// an offset away from the axis stays on the profile's side of the axis.
+    #[test]
+    fn a_degree_11_profile_behind_the_axis_with_controls_across_it_offsets_on_its_side() {
+        let k = k();
+        let cubic = NurbCurve::new(
+            vec![
+                CPoint::new(-1.0, 0.0, 0.0, NOW),
+                CPoint::new(0.328667, 0.0, 4.0 / 3.0, NOW),
+                CPoint::new(0.328667, 0.0, 8.0 / 3.0, NOW),
+                CPoint::new(-1.0, 0.0, 4.0, NOW),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let elevated = cubic.elevate_degree(8).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(elevated, 3, false));
+        assert_eq!(
+            super::super::p2::generator_side(&k, &gen, Vec3::ZERO, Vec3::X).unwrap(),
+            -1.0
+        );
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        for swap in [false, true] {
+            let mut s =
+                SurfOfRevolution::new(&k, gen.clone(), Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let surface = Surface::from(s.clone());
+            let d = if swap { -0.1 } else { 0.1 };
+            let off = surface
+                .create_offset_surface(&k, d, 1e-6)
+                .unwrap()
+                .expect("an offset away from the axis");
+            let error = distance_to_the_offset_profile(&s, &off, d, 0.02, 0.98);
+            assert!(error <= 1e-6, "swap {swap}: {error:.3e} off");
+        }
+    }
+
     /// A profile a hair off the X axis's half plane is measured from itself too: the line from
     /// `(1, 1e-6, 0)` to `(1, 1e-6, 1)` about z, the placement's X axis `(1, 0, 0)`, a whole
     /// turn. Its circle's point is 1e-6 rad round from X, an angle below `EFF_ZERO_DEG` but a

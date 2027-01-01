@@ -67,6 +67,73 @@ fn one_format_newer_with_nothing_unknown_opens_with_the_same_bodies() {
     assert_eq!(Document::from_json(&opened.to_json()).unwrap(), opened);
 }
 
+/// Every weld opens beside one in a symbol standard only the newer build has, which asks two settings of its
+/// own: those are named and go back into the file. On a weld in a standard we have a setting we don't know still
+/// keeps the welds out, and they go back whole.
+#[test]
+fn a_weld_in_a_newer_symbol_standard_opens_and_loses_nothing() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["welds"] = json!([
+        {"id": 42, "number": 1, "settings": {
+            "weld_type": "fillet", "size": {"a": 3.0}, "symbol_standard": "gost_9_999_2031", "joint_number": "5264-80", "joint_codes": ["T1"]
+        }},
+        {"id": 43, "number": 2, "settings": {"weld_type": "fillet", "size": {"a": 4.0}}}
+    ]);
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [42, 43]);
+    assert_eq!(opened.welds[0].settings.symbol_standard, "gost_9_999_2031");
+    let said = opened.newer_file.as_ref().unwrap().not_understood.join("\n");
+    assert!(said.contains("joint_number") && said.contains("joint_codes") && !said.contains("section"), "{said}");
+    assert!(opened.load_warnings.iter().any(|warning| warning.contains("\"gost_9_999_2031\"")), "{:?}", opened.load_warnings);
+    let kept = |opened: &Document| {
+        let again = saved(opened);
+        for key in ["symbol_standard", "joint_number", "joint_codes"] {
+            assert_eq!(again["welds"][0]["settings"][key], file["welds"][0]["settings"][key], "{key}");
+        }
+    };
+    kept(&opened);
+    // the welds changed here
+    let another = crate::weld::WeldRecord { id: 44, number: 3, ..opened.welds[1].clone() };
+    opened.welds.push(another);
+    opened.welds[0].settings.size.insert("a".into(), 5.0);
+    kept(&opened);
+    assert_eq!(saved(&opened)["welds"].as_array().unwrap().len(), 3);
+
+    file["welds"][0]["settings"]["symbol_standard"] = json!("aws_a2_4_2020");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.welds.is_empty());
+    assert_eq!(saved(&opened)["welds"], file["welds"]);
+}
+
+/// A weld in a newer build's symbol standard, put in one we have and saved: what the old standard asked does not go back
+/// into the file, where it would keep every weld out at the next opening, and the save names it. A weld left in the
+/// newer standard keeps its own.
+#[test]
+fn a_weld_put_in_a_symbol_standard_we_have_leaves_the_settings_of_the_newer_one() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    let theirs = json!({"weld_type": "fillet", "size": {"a": 3.0}, "symbol_standard": "gost_9_999_2031", "joint_number": "5264-80"});
+    file["welds"] = json!([
+        {"id": 42, "number": 1, "settings": theirs.clone()},
+        {"id": 43, "number": 2, "settings": {"weld_type": "fillet", "size": {"a": 4.0}}},
+        {"id": 44, "number": 3, "settings": theirs}
+    ]);
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(crate::newer_file::not_kept(&opened).is_empty());
+    opened.welds[0].settings.symbol_standard = "aws_a2_4_2020".into();
+    let lost = crate::newer_file::not_kept(&opened);
+    assert!(matches!(lost.as_slice(), [lost] if lost.contains("`joint_number` of weld W1")), "{lost:?}");
+    let again = saved(&opened);
+    assert!(again["welds"][0]["settings"].get("joint_number").is_none());
+    assert_eq!(again["welds"][2]["settings"]["joint_number"], json!("5264-80"));
+
+    let reopened = Document::from_json(&again.to_string()).unwrap();
+    let standards: Vec<_> = reopened.welds.iter().map(|weld| (weld.id, weld.settings.symbol_standard.as_str())).collect();
+    assert_eq!(standards, [(42, "aws_a2_4_2020"), (43, "iso2553_2019_a"), (44, "gost_9_999_2031")]);
+    assert!(crate::newer_file::not_kept(&reopened).is_empty());
+}
+
 #[test]
 fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
     let original = design();

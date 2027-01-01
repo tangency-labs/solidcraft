@@ -264,6 +264,8 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
   a line break, a file that is missing or cannot be read, and a file that is not a settings
   profile each count as not set. SolidCraft writes one line to its log and starts with the usual
   defaults.
+- A profile also carries the weld presets of the person who saved it (the Weld panel's Personal
+  presets), so new people start with the company's. From then on the presets are their own.
 - A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
   statistics choice: use the `UsageStatistics` policy for that.
 

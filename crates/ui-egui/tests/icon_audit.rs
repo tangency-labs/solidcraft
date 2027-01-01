@@ -970,10 +970,13 @@ fn diagnostics_part() -> BTreeMap<String, bool> {
         diagnostics.app.home.open = false;
         if failing {
             diagnostics.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+            // a radius that divides by zero once the plate is 5 mm wide: no fillet can make that
+            diagnostics.app.run("timeline.edit", json!({"feature":"Fillet1","set":{"radius":"6 mm * (75 mm / (width - 5 mm))"}})).unwrap();
             diagnostics.app.run("parameters.change", json!({"name":"width","expression":"5 mm"})).unwrap();
         } else {
             diagnostics.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
-            diagnostics.app.run("solid.fillet", json!({"edges":[[5,0,10]],"radius":20,"fit":"reduce","body":"One"})).unwrap();
+            // a round of 40 would leave nothing of the cube, so it is always made smaller, with a warning
+            diagnostics.app.run("solid.fillet", json!({"edges":[[5,0,10]],"radius":40,"fit":"reduce","body":"One"})).unwrap();
         }
         for left in [false, true] {
             diagnostics.app.preferences.timeline_left = left;

@@ -386,7 +386,7 @@
     "help.view.spin": "Ikuspegia ereduaren inguruan etengabe biratzen du hurrengo klika edo tekla sakatu arte. Erabili eredu bat alde guztietatik aurkezteko.",
     "help.view.tool": "Kamera-tresna bat finkatzen du (orbita, desplazamendua edo zooma), saguaren ezkerreko botoiarekin arrastatzean ikuspegia mugi dadin, itzali arte. Erabili ukipen-panel batekin edo erdiko botoirik gabeko saguarekin.",
     "help.view.visual_style": "Eredua nola marrazten den aldatzen du: itzaleztatua ertzekin edo gabe, alanbre-egitura, edo ertz ezkutuekin. Erabili alanbre-egitura barrua ikusteko, eta itzaleztatua itxura garbirako.",
-    "help.weld.create": "Gehitu soldadura-grafiko bat, bere neurri eta fabrikazio-ezarpenekin. Erabili soldadura-argibideak diseinuarekin gordetzeko.",
+    "help.weld.create": "Sortu soldadura-kordoi bat aukeratzen duzun junturan, bere soldadura-ikurrarekin. Ezarri mota, neurria eta prozesua panelean.",
     "help.assemble.begin": "«Assemble» moduan sartzen da, piezak eskuz elkartzeko: arrastatu pieza bat mugitzeko, eta arrastatu eskuineko botoiarekin pieza aske bat biratzeko. Arraste bakoitzak piezaren posizioa gordetzen du desegite-urrats bakar gisa.",
     "help.assemble.finish": "«Assemble» modutik irteten da. Piezak arrastatu dituzun tokian geratzen dira.",
     "help.inspect.control_net": "B-spline aurpegien kontrol-sarea marrazten du: gainazala moldatzen duten kontrol-puntuak eta haiek lotzen dituzten lerroak. Erabili gainazal bat nola eraikita dagoen eta kontrol-puntuak non pilatzen diren ikusteko.",

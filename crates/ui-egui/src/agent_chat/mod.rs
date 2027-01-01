@@ -3194,20 +3194,29 @@ pub(crate) fn lit<'a>(
 
 /// How many things the selection is, counting what was clicked (the two halves of a rim are one).
 pub fn selected_count(app: &mut SolveApp) -> usize {
-    // A whole-body selection counts the bodies it covers (they come and go with Hide and Show).
-    if app.session.all_bodies_selected() {
-        return app.session.selected_count().unwrap_or(0);
-    }
-    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
-    if let Some((selection, at, count)) = &app.agent_chat.selected_count
-        && *at == doc
-        && *selection == app.session.selection
-    {
-        return *count;
+    if let Some(count) = known_count(app) {
+        return count;
     }
     let count = context::selection_count(&app.session, &app.session.selection);
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
     app.agent_chat.selected_count = Some((app.session.selection.clone(), doc, count));
     count
+}
+
+/// [`selected_count`] where the app is only read: counted anew unless it is known.
+pub(crate) fn count_selected(app: &SolveApp) -> usize {
+    known_count(app).unwrap_or_else(|| context::selection_count(&app.session, &app.session.selection))
+}
+
+/// The count [`selected_count`] last kept, while the selection and the design are what they were.
+fn known_count(app: &SolveApp) -> Option<usize> {
+    // A whole-body selection counts the bodies it covers (they come and go with Hide and Show).
+    if app.session.all_bodies_selected() {
+        return Some(app.session.selected_count().unwrap_or(0));
+    }
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
+    let (selection, at, count) = app.agent_chat.selected_count.as_ref()?;
+    (*at == doc && *selection == app.session.selection).then_some(*count)
 }
 
 /// Open the picker for a pill in the next message, which goes at character `at` of the box (its end
@@ -4602,7 +4611,8 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     if *undone || !revision.is(&app.session.doc) || !UndoMark::reached(history, &app.session.undo) {
         return;
     }
-    if app.run("edit.undo", json!({})).is_ok()
+    // (this step, not a command that waits for a weld's bead)
+    if app.run_now("edit.undo", json!({})).is_ok()
         && let Some(Item::Changes { undone, .. }) = app.agent_chat.items.get_mut(index)
     {
         *undone = true;
@@ -4911,7 +4921,19 @@ fn pump_tools_for(
         let verdict = match verdict {
             gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if own_call.is_some() && (chat.stopped || chat.steering) => {
                 let call = turn.call.as_mut().filter(|c| Some(c.call) == own_call && Some(c.checkpoint) == to);
+                // With a conversation for each tab, what the call began with in another tab's design
+                // is not known here: its steps stay there, which nothing else would say.
+                let elsewhere = call.is_none()
+                    && to.is_some()
+                    && req.params["params"]["forget"] != true
+                    && req.params.get("document").is_some_and(|named| !named.is_null() && *named != json!(session.document_id));
                 if !call.is_some_and(|c| c.go_back(session, &mut req.params, preferences.agent_shared_session)) {
+                    if elsewhere {
+                        let text = tr!("ui.agent_chat_stopped_other_tab").to_string();
+                        if !matches!(chat.items.last(), Some(Item::Notice { text: last, .. }) if *last == text) {
+                            chat.notice(text, false);
+                        }
+                    }
                     refuse(req, format!("{} the user stopped the message", solidcraft_control::NOT_RUN));
                     continue;
                 }
