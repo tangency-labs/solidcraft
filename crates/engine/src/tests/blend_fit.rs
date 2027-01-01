@@ -5586,3 +5586,45 @@ fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
         assert!(off > 50.0 && off < 500.0, "turned {turn}: {off} off of {before}: {made}");
     }
 }
+
+/// The same with two distances, 2.0995 and 1.2122, on two cones 40 high turned by 155 degrees: 41.8 mm³ of
+/// 9,562 and 40.4 of 6,753 were left, in 0.79.0 too.
+///
+/// By hand: a section of the strip is at most the two distances' triangle with a right angle between them,
+/// `2.0995 x 1.2122 / 2 = 1.27` mm², and what the cone's face bulges past it, well under as much again. The
+/// edges are under 42 mm long, so less than 110 mm³ can belong to the strip. On the second cone the size
+/// may be refused instead, as it is unturned.
+#[test]
+fn a_chamfer_by_two_distances_on_a_cones_flat_keeps_the_cone() {
+    for (feet, base, axis, edge, may_refuse) in [
+        (
+            [11.085, 8.617],
+            [-4.578_987_329_846_273, 2.135_216_858_502_026, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.086_353_096_505_134, -5.386_353_300_856_213, 22.186_962_007_187_482],
+            false,
+        ),
+        (
+            [12.0, 4.0],
+            [-3.564_106_081_577_463, 1.661_969_960_316_375_3, 22.186_962_007_187_482],
+            [-0.906_307_787_036_649_9, 0.422_618_261_740_699_5, -0.0],
+            [-6.294_103_515_242_588, -4.192_528_429_151_819, 22.186_962_007_187_482],
+            true,
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": feet[0], "top_radius": feet[1], "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 330, "height": 330, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "body": "P", "distance": 2.0995, "distance2": 1.2122}));
+        let off = before - volume(&mut s);
+        match made {
+            Ok(made) => assert!(off > 30.0 && off < 110.0, "{feet:?}: {off} off of {before}: {made}"),
+            Err(e) => assert!(may_refuse && off == 0.0, "{feet:?}: {off} off of {before}: {e}"),
+        }
+    }
+}

@@ -19243,11 +19243,14 @@ fn chamfer_sides_session(
     length: PieceLength,
     trial: Option<&Trial>,
 ) -> Result<()> {
-    use solidcore::blend::fillet_executive::session::open_chains_held_stationwise;
+    use solidcore::blend::fillet_executive::session::{
+        chains_by_own_sections, open_chains_held_stationwise,
+    };
     ConcaveTrim::run_or_retry(|trim| {
         let made = with_body("chamfer_sides", body, |k, b| {
             k.trying_size |= trial.is_some();
             let held_before = open_chains_held_stationwise();
+            let own_before = chains_by_own_sections();
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
                 Ok(p) => p,
@@ -19268,9 +19271,7 @@ fn chamfer_sides_session(
                     None => (picked, faces),
                 };
             // (a body that can't be copied is chamfered without that check)
-            let asked = matches!(second, ChamferSecond::Angle(_))
-                .then(|| b.clone_standing_for_self().ok())
-                .flatten();
+            let asked = b.clone_standing_for_self().ok();
             let p = Pass {
                 edges: &picked,
                 section: Section::Chamfer {
@@ -19322,16 +19323,24 @@ fn chamfer_sides_session(
                 return Ok(Err(e));
             }
             let made = done(k, b, expect, contract)?;
-            // (not upstream) held at every station by the angle, a cone's flat can come out as the
-            // piece beside the chamfer: refused, it is built with one offset ([`held_or_one_offset`])
+            // (not upstream) a chamfer on a cone's flat can come out as the piece beside it. Held at
+            // every station or by its edges' own sections it is refused, and so built another way
+            // ([`held_or_one_offset`]); built the last way it is refused where most of the body
+            // would be gone
             if let (Some(asked), Ok(())) = (&asked, &made) {
-                if open_chains_held_stationwise() != held_before
-                    && takes_too_much(k, asked, b, &picked, &vec![distance; picked.len()])?
-                {
+                let most = match second {
+                    ChamferSecond::Distance(other) => distance.max(other),
+                    ChamferSecond::Angle(_) => distance,
+                };
+                let held = open_chains_held_stationwise() != held_before
+                    || chains_by_own_sections() != own_before;
+                let taken = takes_too_much(k, asked, b, &picked, &vec![most; picked.len()])?;
+                if taken.is_some_and(|share| held || share > 0.5) {
                     return Ok(Err(Error::BlendFailed {
                         class: solidcore::error::ErrorKind::Failed,
                         status: solidcore::error::SM_ERR,
-                        phrase: "the chamfer would take off far more than its edge".into(),
+                        phrase: "the chamfer would take the body away, not the strip at its edge"
+                            .into(),
                     }));
                 }
             }

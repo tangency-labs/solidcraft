@@ -14,8 +14,8 @@ const SAME_VOLUME: f64 = 1e-9;
 /// takes nothing as taken off: in a large body a thin web's whole chip is under [`SAME_VOLUME`].
 const NO_CHIP: f64 = 1e-3;
 
-/// How many of the chip's own measures a chamfer by an angle may take off ([`takes_too_much`]). Its
-/// section is under half of one setback times the other, so this many are passed only where the other
+/// How many of the chip's own measures a chamfer may take off ([`takes_too_much`]). Its section is
+/// under half of one setback times the other, so this many are passed only by an angle whose other
 /// setback is over eight times the distance.
 const MOST_CHIPS: f64 = 4.0;
 
@@ -47,9 +47,10 @@ pub fn only_cut_apart(
     Ok(moved <= SAME_VOLUME * was.abs() && moved <= NO_CHIP * chip)
 }
 
-/// Whether the chamfer `after` of `picked` on `before` took off, or filled in, far more than a chip
-/// along those edges, each its size longer, can hold ([`MOST_CHIPS`]): the piece beside the chamfer was kept instead of
-/// the body. `sizes` are the edges' distances. `false` where a volume or a length can't be measured.
+/// The share of `before` that the chamfer `after` of `picked` took off, or filled in, where that is far
+/// more than a chip along those edges, each its size longer, can hold ([`MOST_CHIPS`]): the piece beside
+/// the chamfer was kept instead of the body. `sizes` are the edges' distances, the larger of two. `None`
+/// where it is no more than that, and where a volume or a length can't be measured.
 ///
 /// # Errors
 /// A cancellation.
@@ -59,14 +60,14 @@ pub fn takes_too_much(
     after: &Brep,
     picked: &[EdgeId],
     sizes: &[f64],
-) -> Result<bool> {
+) -> Result<Option<f64>> {
     // a chamfer runs on past a short edge's ends by about its size
     let past: f64 = sizes.iter().map(|size| size * size * size).sum();
-    Ok(
-        moved_and_chip(k, before, after, picked, sizes)?.is_some_and(|(was, moved, chip)| {
-            moved > SAME_VOLUME * was.abs() && moved > MOST_CHIPS * (chip + past)
-        }),
-    )
+    let moved = moved_and_chip(k, before, after, picked, sizes)?;
+    Ok(moved.and_then(|(was, moved, chip)| {
+        let too_much = moved > SAME_VOLUME * was.abs() && moved > MOST_CHIPS * (chip + past);
+        too_much.then(|| moved / was.abs())
+    }))
 }
 
 /// The volume of `before`, by how much that of `after` differs from it, and the chip's own measure:
