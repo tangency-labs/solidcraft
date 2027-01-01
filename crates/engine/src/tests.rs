@@ -13351,23 +13351,25 @@ fn a_face_look_waits_unattached_while_its_pattern_copy_is_gone() {
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 30, "name": "Row"}));
     // The top of the fourth boss.
     run(&mut s, "appearance.assign", json!({"faces": [[106, 16, 18]], "color": "#ff0000"}));
-    let painted = |s: &mut Session| {
+    let looks = |s: &mut Session| {
         let faces = run(s, "appearance.list", json!({"body": "Plate"}))["body"]["faces"].clone();
         faces.as_array().cloned().unwrap_or_default().iter().map(|f| f["face"].as_u64().unwrap()).collect::<Vec<_>>()
     };
-    assert_eq!(painted(&mut s).len(), 1, "the look is on the boss top");
+    assert_eq!(looks(&mut s).len(), 1, "the look is on the boss top");
     for (gone, back) in [
         (("timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "2"}})), ("edit.undo", json!({}))),
         (("timeline.suppress", json!({"feature": "Row", "suppressed": true})), ("timeline.suppress", json!({"feature": "Row", "suppressed": false}))),
     ] {
         run(&mut s, gone.0, gone.1.clone());
-        assert_eq!(painted(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the plate's top least", gone.0);
+        assert_eq!(looks(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the plate's top least", gone.0);
         run(&mut s, back.0, back.1);
-        assert_eq!(painted(&mut s).len(), 1, "{}: back on the copy", back.0);
+        assert_eq!(looks(&mut s).len(), 1, "{}: back on the copy", back.0);
+        assert_eq!(painted(&s, "Plate", [106.0, 16.0, 18.0]).as_deref(), Some("#ff0000"), "{}: back on the copy", back.0);
     }
     // The copy moved, and found by its name.
     run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": "45"}}));
-    assert_eq!(painted(&mut s).len(), 1);
+    assert_eq!(looks(&mut s).len(), 1);
+    assert_eq!(painted(&s, "Plate", [151.0, 16.0, 18.0]).as_deref(), Some("#ff0000"));
 }
 
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
