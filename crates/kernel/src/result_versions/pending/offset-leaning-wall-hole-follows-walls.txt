@@ -1,1 +1,0 @@
-offset: a prismatic hole through a leaning wall continues along its own walls when kept in a concave fill instead of bending square to the wall (#45474)

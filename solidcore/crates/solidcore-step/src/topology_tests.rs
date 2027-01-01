@@ -6101,7 +6101,11 @@ fn a_closed_circle_beside_a_quarter_line_keeps_one_edge_and_checks_cleanly() {
 /// turned `turn` rad about z from the x axis, where the arcs start, so the arcs' start vertices
 /// lie `turn` before (or with `turn` negative, after) the frame's quarter line.
 fn seam_sector(turn: f64) -> p21::Exchange {
-    let (r, h, sweep) = (10.0, 2.0, 5.0 * PI / 3.0);
+    sector(10.0, 2.0, 5.0 * PI / 3.0, turn)
+}
+
+/// [`seam_sector`] of radius `r`, `h` thick, `sweep` rad wide.
+fn sector(r: f64, h: f64, sweep: f64, turn: f64) -> p21::Exchange {
     let end = [r * det::cos(sweep), r * det::sin(sweep)];
     let mut w = W::default();
     let p = [[0.0, 0.0, 0.0], [0.0, 0.0, h], [r, 0.0, 0.0], [r, 0.0, h], [end[0], end[1], 0.0], [end[0], end[1], h]];
@@ -9224,6 +9228,212 @@ fn a_spline_closed_in_v_without_a_seam_gets_one() {
     let v_knots = side.expect("the side's spline");
     assert!(v_knots.iter().take(4).all(|k| *k == 3.0) && v_knots.iter().rev().take(4).all(|k| *k == 11.0), "{v_knots:?}");
     faces_away(&s.brep, 0, |p| [0.0, 0.0, p[2].clamp(1.0, 3.0)]);
+}
+
+/// The reported rounded-square bar, 20 mm long, with a notch from x=10 to x=8. The
+/// outer wall closes in u (v when transposed); its boundary column is (10,`start_y`,z), which
+/// moves along a straight side and so changes no shape.
+/// `inner_y=-7/3` gives the notch edge y=3-16t+16t², z=18-10t, which crosses that
+/// column twice for -1 < `start_y` < 3. `inner_y=3` gives a straight notch edge which misses the column.
+fn notched_spline_bar(inner_y: f64, start_y: f64, reverse_edge: bool, transposed: bool, turned: bool) -> p21::Exchange {
+    let mut w = W::default();
+    // A proper rotation puts the bar along x, without changing face orientation or volume.
+    let place = |p: V| if turned { [p[2], p[0], p[1]] } else { p };
+    let profile = [
+        [10.0, start_y],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [6.0, 10.0],
+        [-6.0, 10.0],
+        [-10.0, 10.0],
+        [-10.0, 6.0],
+        [-10.0, -6.0],
+        [-10.0, -10.0],
+        [-6.0, -10.0],
+        [6.0, -10.0],
+        [10.0, -10.0],
+        [10.0, -6.0],
+        [10.0, start_y],
+    ];
+    const MULT: &str = "3,1,1,1,1,1,1,1,1,1,1,1,3";
+    const KNOTS: &str = "0.,1.,2.,3.,4.,5.,6.,7.,8.,9.,10.,11.,12.";
+    let curve = |w: &mut W, points: &[V], degree: u8, closed: bool| {
+        let points: Vec<u64> = points.iter().map(|p| w.pt(place(*p))).collect();
+        let (mult, knots) = if degree == 2 { (MULT, KNOTS) } else { ("4,4", "0.,1.") };
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,{},.F.,({mult}),({knots}),.UNSPECIFIED.)", list(&points), b(closed)))
+    };
+    let bottom_points = profile.map(|[x, y]| [x, y, 0.0]);
+    let bottom_curve = curve(&mut w, &bottom_points, 2, true);
+    let bottom_vertex = w.vertex(place([10.0, start_y, 0.0]));
+    let bottom = w.add(format!("EDGE_CURVE('',#{bottom_vertex},#{bottom_vertex},#{bottom_curve},.T.)"));
+    let rows: Vec<String> = if transposed {
+        [0.0, 20.0]
+            .into_iter()
+            .map(|z| {
+                let row: Vec<u64> = profile.iter().map(|[x, y]| w.pt(place([*x, *y, z]))).collect();
+                format!("({})", list(&row))
+            })
+            .collect()
+    } else {
+        profile
+            .iter()
+            .map(|[x, y]| {
+                let row = [w.pt(place([*x, *y, 0.0])), w.pt(place([*x, *y, 20.0]))];
+                format!("({})", list(&row))
+            })
+            .collect()
+    };
+    let (degrees, mults, knots) = if transposed {
+        ("1,2", format!("(2,2),({MULT})"), format!("(0.,20.),({KNOTS})"))
+    } else {
+        ("2,1", format!("({MULT}),(2,2)"), format!("({KNOTS}),(0.,20.)"))
+    };
+    let wall_surface = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',{degrees},({}),.UNSPECIFIED.,{},{},.F.,{mults},{knots},.UNSPECIFIED.)",
+        rows.join(","),
+        b(!transposed),
+        b(transposed)
+    ));
+    let corners = [[10.0, -4.0, 20.0], [10.0, 3.0, 18.0], [10.0, 3.0, 8.0], [10.0, 5.0, 20.0]];
+    let cubic = [[10.0, 3.0, 18.0], [10.0, inner_y, 44.0 / 3.0], [10.0, inner_y, 34.0 / 3.0], [10.0, 3.0, 8.0]];
+    let mut vertices = Vec::new();
+    let mut notch_edges = Vec::new();
+    for x in [10.0, 8.0] {
+        let points = corners.map(|p| place([x, p[1], p[2]]));
+        let vs = points.map(|p| w.vertex(p));
+        let ab = w.line_edge((vs[0], points[0]), (vs[1], points[1]), true, 1.0);
+        let mut poles = cubic.map(|p| [x, p[1], p[2]]);
+        if reverse_edge {
+            poles.reverse();
+        }
+        let c = curve(&mut w, &poles, 3, false);
+        let (from, to) = if reverse_edge { (vs[2], vs[1]) } else { (vs[1], vs[2]) };
+        let bc = w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+        let cd = w.line_edge((vs[2], points[2]), (vs[3], points[3]), true, 1.0);
+        vertices.push(vs);
+        notch_edges.push([ab, bc, cd]);
+    }
+    let connectors: Vec<u64> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| w.line_edge((vertices[0][i], place(*p)), (vertices[1][i], place([8.0, p[1], p[2]])), true, 1.0))
+        .collect();
+    let mut top_points = profile.map(|[x, y]| [x, y, 20.0]);
+    top_points[0][1] = 5.0;
+    top_points[13][1] = -4.0;
+    let c = curve(&mut w, &top_points, 2, false);
+    let (from, to) = (vertices[0][3], vertices[0][0]);
+    let top = w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+    let chord = w.line_edge((vertices[1][0], place([8.0, -4.0, 20.0])), (vertices[1][3], place([8.0, 5.0, 20.0])), true, 1.0);
+    let bound = |w: &mut W, edges: &[(u64, bool)], outer| {
+        let uses: Vec<u64> = edges.iter().map(|(e, forward)| w.oe(*e, *forward)).collect();
+        w.bound(&uses, outer, true)
+    };
+    let a = bound(&mut w, &[(bottom, true)], true);
+    let b = bound(&mut w, &[(notch_edges[0][2], false), (notch_edges[0][1], reverse_edge), (notch_edges[0][0], false), (top, false)], false);
+    let wall = w.face(&[a, b], wall_surface, !transposed);
+    let plane = w.plane(place([0.0; 3]), place([0.0, 0.0, 1.0]), place([1.0, 0.0, 0.0]));
+    let a = bound(&mut w, &[(bottom, false)], true);
+    let cap_bottom = w.face(&[a], plane, false);
+    let plane = w.plane(place([0.0, 0.0, 20.0]), place([0.0, 0.0, 1.0]), place([1.0, 0.0, 0.0]));
+    let a = bound(&mut w, &[(top, true), (connectors[0], true), (chord, true), (connectors[3], false)], true);
+    let cap_top = w.face(&[a], plane, true);
+    let mut sides = Vec::new();
+    for i in 0..3 {
+        let surface = if i == 1 {
+            let rows: Vec<String> = cubic
+                .iter()
+                .map(|p| {
+                    let row = [w.pt(place(*p)), w.pt(place([8.0, p[1], p[2]]))];
+                    format!("({})", list(&row))
+                })
+                .collect();
+            w.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(2,2),(0.,1.),(0.,2.),.UNSPECIFIED.)",
+                rows.join(",")
+            ))
+        } else {
+            let normal = if i == 0 { [0.0, 2.0, 7.0] } else { [0.0, -12.0, 2.0] };
+            w.plane(place(corners[i]), place(normal), place([1.0, 0.0, 0.0]))
+        };
+        let forward = i != 1 || !reverse_edge;
+        let a =
+            bound(&mut w, &[(notch_edges[0][i], forward), (connectors[i + 1], true), (notch_edges[1][i], !forward), (connectors[i], false)], true);
+        sides.push(w.face(&[a], surface, true));
+    }
+    let plane = w.plane(place([8.0, 0.0, 0.0]), place([1.0, 0.0, 0.0]), place([0.0, 1.0, 0.0]));
+    let a = bound(&mut w, &[(notch_edges[1][0], true), (notch_edges[1][1], !reverse_edge), (notch_edges[1][2], true), (chord, false)], true);
+    let back = w.face(&[a], plane, true);
+    let shell = closed_shell(&mut w, &[wall, cap_bottom, cap_top, sides[0], sides[1], sides[2], back]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('notched bar',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// Each corner removes 2/3 mm²: the section is 400-8/3. For the bowed notch,
+/// ∮y dz = 1-10∫₀¹(3-16t+16t²)dt+48 = 137/3 mm², extruded 2 mm deep.
+/// Hence V=(400-8/3)*20-(137/3)*2=23566/3 mm³, wherever the wall's boundary column lies.
+///
+/// At y=0 the column meets the notch at the heights 10.5, 15.5 and 132/7: only 0 to 10.5 joins
+/// the two rims without crossing one. From 15.5 to 132/7 it crosses the wall again, between the
+/// notch's straight edge and its bowed one, and cuts the tip there off from the rest of the wall.
+/// The tip lies at the other end of the surface's range, so it is a face of its own: eight faces.
+/// So it is wherever the bowed edge crosses the column twice, for -1 < y < 3; elsewhere the
+/// column meets the notch once and the wall is one face, seven in all.
+#[test]
+fn a_notched_spline_band_joins_neighbouring_seam_crossings_in_every_orientation() {
+    let mut wrong = Vec::new();
+    for (case, start_y, faces, reverse, transpose, turn) in [
+        ("downward edge", 0.0, 8, false, false, false),
+        ("bar along x", 0.0, 8, false, false, true),
+        ("closed in v", 0.0, 8, false, true, false),
+        ("upward edge", 0.0, 8, true, false, false),
+        ("column at -0.9", -0.9, 8, false, false, false),
+        ("column at -0.5", -0.5, 8, false, false, false),
+        ("column at 1", 1.0, 8, false, false, false),
+        ("column at 2.9", 2.9, 8, false, false, false),
+        ("column at 2.9, upward edge", 2.9, 8, true, false, false),
+        ("column at -3", -3.0, 7, false, false, false),
+        ("column at 3.5", 3.5, 7, false, false, false),
+    ] {
+        let r = read_solids_with(&notched_spline_bar(-7.0 / 3.0, start_y, reverse, transpose, turn), &KernelTrims);
+        let [s] = r.solids.as_slice() else {
+            wrong.push(format!("{case}: {} solids, {:?}", r.solids.len(), r.failures));
+            continue;
+        };
+        if !r.failures.is_empty() || s.sheet {
+            wrong.push(format!("{case}: sheet {}, {:?}, {:?}", s.sheet, r.failures, s.notes));
+            continue;
+        }
+        if s.brep.faces.len() != faces {
+            wrong.push(format!("{case}: {} faces", s.brep.faces.len()));
+        }
+        if let Err(e) = solidcore_ops::record_check::validate(&s.brep) {
+            wrong.push(format!("{case}: {e:?}"));
+        }
+        if let Err(e) = solidcore_ops::record_check::agreement(&s.brep) {
+            wrong.push(format!("{case}: {e:?}"));
+        }
+        let (volume, check) = volume_and_check(s);
+        if !((volume - 23566.0 / 3.0).abs() < 1e-6) || !check.is_valid() {
+            wrong.push(format!("{case}: {volume}, {check:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_notched_spline_band_whose_curved_edge_misses_the_seam_keeps_its_volume() {
+    // With all four controls at y=3, B→C is straight: ∮y dz=1-30+48=19 mm².
+    // This neighbour already reads; it removes only 19*2 mm³ from the same bar.
+    let r = read_solids_with(&notched_spline_bar(3.0, 0.0, false, false, false), &KernelTrims);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 1);
+    let s = &r.solids[0];
+    assert!(!s.sheet);
+    assert_eq!(s.brep.faces.len(), 7);
+    let (volume, check) = volume_and_check(s);
+    assert!((volume - ((400.0 - 8.0 / 3.0) * 20.0 - 38.0)).abs() < 1e-6, "{volume}");
+    assert!(check.is_valid(), "{check:?}");
 }
 
 /// A cone as a B-spline surface closed in v whose first u row collapses to its apex, bounded by
@@ -12965,6 +13175,127 @@ fn a_strip_between_two_circles_narrower_than_the_stated_tolerance_is_read_finer(
         assert!((volume - exact).abs() < 1e-6 * exact, "{r2} {flip}: {volume} vs {exact}");
         assert!(s.notes.iter().any(|n| n.ends_with(note)), "{r2} {flip}: {:?}", s.notes);
     }
+}
+
+/// A bar 4 mm wide whose top breaks into a slope over a round: the profile (0, 0), (4, 0), (4, e),
+/// q, (2, 1), (0, 1), its arc from q to (2, 1) of radius `r` about (2, 1 - r), `width` across, the
+/// slope tangent to it at q. It runs 5 mm along z from the plane z = `slant` x to the plane
+/// z = 5 + `slant` x, so the round's ends are cut on a slant. The round's cylinder is written on a frame turned
+/// `turn` rad about its axis from the x axis, in a file stating `uncertainty`. With the solid, its
+/// volume by hand: the cut moves each line along z and keeps its length, so it is the profile's
+/// area (its polygon's and the segment between the arc and its chord) times 5.
+fn bar_with_a_slanted_round(width: f64, r: f64, slant: f64, turn: f64, uncertainty: f64) -> (p21::Exchange, f64) {
+    let (sine, long) = (width / (2.0 * r), 5.0);
+    let sweep = 2.0 * det::asin(sine);
+    let q = [2.0 + r * det::sin(sweep), 1.0 - r + r * det::cos(sweep)];
+    let e = q[1] - (4.0 - q[0]) * det::tan(sweep);
+    let profile = [[0.0, 0.0], [4.0, 0.0], [4.0, e], q, [2.0, 1.0], [0.0, 1.0]];
+    let next = |i: usize| (i + 1) % profile.len();
+    let polygon: f64 = (0..6).map(|i| 0.5 * (profile[i][0] * profile[next(i)][1] - profile[next(i)][0] * profile[i][1])).sum();
+    let volume = (polygon + 0.5 * r * r * (sweep - det::sin(sweep))) * long;
+
+    let at = |i: usize, z: f64| [profile[i][0], profile[i][1], slant * profile[i][0] + z];
+    let mut w = W::default();
+    let vertices = [0.0, long].map(|z| (0..6).map(|i| w.vertex(at(i, z))).collect::<Vec<_>>());
+    let ends = [0, 1].map(|t| {
+        let z = long * t as f64;
+        (0..6)
+            .map(|i| {
+                let (a, b) = (vertices[t][i], vertices[t][next(i)]);
+                if i != 3 {
+                    return w.line_edge((a, at(i, z)), (b, at(next(i), z)), true, 1.0);
+                }
+                let frame = w.axis([2.0, 1.0 - r, 2.0 * slant + z], [-slant, 0.0, 1.0], [1.0, 0.0, slant]);
+                let ellipse = w.add(format!("ELLIPSE('',#{frame},{},{})", real(r * (1.0 + slant * slant).sqrt()), real(r)));
+                w.add(format!("EDGE_CURVE('',#{a},#{b},#{ellipse},.T.)"))
+            })
+            .collect::<Vec<_>>()
+    });
+    let along: Vec<u64> = (0..6).map(|i| w.line_edge((vertices[0][i], at(i, 0.0)), (vertices[1][i], at(i, long)), true, 1.0)).collect();
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut faces = Vec::new();
+    for i in 0..6 {
+        let (p, n) = (profile[i], profile[next(i)]);
+        let surface = if i == 3 {
+            let axis = w.axis([2.0, 1.0 - r, 0.0], [0.0, 0.0, 1.0], [det::cos(turn), det::sin(turn), 0.0]);
+            w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)))
+        } else {
+            w.plane([p[0], p[1], 0.0], [n[1] - p[1], p[0] - n[0], 0.0], [0.0, 0.0, 1.0])
+        };
+        faces.push(face(&mut w, &[(ends[0][i], true), (along[next(i)], true), (ends[1][i], false), (along[i], false)], surface));
+    }
+    let bottom = w.plane([0.0; 3], [slant, 0.0, -1.0], [1.0, 0.0, slant]);
+    faces.push(face(&mut w, &ends[0].iter().rev().map(|&e| (e, false)).collect::<Vec<_>>(), bottom));
+    let top = w.plane([0.0, 0.0, long], [-slant, 0.0, 1.0], [1.0, 0.0, slant]);
+    faces.push(face(&mut w, &ends[1].iter().map(|&e| (e, true)).collect::<Vec<_>>(), top));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('bar',#{shell})"));
+    (w.file_with_uncertainty(&[solid], uncertainty), volume)
+}
+
+/// #40245: a round 0.01047 mm wide whose ends, cut on a slant, are 0.0844 mm long, in a file stating
+/// 0.0334 mm. The round starts 2 degrees before its frame's quarter line and ends on it, both within
+/// the stated tolerance of it: its form was the quarter past the line, where the round has no
+/// area, and the bar came in as open surfaces. On a frame turned away from the line it came in
+/// closed, but at the stated tolerance its two sides are one edge to the kernel's check. It is a
+/// strip narrower than twice the stated tolerance, so it is read at a quarter of its width,
+/// 0.01047 / 4 = 2.618e-3 mm: one closed solid of 8 faces that checks cleanly, of the volume worked
+/// out by hand. So is every other bar here, of rounds of 0.005 to 0.2 mm on both sides of what the
+/// file states: with the quarter line at the round's end, a fifth of its width in from its start
+/// (there it lost that fifth, and the check found its edges off it) and far from it. One twice as
+/// wide as what the file states is read as stated, without a word.
+#[test]
+fn a_narrow_round_cut_off_on_a_slant_is_kept_at_a_coarse_stated_tolerance() {
+    let degree = PI / 180.0;
+    for (width, r) in [(0.005, 0.3), (0.0105, 0.3), (0.05, 0.3), (0.2, 1.0)] {
+        // The round runs over this angle up to the y axis.
+        let sweep = 2.0 * det::asin(0.5 * width / r);
+        for slant in [0.5, 8.0] {
+            for turn in [0.0, 0.5 * PI - 0.8 * sweep, 37.0 * degree] {
+                for uncertainty in [0.0334, 0.1] {
+                    let what = format!("{width} wide, slant {slant}, turned {turn}, stating {uncertainty}");
+                    let (file, volume) = bar_with_a_slanted_round(width, r, slant, turn, uncertainty);
+                    let s = one_solid_with(&file, &KernelTrims);
+                    assert!(!s.sheet, "{what}: {:?}", s.notes);
+                    assert_eq!(counts(&s.brep), [2, 1, 8, 18, 12], "{what}: {:?}", s.notes);
+                    let (measured, check) = volume_and_check(&s);
+                    assert!((measured - volume).abs() < 1e-7 * volume, "{what}: {measured}, {volume} expected");
+                    assert!(check.is_valid(), "{what}: {check}");
+                    assert_eq!(s.notes.is_empty(), width >= 2.0 * uncertainty, "{what}: {:?}", s.notes);
+                }
+            }
+        }
+    }
+    // The issue's own bar: a slope of 2 degrees, the round's chord 0.6 sin(1 degree).
+    let (file, volume) = bar_with_a_slanted_round(0.6 * det::sin(degree), 0.3, 8.0, 0.0, 0.0334);
+    assert!((volume - 19.652618).abs() < 5e-7, "{volume}");
+    let s = one_solid_with(&file, &KernelTrims);
+    assert!((volume_of(&s) - volume).abs() < 1e-7 * volume, "{:?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.ends_with("faces as narrow as 1.047e-2 mm: read at 2.618e-3 mm")), "{:?}", s.notes);
+}
+
+/// Two rulings close together are a strip only where the face lies between them. The round side
+/// of a disc 1 mm thick with a wedge of 0.001 rad cut out of it goes the long way round between
+/// two rulings 0.01 mm apart (10 mm from the axis): the rim between them runs 20 mm away from
+/// both. The two radii of its flat faces, carried on past the axis, pass near its middle, but it
+/// is not between its own ends along them. The narrow round's sides are a strip, as wide as its
+/// chord whatever the slant of its ends.
+#[test]
+fn two_rulings_are_a_strip_only_where_the_edge_between_them_runs_across_it() {
+    for slant in [0.5, 8.0] {
+        let s = one_solid_with(&bar_with_a_slanted_round(0.0105, 0.3, slant, 0.0, 1e-3).0, &KernelTrims);
+        let strip = narrowest_ruled_strip(&s.brep);
+        assert!((strip - 0.0105).abs() < 1e-12, "{slant}: {strip}");
+        assert!(shortest_edge(&s.brep) > 0.0105 * 1.1, "{slant}");
+    }
+    let s = one_solid(&sector(10.0, 1.0, 2.0 * PI - 1e-3, 0.0));
+    let strip = narrowest_ruled_strip(&s.brep);
+    assert!(strip >= 1.0, "{strip}");
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
 }
 
 /// A plate `t` thick whose outline is two circles of radius `r` whose centres lie `d` apart,

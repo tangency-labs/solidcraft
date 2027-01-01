@@ -1,1 +1,0 @@
-| assets/locales/pending/serbian-settings-help-and-tools.json | sarmasen | Original Serbian (ekavian, Cyrillic) translation of 2,045 preference, help, diagnostic and tool messages, written with Claude from the meaning of each English string and the existing Serbian catalog's terms; no commercial CAD text used | MIT OR Apache-2.0 |

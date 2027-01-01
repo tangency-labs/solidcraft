@@ -25,7 +25,7 @@ use crate::schema::browser::{
     DocumentCertifyGeometryParams, DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis,
     FrameFaceParam, HiddenByFolder, HiddenNote, Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult,
     OpacityState, PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone,
-    RepairFace, RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ToggledNotes, ViewApplyParams,
+    RepairFace, RepairHole, RepairLoose, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ToggledNotes, ViewApplyParams,
     ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed,
     ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
 };
@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REPAIR_CONTRACT)
         .output(output_schema_for::<RepairResult>)
         .params(
-            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
+            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; a loose sheet of faces that encloses no volume with its patches is left out and named; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch, loose_faces left out with a point and the nearest gap, maybe_voids: the faces of closed shells inside the part kept as solids because it could not be told whether they are voids, solids_made_voids: the faces of solids inside the part that were made voids), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
         ),
     CommandSpec::new("sketch.redefine", "Redefine Sketch Plane", crate::checked!("sketch.redefine", redefine_sketch))
         .icon("plane")
@@ -3249,6 +3249,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
             left.push(format!("the equation curve of {}", f.name));
         }
     }
+    left.extend(parameters_read_in_the_unit(&was, &s.doc));
     s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
@@ -3261,6 +3262,52 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     // A component that has chosen no standard takes the other one's rules with the units.
     let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
     reply(kept, left, needs_attention)
+}
+
+/// The parameters whose own formula reads a plain number in the design's unit, so that their value is
+/// another in `now` than it was in `was`, each with what uses it: `(w + 1) / 1 mm`, a number, or an area
+/// (a length has a unit of its own to be read in). One that nothing uses is left out.
+fn parameters_read_in_the_unit(was: &solidcraft_doc::Document, now: &solidcraft_doc::Document) -> Vec<String> {
+    use solidcraft_doc::{ParamUser, expr};
+    let scale = |doc: &solidcraft_doc::Document| expr::unit_info(expr::length_unit_or_mm(&doc.units)).map_or(1.0, |(_, scale)| scale);
+    let values = now.param_values().0;
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let differs = |def: &expr::ParamDef| {
+        let read = |doc: &solidcraft_doc::Document| expr::eval_def(def, &look, scale(doc)).ok().map(|value| value.v);
+        matches!((read(was), read(now)), (Some(a), Some(b)) if (a - b).abs() > 1e-9 * a.abs().max(1.0))
+    };
+    let mut out = Vec::new();
+    for p in &now.params {
+        if !differs(&expr::ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }) {
+            continue;
+        }
+        // What reads it, through other parameters too.
+        let (mut names, mut users): (Vec<String>, Vec<String>) = (vec![p.name.clone()], Vec::new());
+        let mut next = 0;
+        while let Some(name) = names.get(next).cloned() {
+            next += 1;
+            // A feature's own input (`d1`) is a parameter to `param_readers`: the feature is what it is for.
+            for f in now.features.iter().filter(|f| f.param_names.contains(&name)) {
+                if !users.contains(&f.name) {
+                    users.push(f.name.clone());
+                }
+            }
+            for user in now.param_readers(&name) {
+                let (list, user) = match user {
+                    ParamUser::Parameter { name } => (&mut names, name),
+                    ParamUser::Feature { name, .. } | ParamUser::Dimension { name, .. } => (&mut users, name),
+                    other => (&mut users, other.describe()),
+                };
+                if !list.contains(&user) {
+                    list.push(user);
+                }
+            }
+        }
+        if !users.is_empty() {
+            out.push(format!("`{}` of the parameter {} (used by {})", p.expr, p.name, users.join(", ")));
+        }
+    }
+    out
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3852,6 +3899,13 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             })
             .collect(),
+        loose_faces: report
+            .loose_faces
+            .iter()
+            .map(|l| RepairLoose { faces: l.faces.clone(), at: [l.at.x, l.at.y, l.at.z], nearest_gap: l.nearest_gap })
+            .collect(),
+        maybe_voids: report.maybe_voids.clone(),
+        solids_made_voids: report.solids_made_voids.clone(),
         faces: report.faces,
         largest_edge_tolerance: report.largest_edge_tolerance,
         closed: report.closed,
@@ -5815,6 +5869,78 @@ mod tests {
         assert!(s.model.state().body("KB").is_some_and(|b| !b.body.is_surface()), "the body both placements show is closed");
         let err = s.execute("body.repair", &json!({"body": "KB (K:9)"})).unwrap_err().to_string();
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #39294: a box whose lid floats 0.5 mm over it, more than the gap. Patch Holes closes the box,
+    /// leaves the loose lid out and names it, instead of a second lid under it (2400 mm²). By hand:
+    /// 20 x 20 x 10 mm³ and 2 (400 + 200 + 200) mm². One undo brings the lid back, and a redo, or a
+    /// design opened again, gives the repaired box with what was said of it.
+    #[test]
+    fn repair_part_leaves_a_loose_lid_out_and_names_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "P"}));
+        run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[10, 10, 10]]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 0, 0.5]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["P", "Body1"], "tolerance": 0.001, "allow_open": true}));
+        let measured = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["P"]}))["bodies"][0].clone();
+            (m["volume_mm3"].as_f64().unwrap_or(0.0), m["area_mm2"].as_f64().unwrap())
+        };
+        let part = |s: &Session| s.model.state().body("P").unwrap().body.clone();
+        let faces = |b: &solidcraft_kernel::Body| b.face_count();
+        let before = serde_json::to_string(&*s.doc).unwrap();
+        assert_eq!(faces(&part(&s)), 6);
+
+        let reply = run(&mut s, "body.repair", json!({"body": "P", "patch_holes": true}));
+        let done = &reply["repair"];
+        let [loose] = done["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        let lid = loose["faces"][0].as_u64().unwrap();
+        assert!(loose["faces"].as_array().unwrap().len() == 1 && lid < 6, "{loose}");
+        let near = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-6;
+        assert!(near(&loose["at"][0], 10.0) && near(&loose["at"][1], 10.0) && near(&loose["at"][2], 10.5), "{loose}");
+        assert!(near(&loose["nearest_gap"], 0.5), "{loose}");
+        let said = "1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm.";
+        assert_eq!(reply["warning"], said);
+        assert_eq!((&done["closed"], &done["modelling"], &done["faces"]), (&json!(true), &json!(true), &json!([6, 6])));
+        assert_eq!(done["holes"].as_array().unwrap().len(), 1, "the box's own: {done}");
+        let is_the_box = |s: &mut Session| {
+            let (volume, area) = measured(s);
+            assert!((volume - 4000.0).abs() < 1e-6 && (area - 1600.0).abs() < 1e-6, "{volume} mm³, {area} mm²");
+            let b = part(s);
+            assert_eq!((faces(&b), b.shell_count(), b.is_surface()), (6, 1, false));
+        };
+        is_the_box(&mut s);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+        let back = part(&s);
+        assert!(faces(&back) == 6 && back.is_surface() && (back.exact_bounds().unwrap().max.z - 10.5).abs() < 1e-6, "the lid is there again");
+        run(&mut s, "edit.redo", json!({}));
+        is_the_box(&mut s);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lid.scraft").to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path}));
+        is_the_box(&mut again);
+        let feature = reply["feature"].as_u64().unwrap();
+        assert_eq!(again.model.result(feature).unwrap().warning.as_deref(), Some(said));
+
+        // The same part from a STEP file is repaired the same.
+        run(&mut s, "edit.undo", json!({}));
+        let step = dir.path().join("lid.step").to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": step}));
+        let mut imported = Session::default();
+        run(&mut imported, "file.insert_step", json!({"path": step}));
+        let name = imported.model.state().bodies[0].name.clone();
+        let reply = run(&mut imported, "body.repair", json!({"body": name, "patch_holes": true}));
+        let [loose] = reply["repair"]["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        assert!(near(&loose["nearest_gap"], 0.5) && near(&loose["at"][2], 10.5), "{loose}");
+        assert_eq!(reply["warning"], said);
+        let m = run(&mut imported, "inspect.measure", json!({"bodies": [name]}))["bodies"][0].clone();
+        assert!((m["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1e-6 && (m["area_mm2"].as_f64().unwrap() - 1600.0).abs() < 1e-6, "{m}");
     }
 
     #[cfg(feature = "solidcore")]
@@ -9298,6 +9424,40 @@ mod tests {
         let r = run(&mut s, "document.units", json!({"units": "cm"}));
         let warning = r["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
+    }
+
+    /// A parameter that is a number or an area, and adds a plain number to a length, follows the design's unit: it
+    /// changes what uses it, and the reply names both. A length has its own unit and keeps its value. One that
+    /// nothing uses, or whose numbers have units, is not named.
+    #[test]
+    fn a_change_of_units_names_the_parameters_that_read_a_plain_number_in_it() {
+        let length = |s: &mut Session| {
+            let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+            bbox["max"][0].as_f64().unwrap() - bbox["min"][0].as_f64().unwrap()
+        };
+        for (expression, unit, by, mm, inch) in [
+            ("(w + 1) / 1 mm", "", "q * 1 mm", 6.0, 30.4),
+            ("max(w, 1) / 1 mm", "", "q * 1 mm", 5.0, 25.4),
+            ("w * (w + 1)", "mm²", "q / 1 mm", 30.0, 152.0),
+            ("w + 1", "mm", "q", 6.0, 6.0),
+            ("(w + 1 mm) / 1 mm", "", "q * 1 mm", 6.0, 6.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
+            for name in ["p", "unused"] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": unit}));
+            }
+            // The box uses it through another parameter.
+            run(&mut s, "parameters.add", json!({"name": "q", "expression": "p", "unit": unit}));
+            run(&mut s, "solid.box", json!({"length": by, "width": "5 mm", "height": "5 mm", "name": "Box"}));
+            assert!((length(&mut s) - mm).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let r = run(&mut s, "document.units", json!({"units": "in"}));
+            assert!((length(&mut s) - inch).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            let named = format!("`{expression}` of the parameter p (used by Box)");
+            assert_eq!(warning.contains(&named), mm != inch, "{expression}: {r}");
+            assert!(!warning.contains("unused") && warning.is_empty() == (mm == inch), "{expression}: {r}");
+        }
     }
 
     /// #43637: an equation curve whose plain numbers are lengths follows the design's unit, and the reply names its

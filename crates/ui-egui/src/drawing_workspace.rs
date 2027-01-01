@@ -5431,6 +5431,30 @@ mod tests {
         assert!(matches!(own(&h), Some(SecondUnit::Unit(unit)) if unit.unit == "cm"));
     }
 
+    /// Under Plus and Minus the panel says where both limits are, signed as the drawing prints them,
+    /// so a limit above the size in Minus is seen for what it is before OK (#46009).
+    #[test]
+    fn the_dimension_panel_says_where_the_limits_of_a_deviation_are() {
+        use serde_json::json;
+        for (minus, lower) in [(0.2, "\u{2212}0.2"), (-0.03, "+0.03"), (0.0, "0")] {
+            let mut h = Harness::new();
+            toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.5, "minus": minus}));
+            let line = format!("The limits are +0.5 and {lower} from the size.");
+            assert!(h.widget(&line).is_some(), "{line}");
+        }
+        // Typed, and rounded to the decimals a drawing prints at most.
+        for (typed, lower) in [("1/3", "\u{2212}0.333333"), ("-0.0000004", "0")] {
+            let mut h = Harness::new();
+            toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.5, "minus": 0.2}));
+            h.step(&json!({"widget": "0.2", "near": "Minus"})).unwrap();
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": typed})).unwrap();
+            h.frames(2);
+            let line = format!("The limits are +0.5 and {lower} from the size.");
+            assert!(h.widget(&line).is_some(), "{typed}: {line}");
+        }
+    }
+
     /// The dimension panel shows and takes a tolerance in the drawing's units: 0.01 typed in an
     /// inch drawing is kept as 0.254 mm, and the field left alone keeps its value.
     #[test]

@@ -1433,13 +1433,14 @@ pub fn value_cell_with_tooltip(ui: &mut Ui, text: &str, key: &str, error: bool, 
 /// A value cell that puts its text on the clipboard when clicked (the Properties card's values,
 /// #12218), in the monospaced cell font when `mono`. Its tooltip is `hint`, with the whole value
 /// only if the cell clips it; `name` is what it reads as, the value with what it is ("Mass:
-/// 12.500 g"). True on the click that copied.
+/// 12.500 g"). True on the click that copied. A press that moves stays with the cell and copies
+/// nothing: it does not drag the window either (#45709).
 pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> bool {
     let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, CellTooltip::Hint(hint));
     let response = if ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
         response.interact(egui::Sense::click())
     } else {
-        response
+        response.interact(egui::Sense::click_and_drag())
     };
     // A copy control rather than a label: it reads as a button, and keyboard focus shows a ring
     // (Enter or Space copies, as a click does).
