@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.sketch_fillet_edit": "Edit Fillet",
+    "ui.fillet_lead_in": "Lead-in",
+    "ui.fillet_lead_in_tip": "How far before the fillet proper its curvature starts to build up. 1 is the usual length. Less needs less room beside the corner (0.5 starts the fillet 1.46 times as far out as a circular one, instead of 1.91), more is softer. From 0.2 to 3.\nThe fillet stays curvature continuous and still touches the circular fillet of its radius in the middle."
+  },
+  "ar": {
+    "cmd.sketch_fillet_edit": "تعديل التقويس",
+    "ui.fillet_lead_in": "التدرّج",
+    "ui.fillet_lead_in_tip": "إلى أي مدى قبل التقويس نفسه يبدأ انحناؤه بالازدياد. 1 هو الطول المعتاد. القيمة الأقل تحتاج إلى مساحة أقل بجانب الزاوية (عند 0.5 يبدأ التقويس أبعد بمقدار 1.46 مرة من التقويس الدائري بدلًا من 1.91)، والأكثر أنعم. من 0.2 إلى 3.\nيبقى التقويس متصل الانحناء، ويظل يلامس في وسطه التقويس الدائري بنصف قطره."
+  },
+  "de": {
+    "cmd.sketch_fillet_edit": "Verrundung bearbeiten",
+    "ui.fillet_lead_in": "Einlauf",
+    "ui.fillet_lead_in_tip": "Wie weit vor der eigentlichen Verrundung sich ihre Krümmung aufzubauen beginnt. 1 ist die übliche Länge. Weniger braucht weniger Platz neben der Ecke (bei 0.5 beginnt die Verrundung 1,46-mal so weit außen wie eine kreisförmige statt 1,91-mal), mehr ist weicher. Von 0.2 bis 3.\nDie Verrundung bleibt krümmungsstetig und berührt in der Mitte weiterhin die kreisförmige mit ihrem Radius."
+  },
+  "he": {
+    "cmd.sketch_fillet_edit": "עריכת עיגול",
+    "ui.fillet_lead_in": "כניסה הדרגתית",
+    "ui.fillet_lead_in_tip": "כמה לפני העיגול עצמו העקמומיות שלו מתחילה להיבנות. 1 הוא האורך הרגיל. פחות דורש פחות מקום ליד הפינה (ב-0.5 העיגול מתחיל רחוק פי 1.46 מעיגול מעגלי, במקום פי 1.91), ויותר הוא רך יותר. מ-0.2 עד 3.\nהעיגול נשאר רציף עקמומיות, ועדיין נוגע באמצע בעיגול המעגלי ברדיוס שלו."
+  },
+  "ja": {
+    "cmd.sketch_fillet_edit": "フィレットを編集",
+    "ui.fillet_lead_in": "リードイン",
+    "ui.fillet_lead_in_tip": "フィレット本体のどれだけ手前から曲率が高まり始めるか。1 が通常の長さです。小さくすると角のそばに必要な余地が減り (0.5 では円形フィレットの 1.91 倍ではなく 1.46 倍の位置から始まります)、大きくするとより柔らかくなります。0.2 から 3 まで。\nフィレットは曲率連続のままで、中央で同じ半径の円形フィレットに接します。"
+  },
+  "ko": {
+    "cmd.sketch_fillet_edit": "필렛 편집",
+    "ui.fillet_lead_in": "리드인",
+    "ui.fillet_lead_in_tip": "필렛 본체보다 얼마나 앞에서 곡률이 커지기 시작하는지입니다. 1이 보통 길이입니다. 작게 하면 모서리 옆에 필요한 공간이 줄고(0.5이면 원형 필렛의 1.91배가 아니라 1.46배 떨어진 곳에서 시작), 크게 하면 더 부드럽습니다. 0.2에서 3까지.\n필렛은 곡률 연속을 유지하며 가운데에서 같은 반지름의 원형 필렛에 접합니다."
+  },
+  "vi": {
+    "cmd.sketch_fillet_edit": "Chỉnh sửa bo tròn",
+    "ui.fillet_lead_in": "Dẫn vào",
+    "ui.fillet_lead_in_tip": "Độ cong bắt đầu tăng từ cách bo tròn chính bao xa. 1 là độ dài thông thường. Nhỏ hơn cần ít chỗ hơn cạnh góc (0.5 bắt đầu bo tròn xa gấp 1.46 lần bo dạng cung tròn, thay vì 1.91), lớn hơn thì mềm hơn. Từ 0.2 đến 3.\nBo tròn vẫn liên tục độ cong và vẫn chạm bo dạng cung tròn cùng bán kính ở giữa."
+  },
+  "zh": {
+    "cmd.sketch_fillet_edit": "编辑圆角",
+    "ui.fillet_lead_in": "渐入",
+    "ui.fillet_lead_in_tip": "曲率在圆角主体之前多远开始上升。1 为通常长度。数值越小，角旁所需空间越少（0.5 时圆角起点是圆形圆角的 1.46 倍远，而不是 1.91 倍）；越大则越柔和。范围 0.2 到 3。\n圆角仍保持曲率连续，并在中部与相同半径的圆形圆角相切。"
+  }
+}
