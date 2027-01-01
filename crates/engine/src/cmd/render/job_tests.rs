@@ -839,6 +839,53 @@ fn saved_cpu_output_runs_exports_and_regrades_its_exact_retained_native_master()
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
+fn image_style_batch_exports_two_sizes_and_camera_changes_invalidate_reuse() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"A","set":{"width":16,"height":16,"job":{"method":"cpu_raytrace",
+        "options":{"output":{"linear_exr":true,"finishing":{"rgb_gain":[1.25,1.0,0.8]}}}}},"style":{"action":"save","name":"Warm"}}),
+    )
+    .unwrap();
+    let row = |width| json!({"shot":"A","style":"Warm","width":width,"height":16,"transparent_background":true});
+    let queued = s.execute("render.batch", &json!({"style_outputs":[row(16),row(32)]})).unwrap();
+    assert_eq!(queued["queued"], 2);
+    for width in [16, 32] {
+        let job = s.render_queue_state().job.unwrap();
+        let handle = s.render_job_handle(job).unwrap();
+        let status = handle.wait_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed);
+        assert_eq!(status.request.width, width);
+        assert!(status.request.transparent_background);
+        let label = s.render_queue_state().shot.unwrap();
+        assert!(label.contains("Warm"));
+        let path = std::env::temp_dir().join(format!("solidcraft-{}-{label}.png", job.session));
+        s.execute("render.export", &json!({"job":job,"path":path})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let frame = handle.frame().unwrap().unwrap();
+        assert_eq!(bytes, frame.png());
+        assert_eq!(&bytes[16..20], &width.to_be_bytes());
+        assert!(frame.linear_exr().is_some());
+        s.execute("render.status", &json!({"job":job})).unwrap();
+        if width == 32 {
+            let input = json!({"job":job,"style":"Warm","presentation":{"transparent_background":true}});
+            let derivative = s.execute("render.result.regrade", &input).unwrap();
+            let id: JobId = serde_json::from_value(derivative["job"].clone()).unwrap();
+            let result = s.render_job_handle(id).unwrap();
+            result.wait_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(result.frame().unwrap().unwrap().linear_exr(), frame.linear_exr());
+            let mut camera = status.request.camera;
+            camera.yaw += 0.1;
+            s.execute("render.camera.set", &json!({"camera":camera})).unwrap();
+            assert!(s.execute("render.result.regrade", &input).unwrap_err().to_string().contains("camera changed"));
+        }
+    }
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
 fn cpu_output_envelope_refuses_before_hdr_read_or_scene_capture() {
     let mut s = Session::default();
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();

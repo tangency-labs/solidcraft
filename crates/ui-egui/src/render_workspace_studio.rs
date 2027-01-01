@@ -368,6 +368,15 @@ pub(super) fn regrade_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     retain_controls(app, ui);
 }
 pub(super) fn regrade_action(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let status = if !master_matches_view(app) {
+        "render.style_fresh"
+    } else if app.render_workspace.view.studio.denoise {
+        "render.style_pass"
+    } else {
+        "render.style_reuse"
+    };
+    super::effects::note(app, ui, status);
+    super::effects::note(app, ui, "render.style_alpha");
     let regrade = ui_kit::button(
         ui,
         tr!(app, "render.regrade_action"),
@@ -511,6 +520,16 @@ pub(super) fn format_choices(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Res
         }
     })
     .response
+}
+
+pub(super) fn master_matches_view(app: &SolveApp) -> bool {
+    let view = &app.render_workspace.view;
+    view.completed.and_then(|job| app.session.render_job_handle(job).ok()).and_then(|handle| handle.status().ok()).is_some_and(|status| {
+        status.linear_master.is_some()
+            && status.request.camera == app.cam
+            && status.request.width == view.draft.width
+            && status.request.height == view.draft.height
+    })
 }
 
 pub(super) fn linear_export_available(app: &SolveApp) -> bool {

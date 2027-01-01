@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_render::job::finishing::Finishing;
 use solidcraft_render::{BackendId, RenderFormat, RenderLimits, RenderMode};
 use solidcraft_viewport::{Camera, UpAxis, ViewFrame};
 
@@ -282,6 +283,10 @@ impl RenderSetup {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedSettings")]
 pub struct RenderSettings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub styles: BTreeMap<String, ImageStyle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub style_links: BTreeMap<String, String>,
     pub setups: BTreeMap<String, RenderSetup>,
     #[serde(skip_serializing_if = "crate::render_resources::HdrResources::is_empty")]
     pub resources: crate::render_resources::HdrResources,
@@ -292,6 +297,8 @@ pub struct RenderSettings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct UncheckedSettings {
+    styles: BTreeMap<String, ImageStyle>,
+    style_links: BTreeMap<String, String>,
     setups: BTreeMap<String, RenderSetup>,
     resources: crate::render_resources::HdrResources,
     texture_resources: crate::render_texture_resources::TextureResources,
@@ -300,15 +307,81 @@ struct UncheckedSettings {
 impl TryFrom<UncheckedSettings> for RenderSettings {
     type Error = DocError;
     fn try_from(value: UncheckedSettings) -> Result<Self> {
-        let settings = Self { setups: value.setups, resources: value.resources, texture_resources: value.texture_resources };
+        let settings = Self {
+            styles: value.styles,
+            style_links: value.style_links,
+            setups: value.setups,
+            resources: value.resources,
+            texture_resources: value.texture_resources,
+        };
         settings.validate()?;
         Ok(settings)
     }
 }
 
+/// Only creative adjustments travel between shots. A reference width means
+/// the saved radius is a fraction of that width, rounded once at output.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageStyle {
+    pub finishing: Finishing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_width: Option<u32>,
+}
+
+impl ImageStyle {
+    pub fn at_width(&self, width: u32) -> Result<Finishing> {
+        let mut finish = self.finishing;
+        finish.validate().map_err(|e| DocError::Invalid(e.to_string()))?;
+        if let Some(base) = self.reference_width {
+            if base == 0 || base > 16384 {
+                return Err(DocError::Invalid("invalid style reference width".into()));
+            }
+            if let Some(bloom) = &mut finish.bloom {
+                let base = u64::from(base);
+                let radius = (u64::from(bloom.radius) * u64::from(width) + base / 2) / base;
+                if radius > 64 {
+                    return Err(DocError::Invalid("relative bloom exceeds 64 pixels at this size".into()));
+                }
+                bloom.radius = radius.max(1) as u32;
+            }
+        }
+        Ok(finish)
+    }
+}
+
+impl RenderSetup {
+    pub fn finishing(&self) -> Option<Finishing> {
+        match &self.job {
+            Some(RenderJob::GpuPath { options, .. }) => Some(options.finishing),
+            Some(RenderJob::CpuRaytrace { options, .. }) => Some(options.output.as_ref().map_or_else(Finishing::default, |output| output.finishing)),
+            _ => None,
+        }
+    }
+
+    pub fn apply_style(&mut self, style: ImageStyle) -> Result<()> {
+        let finish = style.at_width(self.width)?;
+        match &mut self.job {
+            Some(RenderJob::GpuPath { options, transparent_background }) => {
+                if *transparent_background && finish.photographic.active() {
+                    return Err(DocError::Invalid("photographic effects require opaque output".into()));
+                }
+                options.finishing = finish;
+            }
+            Some(RenderJob::CpuRaytrace { options, .. }) => options.output.get_or_insert_with(Default::default).finishing = finish,
+            _ => return Err(DocError::Invalid("image styles require a CPU ray tracing or GPU path shot".into())),
+        }
+        self.validate()
+    }
+}
+
 impl RenderSettings {
     pub fn is_empty(&self) -> bool {
-        self.setups.is_empty() && self.resources.is_empty() && self.texture_resources.is_empty()
+        self.styles.is_empty()
+            && self.style_links.is_empty()
+            && self.setups.is_empty()
+            && self.resources.is_empty()
+            && self.texture_resources.is_empty()
     }
 
     pub fn validate_name(name: &str) -> Result<()> {
@@ -319,6 +392,20 @@ impl RenderSettings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.styles.len() > MAX_RENDER_SETUPS {
+            return Err(DocError::Invalid("too many image styles (maximum 32)".into()));
+        }
+        for (name, style) in &self.styles {
+            Self::validate_name(name)?;
+            style.at_width(style.reference_width.unwrap_or(1))?;
+        }
+        for (name, link) in &self.style_links {
+            let setup = self.setups.get(name).ok_or_else(|| DocError::Invalid("unknown linked shot".into()))?;
+            let style = self.styles.get(link).ok_or_else(|| DocError::Invalid("unknown linked style".into()))?;
+            if setup.finishing() != Some(style.at_width(setup.width)?) {
+                return Err(DocError::Invalid("linked shot and style disagree".into()));
+            }
+        }
         if self.setups.len() > MAX_RENDER_SETUPS {
             return Err(DocError::Invalid("too many render setups (maximum 32)".into()));
         }

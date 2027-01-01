@@ -1746,6 +1746,105 @@ fn output_effects_retains_ordered_looks_and_photographic_intent_across_save_and_
 }
 
 #[test]
+fn shot_adjustments_copy_replace_and_reset_only_finishing_with_one_undo_each() {
+    use solidcraft_engine::doc::render_settings::RenderJob;
+    use solidcraft_engine::render::job::ToneMap;
+
+    let mut h = fixture();
+    let finishing = json!({
+        "looks":[{"kind":"warm","strength":0.6},{"kind":"faded","enabled":false}],
+        "photographic":{"grain":0.03,"seed":42},
+        "rgb_gain":[1.2,0.9,0.8],"contrast":1.2,"saturation":0.6,"vignette":0.2,
+        "bloom":{"strength":0.25,"threshold":2.5,"radius":12}
+    });
+    let job = json!({"method":"cpu_raytrace","options":{"output":{"finishing":finishing}}});
+    h.app.run("render.settings.set", json!({"name":"Warm","set":{"width":128,"height":96,"job":job}})).unwrap();
+    let source = h.app.session.doc.render.setups["Warm"].clone();
+    let Some(RenderJob::CpuRaytrace { options, .. }) = &source.job else { panic!("CPU source") };
+    let warm = options.output.as_ref().unwrap().finishing;
+
+    super::super::select_image_method(&mut h.app, ImageMethod::GpuRaytrace);
+    let view = &mut h.app.render_workspace.view;
+    view.name = "Catalog".into();
+    view.draft.exposure_ev = 1.5;
+    view.draft.background = [10, 20, 30];
+    view.studio.backdrop_enabled = true;
+    view.studio.lighting_enabled = true;
+    view.studio.tone_map = ToneMap::AcesFitted;
+    view.studio.linear_exr = true;
+    view.studio.finishing.saturation = 0.0;
+    setups::save(&mut h.app).unwrap();
+    let saved = h.app.session.doc.render.setups["Catalog"].clone();
+    h.app.cancel_view_animation();
+    h.app.cam.yaw += 0.4;
+    let camera = h.app.cam;
+    let undo = h.app.session.undo.len();
+    h.app.start("render.effects.describe");
+    h.frames(24);
+    for (action, finish, edits) in [("copy-Warm", warm, 1), ("copy-Warm", warm, 1), ("reset", Default::default(), 2)] {
+        h.step(&json!({"click":{"handle":"render:adjustments"}})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:list:adjustments-copy-Catalog").is_none());
+        h.step(&json!({"click":{"handle":format!("dialog:list:adjustments-{action}")}})).unwrap();
+        h.frames(3);
+        let mut expected = saved.clone();
+        let Some(RenderJob::GpuPath { options, .. }) = &mut expected.job else { panic!("GPU target") };
+        options.finishing = finish;
+        assert_eq!(h.app.session.doc.render.setups["Catalog"], expected);
+        assert_eq!(h.app.session.doc.render.setups["Warm"], source);
+        assert_eq!(h.app.render_workspace.view.studio.finishing, finish);
+        assert_eq!(h.app.session.undo.len(), undo + edits);
+        assert_eq!(h.app.cam, camera);
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert_eq!(h.app.render_workspace.view.studio.finishing, warm);
+    let reopened = Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(reopened.render.setups, h.app.session.doc.render.setups);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.render.setups["Catalog"], saved);
+}
+
+#[test]
+fn shot_adjustments_transparent_cpu_accepts_color_but_refuses_spatial_effects() {
+    let mut h = fixture();
+    h.app.run("render.settings.set", json!({"name":"Raster","set":{"job":{"method":"raster"}}})).unwrap();
+    for (name, finishing) in
+        [("Lens", json!({"photographic":{"soft_focus":0.5}})), ("Bloom", json!({"bloom":{"strength":0.5}})), ("Color", json!({"contrast":1.4}))]
+    {
+        h.app.run("render.settings.set", json!({"name":name,"set":{"job":{"method":"gpu_path","options":{"finishing":finishing}}}})).unwrap();
+    }
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    h.app.render_workspace.view.name = "Cutout".into();
+    h.app.render_workspace.view.transparent = true;
+    setups::save(&mut h.app).unwrap();
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.app.start("render.effects.describe");
+    h.frames(24);
+    for name in ["Lens", "Bloom", "Color"] {
+        if crate::scenario::rect_of("dialog:list:adjustments-copy-Color").is_none() {
+            h.step(&json!({"click":{"handle":"render:adjustments"}})).unwrap();
+            h.frames(2);
+        }
+        assert!(crate::scenario::rect_of("dialog:list:adjustments-copy-Raster").is_none());
+        h.step(&json!({"click":{"handle":format!("dialog:list:adjustments-copy-{name}")}})).unwrap();
+        h.frames(3);
+        assert!(h.app.render_workspace.view.transparent);
+        if name != "Color" {
+            assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert!(h.app.render_workspace.view.studio.finishing.is_identity());
+        }
+    }
+    let saved = &h.app.session.doc.render.setups[&h.app.render_workspace.view.name];
+    assert_eq!(setups::snapshot(&h.app).unwrap().job, saved.job);
+    assert_eq!(h.app.render_workspace.view.studio.finishing.contrast, 1.4);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
 fn backgrounds_ribbon_exposes_camera_and_physical_options_without_mutating_draft_or_switching_renderer() {
     let mut h = fixture();
     super::super::select_image_method(&mut h.app, ImageMethod::GpuRaytrace);

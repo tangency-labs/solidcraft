@@ -18,7 +18,7 @@ fn studio(level: ParamCheck) -> Session {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<GetParams>(), &["name"]);
-    assert_keys(input_schema_for::<SetParams>(), &["name", "set"]);
+    assert_keys(input_schema_for::<SetParams>(), &["name", "set", "style"]);
 }
 
 /// #12783: `SETUP_FIELDS` is `RenderSetup`'s own list of fields, which serde gives in its message

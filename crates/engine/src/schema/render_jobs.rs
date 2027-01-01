@@ -104,6 +104,8 @@ pub struct CopyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RegradeParams {
+    /// Replace the finishing stack with a named style at the original width.
+    pub style: Option<String>,
     /// The finished job whose linear master to regrade: it must have kept one (a CPU or GPU job
     /// with `linear_exr`). Without it, or with `null`: the selected result.
     #[serde(default, deserialize_with = "as_handler", skip_serializing_if = "Option::is_none")]

@@ -9,6 +9,50 @@ fn save(s: &mut Session, patch: Value) {
 }
 
 #[test]
+fn image_styles_link_atomically_duplicate_and_round_trip_without_copying_the_camera() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let set = "render.settings.set";
+    let warm = json!({"method":"gpu_path","options":{"finishing":{"rgb_gain":[1.2,1.0,0.8],"bloom":{"strength":0.2,"radius":4}}}});
+    save(&mut s, json!({"job":warm,"width":100,"height":64}));
+    s.execute(set, &json!({"name":"Studio","set":{},"style":{"action":"save","name":"Warm","relative_bloom":true}})).unwrap();
+    s.execute(set, &json!({"name":"Studio","set":{},"style":{"action":"duplicate","source":"Warm","name":"Copy"}})).unwrap();
+    s.execute(
+        set,
+        &json!({"name":"Manual","set":{"width":200,"height":64,"exposure_ev":2.0,
+        "job":{"method":"cpu_raytrace","options":{"output":{"tone_map":"aces_fitted","linear_exr":true}}}}}),
+    )
+    .unwrap();
+    let camera = s.doc.render.setups["Manual"].camera;
+    for name in ["Manual", "Studio"] {
+        s.execute(set, &json!({"name":name,"set":{},"style":{"action":"apply","name":"Warm","linked":true}})).unwrap();
+    }
+    let before = s.doc.clone();
+    save(&mut s, json!({"job":{"method":"gpu_path","options":{"finishing":{"saturation":0.0}}}}));
+    let manual = &s.doc.render.setups["Manual"];
+    assert_eq!(manual.camera, camera);
+    assert_eq!(manual.exposure_ev, 2.0);
+    assert_eq!(manual.finishing().unwrap().saturation, 0.0);
+    assert_eq!(s.doc.render.styles["Copy"].finishing.saturation, 1.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.render, before.render);
+    let settings = s.execute("render.settings.get", &json!({})).unwrap();
+    assert_eq!(settings["setups"]["Manual"]["job"]["options"]["output"]["finishing"]["bloom"]["radius"], 8);
+    assert_eq!(settings["style_links"]["Manual"], "Warm");
+    assert_eq!(settings["styles"]["Warm"]["reference_width"], 100);
+    let reopened: RenderSettings = serde_json::from_value(json!(*s.doc.render)).unwrap();
+    assert_eq!(reopened, *s.doc.render);
+    let before = s.doc.clone();
+    for invalid in [json!({"action":"remove","name":"Warm"}), json!({"action":"apply","name":"Missing"}), json!({"action":"save","name":"Copy"})] {
+        assert!(s.execute(set, &json!({"name":"Manual","set":{},"style":invalid})).is_err());
+        assert_eq!(s.doc.render, before.render);
+    }
+    s.execute(set, &json!({"name":"Manual","set":{},"style":{"action":"detach"}})).unwrap();
+    save(&mut s, json!({"job":{"method":"gpu_path"}}));
+    assert_eq!(s.doc.render.setups["Manual"], before.render.setups["Manual"]);
+    assert!(s.doc.render.styles["Copy"].at_width(2000).is_err());
+}
+
+#[test]
 fn complete_shot_patch_accepts_all_known_fields_and_refuses_unknowns_without_mutation() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();

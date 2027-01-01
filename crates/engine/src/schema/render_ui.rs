@@ -72,6 +72,20 @@ pub struct BatchParams {
     /// Use each shot's own saved GPU path setup on Penumbra. Cannot be combined with request.
     #[serde(default)]
     pub saved_settings: bool,
+    /// Ordered, independent variants of saved shots. Exclusive with the other inputs.
+    #[schemars(length(min = 1, max = 8))]
+    pub style_outputs: Option<Vec<StyleOutput>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StyleOutput {
+    pub shot: String,
+    pub style: String,
+    pub width: u32,
+    pub height: u32,
+    pub transparent_background: Option<bool>,
+    pub linear_exr: Option<bool>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

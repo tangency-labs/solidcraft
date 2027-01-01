@@ -496,7 +496,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchEntry, batch_entries, saved_batch_rows, shared_batch_request};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;

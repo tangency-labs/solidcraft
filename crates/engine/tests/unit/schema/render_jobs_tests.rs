@@ -54,7 +54,7 @@ fn schemas_and_the_key_check_agree() {
     {
         assert_keys(schema, &["job"]);
     }
-    assert_keys(input_schema_for::<RegradeParams>(), &["job", "presentation"]);
+    assert_keys(input_schema_for::<RegradeParams>(), &["job", "presentation", "style"]);
     assert_keys(input_schema_for::<ExportParams>(), &["format", "job", "overwrite", "path"]);
     assert_eq!(input_schema_for::<super::ExportFormat>().as_value()["enum"], json!(["png", "exr", "denoise_mask"]));
 }

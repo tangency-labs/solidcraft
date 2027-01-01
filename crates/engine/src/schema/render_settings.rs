@@ -117,6 +117,30 @@ pub struct SetParams {
     #[serde(deserialize_with = "setup_patch")]
     #[schemars(schema_with = "set_schema")]
     pub set: Value,
+    pub style: Option<StyleEdit>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StyleEdit {
+    Save {
+        name: String,
+        #[serde(default)]
+        relative_bloom: bool,
+    },
+    Duplicate {
+        source: String,
+        name: String,
+    },
+    Apply {
+        name: String,
+        #[serde(default)]
+        linked: bool,
+    },
+    Detach,
+    Remove {
+        name: String,
+    },
 }
 
 /// Save Render Settings' `name`: text, as the handler's serde struct reads it (its message for
@@ -152,7 +176,14 @@ pub type SetupFields = Map<String, Value>;
 #[serde(untagged)]
 pub enum RenderSettingsInfo {
     /// Without `name`: every saved setup, by name, and the defaults a new setup starts from.
-    All { setups: BTreeMap<String, SetupFields>, defaults: SetupFields },
+    All {
+        setups: BTreeMap<String, SetupFields>,
+        defaults: SetupFields,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        styles: BTreeMap<String, SetupFields>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        style_links: BTreeMap<String, String>,
+    },
     /// With `name`: that setup.
     One { name: String, setup: SetupFields },
 }

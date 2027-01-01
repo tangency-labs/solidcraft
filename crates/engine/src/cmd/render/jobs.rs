@@ -1715,15 +1715,24 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Regrade {
+    style: Option<String>,
     job: Option<JobId>,
     presentation: solidcraft_render::job::presentation::Presentation,
 }
 pub(super) fn regrade(s: &mut Session, params: &Value) -> Result<Value> {
     let cmd = "render.result.regrade";
-    let input: Regrade = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    input.presentation.validate().map_err(job_error)?;
+    let mut input: Regrade = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let job = result_source(s, input.job, cmd)?;
-    let status = s.render_jobs.regrade(job, input.presentation).map_err(job_error)?;
+    if let Some(name) = &input.style {
+        let style = s.doc.render.styles.get(name).ok_or_else(|| bad(cmd, "unknown image style"))?;
+        let source = s.render_job_handle(job)?.status().map_err(job_error)?.request;
+        if s.render_camera.is_some_and(|camera| camera != source.camera) {
+            return Err(bad(cmd, "the camera changed since this master was captured; render a new master"));
+        }
+        input.presentation.finishing = style.at_width(source.width).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    input.presentation.validate().map_err(job_error)?;
+    let status = s.render_jobs.regrade(job, input.presentation, input.style).map_err(job_error)?;
     super::typed_reply(cmd, job_state(cmd, &status)?)
 }
 
