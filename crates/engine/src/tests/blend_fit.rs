@@ -5283,6 +5283,51 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
 
+/// #44030: exact CLI command sequence for an equal chamfer on one long edge of a leaning flat cut
+/// along a shaft (both Shaft 1 at 3.784 mm and Shaft 2 at 3.65 mm and 3.9 mm). Previously each
+/// overcut the shaft by 1,800–4,200 mm³ with no message; each now keeps the exact ruled-surface
+/// chamfer volume.
+#[test]
+fn chamfer_on_a_leaning_flat_keeps_the_shaft_volume() {
+    for (r, h, ang, y_off, pick, d, want) in [
+        (20.17, 42.35, 6.447_225_301_399_55, 15.043_181_165_184_16, [-11.141_026_162_760_822, -16.813_876_294_319_492, 15.6695], 3.784, 52_212.382_1),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.65,
+            51_004.346_9,
+        ),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.9,
+            50_979.033_7,
+        ),
+    ] {
+        let mut s = Session::default();
+        let big = 10.0 * r;
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": h, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [-big, -big, -big], "length": 2.0 * big, "width": big, "height": 2.0 * big, "body_name": "B"}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [1, 0, 0], "angle": ang}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, -y_off, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+        let reply = run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": d}));
+        assert!(reply["warning"].is_null(), "d={d}: {reply}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5 * want, "d={d}: got {got:.4}, want {want:.4}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "d={d}: {:?}", body.validity());
+    }
+}
+
 /// #42385: rounds as deep as the edge between them, through the commands: the issue's recess, three
 /// edges at its corner at its depth, and a plate's corner with a radius per edge, the top ones the
 /// plate's thickness. An offset of one of the new round faces is stored by that face's name and still
