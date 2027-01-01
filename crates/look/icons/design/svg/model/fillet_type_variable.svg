@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Variable radius</title>
+  <path d="M5 29.5L14 29.5L14 24.5L24 24.5L24 17L40 17L40 24.5L50 24.5L50 29.5L59 29.5L59 34.5L50 34.5L50 39.5L40 39.5L40 47L24 47L24 39.5L14 39.5L14 34.5L5 34.5Z" fill="#236ead" stroke="#236ead" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
