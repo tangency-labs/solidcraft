@@ -8413,6 +8413,35 @@ fn a_wall_drawn_from_its_middle_gets_its_new_thickness() {
     check(&mut frame, |d| 10.0 * (60.0 * (30.0 + 2.0 * d) - (60.0 - 4.0 * d) * (30.0 - 2.0 * d)));
 }
 
+/// A frame drawn from the middle of its wall, 50 long and 30 high there, with a corner of its inner or
+/// its outer side on the origin and no size on either (#46120). That corner has the solver place its
+/// side too (#45177), and the other side stayed beside the place the middle had before.
+#[test]
+fn a_frame_with_a_corner_on_the_origin_follows_a_new_distance() {
+    for (held, steps) in [("l5", [0.0, -1.0, -2.0]), ("l9", [2.0, 1.0, 0.0])] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "wall", "expression": "5 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [55, 35], "construction": true}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "wall", "symmetric": true}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 50}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": 30}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{held}.start"), "b": "origin"}));
+        for d in [8.0, 3.0, 5.5] {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+            let sk = sketch(&s);
+            for (side, step) in ["l5", "l1", "l9"].into_iter().zip(steps) {
+                let corner = sk.point(sk.resolve_point(&format!("{side}.start")).unwrap()).unwrap();
+                assert!(
+                    (corner.x - step * d).abs() < 1e-6 && (corner.y - step * d).abs() < 1e-6,
+                    "{held} on the origin, {d} mm: {side} starts at {corner:?}, not {}",
+                    step * d
+                );
+            }
+        }
+    }
+}
+
 /// A quarter arc offset both ways with its ends closed, its inner side of radius 30 (#46120). The
 /// half circles at the ends have the distance as their radius.
 #[test]

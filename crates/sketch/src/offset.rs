@@ -549,10 +549,10 @@ impl Sketch {
     }
 
     /// Whether a new distance leaves an offset behind its source in the next solve, refresh and
-    /// solve, so that they are needed once more (#46120). An offset with a size or free ends is
-    /// solved at its stored distance and takes the new one in the refresh. Only the solve after
-    /// that moves its source, and the refresh has put the offsets that just follow beside the
-    /// place the source had before.
+    /// solve, so that they are needed once more (#46120). An offset with a size, a corner on the
+    /// origin or free ends is solved at its stored distance and takes the new one in the refresh.
+    /// Only the solve after that moves its source, and the refresh has put the offsets that just
+    /// follow beside the place the source had before.
     pub fn new_distance_moves_sources(&self) -> bool {
         let changed = |c: &crate::Constraint| {
             let ConstraintKind::OffsetDistance { output, value, reverse } = &c.kind else { return false };
