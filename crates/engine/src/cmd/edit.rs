@@ -3070,6 +3070,69 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+fn is_construction(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+}
+
+/// Whether the construction plane, axis or point `from` is built on the feature `on`, directly or
+/// through other construction geometry.
+fn is_built_on(doc: &solidcraft_doc::Document, from: u64, on: u64) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut next = vec![from];
+    while let Some(at) = next.pop() {
+        let Some(f) = doc.feature(at).filter(|f| is_construction(&f.kind)) else { continue };
+        for used in f.kind.referenced_features() {
+            if used == on {
+                return true;
+            }
+            if seen.insert(used) {
+                next.push(used);
+            }
+        }
+    }
+    false
+}
+
+/// The construction plane, axis or point built on the feature `on` that `params` names, if any.
+fn named_built_on(doc: &solidcraft_doc::Document, params: &Value, on: u64) -> Option<String> {
+    let mut next = vec![params];
+    while let Some(value) = next.pop() {
+        match value {
+            Value::String(text) if !["X", "Y", "Z"].contains(&text.as_str()) => {
+                let named = doc.features.iter().find(|f| f.name == *text && f.id != on);
+                if let Some(f) = named.filter(|f| is_built_on(doc, f.id, on)) {
+                    return Some(f.name.clone());
+                }
+            }
+            Value::Array(items) => next.extend(items),
+            Value::Object(fields) => next.extend(fields.values()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn built_on_itself(cmd: &str, name: &str, used: &str) -> EngineError {
+    bad(cmd, format!("{used} is built on {name}, so {name} can't be built on {used}: pick another plane, axis, point or face"))
+}
+
+/// Refuses an edit that would build construction geometry on itself: its new definition `kind`
+/// names the feature edited, or geometry built on it.
+fn refuse_construction_loop(doc: &solidcraft_doc::Document, old: &solidcraft_doc::Feature, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if !is_construction(&old.kind) {
+        return Ok(());
+    }
+    for used in kind.referenced_features() {
+        if used == old.id {
+            return Err(bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name)));
+        }
+        if is_built_on(doc, used, old.id) {
+            return Err(built_on_itself(cmd, &old.name, &doc.feature_label(used)));
+        }
+    }
+    Ok(())
+}
+
 /// Names a feature edit moves between its inputs (`d1` and `d2` swapped): every rule and
 /// expression that reads one follows it to the input it moved to, as a rename does (#44370).
 fn follow_moved_input_names(s: &mut Session, old: &[String], new: &[String]) -> Result<()> {
@@ -4046,6 +4109,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    refuse_construction_loop(&s.doc, &f, &nf.kind, cmd)?;
     refuse_later_face_plane(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
@@ -8039,6 +8103,13 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // The plane being edited is not built in the trial: asking for it as its own base fails there
     // before the check below is reached (#3567).
     let r = r.map_err(|e| {
+        // Geometry built on the edited plane has nothing to stand on in the trial, and each kind
+        // says so in its own words: name it instead.
+        if is_construction(&old.kind)
+            && let Some(used) = named_built_on(&s.doc, &params, id)
+        {
+            return built_on_itself(cmd, &old.name, &used);
+        }
         if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
             && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
         {
@@ -8381,6 +8452,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     if new.kind.names_feature(old.id, &old.name) {
         return Err(bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name)));
     }
+    refuse_construction_loop(&s.doc, &old, &new.kind, cmd)?;
     if let (FeatureKind::SheetFlange { corners, .. }, Some(mut saved)) = (&mut new.kind, flange_corners) {
         if s.doc.units.trim() != "mm" {
             for corner in &mut saved {
