@@ -3063,6 +3063,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    append_shared_point_advice(s, params, feature, reply);
     // Advice about the profile choice is for a call that made none; the flat-profile warning below
     // is about what is extruded, so it also follows an explicit choice, and looks at the picked profiles only.
     let chose_profiles = params.get("profiles").is_some();
@@ -3089,6 +3090,23 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
             "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
              Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
         );
+    }
+}
+
+/// A To / From Object point of this call on faces of two bodies takes one of them; say which
+/// (#40867), as a face pick on two touching parts does (#12385).
+fn append_shared_point_advice(s: &Session, params: &Value, feature: &solidcraft_doc::Feature, reply: &mut Value) {
+    use solidcraft_doc::ObjectPick;
+    let picks = [("to", ObjectPick::To), ("from", ObjectPick::From), ("to2", ObjectPick::SecondTo)];
+    let given: Vec<_> = picks.into_iter().filter_map(|(key, pick)| Some((key, pick, params.get(key).and_then(vec3)?))).collect();
+    if given.is_empty() {
+        return;
+    }
+    let st = s.model.state_before(feature.id);
+    for (key, pick, point) in given {
+        if let Some((taken, held)) = solidcraft_doc::object_point_bodies(&s.doc, &st, feature, pick) {
+            append_reply_warning(reply, &super::face::shared_point_note(key, point, &held, &taken));
+        }
     }
 }
 
