@@ -869,18 +869,18 @@ fn changing_a_placed_tools_size_never_reads_another_revision_or_another_design()
         assert!((volume(s, "Plate") - (100_000.0 - 140.0)).abs() < 1e-6);
     };
     run(&mut tool, "timeline.edit", json!({"feature": "Cutter blank", "set": {"length": "9 mm"}}));
-    run(&mut tool, "file.save", json!({"path": file}));
+    run(&mut tool, "file.save", json!({"path": file, "overwrite": true}));
     kept(&mut s);
 
     let mut other = Session::default();
     run(&mut other, "parameters.add", json!({"name": "Depth", "expression": "3 mm"}));
     run(&mut other, "solid.cylinder", json!({"base": [0, 0, "-Depth"], "radius": 8, "height": "Depth", "body_name": "Cutter"}));
     run(&mut other, "solid.amalgam_tag", json!({"remove": "Cutter", "name": "Sized cutter"}));
-    run(&mut other, "file.save", json!({"path": file}));
+    run(&mut other, "file.save", json!({"path": file, "overwrite": true}));
     kept(&mut s);
 
     run(&mut tool, "edit.undo", json!({}));
-    run(&mut tool, "file.save", json!({"path": file}));
+    run(&mut tool, "file.save", json!({"path": file, "overwrite": true}));
     run(&mut s, "timeline.edit", deeper);
     assert!((volume(&s, "Plate") - (100_000.0 - 210.0)).abs() < 1e-6);
 }

@@ -6562,7 +6562,7 @@ mod tests {
         use crate::amalgam::{AmalgamTool, MAX_TAGGED, check_placement};
         let tool = |bodies: Vec<serde_json::Value>| -> AmalgamTool {
             serde_json::from_value(serde_json::json!({
-                "source": {"path": "tool.sc"}, "tag": "Tool",
+                "source": {"path": "tool.sc", "revision": "content-v1:0"}, "tag": "Tool",
                 "roles": vec!["remove"; bodies.len()], "records": {"bodies": bodies}
             }))
             .unwrap()
