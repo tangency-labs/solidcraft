@@ -442,6 +442,9 @@ pub struct KicadPad {
 pub struct KicadStroke {
     /// Circular geometry before display tessellation: center/end or start/mid/end.
     pub circular: Option<Vec<[f64; 2]>>,
+    /// The exact outline of a rectangle with round corners or a polygon with arcs, in the stroke's
+    /// own frame. `points` is how it is drawn.
+    pub outline: Option<Loop2>,
     pub layer: String,
     pub points: Vec<[f64; 2]>,
     pub closed: bool,
@@ -1556,8 +1559,23 @@ fn reserve_outline_segments(out: &mut Vec<Seg2>, count: usize) -> Result<()> {
     Ok(())
 }
 
+/// A loop moved by `transform`, which keeps lengths: its arcs stay arcs.
+fn placed_loop(loop_: &Loop2, transform: &Mat) -> Loop2 {
+    let world = |p: Vec2| {
+        let [x, y] = apply2(transform, p.x, p.y);
+        Vec2::new(x, y)
+    };
+    let arc = cad_geom::profile::ArcMap::rigid(world);
+    Loop2 { segs: loop_.segs.iter().map(|s| s.mapped(world, arc)).collect() }
+}
+
 /// Turn a stroke into segments in its containing frame, applying `transform`.
 fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) -> Result<()> {
+    if let Some(outline) = &stroke.outline {
+        reserve_outline_segments(out, outline.segs.len())?;
+        out.extend(placed_loop(outline, transform).segs);
+        return Ok(());
+    }
     if let Some(circular) = &stroke.circular {
         match circular.as_slice() {
             [c, e] => {
@@ -1604,13 +1622,20 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
     let width = width.filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
     let fill = field(expr, "fill").and_then(|e| children(e).get(1)).and_then(atom);
     let filled = matches!(fill, Some("yes" | "solid"));
+    let mut outline = None;
     let points = match kind {
         "gr_line" => match (point_of(expr, "start"), point_of(expr, "end")) {
             (Some(a), Some(b)) => vec![a, b],
             _ => return None,
         },
         "gr_rect" => match (point_of(expr, "start"), point_of(expr, "end")) {
-            (Some(a), Some(b)) => vec![a, [b[0], a[1]], b, [a[0], b[1]]],
+            (Some(a), Some(b)) => {
+                outline = scalar(expr, "radius").and_then(|radius| rounded_rect_outline(a, b, radius));
+                match &outline {
+                    Some(rounded) => rounded.polyline(PLATE_CHORD).iter().map(|p| [p.x, p.y]).collect(),
+                    None => vec![a, [b[0], a[1]], b, [a[0], b[1]]],
+                }
+            }
             _ => return None,
         },
         "gr_arc" => match arc_through(expr, warnings) {
@@ -1621,7 +1646,11 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
             (Some(c), Some(e)) => circle_points(c, distance2(c, e)),
             _ => return None,
         },
-        "gr_poly" => poly_points(expr)?,
+        "gr_poly" => {
+            let (points, exact) = poly_outline(expr)?;
+            outline = exact;
+            points
+        }
         "gr_curve" | "bezier" => match poly_points(expr) {
             Some(points) if points.len() == 4 => bezier_points(points[0], points[1], points[2], points[3]),
             _ => return None,
@@ -1638,7 +1667,7 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
         "gr_arc" => arc_through(expr, warnings).map(|three| three.to_vec()),
         _ => None,
     };
-    Some(KicadStroke { circular, layer, points, closed, filled, width })
+    Some(KicadStroke { circular, outline, layer, points, closed, filled, width })
 }
 
 /// An arc's start, middle and end points. KiCad 6 and later write `(start) (mid) (end)`. KiCad 5
@@ -1676,6 +1705,78 @@ fn poly_points(expr: &Expr<'_>) -> Option<Vec<[f64; 2]>> {
         out.push([*n.first()?, *n.get(1)?]);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The outline of a rectangle between two opposite corners whose own corners are round: KiCad 10
+/// writes `(radius 5)`. `None` for square corners. As KiCad does, a radius over half the shorter
+/// side is taken as that half, and a negative one as none.
+fn rounded_rect_outline(a: [f64; 2], b: [f64; 2], radius: f64) -> Option<Loop2> {
+    let mut frame = Aabb2::default();
+    frame.add(Vec2::from(a));
+    frame.add(Vec2::from(b));
+    let size = frame.size();
+    let radius = radius.min(size.x.min(size.y) * 0.5);
+    if radius <= 0.0 {
+        return None;
+    }
+    let centred = cad_geom::buffer::rounded_rectangle(size.x, size.y, radius).ok()?;
+    Some(Rigid2::shifted(frame.center()).loop2(&centred))
+}
+
+/// A polygon's points as it is drawn and, when it has arcs, its exact closed outline. KiCad writes
+/// an arc among the points, `(pts (xy 0 0) (arc (start ...) (mid ...) (end ...)) (xy 9 9))`, and
+/// leaves its two ends out of the points beside it. Past [`MAX_OUTLINE_POINTS`] an arc is drawn
+/// through its three points only.
+fn poly_outline(expr: &Expr<'_>) -> Option<(Vec<[f64; 2]>, Option<Loop2>)> {
+    let items = children(field(expr, "pts")?);
+    if !items.iter().any(|e| head(e) == Some("arc")) {
+        return Some((poly_points(expr)?, None));
+    }
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    let mut segs = Vec::new();
+    // On to `p` in a straight line, unless the outline is there already.
+    let line_to = |points: &mut Vec<[f64; 2]>, segs: &mut Vec<Seg2>, p: [f64; 2]| {
+        match points.last() {
+            Some(last) if *last == p => return,
+            Some(last) => segs.push(Seg2::Line { a: Vec2::from(*last), b: Vec2::from(p) }),
+            None => {}
+        }
+        points.push(p);
+    };
+    for item in items {
+        match head(item) {
+            Some("xy") => {
+                let n = numbers(item, 2).ok()?;
+                line_to(&mut points, &mut segs, [*n.first()?, *n.get(1)?]);
+            }
+            Some("arc") => {
+                let (start, mid, end) = (point_of(item, "start")?, point_of(item, "mid")?, point_of(item, "end")?);
+                line_to(&mut points, &mut segs, start);
+                let arc = arc_segment(start, mid, end);
+                if !matches!(arc, Seg2::Arc { .. }) {
+                    line_to(&mut points, &mut segs, end);
+                    continue;
+                }
+                segs.push(arc);
+                // The ends as the file has them, not as the arc's angles give them back.
+                if points.len() < MAX_OUTLINE_POINTS {
+                    let drawn = arc.polyline(PLATE_CHORD);
+                    points.extend(drawn.iter().take(drawn.len().saturating_sub(1)).skip(1).map(|p| [p.x, p.y]));
+                } else {
+                    points.push(mid);
+                }
+                points.push(end);
+            }
+            _ => {}
+        }
+    }
+    let (first, last) = (*points.first()?, *points.last()?);
+    if last != first {
+        segs.push(Seg2::Line { a: Vec2::from(last), b: Vec2::from(first) });
+    } else if points.len() > 1 {
+        points.pop();
+    }
+    Some((points, Some(Loop2 { segs })))
 }
 
 fn distance2(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -1753,7 +1854,7 @@ fn parse_track(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStrok
         warnings.push("skipped a track with an invalid width".into());
         return None;
     }
-    Some(KicadStroke { circular: None, layer, points: vec![a, b], closed: false, filled: true, width })
+    Some(KicadStroke { circular: None, outline: None, layer, points: vec![a, b], closed: false, filled: true, width })
 }
 
 fn parse_track_arc(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStroke> {
@@ -1769,7 +1870,7 @@ fn parse_track_arc(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadS
         warnings.push("skipped a track arc with an invalid width".into());
         return None;
     }
-    Some(KicadStroke { circular: None, layer, points: arc_points(a, m, b), closed: false, filled: true, width })
+    Some(KicadStroke { circular: None, outline: None, layer, points: arc_points(a, m, b), closed: false, filled: true, width })
 }
 
 /// Which sides of a via the solder mask covers: `(tenting (front yes) (back no))`, where `none`
@@ -1921,7 +2022,7 @@ fn parse_zone(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Vec<KicadZone> {
     for fill in children(expr).iter().filter(|e| head(e) == Some("filled_polygon")) {
         let layer = layer_of(fill).or_else(|| zone_layer.clone());
         let Some(layer) = layer.filter(|layer| is_copper_layer(layer)) else { continue };
-        let Some(points) = poly_points(fill) else { continue };
+        let Some((points, _)) = poly_outline(fill) else { continue };
         total = total.saturating_add(points.len());
         if total > MAX_ZONE_POINTS {
             warnings.push("a copper zone was too large and was skipped".into());
@@ -5730,9 +5831,6 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, mask: bool, warnings: &
 /// through placement, margins and booleans. Other copper keeps its existing outline path; the
 /// plate samples these curves only when making the final mesh.
 fn mask_pad_loop(pad: &KicadPad, transform: &Mat) -> Option<Loop2> {
-    use cad_geom::profile::ArcMap;
-    use cad_geom::rigid::Rigid2;
-
     let shape = pad.shape.to_ascii_lowercase();
     let height = if shape == "circle" { pad.size[0] } else { pad.size[1] };
     let ratio = match shape.as_str() {
@@ -5744,13 +5842,7 @@ fn mask_pad_loop(pad: &KicadPad, transform: &Mat) -> Option<Loop2> {
     let placement = Rigid2::shifted(Vec2::new(pad.offset[0], pad.offset[1]))
         .then(&Rigid2::turn(-pad.at[2].to_radians()))
         .then_shift(Vec2::new(pad.at[0], pad.at[1]));
-    let placed = placement.loop2(&local);
-    let world = |p: Vec2| {
-        let [x, y] = apply2(transform, p.x, p.y);
-        Vec2::new(x, y)
-    };
-    let arc = ArcMap::rigid(world);
-    Some(Loop2 { segs: placed.segs.iter().map(|s| s.mapped(world, arc)).collect() }.ccw())
+    Some(placed_loop(&placement.loop2(&local), transform).ccw())
 }
 
 /// The outline(s) of a pad, in its footprint frame.
@@ -6466,6 +6558,7 @@ fn parse_text_box(expr: &Expr<'_>, turn: f64) -> Option<(Option<KicadText>, Opti
         stroke.filter(|w| bordered && w.is_finite() && *w > 0.0 && *w < MAX_NUMBER && (is_silk(&layer) || is_copper_layer(&layer))).map(|width| {
             KicadStroke {
                 circular: None,
+                outline: None,
                 layer: layer.clone(),
                 points: frame.layout.corners().map(<[f64; 2]>::from).to_vec(),
                 closed: true,
@@ -6598,6 +6691,7 @@ fn parse_table(expr: &Expr<'_>, turn: f64) -> (Vec<KicadText>, Vec<KicadStroke>)
         .into_iter()
         .map(|l| KicadStroke {
             circular: None,
+            outline: None,
             layer: layer.clone(),
             points: l.points.into_iter().map(<[f64; 2]>::from).collect(),
             closed: l.closed,
@@ -6686,6 +6780,7 @@ fn dimension_lines(expr: &Expr<'_>, text: Option<[f64; 2]>) -> Option<Vec<KicadS
         .filter(|l| l.iter().all(|p| p.x.abs() <= MAX_NUMBER && p.y.abs() <= MAX_NUMBER))
         .map(|l| KicadStroke {
             circular: None,
+            outline: None,
             layer: layer.clone(),
             points: l.into_iter().map(<[f64; 2]>::from).collect(),
             closed: false,
