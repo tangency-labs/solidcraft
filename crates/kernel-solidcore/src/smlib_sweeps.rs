@@ -2836,16 +2836,27 @@ mod imp {
             }
             let centre = middle_of(plane, profile_segs.iter());
             let start_dist = cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(start));
-            let (at, along, at_pdist) = crossings(plane, path, &lens)
-                .into_iter()
-                .map(|(q, along)| (q, along, cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(q))))
-                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.dist(centre).total_cmp(&b.0.dist(centre))))?;
-            if along == 0.0 || at_pdist + tol >= start_dist {
+            // Round a closed path only a crossing within the profile, or within a hole of it, says where
+            // it belongs: one clear of them all stays at the path's start (#38472).
+            let closed = is_closed(path);
+            let within = |q: Vec3| {
+                let mut rings = profile_segs.chunk_by(|a, b| a.end().dist(b.start()) <= 1e-5);
+                rings.any(|ring| cad_geom::profile::distance_to_segments(ring, plane.to_local(q)) <= tol)
+            };
+            if closed && within(start) {
                 return None;
             }
-            // Which side of a closed path's corner a profile belongs to is [`profile_at_path_start`]'s
-            // to say; one clear of the corner stays at the path's start (#38472).
-            if on_a_closed_paths_corner(path, &lens, along) {
+            let (at, along, at_pdist) = crossings(plane, path, &lens)
+                .into_iter()
+                .filter(|(q, _)| !closed || within(*q))
+                .map(|(q, along)| (q, along, cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(q))))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.dist(centre).total_cmp(&b.0.dist(centre))))?;
+            if along == 0.0 || (!closed && at_pdist + tol >= start_dist) {
+                return None;
+            }
+            // Which side of a closed path's corner it belongs to is [`profile_at_path_start`]'s to say,
+            // and a side along the profile's plane crosses nothing.
+            if on_a_closed_paths_corner(path, &lens, along) || on_a_closed_paths_side_in(plane, path, &lens, along) {
                 return None;
             }
             return Some((at, along));
@@ -2855,11 +2866,26 @@ mod imp {
         nearest.or_else(|| nearest_on_path(path, &lens, centre))
     }
 
+    fn is_closed(path: &[crate::PathSeg]) -> bool {
+        path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6)
+    }
+
+    /// Whether `path` (its segments `lens` long) is closed and runs along `plane` at the length `along`
+    /// of it: it does not cross the plane there, so no section can be carried back from there.
+    fn on_a_closed_paths_side_in(plane: &Plane, path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
+        let mut before = 0.0;
+        is_closed(path)
+            && path.iter().zip(lens).any(|(s, len)| {
+                let into = along - before;
+                before += len;
+                (0.0..=*len).contains(&into) && seg_at(s, into / len).is_some_and(|(_, t)| cad_geom::plane_geom::direction_in_plane(plane, t, 1e-6))
+            })
+    }
+
     /// Whether `path` (its segments `lens` long) is closed and has a sharp corner `along` its length.
     fn on_a_closed_paths_corner(path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
-        let closed = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
         let at = |run: &std::ops::Range<usize>| (lens.iter().take(run.start).sum::<f64>() - along).abs() <= 1e-6;
-        closed && smooth_runs(path).is_ok_and(|(runs, _)| runs.iter().skip(1).any(at))
+        is_closed(path) && smooth_runs(path).is_ok_and(|(runs, _)| runs.iter().skip(1).any(at))
     }
 
     /// The segments of a profile's `pieces`.

@@ -359,6 +359,47 @@ fn a_profile_clear_of_a_closed_paths_corners_is_swept_from_the_paths_start() {
     close(volume(&b), 2208.0 + 48.0 * 2f64.sqrt(), 1e-6, "clear of the corners");
 }
 
+/// #43932 beside #38472: the same wherever the last corner lies, `e` past the profile's plane, on it or
+/// short of it: the path crosses that plane just before the corner, at it, or only at its start. With
+/// `a = atan(e / (40 - e))` the turns are `90 - a`, 90, 135 and `45 + a` degrees, and `V = 3 (4 P -
+/// (26^2 - 22^2) S)` as above, `S` the sum of the tangents of half the turns.
+#[test]
+fn a_profile_clear_of_a_closed_paths_corner_stays_at_the_start_wherever_the_corner_is() {
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let profile = region(Loop2::polygon(&[Vec2::new(22.0, 0.0), Vec2::new(26.0, 0.0), Vec2::new(26.0, 3.0), Vec2::new(22.0, 3.0)]));
+    for e in [-0.5, -0.01, -1e-5, 0.0, 1e-5, 0.01, 0.5] {
+        let c = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 140.0, 0.0), Vec3::new(-e, 40.0 - e, 0.0)];
+        let path: Vec<crate::PathSeg> = (0..4).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 4] }).collect();
+        let length: f64 = (0..4).map(|i| c[i].dist(c[(i + 1) % 4])).sum();
+        let a = (e / (40.0 - e)).det_atan();
+        let turns: f64 = [FRAC_PI_2 - a, FRAC_PI_2, 0.75 * PI, 0.25 * PI + a].iter().map(|t| (0.5 * t).det_tan()).sum();
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap_or_else(|x| panic!("{e}: {x}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{e}");
+        close(volume(&b), 3.0 * (4.0 * length - 192.0 * turns), 1e-6, &format!("corner {e} past the plane"));
+    }
+}
+
+/// #43932 round a closed path: a frame of side 40 from the middle of its right side, the 4 x 3 profile
+/// about the middle of the left one, on the plane the path starts on. It is swept as it stands across
+/// the left side, so `V = 12 (160)`, 2 to each side of the path. Hollow, with a hole of 2 x 1 about the
+/// path, it is a tube and `V = 10 (160)`.
+#[test]
+fn a_profile_on_the_far_side_of_a_closed_path_is_swept_as_it_stands() {
+    let c = [(20.0, 0.0), (20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0), (20.0, -20.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+    let path: Vec<crate::PathSeg> = (0..5).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 5] }).collect();
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let ring =
+        |x: f64, y: f64| Loop2::polygon(&[Vec2::new(-20.0 - x, -y), Vec2::new(-20.0 + x, -y), Vec2::new(-20.0 + x, y), Vec2::new(-20.0 - x, y)]);
+    let hollow = Region2 { outer: ring(2.0, 1.5), holes: vec![ring(1.0, 0.5)] };
+    for (what, profile, want) in [("frame", region(ring(2.0, 1.5)), 1920.0), ("tube", hollow, 1600.0)] {
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap_or_else(|x| panic!("{what}: {x}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{what}");
+        close(volume(&b), want, 1e-6, what);
+        let m = crate::measure(&b).unwrap();
+        assert!((m.bbox.min.x + 22.0).abs() < 1e-6 && (m.bbox.max.x - 22.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
+    }
+}
+
 /// #38472 with an arc for a side: a circle of radius 20 less the piece below y = -10, so 240
 /// degrees of arc and a chord of `20 sqrt 3`, given in halves, that meet at 60 degree turns. From
 /// each of the three starts, a 4 wide, 3 high profile outside:
