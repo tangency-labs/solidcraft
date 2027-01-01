@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
@@ -1338,7 +1338,7 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     // Two points made one are kept already; an equality of several members is one constraint a
     // pair.
     let solved = sk.clone();
-    let mut dof = solidcraft_doc::sketch::solve(&mut sk.clone()).dof;
+    let mut held = solidcraft_doc::sketch::solve(&mut sk.clone());
     let ctx = Ctx { pt: &pt, alias: &alias, curve_of: &curve_of, sk: &solved };
     let mut relations: Vec<(&str, Value)> = Vec::new();
     for c in &constraints {
@@ -1377,8 +1377,8 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
             }
         };
         for candidate in ctx.candidates(kind, v, value("value")) {
-            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
-                dof = d;
+            if let Some(rep) = try_add(&mut sk, doc, candidate, &held, &solved)? {
+                held = rep;
                 kept += 1;
                 break;
             }
@@ -1387,9 +1387,15 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     Ok((sk, kept, total))
 }
 
-/// Add `k` when the sketch still solves, loses a degree of freedom, and keeps every point where
-/// FreeCAD put it.
-fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Result<Option<usize>, String> {
+/// Add `k` when the sketch still solves, loses a degree of freedom (or gets one held firmly that
+/// `held`, the solve before, holds only by a touch), and keeps every point where FreeCAD put it.
+pub(super) fn try_add(
+    sk: &mut Sketch,
+    doc: &mut Document,
+    k: ConstraintKind,
+    held: &SolveReport,
+    geometry: &Sketch,
+) -> Result<Option<SolveReport>, String> {
     let param = match k.value() {
         Some(v) => {
             let (e, unit) = if k.is_angle() { (format!("{} deg", round(v.to_degrees())), "deg") } else { (format!("{} mm", round(v)), "mm") };
@@ -1409,9 +1415,9 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
     }
     let rep = solidcraft_doc::sketch::solve(&mut trial);
     let moved = trial.points.iter().zip(&geometry.points).any(|(a, b)| a.pos.dist(b.pos) > KEPT);
-    if rep.ok() && rep.dof < dof && !moved {
+    if rep.ok() && (rep.dof < held.dof || rep.unheld() < held.unheld()) && !moved {
         *sk = trial;
-        return Ok(Some(rep.dof));
+        return Ok(Some(rep));
     }
     undo(doc, &param);
     Ok(None)

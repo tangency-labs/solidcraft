@@ -65,6 +65,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 pub(crate) mod align;
 #[path = "component_body_history.rs"]
 mod body_history;
+#[path = "component_capture_in_place.rs"]
+mod capture_in_place;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -198,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
-        .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
+        .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box). Copies of the body that still have the shape it had follow"),
     CommandSpec::new("body.mass", "Include in Mass", crate::checked!("body.mass", properties::body_mass))
         .icon("mass_properties")
         .contract(&properties::BODY_MASS_CONTRACT)
@@ -223,7 +225,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("mass_properties")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::PhysicalOverrideResult>)
-        .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies"),
+        .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies. An opposite-hand part that follows it and still has the mirror image of its values takes the new ones'"),
     CommandSpec::new("occurrence.properties", "Occurrence Physical Properties", crate::checked!("occurrence.properties", properties::occurrence))
         .icon("mass_properties").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
@@ -328,7 +330,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "components: [component or occurrence names]; plane: XY|XZ|YZ|construction plane|{origin, normal}; as?: instance (default: the \
              same part, for a part symmetric about one of its own mid-planes) | opposite_hand (a new `<name> (mirror)` part, the exact \
-             mirror image); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
+             mirror image, with its mass override and collision shapes); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
              plane). Joints are not copied. An instance of a part a Combine used up a body of, tools not kept, is a copy of its own \
              (`independent`), as occurrence.copy places it",
         ),
@@ -1026,7 +1028,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // made on the component's origin, and what was built on that plane, are left failing.
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    // A weld-on part inside it that stays, placed elsewhere too, loses the feet that go.
+    let welded = super::weld_on::keep::welded(s);
     let mut deleted = delete_components(s, &ids, cmd)?;
+    super::weld_on::keep::refit(s, welded)?;
     s.refresh();
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
@@ -1067,6 +1072,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
+    let welds: Vec<u64> = s.doc.weld_parts.values().filter_map(|part| part.weld).collect();
     let mut removed = solidcraft_doc::RemovedTree::default();
     for &id in ids {
         // A parent removed before it took it along.
@@ -1086,6 +1092,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         removed.features.extend(tree.features);
         removed.deleted.extend(tree.deleted);
     }
+    let welds: Vec<u64> = welds.into_iter().filter(|id| !s.doc.welds.iter().any(|w| w.id == *id)).collect();
+    super::weld::forget_hidden(s, &welds);
     let d = s.doc_mut();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
     d.forget_input_marks(&gone_inputs);
@@ -1510,7 +1518,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = apart.first() {
         let (occurrence, component) = (super::features::PlacedApart::now(&apart, id), a.said.component);
         let independent = apart.into_iter().map(|a| a.said).collect();
-        return reply(CopyResult { occurrence, component, independent, param_warnings: Vec::new() });
+        // The welds inside it come along to the copy of its own too.
+        let to = [s.doc.first_path(parent), vec![occurrence]].concat();
+        let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
+        let along = super::weld_along::carry(s, &bodies);
+        return reply(CopyResult { occurrence, component, welds: along.welds, weld_notes: along.notes, independent, param_warnings: Vec::new() });
     }
     let to = [s.doc.first_path(parent), vec![id]].concat();
     // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
@@ -1523,7 +1535,17 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.placed_body_names();
         s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
-    reply(CopyResult { occurrence: id, component: comp, independent: Vec::new(), param_warnings: Vec::new() })
+    // The welds inside it come along (#24180 W59).
+    let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
+    let along = super::weld_along::carry(s, &bodies);
+    reply(CopyResult {
+        occurrence: id,
+        component: comp,
+        welds: along.welds,
+        weld_notes: along.notes,
+        independent: Vec::new(),
+        param_warnings: Vec::new(),
+    })
 }
 
 /// The features inside component `comp` that turn about a construction axis outside it, by name, each
@@ -1577,50 +1599,79 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
+    // As the copy is placed: beside its original, or by the first placement of `parent`.
+    let from = match &occ {
+        Some(o) if p.get("path").is_some() => occurrence_path(s, p, o.id, cmd)?,
+        Some(o) => [s.doc.first_path(o.parent), vec![o.id]].concat(),
+        None => Vec::new(),
+    };
+    let beside = match from.split_last() {
+        Some((_, above)) if occ.as_ref().is_some_and(|o| o.parent == parent) => above.to_vec(),
+        _ => s.doc.first_path(parent),
+    };
     // A part was built where it stood before any later step or uncaptured move. Where its copy
     // can't be built at its own place (its sketch projects another component), the copy starts
     // where the part did, and a step brings it to its place (#42663).
     // The same goes for one that turns about an axis outside it, read in another placement: there
     // the axis stands where the copy needs it (#43496).
-    let refused = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
-        Err(e) => e,
-        done => return done,
+    let mut made = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
+        Ok(made) => made,
+        Err(refused) => {
+            let built_at = |o: &solidcraft_doc::Occurrence| o.base_transform.unwrap_or(o.transform);
+            let turns = turns_about_outside_axes(s, comp);
+            let mut starts: Vec<Mat> = Vec::new();
+            for start in turns.iter().map(|(_, o)| o).chain(&occ).filter(|o| o.parent == parent).map(built_at) {
+                if start != transform && !starts.contains(&start) {
+                    starts.push(start);
+                }
+            }
+            let retry =
+                starts.into_iter().find_map(|start| Some((start, super::component_clone::paste(s, comp, occ.clone(), start, parent, p).ok()?)));
+            let Some((start, mut made)) = retry else {
+                // One placement has every axis outside it at one place only.
+                let apart = turns.split_first().and_then(|((one, at), rest)| Some((one, &rest.iter().find(|(_, o)| built_at(o) != built_at(at))?.0)));
+                let Some((one, other)) = apart else { return Err(refused) };
+                let name = &src.name;
+                let refused = match refused {
+                    EngineError::BadParams { msg, .. } => msg,
+                    other => other.to_string(),
+                };
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{refused}. {one} and {other} turn about axes outside {name}, read in two placements of {name} that stand apart, and one copy can't have both. \
+                         To copy it, roll the timeline back to before {one}, make a construction axis inside {name} where {one} has its axis now, \
+                         roll forward, edit {one} to turn about the new axis, and paste again"
+                    ),
+                ));
+            };
+            let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
+            let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
+            let step = add_move_step(s, parent, vec![(step, transform)])?;
+            if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
+                features.push(json!(step));
+            }
+            // The next copy of the same move checks the design against the model.
+            s.refresh();
+            made
+        }
     };
-    let built_at = |o: &solidcraft_doc::Occurrence| o.base_transform.unwrap_or(o.transform);
-    let turns = turns_about_outside_axes(s, comp);
-    let mut starts: Vec<Mat> = Vec::new();
-    for start in turns.iter().map(|(_, o)| o).chain(&occ).filter(|o| o.parent == parent).map(built_at) {
-        if start != transform && !starts.contains(&start) {
-            starts.push(start);
+    // The welds inside it come along (#24180 W59); not into the trial of an edited feature.
+    if !from.is_empty()
+        && s.redefining.is_none()
+        && let Some(id) = made.get("occurrence").and_then(Value::as_u64)
+    {
+        let copies = [(from, [beside, vec![id]].concat())];
+        let bodies = super::weld_along::copied_bodies(s, &copies, None);
+        let along = super::weld_along::carry(s, &bodies);
+        if let Some(reply) = made.as_object_mut() {
+            for (key, told) in [("welds", along.welds), ("weld_notes", along.notes)] {
+                if !told.is_empty() {
+                    reply.insert(key.into(), told.into());
+                }
+            }
         }
     }
-    let retry = starts.into_iter().find_map(|start| Some((start, super::component_clone::paste(s, comp, occ.clone(), start, parent, p).ok()?)));
-    let Some((start, mut made)) = retry else {
-        // One placement has every axis outside it at one place only.
-        let apart = turns.split_first().and_then(|((one, at), rest)| Some((one, &rest.iter().find(|(_, o)| built_at(o) != built_at(at))?.0)));
-        let Some((one, other)) = apart else { return Err(refused) };
-        let name = &src.name;
-        let refused = match refused {
-            EngineError::BadParams { msg, .. } => msg,
-            other => other.to_string(),
-        };
-        return Err(bad(
-            cmd,
-            format!(
-                "{refused}. {one} and {other} turn about axes outside {name}, read in two placements of {name} that stand apart, and one copy can't have both. \
-                 To copy it, roll the timeline back to before {one}, make a construction axis inside {name} where {one} has its axis now, \
-                 roll forward, edit {one} to turn about the new axis, and paste again"
-            ),
-        ));
-    };
-    let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
-    let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
-    let step = add_move_step(s, parent, vec![(step, transform)])?;
-    if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
-        features.push(json!(step));
-    }
-    // The next copy of the same move checks the design against the model.
-    s.refresh();
     Ok(made)
 }
 
@@ -2042,9 +2093,13 @@ fn place_occurrence(
                 }
             }
             repin_after_move(s, id);
+            if !result.reverted {
+                s.doc_mut().note_placed(id);
+            }
             return reply(result);
         }
         repin_after_move(s, id);
+        s.doc_mut().note_placed(id);
     } else {
         let (doc_transform, grounded) =
             s.doc.occurrences.iter().find(|o| o.id == id).map_or((solidcraft_doc::IDENTITY, false), |o| (o.transform, o.grounded));
@@ -2247,7 +2302,7 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     // refresh loop so features that read a changed placement are evaluated before the reply.
     s.joints_settled = None;
     let solved = s.refresh_with_joint_report(true).unwrap_or_default();
-    let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
+    let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.to_string()).collect();
     let transform = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?.transform;
     reply(GroundResult {
         occurrence: id,
@@ -2274,6 +2329,10 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let entry = bool_(p, "timeline").unwrap_or(true);
+    if !entry && (explicit || feature_name.is_some()) {
+        return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
+    }
 
     if explicit {
         let raw_moves = params.moves.unwrap_or_default();
@@ -2408,6 +2467,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: occ_ids.len(),
             joints: resolved_joints.len(),
             feature: Some(feature_id),
+            pending: 0,
             reverted,
             warning,
             param_warnings: Vec::new(),
@@ -2417,6 +2477,9 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
+    if !entry {
+        return capture_in_place::capture(s, &uncaptured);
+    }
     // As the timeline reads the steps: a move it would still read differently is kept as numbers, so
     // the part stays where it stands but no longer follows a parameter (#42919).
     let vals = s.doc.evaluation_values();
@@ -2529,6 +2592,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: 0,
             joints: 0,
             feature: None,
+            pending: 0,
             reverted: Vec::new(),
             warning: None,
             param_warnings: Vec::new(),
@@ -2575,7 +2639,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     let (reverted, warning) = put_back_by_joints(s, &uncaptured.keys().copied().collect());
-    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), reverted, warning, param_warnings: Vec::new() })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, reverted, warning, param_warnings: Vec::new() })
 }
 
 /// A move reads a bare number in a formula as a millimetre, the timeline in the design's unit
