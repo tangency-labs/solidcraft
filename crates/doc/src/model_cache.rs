@@ -698,6 +698,12 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The names other bodies lent faces in builds before (`FaceInfo::lent`), by face, beside
+        // `info` as well.
+        let lent: Vec<(usize, &String)> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.lent.as_ref()?))).collect();
+        if !lent.is_empty() {
+            record["lent"] = json!(lent);
+        }
         // The names faces had before a projected curve was laid out anew, beside `info` as well.
         let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
             names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
@@ -1193,6 +1199,10 @@ impl Model {
                         if let Some(code) = &r.error_code {
                             f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
                         }
+                        // What was picked on its faces says so ([`FeatureResult::failed_itself`]).
+                        if r.failed_itself {
+                            f["failed_itself"] = json!(true);
+                        }
                         if let Some(w) = &r.warning {
                             f["warning"] = json!(w);
                         }
@@ -1278,7 +1288,7 @@ impl Model {
                 records["rib_draft_records"] = json!(1);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
-                records["rim_anchor_records"] = json!(1);
+                records["rim_anchor_records"] = json!(rim_records(doc));
             }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
@@ -1444,6 +1454,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(lent) = n.get("lent") {
+                let lent: Vec<(usize, String)> = decode(lent).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in lent {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.lent = Some(name);
                 }
             }
             if let Some(earlier) = n.get("earlier") {
@@ -2515,6 +2531,7 @@ impl Model {
                 name: f.name.clone(),
                 error: None,
                 error_code: None,
+                failed_itself: false,
                 internal: false,
                 warning: None,
                 unsettled_warning: None,
@@ -2621,7 +2638,7 @@ impl Model {
         }
         // Another build's model is still shown as saved while it rebuilds. An extension held by an
         // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
-        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(rim_records(doc));
         if rim_anchors_missing && fingerprints_match {
             return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
@@ -2793,10 +2810,7 @@ impl Model {
                 && prepared_states.insert(at)
             {
                 prepared_now = true;
-                let original = matches!(
-                    &f.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                );
+                let original = crate::naming::makes_body_alone(&f.kind);
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
@@ -2838,6 +2852,7 @@ impl Model {
                 name: f.name.clone(),
                 error: error.filter(|_| failed),
                 error_code: error_code.filter(|_| failed),
+                failed_itself: failed && r.get("failed_itself").and_then(Json::as_bool).unwrap_or(false),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 unsettled_warning: None,
@@ -3172,6 +3187,13 @@ fn has_rim_source(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
 }
 
+/// Which sheets of `doc`'s saved model have their place around the rim: 1 as a sketch made them, 2
+/// also after a step that keeps their sides (#40636), where `doc` has one.
+fn rim_records(doc: &Document) -> u64 {
+    let keeps_sides = |f: &Feature| matches!(f.kind, FeatureKind::SurfaceExtend { .. } | FeatureKind::ReverseNormal { .. });
+    if doc.features.iter().any(keeps_sides) { 2 } else { 1 }
+}
+
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
 /// a fold's or a jog's staying side or a numbered pick of an extension
 /// ([`Document::with_settled_sheet_picks`]), or the sheet a feature that names no body took
@@ -3362,6 +3384,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),

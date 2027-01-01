@@ -2,8 +2,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    EdgeLoopParams, ParallelEdgesParams, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectFilterParams,
-    SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams, read_item,
+    EdgeLoopParams, ParallelEdgesParams, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectComponentsParams,
+    SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
+    read_item,
 };
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -13,10 +14,13 @@ use crate::{Sel, Session};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SelectSetParams>(), &["add", "items"]);
     assert_keys(input_schema_for::<super::BoundaryParams>(), &["add", "body", "faces", "holes"]);
+    assert_keys(input_schema_for::<super::TangentFacesParams>(), &["add", "body", "faces"]);
+    assert_keys(input_schema_for::<super::RegionParams>(), &["add", "body", "faces"]);
     assert_keys(input_schema_for::<SelectClearParams>(), &[]);
     assert_keys(input_schema_for::<SelectFilterParams>(), &["mode"]);
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);
     assert_keys(input_schema_for::<SameLookParams>(), &["body", "face"]);
+    assert_keys(input_schema_for::<SelectComponentsParams>(), &["by", "component"]);
     assert_keys(input_schema_for::<ParallelEdgesParams>(), &["body", "edge"]);
     assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body", "convexity"]);
 }
@@ -103,6 +107,8 @@ fn strict_keeps_todays_errors() {
         ("select.same_look", json!({})),
         ("select.same_look", json!({"body": "Missing"})),
         ("select.same_look", json!({"body": "Box1", "face": 99})),
+        ("select.components", json!({})),
+        ("select.components", json!({"component": "Missing"})),
         ("select.same_surface", json!({})),
         ("select.same_surface", json!({"face": 0})),
         ("select.same_surface", json!({"body": "Missing", "kind": "plane"})),
@@ -178,6 +184,15 @@ fn the_schemas_take_what_the_handler_reads() {
             (json!({"face": -1}), false),
             (json!({"face": 1.5}), false),
             (json!({"bodyy": "Box1"}), false),
+        ],
+    );
+    check(
+        input_schema_for::<SelectComponentsParams>(),
+        &[
+            (json!({}), true),
+            (json!({"component": "Bolt"}), true),
+            (json!({"component": 3, "by": "definition"}), true),
+            (json!({"components": ["Bolt"]}), false),
         ],
     );
     // The schema differs from the type in two cases: a face or edge with neither `index` nor
@@ -340,6 +355,7 @@ fn every_selection_kind_is_taken() {
         json!({"type": "external_sketch_curve", "sketch": 2, "id": "c1"}),
         json!({"type": "external_sketch_point", "sketch": 2, "id": "p1"}),
         json!({"type": "sketch_constraint", "id": "k1"}),
+        json!({"type": "sketch_pattern", "id": "pat1"}),
         json!({"type": "profile", "sketch": 2, "index": 0}),
         json!({"type": "plane", "name": "XY"}),
         json!({"type": "construction_point", "name": "P"}),
