@@ -7604,6 +7604,11 @@ impl Session {
         runs_on.run(|| self.execute_on_its_kernel(id, params))
     }
 
+    /// Set the insertion context on a dialog's scratch session before computing its commands.
+    pub fn set_open_history_folder(&mut self, folder: Option<solidcraft_doc::ids::ObjectId>) {
+        self.open_history_folder = folder;
+    }
+
     /// Run one command with the view's insertion context. A subsequent command, including
     /// one issued directly by a script, must not inherit the view's choice.
     pub fn execute_at_history_marker(&mut self, id: &str, params: &Value, folder: Option<solidcraft_doc::ids::ObjectId>) -> Result<Value> {

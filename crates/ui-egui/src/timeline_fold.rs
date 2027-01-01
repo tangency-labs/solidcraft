@@ -697,6 +697,11 @@ pub(crate) fn open_folder_at_marker(app: &SolveApp) -> Option<ObjectId> {
     if marker >= doc.features.len() || doc.timeline_groups.is_empty() {
         return None;
     }
+    // Remembered folds only describe an insertion target while their History is shown.
+    let visible = if app.preferences.history_in_browser { crate::browser::panel_open(app) } else { crate::timeline::panel_open(app) };
+    if !visible {
+        return None;
+    }
     if app.preferences.history_in_browser || crate::panel_runtime::history_at_side(app) {
         let feature = doc.features.get(before)?.id;
         let group = doc.timeline_groups.iter().find(|g| g.features.contains(&feature))?;
