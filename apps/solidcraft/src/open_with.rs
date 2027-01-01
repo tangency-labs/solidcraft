@@ -93,6 +93,9 @@ fn folder_command(path: &str) -> std::process::Command {
     let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
     if select {
         command.arg("-R");
+    } else if cfg!(target_os = "macos") {
+        // Plain `open` starts a folder whose name ends in `.app` instead of showing it.
+        command.args(["-a", "Finder"]);
     }
     command.arg(shown);
     command
@@ -120,8 +123,14 @@ mod tests {
     }
 
     fn opens_folder(folder: &std::path::Path) -> Vec<String> {
-        let folder = folder.display();
-        vec![if cfg!(target_os = "windows") { format!("\"{folder}\"") } else { folder.to_string() }]
+        let folder = folder.display().to_string();
+        if cfg!(target_os = "windows") {
+            vec![format!("\"{folder}\"")]
+        } else if cfg!(target_os = "macos") {
+            vec!["-a".to_string(), "Finder".to_string(), folder]
+        } else {
+            vec![folder]
+        }
     }
 
     #[test]
@@ -145,14 +154,17 @@ mod tests {
         assert_eq!(gone, opens_folder(&folder));
     }
 
-    /// #44883: a folder is opened itself, not the one it is in.
+    /// #44883: a folder is opened itself, not the one it is in, also one named like a macOS app.
     #[test]
     fn show_in_folder_opens_a_folder_itself() {
-        let folder = std::env::temp_dir().join(format!("solidcraft open, a=folder {}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let there = arguments(&folder.to_string_lossy());
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(there, opens_folder(&folder));
+        let base = std::env::temp_dir().join(format!("solidcraft open, a=folder {}", std::process::id()));
+        let app = base.join("Parts.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let [there, named_app, gone] = [&base, &app, &app.join("gone.sc")].map(|p| arguments(&p.to_string_lossy()));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(there, opens_folder(&base));
+        assert_eq!(named_app, opens_folder(&app));
+        assert_eq!(gone, opens_folder(&app));
     }
 
     #[test]
