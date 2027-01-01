@@ -10,11 +10,11 @@
 //! so the face was lost and the part came in open.
 //!
 //! The question is answered once, here, before any of them: a vertex within its accuracy of a pole
-//! is the pole. Its accuracy is the larger of what the file states for the part and what it states
-//! for that vertex ([`Assembly::state_vertex_tolerance`]). The vertex is put on the pole, as a
-//! vertex made where an edge passes through a pole is ([`Assembly::split_at_poles`]), and the edges
-//! that end at it run to the point of their curves nearest the pole. A vertex farther away than its
-//! accuracy is left where it is.
+//! is the pole. Its accuracy is the larger of what the file states for the part and one and a half
+//! times what it states for that vertex ([`Assembly::state_vertex_tolerance`]). The vertex is put
+//! on the pole, as a vertex made where an edge passes through a pole is
+//! ([`Assembly::split_at_poles`]), and the edges that end at it run to the point of their curves
+//! nearest the pole. A vertex farther away than its accuracy is left where it is.
 //!
 //! The other end of a seam that runs to a pole is settled with it. The check takes a vertex beside
 //! a seam for one on it only where it can prove that the seam's edge runs along the seam, and that
@@ -23,14 +23,34 @@
 
 use super::seams::axis;
 use super::*;
+use std::collections::BTreeSet;
 
 /// The least distance (mm) of a vertex from a pole that is an offset and not the rounding of a
 /// written coordinate: such a vertex is at the pole for every step already.
 const ROUNDING: f64 = 1e-9;
 
+/// How far a vertex reaches over the tolerance the file states for it alone. That tolerance holds
+/// the vertex to the curves of its edges, across them; along them an edge simply ends at the point
+/// nearest the vertex. A pole as far from it along the edge as the vertex may lie across it is the
+/// square root of two of that tolerance away. It is the margin a vertex's record tolerance has over
+/// its gap ([`VERTEX_GAP_MARGIN`]), at which the seams ask the same question, so that no vertex is
+/// a pole to them that is none here.
+const OWN_TOLERANCE_REACH: f64 = VERTEX_GAP_MARGIN;
+
 /// Steps of the search for the point of a curve nearest a pole, from the end of an edge that lies
 /// within a file's accuracy of it.
 const STEPS: usize = 16;
+
+/// The pole of `surface` nearest `at` that a vertex there stands for: one within `stated`, what the
+/// file states for the part, or within [`OWN_TOLERANCE_REACH`] of `own`, the tolerance it states for
+/// that vertex alone (0 where it states none). `None` for a surface without poles, and for a vertex
+/// farther from each than its accuracy.
+pub fn pole_stood_for(surface: &BSurface, at: [f64; 3], stated: f64, own: f64) -> Option<[f64; 3]> {
+    let reach = stated.max((OWN_TOLERANCE_REACH * own).min(MAX_TOLERANCE));
+    let at = Vec3::from(at);
+    let poles = axis(surface)?.poles.into_iter().flatten().map(|p| (p.dist(at), p)).filter(|(gap, _)| *gap <= reach);
+    poles.min_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, p)| [p.x, p.y, p.z])
+}
 
 /// A vertex to put on a pole.
 struct Seat {
@@ -68,9 +88,10 @@ impl Assembly<'_> {
                 }
             }
         }
+        let off = self.off_a_face(&seats)?;
         let mut moved = 0;
         for (v, seat) in &seats {
-            moved += usize::from(self.seat(*v, seat, at.get(v).map_or(&[], Vec::as_slice), &seats)?);
+            moved += usize::from(self.seat(*v, seat, at.get(v).map_or(&[], Vec::as_slice), &seats, off.contains(v))?);
         }
         Ok(moved)
     }
@@ -79,23 +100,28 @@ impl Assembly<'_> {
     fn pole_seats(&self) -> R<BTreeMap<u32, Seat>> {
         let mut seats: BTreeMap<u32, Seat> = BTreeMap::new();
         for face in &self.faces {
-            let Some(ax) = axis(&face.surface) else { continue };
-            for pole in ax.poles.iter().flatten() {
-                let mut near = |v: u32| -> R<()> {
-                    let gap = self.vertex_at(v)?.dist(*pole);
-                    if gap <= self.vertex_accuracy(v) && seats.get(&v).is_none_or(|s| gap < s.gap) {
-                        seats.insert(v, Seat { pole: *pole, gap });
-                    }
-                    Ok(())
+            if axis(&face.surface).is_none_or(|ax| ax.poles.iter().flatten().next().is_none()) {
+                continue;
+            }
+            let mut near = |v: u32| -> R<()> {
+                let at = self.vertex_at(v)?;
+                let Some(pole) = pole_stood_for(&face.surface, [at.x, at.y, at.z], self.tol.max(self.stated), self.own_tolerance(v)) else {
+                    return Ok(());
                 };
-                for l in &face.loops {
-                    match l {
-                        Bound::Vertex(v) => near(*v)?,
-                        Bound::Edges(es) => {
-                            for (e, _) in es {
-                                for v in self.edges.get(*e as usize).ok_or("edge reference")?.vertices {
-                                    near(v)?;
-                                }
+                let pole = Vec3::from(pole);
+                let gap = at.dist(pole);
+                if seats.get(&v).is_none_or(|s| gap < s.gap) {
+                    seats.insert(v, Seat { pole, gap });
+                }
+                Ok(())
+            };
+            for l in &face.loops {
+                match l {
+                    Bound::Vertex(v) => near(*v)?,
+                    Bound::Edges(es) => {
+                        for (e, _) in es {
+                            for v in self.edges.get(*e as usize).ok_or("edge reference")?.vertices {
+                                near(v)?;
                             }
                         }
                     }
@@ -115,10 +141,8 @@ impl Assembly<'_> {
             let pole = |p: Vec3| ax.poles.iter().flatten().any(|q| q.dist(p) <= ROUNDING);
             for l in &face.loops {
                 let Bound::Edges(es) = l else { continue };
-                for (e, forward) in es {
-                    if !forward || !es.contains(&(*e, false)) {
-                        continue;
-                    }
+                let back: BTreeSet<u32> = es.iter().filter(|(_, forward)| !forward).map(|(e, _)| *e).collect();
+                for (e, _) in es.iter().filter(|(e, forward)| *forward && back.contains(e)) {
                     let edge = self.edges.get(*e as usize).ok_or("edge reference")?;
                     let [a, b] = edge.vertices;
                     let (at_a, at_b) = (pole(self.vertex_at(a)?), pole(self.vertex_at(b)?));
@@ -136,29 +160,49 @@ impl Assembly<'_> {
                 }
             }
         }
-        for (v, (end, moved)) in &ends {
-            // The other edges and faces at the vertex keep it as far off them as it was and as it
-            // was moved.
-            let mut cover: f64 = 0.0;
-            for edge in self.edges.iter().filter(|e| e.vertices.contains(v)) {
-                let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                for (t, x) in edge.interval.into_iter().zip(edge.vertices) {
-                    if x == *v {
-                        cover = cover.max(curve.point(t).ok_or("edge point")?.dist(*end));
-                    }
+        if ends.is_empty() {
+            return Ok(0);
+        }
+        // The other edges at the vertex run to their points nearest it too. They and the faces keep
+        // it as far off them as it is then and as it was moved.
+        let mut covers: BTreeMap<u32, [f64; 2]> = ends.iter().map(|(v, (_, moved))| (*v, [0.0, *moved])).collect();
+        for edge in &mut self.edges {
+            if !edge.vertices.iter().any(|v| ends.contains_key(v)) {
+                continue;
+            }
+            let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+            let natural = edge.curve.natural();
+            let was = edge.interval;
+            let mut run = was;
+            for (k, v) in edge.vertices.into_iter().enumerate() {
+                let (Some((end, _)), Some([before, after]), Some(from)) = (ends.get(&v), covers.get_mut(&v), was.get(k)) else { continue };
+                let at = Vec3::from(self.vertices.get(v as usize).ok_or("vertex reference")?.point);
+                *before = before.max(curve.point(*from).ok_or("edge point")?.dist(at));
+                let Some((t, gap)) = nearest_from(&curve, natural, was, k, *end) else { continue };
+                *after = after.max(gap);
+                if let Some(x) = run.get_mut(k) {
+                    *x = t;
                 }
             }
-            let stated = self.stated;
-            let x = self.vertices.get_mut(*v as usize).ok_or("vertex reference")?;
-            x.point = [end.x, end.y, end.z];
-            x.tolerance = x.tolerance.max(vertex_cover(cover.max(*moved), stated));
+            let ([from, to], [start, end]) = (was, run);
+            // A closed edge stays one whole turn of its curve, from the vertex to itself.
+            edge.interval = if edge.vertices.first() == edge.vertices.last() { [start, to + (start - from)] } else { [start, end] };
+        }
+        for (v, (end, _)) in &ends {
+            let [before, after] = covers.get(v).copied().unwrap_or_default();
+            self.put(*v, *end, before, after)?;
         }
         Ok(ends.len())
     }
 
-    /// How far from its written point vertex `v` may stand for a point.
+    /// How far from its written point vertex `v` may stand for a pole: what the file states for
+    /// the part, and [`OWN_TOLERANCE_REACH`] of what it states for the vertex.
     fn vertex_accuracy(&self, v: u32) -> f64 {
-        self.tol.max(self.stated).max(self.stated_vertices.get(&v).copied().unwrap_or(0.0))
+        self.tol.max(self.stated).max((OWN_TOLERANCE_REACH * self.own_tolerance(v)).min(MAX_TOLERANCE))
+    }
+
+    fn own_tolerance(&self, v: u32) -> f64 {
+        self.stated_vertices.get(&v).copied().unwrap_or(0.0)
     }
 
     fn vertex_at(&self, v: u32) -> R<Vec3> {
@@ -166,12 +210,12 @@ impl Assembly<'_> {
     }
 
     /// Put vertex `v` on the pole of `seat`, the edge ends `ends` (edge, end) at it run to the
-    /// pole. Left as it is where that would leave an edge no length (both its vertices beside one
+    /// pole; `off_a_face` says that it also bounds a face without the pole. Left as it is where that would leave an edge no length (both its vertices beside one
     /// pole: a small edge the file keeps there), or put it farther off a curve than a record's
     /// tolerance covers.
-    fn seat(&mut self, v: u32, seat: &Seat, ends: &[(usize, usize)], seats: &BTreeMap<u32, Seat>) -> R<bool> {
+    fn seat(&mut self, v: u32, seat: &Seat, ends: &[(usize, usize)], seats: &BTreeMap<u32, Seat>, off_a_face: bool) -> R<bool> {
         let mut intervals: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
-        let mut cover: f64 = 0.0;
+        let (at, mut before, mut cover) = (self.vertex_at(v)?, 0.0_f64, 0.0_f64);
         for &(e, k) in ends {
             let edge = self.edges.get(e).ok_or("edge reference")?;
             let [a, b] = edge.vertices;
@@ -181,6 +225,8 @@ impl Assembly<'_> {
             }
             let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let interval = intervals.entry(e).or_insert(edge.interval);
+            let end = edge.interval.get(k).and_then(|t| curve.point(*t)).ok_or("edge point")?;
+            before = before.max(end.dist(at));
             let Some((t, gap)) = nearest_from(&curve, edge.curve.natural(), *interval, k, seat.pole) else { return Ok(false) };
             if let Some(end) = interval.get_mut(k) {
                 *end = t;
@@ -188,7 +234,7 @@ impl Assembly<'_> {
             cover = cover.max(gap);
         }
         // A face that does not have this pole keeps the vertex as far off it as it was moved.
-        if self.bounds_a_face_without(v, seat.pole)? {
+        if off_a_face {
             cover = cover.max(seat.gap);
         }
         if !(VERTEX_GAP_MARGIN * cover <= MAX_TOLERANCE) {
@@ -199,32 +245,46 @@ impl Assembly<'_> {
                 edge.interval = interval;
             }
         }
-        let stated = self.stated;
-        let x = self.vertices.get_mut(v as usize).ok_or("vertex reference")?;
-        x.point = [seat.pole.x, seat.pole.y, seat.pole.z];
-        x.tolerance = x.tolerance.max(vertex_cover(cover, stated));
+        self.put(v, seat.pole, before, cover)?;
         Ok(true)
     }
 
-    /// Whether `v` bounds a face that has no pole at `pole`.
-    fn bounds_a_face_without(&self, v: u32, pole: Vec3) -> R<bool> {
+    /// Move vertex `v` to `to`. Its tolerance covers `after`, its gap there; one that covered no more
+    /// than `before`, its gap where it was, is not kept: a vertex on a pole is held to it, and the
+    /// check takes one of a wide tolerance for a defect of its own (`SmBrep` Test #82).
+    fn put(&mut self, v: u32, to: Vec3, before: f64, after: f64) -> R<()> {
+        let (tol, stated) = (self.tol, self.stated);
+        let x = self.vertices.get_mut(v as usize).ok_or("vertex reference")?;
+        x.point = [to.x, to.y, to.z];
+        // The same gap measured twice is the same to rounding.
+        let for_the_gap = x.tolerance <= vertex_cover(before, stated).max(tol) * (1.0 + 1e-9);
+        let kept = if for_the_gap { tol } else { x.tolerance };
+        x.tolerance = kept.max(vertex_cover(after, stated));
+        Ok(())
+    }
+
+    /// The vertices of `seats` that also bound a face without their pole.
+    fn off_a_face(&self, seats: &BTreeMap<u32, Seat>) -> R<BTreeSet<u32>> {
+        let mut off = BTreeSet::new();
         for face in &self.faces {
-            let mut bounds = false;
+            let poles: Vec<Vec3> = axis(&face.surface).iter().flat_map(|ax| ax.poles).flatten().collect();
+            let mut look = |v: u32| {
+                if seats.get(&v).is_some_and(|s| !poles.iter().any(|p| p.dist(s.pole) <= ROUNDING)) {
+                    off.insert(v);
+                }
+            };
             for l in &face.loops {
                 match l {
-                    Bound::Vertex(x) => bounds |= *x == v,
+                    Bound::Vertex(v) => look(*v),
                     Bound::Edges(es) => {
                         for (e, _) in es {
-                            bounds |= self.edges.get(*e as usize).ok_or("edge reference")?.vertices.contains(&v);
+                            self.edges.get(*e as usize).ok_or("edge reference")?.vertices.into_iter().for_each(&mut look);
                         }
                     }
                 }
             }
-            if bounds && !axis(&face.surface).is_some_and(|ax| ax.poles.iter().flatten().any(|p| p.dist(pole) <= ROUNDING)) {
-                return Ok(true);
-            }
         }
-        Ok(false)
+        Ok(off)
     }
 }
 

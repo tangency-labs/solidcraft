@@ -37,6 +37,9 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     // The writer has no form for a trimmed ellipse of a placed solid, which cadmpeg states as a
     // stretched and then placed circle, and would leave its faces out.
     crate::cadir::restate_stretched_ellipses(&mut ir);
+    // STEP states one accuracy for the part and has no place for a vertex's own, by which the top
+    // point of a dome may lie beside its pole.
+    crate::cadir::seat_vertices_on_poles(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
     }

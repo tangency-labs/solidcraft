@@ -48,6 +48,7 @@ mod exterior_voids;
 mod frames;
 mod hollows;
 mod poles;
+pub use poles::pole_stood_for;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -117,18 +118,20 @@ fn go_on() -> R<()> {
 /// its gap from the curve is covered too where the same bound reaches it, by the least record
 /// tolerance the check takes for it: twice `geom::tol::vertex_tol_covering_gap`, whose pad covers
 /// the check measuring the gap again. That vertex grows no more than it must, so its ball stays
-/// clear of the edges near it. A gap from the curve or the face within what the file states is
-/// covered the same way: the file says the point is on them, and a tolerance of no more than it
-/// states left the check to take it for off them from a quarter of that. A vertex is raised only
-/// where its zone (half the cover) stays short of every vertex it shares an edge with, so its ball
-/// reaches none of them, and the cover is under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times
-/// the body's tolerance; otherwise it keeps its tolerance and the check names the gap, as before.
-/// Run on the finished, validated record, so the reader's own decisions (vertices joined, poles,
-/// seams) keep the reach they were made with; a curve, pcurve or surface that does not evaluate is
-/// the record check's to name. The edges whose gaps these are are named in the body's note already
-/// (`raised_edges`).
+/// clear of the edges near it. In a part read at the tolerance its file states, a gap from the
+/// curve or the face within it is covered the same way: the file says the point is on them, and a
+/// tolerance of no more than the stated one left the check to take it for off them from a quarter
+/// of that. (A part read finer has edges of about the stated tolerance, so its vertices do not
+/// grow past that.) A vertex is raised only where its zone (half the cover) stays short of every
+/// vertex it shares an edge with, so its ball reaches none of them, and the cover is under
+/// [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it keeps its
+/// tolerance and the check names the gap, as before. Run on the finished, validated record, so the
+/// reader's own decisions (vertices joined, poles, seams) keep the reach they were made with; a
+/// curve, pcurve or surface that does not evaluate is the record check's to name. The edges whose
+/// gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
     let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
+    let as_stated = brep.tolerance >= stated;
     let mut need = vec![0.0f64; brep.vertices.len()];
     // Each vertex's distance to the nearest vertex it shares an edge with.
     let mut apart = vec![f64::INFINITY; brep.vertices.len()];
@@ -160,14 +163,14 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
                     // kernel's zone is half of it.
                     let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
                     let least = |gap: f64| 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
-                    if gap <= stated {
+                    if as_stated && gap <= stated {
                         cover = cover.max(least(gap));
                     }
                     if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
                         let off = s.dist(p);
                         cover = cover.max(vertex_cover(off, stated.max(edge_gap)));
-                        if off <= stated {
+                        if as_stated && off <= stated {
                             cover = cover.max(least(off));
                         }
                         if least(gap) <= edge_gap {

@@ -2318,3 +2318,74 @@ fn a_rebuilt_solid_is_told_by_where_its_faces_lie() {
     assert_eq!(design::check_against(&[across.clone(), along.clone()], &[along.clone(), across_again.clone()]), Ok(Vec::new()));
     assert!(design::check_against(&[across.clone(), across_again], &[along, across]).is_err());
 }
+
+// A plate of 60 x 40 x 10 mm, its corner at the origin, and a ball of radius 12 mm about (30, 20, 12) mm
+// joined to it. The ball's round face is bounded by its rim on the plate's top, z = 10 mm, and by its
+// seam in the plane y = 20 mm, which runs from the rim up to the ball's top and back.
+//
+// Seven faces: the plate's six and the ball's. By hand the ball rises h = 14 mm over the plate's top,
+// so the part's volume is 60 * 40 * 10 + pi h^2 (3 * 12 - h) / 3 = 28515.5 mm^3.
+
+/// The part as STEP, stating an accuracy of 0.005 mm, its curves and surfaces exact and the ball's top
+/// point written [`DOMED_PLATE_TOP`]: 0.002 mm beside (30, 20, 24) mm, where it belongs.
+const DOMED_PLATE_STEP: &str = include_str!("fixtures/domed_plate.step");
+const DOMED_PLATE_TOP: &str = "CARTESIAN_POINT('',(30.002,20.0,24.0))";
+/// The same part saved by FreeCAD, which states 1e-7 mm for every face, edge and vertex but the top
+/// point's: that lies 0.0015 mm beside its place along x and along y, and states as much for itself
+/// (`fixtures/make_domed_plate_fcstd.py`, FreeCAD 26.3).
+const DOMED_PLATE_FCSTD: &[u8] = include_bytes!("fixtures/domed_plate.FCStd");
+
+/// The plate of [`DOMED_PLATE_STEP`] with its ball's top point `off` its place.
+fn domed_plate(off: [f64; 3]) -> crate::StepFeature {
+    assert_eq!(DOMED_PLATE_STEP.matches(DOMED_PLATE_TOP).count(), 1);
+    let [x, y, z] = [30.0 + off[0], 20.0 + off[1], 24.0 + off[2]];
+    let text = DOMED_PLATE_STEP.replace(DOMED_PLATE_TOP, &format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"));
+    read(text.as_bytes(), "domed_plate.step", crate::StepReader::SolidCraft)
+}
+
+/// The import is the plate: one closed solid of seven faces and the volume worked out by hand, and
+/// nothing about it to repair.
+fn is_the_domed_plate(sf: &crate::StepFeature, what: &str) {
+    let volume = 24_000.0 + std::f64::consts::PI * 14.0 * 14.0 * (36.0 - 14.0) / 3.0;
+    assert_eq!(sf.import.bodies.len(), 1, "{what}: {:?}", sf.import.warnings);
+    let body = &sf.import.bodies[0].body;
+    assert!(!body.is_surface(), "{what}: open: {:?}", sf.import.warnings);
+    assert_eq!(body.face_count(), 7, "{what}: {:?}", sf.import.warnings);
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((got - volume).abs() < 0.05, "{what}: {got} mm3, by hand {volume}");
+    assert!(sf.import.report.issues.iter().all(|i| i.kind != solidcraft_kernel::IssueKind::NeedsRepair), "{what}: {:?}", sf.import.report.issues);
+}
+
+/// #46165: the ball's top point beside its place by no more than the file states, along each axis
+/// and both ways. Between about 0.0005 and 0.005 mm the round face was left out and the plate came in
+/// open; nearer, it needed repair.
+#[test]
+fn a_domed_plate_whose_top_point_is_off_within_the_files_accuracy_comes_in_whole() {
+    is_the_domed_plate(&read(DOMED_PLATE_STEP.as_bytes(), "domed_plate.step", crate::StepReader::SolidCraft), "as the file is");
+    is_the_domed_plate(&domed_plate([0.0; 3]), "in its place");
+    for length in [1e-4, 1e-3, 2e-3, 4.9e-3] {
+        for axis in 0..3 {
+            for off in [length, -length] {
+                let off = std::array::from_fn(|k| if k == axis { off } else { 0.0 });
+                is_the_domed_plate(&domed_plate(off), &format!("{off:?}"));
+            }
+        }
+    }
+}
+
+/// #46165: a top point farther off than the file states is not taken for the ball's top without a word.
+#[test]
+fn a_domed_plate_whose_top_point_is_off_by_more_than_the_files_accuracy_says_so() {
+    for off in [[0.0, 0.02, 0.0], [0.0, -0.02, 0.0], [0.0, 0.0, 0.02], [0.0, 0.0, -0.02]] {
+        let sf = domed_plate(off);
+        assert!(!sf.import.report.issues.is_empty(), "{off:?}: nothing said");
+    }
+}
+
+/// #46169: the same plate from a FreeCAD file, which states a tolerance for the top point alone.
+#[test]
+fn a_domed_plate_whose_top_vertex_states_its_own_tolerance_comes_in_whole() {
+    for reader in READERS {
+        is_the_domed_plate(&read(DOMED_PLATE_FCSTD, "domed_plate.FCStd", reader), &format!("{reader:?}"));
+    }
+}

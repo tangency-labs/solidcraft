@@ -41,6 +41,7 @@
 //!   knots, not the one written, so `Trims` does not keep a record's own (u, v) curves.
 
 mod geometry;
+mod poles;
 mod write;
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,7 @@ const MAX_NAMED_FACES: usize = 64;
 
 use geometry::R;
 pub use geometry::restate_stretched_ellipses;
+pub use poles::seat_vertices_on_poles;
 pub use write::WriteError;
 pub use write::Written;
 pub use write::write_body;
