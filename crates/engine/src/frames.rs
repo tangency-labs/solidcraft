@@ -12,6 +12,7 @@
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
 
@@ -656,6 +657,70 @@ fn frame_at(
         *shown = placements;
     }
     best.map(|(_, m, names)| (m, names))
+}
+
+/// The body whose frame a hole's picked place `p` goes into: the one the hole cuts, since the hole is
+/// drilled at its saved place read in that body's frame (#44929), not the one under the pick. `None`
+/// for a place on no face and over no opening, for a hole that names no body and has a face under
+/// it (that face's body is the one it cuts), and where `body` says whose place it is.
+fn hole_cut_body(s: &Session, world: &solidcraft_doc::ModelState, f: &Frames, hole: &Map<String, Value>, p: Vec3) -> Option<String> {
+    if hole.get("body").is_some_and(|b| !b.is_null()) {
+        return None;
+    }
+    let mut near = Vec::new();
+    let under = frame_at(s, world, f, p, None, Some(&mut near));
+    let over = |b: &&solidcraft_doc::ModelBody| {
+        let near = b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(1.0).contains(p));
+        near && !b.body.is_mesh() && {
+            let mut one = solidcraft_doc::ModelState::default();
+            one.bodies.push((*b).clone());
+            solidcraft_doc::on_a_face_exactly(&one, p)
+        }
+    };
+    let listed = |key: &str| -> Vec<String> {
+        let names = hole.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        names.iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let mut named = [listed("participants"), listed("targets")].into_iter().find(|names| !names.is_empty()).unwrap_or_default();
+    let features = hole.get("target_features").filter(|t| !t.is_null());
+    if let Some(features) = features {
+        let st = s.model.state();
+        for v in features.as_array().map_or(std::slice::from_ref(features), Vec::as_slice) {
+            let id = v.as_u64().or_else(|| s.doc.find_feature(v.as_str()?).map(|f| f.id));
+            named.extend(id.into_iter().flat_map(|id| st.feature_body_names(id)).map(ToString::to_string));
+        }
+    }
+    if named.is_empty() || named.iter().any(|name| name == "*") {
+        if under.is_some() || features.is_some() {
+            return None;
+        }
+        // An opening: of the active component's own body first.
+        let mut open: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| s.body_visible(&b.name)).filter(over).collect();
+        let own = |b: &solidcraft_doc::ModelBody| s.doc.model_body_component(b) == s.active_component;
+        open.sort_by_key(|b| !own(b));
+        // Through another part's opening the hole goes on into the active component's own body.
+        let has_own = world.bodies.iter().any(|b| own(b) && s.body_visible(&b.name));
+        return open.first().filter(|b| own(b) || !has_own).map(|b| b.name.clone());
+    }
+    if under.is_none() && !world.bodies.iter().any(|b| over(&b)) {
+        return None;
+    }
+    // Every placement of the bodies named: a part placed twice is drilled where it is picked.
+    let cut: Vec<&solidcraft_doc::ModelBody> = f
+        .bodies(s)
+        .iter()
+        .filter(|(shown, own, _)| named.iter().any(|name| name == shown || name == own))
+        .filter_map(|(shown, ..)| world.body(shown))
+        .collect();
+    // Of several, the one the place is on, else the one it is over an opening of, else the nearest.
+    let away = |b: &solidcraft_doc::ModelBody| {
+        b.body.exact_bounds().map_or(f64::INFINITY, |r| {
+            let within = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi);
+            p.dist(Vec3::new(within(p.x, r.min.x, r.max.x), within(p.y, r.min.y, r.max.y), within(p.z, r.min.z, r.max.z)))
+        })
+    };
+    let on = cut.iter().find(|b| near.contains(&b.name)).or_else(|| cut.iter().find(|b| over(b)));
+    on.or_else(|| cut.iter().min_by(|a, b| away(a).total_cmp(&away(b)))).map(|b| b.name.clone())
 }
 
 /// How far `p` is from the faces of `b`, when it lies on them: within a thousandth of the body's
@@ -1502,6 +1567,16 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// face: other world points that go with the pick (a hole's To Object point) go into it too.
 pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
+}
+
+/// The running command's pick seen at `from` counts as made at `to`, a point in the same frame.
+pub(crate) fn move_pick(from: Vec3, to: Vec3) {
+    PICKS.with(|picks| {
+        for pick in picks.borrow_mut().iter_mut().filter(|p| p.local == from) {
+            pick.local = to;
+            pick.world = solidcraft_doc::apply_point(&pick.frame, to);
+        }
+    });
 }
 
 /// The frame the running command's `nth` pick seen at `point` was taken into (counting from 0, as
@@ -2764,6 +2839,12 @@ fn map_local_with_input(
                         remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new(), m.f.active);
                     }
                     local
+                }
+                Pick if matches!(id, "solid.hole" | "sheet.hardware")
+                    && let Some(p) = crate::params::vec3(v)
+                    && let Some(cut) = hole_cut_body(s, world, &m.f, obj, p) =>
+                {
+                    m.pick(v, Some(&cut))
                 }
                 Pick => m.pick(v, body.as_deref()),
                 Picks

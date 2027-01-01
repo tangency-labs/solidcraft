@@ -412,7 +412,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point; or {point: [x,y,z], face|edge|vertex: name, body: name}, a place picked there before a change that moved it), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
-            "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
+            "measure_from?: \"entry_face\" (default; a hole with a depth picked on a face of another part, moved apart from the body it drills, counts from that pick) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); edge and circle also take {point: [x,y,z], edge: name, body: name}; ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
@@ -3465,7 +3465,16 @@ fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<Str
     if matches!(kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. }) {
         return Ok(Vec::new());
     }
-    let st = s.model.state();
+    let mut st = s.model.state();
+    // A place picked on one part and kept in the frame of another, the one the hole cuts, can meet
+    // a face there of a part that stands elsewhere: only parts placed alike tell its name.
+    if let FeatureKind::Hole { position, .. } = kind
+        && let Some(frame) = crate::frames::picked_frame(position.0)
+        && crate::frames::placed(s)
+    {
+        let here = bodies_placed_in(s, &frame);
+        std::sync::Arc::make_mut(&mut st).bodies.retain(|b| here.contains(&b.name));
+    }
     let all = solidcraft_doc::face_point_names(&s.doc, &st, kind, s.active_component)?;
     let drilled = string_list_or_default(p, "participants");
     if drilled.is_empty() || drilled.iter().any(|b| b == "*") {
@@ -10500,6 +10509,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         None
     };
+    // Over an opening no body is under the position. It is then in the active component's frame, so
+    // only a body placed as that component is can be compared with it: any other part can have a
+    // face at the same numbers in its own frame, however far away it stands.
+    let comparable = (picked.is_none() && crate::frames::placed(s) && (crate::frames::mapped() || at.is_some()))
+        .then(|| bodies_placed_in(s, &if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY }));
     // On a face, in the air or inside: decided on the exact faces, never the display mesh, whose
     // reach grows with the part (a start 6 mm over a 2 m plate would count as on its top), and on
     // the placed bodies where the position is in the world: a moved component's body is not where
@@ -10575,12 +10589,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 } else {
                     &named
                 };
-                let st = s.model.state();
-                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
+                // The point of the sketch is the place only where no `position` is given with it.
+                let sketch = points.as_ref().filter(|_| p.get("position").is_none_or(Value::is_null)).map(|(sp, _, _)| sp.sketch.0);
+                let (st, at, scope, frame) = hole_direction_place(s, position, sketch, at.is_some(), scope)?;
+                let d = solidcraft_doc::hole_direction_at(&st, at, &scope).ok_or_else(|| {
                     // A mesh body has no faces: name it and the way out, not `direction` (#31200).
-                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, position);
+                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, at);
                     bad(cmd, why.as_deref().unwrap_or("no face at `position`; give `direction`"))
                 })?;
+                let d = match frame.as_ref().and_then(solidcraft_doc::mat_inverse) {
+                    Some(inverse) => solidcraft_doc::apply_vector(&inverse, d),
+                    None => d,
+                };
                 (solidcraft_doc::dir_expr(d), d)
             }
         },
@@ -10588,6 +10608,26 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
+    // With `body` the place is that body's own already, as Edit Hole sends one that isn't moved.
+    let placed_already = p.get("body").is_some_and(|b| !b.is_null());
+    let (position, measure_from) = if points.is_none() && at.is_none() && references.is_empty() && !from_position && !placed_already {
+        let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+        match start_beside_cut_body(s, position, direction)? {
+            // Picked on a face of another part: the depths count from the pick.
+            Some((_, true)) if hardware.is_none() && !given("measure_from") && (given("depth") || given("cb_depth")) => {
+                (position, solidcraft_doc::HoleMeasure::Position)
+            }
+            // Over another part's opening, or with no depth to count: placed on the face it enters,
+            // where Edit Hole shows it.
+            Some((start, _)) if !given("measure_from") => {
+                crate::frames::move_pick(position, start);
+                (start, measure_from)
+            }
+            _ => (position, measure_from),
+        }
+    } else {
+        (position, measure_from)
+    };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -10842,7 +10882,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             } else if (points.is_none() || onto_face)
                 && !off_face
                 && !position_in_component
-                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
+                && let Some(body) =
+                    body_of_other_component_at(s, position, picked.as_deref().or(comparable.as_deref())).or_else(|| match picked.as_deref() {
+                        // Over an opening, no face is there: the body it is an opening of.
+                        Some([one]) if s.model.state().body(one).is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => {
+                            Some(one.clone())
+                        }
+                        _ => None,
+                    })
             {
                 // A hole picked on a body of another component (a moved one, shown where it is
                 // placed) cuts that body: the pick is already in that body's frame, and the
@@ -11117,6 +11164,100 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
     let st = s.model.state();
     let body = body_with_face_at(&st, p, |b| picked.is_none_or(|names| names.contains(&b.name)))?;
     (s.doc.model_body_component(body) != s.active_component).then(|| body.name.clone())
+}
+
+/// Where the faces around a hole's `position` tell the way it drills: the model, the point in it,
+/// the bodies whose faces count first, and the frame a direction found there is turned out of.
+///
+/// In a design with placed parts, the hole's own bodies (`scope`, else the active component's) are
+/// looked at alone, in their own frame, when one has a face there or an opening the point is over:
+/// another part's own frame puts it somewhere else, and one standing in the opening must not turn
+/// the hole. Otherwise every part is looked at where the model shows it. `sketch` is the sketch of a
+/// Single hole's point, and `typed` says the position was given as expressions.
+fn hole_direction_place(
+    s: &Session,
+    position: Vec3,
+    sketch: Option<u64>,
+    typed: bool,
+    scope: &[String],
+) -> crate::Result<(std::sync::Arc<solidcraft_doc::ModelState>, Vec3, Vec<String>, Option<solidcraft_doc::Mat>)> {
+    let mut st = s.model.state();
+    let mapped = crate::frames::mapped();
+    let known = match sketch {
+        Some(id) => s.doc.feature(id).is_some_and(|f| f.component == s.active_component),
+        None => mapped || typed,
+    };
+    if !known || !crate::frames::placed(s) {
+        return Ok((st, position, scope.to_vec(), None));
+    }
+    let frame = match crate::frames::picked_frame(position).filter(|_| sketch.is_none()) {
+        Some(frame) => frame,
+        None if sketch.is_some() || mapped => s.active_component_frame(),
+        None => solidcraft_doc::IDENTITY,
+    };
+    let scoped: Vec<&str> = st.bodies.iter().filter(|b| scope.contains(&b.name)).map(|b| b.definition_name()).collect();
+    let shown = s.body_frames().iter().filter(|(_, own, _)| scoped.contains(&own.as_str())).map(|(world, _, _)| world.clone()).collect();
+    let here = bodies_placed_in(s, &frame);
+    let own = |b: &solidcraft_doc::ModelBody| {
+        !b.body.is_mesh()
+            && here.contains(&b.name)
+            && if scope.is_empty() { s.doc.model_body_component(b) == s.active_component } else { scope.contains(&b.name) }
+    };
+    std::sync::Arc::make_mut(&mut st).bodies.retain(own);
+    // Just inside a round face, as its display facets give a pick, the reach is every part's.
+    let inside = st.bodies.iter().any(|b| matches!(b.body.classify_point(position), Ok(solidcraft_kernel::PointClass::Inside)));
+    if !inside && solidcraft_doc::on_a_face_exactly(&st, position) {
+        return Ok((st, position, scope.to_vec(), None));
+    }
+    Ok((s.world_state()?, solidcraft_doc::apply_point(&frame, position), shown, Some(frame)))
+}
+
+/// For a hole picked on another part, placed apart from the body it cuts: where the axis from
+/// `position` enters that body, and whether the pick is on a face of the other part (else it is over
+/// an opening in it). Evaluation reads the place in the cut body's own frame, where the other part
+/// may be anywhere: left at the pick, the depth would count from whichever face is met there.
+/// `None` for a pick on the cut body itself, or on a part placed as it is.
+fn start_beside_cut_body(s: &Session, position: Vec3, direction: Vec3) -> crate::Result<Option<(Vec3, bool)>> {
+    let (Some(frame), Some(world)) = (crate::frames::picked_frame(position), crate::frames::picked_world(position, 0)) else {
+        return Ok(None);
+    };
+    let st = s.model.state();
+    let names = crate::frames::picked(position).unwrap_or_default();
+    let Some(cut) = model_bodies_of(s, names).unwrap_or_default().first().and_then(|name| st.body(name)) else { return Ok(None) };
+    let alone = |b: &solidcraft_doc::ModelBody| {
+        let mut one = solidcraft_doc::ModelState::default();
+        one.bodies.push(b.clone());
+        one
+    };
+    let own = alone(cut);
+    if cut.body.is_mesh() || solidcraft_doc::on_a_face_exactly(&own, position) {
+        return Ok(None);
+    }
+    let shown = s.world_state()?;
+    let mut on_face = false;
+    let mut found = false;
+    for b in shown.bodies.iter().filter(|b| !b.body.is_mesh() && b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(1.0).contains(world))) {
+        if !solidcraft_doc::on_a_face_exactly(&alone(b), world) {
+            continue;
+        }
+        if s.body_frames().iter().any(|(name, _, placed)| *name == b.name && same_frame(placed, &frame)) {
+            return Ok(None);
+        }
+        found = true;
+        on_face |= matches!(b.body.classify_point(world), Ok(solidcraft_kernel::PointClass::OnBoundary));
+    }
+    Ok(found.then(|| (solidcraft_doc::hole_on_surface(&own, position, direction, &[]), on_face)))
+}
+
+fn same_frame(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
+/// The bodies placed in `frame`: a point in that frame that is on no body's face can be compared
+/// with these alone.
+fn bodies_placed_in(s: &Session, frame: &solidcraft_doc::Mat) -> Vec<String> {
+    let names = s.body_frames().iter().filter(|(_, _, m)| same_frame(m, frame)).map(|(_, own, _)| own.clone()).collect();
+    model_bodies_of(s, names).unwrap_or_default()
 }
 
 /// The model body under a vertex, face or edge pick (`{vertex|face|edge: p}`), when the running
