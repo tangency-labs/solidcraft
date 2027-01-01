@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use solidcraft_kernel::Body;
 
 use super::straight::{self, Held, Place, Straight};
-use super::{Names, cancelled, dimensions, shell_of, turned_commands, xyz};
+use super::{EXACT, Names, cancelled, dimensions, shell_of, turned_commands, xyz};
 use crate::Result;
 use crate::params::bad;
 use crate::schema::timeline_rebuild::{
@@ -396,6 +396,12 @@ fn plain(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+/// How far from what is measured a round value may be: for a fitted body as far as the fit, for an
+/// exact one only as far as a file rounds its numbers. A sloping face is another one at once.
+pub(super) fn rounding(tol: &Tolerance) -> f64 {
+    if tol.angle > EXACT.angle { tol.length } else { 10.0 * EXACT.length }
+}
+
 /// The steps that put everything back.
 pub(super) fn written(source: &Shell, peeled: &Peeled, asked: &Asked<'_>, body: &str, tol: Tolerance) -> Written {
     let out = Written { steps: Vec::new(), dimensions: Vec::new(), measures: BTreeMap::new() };
@@ -459,7 +465,7 @@ impl Writer<'_> {
             id: id.clone(),
             kind,
             measured,
-            value: Some(turned::nominal(measured, self.tol.length)),
+            value: Some(turned::nominal(measured, rounding(&self.tol))),
             drives: true,
             instead: None,
             kept: false,

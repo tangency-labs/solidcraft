@@ -9,8 +9,8 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::rigor::{Rigor, with_rigor};
 use solidcraft_kernel::{
-    Body, BoolOp, ExportBody, FaceSurface, MeshTolerance, StepHeader, boolean, box_solid, cylinder, delete_faces, face_surface, fillet, measure,
-    offset_faces, spline_sphere, step_export_bodies, step_import, transform_face, validity,
+    Body, BoolOp, ExportBody, FaceSurface, MeshTolerance, StepHeader, boolean, box_solid, chamfer, cylinder, delete_faces, face_surface, fillet,
+    measure, offset_faces, spline_face_surface, step_export_bodies, step_import, transform_face, validity,
 };
 
 /// NIST CTC-01 (the NIST MBE PMI Validation and Conformance Testing Project, public domain):
@@ -113,8 +113,34 @@ fn a_ball_corner_read_from_a_file_is_named_a_ball() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 24.0, 10.0)).unwrap();
     let edges = [Vec3::new(20.0, 0.0, 10.0), Vec3::new(40.0, 12.0, 10.0), Vec3::new(40.0, 0.0, 5.0)];
     let read = through_step(&fillet(&block, &edges, 2.0).unwrap());
-    let balls: Vec<_> = (0..read.face_count()).filter_map(|f| spline_sphere(&read, f)).collect();
+    let balls: Vec<_> = (0..read.face_count()).filter_map(|f| spline_face_surface(&read, f)).collect();
     let [FaceSurface::Sphere { center, radius }] = balls[..] else { panic!("{balls:?}") };
     assert!((center - Vec3::new(38.0, 2.0, 8.0)).length() < 1e-9, "{center:?}");
     assert!((radius - 2.0).abs() < 1e-9, "{radius}");
+}
+
+/// A chamfer round the top of a block with a rounded corner leaves the corner in two pieces when it
+/// comes off, one of them a spline (#37827). That one is named the cylinder it is, so the corner
+/// can be taken as a whole, and the block is back: 60·40·10 mm³.
+#[test]
+fn a_cylinder_run_on_as_a_spline_is_named_a_cylinder() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+    let corners = [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)].map(|(x, y)| Vec3::new(x, y, 5.0));
+    let round = fillet(&block, &corners, 5.0).unwrap();
+    let read = through_step(&chamfer(&round, &[Vec3::new(30.0, 0.0, 10.0)], 1.5).unwrap());
+    let slanted = |b: &Body, f: usize| match face_surface(b, f) {
+        Some(FaceSurface::Plane { normal, .. }) => (normal.z.abs() - 0.5_f64.sqrt()).abs() < 1e-6,
+        Some(FaceSurface::Cone { .. }) => true,
+        _ => false,
+    };
+    let ring: Vec<usize> = (0..read.face_count()).filter(|&f| slanted(&read, f)).collect();
+    assert_eq!(ring.len(), 8);
+    let bare = delete_faces(&read, &ring).unwrap();
+    let shape = |f: usize| face_surface(&bare, f).or_else(|| spline_face_surface(&bare, f));
+    let corner = |f: &usize| matches!(shape(*f), Some(FaceSurface::Cylinder { radius, .. }) if (radius - 5.0).abs() < 1e-6);
+    let corners: Vec<usize> = (0..bare.face_count()).filter(corner).collect();
+    assert_eq!(bare.face_count() - corners.len(), 6, "every face that is not flat is a corner");
+    let healed = delete_faces(&bare, &corners).unwrap();
+    assert!((measure(&healed).unwrap().volume - 24_000.0).abs() < 1e-4);
+    assert_eq!(healed.face_count(), 6);
 }

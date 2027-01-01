@@ -411,15 +411,17 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
                 }
             }
         }
-        let shape = match solidcraft_kernel::face_surface(body, f) {
-            Some(FaceSurface::Plane { normal, point }) => Shape::Plane { point, normal: normal.into() },
+        // One held as a spline too: the ball where three rounds meet, as a file has it, or the piece
+        // taking a feature off ran a cylinder on by.
+        let own = solidcraft_kernel::face_surface(body, f);
+        let shape = match own.or_else(|| solidcraft_kernel::spline_face_surface(body, f)) {
+            Some(FaceSurface::Plane { normal, point }) if own.is_some() => Shape::Plane { point, normal: normal.into() },
             Some(FaceSurface::Cylinder { origin, axis, radius }) => rim
                 .first()
                 .and_then(|at| body.face_normal_at(f, *at).ok().flatten().map(|n| Shape::cylinder(origin, axis.into(), radius, *at, n)))
                 .unwrap_or(Shape::Other),
             Some(other) => curved(body, f, other, &rim).unwrap_or(Shape::Other),
-            // The ball where three rounds meet, as a file has it.
-            None => solidcraft_kernel::spline_sphere(body, f).and_then(|ball| curved(body, f, ball, &rim)).unwrap_or(Shape::Other),
+            None => Shape::Other,
         };
         // A face that cannot be measured covers nothing, so it is never taken for a whole ring.
         let area = body.face_area(f).ok().flatten().unwrap_or(0.0);
@@ -428,8 +430,8 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
     Ok(faces)
 }
 
-/// A cone, sphere or torus, with the side its material is on. One with no edge says nothing: it is
-/// a body of its own.
+/// A cone, sphere, torus or flat spline, with the side its material is on. One with no edge says
+/// nothing: it is a body of its own.
 fn curved(body: &Body, f: usize, surface: FaceSurface, rim: &[Vec3]) -> Option<Shape> {
     let shape = match surface {
         FaceSurface::Cone { apex, axis, half_angle } => {
@@ -440,7 +442,8 @@ fn curved(body: &Body, f: usize, surface: FaceSurface, rim: &[Vec3]) -> Option<S
         }
         FaceSurface::Sphere { center, radius } => Shape::Sphere { centre: center, radius, outward: true },
         FaceSurface::Torus { center, axis, major, minor } => Shape::Torus { centre: center, axis: axis.into(), major, minor, outward: true },
-        _ => return None,
+        FaceSurface::Plane { normal, point } => Shape::Plane { point, normal: normal.into() },
+        FaceSurface::Cylinder { .. } => return None,
     };
     // At an apex or on an axis there is no direction out.
     let at = rim.iter().find(|p| shape.normal_at(**p).is_some())?;
@@ -1009,7 +1012,11 @@ fn checked(s: &Session, plan: Plan, cmd: &str) -> Result<(Option<Made>, CheckedT
     if out.status == TimelineMatch::Differs {
         let held: std::collections::BTreeSet<&str> = out.differs.iter().filter_map(|d| d.dimension.as_deref()).collect();
         let held = if held.is_empty() { String::new() } else { format!(" ({})", held.into_iter().collect::<Vec<_>>().join(", ")) };
-        out.why = Some(format!("the result is up to {most:.3} mm from the body, more than {allowed:.3} mm{held}"));
+        out.why = Some(if most > allowed {
+            format!("the result is up to {most:.3} mm from the body, more than {allowed:.3} mm{held}")
+        } else {
+            format!("the result lies within {allowed:.3} mm of the body, but not all of its faces are the body's{held}")
+        });
     }
     let faces = solidcraft_doc::naming::face_names(body);
     let mut made = Made { session, body: name, source: shaped, again, from: source, dimensions: Vec::new(), faces, near };

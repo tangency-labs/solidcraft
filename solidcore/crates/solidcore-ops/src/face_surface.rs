@@ -6,6 +6,7 @@
 //! when it does not settle. The kernel computes every value (`surface::face_evaluation`); this
 //! module reads the record and converts.
 
+use cad_geom::det::DetMath;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
@@ -408,27 +409,19 @@ pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
     })
 }
 
-/// The sphere a face's B-spline or NURBS surface is ([`spline_sphere`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SplineSphere {
-    /// Its centre.
-    pub centre: [f64; 3],
-    /// Its radius.
-    pub radius: f64,
-}
-
-/// The sphere face `face` of `record` lies on, where the record holds its surface as a
-/// B-spline or NURBS surface, as a file gives the ball where three rounds meet: the kernel's
+/// The plane, cylinder, cone, sphere or torus face `face` of `record` lies on, where the record
+/// holds its surface as a B-spline or NURBS surface: the ball a file gives where three rounds
+/// meet, or the piece a removal ran a cylinder on by. It is the kernel's
 /// [`analytic_of`](solidcore::surface::recognise::analytic_of), proved on the surface to the
 /// rounding of its stored points, or else every point of a dense grid within the model's zone
 /// tolerance (a surface written with fewer digits). `None` for a face the record holds as
-/// another surface, and for a surface that is no sphere.
+/// another surface, and for a surface that is none of them.
 ///
 /// # Errors
 ///
 /// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
 /// kernel's refusals.
-pub fn spline_sphere(record: &Brep, face: usize) -> Result<Option<SplineSphere>> {
+pub fn spline_analytic(record: &Brep, face: usize) -> Result<Option<Analytic>> {
     use solidcore::surface::implicit::Implicit;
     let f = record.faces.get(face).ok_or(Error::Argument)?;
     if !matches!(
@@ -439,17 +432,53 @@ pub fn spline_sphere(record: &Brep, face: usize) -> Result<Option<SplineSphere>>
     }
     let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
     let domain = f.domain;
-    run("face_surface::spline_sphere", move |k: &mut Kernel| {
+    run("face_surface::spline_analytic", move |k: &mut Kernel| {
         let made = face_surface(k, &label, None, domain, &[])?;
         let zone = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
         let found = solidcore::surface::recognise::analytic_of(k, &made.surface, zone)?;
-        Ok(match found.map(|f| f.implicit) {
-            Some(Implicit::Sphere { centre, radius }) => Some(SplineSphere {
+        Ok(found.map(|f| match f.implicit {
+            Implicit::Plane { origin, normal } => Analytic::Plane {
+                point: triple(origin),
+                normal: triple(normal),
+            },
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                if tan_angle == 0.0 {
+                    Analytic::Cylinder {
+                        origin: triple(origin),
+                        axis: triple(axis),
+                        radius,
+                    }
+                } else {
+                    // The radius grows along the axis, or the other way for a negative angle.
+                    let way = if tan_angle < 0.0 { -1.0 } else { 1.0 };
+                    Analytic::Cone {
+                        apex: triple(origin - axis * (radius / tan_angle)),
+                        axis: triple(axis * way),
+                        half_angle: tan_angle.abs().det_atan(),
+                    }
+                }
+            }
+            Implicit::Sphere { centre, radius } => Analytic::Sphere {
                 centre: triple(centre),
                 radius,
-            }),
-            _ => None,
-        })
+            },
+            Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => Analytic::Torus {
+                centre: triple(centre),
+                axis: triple(axis),
+                major,
+                minor,
+            },
+        }))
     })
 }
 

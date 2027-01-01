@@ -1543,9 +1543,9 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
-/// The sphere a spline face of `b` lies on: none known of a body another kernel holds.
+/// The analytic surface a spline face of `b` lies on: none known of a body another kernel holds.
 #[must_use]
-pub fn spline_sphere(_b: &Body, _face: usize) -> Option<FaceSurface> {
+pub fn spline_face_surface(_b: &Body, _face: usize) -> Option<solidcraft_kernel_api::face_surface::FaceSurface> {
     None
 }
 

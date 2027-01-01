@@ -900,7 +900,7 @@ pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
-pub use surface_kind::spline_sphere;
+pub use surface_kind::spline_face_surface;
 pub use surface_kind::sweep_face_count;
 pub use surface_kind::terminals;
 pub use surface_kind::turns_about;

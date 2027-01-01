@@ -58,14 +58,16 @@ impl Shape {
     /// It with the side its material is on, from the part's outward `normal` at its point `at`.
     #[must_use]
     pub fn facing(mut self, at: Vec3, normal: Vec3) -> Shape {
-        let away = self.normal_at(at).is_none_or(|n| n.dot(normal) >= 0.0);
-        if let Shape::Cylinder { outward, .. }
-        | Shape::Cone { outward, .. }
-        | Shape::Sphere { outward, .. }
-        | Shape::Torus { outward, .. } = &mut self
-            && !away
-        {
-            *outward = !*outward;
+        if self.normal_at(at).is_none_or(|n| n.dot(normal) >= 0.0) {
+            return self;
+        }
+        match &mut self {
+            Shape::Plane { normal: own, .. } => *own = *own * -1.0,
+            Shape::Cylinder { outward, .. }
+            | Shape::Cone { outward, .. }
+            | Shape::Sphere { outward, .. }
+            | Shape::Torus { outward, .. } => *outward = !*outward,
+            Shape::Other => {}
         }
         self
     }

@@ -80,6 +80,9 @@ pub(super) fn read(s: &Session, source: &Source, asked: Asked<'_>, reply: &mut P
         Blank::Kept | Blank::Base => {}
     }
     reply.dimensions = written.dimensions;
+    for d in reply.dimensions.iter_mut().filter(|d| d.value.is_some()) {
+        d.value = Some(turned::nominal(d.measured, steps::rounding(tol)));
+    }
     reply.unresolved = peeled.left.iter().flat_map(|u| u.faces.iter()).map(|&f| unread(shell, f)).collect();
     let plan = TimelinePlan {
         version: 1,
@@ -302,7 +305,7 @@ impl Steps {
             own.value_mm = value;
             own.status = match () {
                 () if d.kept || same(d.measured) => ValueStatus::Measured,
-                () if same(turned::nominal(d.measured, self.tol.length)) => ValueStatus::Nominal,
+                () if same(turned::nominal(d.measured, steps::rounding(&self.tol))) => ValueStatus::Nominal,
                 () => ValueStatus::User,
             };
         }
@@ -406,7 +409,12 @@ impl Steps {
         cancelled(cmd)?;
         let Some((body, shell)) = after else { return Ok(TriedEdit { why: Some("the edit leaves no such part".into()), ..out }) };
         let found: BTreeMap<String, usize> = solidcraft_doc::naming::face_names(body).iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-        let names = |f: usize| made.faces.get(f).and_then(|n| found.get(n)).copied();
+        // An edit can part a face: then its first piece stands for it.
+        let names = |f: usize| {
+            let name = made.faces.get(f)?;
+            let piece = format!("{name}#");
+            found.get(name).or_else(|| found.range(piece.clone()..).next().filter(|(n, _)| n.starts_with(&piece)).map(|(_, f)| f)).copied()
+        };
         let after = Steps { shell, plan: self.plan.clone(), tol: EXACT, onto: None, rest: None };
         let keep = trial.keep.as_deref().unwrap_or_default();
         let values: BTreeMap<String, f64> = self.measured_in(now, &after, Some(&names), &made.dimensions).into_iter().collect();
