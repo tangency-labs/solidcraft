@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates the generated files on main's tip, commits them if they changed, and pushes the
-# commit straight to main. Run by .github/workflows/generated.yml from a checkout of main whose
-# origin it may push to.
+# commit straight to main. Run by .github/workflows/generated.yml, which is started by hand, from a
+# checkout of main whose origin it may push to.
 #
 # Every try starts clean from main's current tip: any rebase left in progress is aborted, main is
 # fetched, the checkout is reset to it, and the files are regenerated from there. Regeneration

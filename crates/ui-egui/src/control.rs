@@ -231,6 +231,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
         (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
+        (app.weld_import.is_some(), crate::weld_import::COMMAND),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),
@@ -370,7 +371,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    // (a program reads the answer: its command waits for no weld's bead in the queue, it builds it)
+    let r = app.run_now(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -394,17 +396,17 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
 }
 
 /// A batch step's command id.
-fn command(step: &Value) -> Option<&str> {
+pub(crate) fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
-fn save_command(step: &Value) -> Option<&'static str> {
+pub(crate) fn save_command(step: &Value) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(command(step)?)?.id;
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }
 
 /// A batch step's parameters: missing or null is no parameters; text or a list is refused.
-fn step_params(step: &Value) -> Result<Value, String> {
+pub(crate) fn step_params(step: &Value) -> Result<Value, String> {
     let p = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
     Ok(if p.is_null() { json!({}) } else { p })
 }
@@ -601,7 +603,7 @@ fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
-    batch_steps(app, &q, defer_edit_runs())
+    batch_steps(app, &q, q.coalesce_edits || defer_edit_runs())
 }
 
 /// Whether a batch's runs of `timeline.edit` steps, and of moves of sketch points, evaluate the
@@ -611,14 +613,10 @@ pub(crate) fn defer_edit_runs() -> bool {
 }
 
 /// Whether step `i` is an edit the next step of which goes on with its run
-/// ([`batch_params::evaluate_together`]): it leaves the design for the last edit of the run to
+/// ([`batch_params::defers_to_next`]): it leaves the design for the last edit of the run to
 /// evaluate.
-pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
-    let edit = |i: usize| {
-        let step = steps.get(i)?;
-        Some((command(step)?, step.get("params").unwrap_or(&Value::Null)))
-    };
-    edit(i).zip(edit(i + 1)).is_some_and(|(step, next)| batch_params::evaluate_together(step, next))
+pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize, coalesce_edits: bool) -> bool {
+    batch_params::defers_to_next_edit(steps, i, coalesce_edits)
 }
 
 /// The checkpoint and slice bounds of an active deferred run of edits in [`batch_steps`].
@@ -657,29 +655,63 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
+    let coalesce_edits = q.coalesce_edits;
     let plan = batch_params::plan(steps, coalesce);
     let mut plan_idx = 0;
     let mut defer_edits = defer;
     let mut active_run: Option<ActiveEditRun> = None;
     while let Some(run) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run {
             batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
+                app.session.set_defer_edit_refreshes(deferring);
                 let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(changes)));
+                app.session.set_defer_edit_refreshes(false);
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
                         results.extend(batch_params::step_results(steps, indices, &v));
+                        if in_run
+                            && !deferring
+                            && let Some(run) = active_run.take()
+                        {
+                            let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
+                        }
                         plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices.clone(),
+                    Err(_) => {
+                        if in_run
+                            && let Some(run) = active_run.take()
+                            && app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint})).is_ok()
+                        {
+                            results.truncate(run.results_len);
+                            rows.truncate(run.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = run.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
-        let mut replay_run = false;
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             // The last step, a save, is written on the `save` worker as an agent's save sent alone
@@ -711,8 +743,9 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     Err(tail) => BatchTail { results, failing_before, beside: app.batch_beside, .. } = *tail,
                 }
             }
-            // Only where a failure can be undone: the run is run again step by step then.
-            let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            // Implicit `timeline.edit` deferral requires a rollback checkpoint; explicit
+            // `coalesce_edits` takes a local run checkpoint so it works with rollback:false too.
+            let mut deferring = defer_edits && (coalesce_edits || checkpoint.is_some()) && defers_to_next_edit(steps, i, coalesce_edits);
             if !after_deferred && deferring {
                 // An internal one: it takes no slot of the milestones a person or an agent keeps, nor
                 // pushes out the batch's own.
@@ -962,7 +995,7 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
 }
 
 /// A batch reply with `timings` and `total_ms` when they were asked for.
-fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) -> Value {
+pub(crate) fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) -> Value {
     if timed && let Some(o) = reply.as_object_mut() {
         o.insert("timings".into(), Value::Array(rows));
         o.insert("total_ms".into(), json!(timing::round_ms(total_ms)));
@@ -1771,8 +1804,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
-        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
-        "ui.rename" => with(p, |q: params::Rename| match crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit) {
+        // (both answer that it is done: nothing of it waits for a weld's bead)
+        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(app.at_once(|app| crate::context_menu::pick(app, &q.item)))),
+        "ui.rename" => with(p, |q: params::Rename| match app.at_once(|app| crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit)) {
             Ok(()) => ok(json!({"done": true})),
             Err(e) => err(e),
         }),
@@ -2724,10 +2758,14 @@ fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Sessio
     session.drawn_copy()
 }
 
+/// The smallest and largest side, in pixels, of a `ui.render` picture; a request outside them is drawn at the nearest.
+const RENDER_MIN_SIDE: f64 = 16.0;
+const RENDER_MAX_SIDE: f64 = 8192.0;
+
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
     use solidcraft_engine::capture;
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let w = q.width.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
+    let h = q.height.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
     }
@@ -2752,7 +2790,14 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    let mut notes: Vec<String> = capture::warning(png.renderer).map(str::to_owned).into_iter().collect();
+    for (name, asked, drawn) in [("width", q.width, w), ("height", q.height, h)] {
+        if asked != asked.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) {
+            notes.push(format!("`{name}` {asked} is outside {RENDER_MIN_SIDE}..{RENDER_MAX_SIDE}, so the picture is {drawn} pixels {name}"));
+        }
+    }
+    let warning = if notes.is_empty() { Value::Null } else { json!(notes.join("; ")) };
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "width": w, "height": h, "warning": warning});
     if let Some(path) = q.path {
         // Through vfs like a screenshot: the web app stores it or hands it out (#34697).
         if let Err(e) = vfs::write(&path, &png.bytes) {
@@ -3360,10 +3405,72 @@ fn execute_background(
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.
-    crate::issue_report::ticket::log_command(id, &result, " on a background tab");
+    note_background_command(session, sketch_last_views, &bg.preferences.language, id, &result);
 
-    let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
-    match &result {
+    if let Ok(v) = &result {
+        if id.eq_ignore_ascii_case("plugin.inspect")
+            && let Some(pid) = v.pointer("/manifest/id").and_then(Value::as_str)
+        {
+            bg.inspection_versions.insert((session.uid, pid.to_owned()), crate::control_job::next_plugin_inspection());
+        }
+        if id.eq_ignore_ascii_case("plugin.revoke")
+            && v.get("revoked").and_then(Value::as_bool) == Some(true)
+            && let Some(pid) = v.get("id").and_then(Value::as_str)
+        {
+            bg.revoked_plugins.push(pid.to_owned());
+        }
+        if matches!(id, "file.save" | "file.save_as") {
+            let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
+            bg.saved_events.push(BackgroundSavedEvent {
+                document_id: session.document_id.clone(),
+                path: session.path.clone(),
+                previous_path: saved_from,
+                disk,
+            });
+            if let Some(path) = session.path.clone() {
+                bg.saved_recent_paths.push(path);
+            }
+        }
+        if id == "view.fit" {
+            fit_background_camera(session, cam, bg.view_fov);
+        } else if id == "view.home" {
+            match solidcraft_engine::view::home_view(session) {
+                Some(home) => *cam = home,
+                None => {
+                    cam.set_view(StandardView::Iso);
+                    fit_background_camera(session, cam, bg.view_fov);
+                }
+            }
+        } else if was_empty
+            && session.active_sketch.is_none()
+            && session.undo.len() <= 2
+            && crate::open_meshing::session_world(session).bodies.len() == 1
+        {
+            fit_background_camera(session, cam, bg.view_fov);
+        }
+        if let Some(mut to) = session.camera.take()
+            && to.is_valid()
+        {
+            to.up = cam.up;
+            *cam = to;
+        }
+        session.plugin_state.view_camera = Some(*cam);
+    }
+    result
+}
+
+/// Record ticket log, session console echo, and saved sketch view cleanup for a background-tab
+/// command result, shared between direct background execution and off-thread batch adoption.
+pub(crate) fn note_background_command(
+    session: &mut solidcraft_engine::Session,
+    sketch_last_views: &mut crate::SketchLastViews,
+    language: &str,
+    id: &str,
+    result: &Result<Value, String>,
+) {
+    crate::issue_report::ticket::log_command(id, result, " on a background tab");
+    let language = solidcraft_ui_text::Locale::for_language(language);
+    match result {
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
                 let label = crate::agent_label::name_in(language, id);
@@ -3378,58 +3485,9 @@ fn execute_background(
                 let doc = &session.doc;
                 sketch_last_views.retain_existing(|sketch| doc.feature(sketch).is_some());
             }
-            if id.eq_ignore_ascii_case("plugin.inspect")
-                && let Some(pid) = v.pointer("/manifest/id").and_then(Value::as_str)
-            {
-                bg.inspection_versions.insert((session.uid, pid.to_owned()), crate::control_job::next_plugin_inspection());
-            }
-            if id.eq_ignore_ascii_case("plugin.revoke")
-                && v.get("revoked").and_then(Value::as_bool) == Some(true)
-                && let Some(pid) = v.get("id").and_then(Value::as_str)
-            {
-                bg.revoked_plugins.push(pid.to_owned());
-            }
-            if matches!(id, "file.save" | "file.save_as") {
-                let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
-                bg.saved_events.push(BackgroundSavedEvent {
-                    document_id: session.document_id.clone(),
-                    path: session.path.clone(),
-                    previous_path: saved_from,
-                    disk,
-                });
-                if let Some(path) = session.path.clone() {
-                    bg.saved_recent_paths.push(path);
-                }
-            }
-            if id == "view.fit" {
-                fit_background_camera(session, cam, bg.view_fov);
-            } else if id == "view.home" {
-                match solidcraft_engine::view::home_view(session) {
-                    Some(home) => *cam = home,
-                    None => {
-                        cam.set_view(StandardView::Iso);
-                        fit_background_camera(session, cam, bg.view_fov);
-                    }
-                }
-            } else if was_empty
-                && session.active_sketch.is_none()
-                && session.undo.len() <= 2
-                && crate::open_meshing::session_world(session).bodies.len() == 1
-            {
-                fit_background_camera(session, cam, bg.view_fov);
-            }
-            if let Some(mut to) = session.camera.take()
-                && to.is_valid()
-            {
-                to.up = cam.up;
-                *cam = to;
-            }
         }
-        Err(e) => {
-            session.echo(crate::friendly_error(id, e));
-        }
+        Err(e) => session.echo(crate::friendly_error(id, e)),
     }
-    result
 }
 
 fn batch_background(
@@ -3497,37 +3555,113 @@ pub(crate) fn batch_on(
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
-    for run_of in batch_params::plan(steps, coalesce) {
+    let coalesce_edits = q.coalesce_edits;
+    let plan = batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = coalesce_edits;
+    let mut after_deferred = false;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run_of) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run_of {
-            batch_params::BatchRun::Step(i) => vec![i],
+            batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
+                session.set_defer_edit_refreshes(deferring);
+                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(changes)));
+                session.set_defer_edit_refreshes(false);
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
-                        results.extend(batch_params::step_results(steps, &indices, &v));
+                        results.extend(batch_params::step_results(steps, indices, &v));
+                        if in_run
+                            && !deferring
+                            && let Some(ar) = active_run.take()
+                        {
+                            let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                        }
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => {
+                        if in_run
+                            && let Some(ar) = active_run.take()
+                            && session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint})).is_ok()
+                        {
+                            results.truncate(ar.results_len);
+                            rows.truncate(ar.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = ar.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
+            let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, i, true);
+            if !after_deferred && deferring {
+                if let Some(rc) = session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
+            session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
                 Some(id) => step_params(step).and_then(|p| run(session, id, p)),
                 None => Err("missing `command`".to_string()),
             });
+            session.set_defer_edit_refreshes(false);
             let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
             ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
                 rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
-                Ok(v) => results.push(v),
+                Ok(v) => {
+                    results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(ar) = active_run.take()
+                    {
+                        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
+                }
                 Err(e) => {
+                    if in_run
+                        && let Some(ar) = active_run.take()
+                        && session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint})).is_ok()
+                    {
+                        results.truncate(ar.results_len);
+                        rows.truncate(ar.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = ar.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(ar) = active_run.take() {
+                        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
@@ -3535,6 +3669,12 @@ pub(crate) fn batch_on(
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(ar) = active_run.take() {
+        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
     }
     let forgotten = checkpoint.and_then(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).ok());
     let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
@@ -3626,6 +3766,24 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    #[test]
+    fn background_camera_query_follows_camera_commands() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let background = solidcraft_engine_app::session();
+        let document = background.document_id.clone();
+        crate::documents::open_tab_behind(&mut h.app, background).unwrap();
+        h.frames(2);
+        let shown_camera = h.app.cam;
+        let (front, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.front","params":{}}));
+        assert_eq!(front["ok"], true, "{front}");
+        let (query, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.camera","params":{}}));
+        assert_eq!(query["ok"], true, "{query}");
+        assert_eq!(query["result"]["camera"], front["result"]["camera"]);
+        assert_eq!(h.app.cam, shown_camera);
+        assert_eq!(h.app.docs.active, 0);
     }
 
     fn units_intent() -> Value {
@@ -7097,6 +7255,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// What `command` answers without parameters: `revisions`, beside it in the reply, counts for
+    /// each session on its own, so two sessions' replies differ there.
+    fn answer(h: &mut crate::scenario::Harness, command: &str) -> serde_json::Value {
+        let reply = h.call("engine.execute", json!({"command": command, "params": {}}));
+        assert_eq!(reply["ok"], true, "{command}: {reply}");
+        reply["result"].clone()
+    }
+
     /// A step of a long design leaves its components unplaced: the first-body fit's check
     /// (`execute`) looks at the undo history before placing the world, which used to place
     /// every component's bodies after every step of a batch.
@@ -7621,6 +7787,352 @@ pub(crate) mod tests {
         // Unasked: one result per edit, none coalesced.
         let v = batch(&mut h, json!({"commands": edits}));
         assert!(v["result"]["results"].as_array().unwrap().iter().all(|r| r.get("coalesced").is_none()), "{v}");
+    }
+
+    /// #33320: `engine.batch {coalesce_edits: true}` coalesces a mixed run of 12
+    /// `parameters.change`, `timeline.edit`, and `timeline.delete` steps into 4 evaluations (flushing
+    /// at the 3 mid-run deletes plus the end), produces a result identical bit-for-bit (bodies,
+    /// volumes, names, params, timeline, undo) to running without `coalesce_edits`, rebuilds
+    /// immediately before a reading (`inspect.measure`), and stays off by default (`Changes a default: no`).
+    #[test]
+    fn engine_batch_coalesce_edits_12_mixed_changes_evaluates_once_and_matches_uncoalesced() {
+        let setup = |h: &mut crate::scenario::Harness| {
+            let build = json!([
+                {"command": "parameters.add", "params": {"name": "p1", "expression": "10 mm"}},
+                {"command": "parameters.add", "params": {"name": "p2", "expression": "12 mm"}},
+                {"command": "parameters.add", "params": {"name": "p3", "expression": "14 mm"}},
+                {"command": "parameters.add", "params": {"name": "p4", "expression": "16 mm"}},
+                {"command": "solid.box", "params": {"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}},
+                {"command": "solid.box", "params": {"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}},
+                {"command": "solid.box", "params": {"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "B3"}},
+                {"command": "solid.box", "params": {"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "B4"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "D1"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "D2"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "D3"}},
+            ]);
+            let r = batch(h, json!({"commands": build}));
+            assert_eq!(r["ok"], true, "{r}");
+            let res = r["result"]["results"].as_array().unwrap();
+            let fid = |idx: usize| res[idx]["feature"].as_u64().unwrap();
+            (fid(6), fid(7), fid(8), fid(9), fid(10))
+        };
+        let mut h_coalesced = crate::scenario::Harness::new();
+        let (b3, b4, d1, d2, d3) = setup(&mut h_coalesced);
+        let mut h_plain = crate::scenario::Harness::new();
+        assert_eq!(setup(&mut h_plain), (b3, b4, d1, d2, d3));
+
+        let mixed = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "15 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "11"}}},
+            {"command": "timeline.delete", "params": {"feature": d1}},
+            {"command": "parameters.change", "params": {"name": "p2", "expression": "18 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"length": "9"}}},
+            {"command": "parameters.change", "params": {"name": "p3", "expression": "20 mm"}},
+            {"command": "timeline.delete", "params": {"feature": d2}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"width": "13"}}},
+            {"command": "parameters.change", "params": {"name": "p4", "expression": "22 mm"}},
+            {"command": "timeline.delete", "params": {"feature": d3}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "12"}}},
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "25 mm"}},
+        ]);
+
+        let evals_before = h_coalesced.app.session.evaluation_count();
+        let vc = batch(&mut h_coalesced, json!({"commands": mixed, "coalesce_edits": true}));
+        let coalesced_evals = h_coalesced.app.session.evaluation_count() - evals_before;
+        assert_eq!(vc["ok"], true, "{vc}");
+        assert_eq!(vc["result"]["completed"], 12, "{vc}");
+        assert_eq!(coalesced_evals, 4, "12 mixed edits with 3 mid-run deletes must run 4 evaluations, got {coalesced_evals}");
+
+        // Default (`coalesce_edits` omitted) stays off: 12 separate evaluations.
+        let plain_before = h_plain.app.session.evaluation_count();
+        let vp = batch(&mut h_plain, json!({"commands": mixed}));
+        let plain_evals = h_plain.app.session.evaluation_count() - plain_before;
+        assert_eq!(vp["ok"], true, "{vp}");
+        assert_eq!(plain_evals, 12, "default without coalesce_edits must still evaluate 12 times");
+
+        // Bit-for-bit equivalence: doc, undo history, measure, params, timeline.
+        assert_eq!(*h_coalesced.app.session.doc, *h_plain.app.session.doc, "final documents must match");
+        assert_eq!(h_coalesced.app.session.undo.len(), h_plain.app.session.undo.len(), "undo history must match");
+        assert_eq!(answer(&mut h_coalesced, "inspect.measure"), answer(&mut h_plain, "inspect.measure"), "measured bodies and volumes must match");
+        assert_eq!(answer(&mut h_coalesced, "parameters.list"), answer(&mut h_plain, "parameters.list"), "parameters must match");
+        assert_eq!(without_timings(&inspect(&mut h_coalesced)["timeline"]), without_timings(&inspect(&mut h_plain)["timeline"]));
+
+        // A reading (`inspect.measure`) in the middle forces a rebuild right before it so it never
+        // returns stale volume, then remaining edits coalesce into 1 more evaluation (2 total).
+        let with_read = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "30 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "14"}}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "parameters.change", "params": {"name": "p2", "expression": "24 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "15"}}},
+        ]);
+        let eb = h_coalesced.app.session.evaluation_count();
+        let rc = batch(&mut h_coalesced, json!({"commands": with_read, "coalesce_edits": true}));
+        assert_eq!(h_coalesced.app.session.evaluation_count() - eb, 2, "must flush before measure and once at end");
+        let rp = batch(&mut h_plain, json!({"commands": with_read}));
+        assert_eq!(rc["result"]["results"][2], rp["result"]["results"][2], "mid-batch measure must not be stale");
+        assert_eq!(*h_coalesced.app.session.doc, *h_plain.app.session.doc);
+    }
+
+    /// #33320: a failing step in the middle of a coalesced run replays step by step so the reply
+    /// names the exact failing step, same error, and leaves the exact same document state as
+    /// without `coalesce_edits` — tested with both `rollback: true` and `rollback: false`.
+    #[test]
+    fn engine_batch_coalesce_edits_mid_failure_matches_with_and_without_rollback() {
+        for rollback in [true, false] {
+            let setup = |h: &mut crate::scenario::Harness| {
+                let r = batch(
+                    h,
+                    json!({"commands": [
+                        {"command": "parameters.add", "params": {"name": "w", "expression": "20 mm"}},
+                        {"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10, "body_name": "A"}},
+                        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+                        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "C"}},
+                    ]}),
+                );
+                let res = r["result"]["results"].as_array().unwrap();
+                (res[1]["feature"].as_u64().unwrap(), res[2]["feature"].as_u64().unwrap(), res[3]["feature"].as_u64().unwrap())
+            };
+            let mut h_c = crate::scenario::Harness::new();
+            let (a, b, c) = setup(&mut h_c);
+            let mut h_p = crate::scenario::Harness::new();
+            assert_eq!(setup(&mut h_p), (a, b, c));
+
+            // Step 0 succeeds, step 1 (`timeline.edit` height=0) fails on evaluation, step 2 & 3 follow.
+            let steps = json!([
+                {"command": "parameters.change", "params": {"name": "w", "expression": "30 mm"}},
+                {"command": "timeline.edit", "params": {"feature": b, "set": {"height": "0"}}},
+                {"command": "timeline.delete", "params": {"feature": c}},
+                {"command": "parameters.change", "params": {"name": "w", "expression": "35 mm"}},
+            ]);
+            let rc = batch(&mut h_c, json!({"commands": steps, "rollback": rollback, "coalesce_edits": true}));
+            let rp = batch(&mut h_p, json!({"commands": steps, "rollback": rollback}));
+            assert_eq!(rc["result"]["failed"], rp["result"]["failed"], "rollback={rollback}: failed mismatch: {rc} vs {rp}");
+            assert_eq!(rc["result"]["completed"], rp["result"]["completed"], "rollback={rollback}");
+            assert_eq!(rc["result"]["rolled_back"], rp["result"]["rolled_back"], "rollback={rollback}");
+            assert_eq!(rc["result"]["undone"], rp["result"]["undone"], "rollback={rollback}");
+            assert_eq!(rc["result"]["results"].as_array().map(Vec::len), rp["result"]["results"].as_array().map(Vec::len), "rollback={rollback}");
+            assert_eq!(*h_c.app.session.doc, *h_p.app.session.doc, "rollback={rollback}: final document mismatch");
+            assert_eq!(h_c.app.session.undo.len(), h_p.app.session.undo.len(), "rollback={rollback}: undo mismatch");
+            assert_eq!(answer(&mut h_c, "inspect.measure"), answer(&mut h_p, "inspect.measure"), "rollback={rollback}: measure mismatch");
+        }
+    }
+
+    /// #33320: a `timeline.edit` with a geometric point pick (edge moved by a preceding deferred
+    /// parameter change) or referencing a name created by a preceding step rebuilds as needed and
+    /// produces the exact same result as without `coalesce_edits`.
+    #[test]
+    fn engine_batch_coalesce_edits_point_pick_and_created_name_rebuild_before_use() {
+        let setup = |h: &mut crate::scenario::Harness| {
+            let r = batch(
+                h,
+                json!({"commands": [
+                    {"command": "parameters.add", "params": {"name": "len", "expression": "20 mm"}},
+                    {"command": "solid.box", "params": {"length": "len", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}},
+                    {"command": "solid.fillet", "params": {"body": "Plate", "edges": [[20, 10, 10]], "radius": 2}},
+                ]}),
+            );
+            assert_eq!(r["ok"], true, "{r}");
+            r["result"]["results"][2]["feature"].as_u64().unwrap()
+        };
+        let mut h_c = crate::scenario::Harness::new();
+        let fillet = setup(&mut h_c);
+        let mut h_p = crate::scenario::Harness::new();
+        assert_eq!(setup(&mut h_p), fillet);
+
+        // `parameters.change` stretches the plate to x=50; the next `timeline.edit` picks the
+        // new edge at [50, 10, 10] by coordinates, then a new box is created and immediately edited
+        // by its new name and another feature deleted.
+        let steps = json!([
+            {"command": "parameters.change", "params": {"name": "len", "expression": "50 mm"}},
+            {"command": "timeline.edit", "params": {"feature": fillet, "set": {"edges": [[50.0, 10.0, 10.0]], "radius": "3"}}},
+            {"command": "parameters.change", "params": {"name": "len", "expression": "60 mm"}},
+            {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "operation": "new_body", "name": "FreshBox", "body_name": "FreshBody"}},
+            {"command": "timeline.edit", "params": {"feature": "FreshBox", "set": {"height": "15"}}},
+            {"command": "parameters.change", "params": {"name": "len", "expression": "65 mm"}},
+        ]);
+        let rc = batch(&mut h_c, json!({"commands": steps, "coalesce_edits": true}));
+        let rp = batch(&mut h_p, json!({"commands": steps}));
+        assert_eq!(rc["result"]["completed"], 6, "{rc}");
+        assert_eq!(rp["result"]["completed"], 6, "{rp}");
+        assert_eq!(*h_c.app.session.doc, *h_p.app.session.doc);
+        assert_eq!(answer(&mut h_c, "inspect.measure"), answer(&mut h_p, "inspect.measure"),);
+    }
+
+    /// #33320: `parameters.change` breaking a constrained sketch mid-run replays step by step
+    /// with both `rollback: true` and `rollback: false`, naming the exact failing step and leaving
+    /// the exact same document as without `coalesce_edits`. Also verifies `batch_on` (background
+    /// tab path) coalesces mixed edits into 1 evaluation.
+    #[test]
+    fn engine_batch_coalesce_edits_sketch_failure_and_background_batch_on() {
+        for rollback in [true, false] {
+            let setup = |h: &mut crate::scenario::Harness| {
+                let r = batch(
+                    h,
+                    json!({"commands": [
+                        {"command": "parameters.add", "params": {"name": "a", "expression": "20 mm"}},
+                        {"command": "parameters.add", "params": {"name": "b", "expression": "10 mm"}},
+                        {"command": "solid.box", "params": {"length": "a", "width": 10, "height": 10, "body_name": "Base"}},
+                        {"command": "sketch.create", "params": {"plane": "XY"}},
+                        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 5}},
+                        {"command": "sketch.dimension", "params": {"entities": ["c1"], "value": "b"}},
+                        {"command": "sketch.finish", "params": {}},
+                    ]}),
+                );
+                assert_eq!(r["ok"], true, "{r}");
+                r["result"]["results"][2]["feature"].as_u64().unwrap()
+            };
+            let mut hc = crate::scenario::Harness::new();
+            let base = setup(&mut hc);
+            let mut hp = crate::scenario::Harness::new();
+            assert_eq!(setup(&mut hp), base);
+
+            let steps = json!([
+                {"command": "parameters.change", "params": {"name": "a", "expression": "25 mm"}},
+                {"command": "parameters.change", "params": {"name": "b", "expression": "-5 mm"}},
+                {"command": "timeline.edit", "params": {"feature": base, "set": {"height": "12"}}},
+            ]);
+            let rc = batch(&mut hc, json!({"commands": steps, "rollback": rollback, "coalesce_edits": true}));
+            let rp = batch(&mut hp, json!({"commands": steps, "rollback": rollback}));
+            assert_eq!(rc["result"]["failed"], rp["result"]["failed"], "rollback={rollback}: {rc} vs {rp}");
+            assert_eq!(rc["result"]["completed"], rp["result"]["completed"], "rollback={rollback}");
+            assert_eq!(rc["result"]["rolled_back"], rp["result"]["rolled_back"], "rollback={rollback}");
+            assert_eq!(*hc.app.session.doc, *hp.app.session.doc, "rollback={rollback}: doc mismatch");
+        }
+
+        // Background tab `batch_on` path also coalesces mixed edits into 1 evaluation.
+        let mut s_c = solidcraft_engine::Session::default();
+        let mut s_p = solidcraft_engine::Session::default();
+        for s in [&mut s_c, &mut s_p] {
+            s.execute("parameters.add", &json!({"name": "w", "expression": "10 mm"})).unwrap();
+            s.execute("solid.box", &json!({"length": "w", "width": 10, "height": 10, "body_name": "A"})).unwrap();
+            s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}))
+                .unwrap();
+            s.execute(
+                "solid.box",
+                &json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Drop"}),
+            )
+            .unwrap();
+        }
+        let b_id = s_c.doc.features[1].id;
+        let d_id = s_c.doc.features[2].id;
+        let q_c: params::Batch = params::parse(&json!({
+            "coalesce_edits": true,
+            "commands": [
+                {"command": "parameters.change", "params": {"name": "w", "expression": "18 mm"}},
+                {"command": "timeline.edit", "params": {"feature": b_id, "set": {"height": "14"}}},
+                {"command": "timeline.delete", "params": {"feature": d_id}},
+                {"command": "parameters.change", "params": {"name": "w", "expression": "22 mm"}},
+            ]
+        }))
+        .unwrap();
+        let q_p: params::Batch = params::parse(&json!({"commands": q_c.commands})).unwrap();
+        let eb = s_c.evaluation_count();
+        let rc = batch_on(&mut s_c, &q_c, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
+        assert_eq!(s_c.evaluation_count() - eb, 2, "batch_on flushes once at mid-run delete and once at end: {rc}");
+        let rp = batch_on(&mut s_p, &q_p, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
+        assert_eq!(rc["completed"], 4, "{rc}");
+        assert_eq!(rp["completed"], 4, "{rp}");
+        assert_eq!(*s_c.doc, *s_p.doc);
+    }
+
+    /// #33320 measurement benchmark (`--release --ignored --nocapture`): synthetic ~100-feature part
+    /// with a 10-step mixed batch (`parameters.change`, `timeline.edit`, `timeline.delete`), 3 runs
+    /// each without vs with `coalesce_edits: true`.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_coalesce_edits_100_features_mixed_batch() {
+        let build_part = || {
+            let mut h = crate::scenario::Harness::new();
+            let mut build = vec![
+                json!({"command": "parameters.add", "params": {"name": "plate_l", "expression": "220 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "plate_w", "expression": "120 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "plate_h", "expression": "12 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "hole_d", "expression": "4 mm"}}),
+                json!({"command": "solid.box", "params": {"length": "plate_l", "width": "plate_w", "height": "plate_h", "corner": [0, 0, 0], "body_name": "Plate"}}),
+            ];
+            // 95 holes + 4 extra removable bosses = 100 features total (synthetic geometry).
+            for row in 0..5 {
+                for col in 0..19 {
+                    let x = 10.0 + f64::from(col) * 10.5;
+                    let y = 18.0 + f64::from(row) * 20.0;
+                    build.push(json!({
+                        "command": "solid.hole",
+                        "params": {"position": [x, y, 0.0], "diameter": "hole_d", "depth": 10.0, "direction": [0, 0, 1]}
+                    }));
+                }
+            }
+            for k in 0..4 {
+                build.push(json!({
+                    "command": "solid.box",
+                    "params": {"length": 6, "width": 6, "height": 20, "corner": [10.0 + f64::from(k) * 20.0, 2.0, 0.0], "operation": "join"}
+                }));
+            }
+            let r = batch(&mut h, json!({"commands": build}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(h.app.session.doc.features.len(), 100, "expected 100 features");
+            let fids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+            (h, fids)
+        };
+
+        let make_batch = |fids: &[u64], coalesce: bool| {
+            let n = fids.len();
+            let boss0 = fids[n - 4];
+            let boss1 = fids[n - 3];
+            let boss2 = fids[n - 2];
+            let boss3 = fids[n - 1];
+            let hole0 = fids[1];
+            let hole1 = fids[2];
+            json!({
+                "coalesce_edits": coalesce,
+                "commands": [
+                    {"command": "parameters.change", "params": {"name": "plate_l", "expression": "224 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": boss0, "set": {"height": "22"}}},
+                    {"command": "timeline.delete", "params": {"feature": boss3}},
+                    {"command": "parameters.change", "params": {"name": "hole_d", "expression": "4.5 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": hole0, "set": {"diameter": "5"}}},
+                    {"command": "parameters.change", "params": {"name": "plate_w", "expression": "124 mm"}},
+                    {"command": "timeline.delete", "params": {"feature": boss2}},
+                    {"command": "timeline.edit", "params": {"feature": boss1, "set": {"height": "24"}}},
+                    {"command": "parameters.change", "params": {"name": "plate_h", "expression": "14 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": hole1, "set": {"diameter": "5.2"}}},
+                ]
+            })
+        };
+
+        let mut before_ms = Vec::new();
+        let mut after_ms = Vec::new();
+        let mut before_evals = 0usize;
+        let mut after_evals = 0usize;
+        for round in 0..3 {
+            for &coalesce in if round % 2 == 0 { &[false, true] } else { &[true, false] } {
+                let (mut h, fids) = build_part();
+                let req = make_batch(&fids, coalesce);
+                let e0 = h.app.session.evaluation_count();
+                let t0 = std::time::Instant::now();
+                let r = batch(&mut h, req);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let de = h.app.session.evaluation_count() - e0;
+                assert_eq!(r["result"]["completed"], 10, "{r}");
+                if coalesce {
+                    after_ms.push(dt);
+                    after_evals = de;
+                } else {
+                    before_ms.push(dt);
+                    before_evals = de;
+                }
+            }
+        }
+        before_ms.sort_by(f64::total_cmp);
+        after_ms.sort_by(f64::total_cmp);
+        let med_b = before_ms[1];
+        let med_a = after_ms[1];
+        let p95_b = *before_ms.last().unwrap();
+        let p95_a = *after_ms.last().unwrap();
+        println!(
+            "BENCH #33320 synthetic_100f_10steps: before(default) evals={before_evals} runs={before_ms:?} median={med_b:.1}ms p95={p95_b:.1}ms | after(coalesce_edits=true) evals={after_evals} runs={after_ms:?} median={med_a:.1}ms p95={p95_a:.1}ms | speedup={:.2}x",
+            med_b / med_a
+        );
     }
 
     /// #1833: `engine.batch` times its steps where they run, the failing one included, with the
