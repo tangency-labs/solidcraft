@@ -1071,10 +1071,10 @@ pub fn shell_noted(
     Ok(notes)
 }
 
-/// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
-/// than their edge's tolerance ([`heal_short_ended_trims`], solidcraft#40953): the walls cut each
-/// other along traces, and one can end a hair short of its corner. A trim that passes is left as
-/// it is, and one that cannot be healed is left to the check.
+/// Heals the trims and edge curves of a shell's result that turn too sharply for the check in the
+/// last, very short steps of a trace ([`heal_short_ended_trims`], solidcraft#40953, #46014): the
+/// walls cut each other along traces, and one can end a hair short of its corner or beside it. A
+/// curve that passes is left as it is, and one that cannot be healed is left to the check.
 ///
 /// # Errors
 /// Cancellation.
