@@ -865,7 +865,9 @@ parameter names to expressions (`component.insert_design {path, configuration, p
 **Update Links** builds the part with them, so `component.set_link_parameters {component,
 parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
 configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
-value outside it, naming the rule). The part's own file is never changed. Ordering-code
+value outside it, naming the rule). If the part's file changed since the assembly last read it,
+new values are refused until **Update Links** has taken those changes, so they never come in
+unnoticed. The part's own file is never changed. Ordering-code
 generators (`generator.insert`) use exactly this.
 
 To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
