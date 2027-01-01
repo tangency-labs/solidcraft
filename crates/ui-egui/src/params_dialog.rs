@@ -3578,15 +3578,56 @@ mod tests {
         h.app.run("parameters.add", json!({"name":"span","expression":"24 mm"})).unwrap();
         h.app.run("solid.box", json!({"length":"span","width":12,"height":6})).unwrap();
         h.app.run("document.units", json!({"units":units})).unwrap();
+        open_variants(&mut h, "span");
+        h
+    }
+
+    fn open_variants(h: &mut crate::scenario::Harness, name: &str) {
         h.app.start("parameters.change");
         h.frames(4);
-        h.step(&json!({"click":{"handle":"param:name:span"}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("param:name:{name}")}})).unwrap();
         h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click":{"handle":"params:compare"}})).unwrap();
         h.frames(3);
         assert!(h.app.params.as_ref().unwrap().comparison.is_some());
-        h
+    }
+
+    #[test]
+    fn variants_keep_row_labels_when_scrolling_to_the_eighth_trial() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":900,"height":600}));
+        let name = "part_description_".to_owned() + &"x".repeat(46);
+        h.app.run("parameters.add", json!({"name":name,"expression":"Long description ".repeat(5),"unit":"text"})).unwrap();
+        open_variants(&mut h, &name);
+        h.app.params.as_mut().unwrap().comparison.as_mut().unwrap().fill_first_row(&["trial"; 8]);
+        h.frames(3);
+        let volume = |h: &crate::scenario::Harness| {
+            h.shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else { return None };
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    (text.galley.text() == "Volume (mm³)" && shape.clip_rect.expand(0.5).contains_rect(rect)).then_some(rect)
+                })
+                .unwrap()
+        };
+        let before = volume(&h);
+        let last = || crate::scenario::rect_of(&format!("variants:8:{name}")).unwrap();
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        assert!(last().right() > viewport.right());
+        h.frame_with(vec![egui::Event::PointerMoved(before.center())]);
+        h.frame_with(vec![egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-2000.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        }]);
+        h.frames(30);
+        assert!(viewport.contains_rect(last()));
+        assert!((volume(&h).left() - before.left()).abs() < 1.0);
     }
 
     #[test]
@@ -3666,6 +3707,11 @@ mod tests {
         h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
         h.frames(3);
         assert_eq!(expression(&h, "span"), "24 mm");
+        // Apply is below the visible rows at 900 × 600.
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-600}));
+        h.frames(30);
+        assert!(viewport.contains(crate::scenario::rect_of("variants:apply:1").unwrap().center()));
         h.step(&json!({"click":{"handle":"variants:apply:1"}})).unwrap();
         h.frames(2);
         assert!(h.app.params.as_ref().unwrap().comparison.is_none());

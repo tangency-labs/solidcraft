@@ -311,9 +311,15 @@ impl Comparison {
         let values: Vec<_> = self.rows.iter().map(show_value).collect();
         let width = solidcraft_theme::Tokens::get().form_label_width;
         let (names, current) = self.column_widths(ui, &values, &metrics);
-        let mut columns = vec![ui_kit::Column::new(tr!("variants.parameter"), 1.0).min_content_width(names).frozen()];
-        let baseline = ui_kit::Column::new(tr!("variants.baseline"), 1.0).min_content_width(current);
-        columns.push(if ui.available_width() > names + current + 2.0 * width { baseline.frozen() } else { baseline });
+        let leading = [
+            ui_kit::Column::new(tr!("variants.parameter"), 1.0).min_content_width(names).frozen(),
+            ui_kit::Column::new(tr!("variants.baseline"), 1.0).min_content_width(current),
+        ];
+        // The table unpins every column if the frozen group takes over half the viewport.
+        // Include headings and card margins so long values yield to the row labels first.
+        let pin_current = ui_kit::table_min_width(ui, &leading) <= ui.available_width() * 0.5;
+        let [parameter, baseline] = leading;
+        let mut columns = vec![parameter, if pin_current { baseline.frozen() } else { baseline }];
         columns.extend(titles.iter().map(|name| ui_kit::Column::new(name, 1.0).flex().min_content_width(width * 1.4)));
         let mut remove = None;
         let mut apply = None;
