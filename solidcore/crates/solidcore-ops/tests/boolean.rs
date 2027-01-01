@@ -14475,6 +14475,85 @@ fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
     }
 }
 
+/// tangency-labs/solidcraft#34750: the same planes at the intersection tolerance (2e-5) itself.
+/// No point of the meridian is past it, so its two crossings were one, and all four results of a
+/// torus and a block that overlap in the ring were refused. The ring's volume is that of the test
+/// above; the block is a box, and the four results follow from the two bodies and the ring.
+///
+/// Faces: the ring has two. It takes the tube's top off the torus, leaving the tube either side of
+/// its seam and the ring's flat (3). It leaves the block its six, the base in two parts, and a
+/// trough (8). Joined, the block's seven stand on the torus's two (9).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_block_the_tolerance_deep_in_a_large_toruss_top_shares_its_ring() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (major, r) in [(30_000.0, 8000.0), (3000.0, 800.0)] {
+        let base: f64 = r - 2e-5;
+        let depth = r - base;
+        let h = (depth * (2.0 * r - depth)).sqrt();
+        let x = 2.0 * det::asin(h / r);
+        // x - sin x as its series: x is under 0.002
+        let ring = PI * major * r * r * (x.powi(3) / 6.0 - x.powi(5) / 120.0);
+        let whole = 2.0 * PI * PI * major * r * r;
+        let reach = 2.0 * (major + r);
+        let over = 4.0 * reach * reach * r;
+        for (what, op, block_first, faces, want) in [
+            ("both", BooleanOp::Intersect, false, 2, ring),
+            (
+                "torus less block",
+                BooleanOp::Subtract,
+                false,
+                3,
+                whole - ring,
+            ),
+            (
+                "block less torus",
+                BooleanOp::Subtract,
+                true,
+                8,
+                over - ring,
+            ),
+            ("union", BooleanOp::Union, false, 9, over + whole - ring),
+        ] {
+            let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+            let block = make_box([-reach, -reach, base], [2.0 * reach, 2.0 * reach, r]).unwrap();
+            let (first, second) = if block_first {
+                (&block, &torus)
+            } else {
+                (&torus, &block)
+            };
+            let name = format!("{major} {r} {what}");
+            let got = match boolean_settled(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let count = got.counts().unwrap()[0];
+            let off = volume(&got) - want;
+            // both volumes come from faces as large as the operands'
+            let bound = 1e-14
+                * if op == BooleanOp::Intersect {
+                    whole
+                } else {
+                    want
+                };
+            let one = got.solid_count().unwrap() == 1;
+            let right = off.is_finite() && off.abs() <= bound;
+            if !report.is_valid() || !one || count != faces || !right {
+                wrong.push(format!(
+                    "{name}: {count} faces, {off:e} off {want}, {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
 /// two full discs and top annulus make five faces. Four circles and two cylinder seams make
 /// six edges and put one vertex on each circle.
