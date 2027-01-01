@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Şiddet",
   "render.light_missing": "Bu ışık artık yok. Tarayıcıda bir ışık seçin.",
   "render.light_place_highlight": "Vurguya göre yerleştir",
-  "render.light_place_pending": "Vurguya göre yerleştirme, görünüm alanında ışık seçmeyi gerektirir ve henüz desteklenmiyor.",
   "render.light_position": "KONUM",
   "render.light_preview_help": "Canlı görünüm gölgesizdir; Alan ışıkları merkez örnekli bir yaklaşım kullanır. Render, tam ışık modelini kullanır.",
   "render.light_product_centre": "Ürün merkezi",

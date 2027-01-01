@@ -3052,7 +3052,6 @@
   "render.light_intensity": "Intensitate",
   "render.light_missing": "Această lumină nu mai există. Selectați o lumină în Navigator.",
   "render.light_place_highlight": "Plasează după reflexie",
-  "render.light_place_pending": "Plasarea după reflexie necesită alegerea luminii în fereastra de vizualizare și nu este încă acceptată.",
   "render.light_position": "POZIȚIE",
   "render.light_preview_help": "Vizualizarea live este fără umbre; luminile de suprafață folosesc o aproximare cu un eșantion central. Randarea folosește modelul complet de lumină.",
   "render.light_product_centre": "Centrul produsului",

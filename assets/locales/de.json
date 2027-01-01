@@ -5639,7 +5639,6 @@
   "render.light_intensity": "Intensität",
   "render.light_missing": "Dieses Licht existiert nicht mehr. Ein Licht im Browser auswählen.",
   "render.light_place_highlight": "Nach Glanzlicht platzieren",
-  "render.light_place_pending": "Die Platzierung nach Glanzlicht benötigt Lichtauswahl im Ansichtsfenster und wird noch nicht unterstützt.",
   "render.light_position": "POSITION",
   "render.light_preview_help": "Die Live-Ansicht ist schattenfrei; Flächenlichter werden mit einer Mittelpunktprobe angenähert. Rendern nutzt das vollständige Lichtmodell.",
   "render.light_product_centre": "Produktmitte",

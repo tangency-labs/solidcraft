@@ -5729,7 +5729,6 @@
   "render.light_intensity": "Intensidade",
   "render.light_missing": "Esta luz não existe mais. Selecione uma luz no Navegador.",
   "render.light_place_highlight": "Posicionar pelo realce",
-  "render.light_place_pending": "O posicionamento pelo realce precisa da escolha de luzes na viewport e ainda não é suportado.",
   "render.light_position": "POSIÇÃO",
   "render.light_preview_help": "A vista ao vivo não tem sombras; luzes de área usam uma aproximação com amostra central. Renderizar usa o modelo de luz completo.",
   "render.light_product_centre": "Centro do produto",

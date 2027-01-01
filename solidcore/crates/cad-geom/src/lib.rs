@@ -127,6 +127,7 @@ pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod mirror_image;
+pub mod mirrored_source;
 pub mod mitre_box;
 pub mod moved_end;
 pub mod moved_profile;

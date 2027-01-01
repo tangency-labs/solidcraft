@@ -5693,7 +5693,6 @@
   "render.light_intensity": "強度",
   "render.light_missing": "このライトは存在しません。ブラウザーでライトを選択してください。",
   "render.light_place_highlight": "ハイライトで配置",
-  "render.light_place_pending": "ハイライト配置にはビューポートのライト選択が必要で、現在は未対応です。",
   "render.light_position": "位置",
   "render.light_preview_help": "ライブ表示は影なしで、エリアライトは中心サンプルで近似されます。レンダーでは完全なライトモデルを使用します。",
   "render.light_product_centre": "製品の中心",

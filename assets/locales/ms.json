@@ -3052,7 +3052,6 @@
   "render.light_intensity": "Keamatan",
   "render.light_missing": "Lampu ini tidak lagi wujud. Pilih lampu dalam Pelayar.",
   "render.light_place_highlight": "Letak mengikut serlahan",
-  "render.light_place_pending": "Peletakan mengikut serlahan memerlukan pemilihan lampu dalam tetingkap pandangan dan belum disokong.",
   "render.light_position": "KEDUDUKAN",
   "render.light_preview_help": "Paparan langsung tidak berbayang; lampu Kawasan menggunakan penghampiran sampel pusat. Render menggunakan model lampu yang lengkap.",
   "render.light_product_centre": "Pusat produk",

@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intensity",
   "render.light_missing": "This light no longer exists. Select a light in the Browser.",
   "render.light_place_highlight": "Place by highlight",
-  "render.light_place_pending": "Highlight placement needs viewport light picking and is not supported yet.",
   "render.light_position": "POSITION",
   "render.light_preview_help": "Live view is unshadowed; Area lights use a center-sample approximation. Render uses the complete light model.",
   "render.light_product_centre": "Product center",

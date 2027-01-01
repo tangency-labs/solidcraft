@@ -18,6 +18,7 @@ pub(super) struct View {
     review: Option<Review>,
     source: Option<Source>,
     numeric_history: Option<NumericHistory>,
+    pub place: super::light_place::View,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +401,17 @@ fn product_centre(app: &SolveApp) -> [f64; 3] {
     [point.x, point.y, point.z]
 }
 
+/// The point the selected light's numbers are measured from.
+pub(super) fn aim(app: &SolveApp) -> [f64; 3] {
+    app.render_workspace.view.lights.aim.unwrap_or_else(|| product_centre(app))
+}
+
+/// Measure them from `point`, which the light faces.
+pub(super) fn face(app: &mut SolveApp, point: [f64; 3]) {
+    app.render_workspace.view.lights.aim = Some(point);
+    app.render_workspace.view.lights.draft = None;
+}
+
 pub(super) fn edit(app: &mut SolveApp, command: &str, id: Option<&str>, mut set: Option<Value>) -> Result<(), String> {
     let snapshot = setups::snapshot(app)?;
     let mut request = json!({"name":app.render_workspace.view.name,"settings":snapshot,"expected_revision":app.session.revision});
@@ -412,7 +424,7 @@ pub(super) fn edit(app: &mut SolveApp, command: &str, id: Option<&str>, mut set:
             && ["kind", "azimuth_deg", "elevation_deg", "distance_mm"].iter().any(|key| patch.contains_key(*key))
             && !patch.contains_key("aim_at")
         {
-            patch.insert("aim_at".into(), json!(app.render_workspace.view.lights.aim.unwrap_or_else(|| product_centre(app))));
+            patch.insert("aim_at".into(), json!(aim(app)));
         }
     }
     if let Some(set) = set {
@@ -529,6 +541,7 @@ pub(super) fn preview(app: &SolveApp) -> Result<Vec<[f32; 16]>, String> {
         if !app.render_workspace.view.lights.visibility.visible(&light.id) {
             continue;
         }
+        let light = super::light_place::live(app, light);
         let mut value = [0.0_f32; 16];
         let (position, kind) = match light.geometry {
             Geometry::Directional { direction, .. } => (direction, 0.0),
@@ -928,7 +941,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
             }
         }
     };
-    let aim = app.render_workspace.view.lights.aim.unwrap_or_else(|| product_centre(app));
+    let aim = aim(app);
     let subject_size = subject_size(app);
     let (azimuth, elevation, distance) = solidcraft_engine::render_lights::position(light, aim, app.cam.distance);
     let (position, direction, u, v, reference, minimum) = match light.geometry {
@@ -1101,10 +1114,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                     });
                     vector_field(app, ui, id, "render.lighting_aim_point", "aim_at", &mut draft.aim, -1e9..=1e9, " mm");
                 });
-                let response = ui_kit::button(ui, tr!(app, "render.light_place_highlight"), ui_kit::Button::Enabled(false));
-                crate::scenario::publish_target("render:light:place-highlight", response.rect);
-                response.backing_on_hover_text(tr!(app, "render.light_place_pending"));
-                note(app, ui, "render.light_place_pending");
+                super::light_place::control(app, ui, kind);
                 if sun {
                     let tip = tr!(app, "render.lighting_direction_help").to_string();
                     with_help(ui, tip, |ui| {

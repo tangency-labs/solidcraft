@@ -3052,7 +3052,6 @@
   "render.light_intensity": "Intensitas",
   "render.light_missing": "Lampu ini sudah tidak ada. Pilih lampu di Penjelajah.",
   "render.light_place_highlight": "Tempatkan menurut sorotan",
-  "render.light_place_pending": "Penempatan menurut sorotan memerlukan pemilihan lampu di viewport dan belum didukung.",
   "render.light_position": "POSISI",
   "render.light_preview_help": "Tampilan langsung tanpa bayangan; lampu Area memakai perkiraan sampel pusat. Render memakai model cahaya yang lengkap.",
   "render.light_product_centre": "Pusat produk",

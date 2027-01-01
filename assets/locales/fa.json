@@ -5693,7 +5693,6 @@
   "render.light_intensity": "شدت",
   "render.light_missing": "این نور دیگر وجود ندارد. نوری در مرورگر انتخاب کنید.",
   "render.light_place_highlight": "جای‌گذاری بر اساس بازتاب درخشان",
-  "render.light_place_pending": "جای‌گذاری بر اساس بازتاب درخشان به انتخاب نور در ناحیهٔ نمایش نیاز دارد و هنوز پشتیبانی نمی‌شود.",
   "render.light_position": "موقعیت",
   "render.light_preview_help": "نمای زنده سایه ندارد؛ نورهای سطحی از تقریب تک‌نمونه‌ای مرکز استفاده می‌کنند. رندر از مدل کامل نور استفاده می‌کند.",
   "render.light_product_centre": "مرکز محصول",

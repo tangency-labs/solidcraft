@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intensidad",
   "render.light_missing": "Esta luz ya no existe. Selecciona una luz en el Explorador.",
   "render.light_place_highlight": "Colocar por destello",
-  "render.light_place_pending": "La colocación por destello necesita selección de luz en el visor y no se admite todavía.",
   "render.light_position": "POSICIÓN",
   "render.light_preview_help": "La vista en vivo no tiene sombras; las luces de Área usan una aproximación de muestra central. El render usa el modelo de luz completo.",
   "render.light_product_centre": "Centro del producto",

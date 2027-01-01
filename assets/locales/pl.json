@@ -4620,7 +4620,6 @@
   "render.light_intensity": "Natężenie",
   "render.light_missing": "To światło już nie istnieje. Wybierz światło w Przeglądarce.",
   "render.light_place_highlight": "Umieść według odblasku",
-  "render.light_place_pending": "Umieszczanie według odblasku wymaga wybierania świateł w widoku i nie jest jeszcze obsługiwane.",
   "render.light_position": "POŁOŻENIE",
   "render.light_preview_help": "Widok na żywo nie ma cieni; światła powierzchniowe są przybliżane próbką środkową. Renderowanie używa pełnego modelu światła.",
   "render.light_product_centre": "Środek produktu",

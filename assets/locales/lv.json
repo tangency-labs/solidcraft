@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intensitāte",
   "render.light_missing": "Šī gaisma vairs nepastāv. Atlasiet gaismu struktūras kokā.",
   "render.light_place_highlight": "Novietot pēc atspīduma",
-  "render.light_place_pending": "Novietošanai pēc atspīduma vajadzīga gaismas izvēle skatlogā, un tā vēl netiek atbalstīta.",
   "render.light_position": "POZĪCIJA",
   "render.light_preview_help": "Tiešskats ir bez ēnām; laukuma gaismām izmanto tuvinājumu ar centra paraugu. Renderēšana izmanto pilno gaismas modeli.",
   "render.light_product_centre": "Produkta centrs",

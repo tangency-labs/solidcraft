@@ -1,8 +1,10 @@
 use super::*;
+use crate::schema::render_lights::{Geometry, Light};
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::render_settings::RenderJob;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 fn save(s: &mut Session, patch: Value) {
     s.execute("render.settings.set", &json!({"name":"Studio", "set":patch})).unwrap();
@@ -1297,4 +1299,242 @@ fn gpu_spot_cone_hostile_edits_refuse_atomically_without_widening_or_ignoring_in
     }
     s.execute("render.lights.set", &json!({"name":"Studio","id":"spot:0","set":{"kind":"point"}})).unwrap();
     assert!(s.execute("render.lights.set", &json!({"name":"Studio","id":"point:0","set":{"inner_half_angle_radians":0.1}})).is_err());
+}
+
+/// A polished block 200 x 200 x 20 with its corner at the origin and two area lights over it.
+fn product_with_two_lights() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":200,"width":200,"height":20,"body_name":"Block"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Block"],"color":"#404448","pbr":{"metallic":0.0,"roughness":0.05,"dielectric_ior":1.5}}))
+        .unwrap();
+    save(
+        &mut s,
+        json!({"job":{"method":"cpu_raytrace","options":{"lights":[],"area_lights":[
+            {"center_mm":[100,100,400],"edge_u_mm":[80,0,0],"edge_v_mm":[0,-30,0],"color":[1,1,1],"intensity":3},
+            {"center_mm":[-50,20,300],"edge_u_mm":[10,0,0],"edge_v_mm":[0,-10,0],"color":[1,0.5,0.25],"intensity":1}
+        ]}}}),
+    );
+    s
+}
+
+fn studio_lights(s: &Session) -> Vec<Light> {
+    crate::render_lights::inspect(&s.doc.render.setups["Studio"]).unwrap()
+}
+
+fn vec3(value: &Value) -> Vec3 {
+    let [x, y, z]: [f64; 3] = serde_json::from_value(value.clone()).unwrap();
+    Vec3::new(x, y, z)
+}
+
+fn near(a: Vec3, b: Vec3) {
+    assert!(a.dist(b) < 1e-6, "{a:?} is not {b:?}");
+}
+
+fn side(light: &Light) -> cad_geom::mirrored_source::Panel {
+    crate::render_lights::place::panel(light).unwrap()
+}
+
+#[test]
+fn a_light_placed_by_reflection_stands_where_a_flat_face_mirrors_the_viewer() {
+    let mut s = product_with_two_lights();
+    let (before, lights, camera, undo) = (s.doc.clone(), studio_lights(&s), s.camera, s.undo.len());
+    let model = s.model.state();
+    let hit = Vec3::new(100.0, 100.0, 20.0);
+    let eye = hit + Vec3::new(0.6, 0.0, 0.8) * 300.0;
+    let ray = json!({"origin_mm":[eye.x,eye.y,eye.z],"direction":[-0.6,0,-0.8]});
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":ray,"distance_mm":100})).unwrap();
+    let placement = &reply["placement"];
+    assert_eq!((&placement["body"], &placement["estimate"]), (&json!("Block"), &json!([])));
+    assert!(placement.get("blocked_by").is_none());
+    near(vec3(&placement["point_mm"]), hit);
+    near(vec3(&placement["normal"]), Vec3::Z);
+    near(vec3(&placement["source_direction"]), Vec3::new(-0.6, 0.0, 0.8));
+    near(vec3(&placement["position_mm"]), hit + Vec3::new(-60.0, 0.0, 80.0));
+    assert!((placement["elevation_deg"].as_f64().unwrap() - 0.8_f64.det_asin().to_degrees()).abs() < 1e-9);
+    assert_eq!(placement["intensity"], 3.0);
+    let after = studio_lights(&s);
+    let placed = side(&after[0]);
+    near(placed.centre, hit + Vec3::new(-60.0, 0.0, 80.0));
+    near(placed.axis().unwrap(), Vec3::new(0.6, 0.0, -0.8));
+    assert!((placed.sides[0].len() - 80.0).abs() < 1e-9 && (placed.sides[1].len() - 30.0).abs() < 1e-9);
+    assert_eq!((after[0].intensity, after[0].colour), (lights[0].intensity, lights[0].colour));
+    // The other light, the model and the cameras are as they were; it is one undo step.
+    assert_eq!(after[1], lights[1]);
+    assert!(std::sync::Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!(s.camera, camera);
+    assert_eq!(s.doc.render.setups["Studio"].camera, before.render.setups["Studio"].camera);
+    assert_eq!(s.undo.len(), undo + 1);
+    let saved = s.doc.clone();
+    assert_eq!(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap(), *saved);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+
+    // Without a distance it stays as far from the point as it was: 380 mm.
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":ray})).unwrap();
+    assert!((reply["placement"]["distance_mm"].as_f64().unwrap() - 380.0).abs() < 1e-6);
+    // Size and roll are its own numbers.
+    let reply = s
+        .execute(
+            "render.lights.place",
+            &json!({"name":"Studio","id":"area:0","ray":ray,"distance_mm":100,"roll_deg":35,"width_mm":12,"height_mm":150}),
+        )
+        .unwrap();
+    for (field, value) in [("roll_deg", 35.0), ("width_mm", 12.0), ("height_mm", 150.0), ("distance_mm", 100.0)] {
+        assert!((reply["placement"][field].as_f64().unwrap() - value).abs() < 1e-9, "{field}");
+    }
+    // A plain distance edit moves the strip on the same line and keeps its roll and size.
+    s.execute("render.lights.set", &json!({"name":"Studio","id":"area:0","set":{"aim_at":[100,100,20],"distance_mm":50}})).unwrap();
+    let nearer = side(&studio_lights(&s)[0]);
+    near(nearer.centre, hit + Vec3::new(-30.0, 0.0, 40.0));
+    assert!((nearer.roll().unwrap().to_degrees() - 35.0).abs() < 1e-6);
+    assert!((nearer.sides[0].len() - 12.0).abs() < 1e-9 && (nearer.sides[1].len() - 150.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_light_placed_by_reflection_follows_a_ball_and_a_rounded_edge() {
+    let mut s = product_with_two_lights();
+    s.execute("solid.sphere", &json!({"radius":25,"center":[500,0,0],"operation":"new","body_name":"Ball"})).unwrap();
+    // Seen from +Z, a ball that leans by 30 degrees mirrors what stands 60 degrees over.
+    let lean = 30.0_f64.to_radians();
+    let out = Vec3::new(lean.det_sin(), 0.0, lean.det_cos());
+    let ray = json!({"origin_mm":[500.0 + 25.0 * out.x, 0, 300],"direction":[0,0,-1]});
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":ray,"distance_mm":80})).unwrap();
+    near(vec3(&reply["placement"]["normal"]), out);
+    let way = Vec3::new((2.0 * lean).det_sin(), 0.0, (2.0 * lean).det_cos());
+    near(vec3(&reply["placement"]["position_mm"]), Vec3::new(500.0, 0.0, 0.0) + out * 25.0 + way * 80.0);
+    assert_eq!(reply["placement"]["estimate"], json!(["curved", "rough"]), "the ball has no finish");
+
+    // The edge along Y at x = 200, rounded by 10: its axis is at (190, 10), and halfway round the
+    // normal leans by 45 degrees, so a view from above is mirrored along +X.
+    s.execute("solid.fillet", &json!({"edges":[[200,100,20]],"radius":10})).unwrap();
+    let x = 190.0 + 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let ray = json!({"origin_mm":[x,100,300],"direction":[0,0,-1]});
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":ray,"distance_mm":100})).unwrap();
+    near(vec3(&reply["placement"]["source_direction"]), Vec3::X);
+    near(vec3(&reply["placement"]["position_mm"]), Vec3::new(x + 100.0, 100.0, 10.0 + 10.0 * std::f64::consts::FRAC_1_SQRT_2));
+    assert_eq!(reply["placement"]["estimate"], json!(["curved"]));
+}
+
+#[test]
+fn a_light_is_turned_down_the_normal_to_a_new_target_and_about_a_pinned_one() {
+    let mut s = product_with_two_lights();
+    let ray = json!({"origin_mm":[10,100,300],"direction":[0.3,0,-1]});
+    let hit = Vec3::new(10.0 + 0.3 * 280.0, 100.0, 20.0);
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","operation":"normal","ray":ray,"distance_mm":60})).unwrap();
+    near(vec3(&reply["placement"]["position_mm"]), hit + Vec3::Z * 60.0);
+    near(side(&studio_lights(&s)[0]).axis().unwrap(), -Vec3::Z);
+
+    // A new target: the light stays where it stands and turns.
+    let from = side(&studio_lights(&s)[0]).centre;
+    let ray = json!({"origin_mm":[150,30,300],"direction":[0,0,-1]});
+    s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","operation":"aim","ray":ray})).unwrap();
+    let aimed = side(&studio_lights(&s)[0]);
+    assert_eq!(aimed.centre, from);
+    near(aimed.axis().unwrap(), (Vec3::new(150.0, 30.0, 20.0) - from).normalized().unwrap());
+
+    // About a target: as far from it as before, and facing it.
+    let target = Vec3::new(100.0, 100.0, 20.0);
+    let orbit = json!({"name":"Studio","id":"area:0","operation":"orbit","target_mm":[100,100,20],"axis":[0,1,0],"angle_deg":40});
+    let reply = s.execute("render.lights.place", &orbit).unwrap();
+    let turned = side(&studio_lights(&s)[0]);
+    assert!((turned.centre.dist(target) - from.dist(target)).abs() < 1e-9);
+    let (sin, cos) = 40.0_f64.to_radians().det_sin_cos();
+    let d = from - target;
+    near(turned.centre, target + Vec3::new(d.x * cos + d.z * sin, d.y, d.z * cos - d.x * sin));
+    near(turned.axis().unwrap(), (target - turned.centre).normalized().unwrap());
+    assert!(reply["placement"].get("body").is_none() && reply["placement"].get("normal").is_none());
+
+    // The other kinds: a spot turns its cone, a point light only moves, the sun only turns.
+    for kind in ["spot", "point", "directional"] {
+        s.execute("render.lights.add", &json!({"name":"Studio","set":{"kind":kind,"aim_at":null}})).unwrap();
+    }
+    let id = |s: &Session, kind: &str| studio_lights(s).iter().find(|l| l.geometry.kind() == kind).unwrap().id.clone();
+    let ray = json!({"origin_mm":[100,100,120],"direction":[-0.6,0,-0.8]});
+    for kind in ["spot", "point", "directional"] {
+        let mut request = json!({"name":"Studio","id":id(&s, kind),"ray":ray});
+        if kind != "directional" {
+            request["distance_mm"] = json!(50);
+        }
+        let reply = s.execute("render.lights.place", &request).unwrap();
+        near(vec3(&reply["placement"]["source_direction"]), Vec3::new(-0.6, 0.0, 0.8));
+        let light = studio_lights(&s).into_iter().find(|l| l.geometry.kind() == kind).unwrap();
+        match light.geometry {
+            Geometry::Spot { emitted_axis, .. } => near(emitted_axis.into(), Vec3::new(0.6, 0.0, -0.8)),
+            Geometry::Point { position_mm, .. } => near(position_mm.into(), vec3(&reply["placement"]["position_mm"])),
+            Geometry::Directional { direction, .. } => near(direction.into(), Vec3::new(-0.6, 0.0, 0.8)),
+            Geometry::Area { .. } => panic!("area"),
+        }
+    }
+}
+
+#[test]
+fn a_light_placement_tells_a_blocked_a_grazing_and_a_missed_place_apart() {
+    let mut s = product_with_two_lights();
+    s.execute("solid.box", &json!({"length":5,"width":200,"height":80,"operation":"new","body_name":"Wall"})).unwrap();
+    // The view from +X is mirrored towards -X, where the wall on the block's edge stands.
+    let over = |x: f64| json!({"origin_mm":[x + 300.0,100,320],"direction":[-1,0,-1]});
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":over(40.0),"distance_mm":100})).unwrap();
+    assert_eq!(reply["placement"]["blocked_by"], "Wall");
+    near(vec3(&reply["placement"]["point_mm"]), Vec3::new(40.0, 100.0, 20.0));
+    // In front of the wall, or with the wall hidden, nothing is in the way.
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":over(40.0),"distance_mm":45})).unwrap();
+    assert!(reply["placement"].get("blocked_by").is_none());
+    s.visibility.hidden_bodies.push("Wall".into());
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","ray":over(40.0),"distance_mm":100})).unwrap();
+    assert!(reply["placement"].get("blocked_by").is_none());
+
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for (request, says) in [
+        (json!({"ray":{"origin_mm":[900,900,300],"direction":[0,0,-1]}}), "meets no shown body"),
+        (json!({"ray":{"origin_mm":[-500,100,40],"direction":[1,0,-0.03]}}), "runs along the surface"),
+        (json!({}), "picture or ray"),
+        (json!({"picture":[0.5,0.5],"ray":over(40.0)}), "picture or ray"),
+        (json!({"picture":[0.5,1.5]}), "from 0 to 1"),
+        (json!({"ray":over(40.0),"distance_mm":0}), "bounds"),
+        (json!({"ray":over(40.0),"distance_mm":1e300}), "bounds"),
+        (json!({"ray":over(40.0),"roll_deg":1e9}), "bounds"),
+        (json!({"ray":{"origin_mm":[1e300,0,0],"direction":[0,0,-1]}}), "bounds"),
+        (json!({"ray":{"origin_mm":[40,100,300],"direction":[0,0,0]}}), "meets no shown body"),
+        (json!({"ray":over(40.0),"operation":"aim","distance_mm":5}), "takes no distance_mm"),
+        (json!({"ray":over(40.0),"angle_deg":5}), "are orbit's"),
+        (json!({"operation":"orbit","angle_deg":5}), "orbit needs"),
+        (json!({"operation":"orbit","target_mm":[0,0,0],"axis":[0,0,0],"angle_deg":5}), "turned about"),
+        (json!({"operation":"orbit","target_mm":[0,0,0],"axis":[0,0,1],"angle_deg":5,"ray":over(40.0)}), "orbit takes"),
+        (json!({"id":"area:3","ray":over(40.0)}), "no longer exists"),
+        (json!({"expected_revision":0,"ray":over(40.0)}), "changed"),
+    ] {
+        let mut whole = json!({"name":"Studio","id":"area:0"});
+        for (key, value) in request.as_object().unwrap() {
+            whole[key] = value.clone();
+        }
+        let refused = s.execute("render.lights.place", &whole).unwrap_err().to_string();
+        assert!(refused.contains(says), "{request}: {refused}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "{request}");
+        assert_eq!(s.undo.len(), undo, "{request}");
+    }
+}
+
+#[test]
+fn a_light_is_placed_through_the_setups_own_picture() {
+    let mut s = product_with_two_lights();
+    for fov in [0.0, 0.6] {
+        let camera = solidcraft_viewport::Camera { target: Vec3::new(100.0, 100.0, 20.0), distance: 300.0, fov, ..Default::default() };
+        save(&mut s, json!({"camera":camera,"width":320,"height":240}));
+        let (_, _, back) = camera.basis();
+        let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","picture":[0.5,0.5],"distance_mm":70})).unwrap();
+        near(vec3(&reply["placement"]["point_mm"]), camera.target);
+        near(vec3(&reply["placement"]["source_direction"]), Vec3::new(-back.x, -back.y, back.z));
+        // Off the middle the picture's own sight line counts.
+        let (origin, way) = camera.ray(0.6 * 320.0, 0.45 * 240.0, 320.0, 240.0);
+        let hit = origin + way * ((20.0 - origin.z) / way.z);
+        let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","picture":[0.6,0.45],"distance_mm":70})).unwrap();
+        near(vec3(&reply["placement"]["point_mm"]), hit);
+        near(vec3(&reply["placement"]["source_direction"]), Vec3::new(way.x, way.y, -way.z));
+    }
+    // A parallel view shows what is behind its eye too: this one's eye is inside the block.
+    let camera = solidcraft_viewport::Camera { target: Vec3::new(100.0, 100.0, 10.0), distance: 1.0, fov: 0.0, ..Default::default() };
+    save(&mut s, json!({"camera":camera}));
+    let back = camera.basis().2;
+    let reply = s.execute("render.lights.place", &json!({"name":"Studio","id":"area:0","picture":[0.5,0.5],"distance_mm":70})).unwrap();
+    near(vec3(&reply["placement"]["point_mm"]), camera.target + back * (10.0 / back.z));
 }

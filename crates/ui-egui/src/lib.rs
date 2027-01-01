@@ -2973,7 +2973,7 @@ impl SolveApp {
             if matches!(id, "render.lights.solo" | "render.lights.mute") {
                 render_workspace::light::apply_visibility(self, id, v);
             }
-            if matches!(id, "render.lights.set" | "render.lights.add" | "render.lights.duplicate" | "render.lights.remove") {
+            if matches!(id, "render.lights.set" | "render.lights.place" | "render.lights.add" | "render.lights.duplicate" | "render.lights.remove") {
                 render_workspace::light::edited(self, id, params, v);
             }
         }

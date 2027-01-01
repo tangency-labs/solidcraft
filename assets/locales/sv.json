@@ -3053,7 +3053,6 @@
   "render.light_intensity": "Intensitet",
   "render.light_missing": "Det här ljuset finns inte längre. Markera ett ljus i modellträdet.",
   "render.light_place_highlight": "Placera efter högdager",
-  "render.light_place_pending": "Placering efter högdager kräver val av ljus i vyporten och stöds inte ännu.",
   "render.light_position": "POSITION",
   "render.light_preview_help": "Livevyn saknar skuggor; ytljus använder en approximation med ett prov i mitten. Rendering använder den fullständiga ljusmodellen.",
   "render.light_product_centre": "Produktens centrum",

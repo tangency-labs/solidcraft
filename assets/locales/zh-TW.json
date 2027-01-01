@@ -4343,7 +4343,6 @@
   "render.light_intensity": "強度",
   "render.light_missing": "此燈光已不存在。請在瀏覽器中選擇燈光。",
   "render.light_place_highlight": "按高光放置",
-  "render.light_place_pending": "按高光放置需要視口燈光拾取，目前尚不支持。",
   "render.light_position": "位置",
   "render.light_preview_help": "實時視圖不含陰影，區域光使用中心採樣近似；算圖使用完整燈光模型。",
   "render.light_product_centre": "產品中心",

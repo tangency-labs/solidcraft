@@ -3289,6 +3289,7 @@ pub(crate) fn background_only_refusal(id: &str) -> Option<String> {
                 | "render.lights.solo"
                 | "render.lights.mute"
                 | "render.lights.set"
+                | "render.lights.place"
                 | "render.lights.add"
                 | "render.lights.duplicate"
                 | "render.lights.remove"
