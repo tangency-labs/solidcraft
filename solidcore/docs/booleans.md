@@ -676,6 +676,55 @@ case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of 
 wall lies on the line where a column standing in the channel is tangent to the wall, and the
 column's top circle touches the seam in one point, where the piece ends).
 
+**A crossing beside edges of its own face.** A flat face can have edges that lie on the other body's
+plane within the tolerance and turn by a hair from one to the next: a converted mesh makes one face
+of facets that are flat to 1e-7, and the face keeps their corners. The two planes cross in one
+straight line. It follows the first of those edges, goes on straight past the corner into the face,
+and ends inside the edge beyond, a hair from where the turned edge ends (0.0037 beside the corner
+and 2.6e-8 from the plane, at a tolerance of 5e-7). The edges are imprinted whole, and the line,
+imprinted beside them, ended where nothing else did: "no radial sector of the edge takes the new
+edge use". Such a crossing is dropped after `ResolveOverlappingProtoEdges`
+(`drop_crossings_beside_own_edges`, `proto_topology/p3.rs`) when both faces are planes, an end of it
+at least is loose on an edge of the one face with another face beyond it, edges of that face
+imprinted on the other plane lead from the crossing's one end to its other, or to the vertex at an
+end of the edge it is loose on, and all of them are lines whose ends are proved within the
+coincidence tolerance (the larger of the two faces') of the other plane. The line and the edges close
+a polygon in the one face's plane, which lies in the hull of those ends, so all of it is within the
+tolerance of the other plane, whatever its width: the two are one crossing, as polyhedra whose
+incidences are decided once need it [8, 9]. This holds for a sheet too: the loose end is inside its
+face, not on its boundary (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`).
+
+The face can also lie in the other plane all over, as far as the sectors can tell: no corner of it is
+proved farther from that plane than twice the coincidence tolerance, where the steps off an edge aim
+(§4.2). A tower stands on a slab whose top has one corner 1.5e-5 up, and a plane cuts between the top
+and that corner. The line then parts the raised face where it goes from under the plane to over it.
+Left out, the whole face had one class, and the intersection with the block under the plane was
+refused ("every region of it is void"). Kept, a join of the same body with the block over the plane is
+refused. So there the line stays, as it did before the rule, and only a boolean that fails is done
+again without it, with the lines beside an edge both bodies have (`OwnFace::MayLieIn`,
+`ContactReadings::without_lines_beside`; `split/tests.rs`,
+`a_faceted_body_splits_between_its_flat_top_and_a_raised_corner`).
+
+**A crossing narrower than the tolerance.** Where narrow facets of a wall fan out from a corner, a
+plane that cuts the wall close to that corner crosses each of them over a short way: 2.9e-7 and
+2.3e-7 on two facets half a millimetre wide at their foot, 24 below, cut 1.3e-5 under the corner, at
+a tolerance of 5e-7. Such a piece runs inside its face from one edge to another. Its ends are one
+place, and it was dropped as a point: by the classification's clean-up, before a proto edge was made
+of it, or with the proto edge. But the facets beyond it are cut at its two ends, so the loop of the
+crossing was open there, and the boolean was refused: "no radial sector of the edge takes the new
+edge use" or "a separate piece of one body was put on the wrong side of the other". A piece that
+crosses a face from one edge to another is kept however short it is
+(`CurveInterval::crosses_a_face`, `self_loop_crosses_a_face`), and its two vertices are glued along
+it after the imprint, as those of any edge shorter than their tolerance are
+(`glue_coincident_brep_vertices`). On the side of the corner a facet is then left between two edges
+that are one; a split takes it away as a boolean of solids does
+(`collapse_proved_coincident_two_edge_faces`). Whether the loops close is decided by which faces
+are crossed and not by a length [8, 9]. That holds for a piece of a longer curve only. The line of two
+planes is cut to the bounds of both faces first, and one that is shorter than the tolerance within
+them, past a corner of a facet's bounds, is a point already (`Plane::intersect_with_plane`): such a
+facet still leaves the loop open.
+
 Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
 the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
 near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the
