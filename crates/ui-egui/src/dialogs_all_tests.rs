@@ -3764,6 +3764,110 @@ fn draft_editor_keeps_a_fixed_plane_in_a_turned_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the turned component's draft");
 }
 
+/// The same saved values, numbers to a billionth: a turned body's come back with float dust.
+fn same_saved(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-9,
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_saved(a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_saved(v, w))),
+        _ => a == b,
+    }
+}
+
+/// #46106: Draft, Parting Draft, Replace Face and Split Body keep their fixed plane, and a Draft its
+/// pull, in the frame of the body they change. Edit Feature shows them where that frame is, the
+/// body's own placement in its component included, and OK without a change leaves the part as it was.
+/// The block is 40 x 30 x 20 mm; each plane is square to its 30 mm side. By hand the Draft leaves
+/// 24000 - (25² - 5²) / 2 · 20 · tan 5° mm³.
+#[test]
+fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
+    let plane = |origin: [f64; 3]| json!({"origin": origin, "normal": [0, 1, 0]});
+    let cases = [
+        (
+            "solid.draft",
+            json!({"faces": [[0, 15, 10]], "body": "Block", "angle": 5, "neutral": plane([20.0, 5.0, 10.0]), "pull": [0, 1, 0]}),
+            "/neutral/origin",
+            [20.0, 5.0, 10.0],
+            Some(23475.07),
+        ),
+        ("solid.parting_draft", json!({"body": "Block", "angle": 3, "plane": plane([20.0, 5.0, 10.0])}), "/plane/origin", [20.0, 5.0, 10.0], None),
+        (
+            "solid.replace_face",
+            json!({"faces": [[20, 30, 10]], "body": "Block", "target": plane([20.0, 35.0, 10.0])}),
+            "/target/origin",
+            [20.0, 35.0, 10.0],
+            Some(28000.0),
+        ),
+        (
+            "solid.split_body",
+            json!({"body": "Block", "plane": plane([0.0, 5.0, 10.0])}),
+            "/split_tool_mode/fixed_plane/origin",
+            [0.0, 5.0, 10.0],
+            Some(24000.0),
+        ),
+    ];
+    let volumes = |h: &mut Harness| -> Vec<(String, f64)> {
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        bodies.iter().map(|b| (b["name"].to_string(), (b["volume_mm3"].as_f64().unwrap() * 100.0).round() / 100.0)).collect()
+    };
+    let mut failed = Vec::new();
+    for (command, params, shown_at, own, volume) in cases {
+        for placing in ["turned body", "turned body, root active", "turned body in a moved part", "second placement turned and active"] {
+            let case = format!("{command}, {placing}");
+            let mut h = Harness::new();
+            let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["component"].clone();
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            if let Some(volume) = volume {
+                let total: f64 = volumes(&mut h).iter().map(|(_, v)| v).sum();
+                assert!((total - volume).abs() < 0.02, "{case}: {total}");
+            }
+            let first = h.app.session.doc.occurrences.last().unwrap().id;
+            let mut expected = own;
+            if placing.starts_with("turned body") {
+                // A quarter turn about X inside the part: y goes up, z goes back.
+                let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+                std::sync::Arc::make_mut(&mut h.app.session.doc).body_offsets.insert("Block".into(), turn);
+                h.app.session.refresh();
+                expected = [own[0], -own[2], own[1]];
+            } else {
+                let copy = h.app.run("occurrence.copy", json!({"component": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+                h.app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+                h.app.run("component.activate", json!({"component": part, "occurrence": copy, "path": [copy]})).unwrap();
+            }
+            if placing != "turned body" && placing.starts_with("turned body") {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            }
+            if placing.ends_with("moved part") {
+                h.app.run("occurrence.move", json!({"occurrence": first, "translate": [100, 0, 0]})).unwrap();
+                expected[0] += 100.0;
+            }
+            let saved = |h: &Harness| serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+            let (before, size) = (saved(&h), volumes(&mut h));
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{case}: no dialog"));
+            let extra = Value::Object(d.extra.clone());
+            let at = extra.pointer(shown_at).cloned().unwrap_or_default();
+            if !same_saved(&at, &json!(expected)) {
+                failed.push(format!("{case}: the plane is shown at {at}, not at {expected:?}"));
+            }
+            if let Err(e) = crate::dialogs::run_dialog(&mut h.app, &d) {
+                failed.push(format!("{case}: OK without a change: {e}"));
+                continue;
+            }
+            let (after, now) = (saved(&h), volumes(&mut h));
+            if !same_saved(&before, &after) {
+                failed.push(format!("{case}: {before} became {after}"));
+            }
+            if now != size {
+                failed.push(format!("{case}: {size:?} became {now:?}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The root owns the trim, but the moved sheet owns its fixed plane (#32940). A move of the part
 /// that is not captured yet (`nudged`) places the plane too: the trim read it where the sheet is shown.
 #[test]

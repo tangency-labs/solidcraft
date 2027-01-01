@@ -17341,12 +17341,38 @@ pub(crate) fn own_origin_plane(s: &Session, component: u64, name: &str) -> Sel {
     Sel::Plane { name: if path.is_empty() { name.to_string() } else { solidcraft_engine::origins::key(&path, item) }, feature: None }
 }
 
-/// Refill a plane input in the feature's authoring frame. A fixed plane is not a nearby face;
-/// keep its explicit world geometry until a replacement pick clears the saved input.
+/// The frame feature `f` keeps its fixed plane and directions in, to where the design shows it, when
+/// it keeps them in the frame of the body it changes: that body's own placement counts too, not its
+/// component's alone (#46106). The body is the one the first input's pick is on, since the command
+/// takes them back into that body's frame, else the `body` the feature names.
+fn changed_body_frame(s: &Session, d: &Dialog, f: &solidcraft_engine::doc::Feature, body: Option<&str>) -> solidcraft_engine::doc::Mat {
+    let frame = feature_frame(s, f.component);
+    let picked = d.inputs.first().and_then(|input| input.items.first()).and_then(|sel| match sel {
+        Sel::Face { body, .. } | Sel::Body { name: body } => Some(body.as_str()),
+        _ => None,
+    });
+    picked.or(body).map_or(frame, |body| crate::dialogs_surface::shown_frame(s, body, &frame))
+}
+
+/// Refill a plane input in the feature's authoring frame.
 fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef, input_index: usize, extra_key: &str) {
+    refill_plane_input_in(s, d, (component, &feature_frame(s, component)), base, input_index, extra_key);
+}
+
+/// [`refill_plane_input`] of a feature of `component` that keeps a fixed plane in `frame`. A fixed
+/// plane is not a nearby face; keep its explicit world geometry until a replacement pick clears the
+/// saved input.
+fn refill_plane_input_in(
+    s: &Session,
+    d: &mut Dialog,
+    (component, frame): (u64, &solidcraft_engine::doc::Mat),
+    base: &PlaneRef,
+    input_index: usize,
+    extra_key: &str,
+) {
     let pick = match base {
         PlaneRef::Custom { plane } => {
-            d.extra.insert(extra_key.into(), fixed_plane_value(&feature_frame(s, component), plane));
+            d.extra.insert(extra_key.into(), fixed_plane_value(frame, plane));
             None
         }
         PlaneRef::Origin { name } => {
@@ -18067,7 +18093,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             // An explicit plane (one given by its origin and axes) is kept as it was until another
             // plane is picked; it need not lie on a face.
-            refill_plane_input(s, &mut d, f.component, plane, 0, "plane");
+            // With no body named it drafts the only one there is.
+            let own = s.model.state();
+            let drafted = body.as_deref().or_else(|| match own.bodies.as_slice() {
+                [only] => Some(only.name.as_str()),
+                _ => None,
+            });
+            let frame = changed_body_frame(s, &d, &f, drafted);
+            refill_plane_input_in(s, &mut d, (f.component, &frame), plane, 0, "plane");
             if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
                 inp.items = vec![Sel::Body { name: name.0.clone() }];
             }
@@ -18084,7 +18117,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Draft { faces, neutral, pull, .. } => {
+        FeatureKind::Draft { faces, neutral, pull, body, .. } => {
             let mut d = start("solid.draft")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.get_mut(0) {
@@ -18096,14 +18129,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                     .collect();
             }
+            let frame = changed_body_frame(s, &d, &f, body.as_deref());
             if let PlaneRef::Custom { .. } = neutral {
-                refill_plane_input(s, &mut d, f.component, neutral, 1, "neutral");
+                refill_plane_input_in(s, &mut d, (f.component, &frame), neutral, 1, "neutral");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
             }
             // The pull turns with the part, as the neutral plane does, and the command maps it
-            // back from the world into the feature's component.
-            d.extra.insert("pull".into(), pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), pull.0)));
+            // back from the world into the frame of the drafted body.
+            d.extra.insert("pull".into(), pt3(solidcraft_engine::doc::apply_vector(&frame, pull.0)));
             d
         }
         // The mounting hole of press-in hardware is edited in the Hardware window, which keeps the hardware.
@@ -19441,6 +19475,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: body.to_string() }];
             }
+            let frame = changed_body_frame(s, &d, &f, Some(body.as_ref()));
             // A chain saved without `line` (written by hand) shows its first curve as the tool.
             let first = line.as_ref().or(curves.first());
             if let (Some(k), Some(id)) = (sketch, first) {
@@ -19492,18 +19527,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     && let PlaneRef::Custom { plane } = plane
                     && let Some(Sel::Face { body, index, .. }) = inp.items.first()
                 {
-                    let frame = feature_frame(s, f.component);
-                    d.extra.insert(
-                        "split_tool_mode".into(),
-                        json!({
-                            "body": body, "index": index,
-                            "fixed_plane": {
-                                "origin": pt(solidcraft_engine::doc::apply_point(&frame, plane.origin)),
-                                "x_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.x)),
-                                "y_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.y))
-                            }
-                        }),
-                    );
+                    d.extra.insert("split_tool_mode".into(), json!({"body": body, "index": index, "fixed_plane": fixed_plane_value(&frame, plane)}));
                 }
             }
             // The picked faces or the whole surface body (#9305): the other faces follow the tool
@@ -19710,7 +19734,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 inp.items = body_face_sels(s, body.as_deref(), faces);
             }
             if let PlaneRef::Custom { .. } = target {
-                refill_plane_input(s, &mut d, f.component, target, 1, "target");
+                let frame = changed_body_frame(s, &d, &f, body.as_deref());
+                refill_plane_input_in(s, &mut d, (f.component, &frame), target, 1, "target");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, target).into_iter().collect();
             }
