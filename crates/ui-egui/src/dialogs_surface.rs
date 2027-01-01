@@ -3428,9 +3428,9 @@ pub fn for_feature(
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
-            // A fixed plane and the tool's point are kept in the frame of the body that is split, of
-            // the first one where there are several.
-            let saved = body.as_ref().or(face_bodies.first()).map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
+            // A fixed plane and the tool's point are kept in the frame of the body that is split, and
+            // in the feature's component where there are several.
+            let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
             // A fixed plane is kept as given (origin and normal), not swapped for a pick. A face
             // tool of a split across bodies reopens on its own body, by its saved name if it has one.
             let tool_items: Vec<Sel> = match (tool, plane) {

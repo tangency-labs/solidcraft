@@ -3870,6 +3870,11 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
                     assert!(matches!(&face, Sel::Face { body, .. } if body.ends_with("(Part:2)")), "{case}: {face:?}");
                     h.app.session.selection = vec![face];
                 }
+                // Draft finds its face by name on the placement listed first, which is the second one
+                // here, and its plane is shown there.
+                if command == "solid.draft" && placing.contains("assembly") {
+                    expected = [100.0 + own[0], -own[2], own[1]];
+                }
             }
             if placing != "turned body" && placing.starts_with("turned body") {
                 h.app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -3901,6 +3906,30 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A Split Face across several bodies keeps its fixed plane in its own component, not in the frame of
+/// the first body, which is in a part moved by 20 mm here: Edit Feature shows the plane where it was
+/// given, and OK without a change keeps it.
+#[test]
+fn split_face_editor_keeps_a_fixed_plane_across_bodies_placed_apart() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 20, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [50, 0, 0], "body_name": "A"})).unwrap();
+    let plane = json!({"origin": [0, 22, 0], "normal": [0, 1, 0]});
+    let split = json!({"faces": [[20, 40, 20], [70, 15, 20]], "face_bodies": ["B", "A"], "plane": plane});
+    let id = h.app.run("solid.split_face", split).unwrap()["feature"].as_u64().unwrap();
+    let saved = |h: &Harness| serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+    let before = saved(&h);
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    assert!(same_saved(&d.extra["plane"]["origin"], &json!([0, 22, 0])), "{:?}", d.extra);
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let after = saved(&h);
+    assert!(same_saved(&before, &after), "{before} became {after}");
 }
 
 /// The root owns the trim, but the moved sheet owns its fixed plane (#32940). A move of the part
