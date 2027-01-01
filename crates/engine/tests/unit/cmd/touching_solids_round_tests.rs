@@ -564,6 +564,35 @@ fn a_taper_on_both_of_two_touching_solids_names_the_smaller_end() {
     }
 }
 
+/// A wall two blocks share, moved into the upper one: the blocks become one solid, the space both then
+/// take counts once, and the move says so. Moved the other way, a gap opens and nothing is joined.
+/// On a plate the upper block covers by half, the plate's top grows where it is free.
+#[test]
+fn a_wall_moved_into_the_block_beside_it_says_that_it_joins_them() {
+    let same = (([0.0, 0.0, 20.0], [40.0, 30.0, 10.0]), 36_000.0, 0.0);
+    let half = (([20.0, 0.0, 20.0], [20.0, 30.0, 10.0]), 30_000.0, 20.0 * 30.0);
+    for (upper, whole, free) in [same, half] {
+        for order in 0..3 {
+            for distance in [1.0, -1.0] {
+                let what = format!("{whole}, order {order}, moved by {distance}");
+                let mut s = crate::session();
+                block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+                block(&mut s, "Q", upper);
+                sew_in_order(&mut s, &["P", "Q"], order);
+                let made = run(&mut s, "solid.offset_face", json!({"body": "Sewn", "faces": [[10, 15, 20]], "distance": distance}));
+                let said = made["warning"].as_str().unwrap_or_default();
+                if distance > 0.0 {
+                    assert_volume(&mut s, whole + free, &what);
+                    assert!(said.ends_with("it had 2 solids and has 1 now"), "{what}: {said}");
+                } else {
+                    assert_volume(&mut s, whole - 40.0 * 30.0, &what);
+                    assert_eq!(said, "", "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// A box at the front and one at the back of a plate, and a mirror of the blend at the front moved
 /// before that blend in the timeline, where it has only the pick to go by: it blends the plate and the
 /// box there all the same, as it does after the blend.

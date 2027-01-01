@@ -2284,6 +2284,11 @@ fn offset_faces_noting(
             ),
         );
     }
+    // Solids that touch in one body become one where a face of the one is moved into the other.
+    let (had, has) = (body.material_region_count(), moved.material_region_count());
+    if has < had {
+        append_warning(warning, format!("the moved face runs into another solid of the body and joins them: it had {had} solids and has {has} now"));
+    }
     Ok(moved)
 }
 
