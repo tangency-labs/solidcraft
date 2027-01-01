@@ -456,6 +456,7 @@ mod pulleys;
 mod pulleys_tests;
 pub mod scale_size;
 pub(crate) mod scan_align;
+mod scan_mesh;
 mod script;
 mod section;
 mod section_curves;
@@ -1133,6 +1134,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
     v.extend(scan_align::COMMANDS.iter());
+    v.extend(scan_mesh::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
