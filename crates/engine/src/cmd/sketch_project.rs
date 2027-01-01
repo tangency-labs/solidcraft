@@ -858,10 +858,10 @@ fn sketch_plane_with(
     id: u64,
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
-    match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, sketch }) => {
+    match doc.feature(id).map(|f| (f, &f.kind)) {
+        Some((f, FeatureKind::Sketch { plane, sketch })) => {
             let component = doc.sketch_component(id);
-            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(st))?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(&doc.state_to_build(st, f)))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
@@ -1060,7 +1060,8 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
     changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Each body `source` reads that `renames` names is called what it gives. Returns whether any was.
+pub(super) fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -1895,7 +1896,7 @@ fn world_to_sketch(s: &Session, doc: &Document, id: u64) -> Option<solidcraft_do
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
-fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
+pub(super) fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
     // The edge or vertex is picked in the world: into the sketch's frame first ([`world_to_sketch`]).
     let mut framed = v.clone();
     if let (Some(m), Some(o)) = (world_to_sketch(s, doc, id), framed.as_object_mut()) {

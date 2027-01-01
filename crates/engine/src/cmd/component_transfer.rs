@@ -151,6 +151,24 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
     Ok(id)
 }
 
+/// Put the converted beads of the welds between the bodies just transferred in components too, so that they still move
+/// with their parts.
+fn beads_follow(scratch: &mut Session, features: &mut Vec<u64>, cmd: &str) -> Result<()> {
+    if scratch.doc.weld_bodies.is_empty() {
+        return Ok(());
+    }
+    scratch.refresh();
+    let beads = crate::cmd::weld::bodies_to_follow(scratch)?;
+    let frames = unique_frames(scratch, cmd)?;
+    // (what is measured on a bead follows it too, as on any other body)
+    let measured = measurements::standing(scratch);
+    for (bead, component) in beads {
+        let bead = Named { given: bead.clone(), own: bead, at: None };
+        features.push(transfer(scratch, &bead, component, &frames, &measured, cmd)?);
+    }
+    Ok(())
+}
+
 fn finish(s: &mut Session, scratch: &mut Session, features: &[u64], cmd: &str) -> Result<()> {
     scratch.refresh();
     for id in features {
@@ -196,6 +214,7 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         features.extend(feature);
         made.push(BodyComponent { component, body: named.own, feature, history });
     }
+    beads_follow(&mut scratch, &mut features, cmd)?;
     finish(s, &mut scratch, &features, cmd)?;
     super::reply(FromBodiesResult { components: made, notices, param_warnings: Vec::new() })
 }
@@ -261,6 +280,9 @@ fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<
     let mut features = Vec::new();
     for named in &bodies {
         features.push(transfer(&mut scratch, named, to, &frames, &measured, cmd)?);
+    }
+    if !allow_boundary {
+        beads_follow(&mut scratch, &mut features, cmd)?;
     }
     finish(s, &mut scratch, &features, cmd)?;
     let bodies: Vec<String> = bodies.into_iter().map(|named| named.own).collect();
