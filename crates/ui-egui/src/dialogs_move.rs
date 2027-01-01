@@ -236,7 +236,7 @@ fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, Strin
     // Rounding left by a tilted frame is no part of the direction.
     let direction = Vec3::from(<[f64; 3]>::from(direction).map(|c| if c.abs() < 1e-12 { 0.0 } else { c }));
     if solidcraft_engine::doc::expr::references(distance).is_empty() {
-        return Ok(json!(<[f64; 3]>::from(direction * v).map(|c| format!("{} mm", c + 0.0))));
+        return Ok(json!(cad_geom::vector::scaled(direction.into(), v).map(|c| format!("{} mm", c + 0.0))));
     }
     let mut onto = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 0.0);
     onto[0] = [direction.x, direction.y, direction.z, 0.0];
@@ -2668,8 +2668,9 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
         MoveConstraint::Free if along_picked(&d.kind, &d.inputs) => {
             let direction = picked_direction(app, d)?;
             let [side, across, _] = cad_geom::frame::z_frame(direction.into(), None).ok()?.map(Vec3::from);
+            let offset = cad_geom::vector::scaled(direction.into(), len(app, x).unwrap_or(0.0));
             Some(gizmo::Triad {
-                center: bodies_center(app, d)? + direction * len(app, x).unwrap_or(0.0),
+                center: cad_geom::affine::translated_point(bodies_center(app, d)?.into(), offset).into(),
                 translate: true,
                 rotate: false,
                 frame: [direction, side, across],
