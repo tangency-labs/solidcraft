@@ -6,10 +6,10 @@
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::emissive::Emissive;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
 use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::{Sel, StepId};
 use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
@@ -252,9 +252,11 @@ pub struct Ap {
     pub remove_override: bool,
     /// The last successful immediate Apply/drop, so OK does not duplicate its undo step.
     pub applied: Option<Value>,
-    /// `applied` came from a live preview (a swatch or colour change): the next change replaces it
+    /// The undo step of the live preview (a swatch or colour change): the next change replaces it
     /// and Cancel takes it back, so OK leaves one undo step.
-    pub live: bool,
+    pub live: Option<StepId>,
+    /// The steps of previews left in place: other edits followed them.
+    kept: Vec<StepId>,
     /// What the last drop or Apply did.
     pub note: Option<String>,
     /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
@@ -310,7 +312,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 component: None,
                 remove_override: false,
                 applied: None,
-                live: false,
+                live: None,
+                kept: Vec::new(),
                 note: None,
                 used: None,
             }),
@@ -557,25 +560,41 @@ fn look_state(k: &Ap) -> LookState {
 /// first, so the whole dialog is one undo step.
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     let Some(p) = selected_params(k, picked) else { return };
-    if k.live {
-        let _ = app.run("edit.undo", json!({}));
-        k.live = false;
+    if k.live.is_some() {
+        take_back(app, k);
         k.applied = None;
     }
+    let newest = app.session.undo.last().map(|step| step.id);
     k.note = Some(match app.run("appearance.assign", p.clone()) {
         Ok(_) => {
             k.applied = Some(p);
-            k.live = true;
+            // An assignment that changed nothing makes no step: there is nothing to take back.
+            k.live = app.session.undo.last().map(|step| step.id).filter(|id| Some(*id) != newest);
             "Appearance applied".into()
         }
         Err(e) => e,
     });
 }
 
+/// Undo the live preview when Undo would take exactly its step: the newest one of what is in
+/// front, the open drawing or the model. Otherwise it would take back something else, so the
+/// preview stays.
+fn take_back(app: &mut SolveApp, k: &mut Ap) {
+    let Some(preview) = k.live.take() else { return };
+    let part = app.session.history_part();
+    let next = app.session.undo.iter().rev().find(|step| step.part == part).map(|step| step.id);
+    if next != Some(preview) || app.run_now("edit.undo", json!({})).is_err() {
+        k.kept.push(preview);
+    }
+}
+
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
-    if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
+    take_back(app, k);
+    // Only while one is still there: it may have been undone by hand since.
+    let kept = std::mem::take(&mut k.kept);
+    if app.session.undo.iter().any(|step| kept.contains(&step.id)) {
+        app.set_status(tr!(app, "appearance.preview_kept").to_owned(), false);
     }
 }
 
@@ -616,71 +635,108 @@ pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [S
 
 /// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
 /// changed look on the picked objects.
-pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
-    let before = look_state(k);
-    let previous = (k.color, k.opacity);
-    let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
-    let pbr = k.pbr.is_some();
+/// What a look is made of, while its rows are shown ([`look_value_rows`]).
+#[derive(Clone, Debug)]
+pub(crate) struct LookValues {
+    pub(crate) color: [u8; 3],
+    pub(crate) opacity: f64,
+    pub(crate) pbr: Option<PbrParameters>,
+    /// The opacity and the surface response that come back when the response is switched.
+    translucent_opacity: f64,
+    opaque_parameters: PbrParameters,
+}
+
+impl LookValues {
+    pub(crate) fn new(color: [u8; 3], opacity: f64, pbr: Option<PbrParameters>) -> Self {
+        Self { color, opacity, pbr, translucent_opacity: opacity, opaque_parameters: pbr.unwrap_or_default() }
+    }
+}
+
+/// What [`look_value_rows`] changed.
+pub(crate) struct LookChanged {
+    pub(crate) any: bool,
+    /// The colour, or the opacity picked with it.
+    paint: bool,
+}
+
+/// The rows for a look's colour, opacity and surface response, in the Appearance window and for a
+/// material's own look.
+pub(crate) fn look_value_rows(host: &mut impl ToolBody, v: &mut LookValues, caption: &str) -> LookChanged {
+    let previous = (v.color, v.opacity);
+    let pbr = v.pbr.is_some();
     host.show([Field::accessory(
         "colour",
-        Accessory::Paint { label: "Colour", rgb: &mut k.color, alpha: (!pbr).then_some(&mut k.opacity), caption: &caption },
+        Accessory::Paint { label: "Colour", rgb: &mut v.color, alpha: (!pbr).then_some(&mut v.opacity), caption },
     )]);
-    if (k.color, k.opacity) != previous {
-        detach_preset(k);
-        k.look = None;
-        k.remove_override = false;
-    }
-    let opacity = k.opacity;
+    let paint = (v.color, v.opacity) != previous;
+    let opacity = v.opacity;
     let mut enabled = pbr;
     host.show([
-        Field::numeric("opacity", Numeric::Continuous("Opacity", &mut k.opacity, 0.0..=1.0)).enabled(!pbr),
+        Field::numeric("opacity", Numeric::Continuous("Opacity", &mut v.opacity, 0.0..=1.0)).enabled(!pbr),
         Field::accessory(
             "response",
-            Accessory::LabeledToggle {
-                label: tr!(app, "appearance.surface_response"),
-                caption: tr!(app, "appearance.pbr_opaque"),
-                value: &mut enabled,
-            },
+            Accessory::LabeledToggle { label: tr!("appearance.surface_response"), caption: tr!("appearance.pbr_opaque"), value: &mut enabled },
         )
-        .with_help(tr!(app, "appearance.pbr_help"))
+        .with_help(tr!("appearance.pbr_help"))
         .target("appearance:pbr"),
     ]);
-    if k.opacity != opacity {
-        detach_preset(k);
-        k.remove_override = false;
-    }
+    let mut any = paint || v.opacity != opacity || enabled != pbr;
     if enabled != pbr {
-        detach_preset(k);
         if enabled {
-            k.translucent_opacity = k.opacity;
-            k.opacity = 1.0;
-            k.pbr = Some(k.opaque_parameters);
+            v.translucent_opacity = v.opacity;
+            v.opacity = 1.0;
+            v.pbr = Some(v.opaque_parameters);
         } else {
-            if let Some(parameters) = k.pbr.take() {
-                k.opaque_parameters = parameters;
+            if let Some(parameters) = v.pbr.take() {
+                v.opaque_parameters = parameters;
             }
-            k.opacity = k.translucent_opacity;
+            v.opacity = v.translucent_opacity;
         }
-        k.remove_override = false;
     }
-    if let Some(parameters) = k.pbr {
+    if let Some(parameters) = v.pbr {
         let mut metallic = parameters.metallic();
         let mut roughness = parameters.roughness();
         let mut ior = parameters.dielectric_ior();
         host.show([
-            Field::numeric("metallic", Numeric::Number(tr!(app, "appearance.metallic"), &mut metallic, 0.0..=1.0, 0.01, ""))
-                .target("appearance:metallic"),
-            Field::numeric("roughness", Numeric::Number(tr!(app, "appearance.roughness"), &mut roughness, 0.045..=1.0, 0.01, ""))
+            Field::numeric("metallic", Numeric::Number(tr!("appearance.metallic"), &mut metallic, 0.0..=1.0, 0.01, "")).target("appearance:metallic"),
+            Field::numeric("roughness", Numeric::Number(tr!("appearance.roughness"), &mut roughness, 0.045..=1.0, 0.01, ""))
                 .target("appearance:roughness"),
-            Field::numeric("ior", Numeric::Number(tr!(app, "appearance.dielectric_ior"), &mut ior, 1.0..=3.0, 0.01, "")).target("appearance:ior"),
+            Field::numeric("ior", Numeric::Number(tr!("appearance.dielectric_ior"), &mut ior, 1.0..=3.0, 0.01, "")).target("appearance:ior"),
         ]);
         if let Ok(updated) = PbrParameters::new(metallic, roughness, ior)
             && updated != parameters
         {
-            detach_preset(k);
-            k.pbr = Some(updated);
-            k.remove_override = false;
+            v.pbr = Some(updated);
+            any = true;
         }
+    }
+    LookChanged { any, paint }
+}
+
+pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
+    let before = look_state(k);
+    let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
+    let mut values = LookValues {
+        color: k.color,
+        opacity: k.opacity,
+        pbr: k.pbr,
+        translucent_opacity: k.translucent_opacity,
+        opaque_parameters: k.opaque_parameters,
+    };
+    let changed = look_value_rows(host, &mut values, &caption);
+    LookValues {
+        color: k.color,
+        opacity: k.opacity,
+        pbr: k.pbr,
+        translucent_opacity: k.translucent_opacity,
+        opaque_parameters: k.opaque_parameters,
+    } = values;
+    if changed.any {
+        detach_preset(k);
+        k.remove_override = false;
+    }
+    if changed.paint {
+        k.look = None;
     }
     let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     {
@@ -694,13 +750,13 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
         if apply && let Some(p) = selected_params(k, &picked) {
             k.remove_override = false;
             if k.applied.as_ref() == Some(&p) {
-                k.live = false;
+                k.live = None;
                 k.note = Some("Appearance applied".into());
             } else {
                 k.note = Some(match app.run("appearance.assign", p.clone()) {
                     Ok(_) => {
                         k.applied = Some(p);
-                        k.live = false;
+                        k.live = None;
                         "Appearance applied".into()
                     }
                     Err(e) => e,
@@ -712,7 +768,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 Ok(_) => {
                     k.remove_override = true;
                     k.applied = None;
-                    k.live = false;
+                    k.live = None;
                     "Inherited appearance restored".into()
                 }
                 Err(e) => e,
@@ -805,7 +861,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             k.note = Some(match app.run("appearance.assign", p.clone()) {
                 Ok(_) => {
                     k.applied = Some(p);
-                    k.live = false;
+                    k.live = None;
                     format!("{} on {}", look.name, target_names(&targets))
                 }
                 Err(e) => e,
@@ -1442,6 +1498,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Cancel takes back the preview and nothing else: not an edit made while the window was
+    /// open, nor, once the preview is undone, the step before it.
+    #[test]
+    fn cancel_takes_back_only_the_preview_not_a_later_edit_or_undo() {
+        for what in ["a later edit", "undo"] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            let before = h.app.session.undo.len();
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+            k.search = "starter.metal.gold-warm".into();
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+            assert_eq!(h.app.session.undo.len(), before + 1, "{what}: the preview is one step");
+            if what == "undo" {
+                h.app.run("edit.undo", json!({})).unwrap();
+            } else {
+                h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+            }
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.features.len(), 1, "{what}: the box stays");
+            if what == "undo" {
+                assert_eq!(h.app.session.undo.len(), before);
+                assert!(h.app.session.doc.appearances.bodies.is_empty());
+            } else {
+                assert_eq!(h.app.session.doc.params.len(), 1, "the parameter added later stays");
+                assert_eq!(h.app.session.undo.len(), before + 2);
+                assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview under it stays");
+            }
+        }
+    }
+
+    /// A box, the Appearance window and a gold preview on the box's body; `drawing`: with a
+    /// drawing made first.
+    fn previewing_gold(drawing: bool) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        if drawing {
+            h.app.session.execute("drawing.create", &json!({})).unwrap();
+            // Back to the model, where the look is picked.
+            h.app.session.model_focus = true;
+        }
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.search = "starter.metal.gold-warm".into();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+        assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview shows");
+        h
+    }
+
+    /// The preview is taken back by the Undo of its own history: an edit of the open drawing is
+    /// another one, which Cancel leaves alone in either workspace.
+    #[test]
+    fn cancel_takes_back_the_preview_and_never_a_drawing_edit() {
+        for in_front in ["model", "drawing"] {
+            let mut h = previewing_gold(true);
+            h.app.session.model_focus = false;
+            h.app.session.execute("drawing.sheet.add", &json!({})).unwrap();
+            let drawing = h.app.session.open_drawing;
+            assert!(drawing.is_some());
+            let drawing_steps = |h: &crate::scenario::Harness| h.app.session.undo.iter().filter(|step| step.part == drawing).count();
+            let steps = drawing_steps(&h);
+            assert!(steps > 0, "the sheet is a step of the drawing");
+            h.app.session.model_focus = in_front == "model";
+            let Some(mut d) = h.app.dialog.take() else { panic!("appearance editor") };
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            cancelled(&mut h.app, k);
+            assert_eq!(drawing_steps(&h), steps, "{in_front}: the drawing's edit stays");
+            // With the model in front, Undo's next step is the preview.
+            assert_eq!(h.app.session.doc.appearances.bodies.is_empty(), in_front == "model", "{in_front}");
+        }
+    }
+
+    /// The message says Undo takes the preview back, so it shows only while the preview is there.
+    #[test]
+    fn a_preview_undone_by_hand_is_not_said_to_stay() {
+        let mut h = previewing_gold(false);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        // Another look: the first preview stays under the parameter.
+        h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_ne!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(h.app, "appearance.preview_kept")));
+        assert_eq!(h.app.session.doc.features.len(), 1);
     }
 
     /// The dialog has no control for a glow, so changing the colour of a glowing look keeps it.

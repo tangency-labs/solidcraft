@@ -61,6 +61,198 @@ fn release(h: &mut Harness, b: egui::Pos2) {
     play(h);
 }
 
+/// W588c: a part is dragged 30 mm in Y while a weld's bead is still being built (held here): it follows the pointer and
+/// stays shown there, marked, the design as it was. Dragged on by 10 it waits as a second move. Undo shows it where the
+/// first one left it, Escape and Cancel put it back, and the bead ready, the move is done by itself, in one undo step.
+#[test]
+fn a_part_is_dragged_while_a_bead_is_built_w588c() {
+    let (mut h, _, free) = two_parts();
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let mut at = |y: f64| screen(&mut h, Vec3::new(25.0, y, 10.0));
+    let (a, b, c) = (at(5.0), at(35.0), at(45.0));
+    let steps = h.app.session.undo.len();
+    let shown = |h: &Harness| h.app.session.shown_occurrence_placement(&[free]).unwrap().world[3][1];
+    let waits = |h: &Harness, moves: usize, y: f64, what: &str| {
+        assert!(origin(h, &[free]).len() < 1e-9 && h.app.session.undo.len() == steps, "{what}: the design is as it was");
+        assert!((shown(h) - y).abs() < 0.5 && h.app.deferred_queue.len() == moves, "{what}: {} shown, {moves} moves", shown(h));
+        assert_eq!(crate::weld_drag::marked(&h.app).is_some(), moves > 0, "{what}");
+    };
+    let held = crate::weld_wait::hold();
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(super::active(&h.app) && (shown(&h) - 30.0).abs() < 0.5 && h.app.deferred_queue.is_empty(), "{}", shown(&h));
+    assert!(super::cancel(&mut h.app));
+    release(&mut h, b);
+    waits(&h, 0, 0.0, "Escape");
+    for (from, to, moves, y) in [(a, b, 1, 30.0), (b, c, 2, 40.0)] {
+        press_and_move(&mut h, from, to, Default::default());
+        release(&mut h, to);
+        waits(&h, moves, y, "dropped");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(1);
+    waits(&h, 1, 30.0, "Undo");
+    h.app.cancel_computing();
+    h.frames(1);
+    waits(&h, 0, 0.0, "Cancel");
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    drop(held);
+    h.frames(4);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert!(h.app.session.undo.len() == steps + 1 && h.app.session.drag_moves().is_empty() && crate::weld_drag::marked(&h.app).is_none());
+}
+
+/// W887: a part dropped 30 mm on waits for a bead. Undo shows it back at 0, Redo at 30 again at once, marked, the design as
+/// it was. The bead ready, it lands there in one step.
+#[test]
+fn redo_shows_a_dropped_part_where_it_was_dropped_w887() {
+    let (mut h, _, free) = two_parts();
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let steps = h.app.session.undo.len();
+    let shown = |h: &Harness| h.app.session.shown_occurrence_placement(&[free]).unwrap().world[3][1];
+    let held = crate::weld_wait::hold();
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    for (id, y, moves) in [("edit.undo", 0.0, 0), ("edit.redo", 30.0, 1)] {
+        h.app.run(id, json!({})).unwrap();
+        h.frames(1);
+        assert!((shown(&h) - y).abs() < 0.5 && h.app.deferred_queue.len() == moves, "{id}: {} shown", shown(&h));
+        assert_eq!(crate::weld_drag::marked(&h.app).is_some(), moves > 0, "{id}");
+    }
+    assert!(origin(&h, &[free]).len() < 1e-9 && h.app.session.undo.len() == steps, "the design is as it was");
+    drop(held);
+    h.frames(4);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert!(h.app.session.undo.len() == steps + 1 && crate::weld_drag::marked(&h.app).is_none());
+}
+
+/// W588c: dropped by 30, then by 10, the first move is cancelled in its row: the part is shown at 10, where the second one
+/// alone puts it. Dragged on from there, Undo gives up that drag only. The bead ready, it lands where it was shown.
+#[test]
+fn a_dropped_part_is_shown_where_it_will_land_w588c() {
+    let (mut h, _, free) = two_parts();
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let mut at = |y: f64| screen(&mut h, Vec3::new(25.0, y, 10.0));
+    let (a, b, c, d) = (at(5.0), at(35.0), at(45.0), at(15.0));
+    let shown = |h: &Harness| h.app.session.shown_occurrence_placement(&[free]).unwrap().world[3][1];
+    let held = crate::weld_wait::hold();
+    for (from, to) in [(a, b), (b, c)] {
+        press_and_move(&mut h, from, to, Default::default());
+        release(&mut h, to);
+    }
+    assert!((shown(&h) - 40.0).abs() < 0.5, "{}", shown(&h));
+    let first = format!("history:{}", h.app.deferred_queue[0].2);
+    crate::operations::cancel(&mut h.app, &first).unwrap();
+    h.frames(1);
+    assert!((shown(&h) - 10.0).abs() < 0.5 && h.app.deferred_queue.len() == 1, "{}", shown(&h));
+
+    press_and_move(&mut h, d, b, Default::default());
+    assert!(super::active(&h.app) && (shown(&h) - 30.0).abs() < 0.5, "{}", shown(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!super::active(&h.app) && h.app.deferred_queue.len() == 1);
+    release(&mut h, b);
+    assert!((shown(&h) - 10.0).abs() < 0.5, "{}", shown(&h));
+    drop(held);
+    h.frames(4);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 10.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
+/// W588c: while a part dropped 30 further on waits, a program's request is answered on the design, where the part has not
+/// moved yet: what it measures is what it was, and the part stays shown.
+#[test]
+fn a_program_reads_the_design_not_the_part_shown_w588c() {
+    let (mut h, _, free) = two_parts();
+    let ask = |h: &mut Harness| {
+        let (answer, _) = h.call_queued("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["result"].clone()
+    };
+    let before = ask(&mut h);
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let held = crate::weld_wait::hold();
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    let there = h.app.session.world_state().unwrap();
+    assert_eq!(ask(&mut h), before);
+    assert!((h.app.session.shown_occurrence_placement(&[free]).unwrap().world[3][1] - 30.0).abs() < 0.5, "still shown");
+    let mut design = None;
+    crate::weld_drag::for_a_program(&mut h.app, |app| design = app.session.world_state().ok());
+    let top = |world: &solidcraft_engine::doc::ModelState| world.bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.y).fold(0.0, f64::max);
+    assert!((top(&there) - 40.0).abs() < 0.5 && (top(&design.unwrap()) - 10.0).abs() < 1e-6, "{}", top(&there));
+    drop(held);
+}
+
+/// W588c: a part dropped while a bead is built is unsaved work, and a drag not let go yet is too: Save waits for it. A
+/// typed move waiting shows nothing ahead, so a part is not dragged after it: the status line says so.
+#[test]
+fn a_dropped_part_is_unsaved_and_a_typed_move_goes_first_w588c() {
+    let (mut h, _, free) = two_parts();
+    let file = h.dir.join("dropped.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let held = crate::weld_wait::hold();
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(crate::weld_wait::pending(&h.app), "while it is dragged");
+    crate::toolbar::save(&mut h.app);
+    release(&mut h, b);
+    assert!(h.app.saving.is_none() && crate::documents::check_close_without_prompt(&h.app, None, false).is_err());
+    drop(held);
+    while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let y = saved.occurrences.iter().find(|o| o.id == free).unwrap().transform[3][1];
+    assert!((y - 30.0).abs() < 0.5, "{y}");
+
+    let held = crate::weld_wait::hold();
+    h.app.run("occurrence.move", json!({"occurrence": free, "translate": [0, -30, 0], "capture": true})).unwrap();
+    press_and_move(&mut h, b, a, Default::default());
+    assert!(!super::active(&h.app) && h.app.status.is_some());
+    release(&mut h, a);
+    drop(held);
+}
+
+/// W588c, the part no longer refused: once the bead is ready the drag runs on the design as ever, 30 mm in Y.
+#[test]
+fn a_drag_runs_on_the_design_once_the_beads_are_ready_w588() {
+    let (mut h, _, free) = two_parts();
+    h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
+/// W661: a free part is dragged 30 mm in Y past a plug weld it has nothing to do with: the weld's hole is not read again
+/// for a frame of that, but once when the part is let go, as every part counts (W628).
+#[test]
+fn a_drag_reads_no_plug_s_hole_per_frame_w661() {
+    let (mut h, _, _) = two_parts();
+    let plate = |name: &str, z: f64| json!({"length": 40, "width": 40, "height": 8, "corner": [200, 200, z], "operation": "new", "body_name": name});
+    run(&mut h, "solid.box", plate("Plate", 0.0));
+    run(&mut h, "solid.hole", json!({"position": [220, 220, 8], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut h, "solid.box", plate("Under", -8.0));
+    let state = h.app.session.world_state().unwrap();
+    let top = state.body("Plate").unwrap().body.face_hits_by_ray([234.0, 220.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.into_iter().find(|hit| (hit.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let picks = json!({"hole": [{"face": top.point, "body": "Plate", "index": top.face}]});
+    run(&mut h, "weld.create", json!({"weld_type": "plug", "picks": picks}));
+    let reads = |h: &Harness| {
+        assert_eq!(crate::model_weld_symbols::worked(&h.app).len(), 1);
+        crate::model_weld_symbols::hole_reads()
+    };
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let before = reads(&h);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(super::active(&h.app));
+    assert_eq!(reads(&h), before, "while it is dragged");
+    release(&mut h, b);
+    assert_eq!(reads(&h), before + 1, "let go");
+}
+
 /// Right after a drag, one click on the ribbon's Finish leaves Assemble mode, with the part where
 /// it was dragged.
 #[test]

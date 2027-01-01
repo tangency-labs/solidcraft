@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.tangent_plane.reference": "Reference",
+    "ui.tangent_plane.reference_tip": "A plane or flat face the new plane is parallel to, or a second cylinder it touches as well, on the sides you click",
+    "ui.tangent_plane.reference_hint": "click a plane, a planar face or a second cylinder"
+  },
+  "ar": {
+    "ui.tangent_plane.reference": "مرجع",
+    "ui.tangent_plane.reference_tip": "مستوى أو وجه مسطح يوازيه المستوى الجديد، أو أسطوانة ثانية يمسها أيضًا على الجانبين اللذين تنقرهما",
+    "ui.tangent_plane.reference_hint": "انقر مستوى أو وجهًا مسطحًا أو أسطوانة ثانية"
+  },
+  "de": {
+    "ui.tangent_plane.reference": "Referenz",
+    "ui.tangent_plane.reference_tip": "Eine Ebene oder ebene Fläche, zu der die neue Ebene parallel liegt, oder ein zweiter Zylinder, den sie ebenfalls berührt, jeweils auf der angeklickten Seite",
+    "ui.tangent_plane.reference_hint": "Ebene, ebene Fläche oder zweiten Zylinder anklicken"
+  },
+  "fr": {
+    "ui.tangent_plane.reference": "Référence",
+    "ui.tangent_plane.reference_tip": "Un plan ou une face plane auquel le nouveau plan est parallèle, ou un second cylindre qu’il touche aussi, des côtés où vous cliquez",
+    "ui.tangent_plane.reference_hint": "cliquez sur un plan, une face plane ou un second cylindre"
+  },
+  "he": {
+    "ui.tangent_plane.reference": "ייחוס",
+    "ui.tangent_plane.reference_tip": "מישור או פאה שטוחה שהמישור החדש מקביל אליהם, או גליל שני שגם בו הוא נוגע, בצדדים שעליהם לוחצים",
+    "ui.tangent_plane.reference_hint": "לחצו על מישור, על פאה שטוחה או על גליל שני"
+  },
+  "ja": {
+    "ui.tangent_plane.reference": "参照",
+    "ui.tangent_plane.reference_tip": "新しい平面と平行にする平面または平らな面。2つ目の円柱を選ぶと、クリックした側で両方に接します",
+    "ui.tangent_plane.reference_hint": "平面、平らな面、または2つ目の円柱をクリック"
+  },
+  "ko": {
+    "ui.tangent_plane.reference": "참조",
+    "ui.tangent_plane.reference_tip": "새 평면과 평행한 평면 또는 평평한 면. 두 번째 원기둥을 선택하면 클릭한 쪽에서 두 원기둥에 모두 접합니다",
+    "ui.tangent_plane.reference_hint": "평면, 평평한 면 또는 두 번째 원기둥을 클릭하세요"
+  },
+  "vi": {
+    "ui.tangent_plane.reference": "Tham chiếu",
+    "ui.tangent_plane.reference_tip": "Mặt phẳng hoặc mặt phẳng của khối mà mặt phẳng mới song song với, hoặc hình trụ thứ hai mà nó cũng tiếp xúc, ở phía bạn nhấp",
+    "ui.tangent_plane.reference_hint": "nhấp vào một mặt phẳng, một mặt phẳng của khối hoặc hình trụ thứ hai"
+  },
+  "zh": {
+    "ui.tangent_plane.reference": "参考",
+    "ui.tangent_plane.reference_tip": "新平面与之平行的平面或平整面；选择第二个圆柱时，新平面在单击的一侧同时与两个圆柱相切",
+    "ui.tangent_plane.reference_hint": "单击平面、平整面或第二个圆柱"
+  }
+}

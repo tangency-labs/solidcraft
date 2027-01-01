@@ -153,11 +153,13 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let capture = opt_bool(p, "capture", true, cmd)?;
     let move_grounded = opt_bool(p, "move_grounded", false, cmd)?;
 
+    let chosen: std::collections::BTreeSet<u64> = paths.iter().filter_map(|path| path.last().copied()).collect();
     for path in &paths {
         let Some(&id) = path.last() else {
             return Err(bad(cmd, "occurrence path is empty"));
         };
         super::mirror::placed_by_mirror(s, id, cmd)?;
+        super::placed_by_pattern(s, id, &chosen, cmd)?;
         let o = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "no occurrence"))?;
         if o.grounded && !move_grounded {
             return Err(bad(

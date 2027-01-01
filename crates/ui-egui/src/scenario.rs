@@ -455,6 +455,7 @@ impl Harness {
             // The face names the pointer's or a pick's light waits for.
             || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
+            || self.app.step_pmi_preview.busy()
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
             // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
             // preview) moves the card's rows under a click.
@@ -576,14 +577,28 @@ impl Harness {
         if tx.send(req).is_err() {
             return (json!({"ok": false, "error": "the request queue is closed"}), 0);
         }
-        for n in 1..=3000 {
+        let began = std::time::Instant::now();
+        let bound = std::time::Duration::from_secs(120);
+        let mut frames = 0;
+        loop {
+            frames += 1;
             self.frame();
             if let Ok(v) = rx.try_recv() {
                 self.settle();
-                return (v, n);
+                return (v, frames);
+            }
+            // Synthetic frames can run much faster than real time. Give an outstanding
+            // control worker (such as plugin.run) time to compute, as settle does for
+            // other workers. Keep counting every frame for callers that check animation.
+            if self.app.control_job.is_some() {
+                if began.elapsed() >= bound {
+                    return (json!({"ok": false, "error": "no answer from the control worker in 120 seconds"}), frames);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else if frames >= 3000 {
+                return (json!({"ok": false, "error": "no answer in 3000 frames"}), frames);
             }
         }
-        (json!({"ok": false, "error": "no answer in 3000 frames"}), 3000)
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Value {

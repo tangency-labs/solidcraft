@@ -217,13 +217,15 @@ fn model_point_pick_schema(generator: &mut SchemaGenerator) -> Value {
 }
 
 /// A model edge `{edge: [x, y, z], body?}`, vertex `{vertex: [x, y, z], body?}`, another sketch's
-/// `{sketch, curve}` or `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`, which
+/// `{sketch, curve}` or `{sketch, point}`, an origin axis `{axis: X|Y|Z}`, or a plane
+/// `{plane: name or id}` for the line where it cuts the sketch (#7705), which
 /// `project_operands` projects into the sketch before the handler reads its operands.
 pub(super) fn model_pick(v: &Value) -> bool {
     v.get("edge").is_some()
         || model_point_pick(v)
         || (v.get("sketch").is_some() && v.get("curve").is_some())
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        || v.get("plane").is_some_and(Value::is_string)
 }
 
 pub(super) fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
@@ -238,14 +240,16 @@ pub(super) fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
             "sketch": sketch,
             "curve": {"type": "string"},
             "point": {"type": "string"},
-            "axis": {"type": "string", "enum": ["X", "Y", "Z"]}
+            "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
+            "plane": {"type": "string", "description": "An origin plane's name, or a construction plane's name or id: the line where it cuts the sketch."}
         },
         "anyOf": [
             {"required": ["edge"]},
             {"required": ["vertex"]},
             {"required": ["sketch", "curve"]},
             {"required": ["sketch", "point"]},
-            {"required": ["axis"]}
+            {"required": ["axis"]},
+            {"required": ["plane"]}
         ]
     })
 }

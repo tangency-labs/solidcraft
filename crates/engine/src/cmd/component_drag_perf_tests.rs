@@ -51,7 +51,8 @@ fn reference_component_within(doc: &Document, a: u64, b: u64) -> bool {
     false
 }
 
-/// `Session::drag_group` before #27892: every question rescans the occurrences and components.
+/// `Session::drag_group` before #27892: every question rescans the occurrences and components. It is
+/// given the same joints: the design's and those that hold parts in their components (#44377).
 fn reference_drag_group(s: &Session, path: &[u64]) -> Moves {
     let placement = s.occurrence_placement(path)?;
     let doc = &s.doc;
@@ -79,7 +80,8 @@ fn reference_drag_group(s: &Session, path: &[u64]) -> Moves {
         };
         o.parent != 0 && (reference_component_within(doc, o.parent, top.component) || doc.inside_component(o.parent, top.component))
     };
-    let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+    let ties = doc.component_ties(&doc.rigid_group_joints());
+    let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&ties).collect();
     let mut members = vec![dragged];
     for _ in 0..MAX_MOVED {
         let inside = |o: u64| members.iter().any(|m| within(o, *m));
@@ -159,6 +161,7 @@ fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     }
 }
 
@@ -321,6 +324,9 @@ fn edge_cases_refuse_and_move_as_before() {
         for id in [1, 2, 3, 6] {
             let (old, new, ..) = both(&s, id);
             same(&old, &new, &format!("{what}, drag {id}"));
+            if what.contains("a part inside") && id == 3 {
+                assert_eq!(new.unwrap(), [[3], [2], [1]], "5 takes along 2, which it is inside, and what 2 is joined to");
+            }
         }
     }
     // Component parents that loop never end the walk early or late.

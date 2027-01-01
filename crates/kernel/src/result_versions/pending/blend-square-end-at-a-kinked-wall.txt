@@ -1,0 +1,1 @@
+blend: a round whose end wall leans over its whole edge ends square at the kink, so one saved at a reduced size may get its full size (#40916)

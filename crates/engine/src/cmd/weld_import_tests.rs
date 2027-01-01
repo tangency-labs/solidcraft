@@ -75,6 +75,70 @@ fn a_file_becomes_one_built_spot_weld_a_row_in_one_undo_step() {
     assert_eq!(sources(&s).len(), 3);
 }
 
+/// W47: every row is a weld of its own, its pitch checked against the others': on 1 mm sheets ISO/DIS 14373 asks
+/// 16 t = 16 mm. 15 apart both are told, by each other's number; 25 from the next is far enough. Out of the
+/// design's welds (suppressed) a spot asks nothing.
+#[test]
+fn spots_of_two_welds_too_near_each_other_are_told_w47() {
+    let mut s = sheets();
+    import(&mut s, "x_mm,y_mm,z_mm,diameter_mm\n25,40,3,5\n40,40,3,5\n65,40,3,5\n", json!({})).unwrap();
+    let told = |s: &mut Session| -> Vec<Vec<String>> {
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        let notices = |w: &Value| w["notices"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect::<Vec<_>>();
+        status["welds"].as_array().unwrap().iter().map(|w| notices(w).into_iter().filter(|n| n.contains("centre to centre")).collect()).collect()
+    };
+    let [first, second, third]: [Vec<String>; 3] = told(&mut s).try_into().unwrap();
+    for (told, other) in [(first, "W2"), (second, "W1")] {
+        let [told] = told.as_slice() else { panic!("{told:?}") };
+        assert!(["15.00 mm", "16.00 mm", format!("spot 1 of {other}").as_str()].iter().all(|part| told.contains(part)), "{told}");
+    }
+    // (the pitch counts for the weld's grade, W69)
+    let status = s.execute("weld.status", &json!({})).unwrap();
+    let graded: Vec<_> = status["welds"].as_array().unwrap().iter().map(|w| w["grade"].as_str().unwrap()).collect();
+    assert_eq!(graded[..2], ["notice", "notice"], "{status}");
+    assert!(third.is_empty(), "{third:?}");
+    let id = s.doc.welds[1].id;
+    s.execute("weld.suppress", &json!({"ids": [id], "suppressed": true})).unwrap();
+    assert!(told(&mut s).iter().all(Vec::is_empty));
+}
+
+/// W47: the same spots, 15 and 25 apart, on 1 mm sheets of stainless steel. ISO/DIS 14373 is for low-carbon steel: the
+/// welds say that they are not checked, which is no fault of theirs, and no steel rule is told. AWS C1.1 Table 15 asks
+/// 14.3 mm at 0.86 and 15.9 at 1.02: at 1 mm the larger, and the pitch is told by it. It has no edge distance: told too.
+#[test]
+fn spots_on_stainless_steel_are_not_told_the_rule_for_steel_w47() {
+    let mut s = sheets();
+    import(&mut s, "x_mm,y_mm,z_mm,diameter_mm\n25,40,3,5\n40,40,3,5\n65,40,3,5\n", json!({})).unwrap();
+    s.execute("material.assign", &json!({"bodies": ["Inner", "Middle", "Outer"], "material": "Stainless Steel"})).unwrap();
+    let told = |s: &mut Session| -> Vec<(String, String)> {
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        let words = |w: &Value| w["notices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        status["welds"].as_array().unwrap().iter().map(|w| (w["grade"].as_str().unwrap().to_owned(), words(w))).collect()
+    };
+    for (grade, words) in told(&mut s) {
+        assert!(grade == "ok" && words.contains("not checked") && words.contains("stainless steel"), "{grade}: {words}");
+        assert!(!words.contains("centre to centre"), "{words}");
+    }
+    // the Weld panel's preview says the same
+    let (mut settings, world) = (s.doc.welds[0].settings.clone(), s.world_state().unwrap());
+    let preview = crate::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(preview.notes.iter().all(|note| !note.contains("not checked")), "the builder knows no materials: {:?}", preview.notes);
+    let preview = s.preview_by_metal(preview, &world);
+    assert!(preview.notes.iter().any(|note| note.contains("not checked")), "{:?}", preview.notes);
+
+    for weld in &mut s.doc_mut().welds {
+        weld.settings.symbol_standard = "aws_a2_4_2020".into();
+    }
+    let [first, second, third]: [(String, String); 3] = told(&mut s).try_into().unwrap();
+    for (grade, words) in [first, second] {
+        assert_eq!(grade, "notice", "{words}");
+        for part in ["15.00 mm", "15.90 mm", "stainless steel sheets", "Table 15", "edge distance of the spots is not checked"] {
+            assert!(words.contains(part), "no {part}: {words}");
+        }
+    }
+    assert!(third.0 == "ok" && !third.1.contains("centre to centre") && third.1.contains("edge distance of the spots is not checked"), "{third:?}");
+}
+
 #[test]
 fn one_failing_row_imports_nothing_unless_partial_is_asked_for() {
     let mut s = sheets();
@@ -126,12 +190,85 @@ fn spots_and_ids_the_design_already_has_are_refused() {
     assert_eq!(s.doc.welds.len(), 6);
 }
 
+/// W898: a row whose weld has a label is told with it, beside the number; a weld without one has none in the reply.
+#[test]
+fn a_row_of_a_labelled_weld_tells_its_label_w898() {
+    let mut s = sheets();
+    import(&mut s, THREE, json!({})).unwrap();
+    let first = s.doc.welds[0].id;
+    s.execute("weld.rename", &json!({"id": first, "name": "Rib"})).unwrap();
+    for (how, list) in [("skip", "skipped"), ("update", "updated")] {
+        let reply = import(&mut s, THREE, json!({"duplicates": how})).unwrap();
+        let (named, other) = (&reply[list][0], &reply[list][1]);
+        assert_eq!((&named["id"], &named["number"], &named["label"]), (&json!(first), &json!("W1"), &json!("Rib")), "{how}");
+        assert!(other["number"] == "W2" && other.get("label").is_none(), "{how}: {other}");
+    }
+    // a file without its row: the weld is told as missing, by its label too
+    let rest = THREE.replace("SP001,25,40,3,5\n", "");
+    let reply = import(&mut s, &rest, json!({"duplicates": "skip"})).unwrap();
+    assert_eq!(reply["missing"], json!([{"external_id": "SP001", "id": first, "number": "W1", "label": "Rib"}]));
+}
+
+#[test]
+fn a_file_imported_again_skips_or_updates_the_welds_there_are() {
+    let mut s = sheets();
+    import(&mut s, THREE, json!({})).unwrap();
+    let first = s.doc.welds[0].id;
+    s.execute("weld.edit", &json!({"ids": [first], "set": {"wps": "WPS-7"}})).unwrap();
+    let (before, steps) = (s.doc.welds.clone(), s.undo.len());
+    // the same file again: every row is there, nothing changes and there is no undo step
+    for (how, list) in [("skip", "skipped"), ("update", "updated")] {
+        let reply = import(&mut s, THREE, json!({"duplicates": how})).unwrap();
+        let numbers: Vec<_> = reply[list].as_array().unwrap().iter().map(|r| r["number"].as_str().unwrap()).collect();
+        assert_eq!((numbers, &reply["imported"]), (vec!["W1", "W2", "W3"], &json!([])), "{how}");
+        assert_eq!((&s.doc.welds, s.undo.len()), (&before, steps), "{how}");
+    }
+    // the next issue of the file: SP001 moved and is 4 mm, SP004 is new
+    let next = "external_id,x_mm,y_mm,z_mm,diameter_mm\nSP001,25,20,3,4\nSP004,85,40,3,5\n";
+    let reply = import(&mut s, next, json!({"duplicates": "update"})).unwrap();
+    assert_eq!((&reply["updated"][0]["number"], &reply["imported"][0]["number"]), (&json!("W1"), &json!("W4")));
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (4, steps + 1), "one undo step");
+    let w = &s.doc.welds[0];
+    assert_eq!((w.id, w.settings.wps.as_deref(), w.settings.size["d"]), (first, Some("WPS-7"), 4.0), "the weld stays the one it was");
+    assert_eq!(w.settings.picks["point"][1].point, Some([25.0, 20.0, 3.0]));
+    assert_eq!(w.symbol, w.settings.symbol().ok(), "its symbol says the new diameter");
+    assert_eq!(s.doc.welds[1..3], before[1..], "a weld the file does not name stays");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.welds, before);
+}
+
+#[test]
+fn points_between_the_sheets_are_moved_out_and_the_new_welds_grouped() {
+    let mut s = sheets();
+    // between `Middle` and `Outer` (z = 2): 1 mm through `Outer` to its outer face at z = 3
+    let head = "external_id,x_mm,y_mm,z_mm,diameter_mm,top_sheet\n";
+    let more = json!({"coordinates": "interface", "duplicates": "skip", "group": " Line 1 "});
+    let steps = s.undo.len();
+    let reply = import(&mut s, &format!("{head}SP001,25,40,2,5,Outer\nSP002,45,40,2,5,Outer\n"), more.clone()).unwrap();
+    for (row, weld) in reply["imported"].as_array().unwrap().iter().zip(&s.doc.welds) {
+        assert!((row["moved"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{row}");
+        let z = weld.settings.picks["point"][1].point.unwrap()[2];
+        assert!((z - 3.0).abs() < 1e-9, "saved on the outer face: {z}");
+    }
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (2, steps + 1), "the welds and their group are one undo step");
+    // the next issue: SP002 is gone from it, SP003 is new and goes in the same group
+    let reply = import(&mut s, &format!("{head}SP001,25,40,2,5,Outer\nSP003,65,40,2,5,Outer\n"), more).unwrap();
+    assert_eq!(reply["missing"], json!([{"external_id": "SP002", "id": s.doc.welds[1].id, "number": "W2"}]));
+    assert_eq!(s.doc.welds.len(), 3, "a weld the file no longer has stays");
+    let group = &s.doc.browser_groups[0];
+    assert_eq!((s.doc.browser_groups.len(), group.name.as_str(), group.folder.as_str()), (1, "Line 1", "welds"));
+    let ids: Vec<String> = s.doc.welds.iter().map(|w| w.id.to_string()).collect();
+    assert_eq!(group.item_keys().collect::<Vec<_>>(), ids);
+}
+
 #[test]
 fn the_parameters_are_checked_and_nothing_is_guessed() {
     let mut s = sheets();
     for (p, why) in [
         (json!({"text": THREE}), "coordinates"),
-        (json!({"text": THREE, "coordinates": "interface"}), "interface"),
+        (json!({"text": THREE, "coordinates": "middle"}), "middle"),
+        (json!({"text": THREE, "coordinates": "interface"}), "name it in `top_sheet`"),
+        (json!({"text": THREE, "coordinates": "top_face", "group": " "}), "group"),
         (json!({"coordinates": "top_face"}), "give `text` or `path`"),
         (json!({"text": THREE, "path": "points.csv", "coordinates": "top_face"}), "give `text` or `path`"),
         (json!({"text": THREE, "coordinates": "top_face", "diameter": 5}), "diameter"),
