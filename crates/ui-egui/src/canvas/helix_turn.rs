@@ -7,7 +7,7 @@ use crate::dialogs_surface::Surf;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
 use cad_geom::dimension::screen_distance;
-use cad_geom::helix::{HelixAsk, HelixEnd, angle_axes, coil_angle_axes, place_helix};
+use cad_geom::helix::{HelixAsk, HelixEnd, HelixPlacement, angle_axes, coil_angle_axes, place_helix};
 use cad_values::Vec3;
 use egui::{Id, Rect, Stroke};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ fn text<'a>(d: &'a Dialog, key: &str) -> Option<&'a str> {
     match (&d.kind, key) {
         (Kind::Surface(Surf::Helix(o)), START) if o.start == 0 => Some(&o.start_angle),
         (Kind::Surface(Surf::Helix(o)), END) if o.end == 0 => Some(&o.end_angle),
-        (Kind::Primitive { cmd: "solid.coil", .. }, COIL) if d.inputs.first().is_none_or(|i| i.items.is_empty()) => {
+        (Kind::Primitive { cmd: "solid.coil", .. }, COIL) if !crate::place_gizmo::primitive::coil_with_profile(d) => {
             Some(d.extra.get("start_angle").and_then(Value::as_str).unwrap_or("0 deg"))
         }
         _ => None,
@@ -68,12 +68,20 @@ fn field(app: &SolveApp, d: &Dialog, key: &str) -> Option<Field> {
             }
             false
         };
+        let uses_point = |point: &Value| match point {
+            Value::Array(values) => values.iter().filter_map(Value::as_str).any(uses),
+            Value::Object(values) => values.values().filter_map(Value::as_str).any(uses),
+            _ => false,
+        };
         let drives_size = match &d.kind {
             Kind::Surface(Surf::Helix(o)) => (o.input != 1 && uses(&o.turns)) || (o.input != 0 && uses(&o.pitch)),
             Kind::Primitive { fields, .. } => {
                 fields.iter().any(|(_, v)| uses(v))
                     || d.extra.get("coil_height").and_then(Value::as_str).is_some_and(uses)
-                    || ["axis", "base"].iter().filter_map(|&k| d.extra.get(k)?.as_array()).flatten().filter_map(Value::as_str).any(uses)
+                    || d.extra.get("base").is_some_and(uses_point)
+                    || d.extra
+                        .get("axis")
+                        .is_some_and(|axis| uses_point(axis) || ["origin", "dir"].iter().filter_map(|k| axis.get(*k)).any(uses_point))
             }
             _ => false,
         };
@@ -117,23 +125,39 @@ pub(crate) fn settle(d: &mut Dialog) {
     }
 }
 
-pub(crate) fn split(app: &SolveApp, d: &Dialog) -> Option<(Dialog, Vec<(String, Value)>)> {
-    d.extra.get(PULL)?;
+pub(crate) fn changes(d: &Dialog) -> bool {
+    d.extra.contains_key(PULL) && [START, END, COIL].iter().any(|&key| pending(d, key).is_some())
+}
+
+type Turn = (Dialog, Vec<(String, Value)>);
+
+pub(crate) fn split(app: &SolveApp, d: &Dialog) -> Result<Option<Turn>, String> {
+    if !d.extra.contains_key(PULL) {
+        return Ok(None);
+    }
     let mut own = d.clone();
     own.extra.remove(PULL);
-    let mut changes: Vec<(String, Value)> = Vec::new();
+    let mut changes: Vec<(String, String)> = Vec::new();
     for key in [START, END, COIL] {
         if let Some((name, value)) = pending(d, key)
             && let Some(param) = app.session.doc.param(name).filter(|p| !p.model)
         {
             put(&mut own, key, if key == COIL { name } else { value }.to_owned());
             let expression = crate::dim_view::window::in_unit(value, &param.unit);
-            if !changes.iter().any(|(_, p)| p["name"] == name) {
-                changes.push(("parameters.change".into(), json!({"name":name,"expression":expression})));
+            if !changes.iter().any(|(n, _)| n == name) {
+                changes.push((name.to_owned(), expression));
             }
         }
     }
-    Some((own, changes))
+    // Sketch links store degrees. Resolve the other end against the pulled
+    // values, including indirect references, without editing the live document.
+    if !changes.is_empty()
+        && let Kind::Surface(Surf::Helix(o)) = &mut own.kind
+    {
+        crate::dialogs_helix::stage_angles(app, o, &changes)?;
+    }
+    let commands = changes.into_iter().map(|(name, expression)| ("parameters.change".into(), json!({"name":name,"expression":expression}))).collect();
+    Ok(Some((own, commands)))
 }
 
 #[derive(Clone, Copy)]
@@ -157,10 +181,11 @@ impl Ring {
 struct Face {
     key: (u64, u64, u64, Mat, Value),
     ask: HelixAsk,
+    last: Option<HelixPlacement>,
 }
 
 fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)> {
-    let draft = split(app, d).map(|(own, _)| own);
+    let draft = split(app, d).ok()?.map(|(own, _)| own);
     let d = draft.as_ref().unwrap_or(d);
     let Kind::Surface(Surf::Helix(o)) = &d.kind else { return None };
     let (_, mut params) = crate::dialogs_helix::command(app, o, &d.inputs).ok()?;
@@ -174,21 +199,28 @@ fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)
     let frame = s.helix_frame()?;
     let key = (s.uid, s.revision, d.opened, frame, params);
     let slot = Id::unique("helix_turn_face");
-    let mut ask = match ctx.data(|m| m.get_temp::<Face>(slot)).filter(|face| face.key == key) {
-        Some(face) => face.ask,
-        None => {
-            let ask = s.helix_turns(&key.4)?;
-            ctx.data_mut(|m| m.insert_temp(slot, Face { key, ask }));
-            ask
-        }
+    let mut face = match ctx.data(|m| m.get_temp::<Face>(slot)).filter(|face| face.key == key) {
+        Some(face) => face,
+        None => Face { ask: s.helix_turns(&key.4)?, key, last: None },
     };
+    let mut ask = face.ask;
     if let Some(a) = start {
         ask.start = HelixEnd::Angle(a);
     }
     if let Some(a) = end {
         ask.end = HelixEnd::Angle(a);
     }
-    let placed = place_helix(&ask).ok()?;
+    // A drag can temporarily run past the end of the face. Keep the last valid
+    // orbit for this drag alone. The preview and OK still check the actual angles.
+    let placed = match place_helix(&ask) {
+        Ok(placement) => {
+            face.last = Some(placement);
+            placement
+        }
+        Err(_) if [START, END, BOTH].iter().any(|&name| crate::motion::primary_dragging(ctx, Id::unique(("sc_rotator", name)))) => face.last?,
+        Err(_) => return None,
+    };
+    ctx.data_mut(|m| m.insert_temp(slot, face));
     let [x, y] = angle_axes(ask.surface.axis)?.map(Vec3::from);
     let centre_at = |height| apply_point(&placed.matrix, Vec3::new(0.0, 0.0, height));
     let ring = |centre, radius, degrees| Ring {

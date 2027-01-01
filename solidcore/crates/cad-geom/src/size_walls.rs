@@ -199,6 +199,12 @@ impl WireSection {
         }
     }
 
+    /// Distance from the coil axis to the middle of the wire's radial depth.
+    #[must_use]
+    pub fn centre_radius(&self, diameter: f64) -> f64 {
+        diameter * 0.5 + self.depth() * (0.5 - self.inside)
+    }
+
     /// How far the wire reaches along the coil's axis at an end cut square to it: its size by the
     /// cosine of its slope, which is steeper where a turn of `pitch` goes round a smaller circle.
     /// The middle of the section runs on that circle. An end cut through the axis reaches the
@@ -491,6 +497,24 @@ mod tests {
             (overall.at(1.0), overall.wall().at(40.0)),
             (v(0.0, 0.0, 41.0), v(0.0, 0.0, 43.0))
         );
+    }
+
+    #[test]
+    fn a_coils_wire_centre_follows_the_section_position() {
+        for (triangle, depth) in [(false, 2.0), (true, 3.0_f64.sqrt())] {
+            for (inside, expected) in [
+                (0.0, 10.0 + depth / 2.0),
+                (0.5, 10.0),
+                (1.0, 10.0 - depth / 2.0),
+            ] {
+                let wire = WireSection {
+                    size: 2.0,
+                    triangle,
+                    inside,
+                };
+                assert!((wire.centre_radius(20.0) - expected).abs() < 1e-12);
+            }
+        }
     }
 
     #[test]

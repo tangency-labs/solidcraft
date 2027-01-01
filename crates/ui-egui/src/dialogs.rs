@@ -1418,9 +1418,7 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
-    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some()
-        || crate::canvas::helix_turn::split(app, d).is_some_and(|(_, changes)| !changes.is_empty())
-    {
+    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some() || crate::canvas::helix_turn::changes(d) {
         // Apply the pulled parameters with the feature in one undo step.
         prepared.one_undo_step();
     }
@@ -12705,7 +12703,7 @@ fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
-    if let Some((own, mut changes)) = crate::canvas::helix_turn::split(app, d) {
+    if let Some((own, mut changes)) = crate::canvas::helix_turn::split(app, d)? {
         changes.extend(commands_for_apply(app, &own, preview)?);
         return Ok(changes);
     }

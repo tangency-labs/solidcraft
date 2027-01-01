@@ -378,6 +378,66 @@ fn helix_turn_reopens_stored_points_in_the_turned_sketch_frame() {
 }
 
 #[test]
+fn helix_turn_evaluates_the_other_angle_with_the_pending_parameter() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":40,"body_name":"Bar"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Path"})).unwrap();
+    h.app.start("sketch.helix");
+    h.settle();
+    let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+    set_pick(&mut h, FACE, f);
+    let o = opts_mut(&mut h);
+    o.start_angle = "phase".into();
+    o.end_angle = "phase + 90 deg".into();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    turn(&mut h, "helix_start", [0.0, 10.0, 0.0]);
+    let d = h.app.dialog.as_ref().unwrap();
+    let cmds = apply_commands(&h.app, d).unwrap();
+    assert_eq!(crate::dialogs::preview_commands(&h.app, d).unwrap(), cmds);
+    assert_eq!(cmds[0].1["expression"], "90 deg");
+    assert_eq!(cmds[1].1["start"]["angle"], 90.0);
+    assert_eq!(cmds[1].1["end"]["angle"], 180.0);
+    assert_eq!(opts(&h).end_angle, "phase + 90 deg");
+    assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "30 deg");
+}
+
+#[test]
+fn helix_turn_can_reverse_in_one_drag_after_running_past_the_face() {
+    let mut h = bar();
+    h.app.start("sketch.helix");
+    h.settle();
+    let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+    set_pick(&mut h, FACE, f);
+    let o = opts_mut(&mut h);
+    o.input = 1;
+    o.pitch = "60 mm".into();
+    o.end_angle = "180 deg".into();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    let from = h.at(&json!({"handle":"helix_end"})).unwrap();
+    let past = h.at(&json!({"world":[0,-10,30]})).unwrap();
+    let back = h.at(&json!({"world":[-10,0,30]})).unwrap();
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let button =
+        |at, pressed| egui::Event::PointerButton { pos: pos(at), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(pos(from))]);
+    h.frame_with(vec![button(from, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(past))]);
+    h.frames(3);
+    // Three quarters of a turn needs 45 mm on a 40 mm face.
+    assert_eq!(opts(&h).end_angle, "270 deg");
+    h.frame_with(vec![egui::Event::PointerMoved(pos(back))]);
+    h.frames(3);
+    h.frame_with(vec![button(back, false)]);
+    h.settle();
+    assert_eq!(opts(&h).end_angle, "180 deg");
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.session.preview(&cmds).unwrap();
+}
+
+#[test]
 fn helix_turn_stages_one_shared_angle_only_once_and_preserves_a_difference() {
     let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();

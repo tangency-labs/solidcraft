@@ -162,10 +162,7 @@ pub(crate) fn coil_start(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3, Mat,
     let (base, axis) = shape.coil_line()?;
     let diameter = shape.coil_diameter()?;
     let section = shape.value("section_size")?;
-    let wire = shape.wire(section);
-    // The inside fraction places the inner edge. Half a section depth beyond it is the centre.
-    let depth = WireSection { inside: 0.5, ..wire }.least_diameter();
-    let radius = (diameter - wire.least_diameter() + depth) * 0.5;
+    let radius = shape.wire(section).centre_radius(diameter);
     (radius.is_finite() && radius > 0.0).then_some((base, axis, shape.frame, radius))
 }
 

@@ -166,6 +166,27 @@ fn degrees(text: &str, radians: f64) -> f64 {
     (0..17).filter_map(|digits| format!("{d:.digits$e}").parse::<f64>().ok()).find(|c| c.to_radians() == radians).unwrap_or(d)
 }
 
+/// Only the temporary command copy needs numeric angles. Leave the field's formula
+/// intact for further pulls, and avoid copying a design for two literal angles.
+pub(crate) fn stage_angles(app: &SolveApp, o: &mut HelixOpts, changes: &[(String, String)]) -> Result<(), String> {
+    let mut angles = [(o.start, &mut o.start_angle, "ui.helix_start_angle"), (o.end, &mut o.end_angle, "ui.helix_end_angle")]
+        .into_iter()
+        .filter(|(mode, angle, _)| *mode == 0 && !solidcraft_engine::doc::expr::references(angle).is_empty())
+        .peekable();
+    if angles.peek().is_none() {
+        return Ok(());
+    }
+    let mut doc = (*app.session.doc).clone();
+    doc.change_params_atomic(changes).map_err(|e| e.to_string())?;
+    for (_, angle, label) in angles {
+        crate::length_input::no_definition(angle, label)?;
+        let radians =
+            crate::length_input::eval(&doc, angle, ValueKind::Angle).map_err(|e| format!("{}: {e}", solidcraft_ui_text::tr_label(label)))?;
+        *angle = format!("{} deg", degrees(angle, radians));
+    }
+    Ok(())
+}
+
 /// A start or end condition: the angle typed, or the point picked in the input `pick`.
 fn condition(app: &SolveApp, which: usize, label: &str, angle: &str, inputs: &[SelInput], pick: &str) -> Result<Value, String> {
     if which == 0 {

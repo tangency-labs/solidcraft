@@ -1788,6 +1788,31 @@ fn a_click_on_a_size_arrow_still_picks_under_it() {
 }
 
 #[test]
+fn coil_turn_accepts_a_placement_plane_but_never_moves_the_axis_origin() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();
+    start(&mut h, "solid.coil");
+    for (key, value) in [("diameter", "20"), ("pitch", "8"), ("revolutions", "3"), ("section_size", "2")] {
+        set_size(&mut h, key, value);
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.extra.insert("start_angle".into(), json!("phase"));
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    assert!(h.at(&json!({"handle":"coil_start"})).is_ok());
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    let driven = "phase / 1 deg * 1 mm";
+    for origin in [json!([driven, 0, 0]), json!({"x":0,"y":driven,"z":0})] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("axis".into(), json!({"origin":origin, "dir":[0,0,1]}));
+        h.settle();
+        assert!(h.at(&json!({"handle":"coil_start"})).is_err());
+        assert_eq!(h.app.dialog.as_ref().unwrap().extra["start_angle"], "phase");
+    }
+}
+
+#[test]
 fn coil_turn_keeps_the_parameter_and_undo_restores_both_changes() {
     let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name":"phase","expression":"30 deg"})).unwrap();

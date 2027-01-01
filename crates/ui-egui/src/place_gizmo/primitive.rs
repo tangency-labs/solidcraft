@@ -97,9 +97,10 @@ fn planes(app: &SolveApp) -> Arc<Vec<FacePlane>> {
     found
 }
 
-/// Is this a Coil whose section comes from a sketch (its Profile input holds something)?
-fn coil_with_profile(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && d.inputs.first().is_some_and(|i| !i.items.is_empty())
+/// A plane places a built-in section. Only a sketch profile supplies the section itself.
+pub(crate) fn coil_with_profile(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Primitive { cmd: "solid.coil", .. })
+        && d.inputs.first().is_some_and(|i| i.items.iter().any(|pick| matches!(pick, Sel::Profile { .. })))
 }
 
 /// A size field's value (mm), zero when it is missing or does not evaluate, read as OK reads it
