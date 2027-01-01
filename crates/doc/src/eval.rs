@@ -13148,6 +13148,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         if !copy_frames.is_empty() {
             reads.all = true;
             reads.unlisted = true;
+            // An occurrence put under another parent can keep its own transform, and its part then
+            // stands at other places.
+            doc.occurrences.iter().for_each(|o| (o.id, o.parent, o.component).hash(&mut h));
         }
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
@@ -47968,10 +47971,20 @@ fn copied_from(
     if let Some(unchanged) = std::iter::once(copied_at).chain(placed.iter().map(|(_, m)| m)).find(|m| off(m) <= SAVED_LINE_TOL) {
         return *unchanged;
     }
-    // The line was edited. On the copied part, a component finds it at the part's first placement for
-    // every one it can have been picked on: the nearer to the saved line is the one.
-    let Some(now) = now else { return *copied_at };
-    if off(copied_at) < off(&now) { *copied_at } else { now }
+    // The line was edited.
+    match now {
+        // A line on the copied part, which stands at one place only: the two have moved together.
+        Some(now) if placed.len() == 1 => now,
+        // A component finds it at the part's first placement for every one it can have been picked
+        // on: the nearer to the saved line is the one.
+        Some(now) if off(copied_at) < off(&now) => *copied_at,
+        Some(now) => now,
+        None if made_in == 0 => *copied_at,
+        // A line on another part, seen from a component: `copied_at` is from the placement of that
+        // component that was edited, and the line from its first one, so they only go together where
+        // the two are the same. The nearest to the saved line is the one.
+        None => placed.iter().fold(*copied_at, |best, (_, m)| if off(m) < off(&best) { *m } else { best }),
+    }
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
