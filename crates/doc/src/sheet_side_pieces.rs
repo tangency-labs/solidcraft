@@ -96,11 +96,14 @@ impl Document {
         });
     }
 
-    /// The lines `gone` of sketch `sketch` became part of `kept`, which draws their side of a sheet from here on.
+    /// The lines `gone` of sketch `sketch` became part of `kept`, which draws their side of a sheet from here on, whether
+    /// the edge flange or hem there stood on `kept` before or not.
     pub fn follow_merged_sides(&mut self, sketch: u64, kept: &str, gone: &[String]) {
         self.change_side_lines(sketch, &|lines| {
-            if lines.iter().any(|l| l == kept) {
-                lines.retain(|l| !gone.contains(l));
+            for line in lines.iter_mut() {
+                if gone.contains(line) {
+                    *line = kept.to_string();
+                }
             }
         });
     }

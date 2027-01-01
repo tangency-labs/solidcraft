@@ -601,6 +601,27 @@ fn a_flange_follows_its_side_into_the_line_it_is_merged_into() {
     assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, [format!("F2:bottom|F2:side:{piece}")]);
 }
 
+/// The same for a line the flange did not stand on: it was made after the Break, on the new piece alone. Broken again,
+/// the side is still whole.
+#[test]
+fn a_flange_on_one_piece_follows_it_into_the_line_it_is_merged_into() {
+    for broken in [false, true] {
+        let mut s = sheet();
+        let piece = added(&break_at(&mut s, "Outline", "r", [100, 40]));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 45, 0]], "height": 25, "name": "Lip"}));
+        if broken {
+            break_at(&mut s, "Outline", &piece, [100, 50]);
+        }
+        assert_eq!(bends(&mut s), [20.0]);
+        run(&mut s, "sketch.merge_lines", json!({"sketch": "Outline", "curves": ["r", piece]}));
+        all_built(&s);
+        assert_eq!(bends(&mut s), [60.0], "broken {broken}");
+        break_at(&mut s, "Outline", "r", [100, 20]);
+        all_built(&s);
+        assert_eq!(bends(&mut s), [60.0], "broken {broken}, and the merged line too");
+    }
+}
+
 /// Pieces that no longer lie in one line, as the point between them was moved, are bent each on its own, as two
 /// edges picked by hand are.
 #[test]
