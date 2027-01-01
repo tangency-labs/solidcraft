@@ -3138,6 +3138,28 @@ fn a_slot_with_lead_ins_is_dragged_as_one() {
     }
 }
 
+/// Another arc that starts where a lead-in leaves its side is not the one the lead-in runs into: a
+/// drag by the lead-in sizes the slot's.
+#[test]
+fn a_drag_by_a_lead_in_sizes_the_arc_it_runs_into() {
+    let mut s = new_sketch();
+    // The lead-ins start 1.138894 half widths behind the arcs' centres.
+    let start = [40.0 - 1.138_894 * 5.0, -5.0];
+    let other = run(&mut s, "sketch.arc.three_point", json!({"start": [30, -10], "through": [34, -8], "end": start, "connect": false}));
+    let other = ids(&other["curves"])[0].clone();
+    let sl = run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10, "continuity": "g2", "connect": false}));
+    let curves = ids(&sl["curves"]);
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{other}.end"), "b": format!("{}.end", curves[0])}));
+    let radius = |s: &Session, c: &String| sketch(s).radius(sketch(s).curve_index(c).unwrap()).unwrap();
+    let before = sketch(&s);
+    let end = |c: &String| before.curves[before.curve_index(c).unwrap()].kind.ends().unwrap();
+    assert_eq!(end(&other).1, end(&curves[4]).0, "the two share that point");
+    assert!((radius(&s, &curves[1]) - 4.75183).abs() < 1e-4, "the slot is as it was drawn");
+    let from = [43.36005, -3.36005];
+    run(&mut s, "sketch.drag", json!({"entity": curves[4], "from": from, "to": [40.0 + 1.5 * (from[0] - 40.0), 1.5 * from[1]]}));
+    assert!((radius(&s, &curves[1]) - 1.5 * 4.75183).abs() < 1e-3, "{}", radius(&s, &curves[1]));
+}
+
 /// A slot only just long enough for its lead-ins, or a rounded corner whose lead-ins nearly meet the
 /// far ends of its lines, stops growing where a drag would run its lines back over the lead-ins: it
 /// stays one outline.

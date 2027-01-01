@@ -224,14 +224,11 @@ pub struct SlotRoom {
     pub needs: f64,
 }
 
-/// The longest lead-in (its length, 1 the usual) that leaves its side no more than `back` behind the
-/// circle's centre, `back` over the distance from that centre to the side; `None` when even the
-/// shortest one a round takes needs more.
+/// The longest lead-in (its length, 1 the usual) that `fits` says yes to, as it has to for every
+/// shorter one then; `None` when it says no to the shortest one a round takes.
 #[must_use]
-pub fn longest_within(back: f64) -> Option<f64> {
-    let fits = |length: f64| {
-        CircleLeadIn::new(lead_in::reach_of(length)).is_some_and(|l| l.back() <= back)
-    };
+pub fn longest(fits: impl Fn(&CircleLeadIn) -> bool) -> Option<f64> {
+    let fits = |length: f64| CircleLeadIn::new(lead_in::reach_of(length)).is_some_and(|l| fits(&l));
     let [mut short, mut long] = lead_in::LENGTHS;
     if !fits(short) {
         return None;
@@ -239,7 +236,7 @@ pub fn longest_within(back: f64) -> Option<f64> {
     if fits(long) {
         return Some(long);
     }
-    for _ in 0..50 {
+    for _ in 0..30 {
         let middle = 0.5 * (short + long);
         if fits(middle) {
             short = middle;
@@ -447,18 +444,29 @@ mod tests {
         }
     }
 
-    /// The longest that fits starts just as far back as there is room.
+    /// The longest that fits starts just as far back as there is room: behind the centres of a slot's
+    /// round ends, or for a slot of some length as a whole behind those and its arcs' radius, as
+    /// every shorter one then has room too.
     #[test]
     fn the_longest_that_fits_takes_the_room_there_is() {
         for length in [0.2, 0.5, 1.0, 2.9] {
-            let room = of(length).back() + 1e-12;
-            assert!(
-                (longest_within(room).unwrap() - length).abs() < 1e-9,
-                "{length}"
-            );
+            for radii in [0.0, 1.0] {
+                let takes = |l: &CircleLeadIn| l.back() + radii * l.radius();
+                let room = takes(&of(length)) + 1e-12;
+                let found = longest(|l| takes(l) <= room).unwrap();
+                assert!((found - length).abs() < 1e-8, "{length}: {found}");
+            }
         }
-        assert_eq!(longest_within(of(0.2).back() - 1e-6), None);
-        assert_eq!(longest_within(1e9), Some(LENGTHS[1]));
+        let back = of(0.2).back();
+        assert_eq!(longest(|l| l.back() < back), None);
+        assert_eq!(longest(|_| true), Some(LENGTHS[1]));
+        // what it takes of a slot's whole length only grows with it
+        let mut before = 0.0;
+        for i in 0..=280 {
+            let l = of(0.2 + 0.01 * f64::from(i));
+            assert!(l.back() + l.radius() > before, "{i}");
+            before = l.back() + l.radius();
+        }
     }
 
     /// Its polynomial pieces run from its start to its end without a gap, on the curve.

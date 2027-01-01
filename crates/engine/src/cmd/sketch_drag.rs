@@ -954,7 +954,8 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
             // A lead-in into an arc sizes that arc, and itself with it, in the same way.
             let (c, kind, lead_in) = match kind.circle_lead_in() {
                 Some(lead) => {
-                    let into = |x: &CurveKind| matches!(x, CurveKind::Arc { a, b, .. } if lead.ends().iter().any(|q| q == a || q == b));
+                    let [_, on] = lead.ends();
+                    let into = |x: &CurveKind| matches!(x, CurveKind::Arc { a, b, .. } if on == *a || on == *b);
                     let (arc, curve) = sk.curves.iter().enumerate().find(|(_, x)| into(&x.kind))?;
                     if sk.curve_locked(arc) {
                         return None;

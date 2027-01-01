@@ -525,6 +525,48 @@ fn a_short_slot_takes_the_lead_in_its_refusal_names() {
     assert_eq!(clean_solve(&s).dof, 5, "{out}");
 }
 
+/// A point typed as text takes part in that as one given in numbers does. One that follows a
+/// parameter stays where that puts it, and the other one moves.
+#[test]
+fn a_short_slot_with_typed_points_gets_its_typed_size() {
+    for (command, [from, to], centres) in [
+        ("sketch.slot.center_to_center", [json!(["0 mm", 0]), json!([5, 0])], [40.0, 0.0]),
+        ("sketch.slot.center_to_center", [json!([0, 0]), json!(["at", 0])], [5.0, -35.0]),
+        ("sketch.slot.center_point", [json!(["0 mm", "0 mm"]), json!([5, 0])], [20.0, -20.0]),
+    ] {
+        let mut s = session();
+        run(&mut s, "parameters.add", json!({"name": "at", "expression": "5 mm"}));
+        let params = json!({"p0": from, "p1": to, "center": from, "end": to, "width": 30, "continuity": "g2", "connect": false});
+        let out = draw(&mut s, command, params, json!({"length": 40, "width": 10}));
+        has_curvature_ends(&s, &out, centres.map(|x| Vec2::new(x, 0.0)), 10.0);
+    }
+}
+
+/// An Overall Slot stays between its outer ends, so another lead-in gives its arcs other centres: the
+/// one its refusal names is worked out with those, and is the longest it takes, drawn or changed.
+#[test]
+fn a_short_overall_slot_takes_the_lead_in_its_refusal_names() {
+    let slot = |lead_in: Value| json!({"p0":[0,0],"p1":[13,0],"width":10,"continuity":"g2","lead_in":lead_in,"connect":false});
+    let named = |error: String| -> f64 { error.split("`lead_in` ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap() };
+    let mut s = session();
+    let fits = named(s.execute("sketch.slot.overall", &slot(json!(1))).unwrap_err().to_string());
+    // Half the length over half the width, 1.3, is for the arc's radius and how far behind its centre
+    // the lead-in starts: 0.997 + 0.209 at 0.2, 0.99 + 0.31 at 0.3.
+    assert!(fits > 0.2 && fits < 0.32, "{fits}");
+    assert_eq!(named(s.execute("sketch.slot.overall", &slot(json!(fits + 0.01))).unwrap_err().to_string()), fits);
+    run(&mut s, "sketch.slot.overall", slot(json!(fits)));
+    assert!(clean_solve(&s).ok());
+
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[0,0],"p1":[13,0],"width":10,"connect":false}));
+    let change = |lead_in: f64| json!({"curves": [out["curves"][0]], "continuity": "g2", "lead_in": lead_in});
+    for lead_in in [1.0, fits + 0.01] {
+        assert_eq!(named(s.execute("sketch.slot.edit", &change(lead_in)).unwrap_err().to_string()), fits, "{lead_in}");
+    }
+    run(&mut s, "sketch.slot.edit", change(fits));
+    assert!(clean_solve(&s).ok());
+}
+
 /// The lead-in a slot's refusal names has the room that is needed over the length a side has to keep: a
 /// slot whose lead-ins of 0.8 would leave its sides less than that is told a shorter one, which it takes.
 #[test]

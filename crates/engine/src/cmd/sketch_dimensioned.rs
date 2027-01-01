@@ -173,7 +173,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             params["infer"] = json!(false);
         }
     }
-    super::super::sketch_slot_ends::draw_at_typed_size(create, &mut params, overall_length, slot_width);
+    super::super::sketch_slot_ends::draw_at_typed_size(s, create, &mut params, overall_length, slot_width);
     let mut scratch = s.scratch();
     let out = scratch.execute(create, &params)?;
     // With lead-ins a slot's sides stop short of its arcs' centres, and the arcs are smaller than it

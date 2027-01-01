@@ -1100,6 +1100,32 @@ fn features_follow_a_slot_whose_ends_change() {
     }
 }
 
+/// Where another curve crosses a slot just where its round end starts, the regions there are others
+/// with lead-ins. A feature made from one of two that only the sides of the same curves tell apart
+/// says it cannot find it, never takes another one, and has it back with the ends it was picked at.
+#[test]
+fn a_region_that_goes_with_a_slots_round_end_is_missed_not_mistaken() {
+    let mut s = new_sketch();
+    let slot = curves(&run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10})));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.first().unwrap().id;
+    let areas: Vec<f64> = s.model.state().sketch(sketch).unwrap().profiles.iter().map(|p| p.area).collect();
+    let lens = areas.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let made = run(&mut s, "solid.extrude", json!({"sketch": sketch, "profiles": [lens], "distance": 5, "operation": "new"}));
+    let feature = made["feature"].as_u64().unwrap();
+    let error = |s: &Session| s.model.results.iter().find(|r| r.id == feature).unwrap().error.clone();
+    assert_eq!(error(&s), None);
+    run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[0], "continuity": "g2"}));
+    let missed = error(&s).unwrap().to_string();
+    assert!(missed.contains("profile") && missed.contains(&slot[1]), "{missed}");
+    assert!(s.model.state().bodies.is_empty());
+    run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[0], "continuity": "g1"}));
+    assert_eq!(error(&s), None);
+    let volume = solidcraft_kernel::measure(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
+    assert!((volume - 5.0 * areas[lens]).abs() < 1e-6, "{volume}");
+}
+
 /// The index of the profile that is the plate round the slot, or of the slot in it.
 fn plate_or_slot(s: &Session, sketch: u64, plate: bool) -> usize {
     let state = s.model.state();

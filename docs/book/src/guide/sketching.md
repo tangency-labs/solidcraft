@@ -229,11 +229,12 @@ whatever is built from it, and the lines beside it get longer or shorter to meet
 A straight slot can have such ends too. While a slot tool runs, set **Continuity** to **Curvature
 (G2)** under **Feature Options** in the Sketch Palette. Each round end is then a true arc with a
 lead-in on both sides of it, the one a curvature-continuous fillet has: the curvature climbs from
-none on the straight side to the arc's, stays there round the end, and falls away again on the
-other side. The slot keeps the width you give it. The arcs are a little smaller, 0.95 of half the
-width, because the lead-ins take the rest. The points you click keep their meaning: the centres of
-the arcs in Center to Center and Center Point, the outermost ends in Overall. The lead-ins start
-1.14 half widths behind the arcs' centres, so a slot 10 mm wide needs its centres more than 11.4 mm
+none on the straight side to the arc's, stays there round the end, and falls away again on the other
+side. The slot keeps the width you give it. The arcs are a little smaller, 0.95 of half the width at
+the usual **Lead-in** of 1, because the lead-ins take the rest. The points you click keep their
+meaning: the centres of both arcs in Center to Center, the middle of the slot and the centre of one
+arc in Center Point, the outermost ends in Overall. With a **Lead-in** of 1 the lead-ins start 1.14
+half widths behind the arcs' centres, so a slot 10 mm wide needs its centres more than 11.4 mm
 apart. For a shorter one, make **Lead-in** less: at 0.5 they start 0.53 half widths behind, at 0.2
 only 0.21. Both choices stay for the next slot. Slots along an arc keep tangent ends. Scripts pass
 `continuity: "g2"` and `lead_in` to the slot commands.

@@ -4,17 +4,17 @@
 //! `sketch.slot.edit`, which gives slots already in a sketch such ends or takes them away.
 use std::collections::BTreeMap;
 
-use cad_geom::circle_lead_in::{CircleLeadIn, SlotRoom, longest_within};
+use cad_geom::circle_lead_in::{CircleLeadIn, SlotRoom, longest};
 use cad_geom::lead_in::reach_of;
 use cad_geom::sketch::line_direction;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_sketch::{ConstraintKind, CurveKind, RoundRefusal, RoundShape, Sketch};
 
-use super::sketch::{add_c, edit, ids_of};
+use super::sketch::{add_c, edit, ids_of, placed_arg};
 use super::sketch_modify::{length_shown, plain_millimetres, reach_asked, shown_lead_in};
 use super::sketch_store;
-use crate::params::{bad, string_list, vec2};
+use crate::params::{bad, string_list};
 use crate::schema::sketch_modify::{EditedSlot, SlotEditResult};
 use crate::schema::sketch_shapes::SlotContinuity;
 use crate::{Result, Session};
@@ -31,13 +31,25 @@ pub(super) fn asked(s: &Session, p: &Value, cmd: &str) -> Result<Option<CircleLe
 }
 
 /// Refuse a slot whose sides would have no length left between the lead-ins: its arcs are about
-/// `centres` and its sides `half` from the middle.
-pub(super) fn check_room(doc: &solidcraft_doc::Document, cmd: &str, shape: &CircleLeadIn, centres: [Vec2; 2], half: f64) -> Result<()> {
+/// `centres` and its sides `half` from the middle. `overall`: the outermost ends of an Overall Slot,
+/// which stay where they are whatever size the arcs between them have.
+pub(super) fn check_room(
+    doc: &solidcraft_doc::Document,
+    cmd: &str,
+    shape: &CircleLeadIn,
+    centres: [Vec2; 2],
+    overall: Option<[Vec2; 2]>,
+    half: f64,
+) -> Result<()> {
     let room = shape.slot_room(centres, half);
     if has_room(room) {
         return Ok(());
     }
-    Err(bad(cmd, format!("the slot is {}", too_short(doc, shape, room))))
+    let fits = longest(|other| {
+        let centres = overall.map_or(Some(centres), |ends| other.overall_centres(ends, half));
+        centres.is_some_and(|centres| has_room(other.slot_room(centres, half)))
+    });
+    Err(bad(cmd, format!("the slot is {}", too_short(doc, room, fits))))
 }
 
 /// Whether the sides of a slot with that `room` keep a length that is one.
@@ -45,11 +57,10 @@ fn has_room(room: SlotRoom) -> bool {
     room.apart > room.needs + solidcraft_sketch::ENDPOINT_JOIN_TOL
 }
 
-/// How a slot with that room is too short for lead-ins of `shape`, and the longest that would do.
-fn too_short(doc: &solidcraft_doc::Document, shape: &CircleLeadIn, SlotRoom { apart, needs }: SlotRoom) -> String {
+/// How a slot with that room is too short for its lead-ins; `fits`: how long they can be at most.
+fn too_short(doc: &solidcraft_doc::Document, SlotRoom { apart, needs }: SlotRoom, fits: Option<f64>) -> String {
     let shown = |v: f64| length_shown(doc, v, || format!("{} mm", plain_millimetres(v)));
-    let usable = apart - solidcraft_sketch::ENDPOINT_JOIN_TOL;
-    let instead = match longest_within(shape.back() * usable / needs).and_then(shown_lead_in) {
+    let instead = match fits.and_then(shown_lead_in) {
         Some(lead_in) => format!("give it `lead_in` {lead_in} or less, or make it longer or narrower"),
         None => "make it longer or narrower, or give it tangent ends (`continuity` g1)".to_string(),
     };
@@ -149,8 +160,9 @@ pub(super) fn leads_from(sk: &Sketch, line: usize, lead: usize) -> bool {
 }
 
 /// Draw a slot with curvature-continuous ends at the sizes typed with it, not at those it was
-/// clicked at: at those there may be no room for the lead-ins it has room for when it is sized.
-pub(super) fn draw_at_typed_size(create: &str, params: &mut Value, length: Option<f64>, width: Option<f64>) {
+/// clicked at: at those there may be no room for the lead-ins it has room for when it is sized. A
+/// point that an expression places stays, and the other one moves.
+pub(super) fn draw_at_typed_size(s: &Session, create: &str, params: &mut Value, length: Option<f64>, width: Option<f64>) {
     if SlotContinuity::read(params) != Ok(SlotContinuity::Curvature) {
         return;
     }
@@ -162,12 +174,19 @@ pub(super) fn draw_at_typed_size(create: &str, params: &mut Value, length: Optio
         "sketch.slot.center_point" => ("center", "end", 0.5),
         _ => return,
     };
-    let at = |k: &str| params.get(k).and_then(vec2);
-    if let (Some(length), Some(a), Some(b)) = (length, at(from), at(to))
+    // Where each point is, and whether an expression holds it there. One the command does not take is
+    // left for it to refuse.
+    let at = |k: &str| placed_arg(s, params, k, create).ok().map(|(at, e)| (at, e.x.is_some() || e.y.is_some()));
+    if let (Some(length), Some((a, a_held)), Some((b, b_held))) = (length, at(from), at(to))
         && let Some(along) = line_direction(a, b)
     {
-        let b = a + along * (length * share);
-        params[to] = json!([b.x, b.y]);
+        let by = along * (length * share);
+        let (moved, p) = match (a_held, b_held) {
+            (_, false) => (to, a + by),
+            (false, true) => (from, b - by),
+            (true, true) => return,
+        };
+        params[moved] = json!([p.x, p.y]);
     }
 }
 
@@ -191,7 +210,7 @@ pub(super) fn edit_slot(s: &mut Session, p: &Value) -> Result<Value> {
         let mut asked: Vec<(String, &String, RoundShape)> = Vec::new();
         for id in &named {
             let ci = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-            let slot = sk.slot_of(ci).ok_or_else(|| bad(cmd, refusal(doc, id, None, &RoundRefusal::NoCorner)))?;
+            let slot = sk.slot_of(ci).ok_or_else(|| bad(cmd, refusal(doc, id, &RoundRefusal::NoCorner, None)))?;
             let [_, arc, ..] = slot.outline();
             let arc = ids_of(sk, &[arc]).pop().unwrap_or_default();
             if asked.iter().any(|(seen, ..)| *seen == arc) {
@@ -213,7 +232,13 @@ pub(super) fn edit_slot(s: &mut Session, p: &Value) -> Result<Value> {
         let mut released = Vec::new();
         for (arc, id, shape) in &asked {
             let ci = sk.curve_index(arc).ok_or_else(|| bad(cmd, format!("unknown curve `{arc}`")))?;
-            released.extend(sk.set_slot_shape(ci, *shape).map_err(|why| bad(cmd, refusal(doc, id, Some(*shape), &why)))?);
+            released.extend(sk.set_slot_shape(ci, *shape).map_err(|why| {
+                // The longest the slot would take as it is: one that keeps its outer ends has other
+                // centres with each.
+                let takes = |l: &CircleLeadIn| sk.clone().set_slot_shape(ci, RoundShape::LeadIn { reach: l.reach() }).is_ok();
+                let fits = if matches!(why, RoundRefusal::NoRoom { .. }) { longest(takes) } else { None };
+                bad(cmd, refusal(doc, id, &why, fits))
+            })?);
         }
         if let Some(sketch) = sketch {
             let after = lead_ins(sk);
@@ -248,19 +273,17 @@ fn lead_ins(sk: &Sketch) -> BTreeMap<String, [String; 2]> {
     slots.iter().flat_map(|slot| slot.lead_ins()).filter_map(|(lead, side, arc)| Some((id(lead)?, [id(side)?, id(arc)?]))).collect()
 }
 
-/// Why the slot that `curve` is part of does not take `shape`, in words.
-fn refusal(doc: &solidcraft_doc::Document, curve: &str, shape: Option<RoundShape>, why: &RoundRefusal) -> String {
+/// Why the slot that `curve` is part of does not take a shape, in words; `fits`: how long its
+/// lead-ins can be at most, where they are too long.
+fn refusal(doc: &solidcraft_doc::Document, curve: &str, why: &RoundRefusal, fits: Option<f64>) -> String {
     let cannot = |because: String| format!("the slot of `{curve}` cannot change: {because}");
     match why {
         RoundRefusal::NoCorner => {
             format!("`{curve}` is not part of a straight slot: two parallel lines joined at both ends by a round end that runs on from them")
         }
-        RoundRefusal::NoRoom { needs, room } => match shape {
-            Some(RoundShape::LeadIn { reach }) => CircleLeadIn::new(reach).map_or_else(String::new, |shape| {
-                format!("the slot of `{curve}` is {}", too_short(doc, &shape, SlotRoom { apart: *room, needs: *needs }))
-            }),
-            _ => cannot("it is too short".into()),
-        },
+        RoundRefusal::NoRoom { needs, room } => {
+            format!("the slot of `{curve}` is {}", too_short(doc, SlotRoom { apart: *room, needs: *needs }, fits))
+        }
         RoundRefusal::Held(point) => cannot(format!("its point `{point}` is fixed, projected or set by an expression")),
         RoundRefusal::Constraint(id) => cannot(format!("constraint `{id}` holds it by something the other ends do not have; delete it first")),
         RoundRefusal::Shared(point) => cannot(format!("other geometry ends at its point `{point}`, which the other ends do not have")),

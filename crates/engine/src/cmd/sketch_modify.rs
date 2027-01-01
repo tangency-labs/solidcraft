@@ -201,7 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_move")
         .key("G")
         .enabled(in_sketch)
-        .params(concat!("entities: [curve/point ids], factor?: number (scale), scale_x?, scale_y?: width and height factors apart, along the sketch's axes (default factor; a circle becomes an ellipse and an arc an exact rational spline; refused with texts, groups or driving dimensions in the selection), angle?: degrees (turn), center?: [x,y] or point ref (what scales and turns stay put; default [0,0]), translate?: [dx,dy] (applied last); scales, turns and moves in one step; a free point held only to the picked geometry (a rounded rectangle's centre) goes with it; returns `released`: the constraints tying the picked geometry to what stays that the change let go, as {id, kind}", sketch_target_doc!())),
+        .params(concat!("entities: [curve/point ids], factor?: number (scale), scale_x?, scale_y?: width and height factors apart, along the sketch's axes (default factor; a circle becomes an ellipse and an arc an exact rational spline; refused with texts, groups, driving dimensions or curvature-continuous rounds or slot ends in the selection), angle?: degrees (turn), center?: [x,y] or point ref (what scales and turns stay put; default [0,0]), translate?: [dx,dy] (applied last); scales, turns and moves in one step; a free point held only to the picked geometry (a rounded rectangle's centre) goes with it; returns `released`: the constraints tying the picked geometry to what stays that the change let go, as {id, kind}", sketch_target_doc!())),
     CommandSpec::new("sketch.move", "Move/Copy Sketch Entities", crate::checked!("sketch.move", move_copy))
         .in_sketch_part()
         .contract(&MOVE_CONTRACT)
@@ -8776,11 +8776,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, TransformResult { curves: out, released, sketch: info, warning, param_warnings: Vec::new() })
 }
 
-/// A different width and height cannot keep a group's captured shape or a driving dimension
-/// inside the selection: refused, naming which, before anything changes. A circle left out of
-/// the selection keeps its radius wherever its centre goes, so its size is not inside. A pattern
-/// original's cut `corners` go along too, but its `rounds` there keep their size, and so do the
-/// dimensions on them.
+/// A different width and height cannot keep a group's captured shape, a driving dimension inside the
+/// selection or a lead-in, which stretched is none: refused, naming which, before anything changes.
+/// A circle left out of the selection keeps its radius wherever its centre goes, so its size is not
+/// inside. A pattern original's cut `corners` go along too, but its `rounds` there keep their size,
+/// and so do the dimensions on them.
 fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], (corners, rounds): (&[usize], &[usize]), cmd: &str) -> Result<()> {
     let moving = involved_points(sk, cs, ps);
     let fitted = involved_points(sk, rounds, &[]);
@@ -8794,10 +8794,12 @@ fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], (c
         let kept = matches!(c.kind, ConstraintKind::Radius { c: l, .. } | ConstraintKind::Diameter { c: l, .. } if unpicked_circle(l));
         !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && inside(&pts)
     });
-    let what = match (groups.first(), dimension) {
-        (Some(g), _) => format!("the group `{g}` its shape"),
-        (None, Some(c)) => format!("the dimension `{}`", c.id),
-        (None, None) => return Ok(()),
+    let lead_in = cs.iter().filter_map(|&c| sk.curves.get(c)).find(|c| c.kind.lead_in().is_some() || c.kind.circle_lead_in().is_some());
+    let what = match (groups.first(), dimension, lead_in) {
+        (Some(g), ..) => format!("the group `{g}` its shape"),
+        (None, Some(c), _) => format!("the dimension `{}`", c.id),
+        (None, None, Some(c)) => format!("the curvature-continuous curve `{}`", c.id),
+        (None, None, None) => return Ok(()),
     };
     Err(bad(cmd, format!("a different width and height cannot keep {what}; scale it evenly with `factor`")))
 }

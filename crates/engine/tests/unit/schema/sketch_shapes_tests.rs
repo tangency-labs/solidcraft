@@ -263,6 +263,32 @@ fn replies_match_the_output_schema_and_forms_are_accepted() {
     assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{r}");
 }
 
+/// The words the schema lists for a slot's ends are the ones the commands read, however they are
+/// typed.
+#[test]
+fn a_slots_continuity_is_read_as_its_schema_says() {
+    let schema = input_schema_for::<SlotCenterToCenterParams>();
+    // `conforms` doesn't read patterns: the text of the one that says what the commands read.
+    let ws = crate::schema::types::whitespace_class();
+    let words = "|[gG][11]|[tT][aA][nN][gG][eE][nN][tT]|[gG][22]|[cC][uU][rR][vV][aA][tT][uU][rR][eE]";
+    assert_eq!(schema.as_value()["$defs"]["SlotContinuity"]["pattern"], json!(format!("^[{ws}]*({words})[{ws}]*$")));
+    for (word, read) in [
+        ("g1", true),
+        ("Tangent", true),
+        ("G2", true),
+        (" curvature\t", true),
+        ("CURVATURE", true),
+        ("", true),
+        ("  ", true),
+        ("g3", false),
+        ("g 2", false),
+        ("g1 g2", false),
+    ] {
+        let p = json!({"p0": [0, 0], "p1": [40, 0], "width": 6, "continuity": word});
+        assert_eq!(session(ParamCheck::Off).execute("sketch.slot.center_to_center", &p).is_ok(), read, "{word:?}");
+    }
+}
+
 /// The same calls give the same JSON with the check off and in strict.
 #[test]
 fn the_check_does_not_change_the_reply() {

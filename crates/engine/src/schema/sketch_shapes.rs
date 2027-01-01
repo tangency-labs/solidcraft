@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::whole;
+use super::insert_mesh::words_pattern;
 use super::sketch_ends::SketchTarget;
 use super::types::{Direction2, LengthExpr, NumberExpr, Point2, Point3, present};
 use crate::params;
@@ -623,9 +624,9 @@ impl JsonSchema for SlotContinuity {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "How a slot's round ends meet its sides: g1 (tangent) or g2 (curvature). Either case.",
+            "description": "How a slot's round ends meet its sides: `g1` or `tangent`, `g2` or `curvature`, in any case; blank is `g1`.",
             "type": "string",
-            "enum": ["g1", "g2", "tangent", "curvature", "G1", "G2"]
+            "pattern": words_pattern(&["", "g1", "tangent", "g2", "curvature"], true)
         })
     }
 }

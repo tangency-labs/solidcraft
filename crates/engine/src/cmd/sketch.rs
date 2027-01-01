@@ -4020,7 +4020,7 @@ pub(super) fn slot_parts(
     let n = d.perp();
     let shape = sketch_slot_ends::asked(s, p, cmd)?;
     if let Some(shape) = &shape {
-        sketch_slot_ends::check_room(&s.doc, cmd, shape, [c0, c1], h)?;
+        sketch_slot_ends::check_room(&s.doc, cmd, shape, [c0, c1], placed.overall, h)?;
     }
     let mut extra = (None, None);
     let mut lead_ins = Vec::new();

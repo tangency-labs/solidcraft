@@ -278,7 +278,7 @@ impl Sketch {
         let locked = self.locked_points();
         // Whether each joint had what holds it: its side's tangency.
         let mut joints = Vec::new();
-        let (mut gone, mut gone_points) = (BTreeSet::new(), BTreeSet::new());
+        let (mut gone, mut gone_points) = (BTreeMap::new(), BTreeSet::new());
         let changing: Vec<&StraightSlot> = slots.iter().filter(|slot| slot.shape != shape).collect();
         let mut kept = Vec::new();
         for slot in &changing {
@@ -346,7 +346,7 @@ impl Sketch {
                             Some(lead)
                         }
                         (None, Some(lead)) => {
-                            gone.insert(lead);
+                            gone.insert(lead, end.arc);
                             gone_points.extend(self.curves.get(lead).and_then(|c| c.kind.circle_lead_in()).iter().flat_map(|l| l.inner()));
                             None
                         }
@@ -537,12 +537,13 @@ impl Sketch {
         }
     }
 
-    /// Removes the lead-ins `leads` and the points `points` only they had, with the constraints
-    /// between them: the ids of the others that went, the symmetries of those points.
-    fn drop_lead_ins(&mut self, leads: &BTreeSet<usize>, points: &BTreeSet<usize>) -> Result<Vec<String>, RoundRefusal> {
+    /// Removes the lead-ins `leads`, each given with the arc it ran into, and the points `points` only
+    /// they had, with what held them to those arcs: the ids of the other constraints that went, the
+    /// symmetries of those points.
+    fn drop_lead_ins(&mut self, leads: &BTreeMap<usize, usize>, points: &BTreeSet<usize>) -> Result<Vec<String>, RoundRefusal> {
         let mut released = Vec::new();
         for (i, curve) in self.curves.iter().enumerate() {
-            if !leads.contains(&i)
+            if !leads.contains_key(&i)
                 && let Some(p) = points.iter().find(|&&p| curve.kind.uses(p)).and_then(|&p| self.points.get(p))
             {
                 return Err(RoundRefusal::Shared(p.id.clone()));
@@ -550,18 +551,18 @@ impl Sketch {
         }
         for k in &self.constraints {
             let (on, of) = k.kind.indices();
-            if !on.iter().any(|p| points.contains(p)) && !of.iter().any(|c| leads.contains(c)) {
+            if !on.iter().any(|p| points.contains(p)) && !of.iter().any(|c| leads.contains_key(c)) {
                 continue;
             }
             match k.kind {
-                ConstraintKind::Smooth { .. } => {}
+                ConstraintKind::Smooth { a, b } if leads.get(&a) == Some(&b) || leads.get(&b) == Some(&a) => {}
                 ConstraintKind::Symmetric { p, q, .. } if points.contains(&p) && points.contains(&q) => {}
                 ConstraintKind::Symmetric { .. } => released.push(k.id.clone()),
                 _ => return Err(RoundRefusal::Constraint(k.id.clone())),
             }
         }
         if !leads.is_empty() {
-            self.remove_curves(&leads.iter().copied().collect::<Vec<_>>());
+            self.remove_curves(&leads.keys().copied().collect::<Vec<_>>());
         }
         Ok(released)
     }
@@ -909,6 +910,23 @@ mod tests {
         assert_eq!(drawn.set_slot_shape(arcs[0], RoundShape::Arc), Err(RoundRefusal::Shared(long.points[on].id.clone())));
         let id = long.add_constraint(ConstraintKind::Distance { p: on, q: far, value: 50.0 }, None).unwrap();
         assert_eq!(long.set_slot_shape(arcs[0], RoundShape::Arc), Err(RoundRefusal::Constraint(id)));
+        // a spline that runs on smoothly from where a lead-in leaves its side
+        let (mut smooth, sides, arcs) = plain(40.0);
+        smooth.set_slot_shape(arcs[0], lead_in(1.0)).unwrap();
+        let (start, _) = smooth.curves[sides[0]].kind.ends().unwrap();
+        let lead = smooth.slot_of(arcs[0]).unwrap().lead_ins().map(|(lead, ..)| lead).find(|&l| smooth.curves[l].kind.uses(start)).unwrap();
+        let from = smooth.point(start).unwrap();
+        let mut pts = vec![start];
+        for off in [Vec2::new(-5.0, 0.0), Vec2::new(-10.0, 0.0), Vec2::new(-20.0, -9.0)] {
+            pts.push(smooth.add_point(from + off, None).unwrap());
+        }
+        let kind = CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let spline = smooth.add_curve(kind, None).unwrap();
+        let id = smooth.add_constraint(ConstraintKind::Smooth { a: spline, b: lead }, None).unwrap();
+        let before = smooth.clone();
+        assert_eq!(smooth.set_slot_shape(arcs[0], RoundShape::Arc), Err(RoundRefusal::Constraint(id)));
+        assert_eq!(smooth, before);
+        assert_eq!(smooth.set_slot_shape(arcs[0], lead_in(0.5)), Ok(Vec::new()), "another lead-in can stay smooth with it");
         // ends of two sizes, ends bulging the same way, and a lone line are no slots
         let mut other = sk.clone();
         other.add_line(Vec2::new(0.0, 20.0), Vec2::new(5.0, 20.0), None, None, None).unwrap();
