@@ -351,6 +351,10 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     // A wall 4 behind the edge at its middle, on a circle of radius 30, along the whole plate; and a half round boss.
     const CURVED: Part = || on_plate(within(cylinder(v(34.0, 10.0, 9.0), Vec3::Z, 30.0, 11.0)));
     const AT_THE_RIM: Part = || on_plate(within(cylinder(v(10.0, 0.0, 9.0), Vec3::Z, 6.0, 11.0)));
+    // A boss that stands out over the plate's side, where its underside already shows.
+    const OVER_THE_SIDE: Part = || on_plate(cylinder(v(8.0, 18.0, 10.0), Vec3::Z, 4.0, 10.0));
+    // The block's front wall and a pocket's back wall, which looks the other way, are in one plane.
+    const IN_LINE: Part = || less(on_plate(box_solid(v(5.0, 3.0, 10.0), v(10.0, 7.0, 20.0))), box_solid(v(5.0, 12.0, 4.0), v(9.0, 16.0, 12.0)));
     const PIERCED: Part = || less(BLOCK(), cylinder(v(6.0, 3.0, -1.0), Vec3::Z, 2.0, 12.0));
     const BOTH: Part = || {
         let block = on_plate(box_solid(v(4.0, 3.0, 10.0), v(10.0, 7.0, 20.0)))?;
@@ -389,6 +393,10 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     let boss = under(&|x| 2.0 * (36.0 - (x - 10.0).powi(2)).sqrt());
     let small = under(&|x| 2.0 * (9.0 - (x - 8.0).powi(2)).max(0.0).sqrt());
     let corner = under(&|x| (x - 4.0) * 10.0 / 3.0);
+    let over = under(&|x| {
+        let half = (16.0 - (x - 8.0).powi(2)).sqrt();
+        half + half.min(2.0)
+    });
     let curved = under(&|x| 2.0 * (900.0 - (34.0 - x).powi(2)).sqrt().min(10.0));
     let (block, narrow) = (27.0, 18.0);
     // The boss of radius 1.5 is wholly over the cut: its area times the height of the cut at its axis.
@@ -404,6 +412,9 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
         ("block and round", BOTH, keep, None, 490.0 - narrow - small, true),
         ("corner", CORNER, past, None, 490.0 - corner, true),
         ("half round at the rim", AT_THE_RIM, keep, None, 490.0 - boss / 2.0, false),
+        ("boss over the side", OVER_THE_SIDE, keep, None, 490.0 - over, false),
+        // Of the pocket, 2 by 2 halved by 4 of the cut was open already.
+        ("block in line with a pocket", IN_LINE, keep, None, 490.0 - 8.0 - 8.0, true),
         ("curved wall", CURVED, keep, None, 490.0 - curved, false),
         ("curved wall", CURVED, past, None, 490.0 - curved, false),
         ("lip", LIP, keep, None, 280.0, true),
@@ -474,6 +485,38 @@ fn a_blend_that_would_leave_something_hanging_from_a_wall_is_refused() {
         let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
         assert!((taken - (490.0 - 48.0)).abs() < 1e-4, "{how:?}: {taken}");
     }
+}
+
+/// A pin or a block that stands out of a shaft's side, its foot partly inside a chamfer of 7 on the shaft's end,
+/// and a boss on a lower floor behind the edge: both kernels refuse them, and scx doesn't leave their undersides
+/// bare. A chamfer that ends short of the pin is built.
+#[test]
+fn a_chamfer_bares_no_underside_on_a_round_or_a_lower_face() {
+    let on_shaft = |what: solidcraft_kernel::Result<Body>| boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0)?, &what?, BoolOp::Union);
+    let parts = WorkKernel::solidcore().run(|| {
+        let lower = less(box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0)), box_solid(v(2.0, -1.0, 9.0), v(21.0, 21.0, 11.0))).unwrap();
+        [
+            (on_shaft(cylinder(v(5.0, 0.0, 13.0), Vec3::X, 1.5, 11.0)), v(-10.0, 0.0, 20.0)),
+            (on_shaft(box_solid(v(5.0, -1.5, 11.5), v(16.0, 1.5, 14.5))), v(-10.0, 0.0, 20.0)),
+            (boolean(&lower, &cylinder(v(6.0, 10.0, 8.0), Vec3::Z, 2.0, 10.0).unwrap(), BoolOp::Union), v(0.0, 10.0, 10.0)),
+        ]
+        .map(|(part, edge)| (part.unwrap().expect("one body"), edge))
+    });
+    for (i, (part, edge)) in parts.iter().enumerate() {
+        for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
+            let run = || {
+                let _how = fillet_overflow_scope(how);
+                chamfer(part, &[*edge], 7.0)
+            };
+            assert!(WorkKernel::solidcore().run(run).is_err(), "{i} {how:?}");
+            assert!(asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), run)).is_err(), "{i} {how:?}");
+        }
+    }
+    // A triangle of 3 by 3 turned about the axis.
+    let part = &parts[0].0;
+    let made = by_scx_of_solidcores(|| chamfer(part, &[parts[0].1], 3.0));
+    let taken = measure_mass(part).unwrap().volume - measure_mass(&made).unwrap().volume;
+    assert!((taken - 2.0 * PI * 4.5 * 9.0).abs() < 1e-4, "{taken}");
 }
 
 /// With edges kept, a chamfer wider than the shoulder of a stepped shaft ends at the thinner part's foot. On a

@@ -9,14 +9,15 @@
 use std::collections::BTreeSet;
 
 use scx_blend::{BlendAsk, Blended, WallFoot};
-use scx_bodyq::{Convexity, convex_mid, edge_middle, outward_normal};
+use scx_bodyq::{Convexity, convex_mid, edge_distance, edge_middle, face_uv, outward_normal_near};
 use scx_brep::op::{NotHonoured, Warning, WarningKind};
-use scx_brep::{Brep, EdgeId, EdgeShape, Entity, Face, FaceId, Origin, VertexId};
+use scx_brep::{Brep, Document, EdgeId, EdgeShape, Entity, Face, FaceId, Origin, UvSide, VertexId};
 use scx_curve::Curve;
-use scx_num::vector2d::Point2;
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Surface, same_surface};
 
+use crate::call::with_cx;
+use crate::history::ALONG;
 use crate::picks::SMOOTH;
 
 /// What the user asked of a chamfer, as far as it bears on walls.
@@ -85,37 +86,74 @@ pub(super) struct Undersides {
     pub(super) others: bool,
 }
 
-/// What `made`, a round or a chamfer of the edges of `asks` on `body`, reached under.
+/// What `made`, a round or a chamfer of the edges of `asks` on `body`, reached under. Where it cut an old face, a
+/// new one on the same surface that looks the other way is the underside of what stood there.
 pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Undersides {
     let picks = picks(asks);
-    let after = &made.done.body;
+    let (after, changes) = (&made.done.body, &made.done.changes.faces);
     let mut found = Undersides { whole_walls: false, others: false };
     let Some(region) = body.bounding_box() else { return found };
-    let out = |of: &Brep, f: Face<'_>| outward_normal(of, f.id(), Point2::new(0.0, 0.0)).ok().flatten();
     let edges = |of: &Brep, f: Face<'_>| Places(f.uses().filter_map(|u| places(of, u.edge().id())).collect());
-    let floors: Vec<Face<'_>> = body.faces().filter(|f| is_flat(f) && f.uses().any(|u| picks.contains(&u.edge().id()))).collect();
+    let beside = |f: Face<'_>| f.uses().any(|u| picks.contains(&u.edge().id()));
+    let floors = body.faces().filter(|&f| is_flat(&f) && beside(f));
     let beside_picks: BTreeSet<VertexId> = picks.iter().filter_map(|&e| body.edge(e)).flat_map(|e| e.ends()).collect();
-    let walls: Vec<_> = floors.iter().flat_map(|&f| whole_straight_walls(body, f, &picks, &beside_picks)).filter_map(|e| places(body, e)).collect();
-    let left = Places(after.edges().filter_map(|e| places(after, e.id())).collect());
-    for &floor in &floors {
-        // The faces of a body on the floor's plane that look the other way.
-        let other_way = |of: &Brep| {
-            let turned = |f: &Face<'_>| matches!((out(body, floor), out(of, *f)), (Some(a), Some(b)) if a.dot(b) < 0.0);
-            let on_it = |f: &Face<'_>| is_flat(f) && same_surface(floor.surface(), f.surface(), &region, body.resolution());
-            of.faces().filter(|f| on_it(f) && turned(f)).map(|f| edges(of, f)).collect::<Vec<Places>>()
+    let walls: Vec<_> = floors.flat_map(|f| whole_straight_walls(body, f, &picks, &beside_picks)).filter_map(|e| places(body, e)).collect();
+    // Whether a face of either body isn't in the other as it is.
+    let changed = |f: Face<'_>| after.face(f.id()).is_none() || changes.origins(f.id()).is_some() || changes.touch(f.id()).is_some();
+    for new in after.faces().filter(|&f| changed(f)) {
+        let there: Vec<Face<'_>> = body.faces().filter(|old| same_surface(old.surface(), new.surface(), &region, body.resolution())).collect();
+        let outline = edges(after, new);
+        let at = new.uses().find_map(|u| edge_middle(after, u.edge().id()));
+        // Whether an old face looks the same way as the new one. Where that can't be told it may not.
+        let alike = |old: Face<'_>| {
+            let looks = |of: &Brep, f: Face<'_>| at.and_then(|at| looks(of, f, at));
+            matches!((looks(body, old), looks(after, new)), (Some(a), Some(b)) if a.dot(b) > 0.0)
         };
-        let before = other_way(body);
-        for bare in other_way(after).iter().filter(|bare| !before.iter().any(|b| b.same(bare))) {
-            if walls.iter().any(|wall| bare.has(wall)) {
-                found.whole_walls = true;
-            } else {
-                found.others = true;
-            }
+        // A piece of an old face that looked the same way isn't bared. One that grew is, as of a boss that stands
+        // out over the floor's side.
+        let a_piece = || {
+            let before: Vec<Face<'_>> = there.iter().copied().filter(|&old| alike(old)).collect();
+            outline.0.iter().flatten().all(|&p| before.iter().any(|old| reaches(body, *old, p)))
+        };
+        // Away from the picked edges a wall that grew down to the cut can be in one plane with a face that looks
+        // the other way. So there a new face counts only where no old one looked its way.
+        let stood_on = |old: Face<'_>| changed(old) && !alike(old) && (beside(old) || !there.iter().any(|&f| alike(f)));
+        if !there.iter().any(|&old| stood_on(old)) || a_piece() {
+            continue;
         }
-        found.others |=
-            floor.uses().map(|u| u.edge().id()).any(|e| stands_as_a_cone(body, floor, e) && places(body, e).is_some_and(|p| !left.has(&p)));
+        if walls.iter().any(|wall| outline.has(wall)) {
+            found.whole_walls = true;
+        } else {
+            found.others = true;
+        }
     }
+    let left = Places(after.edges().filter_map(|e| places(after, e.id())).collect());
+    found.others |= body.faces().filter(is_flat).any(|floor| {
+        let mut feet = floor.uses().map(|u| u.edge().id()).filter(|&e| stands_as_a_cone(body, floor, e));
+        feet.any(|e| places(body, e).is_some_and(|p| !left.has(&p)))
+    });
     found
+}
+
+/// Which way out of its material face `f` looks at `p`.
+fn looks(body: &Brep, f: Face<'_>, p: Point3) -> Option<Vec3> {
+    let normal = with_cx("blend", &Document::default(), |cx| {
+        let mut budget = cx.budget();
+        Ok(outward_normal_near(body, f.id(), p, &mut budget, cx.stop).ok().flatten())
+    });
+    normal.ok().flatten()
+}
+
+/// Whether `p`, on the surface of `f`, is in the face or on an edge of it. Where that can't be told it isn't.
+fn reaches(body: &Brep, f: Face<'_>, p: Point3) -> bool {
+    let reached = with_cx("blend", &Document::default(), |cx| {
+        let mut budget = cx.budget();
+        if face_uv(body, f.id(), p, &mut budget, cx.stop).is_ok_and(|at| matches!(at.side, Some(UvSide::Inside | UvSide::Near))) {
+            return Ok(true);
+        }
+        Ok(f.uses().any(|u| edge_distance(body, u.edge().id(), p, &mut budget, cx.stop).is_ok_and(|away| away.mm() <= ALONG)))
+    });
+    reached.unwrap_or(false)
 }
 
 /// Whether a cone stands on `floor` along `e`, or may.
@@ -174,11 +212,6 @@ fn places(body: &Brep, e: EdgeId) -> Option<[Point3; 3]> {
 struct Places(Vec<[Point3; 3]>);
 
 impl Places {
-    /// Whether the edges are the same as `other`'s.
-    fn same(&self, other: &Places) -> bool {
-        self.0.len() == other.0.len() && self.0.iter().all(|p| other.has(p))
-    }
-
     /// Whether an edge runs as `p` does, either way round.
     fn has(&self, &[a, b, middle]: &[Point3; 3]) -> bool {
         self.0.iter().any(|&[c, d, m]| super::near(middle, m) && (super::near(a, c) && super::near(b, d) || super::near(a, d) && super::near(b, c)))
