@@ -1003,6 +1003,21 @@ fn representative(h: &Harness, command: &str) -> Dialog {
     if let Kind::Thread { designation, .. } = &mut d.kind {
         *designation = "M20x2.5".into();
     }
+    if let Kind::JointPlate(k) = &mut d.kind {
+        // A joint as finding them lists it for the picked face: drawing doesn't find them again.
+        k.found_for = crate::dialogs_joint_plate::face_pick(&d.inputs);
+        let face = k.found_for.clone().unwrap_or_default();
+        let members = vec!["Body1".into(), "Body2".into()];
+        k.joints.push(crate::dialogs_joint_plate::JointRow {
+            face,
+            members,
+            reach: vec![String::new(); 2],
+            on: true,
+            found: true,
+            missing: Vec::new(),
+            loaded: vec![true; 2],
+        });
+    }
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Cam(f)) = &mut d.kind {
         f.b = s.doc.assembly.joints[2].id;
     }
@@ -1355,6 +1370,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
+        "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Fixing" if command == "frame.joint_plate" => Role::ComboBox,
         "ui.start" | "ui.end" if matches!(command, "solid.rib" | "solid.web") => Role::ComboBox,
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -1447,6 +1463,25 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
 form_case!(mirror, "solid.mirror", ["Operation"]);
 form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
+form_case!(
+    joint_plate,
+    "frame.joint_plate",
+    [
+        "Edges",
+        "Reach By",
+        "Reach",
+        "Thickness",
+        "Sides",
+        "Corner Cut-back",
+        "Edge Set-back",
+        "Hole Lines",
+        "Plate hole diameter",
+        "Member hole diameter",
+        "Edge Distance",
+        "Pitch",
+        "End Clearance"
+    ]
+);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
 /// as they got them, in English.
@@ -8528,6 +8563,56 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// Thicken takes a selected face of a solid in its own box (#15322), with the arrow the wall grows
+/// along; Edit Feature adds a second face to it.
+#[test]
+fn thicken_takes_a_selected_face_of_a_solid() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let face = |h: &Harness, at: [f64; 3]| {
+        let point = Vec3::new(at[0], at[1], at[2]);
+        let state = h.app.session.world_state().unwrap();
+        let (_, index) = state.body("Block").unwrap().body.nearest_face(point).unwrap();
+        Sel::Face { body: "Block".into(), index, point }
+    };
+    let volume = |h: &Harness| {
+        h.app
+            .session
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .filter(|b| b.name != "Block" && !b.body.is_surface())
+            .map(|b| b.measure().unwrap().volume)
+            .sum::<f64>()
+    };
+    h.app.session.selection = vec![face(&h, [20.0, 10.0, 10.0])];
+    let mut d = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+    assert!(d.inputs[0].items.is_empty() && d.inputs[1].items.len() == 1, "{:?}", d.inputs);
+    let arrows = crate::canvas::normal_arrows(&h.app, &d);
+    assert!(arrows.len() == 1 && arrows[0].1.z > 0.99, "{arrows:?}");
+    if let Kind::Surface(Surf::Thicken { operation, .. }) = &mut d.kind {
+        *operation = 0;
+    }
+    for (id, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.session.execute(&id, &p).unwrap();
+    }
+    assert!((volume(&h) - 1600.0).abs() < 1e-6, "{}", volume(&h));
+
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(8);
+    let other = face(&h, [0.0, 10.0, 5.0]);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.inputs[0].items.len() == 1 && d.inputs[1].items.is_empty(), "the copied face shows as a surface: {:?}", d.inputs);
+    d.inputs[1].items = vec![other];
+    h.frames(2);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!((volume(&h) - 2080.0).abs() < 1e-6, "{}", volume(&h));
+}
+
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
 /// picked point lies on the display mesh slightly off the exact curved surface.
 #[test]
@@ -9388,4 +9473,51 @@ fn edit_ok_keeps_a_shells_open_face_after_it_moved() {
     h.frames(6);
     assert!(h.app.dialog.is_none(), "OK closes the window");
     assert!((volume(&mut h) - open_end).abs() < 1e-3, "the same face stays open: {}", volume(&mut h));
+}
+
+/// A moved component whose position is not captured: the edit window placed the saved picks by
+/// the design's saved positions, so it showed no face or could not be confirmed (OK did nothing).
+#[test]
+fn edit_ok_works_in_a_component_with_an_uncaptured_move() {
+    for active in [false, true] {
+        let mut h = Harness::new();
+        let made = |h: &mut Harness, command: &str, params: serde_json::Value| h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let features = [
+            // A face.
+            made(&mut h, "construct.plane.offset", json!({"base":{"face":[10,10,20]},"offset":5})),
+            made(&mut h, "surface.offset", json!({"body":"B","faces":[[10,10,20]],"distance":3,"body_name":"O"})),
+            // An edge.
+            made(&mut h, "solid.fillet", json!({"edges":[[20,0,20]],"radius":2})),
+            made(&mut h, "solid.shell", json!({"body":"B","faces":[[40,15,10]],"thickness":1})),
+        ];
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+        let moved = json!({"occurrence":occurrence,"translate":[100,60,30],"angle":90,"axis":[0,0,1],"capture":false});
+        h.app.run("occurrence.move", moved).unwrap();
+        if active {
+            h.app.run("component.activate", json!({"component":"C"})).unwrap();
+        }
+        let measured = |h: &mut Harness| {
+            let v = h.app.run("inspect.measure", json!({})).unwrap();
+            v["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["name"].to_string(), b["area_mm2"].as_f64().unwrap().round() as i64))
+                .collect::<Vec<_>>()
+        };
+        let before = measured(&mut h);
+        for id in features {
+            let case = format!("component active {active}, {}", h.app.session.doc.feature(id).unwrap().name);
+            h.app.edit_feature(id);
+            h.frames(6);
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(6);
+            assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+            assert_eq!(measured(&mut h), before, "{case}: nothing was changed");
+        }
+    }
 }

@@ -4397,6 +4397,12 @@ fn apply_in_order_with_size(
     new: &[String],
     keep_size_first: bool,
 ) -> Result<()> {
+    // An offset's curve that only this constraint asks to move goes with its source (#45177).
+    let mut freed = (!sk.offsets.is_empty()).then(|| rep.clone());
+    if let Some(report) = &mut freed {
+        sk.free_offsets_for(new, report)?;
+    }
+    let rep = freed.as_ref().unwrap_or(rep);
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
@@ -5467,6 +5473,9 @@ fn two_curves_or_axes(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<(usize, u
     Ok((line_or_axis_ref(sk, p.get("a"), cmd, "a")?, line_or_axis_ref(sk, p.get("b"), cmd, "b")?))
 }
 
+/// Tangent's refusal of two straight lines (#39496); the window shows it in its own language.
+pub const TANGENT_TWO_LINES: &str = "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use 2-Tangent Circle, for a rounded corner use Fillet.";
+
 fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.tangent";
     if let Some(made) = super::sketch_3d::relation_3d(s, p, cmd)? {
@@ -5478,7 +5487,12 @@ fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         return tangent_at_end(s, p, cmd);
     }
     let made = constrain(s, p, cmd, |sk| {
-        two_curves_or_axes(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Tangent { a, b })
+        let (a, b) = two_different(cmd, two_curves_or_axes(sk, p, cmd)?)?;
+        let is_line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        if is_line(a) && is_line(b) {
+            return Err(bad(cmd, TANGENT_TWO_LINES));
+        }
+        Ok(ConstraintKind::Tangent { a, b })
     })?;
     reply(cmd, TangentResult { made: TangentMade::Curves(made), param_warnings: Vec::new() })
 }
@@ -5973,9 +5987,18 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
         return Ok(reply);
     }
+    let about_origin_axis = p.get("line").is_some_and(|line| line.get("axis").is_some());
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
+        // The line an origin axis comes in as is reference geometry: it stays out of profiles, as
+        // the lines for the sketch's own axes and for Mirror's axis do (#45719).
+        if about_origin_axis
+            && let Some(line) = p.get("line").and_then(Value::as_str).and_then(|id| sk.curve_index(id))
+            && let Some(curve) = sk.curves.get_mut(line)
+        {
+            curve.construction = true;
+        }
         let center = symmetry_center(sk, p, cmd)?;
         if matches!(mode, SymmetryMode::Lines) {
             if center.is_some() {

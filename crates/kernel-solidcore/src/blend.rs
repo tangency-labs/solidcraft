@@ -375,8 +375,7 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 pub(crate) fn fillet_turning_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    let out = crate::blend_smlib::fillet_removing(body, edges, radius, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
-    unless_overlapping(body, edges, radius, out)
+    crate::blend_smlib::fillet_removing(body, edges, radius, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)))
 }
 
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
@@ -399,8 +398,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("turn", &format_args!("{turn:?}"));
     let out = or_hole_named(body, edges, ("fillet", radius), |b| {
         let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
-        let out = or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn);
-        unless_overlapping(b, edges, radius, out)
+        or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn)
     });
     op.end(&out);
     out
@@ -497,39 +495,29 @@ fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// `out`, what the blend of `edges` at `radius` gave, unless [`rounds_overlap`] proves the blend
-/// cannot be built: then a refusal as too large, whether the blend gave a body or failed some
-/// other way, so that the search for the largest radius that fits goes below it. A refusal the
-/// blend already made as too large stays. Work cancelled before or during the proof is the cancel.
-fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T>) -> Result<T> {
-    let out = match out {
-        Err(e @ KernelError::TooLarge(_)) => return Err(e),
-        out => out,
-    };
+/// A constant-radius fillet requires opposite rounds to stay separate. Check before
+/// construction: cutting both prisms can leave a positive-volume lens with two new
+/// creases even though the rounds run through each other.
+pub(crate) fn check_opposite_rounds(body: &Body, edges: &[usize], radius: f64) -> Result<()> {
     let overlap = !cancelled() && rounds_overlap(body, edges, radius);
-    let stopped = cancelled();
-    match out {
-        Err(e) if stopped && e.to_string().contains("cancelled") => Err(e),
-        // a stop here is passed on too: the proof may have been cut short
-        _ if stopped => Err(crate::watch::cancelled_error("fillet")),
-        _ if overlap => Err(too_large("the rounds are too large for the body: they would run into each other")),
-        out => out,
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
     }
+    if overlap {
+        return Err(too_large("the rounds are too large for the body: they would run into each other"));
+    }
+    Ok(())
 }
 
-/// Whether two of the edges picked at `edges` are parallel, have no face in one plane, and
+/// Whether two of the picked edges are parallel, have no face in one plane, and
 /// have rounds of `radius` that remove a common part of the body, a convex solid with flat faces
 /// ([`opposite_rounds`]). `false` for any other body, where nothing is proved. Rounds of several
 /// edges roll past the far edge of a face they are bigger than whatever the overflow asked for
 /// (only a lone round may keep it), so their shape is the one proved on.
-fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
-    if edges.len() < 2 || body.is_mesh() || body.is_surface() {
+fn rounds_overlap(body: &Body, picked: &[usize], radius: f64) -> bool {
+    if picked.len() < 2 || body.is_mesh() || body.is_surface() {
         return false;
     }
-    if !radius.is_finite() || radius <= 0.0 {
-        return false;
-    }
-    let Ok((picked, _)) = crate::blend_smlib::picked_middles(body, edges) else { return false };
     let Ok(f) = Faces::of(body) else { return false };
     let xyz = |p: Vec3| [p.x, p.y, p.z];
     let rounded: Vec<(BTreeSet<u32>, opposite_rounds::RoundedEdge)> = picked
@@ -845,6 +833,15 @@ fn corners_used_up_in_turn(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fil
     let used = edges_used_up(&rec, &picks, 2.0 * body.tolerance().clamp(1e-6, 5e-5));
     if used.is_empty() {
         return Ok(None);
+    }
+    // Rounds that run into each other may fall in different steps, where neither step sees both.
+    if let [(_, radius), rest @ ..] = picks.as_slice()
+        && rest.iter().all(|(_, r)| r.to_bits() == radius.to_bits())
+    {
+        let all: Vec<usize> = picks.iter().map(|&(e, _)| e).collect();
+        if let Err(e) = check_opposite_rounds(body, &all, *radius) {
+            return if cancelled() { Err(e) } else { Ok(None) };
+        }
     }
     let _past = (solidcraft_smlib::overflow() == solidcraft_smlib::Overflow::KeepEdges).then(|| fillet_overflow_scope(FilletOverflow::RollPast));
     // Not traced: a problem report's kernel case is the fillet that was refused, the last call of the
@@ -2653,8 +2650,11 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// walls' rims builds ([`filled_past_rim`]), with its result. The walls are carried on once, far
 /// enough for `reach`, how far the chamfer of `size` reaches, and `blend` is searched on that body:
 /// what a size adds there and what is kept of it do not depend on how far past the rims the walls go
-/// on. `None` where the chamfer is not carried on so, or no size builds. With it how many sizes were
-/// tried, whether or not one built.
+/// on. A size whose result takes away a face the chamfer does not meet ([`keeps_faces_not_met`])
+/// does not fit: it fills a hole or covers a pin beside the edges. Where the largest that builds is
+/// such a size, the sizes under it are each built whole and the largest whose result keeps those
+/// faces is the answer. `None` where the chamfer is not carried on so, or no size builds. With it
+/// how many sizes were tried, whether or not one built.
 fn largest_past_rim(
     body: &Body,
     edges: &[Vec3],
@@ -2681,7 +2681,57 @@ fn largest_past_rim(
         // Deliberate: a step that fails after the chamfer built names no size.
         Err(_) => None,
     };
-    Ok((found, tried.get()))
+    let Some((at, made)) = found else { return Ok((None, tried.get())) };
+    let met = faces_met(body, edges)?;
+    if keeps_faces_not_met(body, &met, &made) {
+        return Ok((Some((at, made)), tried.get()));
+    }
+    let lost = || KernelError::TooLarge("the chamfer takes away a face it does not meet: it fills a hole or covers a pin beside its edges".into());
+    let search = attempts::run("app.fit.filled_past_rim_keeping_faces", || {
+        largest_that_fits(size, None, |d| {
+            // `at` takes a face away, and the search above refused the size after it
+            if d >= at {
+                return Err(lost());
+            }
+            let made = filled_past_rim(body, edges, reach, |carried| blend(carried, d))?.ok_or_else(lost)?;
+            if keeps_faces_not_met(body, &met, &made) { Ok(made) } else { Err(lost()) }
+        })
+    });
+    if cancelled() {
+        return Err(search_cancelled());
+    }
+    // Deliberate: where the search itself fails, no size is named past the rims.
+    let search = search.ok();
+    let more = search.as_ref().map_or(0, |s| s.tried);
+    Ok((search.and_then(|s| s.found), tried.get() + more))
+}
+
+/// The faces a chamfer of the edges `picks` select on `body` meets: those of the edges, and those
+/// at their ends.
+fn faces_met(body: &Body, picks: &[Vec3]) -> Result<BTreeSet<usize>> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let rec = crate::native::shared_brep_record(body)?;
+    let ends: BTreeSet<u32> = picked.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    Ok(rec.edges.iter().filter(|e| e.vertices.iter().any(|v| ends.contains(v))).flat_map(crate::history::faces_of).collect())
+}
+
+/// Whether `made`, a chamfer of `body`, keeps by its history every face of `body` but those in
+/// `met`, the faces the chamfer meets ([`faces_met`]). A chamfer that takes another face away
+/// whole has filled a hole or covered a pin beside its edges. Without a history nothing says a
+/// face was taken away.
+fn keeps_faces_not_met(body: &Body, met: &BTreeSet<usize>, made: &Body) -> bool {
+    use crate::history::FaceOrigin;
+    let Some(history) = made.history() else { return true };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    (0..body.face_count()).all(|f| met.contains(&f) || kept.contains(&f))
 }
 
 /// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, and what trying
@@ -3156,7 +3206,7 @@ pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fi
     if let Some(r) = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits())) {
         body.require_brep("fillet")?;
         let out = crate::blend_smlib::fillet_removing(body, edges, *r, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
-        return unless_overlapping(body, edges, *r, or_corners_used_up(out, body, edges, radii, turn));
+        return or_corners_used_up(out, body, edges, radii, turn);
     }
     body.require_brep("fillet")?;
     let out = crate::blend_smlib::fillet_each_removing(body, edges, radii, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
@@ -7473,6 +7523,7 @@ mod tests {
             E::Argument,
             E::Empty,
             E::NotSolid,
+            E::ResultRefused(Ops::NotSolid),
             E::NoMatch { point: 0 },
             E::Ambiguous { point: 1 },
             E::NoRoom,
@@ -8455,6 +8506,48 @@ mod tests {
             let refused = refused.to_string();
             assert!(refused.ends_with(&format!("the largest that fits is {scale} times the distances given")), "{refused}");
         }
+    }
+
+    /// #45198: the 32 x 22 pocket above with a blind hole in its floor, of radius 1 and 3 deep, its
+    /// middle 19 from the chamfered wall. A chamfer of d past the rim meets the floor d from the
+    /// wall. Under 20, the hole's far rim, the hole stays open and runs on up through the chamfer;
+    /// from 20 on the chamfer covers its mouth whole and fills it, as 22, the largest without the
+    /// hole, does. So asked 22.5 the largest named is 19.99, the last of the search's steps of 0.01
+    /// under 20. It adds the triangle of 19.99 cut off 16 above the floor, less the hole's column
+    /// under the chamfer: the chamfer stands d - u over the floor u from the wall, so with u = 19 + t
+    /// and a = d - 19 the column is the integral of (a - t) 2 sqrt(1 - t^2) from -1 to a,
+    /// a (a sqrt(1 - a^2) + asin a + pi / 2) + 2/3 (1 - a^2)^(3/2). By two distances, 24 along the
+    /// floor and 30 up the wall, the largest scale is 0.833 (19.992 along the floor), not the 0.916
+    /// that reaches 21.984 of the floor's 22.
+    #[test]
+    fn the_largest_chamfer_past_a_pocket_s_rim_keeps_a_hole_in_its_floor() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = crate::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(36.0, 26.0, 21.0)).unwrap();
+        let hole = crate::cylinder(Vec3::new(20.0, 23.0, 1.0), Vec3::Z, 1.0, 4.0).unwrap();
+        let body = crate::boolean(&block, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let body = crate::boolean(&body, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let edge = [Vec3::new(20.0, 4.0, 4.0)];
+        let before = crate::measure(&body).unwrap().volume;
+        assert!((before - (40.0 * 30.0 * 20.0 - 32.0 * 22.0 * 16.0 - 3.0 * PI)).abs() < 1e-6, "{before}");
+        assert!(matches!(chamfer_carrying_face(&body, &edge, 22.5), Err(KernelError::TooLarge(_))));
+        let added = |size: f64| {
+            let a = size - 19.0;
+            let column = a * (a * (1.0 - a * a).sqrt() + a.det_asin() + PI / 2.0) + 2.0 / 3.0 * (1.0 - a * a) * (1.0 - a * a).sqrt();
+            32.0 * (size * size - (size - 16.0) * (size - 16.0)) / 2.0 - column
+        };
+        for hint in [None, Some(16.0)] {
+            let (size, made) = chamfer_max_why(&body, &edge, 22.5, hint).unwrap().found.unwrap();
+            assert!((size - 19.99).abs() < 1e-9, "{hint:?}: {size}");
+            crate::validation::check_kept(&made).unwrap();
+            let got = crate::measure(&made).unwrap().volume - before;
+            assert!((got - added(size)).abs() < 1e-6, "{hint:?}: added {got}, not {}", added(size));
+        }
+        let made = chamfer_carrying_face(&body, &edge, 19.99).unwrap();
+        let got = crate::measure(&made).unwrap().volume - before;
+        assert!((got - added(19.99)).abs() < 1e-6, "added {got}, not {}", added(19.99));
+        let first = FirstFace { along: Some(Vec3::Z), flip: false, sewn_from: None };
+        let refused = chamfer_sides_carrying_face(&body, &edge, 24.0, ChamferSide::Distance(30.0), first).unwrap_err().to_string();
+        assert!(refused.ends_with("the largest that fits is 0.833 times the distances given"), "{refused}");
     }
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
@@ -10638,6 +10731,91 @@ mod tests {
         };
         assert_eq!(found(3.0), [(upright, 1, false)]);
         assert!(found(2.999).is_empty() && found(3.001).is_empty());
+    }
+
+    /// Two meeting edges of a block, one radius the other edge's length and the second a hair off the
+    /// first edge's (#45862): cut together, with the right volume. Both rounds roll on the
+    /// face the two edges bound, so at the depth `t` under it a round of radius `r` has taken
+    /// `r - √(r² - (r - t)²)` off its side, and the volume is the integral of what is left of both sides.
+    #[test]
+    fn a_corner_edge_whose_own_round_leaves_a_hair_is_cut_with_the_one_beside_it() {
+        let taken = |r: f64, t: f64| if t < r { r - (r * r - (r - t) * (r - t)).max(0.0).sqrt() } else { 0.0 };
+        // over the angle of the longer round, where the integrand is smooth, in pieces that end with a round
+        let kept = |[a, b, h]: [f64; 3], [along_a, along_b]: [f64; 2]| -> f64 {
+            let mut cuts = [0.0, along_a.min(h), along_b.min(h), h];
+            cuts.sort_by(f64::total_cmp);
+            let steps = 20_000;
+            cuts.windows(2)
+                .map(|cut| {
+                    let half = (cut[1] - cut[0]) / 2.0;
+                    let at = |i: i32| {
+                        let turn = PI * (f64::from(i) + 0.5) / f64::from(steps);
+                        let t = cut[0] + half * (1.0 - turn.det_cos());
+                        (a - taken(along_b, t)).max(0.0) * (b - taken(along_a, t)).max(0.0) * half * turn.det_sin()
+                    };
+                    (0..steps).map(at).sum::<f64>() * PI / f64::from(steps)
+                })
+                .sum()
+        };
+        let mut cases = Vec::new();
+        for [a, b, h] in [[2.0, 2.5, 4.0], [7.0, 8.0, 10.0], [40.0, 25.0, 60.0], [400.0, 300.0, 500.0]] {
+            for off in [1e-4, 1e-3, 3e-3, 0.01, 0.02, 0.03, 0.07, 1e-5, 1e-6, -1e-4, -1e-3, -0.01] {
+                cases.extend([[b - off, a], [b, a - off]].map(|radii| ([a, b, h], radii)));
+            }
+        }
+        // each as long as the other edge, to the last digits
+        cases.extend([
+            ([7.0, 7.0, 8.82], [7.000_000_01, 7.0]),
+            ([60.0, 60.0, 75.6], [60.0, 59.999_999_9]),
+            ([230.4, 230.4, 290.3], [230.400_01, 230.400_01]),
+        ]);
+        let mut wrong = Vec::new();
+        for ([a, b, h], radii) in cases {
+            let body = crate::box_solid(Vec3::ZERO, Vec3::new(a, b, h)).unwrap();
+            let picks = [Vec3::new(a / 2.0, 0.0, 0.0), Vec3::new(0.0, b / 2.0, 0.0)];
+            let want = kept([a, b, h], radii);
+            for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+                match crate::rigor::with_rigor(rigor, || fillet_each_removing(&body, &picks, &radii, FilletTurn::Mitre)) {
+                    Ok((made, _)) => {
+                        let volume = crate::measure(&made).unwrap().volume;
+                        if (volume - want).abs() > 1e-4 * a * b * h {
+                            wrong.push(format!("{a} x {b} x {h} at {radii:?}, {rigor:?}: {volume}, not {want}"));
+                        }
+                    }
+                    Err(e) => wrong.push(format!("{a} x {b} x {h} at {radii:?}, {rigor:?}: {e}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A plate's corner whose upright edge is rounded at a hair less than its shorter top edge is long:
+    /// the smooth corner of [`a_plates_corner_with_a_radius_per_edge_takes_top_rounds_as_deep_as_the_plate`]
+    /// where 0.000085 mm or more is left of that top edge. Where less is, no smooth corner is built
+    /// yet and the fillet is refused, not built with a crease round the upright's arc. The smooth
+    /// corner's volume is the same formula with the upright's radius put in.
+    #[test]
+    fn a_plates_corner_keeps_its_smooth_round_down_to_a_hair_of_its_top_edge() {
+        let (length, width, h) = (26.0, 18.0, 2.0);
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(length, width, h)).unwrap();
+        let picks = [Vec3::new(length, width, h / 2.0), Vec3::new(length / 2.0, width, h), Vec3::new(length, width / 2.0, h)];
+        let volume = |big: f64| {
+            let (made, gone) = fillet_each_removing(&body, &picks, &[big, h, h], FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty() && made.validity().is_empty(), "{big}: {gone:?} {:?}", made.validity());
+            crate::measure(&made).unwrap().volume
+        };
+        for off in [9e-5, 1e-4, 1e-3, 0.01, 0.1] {
+            let big = width - off;
+            let turned = PI / 2.0 * (h * h * (big - h / 2.0) - PI * h * h / 4.0 * (big - h) - h * h * h / 3.0);
+            let taken = (1.0 - PI / 4.0) * (big * big * h + h * h * (length + width - 2.0 * big)) + turned;
+            let (got, want) = (volume(big), length * width * h - taken);
+            assert!((got - want).abs() < 1e-5 * length * width * h, "{off} left: {got}, not {want}");
+        }
+        for off in [0.0, 1e-6, 1e-5] {
+            let made = fillet_each_removing(&body, &picks, &[width - off, h, h], FilletTurn::Mitre);
+            let built = made.map(|(made, _)| crate::measure(&made).unwrap().volume);
+            assert!(built.is_err(), "{off} left: {built:?}");
+        }
     }
 
     /// Two meeting edges of a block, one radius the other edge's length and the second a hair off the
