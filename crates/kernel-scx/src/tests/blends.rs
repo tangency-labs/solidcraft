@@ -1,7 +1,7 @@
 //! Rounds and chamfers of bodies scx holds, and the two questions the app asks of an edge before one.
 
 use solidcraft_kernel_api::history::FaceProv;
-use solidcraft_kernel_api::{BlendChoices, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldCurveKind};
+use solidcraft_kernel_api::{BlendChoices, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldCurveKind, Place};
 
 use super::*;
 
@@ -115,6 +115,25 @@ fn in_a_hollow_the_first_distance_needs_a_face_that_leans_more() {
     let e = sides(&*body, v(4.0, 7.0, 18.0), FirstFace::default()).unwrap_err();
     assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{e:?}");
     sides(&*body, v(4.0, 12.0, 28.0), FirstFace::default()).unwrap();
+}
+
+/// A chamfer whose plane touches an enclosed hollow along its edge, and nothing more, is refused with the
+/// place: scx keeps that edge as a line in the chamfer's face, which solidcore can't read. One a little
+/// smaller leaves the hollow alone, and one a little larger opens it.
+#[test]
+fn a_chamfer_that_only_touches_a_hollow_is_refused() {
+    let inner = Primitive::Box { a: v(4.0, 7.0, 8.0), b: v(8.0, 17.0, 28.0) };
+    let body = combined(BOX, inner, BoolOp::Cut).unwrap().unwrap();
+    let cut = |distance| ScxKernel.chamfer(&*body, &[UPRIGHT], distance, &BlendChoices::default()).expect("scx takes it");
+    let BackendError::Located { error, at } = cut(8.0).unwrap_err() else { panic!("no place") };
+    assert!(matches!(&*error, BackendError::Failed(why) if why.contains("only touches")), "{error:?}");
+    assert!(
+        matches!(at[..], [Place { point: Some(p), edge: None, .. }] if [p.x - 8.0, p.y - 17.0, p.z - 18.0].iter().all(|d| d.abs() < 1e-6)),
+        "{at:?}"
+    );
+    for (distance, regions) in [(7.9, 3), (8.1, 2)] {
+        assert_eq!(cut(distance).unwrap().topology().unwrap().unwrap().regions.len(), regions, "{distance}");
+    }
 }
 
 /// A round of half the rod's radius touches the rod's axis. The neutral model has no form for that

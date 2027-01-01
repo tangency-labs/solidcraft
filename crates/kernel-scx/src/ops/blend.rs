@@ -24,7 +24,7 @@ use scx_surface::same_surface;
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 use solidcraft_kernel_api::{
-    BackendError, BlendChoices, ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldBody as _, Note, Vec3,
+    BackendError, BlendChoices, ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldBody as _, Note, Place, Vec3,
 };
 
 use crate::body::ScxBody;
@@ -299,6 +299,12 @@ impl Made {
             Some(FaceProv { origins, change: Change::Modified })
         };
         let made = ScxBody::from_operands(done.body, &done.changes, &[body], own)?;
+        if let Some(at) = touches(made.brep()) {
+            let error = BackendError::Failed(format!(
+                "the {name} only touches another part of the body along a line, which SolidCraft can't read from scx yet: try a slightly larger or smaller size"
+            ));
+            return Err(BackendError::Located { error: Box::new(error), at: vec![Place { edge: None, ..warned::edge(&made, at) }] });
+        }
         // A surface that can't be handed on would leave a body that nothing can show or measure.
         if let Some(Err(e)) = made.to_neutral() {
             return Err(e);
@@ -337,6 +343,16 @@ fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Resul
         }
     }
     Ok(was)
+}
+
+/// An edge that lies in a face and bounds nothing of it, if `body` has one: a loop that runs there and
+/// back. scx holds so a hollow that the blend's face touches along an edge.
+fn touches(body: &Brep) -> Option<EdgeId> {
+    body.edges().map(|e| (e.id(), e.fins().map(|fin| fin.face).collect::<Vec<_>>())).find_map(|(edge, faces)| {
+        let twice = |f: FaceId| faces.iter().filter(|&&other| other == f).count() > 1;
+        // A seam of a closed face is twice in its face too, but with no other face at it.
+        (faces.len() > 2 && faces.iter().any(|&f| twice(f))).then_some(edge)
+    })
 }
 
 /// Each of `edges` once, in the order first named.
