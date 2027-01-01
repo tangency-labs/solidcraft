@@ -19,6 +19,8 @@
 //! - [`preview`]: a bounded coarse mesh of a decoded body;
 //! - [`eval`]: the plan evaluator's basis, partials and parameters, for clients that evaluate a
 //!   plan's forms themselves.
+//! - [`stretched_flat`]: a face that curves both ways laid flat with the least stretch, solved on its
+//!   triangles;
 //! - [`ray`]: bounded ray proofs against a record's faces, which face a ray meets first,
 //!   certified (picking on the drawn faces);
 //! - [`weld_symbol`]: a welding symbol's contour mark and V groove depth, the kernel's
@@ -37,6 +39,7 @@ mod feature_simplify_tests;
 mod fixtures;
 // The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
 use cad_geom::hash;
+mod flat;
 mod iso;
 mod mesh;
 // SolidCraft's mesher, moved here (RFC 0003, item 1.1) and kept in SolidCraft's formatting so it
@@ -59,6 +62,7 @@ mod tolerance;
 mod vec;
 
 pub use curve::{curve_points, edge_curve_points};
+pub use flat::{FlatCurve, FlatPlace, FlatRefused, StretchedFlat, stretched_flat};
 pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
 pub use mesh::Mesh;
