@@ -29,9 +29,12 @@ features (named after the first, answering to the other; when an edit parts the 
 the sketch stays on the first's, and says so where it was placed on the other's), the pieces a later feature split
 a face into (all pieces of one name on one oriented plane are that face), the face Split Body
 cuts with a plane (`F4:section` on each part: a construction plane, a sketch line or a plane given
-outright, so a sketch on it follows the plane when a parameter moves it), and the faces of a
+outright, so a sketch on it follows the plane when a parameter moves it), the faces of a
 thickened surface: the face that was kept, the offset (`F3:inner(F2:side:l1)`) and the walls on
-the surface's edges (`F3:blend(…)`). A sketch on any of those follows the thickness. A lineage face's
+the surface's edges (`F3:blend(…)`), the flat wall a Shell raises on an edge of its opening where
+a round runs out into the opened face (`F4:blend(…)` after that edge), and the flat face over a
+hole that reaches in under a wall beside it (`F5:roof`, or `F5:far_roof` over the seat on the side
+it comes out of). A sketch on any of those follows the thickness or the hole. A lineage face's
 plane is its current exact plane, measured in a frame that depends on the plane alone: its
 origin where the definition origin projects onto it, its x axis the first of the definition's
 X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The definition frame is where a

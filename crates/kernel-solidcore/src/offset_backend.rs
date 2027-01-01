@@ -22,7 +22,7 @@ use solidcraft_smlib::history::Order;
 use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
 use crate::body::Body;
-use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
+use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, History};
 use crate::native::{body_from_smlib_ordered, smlib_operand_ordered};
 use crate::{KernelError, Result, record};
 
@@ -623,7 +623,7 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
                     }
                     // Two round bars whose open ends part inside the wall (#41434).
                     if let Some((made, history)) = crate::bar_ends::shell(b, &open_faces, thickness)? {
-                        let history = with_offsets(&made, b, history, thickness);
+                        let history = with_shell_walls(&made, b, history, thickness);
                         return Ok((made.with_checked_history(history, &record::counts(&[b])), solidcraft_kernel_api::ShellNotes::default()));
                     }
                     gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
@@ -639,7 +639,7 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
             return Err(crate::failure::remember(plain_check_refusal(error, thickness), code));
         }
     };
-    let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
+    let h = h.and_then(|h| with_shell_walls(&r, b, h, thickness));
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     let sharp_inside = notes.sharp_inside.into_iter().map(|c| solidcraft_kernel_api::SharpInside {
         face: c.at.and_then(|p| b.nearest_face(point(p))).map(|(_, face)| face),
@@ -692,7 +692,7 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(
         finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
     })
     .0?;
-    let faces = h.and_then(|h| with_offsets(&r, b, h, thickness)).map(|h| {
+    let faces = h.and_then(|h| with_shell_walls(&r, b, h, thickness)).map(|h| {
         h.faces
             .into_iter()
             .map(|mut f| {
@@ -1651,12 +1651,47 @@ pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance
     Some(h)
 }
 
+/// `h`, the history of a shell of `b` by `thickness`, with its walls told. Each is the offset of the
+/// face it lines ([`with_offsets`]), but for the wall across the end of a round that runs out
+/// smoothly into the opened face: the two meet at no angle there, so the round's own inside never
+/// reaches the opening (#3438). That wall stands on the edge between them, which it shares with
+/// the round's outside; its ends carry the tags of the edges beside that one.
+fn with_shell_walls(result: &Body, b: &Body, h: History, thickness: f64) -> Option<History> {
+    let mut h = with_offsets(result, b, h, thickness)?;
+    let stayed = |f: &usize| matches!(h.faces.get(*f).map(|f| &f.origins[..]), Some([FaceOrigin::Face { .. }]));
+    let on = tagged_edges(&h, |e| e.faces.iter().any(stayed));
+    let mut walls = BTreeSet::new();
+    for (i, (f, edges)) in h.faces.iter_mut().zip(&on).enumerate() {
+        if let (true, 1, Some(&edge)) = (f.origins.is_empty(), edges.len(), edges.first()) {
+            *f = record::generated(vec![FaceOrigin::Edge { operand: 0, edge }]);
+            walls.insert(i);
+        }
+    }
+    let faces = &h.faces;
+    for e in h.edges.iter_mut().filter(|e| e.origins.is_empty() && e.faces.iter().any(|f| walls.contains(f))) {
+        e.origins = record::meeting(&e.faces, faces);
+    }
+    Some(h)
+}
+
 /// `h` with each face new to the operation that stands on exactly one input edge (its edges
 /// tagged with that edge, a thickened sheet's wall) recorded as made in place of that edge; with
 /// `every_wall`, one that stands on several too, in place of each ([`thicken_walls`]).
 fn with_edge_walls(mut h: History, every_wall: bool) -> History {
-    let mut along: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); h.faces.len()];
-    for e in &h.edges {
+    let along = tagged_edges(&h, |_| true);
+    for (f, edges) in h.faces.iter_mut().zip(&along) {
+        if f.origins.is_empty() && (edges.len() == 1 || (every_wall && !edges.is_empty())) {
+            *f = record::generated(edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect());
+        }
+    }
+    h
+}
+
+/// For each result face of `h`, the input edges that its edges are tagged with, of those edges
+/// that `counts` takes.
+fn tagged_edges(h: &History, counts: impl Fn(&EdgeProv) -> bool) -> Vec<BTreeSet<usize>> {
+    let mut along = vec![BTreeSet::new(); h.faces.len()];
+    for e in h.edges.iter().filter(|e| counts(e)) {
         for o in &e.origins {
             if let EdgeOrigin::Edge { operand: 0, edge } = o {
                 for f in &e.faces {
@@ -1667,12 +1702,7 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
             }
         }
     }
-    for (f, edges) in h.faces.iter_mut().zip(&along) {
-        if f.origins.is_empty() && (edges.len() == 1 || (every_wall && !edges.is_empty())) {
-            *f = record::generated(edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect());
-        }
-    }
-    h
+    along
 }
 
 #[cfg(test)]

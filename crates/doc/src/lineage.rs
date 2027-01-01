@@ -64,6 +64,28 @@ pub(crate) enum Operand {
     Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, names: Option<Arc<Vec<Option<FaceName>>>>, unnamed_before: Vec<usize> },
 }
 
+/// The role of the flat face a hole has over it where it reaches in under material that stands on
+/// the face it is drilled in, as a wall beside it does: its tool stops there (`leave_out_above` in
+/// `eval.rs`, #3438).
+pub(crate) const ROOF: &str = "roof";
+
+/// The same past the face a hole comes out of, where its far-side seat stops.
+pub(crate) const FAR_ROOF: &str = "far_roof";
+
+impl Operand {
+    /// Whether face `face` is one of a body the feature built that has no role.
+    pub(crate) fn is_without_role(&self, face: usize) -> bool {
+        matches!(self, Operand::Made(roles) if roles.get(face).is_none_or(Vec::is_empty))
+    }
+
+    /// Whether face `face` is where a hole's tool stops in under material ([`ROOF`], [`FAR_ROOF`]).
+    pub(crate) fn is_roof(&self, face: usize) -> bool {
+        let (Operand::Made(roles) | Operand::CopiedTool { roles, .. }) = self else { return false };
+        let role = roles.get(face).and_then(|names| names.first());
+        role.is_some_and(|role| [ROOF, FAR_ROOF].contains(&crate::eval::past_point_role(role)))
+    }
+}
+
 /// A face's name and what else it answers to, carried as given (see [`Operand::Halves`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceName {

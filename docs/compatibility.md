@@ -265,6 +265,15 @@ swapped opens as it was saved. Test:
 `numbered_pieces_keep_their_numbers_when_a_dimension_changes`
 (`crates/engine/tests/unit/naming_history_tests.rs`).
 
+Faces a shell and a hole left without a name (#3438): up to 0.79 the flat wall a Shell raises on an
+edge of its opening beside a round, and the flat face over a hole that reaches in under a wall
+beside it, were named after the face they lay on or by their number (`F4:face:3`). They now have
+names of their own, `F4:blend(…)` and `F5:roof` or `F5:far_roof`. Each face still answers to the
+name it had, and so does a face beside them that was told apart from its like by the old name, so a
+saved reference finds its face. Test:
+`the_wall_at_a_rounds_end_and_the_face_over_a_hole_answer_to_the_names_older_designs_hold`
+(`crates/engine/src/cmd/sketch_face_tests.rs`).
+
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the
 same two faces (`F2:side:c1|F2:side:l1~2`), 0.30.1 wrote an edge of that round in the older form,
 with the round's edge number at the end (`F2:top|F3:blend:F2:side:c1|F2:side:l1~2`). That form

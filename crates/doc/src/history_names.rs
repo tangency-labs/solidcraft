@@ -230,13 +230,78 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
-    if named.iter().all(Option::is_some) {
-        return Some(finish(b, o, lineage, &operands, named.into_iter().flatten().collect()));
+    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let exact: Option<Vec<Named>> = named.iter().cloned().collect();
+    let names = match exact {
+        Some(named) => finish(b, o, lineage, &operands, named),
+        None if past_limit(o) => return None,
+        None => with_guesses(b, o, lineage, &operands, &named),
+    };
+    let guessed = guessed_before(lineage, &o.feature);
+    // (past the limit builds before named every face by its number, which each still answers to)
+    if guessed.is_empty() || past_limit(o) {
+        return Some(names);
     }
-    if past_limit(o) {
-        return None;
+    for (_, slot) in named.iter_mut().enumerate().filter(|(face, _)| guessed.contains(face)) {
+        *slot = None;
     }
+    let then = with_guesses(b, o, lineage, &operands, &named);
+    Some(keep_guessed_names(names, &then, &guessed))
+}
+
+/// The faces of `lineage`'s body, made by feature `f`, that builds before #3438 named from geometry,
+/// where their history now names them: a wall a shell raised on an edge of its opening, and the face
+/// a hole has over it where it reaches in under material ([`Operand::is_roof`]).
+pub(crate) fn guessed_before(lineage: &Lineage, f: &crate::Feature) -> BTreeSet<usize> {
+    let shell = matches!(f.kind, crate::FeatureKind::Shell { .. });
+    let guessed = |face: &FaceProv| {
+        let (mut roof, mut named) = (false, false);
+        for origin in &face.origins {
+            match *origin {
+                FaceOrigin::Edge { .. } if shell => return true,
+                FaceOrigin::Face { operand, face } => match lineage.operands.get(operand).map(AsRef::as_ref) {
+                    // A copy of a tool named no face with one of these in it.
+                    Some(op @ Operand::CopiedTool { .. }) if op.is_roof(face) => return true,
+                    Some(op) if op.is_roof(face) => roof = true,
+                    Some(op) if op.is_without_role(face) => {}
+                    _ => named = true,
+                },
+                _ => named = true,
+            }
+        }
+        roof && !named
+    };
+    lineage.history.faces.iter().enumerate().filter(|(_, face)| guessed(face)).map(|(face, _)| face).collect()
+}
+
+/// `names` with the names builds before gave the faces (`then`), where they named the faces `guessed`
+/// from geometry ([`guessed_before`]) and so told others apart otherwise: each face that had another
+/// name still answers to it, as in [`keep_earlier_names`]. A face that has a former name already
+/// keeps that one: the name without, or with, the faces around it finds it all the same.
+fn keep_guessed_names(mut names: Names, then: &Names, guessed: &BTreeSet<usize>) -> Names {
+    let taken: BTreeSet<String> = names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).cloned().collect();
+    for (face, ((now, info), then_name)) in names.faces.iter().zip(names.info.iter_mut()).zip(then.faces.iter()).enumerate() {
+        if guessed.contains(&face) {
+            // (what its edge was called before is in no name this face ever had)
+            (info.former, info.edge_former) = (None, None);
+            info.lent = then.info.get(face).and_then(|i| i.lent.clone()).filter(|lent| !taken.contains(lent));
+        }
+        if now == then_name {
+            continue;
+        }
+        if taken.contains(then_name) {
+            info.edge_former.get_or_insert_with(|| then_name.clone());
+        } else {
+            info.former.get_or_insert_with(|| then_name.clone());
+        }
+    }
+    names
+}
+
+/// The names of the faces of `b` where its history leaves some of them without one (`named`, by
+/// face): those are named from geometry ([`derive`]).
+fn with_guesses(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames], named: &[Option<Named>]) -> Names {
+    let (h, fid) = (&lineage.history, o.feature.id);
     // A face its history does not name is named after the faces it lies on of the bodies the
     // feature made it from, never after another body that stands in the same place: a body built
     // the same way as another there took that body's names, and lost its references when that
@@ -247,15 +312,15 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let mut own = lineage.bodies_before(&b.name);
     own.extend(o.tools_without_history());
     let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own);
-    let names = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
+    let names = finish(b, o, lineage, operands, from_geometry(h, operands, named, geometric, fid));
     if !others {
-        return Some(names);
+        return names;
     }
     // Builds before named it after any body it lay on: it still answers to the name it had then
     // (`FaceInfo::lent`), so a reference a design saved then holds finds it while that body is there.
     let geometric = crate::naming::geometric_names(b, o, named.len());
-    let then = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
-    Some(keep_names_of_other_bodies(names, &then.faces))
+    let then = finish(b, o, lineage, operands, from_geometry(h, operands, named, geometric, fid));
+    keep_names_of_other_bodies(names, &then.faces)
 }
 
 /// The names `named` gives the faces of a body whose history is `h` (over `operands`), made by
@@ -601,7 +666,11 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     }
     let h = &lineage.history;
     // Former names taken from geometry need the mesh.
-    if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() || !unnamed_before(lineage).is_empty() {
+    if h.faces.len() != b.body.face_count()
+        || h.edges.len() != b.body.edge_count()
+        || !unnamed_before(lineage).is_empty()
+        || !guessed_before(lineage, &o.feature).is_empty()
+    {
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
@@ -962,7 +1031,7 @@ fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], place: Option<ByP
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
-            FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
+            FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face) || op.operand.is_roof(face)),
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
@@ -1075,7 +1144,7 @@ impl<'a> OperandNames<'a> {
     /// thread's narrowing sleeve): it has no name to give, and says nothing about the face it
     /// merged into.
     fn is_unnamed_tool_face(&self, face: usize) -> bool {
-        matches!(self.operand, Operand::Made(roles) if roles.get(face).is_none_or(Vec::is_empty))
+        self.operand.is_without_role(face)
     }
 
     /// The name of face `face`.
@@ -1471,10 +1540,15 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
     let mut origins: Vec<FaceOrigin> = face.origins.clone();
     origins.sort_unstable();
     let mut names: Vec<Named> = Vec::with_capacity(origins.len());
+    let mut roofs: Vec<Named> = Vec::new();
     for origin in origins.iter().copied() {
+        let mut kept = &mut names;
         let named = match origin {
             FaceOrigin::Face { operand, face } => {
                 let op = operands.get(operand)?;
+                if op.operand.is_roof(face) {
+                    kept = &mut roofs;
+                }
                 match op.face(face, fid) {
                     Some(named) => named,
                     // A face of an unnamed tool merged into a named face (a narrowing sleeve's end
@@ -1504,10 +1578,13 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
             // these, and those come in as `Made` operands.
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => return None,
         };
-        if !names.iter().any(|n| n.name == named.name) {
-            names.push(named);
+        if !kept.iter().any(|n| n.name == named.name) {
+            kept.push(named);
         }
     }
+    // The face over a hole names only what nothing else does: part of another face, it changes
+    // nothing about what that one is.
+    let names = if names.is_empty() { roofs } else { names };
     merged(names, fid).map(|n| Named { origins: Some(origins), ..n })
 }
 
