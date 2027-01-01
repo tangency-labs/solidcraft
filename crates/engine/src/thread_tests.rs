@@ -8035,33 +8035,43 @@ fn a_carried_flanks_corner_slides_past_the_end_of_its_piece() {
     }
 }
 
-/// A flank that Offset Face has moved, carried 3/8 of the pitch past the rod's end, is refused with little
-/// work and the rod left as it was. The end's plane meets the flank's surface, continued, 137 m away there,
-/// and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes 3,000 to 5,000
-/// checks and a few seconds; at 10,000 it is stopped. Cancelled at the 1,000th, in the middle of that work, it
-/// ends there: it is not tried in another way, and the rod is left as it was then too.
+/// A flank that Offset Face has moved, carried 3/8 of the pitch and so past where the flat beside it closes, is
+/// refused with little work and the rod left as it was. The end's plane meets the flank's surface, continued,
+/// 137 m away there, and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes
+/// fewer than 1,000 checks. A carry of 0.15 mm is built, and cancelled in the middle of its work it ends there:
+/// it is not tried in another way, and the rod is left as it was then too. As the application does, without
+/// "Certify geometry".
+///
+/// By hand, as in [`move_face_carries_an_offset_flank_until_the_flat_beside_it_closes`]: the offset rod holds
+/// 4369.455 157 mm3, and a millimetre along the axis is worth 518.073 203.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_flank_carried_past_the_rods_end_is_refused_with_little_work() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 16.339, "body_name": "Rod"}));
-    run(&mut s, "solid.thread", json!({"face": [10, 0, 8.1695], "designation": "M20x2.5", "modeled": true}));
-    let face = {
-        let state = s.model.state();
-        let rod = state.body("Rod").unwrap();
-        let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
-        solidcraft_doc::naming::face_names(rod)[i].clone()
-    };
-    run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0422}));
-    let before = exact_volume(&s, "Rod");
-    let carry = json!({"body": "Rod", "face": face, "translate": [0, 0, 0.9375]});
-    let (cancelled, stopped) = solidcraft_kernel::within_polls(1_000, || s.execute("solid.transform_face", &carry));
-    assert!(stopped && cancelled.is_err(), "{cancelled:?}");
-    assert_eq!(exact_volume(&s, "Rod"), before);
-    let (carried, stopped) = solidcraft_kernel::within_polls(10_000, || s.execute("solid.transform_face", &carry));
-    assert!(!stopped, "far more work than a refusal takes");
-    assert!(carried.is_err(), "{carried:?}");
-    assert_eq!(exact_volume(&s, "Rod"), before);
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 16.339, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [10, 0, 8.1695], "designation": "M20x2.5", "modeled": true}));
+        let face = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0422}));
+        let before = exact_volume(&s, "Rod");
+        assert!((before - 4_369.455_157).abs() < 1e-7 * before, "{before}");
+        let carry = |rise: f64| json!({"body": "Rod", "face": face, "translate": [0, 0, rise]});
+        let (carried, stopped) = solidcraft_kernel::within_polls(1_000, || s.execute("solid.transform_face", &carry(0.9375)));
+        assert!(!stopped, "far more work than a refusal takes");
+        assert!(carried.is_err(), "{carried:?}");
+        assert_eq!(exact_volume(&s, "Rod"), before);
+        let (cancelled, stopped) = solidcraft_kernel::within_polls(500, || s.execute("solid.transform_face", &carry(0.15)));
+        assert!(stopped && cancelled.is_err(), "{cancelled:?}");
+        assert_eq!(exact_volume(&s, "Rod"), before);
+        run(&mut s, "solid.transform_face", carry(0.15));
+        let got = exact_volume(&s, "Rod");
+        assert!((got - 4_447.166_138).abs() < 1e-7 * got, "{got}");
+    });
 }
 
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
