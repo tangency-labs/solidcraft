@@ -2870,10 +2870,10 @@ pub fn patch_edges_across(
     refused("patch edges across")
 }
 
-/// The bodies (indices into `bodies`) the loop picked at `at` closes along, where those nearest the
-/// picks close none: `None`, in the stub build.
-pub fn closing_patch_parts(_bodies: &[&Body], _at: &[Vec3]) -> Option<Vec<usize>> {
-    None
+/// The bodies (indices into `bodies`) a patch on the loop picked at `at` is filled on: none, in the
+/// stub build.
+pub fn patched_bodies(_bodies: &[&Body], _at: &[Vec3]) -> Vec<usize> {
+    Vec::new()
 }
 
 /// A patch on each closed loop of the edges at `at`, as `spec` asks, with what each fill achieved.

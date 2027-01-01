@@ -33,7 +33,8 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
-pub use closing::closing_patch_parts;
+use closing::closing_patch_parts;
+pub use closing::patched_bodies;
 use solidcore_nurbs::fill_mirror::{corner_clash, square_to};
 use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, opens_inward};
@@ -189,8 +190,8 @@ pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>
 /// `patch` fills one loop as [`patch_edges_across`] does and `sew` sews surfaces together: the
 /// caller's own, so that the kernel that holds the bodies makes each step.
 ///
-/// Where that is refused and edges of several bodies lie together at a pick, the loop is filled on
-/// the bodies it closes along ([`closing_patch_parts`]), whichever come first in `bodies`
+/// Where that is refused and the loop closes along others of `bodies`, as it can where a surface
+/// stands on the edge of another, it is filled on those ([`patched_bodies`]), whichever come first
 /// (#46229). What is filled on the nearest ones stays so.
 ///
 /// # Errors
