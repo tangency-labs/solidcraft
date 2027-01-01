@@ -207,11 +207,11 @@ fn a_parts_list_never_prints_a_small_part_as_weighing_nothing() {
 fn a_parts_list_prints_a_quantity_without_rounding_noise() {
     for (expression, printed, number) in [("0.1 + 0.2", "0.3", 0.1 + 0.2), ("0.1 + 0.7", "0.8", 0.1 + 0.7), ("0.0000025", "0.0000025", 0.0000025)] {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 8}));
-        run(&mut s, "component.create", json!({"name": "Clips", "virtual": true, "bom_quantity": expression}));
-        let bom = run(&mut s, "assembly.bom", json!({}));
+        s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8})).unwrap();
+        s.execute("component.create", &json!({"name": "Clips", "virtual": true, "bom_quantity": expression})).unwrap();
+        let bom = s.execute("assembly.bom", &json!({})).unwrap();
         assert!(bom["rows"].as_array().unwrap().iter().any(|row| row["quantity"] == json!(number)), "{bom}");
-        run(&mut s, "drawing.create", json!({}));
+        s.execute("drawing.create", &json!({})).unwrap();
         let sheet = sheet_of(&s);
         let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
         let d = s.drawing("test").unwrap().clone();
