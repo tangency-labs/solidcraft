@@ -2760,9 +2760,8 @@ fn drawn_plan(
     opaque: bool,
 ) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     let shaded = body_style(app, b.definition_name()) != 2;
-    // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh; a bead that
-    // is a body now is drawn from its mesh while it has its process's texture)
-    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !is_bead(app, &b.name) && bead_look(app, &b.name).is_none())
+    // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh, and so is a body made from one)
+    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !shown_as_skin(app, &b.name) && bead_look(app, &b.name).is_none())
         .then(|| match refined(app, b) {
             Some((plan, _)) => Some(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>),
             None if repeated_copy(app, b) => None,
@@ -2907,10 +2906,10 @@ fn is_bead(app: &SolveApp, name: &str) -> bool {
     crate::dialogs_weld::is_preview(app, name) || app.session.weld_of_body(name).is_some()
 }
 
-/// Whether body `name` is a bead drawn as one smooth skin ([`BeadMeshes`]): in every style but
+/// Whether body `name` is a bead drawn as one smooth skin ([`BeadMeshes`]), or a body made from one: in every style but
 /// Wireframe, which has nothing but its edges to show.
 fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
-    body_style(app, name) != 2 && is_bead(app, name)
+    body_style(app, name) != 2 && (is_bead(app, name) || app.session.drawn_as_bead(name))
 }
 
 /// The process's texture body `name` is shown with (W73), where it is a weld's bead, the open
@@ -5777,7 +5776,7 @@ fn body_scene(
         // every copy of that mesh shares.
         // A weld uses the selected viewport style. Filter only joins
         // between the patches of its face when shaded edges are enabled.
-        let shaded_bead = body_shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
+        let shaded_bead = body_shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.drawn_as_bead(&b.name));
         let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
         // Shared GPU edges all use the view's hidden-line setting. A differently styled
         // placement draws its own lines, without changing its siblings' shared buffers.
@@ -22507,6 +22506,15 @@ mod tests {
             }
         }
         assert!(faces > 0, "no pick took the bead's face");
+        // a body made from the bead is drawn with the same lines, and its edges can be picked, as it is a body like any other (W210)
+        let lines = |m: &solidcraft_engine::geom::Mesh| (0..m.edges.len()).filter(|&e| m.edge_visible(e)).count();
+        let of_weld = world.bodies.iter().filter(|b| app.session.weld_of_body(&b.name).is_some()).map(|b| lines(&drawn_mesh(&app, b))).sum::<usize>();
+        app.run("weld.to_bodies", json!({})).unwrap();
+        // (the weld's own beads are let go when the world is drawn next)
+        let world = crate::open_meshing::shown_world(&app);
+        let made: Vec<_> = world.bodies.iter().filter(|b| app.session.drawn_as_bead(&b.name)).collect();
+        assert!(!made.is_empty() && made.iter().all(|b| !is_bead(&app, &b.name)));
+        assert_eq!(made.iter().map(|b| lines(&drawn_mesh(&app, b))).sum::<usize>(), of_weld);
     }
 
     #[test]
