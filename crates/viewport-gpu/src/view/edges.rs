@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::{EDGE_SEG_SIZE, INSTANCE_SIZE, InstancedDraw, SharedEdges, Tally};
+use super::{EDGE_SEG_SIZE, INSTANCE_SIZE, InstancedDraw, Pipe, SharedEdges, Tally};
 
 /// The instanced edge vertex shaders, appended to the viewport's (they draw with its
 /// `line_vertex` and `fs_line`).
@@ -486,16 +486,16 @@ impl Edges {
 /// The instanced edge pipelines.
 pub(super) struct Pipelines {
     /// The model's edges, and its hidden edges (where the model hides them).
-    pub visible: wgpu::RenderPipeline,
-    pub hidden: wgpu::RenderPipeline,
+    pub visible: Pipe,
+    pub hidden: Pipe,
     /// Lit edges in the instance's first style (halos) and second (the lines over them), and
     /// lit hidden edges in the first.
-    pub lit_a: wgpu::RenderPipeline,
-    pub lit_b: wgpu::RenderPipeline,
-    pub lit_hidden: wgpu::RenderPipeline,
+    pub lit_a: Pipe,
+    pub lit_b: Pipe,
+    pub lit_hidden: Pipe,
     /// The edges' depth only, written before the see-through faces as the blocks' lines' is
     /// (`line_depth`).
-    pub depth: wgpu::RenderPipeline,
+    pub depth: Pipe,
 }
 
 /// The edge level each placement in view is drawn from: the coarsest whose deviation stays under

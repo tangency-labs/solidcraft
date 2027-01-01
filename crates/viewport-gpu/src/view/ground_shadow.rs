@@ -6,7 +6,8 @@ use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport::{Camera, UpAxis};
 
 use super::{
-    Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, color_layout, instance_layout, planned_layout, scene_bind, shared_layout, tri_layout,
+    Batch, Batches, IMG_SIZE, LevelDraw, Maker, Pipe, Tally, TriClass, color_layout, instance_layout, planned_layout, scene_bind, shared_layout,
+    tri_layout,
 };
 
 const SIZE: u32 = 256;
@@ -94,10 +95,10 @@ pub(super) struct Resources {
     moving_uniform: wgpu::Buffer,
     moving_uniform_bind: wgpu::BindGroup,
     directions: [wgpu::BindGroup; 2],
-    mask_pipeline: wgpu::RenderPipeline,
-    planned_pipeline: wgpu::RenderPipeline,
-    instanced_pipeline: wgpu::RenderPipeline,
-    blur: wgpu::RenderPipeline,
+    mask_pipeline: Pipe,
+    planned_pipeline: Pipe,
+    instanced_pipeline: Pipe,
+    blur: Pipe,
     pub quad: Option<Batch>,
     /// The quad's corners, then the placements of each instanced draw in draw order: kept from
     /// one `prepare` to the next and written again, a buffer made only when there is none or it
@@ -119,7 +120,12 @@ pub(super) struct Kept {
 
 impl Resources {
     /// Three RGBA8 images, 768 KiB total. No depth image, compute shader or copied body mesh.
-    pub fn new(device: &wgpu::Device, image_layout: &wgpu::BindGroupLayout, palette_layout: &wgpu::BindGroupLayout) -> Option<Self> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        maker: &Maker,
+        image_layout: &wgpu::BindGroupLayout,
+        palette_layout: &wgpu::BindGroupLayout,
+    ) -> Option<Self> {
         if device.limits().max_texture_dimension_2d < SIZE {
             return None;
         }
@@ -202,9 +208,9 @@ impl Resources {
             bind_group_layouts: &[Some(image_layout), Some(&uniform_layout)],
             immediate_size: 0,
         });
-        let make =
+        let pipeline =
             |layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, vertex, fragment, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                maker.pipe(&wgpu::RenderPipelineDescriptor {
                     label: Some("sc_ground_shadow"),
                     layout: Some(layout),
                     vertex: wgpu::VertexState { module: shader, entry_point: Some(vertex), buffers, compilation_options: Default::default() },
@@ -234,10 +240,10 @@ impl Resources {
                     cache: None,
                 })
             };
-        let mask_pipeline = make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(tri_layout())]);
-        let planned_pipeline = make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(planned_layout()), Some(color_layout())]);
-        let instanced_pipeline = make(&mask_layout, &mask_shader, "vs_mask_inst", "fs_mask", &[Some(shared_layout()), Some(instance_layout())]);
-        let blur = make(&blur_layout, &blur_shader, "vs_blur", "fs_blur", &[]);
+        let mask_pipeline = pipeline(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(tri_layout())]);
+        let planned_pipeline = pipeline(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(planned_layout()), Some(color_layout())]);
+        let instanced_pipeline = pipeline(&mask_layout, &mask_shader, "vs_mask_inst", "fs_mask", &[Some(shared_layout()), Some(instance_layout())]);
+        let blur = pipeline(&blur_layout, &blur_shader, "vs_blur", "fs_blur", &[]);
         Some(Self {
             #[cfg(test)]
             generation: 0,
@@ -327,10 +333,10 @@ impl Resources {
             for ((batch, mask_bind, casts_ghost), placements) in batches.into_iter().zip(&placements) {
                 pass.set_bind_group(0, mask_bind, &[]);
                 pass.set_bind_group(1, scene_bind(batch, fallback_bind), &[]);
-                pass.set_pipeline(&self.mask_pipeline);
                 for triangles in
                     [&batch.tris, &batch.open_tris, &batch.glass, &batch.trans].into_iter().chain(casts_ghost.then_some(&batch.ghost)).flatten()
                 {
+                    pass.set_pipeline(&self.mask_pipeline);
                     for (buffer, count) in &triangles.parts {
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..*count, 0..1);
@@ -339,20 +345,21 @@ impl Resources {
                 let uncounted = Tally::default();
                 for key in &batch.block_order {
                     if let Some(block) = batch.blocks.get(key) {
+                        pass.set_pipeline(&self.mask_pipeline);
                         for class in [TriClass::Opaque, TriClass::Glass, TriClass::Faded] {
                             block.draw_runs(&mut pass, block.class(class), None, &uncounted);
                         }
                     }
                 }
-                pass.set_pipeline(&self.planned_pipeline);
                 for draw in &batch.planned {
+                    pass.set_pipeline(&self.planned_pipeline);
                     pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
                     pass.set_vertex_buffer(1, draw.colors.slice(..));
                     pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
                 }
-                pass.set_pipeline(&self.instanced_pipeline);
                 for level in placements {
+                    pass.set_pipeline(&self.instanced_pipeline);
                     level.draw(&mut pass, &uncounted);
                 }
             }
@@ -730,6 +737,6 @@ mod tests {
         let renderer = super::super::Renderer::new(&device, target, None);
         device.destroy();
         assert!(crate::buffer_init(&device, "destroyed", &[0; 16], wgpu::BufferUsages::UNIFORM).is_err(), "the helper reports the refused buffer");
-        assert!(Resources::new(&device, &renderer.image_bgl, &renderer.uniform_bgl.layout).is_none());
+        assert!(Resources::new(&device, &renderer.maker, &renderer.image_bgl, &renderer.uniform_bgl.layout).is_none());
     }
 }

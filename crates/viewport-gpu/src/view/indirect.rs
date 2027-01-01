@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{INSTANCE_SIZE, InstanceLook, InstancedDraw, SharedTris, Tally};
+use super::{INSTANCE_SIZE, InstanceLook, InstancedDraw, Pipe, SharedTris, Tally};
 
 /// Bytes of one draw's arguments ([`wgpu::util::DrawIndexedIndirectArgs`]).
 const ARGS_SIZE: u64 = 20;
@@ -395,15 +395,7 @@ impl Indirect {
 
     /// Draw the placements of look `look` (only closed bodies' when `closed_only`), one call per
     /// pipeline: `smooth` or `flat` as the triangles are lit.
-    pub(super) fn draw(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        look: InstanceLook,
-        closed_only: bool,
-        smooth: &wgpu::RenderPipeline,
-        flat: &wgpu::RenderPipeline,
-        tally: &Tally,
-    ) {
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, look: InstanceLook, closed_only: bool, smooth: &Pipe, flat: &Pipe, tally: &Tally) {
         let (Some((instances, _)), Some(args)) = (&self.instances, &self.args) else { return };
         let mut bound = false;
         for (g, triangles) in self.groups.iter().zip(&self.triangles).filter(|(g, _)| g.look == look && (g.closed || !closed_only)) {
