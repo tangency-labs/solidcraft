@@ -30,6 +30,11 @@
 //!
 //! The step's own upright side lies within the offset hole, so it leaves no face.
 //!
+//! The cavity made first is the one with the wall lost, so the offset does not refuse it for
+//! running into a wall (`cavity::reaches_into_a_wall`), as it does any other shell's: it would
+//! end this repair before it began. What is handed on has the wall everywhere ([`wall_kept`]),
+//! or nothing is, and the ordinary offset answers, refused there where it runs into the wall.
+//!
 //! **Where it declines** (`None`: the ordinary offset stands, as it was). No hole is found;
 //! the cavity is refused, or has the wall; a cut is refused, does not leave a solid, leaves the
 //! offset hole still without a face, or leaves a face at an end of the cut, inside the body; or
@@ -420,7 +425,7 @@ fn put_back(
     let mut apart = source.clone_standing_for_self_keeping_definitions()?;
     let mut made = as_it_came(k, |k| {
         let triangles = recharted_shell_triangles;
-        isolated::private_cavity(k, &mut apart, options, open, triangles, gaps)
+        isolated::private_cavity_to_repair(k, &mut apart, options, open, triangles, gaps)
     })?;
     made.refresh_cached_topology();
     if !is_manifold_solid(&made)? {

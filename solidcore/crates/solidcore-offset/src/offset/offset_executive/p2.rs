@@ -3564,9 +3564,12 @@ impl OffsetExecutive {
             {
                 let (open, wall) = (self.shell_faces(), self.offset_distance().abs());
                 let fit = self.approximation_tol_3d();
+                // (a cavity made for `lost_bores` to put its walls back runs into them, by its
+                // nature: that is judged there, once they are back)
                 if super::cavity::hollow_lost_behind_a_piece(
                     kernel, original, open, wall, fit, &result, &left_out,
-                )? || super::cavity::reaches_into_a_wall(kernel, original, open, wall, &result)?
+                )? || !self.walls_put_back
+                    && super::cavity::reaches_into_a_wall(kernel, original, open, wall, &result)?
                 {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(

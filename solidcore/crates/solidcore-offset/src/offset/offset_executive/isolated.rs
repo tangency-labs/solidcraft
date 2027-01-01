@@ -54,6 +54,39 @@ pub(super) fn private_cavity(
     recharted_shell_triangles: bool,
     loop_gaps: LoopGaps,
 ) -> Result<Brep> {
+    let triangles = recharted_shell_triangles;
+    private_cavity_as(kernel, source, options, open, triangles, loop_gaps, false)
+}
+
+/// [`private_cavity`] for a caller that puts back the walls the cavity lost round holes and
+/// judges the result itself ([`super::lost_bores`]): the cavity is not refused for running into
+/// such a wall, which is what that caller repairs.
+///
+/// # Errors
+///
+/// Those of [`private_cavity`].
+pub(super) fn private_cavity_to_repair(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+    recharted_shell_triangles: bool,
+    loop_gaps: LoopGaps,
+) -> Result<Brep> {
+    let triangles = recharted_shell_triangles;
+    private_cavity_as(kernel, source, options, open, triangles, loop_gaps, true)
+}
+
+/// [`private_cavity`], or with `walls_put_back` [`private_cavity_to_repair`].
+fn private_cavity_as(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+    recharted_shell_triangles: bool,
+    loop_gaps: LoopGaps,
+    walls_put_back: bool,
+) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -94,6 +127,7 @@ pub(super) fn private_cavity(
         let mut executive = configured_shell_executive(source, options, open);
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
+        executive.walls_put_back = walls_put_back;
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,

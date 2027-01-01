@@ -902,12 +902,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   surface run on, over a ledge narrower than the wall; the step at a round's tangent edge on the
   open face. So is a point its own face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
-  `solidcore-ops/src/offset/tests.rs`). A face that bounds no hollow is not measured either
-  (`cavity::bounds_no_hollow`): the inset of the closed piece of a bar's top past a hole, cut off
-  whole by the insets of the hole and of the bar's side where these touch, can stay in the offset
-  as a membrane inside the hole's wall, joined to those two insets along its edges, with the
-  wall on both of its sides. It is gone once the hollow is taken out of the body. A face of the
-  hollow has the hollow on one side only, which is read from the regions on its two sides.
+  `solidcore-ops/src/offset/tests.rs`). One cavity is not asked at all: the one
+  `offset_executive/lost_bores.rs` makes first, for a hole across the rim whose wall reaches the
+  side's. It runs into the hole's wall by its nature, and that repair cuts the wall back out of
+  it and hands on only what has the wall everywhere (`wall_room::wall_kept`); refused here, the
+  repair never began and the shell was refused with the ordinary offset's answer.
 - **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
   Where an open face stands on a flat ledge and a side turns down from the
   ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
