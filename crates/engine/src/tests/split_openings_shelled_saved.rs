@@ -147,6 +147,31 @@ fn a_shell_open_at_one_half_of_a_lying_dome_saved_by_0_80_0_gets_its_rim_back() 
     holds(&mut s, "rebuilt", &[("P", flat + PI * 7.0 * 7f64.sqrt() / 3.0, 8)]);
 }
 
+/// #46125: `shell-half-of-a-split-dome-filleted-inside-0.80.0.sc`, saved by SolidCraft 0.80.0, is
+/// the pin with its side split too, at 225 degrees, shelled 1 inward and open at one half of the dome
+/// and at the half of the side below the other, then rounded 0.5 where the bottom meets the inner side.
+/// 0.80.0 kept that dome's rim, by another try at the shell, and the round names the inner side as that
+/// try names it. So the shell is still made so: nothing is said, and nothing is lost.
+///
+/// The hollow is half of the cylinder r 3 from z = 1 to 10 and half of the cylinder r 4 there; above it
+/// half of the ball r 3, and half of the ball r 4 within the cylinder r 3.
+#[test]
+fn a_fillet_in_a_shell_below_half_a_dome_saved_by_0_80_0_keeps_its_edge() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-of-a-split-dome-filleted-inside-0.80.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shelled = PI * (38.5 + 64.0 / 3.0 + 7.0 * 7f64.sqrt() / 3.0);
+    // the round's section, and its moment about the inner side
+    let (area, moment) = ((1.0 - PI / 4.0) / 4.0, 1.0 / 16.0 - PI / 16.0 * (0.5 - 2.0 / (3.0 * PI)));
+    let round = PI * (3.0 * area - moment);
+    holds(&mut s, "shown as saved", &[("P", shelled + round, 13)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", shelled + round, 13)]);
+}
+
 /// #36820: `shell-split-dome-four-rim-pieces-0.78.0.sc`, saved by SolidCraft 0.78.0, is the same
 /// part split at 135 degrees. The seam of its side, the ball's and the split's two ends cut the
 /// edge below the dome in four, and 0.78.0 cut the rim flat at z = 10, `128 pi`.
