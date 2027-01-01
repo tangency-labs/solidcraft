@@ -46,6 +46,46 @@ fn to(x: f64, y: f64) -> SeamPiece {
     SeamPiece::Line { to: [x, y, 0.0] }
 }
 
+/// Two bars 2 x 1, 12 long each, that lie 4 over one another: 2 x 1 x (12 + 12 - 4) = 40 mm3 in one, 20 long. That reaches as far as
+/// both; the first alone, as the kernel once gave it for two caps, does not reach the second one's end.
+#[test]
+fn a_union_that_lost_a_run_is_seen() {
+    let bar = |x: f64| box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 12.0, 2.0, 1.0)).unwrap();
+    let (first, second) = (bar(0.0), bar(8.0));
+    let whole = solidcraft_kernel::union_all(&[&first, &second]).unwrap();
+    close(volume(&whole), 40.0, "both bars");
+    assert!(reaches(&whole, &first) && reaches(&whole, &second), "the union reaches as far as both");
+    assert!(reaches(&first, &first) && !reaches(&first, &second), "the first alone does not");
+}
+
+/// A second spot, and a second length of the same seam turned a quarter, are the first moved: the zone
+/// of a straight spot is the cylinder of radius 0.35 w from the top face to half way into the second
+/// sheet, at its own place.
+#[test]
+fn a_second_fusion_weld_of_the_same_sizes_is_the_first_moved() {
+    let _repeats = weld_repeat::Repeats::start();
+    let first = weld(vec![], FusionShape::Straight, 0.5);
+    let (r, deep) = (0.35 * W, T1 + 0.5 * T2);
+    let mut faces = Vec::new();
+    for start in [first.start, [40.0, -7.0, 0.0]] {
+        let got = fusion_weld(&FusionWeld { start, ..first.clone() }).unwrap();
+        let zone = &got.pieces.iter().find(|p| p.zone == SpotZone::Inside).unwrap().body;
+        close(volume(zone), PI * r * r * deep, "zone");
+        faces.push(zone.face_count());
+        let (lo, hi) = bounds(zone);
+        assert!((0..2).all(|k| (lo[k] + r - start[k]).abs() < 1e-6 && (hi[k] - r - start[k]).abs() < 1e-6), "{lo:?} {hi:?} at {start:?}");
+    }
+    assert_eq!(faces[0], faces[1]);
+    let along = |to: [f64; 3]| fusion_weld(&weld(vec![SeamPiece::Line { to }], FusionShape::Tapered, 0.5)).unwrap();
+    let (x, y) = (along([12.0, 0.0, 0.0]), along([0.0, 12.0, 0.0]));
+    for (a, b) in x.pieces.iter().zip(&y.pieces) {
+        close(volume(&b.body), volume(&a.body), "a length turned");
+        assert_eq!(a.body.face_count(), b.body.face_count());
+        let ((al, ah), (bl, bh)) = (bounds(&a.body), bounds(&b.body));
+        assert!((ah[0] - bh[1]).abs() < 1e-6 && (al[0] - bl[1]).abs() < 1e-6 && (ah[2] - bh[2]).abs() < 1e-6, "{al:?} {ah:?} {bl:?} {bh:?}");
+    }
+}
+
 /// A sphere's cap `2a` across and `h` high.
 fn cap(a: f64, h: f64) -> f64 {
     PI * h * (3.0 * a * a + h * h) / 6.0
@@ -165,14 +205,21 @@ fn a_sharp_corner_builds_with_a_notice() {
     }
 }
 
-/// Other than two sheets, a depth outside `0 < depth <= 1`, a bad width or normal, a path the seam
+/// Three sheets of 1 are melted down to half the last, 1.5 under the first faying face.
+#[test]
+fn a_fusion_spot_goes_through_all_but_the_last_sheet() {
+    let got = fusion_weld(&FusionWeld { thicknesses: vec![1.0; 3], ..weld(vec![], FusionShape::Straight, DEPTH) }).unwrap();
+    let (lo, hi) = bounds(&got.pieces[1].body);
+    assert!((lo[2] + 1.0).abs() < 1e-9 && (hi[2] - 1.5).abs() < 1e-9, "zone {lo:?}..{hi:?}");
+}
+
+/// Fewer than two sheets, a depth outside `0 < depth <= 1`, a bad width or normal, a path the seam
 /// refuses, and an arc tighter than the weld (radius 1 under the cap's 1.5: at most 2 wide) are
 /// refused.
 #[test]
 fn bad_fusion_welds_are_refused() {
     let bad = |w: FusionWeld| matches!(fusion_weld(&w), Err(FusionRefusal::Invalid(_)));
     let ok = weld(vec![], FusionShape::Straight, DEPTH);
-    assert!(bad(FusionWeld { thicknesses: vec![1.0, 1.0, 1.0], ..ok.clone() }));
     assert!(bad(FusionWeld { thicknesses: vec![1.0], ..ok.clone() }));
     for depth in [0.0, -0.5, 1.5, f64::NAN] {
         assert!(bad(FusionWeld { depth, ..ok.clone() }), "depth {depth}");

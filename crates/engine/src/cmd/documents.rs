@@ -130,7 +130,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "no open design to close"));
     }
     let closed_document_id = s.document_id.clone();
-    s.replace_design(Session::default());
+    s.replace_design(Session::new_design("Untitled"));
     reply(
         cmd,
         DocumentCloseResult {

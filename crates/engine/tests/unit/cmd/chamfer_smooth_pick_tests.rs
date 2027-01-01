@@ -49,8 +49,18 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// `variable-fillet-knife-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
 /// #32976's crossing-cylinder knife edge rounded with a 3:1 variable fillet (`0.15 -> 0.05 mm`,
 /// saved volume `30.455676612157376 mm³`). Opened now with `blend-variable-extension-pinch-and-chain.txt`
-/// active, the recheck rebuilds the round to the same volume (within `1e-9 mm³`), keeps it
-/// without reporting that it came out differently, and matches the fresh build.
+/// active, the recheck rebuilds the round to the same volume, keeps it without reporting that it
+/// came out differently, and matches the fresh build.
+///
+/// The same volume is within `7e-5 mm³`. The edge is 11.7 mm long and the round 3.1 mm² (its radius
+/// times the turn between the walls, along the edge). A fitted face lies within 0.00001 mm of its
+/// place, so one build is off by 0.000031 mm³ at most and two builds, off to opposite sides, differ by
+/// 0.000062. solidcore and scx differ by 0.000002. The part with its sharp edge is 30.7585 mm³ by
+/// hand, so the round takes 0.303 off; 0.05 mm all along would take 0.11. The body shown first is
+/// the saved one, not a build, so its volume is off only by measuring: solidcore measures to a
+/// hundred-millionth of the volume, 0.00000030 mm³ here, and scx to a tenth of that, so the two
+/// differ by 0.00000034 at most. Shown in its place, scx's own build, 0.0000020 away, would fail.
+/// After the recheck the body is this kernel's build, the same as the fresh one to the last digits.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
@@ -66,14 +76,14 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
         json!({"body": "Part", "edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.15, "radius2": 0.05, "start": [10, 15, 10]}),
     );
     let now = volume(&mut fresh);
-    assert!((now - saved_volume).abs() < 1e-9, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
+    assert!((now - saved_volume).abs() < 7e-5, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-knife-edge-0.69.0.sc");
     let mut opened = crate::session();
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let shown = volume(&mut opened);
-    assert!((shown - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first: {shown}");
+    assert!((shown - saved_volume).abs() < 4e-7, "shown as 0.69.0 saved it at first: {shown}, built again here {now}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
     assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
@@ -94,8 +104,10 @@ fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
     );
     let b = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0].clone();
     let volume = b["volume_mm3"].as_f64().expect("a volume");
-    // 0.69.0's own volume and faces
-    assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
+    // 0.69.0's own volume and faces. The round is a fitted face, within 0.00001 mm of its place, and
+    // no larger than the part's 3.6 mm²: 0.00004 mm³ at most either way. The round takes
+    // about 0.11 mm³ off; 0.1 mm all along would take 0.026.
+    assert!((volume - 0.3109844699970844).abs() < 4e-5 && b["faces"] == 5, "{b}");
 }
 
 /// #32976: a post's rim cut by two notches, one of its arcs rounded 0.073 to 0.084 (at 0.47 of

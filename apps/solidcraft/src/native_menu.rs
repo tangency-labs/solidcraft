@@ -386,7 +386,7 @@ mod tests {
                 }
             }
         }
-        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
         let bar = menu_bar(&app, &["/work/a.solidcraft".to_string()]);
         let mut entries = vec![];
         leaves(&bar.app, &mut entries);
@@ -408,7 +408,7 @@ mod tests {
     /// language.
     #[test]
     fn the_edit_menu_names_the_system_editing_entries() {
-        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
         let bar = menu_bar(&app, &[]);
         assert_eq!(bar.menus.iter().filter(|m| m.id == native_menu::EDIT).count(), 1, "one Edit menu");
         let l = &bar.edit_labels;
@@ -420,6 +420,7 @@ mod tests {
     #[test]
     fn shared_ids_mean_the_same_over_the_control_channel() {
         use solidcraft_ui_egui::scenario::Harness;
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         h.app.preferences.ai_features = true;
         h.app.agent_chat.open = false;

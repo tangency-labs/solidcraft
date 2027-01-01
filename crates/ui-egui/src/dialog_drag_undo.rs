@@ -345,6 +345,28 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     false
 }
 
+/// [`keys`] for the Undo or Redo button and menu item: true when the open dialog had a handle
+/// drag or pick to take back (`back`) or to bring back, and did so, so the design is left alone.
+/// The click on the button is not a plain click in the dialog: it forgets nothing.
+pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
+    let Some(d) = app.dialog.as_mut() else { return false };
+    let track = &mut d.drag_undo;
+    if !track.dragged && !track.picked {
+        track.pressed = None;
+        track.clicked = None;
+    }
+    step(app, back)
+}
+
+/// Whether [`button`] has something to take back (`back`) or to bring back, for the button to be
+/// offered where the design has no step of its own.
+pub(crate) fn offers(app: &SolveApp, back: bool) -> bool {
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back))
+            || !if back { &d.drag_undo.undo } else { &d.drag_undo.redo }.is_empty()
+    })
+}
+
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
 /// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
 /// none, or while the primary button is held.
@@ -363,7 +385,11 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     }
     let from = if back { &mut track.undo } else { &mut track.redo };
     let Some(values) = from.pop() else { return false };
-    let now = values.swap(d);
+    let mut now = values.swap(d);
+    // (a weld's ghost bead and the answers to its running work are not in the values: every clone shares them)
+    if let (Kind::Weld(was), Kind::Weld(state)) = (&mut now.kind, &mut d.kind) {
+        crate::dialogs_weld::values_back(was, state);
+    }
     let track = &mut d.drag_undo;
     if back { &mut track.redo } else { &mut track.undo }.push(now);
     true

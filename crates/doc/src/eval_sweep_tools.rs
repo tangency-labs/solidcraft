@@ -64,8 +64,9 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
         let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
         let Some(rails) = rails_for(path_start, &segs)? else { return Ok(None) };
+        let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), PathOn::Segs(&segs))?;
         return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-            let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+            let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
             regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
         })
         .map(Some);
@@ -98,8 +99,10 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         .or_else(|| segs.first().map(kernel::PathSeg::start))
         .unwrap_or(start);
     let Some(rails) = rails_for(path_start, &segs)? else { return Ok(None) };
+    let on = points.as_ref().map_or(PathOn::Segs(&segs), PathOn::Points);
+    let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), on)?;
     along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-        let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+        let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
         // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
         if let Some(path) = &points {
             return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();

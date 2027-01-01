@@ -176,6 +176,24 @@ fn the_same_constraint_twice_adds_nothing() {
     assert_eq!(sk.constraints.len(), n);
 }
 
+/// #39496: Tangent on two straight lines, sketch axes included, names the tools that make a circle
+/// touching both or a rounded corner, and changes nothing; with a circle it still holds.
+#[test]
+fn tangent_on_two_lines_points_to_the_tools_that_round_them() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 40]], "ids": ["l2"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 20], "radius": 5, "id": "c1"}));
+    let before = s.doc.to_json();
+    let cmd = "sketch.constraint.tangent";
+    for (a, b) in [("l1", "l2"), ("l2", "l1"), ("l1", "y")] {
+        let refused = s.execute(cmd, &json!({"a": a, "b": b})).unwrap_err().to_string();
+        assert_eq!(refused, format!("invalid parameters for `{cmd}`: {}", crate::cmd::TANGENT_TWO_LINES), "{a}, {b}");
+        assert_eq!(s.doc.to_json(), before, "{a}, {b}");
+    }
+    run(&mut s, cmd, json!({"a": "l1", "b": "c1"}));
+}
+
 /// Tangent between the same line and circle, picked three times, leaves one Tangent constraint
 /// (#1174: each pick added another). The second and third picks create nothing and hand back
 /// the first as redundant, and the degrees of freedom stay where the first tangent left them.
@@ -373,15 +391,15 @@ fn auto_constrain_says_when_it_stops_early_and_goes_on_when_run_again() {
     let id = s.active_sketch.unwrap();
     let mut sk = crate::cmd::sketch_store::read(&s.doc, id).unwrap().clone();
     let mut doc = (*s.doc).clone();
-    let mut dof = 12;
     // The first solve is for the horizontal line, the next run's for the vertical one.
     for left in [11, 10] {
-        let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 1).unwrap();
+        let solved = solidcraft_sketch::solve(&mut sk.clone());
+        let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, &solved, 1).unwrap();
         assert_eq!((r.dof, r.stopped, r.added.len()), (left, true, 1));
-        dof = r.dof;
     }
     // Three lengths in one solve, then seven more freedoms among the points' positions.
-    let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 100).unwrap();
+    let solved = solidcraft_sketch::solve(&mut sk.clone());
+    let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, &solved, 100).unwrap();
     assert_eq!((r.dof, r.stopped, r.added.len()), (0, false, 10));
     // Relations alone leave freedom, but nothing untried.
     let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
@@ -409,6 +427,112 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     let r = run(&mut s, "sketch.finish_auto_constrain", json!({"datum": "d"}));
     assert!(s.active_sketch.is_none());
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
+}
+
+/// #43692: a line that ends on an arc it touches, both the same size from the centre, is held
+/// there only by the touch. Auto Constrain still makes the two tangent, so the corner stays on
+/// the axis when the size changes; it adds nothing once they are.
+#[test]
+fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "0 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[25.8, 8], [26.101532522, 8]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l1.end", "end": [19.304015126, 19.304015126]}));
+    run(&mut s, "sketch.line", json!({"points": ["a1.end", [18.243354955, 18.243354955]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l2.end", "end": [25.8, 0], "clockwise": true}));
+    run(&mut s, "sketch.line", json!({"points": ["a2.end", "l1.start"], "infer": false}));
+    for (entities, kind, value) in [
+        (json!(["a1"]), "radius", "27.3 mm - D"),
+        (json!(["a2"]), "radius", "25.8 mm - D"),
+        (json!(["origin", "l3"]), "distance", "25.8 mm - D"),
+        (json!(["origin", "l1"]), "distance", "8 mm"),
+        (json!(["l2", "x"]), "angle", "45 deg"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": value, "if_redundant": "driven", "scale_sketch": false}));
+    }
+    let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let sk = sketch(&s);
+    let (arc, line) = (sk.curve_index("a2").unwrap(), sk.curve_index("l3").unwrap());
+    let tangent = |k: &ConstraintKind| matches!(k, ConstraintKind::Tangent { a, b } if [*a, *b] == [arc, line] || [*a, *b] == [line, arc]);
+    assert_eq!(sk.constraints.iter().filter(|c| tangent(&c.kind)).count(), 1, "{:?}", sk.constraints);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "0.1 mm"}));
+    let sk = sketch(&s);
+    let Some(CurveKind::Line { a, .. }) = sk.curves.get(line).map(|c| &c.kind) else { panic!("a line") };
+    let corner = sk.point(*a).unwrap();
+    assert!((corner.x - 25.7).abs() < 1e-7 && corner.y.abs() < 1e-7, "{corner:?}");
+    let before = sk.constraints.len();
+    run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+}
+
+/// A tangent added by hand where a line's end only touches a circle is worth its place, so it is
+/// not called redundant, and a caller that refuses redundant constraints gets it too. A constraint
+/// that adds nothing firm is still redundant (#43751).
+#[test]
+fn a_tangent_by_hand_where_a_line_only_touches_a_circle_is_not_redundant() {
+    for refuse in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 10]], "infer": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "l1"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": 5}));
+        let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 10}));
+        assert_eq!(r["sketch"]["dof"], 0, "{r}");
+        let mut p = json!({"a": "l1", "b": "c1"});
+        if refuse {
+            p["if_redundant"] = json!("refuse");
+        }
+        let r = run(&mut s, "sketch.constraint.tangent", p);
+        assert!(r["redundant"].is_null() || r["redundant"] == false, "{r}");
+        assert_eq!(r["sketch"]["dof"], 0, "{r}");
+        let r =
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": 0, "if_redundant": "driven"}));
+        assert_eq!(r["driven"], true, "the tangent holds the end, so its height says nothing more: {r}");
+    }
+}
+
+/// #43966: a circle centre that a distance holds on an axis of the origin gets the size across
+/// that axis, not a second one along it, so the distance can still be changed.
+#[test]
+fn auto_constrain_sizes_a_centre_on_an_axis_across_it() {
+    for (center, along) in [([10, 0], 'x'), ([0, 10], 'y'), ([-10, 0], 'x')] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": 3}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "6", "scale_sketch": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "distance", "value": "10", "scale_sketch": false}));
+        let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+        assert_eq!((&r["dof"], r["added"].as_array().map(Vec::len)), (&json!(0), Some(1)), "{center:?}: {r}");
+        let added = sketch(&s).constraints.last().unwrap().kind.clone();
+        let across = match added {
+            ConstraintKind::DistanceY { value, .. } => along == 'x' && value.abs() < 1e-9,
+            ConstraintKind::DistanceX { value, .. } => along == 'y' && value.abs() < 1e-9,
+            _ => false,
+        };
+        assert!(across, "{center:?}: {added:?}");
+        run(&mut s, "parameters.change", json!({"changes": {"d2": "11"}}));
+        let sk = sketch(&s);
+        let at = sk.center(sk.curve_index("c1").unwrap()).unwrap();
+        let want = center.map(|v| f64::from(v) * 1.1);
+        assert!((at.x - want[0]).abs() < 1e-7 && (at.y - want[1]).abs() < 1e-7, "{center:?}: {at:?}");
+    }
+}
+
+/// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
+/// for, is not one it reports: the reply's degrees of freedom are the sketch's.
+#[test]
+fn auto_constrain_reports_the_freedoms_the_sketch_shows() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.point", json!({"point": [5, 0], "id": "p1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "c1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [31, 17]], "infer": false}));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!((&r["dof"], &r["sketch"]["dof"]), (&json!(4), &json!(4)), "{r}");
 }
 
 /// #43833: a slot with one of its corners on the sketch origin, and the same slot beside it.
@@ -583,17 +707,17 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     let k = ConstraintKind::Distance { p: 0, q, value: 10.0 };
     sk.add_constraint(k.clone(), None).unwrap();
     let redundant = sk.add_constraint(k.clone(), None).unwrap();
-    let (dof, profile) = capture(|| super::dof_now(&sk));
+    let (dof, profile) = capture(|| super::freedom_now(&sk).dof);
     assert_eq!(dof, 1);
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
-    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
+    assert_eq!(rejected.unwrap().1.dof, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
     let (solved, left) = accepted.unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left.dof, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
     sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
@@ -5927,9 +6051,9 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     ];
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let kept = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), free: dof, touching: 0, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
-        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
+        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.free)
     };
     assert_eq!(kept(0), (vec![0, 1], dof - 2));
     assert_eq!(kept(super::MAX_TRIALS - 1), (vec![], dof));
@@ -5961,10 +6085,10 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         .collect();
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let judge = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), free: dof, touching: 0, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
-        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
+        assert_eq!(dims.free, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
         (dims.kept.len(), dims.search.trials - trials)
     };
     let (all, needed) = judge(0);
@@ -6030,10 +6154,13 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
             "{label}: {got_end:?} vs {exp_end:?}"
         );
 
-        // Adding Tangent to the second circle afterwards is redundant (already tangent), with dof 0.
+        // The line is tangent to the second circle already, but its end there is held only by the
+        // touch: the Tangent holds it firmly, so it is not redundant (#43751). Once more, it is.
         let tan2 = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c2"}));
         assert_eq!(tan2["sketch"]["dof"], 0, "{label}: {tan2}");
-        assert_eq!(tan2["redundant"], json!(true), "{label}: {tan2}");
+        assert_ne!(tan2["redundant"], json!(true), "{label}: {tan2}");
+        let again = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c2"}));
+        assert_eq!(again["redundant"], json!(true), "{label}: {again}");
     }
 
     // Reverse order (Tangent before second Coincident) also succeeds with dof 0 and is not redundant.
@@ -6071,4 +6198,31 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
     let dim = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
     assert_eq!(dim["sketch"]["solved"], true, "{dim}");
     assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+}
+
+/// #7705: a construction or origin plane among a constraint's operands stands for the line where
+/// it cuts the sketch. A plane parallel to the sketch has no such line and is refused, with
+/// nothing changed.
+#[test]
+fn a_plane_is_a_constraint_operand_for_the_line_where_it_cuts_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Side"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 4], [30, 9]], "infer": false, "ids": ["l"]}));
+    let at = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.constraint.coincident", &json!({"a": "l.start", "b": {"plane": "Above"}})).unwrap_err().to_string();
+    assert!(refused.contains("Above") || refused.contains("parallel"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l.start", "b": {"plane": "Side"}}));
+    assert!((at(&s, "l.start").x - 10.0).abs() < 1e-9);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l", "b": {"plane": "XZ"}}));
+    assert!((at(&s, "l.start").y - at(&s, "l.end").y).abs() < 1e-9);
+    // Either pick may be the plane, and moving it takes the held point along.
+    run(&mut s, "timeline.edit", json!({"feature": "Side", "set": {"plane.distance": "12"}}));
+    assert!((at(&s, "l.start").x - 12.0).abs() < 1e-9);
 }
