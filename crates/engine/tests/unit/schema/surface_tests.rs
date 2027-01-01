@@ -211,9 +211,9 @@ fn strict_keeps_todays_errors() {
     );
 }
 
-/// #12627: keys of the wrong type that the handlers ignore today (an item of `faces` that isn't
-/// a point is skipped; a `chain`, `outer` or `strength` that isn't the right type is read as left
-/// out) are refused by the contracts: in Warn the call still works, with a warning.
+/// #12627: keys of the wrong type that the handlers ignore today (a `chain`, `outer` or `strength`
+/// that isn't the right type is read as left out) are refused by the contracts: in Warn the call
+/// still works, with a warning.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
     let fair = |extra: Value| {
@@ -224,13 +224,9 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         p
     };
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": [[5, 5, 10], "top"]}), "faces"),
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": 5}), "faces"),
-        (sheet, "surface.reverse_normal", json!({"body": "Sheet", "faces": "all"}), "faces"),
         (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10], "top"], "distance": 1}), "faces"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
@@ -1165,8 +1161,9 @@ mod stays_surface {
 
     /// Match rebuilds the top (z = 20, x and y from 0 to 20) of a closed surface body `stays_surface`
     /// kept, its side x = 20 moved to the edge x = 25 of a sheet in the same plane: the flat 25 x 20
-    /// = 500 mm². It keeps that face alone, and says that the other five are gone. The solid the same
-    /// surfaces make is refused.
+    /// = 500 mm². The other five faces stay (#36287): the bottom and four walls of 20 x 20, 2500 mm² in
+    /// all. The top has left the wall x = 20, which the reply says. Four edges are open: that wall's
+    /// top edge, and the top's three round its last 5 mm. The solid the same surfaces make is refused.
     #[test]
     fn a_stitch_kept_a_surface_is_matched_as_one() {
         for stays_surface in [true, false] {
@@ -1183,10 +1180,11 @@ mod stays_surface {
                 continue;
             }
             let reply = run(&mut s, "surface.match", to_next);
-            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("loses its other faces (5)")), "{reply}");
-            assert!((area(&s, "W") - 500.0).abs() < 500.0 * 1e-6, "{}", area(&s, "W"));
+            let apart = "no longer joined to a face next to it all along the edge they shared: that face stays in the body";
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains(apart) && !w.contains("crosses")), "{reply}");
+            assert!((area(&s, "W") - 2500.0).abs() < 2500.0 * 1e-6, "{}", area(&s, "W"));
             let b = s.world_state().unwrap().body("W").unwrap().clone();
-            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count()), (true, false, 1));
+            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count(), b.body.open_edge_count().unwrap()), (true, false, 6, 4));
         }
     }
 

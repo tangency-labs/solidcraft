@@ -439,7 +439,7 @@ fn next_and_previous_snap_echo_their_step_without_editing_the_design() {
     assert!(s.execute("sketch.snap.next", &json!({})).is_err(), "no sketch is open");
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
     let (before, undo) = (s.doc.to_json(), s.undo.len());
-    for (id, step) in [("sketch.snap.next", 1), ("sketch.snap.previous", -1)] {
+    for (id, step) in [("sketch.snap.next", 1), ("sketch.snap.previous", -1), ("sketch.snap.hold", 0)] {
         let r = s.execute(id, &json!({})).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(r, json!({"step": step}), "{id}");
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");

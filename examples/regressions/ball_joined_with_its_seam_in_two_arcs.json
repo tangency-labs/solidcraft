@@ -1,0 +1,292 @@
+{
+ "description": "Two parts of a ball, turned against each other and each with a wedge cut away, joined to the whole ball: its seam comes out in two arcs.",
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "name": "PA",
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0.5000000000000001,
+      0.8660254037844386,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    }
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     0,
+     -6
+    ],
+    "end": [
+     0,
+     6
+    ],
+    "through": [
+     6,
+     0
+    ]
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      6
+     ],
+     [
+      0,
+      -6
+     ]
+    ],
+    "infer": false
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "PA",
+    "axis": "Z",
+    "angle": "360 deg",
+    "operation": "new",
+    "body_name": "A"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "name": "WA",
+    "plane": {
+     "origin": [
+      0,
+      0,
+      -30
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    }
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      60.0,
+      0.0
+     ],
+     [
+      30.000000000000007,
+      51.96152422706631
+     ],
+     [
+      -29.999999999999986,
+      51.96152422706632
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "infer": false
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "WA",
+    "distance": 80,
+    "operation": "cut",
+    "targets": [
+     "A"
+    ]
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "name": "PB",
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      0.25881904510252074,
+      0.9659258262890683
+     ],
+     "y_dir": [
+      1,
+      0,
+      0
+     ]
+    }
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     0,
+     -6
+    ],
+    "end": [
+     0,
+     6
+    ],
+    "through": [
+     6,
+     0
+    ]
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      6
+     ],
+     [
+      0,
+      -6
+     ]
+    ],
+    "infer": false
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "PB",
+    "axis": "X",
+    "angle": "360 deg",
+    "operation": "new",
+    "body_name": "B"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "name": "WB",
+    "plane": {
+     "origin": [
+      0,
+      0,
+      -30
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    }
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      -51.96152422706631,
+      -30.000000000000007
+     ],
+     [
+      -10.418890660015819,
+      -59.088465180732484
+     ],
+     [
+      38.56725658119235,
+      -45.962666587138685
+     ],
+     [
+      60.0,
+      -1.469576158976824e-14
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "infer": false
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "WB",
+    "distance": 80,
+    "operation": "cut",
+    "targets": [
+     "B"
+    ]
+   }
+  },
+  {
+   "command": "solid.combine",
+   "params": {
+    "target": "A",
+    "tools": [
+     "B"
+    ],
+    "operation": "join",
+    "name": "J"
+   }
+  }
+ ]
+}

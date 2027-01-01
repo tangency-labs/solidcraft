@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cad_geom::line_pair::{NoCentre, centre_between};
-use cad_values::{Plane, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
@@ -159,6 +159,18 @@ impl Document {
                 })
             })
             .collect()
+    }
+
+    /// The centre line view `view` has already where one between `runs` would lie: its ends where
+    /// theirs are in the view, either way round. None when there is none, or `runs` isn't found.
+    pub fn centre_line_there(&self, model: &Model, drawing: &Drawing, view: u64, runs: &LineEnds) -> Option<u64> {
+        let basis = drawing.resolve_view(view).ok()?.basis;
+        let mut lookup = Lookup::new(self, model);
+        let mut seen = |runs: &LineEnds| ends_in_view(&mut lookup, runs, &basis).ok().map(|(ends, _)| ends.map(|p| basis.to_local(p)));
+        let [a, b] = seen(runs)?;
+        let meet = |p: Vec2, q: Vec2| p.dist(q) <= solidcraft_geom::LINEAR_TOL;
+        let there = |[p, q]: [Vec2; 2]| meet(a, p) && meet(b, q) || meet(a, q) && meet(b, p);
+        drawing.centre_lines.iter().find(|line| line.view == view && seen(&line.runs).is_some_and(there)).map(|line| line.id)
     }
 }
 

@@ -31,7 +31,7 @@
   {"expect": {"body_volume": {"body": "Body1 (2)", "volume": 8000}}},
 
   {"note": "The saved flag comes back: editing the move reopens the window with the box ticked and the distance filled in."},
-  {"call": "ui.editFeature", "params": {"feature": "Move1"}},
+  {"call": "ui.editFeature", "params": {"feature": "Copy/Move1"}},
   {"expect": {"dialog": "x: \"30 mm\""}},
   {"expect": {"dialog": "copy\": Bool(true)"}},
   {"key": "Escape"},

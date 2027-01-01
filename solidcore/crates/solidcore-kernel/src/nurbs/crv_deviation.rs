@@ -16,6 +16,7 @@
 //! | [`CHAIN_PIECES`]               | none     |
 //! | [`certified_rational_distance_by_span`] | none |
 //! | [`interpolation_bound`]        | none     |
+//! | [`onto_unit_interval`]         | none     |
 //! | [`unweighted`]                 | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
@@ -56,6 +57,9 @@
 //! the largest before squaring), so a difference near the bottom of the floating range is not
 //! lost to underflow.
 //!
+//! [`onto_unit_interval`] maps a curve onto `[0, 1]` and bounds what the rounding of its mapped
+//! interior knots moves it (its docs).
+//!
 //! [`certified_rational_distance_by_span`] is the span bound for two rational curves, formed
 //! from the bounds of their homogeneous points and of their weights (its docs).
 //!
@@ -70,7 +74,7 @@ use crate::error::{Result, SolidError};
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::knots::{Side, MAX_DEGREE};
-use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ, UNIT};
 
 const OP: &str = "nurbs::crv_deviation::certified_distance";
 const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
@@ -79,6 +83,7 @@ const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
 const OP_SEGMENT: &str = "nurbs::crv_deviation::certified_segment_hausdorff";
 const OP_CHAIN: &str = "nurbs::crv_deviation::certified_chain_hausdorff";
 const OP_FIT: &str = "nurbs::crv_deviation::interpolation_bound";
+const OP_UNIT: &str = "nurbs::crv_deviation::onto_unit_interval";
 const OP_UNWEIGHTED: &str = "nurbs::crv_deviation::unweighted";
 const OP_RATIONAL: &str = "nurbs::crv_deviation::certified_rational_distance_by_span";
 
@@ -224,6 +229,177 @@ pub fn certified_distance_floor(a: &Curve) -> Result<f64> {
     // one curve's coordinate error where its refinement inserts no knot and nothing is raised
     let least = gamma(12) * 2.0 * size + gamma(2) * size;
     Ok(2.0 * (least + least) * (1.0 + gamma(2)))
+}
+
+/// `c` mapped onto `[0, 1]` ([`Curve::reparam_to_interval`]), and `within` widened by how far
+/// the rounding of the mapped knots moves it: where `within` bounds the distance of `c` from
+/// some curve at every parameter, the returned bound holds between the returned curve and that
+/// curve at every parameter mapped exactly, every rounding included. A curve already on `[0, 1]`
+/// and one without an interior knot keep `within` to the bit. `None` where `[0, 1]` cannot keep
+/// two of the knots apart (a span of the curve would be lost), or where the domain is so long or
+/// so short that its length or the reciprocal leaves the normal floating range.
+///
+/// Mapped exactly, knot `u_j` becomes `(u_j - u_0) / w`, `w` the domain's length, and the curve
+/// only changes its parameter. The stored knot is `fac * (u_j - u_0)`, `fac` the rounded `1 / w`:
+/// four roundings of a number of at most 1, so within `γ_4` (and the smallest normal number, for a
+/// product that underflows) of it. What knots off by that much move the curve is
+/// [`knot_shift_bound`]'s, with its proof; the sum is rounded up by `γ_2`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a rational or 2D curve, a number not finite, knots not clamped, or a
+/// `within` that is no bound (not finite, or negative);
+/// [`QueryFailure::BoundOverflows`] when the bound overflows the floating range.
+pub fn onto_unit_interval(c: &Curve, within: f64) -> Result<Option<(Curve, f64)>> {
+    check(c, OP_UNIT)?;
+    if !(within.is_finite() && within >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_UNIT,
+            "a bound not finite or negative",
+        ));
+    }
+    let mut unit = c.clone();
+    let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
+        return Ok(None);
+    };
+    if lo == 0.0 && hi == 1.0 {
+        return Ok(Some((unit, within)));
+    }
+    let fac = 1.0 / (hi - lo);
+    if !fac.is_normal() {
+        return Ok(None);
+    }
+    unit.reparam_to_interval(crate::nurbs::geom::Interval { ul: 0.0, ur: 1.0 })?;
+    let kept = c
+        .knots()
+        .windows(2)
+        .zip(unit.knots().windows(2))
+        .all(|(from, to)| from.first() == from.last() || to.first() < to.last());
+    if !kept {
+        return Ok(None);
+    }
+    let p = c.degree();
+    if c.cpts().len() == p + 1 {
+        return Ok(Some((unit, within)));
+    }
+    let moved = knot_shift_bound(unit.cpts(), unit.knots(), p, gamma(4) + f64::MIN_POSITIVE)
+        .ok_or_else(|| SolidError::query(OP_UNIT, QueryFailure::BoundOverflows))?;
+    let bound = (within + moved) * (1.0 + gamma(2));
+    if !bound.is_finite() {
+        return Err(SolidError::query(OP_UNIT, QueryFailure::BoundOverflows));
+    }
+    Ok(Some((unit, bound)))
+}
+
+/// A bound of how far moving every knot of a B-spline curve by at most `delta` moves the curve
+/// (the control points kept): `None` where it cannot be formed (a degree of 0, knots that are not
+/// finite and non-decreasing or do not fit the points, a `delta` that is not finite and
+/// non-negative).
+///
+/// Claim (knot shift). Let `P₀ … Pₙ` be control points, `K` and `K′` non-decreasing knot vectors
+/// of `n + p + 2` knots, both clamped (the end knots `p + 1`-fold) on one domain, with
+/// `|K_j − K′_j| ≤ δ` for every `j`, and `C`, `C′` the degree-`p` curves of `P` on them. At every
+/// `t` of the domain
+///
+/// `|C(t) − C′(t)| ≤ Σ_{i ∈ A(t)} |P_{i+1} − P_i| · min(1, p δ / g′_i)`,
+///
+/// `g′_i = K′_{i+p+1} − K′_{i+1}` and `A(t)` the legs `i` with
+/// `K′_{i+1} − δ ≤ t ≤ K′_{i+p+1} + δ`. A leg with `g′_i = 0` counts its whole `|ΔPᵢ|`.
+///
+/// Proof. Write `N_m`, `N′_m` for the basis functions on `K`, `K′`; both sum to 1 on the domain
+/// (clamped), so `Σ_m P_m (N_m − N′_m) = Σ_m (P_m − P₀)(N_m − N′_m)`, and summing by parts
+/// `C − C′ = Σ_{i<n} (P_{i+1} − P_i) (R_i − R′_i)`, `R_i = Σ_{m>i} N_m`. By the derivative
+/// formula of B-splines (The NURBS Book, 2nd ed., eq. 2.7) the sum telescopes:
+/// `R_i′ = p N_{i+1,p−1} / (K_{i+p+1} − K_{i+1})`, which is the Curry–Schoenberg B-spline of the
+/// knots `K_{i+1} … K_{i+p+1}`, a probability density; by the Hermite–Genocchi formula it is the
+/// density of `X_i = Σ_j λ_j K_{i+1+j}`, `λ` uniform on the `p`-simplex. So `R_i(t) = P(X_i ≤ t)`
+/// (checked on `p = 1, 2` with the Bézier knots), and with the same `λ` for `K′`,
+/// `R′_i(t) = P(X′_i ≤ t)`, `|X_i − X′_i| ≤ Σ λ_j |K_j − K′_j| ≤ δ`. Hence
+/// `R_i(t − δ) ≤ R′_i(t) ≤ R_i(t + δ)` and the same with the two swapped, so
+/// `|R_i(t) − R′_i(t)| ≤ R′_i(t + δ) − R′_i(t) ≤ δ · sup (R′_i)′ ≤ p δ / g′_i` (`N ≤ 1`), and of
+/// course at most 1. It vanishes unless `t` lies between the smallest of `K_{i+1}, K′_{i+1}` and
+/// the largest of `K_{i+p+1}, K′_{i+p+1}`, inside the window of `A(t)`. ∎
+///
+/// So a knot error of `δ` moves a point by at most `δ |Q_i|`, `|Q_i| = p |ΔP_i| / g_i` the
+/// derivative control point's magnitude, for each leg whose window holds `t`: `p` legs where no
+/// knot lies within `2 δ` of `t`, and `p + r` with `r` knots there. That is the sense in which a
+/// B-spline moves "at most `L` per unit of knot error", `L` the largest `|Q_i|`: per leg, and
+/// the number of legs is `p` only away from knots (an estimate "`2 p L δ`", which this bound
+/// replaced, was never proved, and is not claimed for knots that cluster: with more than `2 p`
+/// windows over a point the proof above gives more terms, and none of the cases tried broke it).
+/// Where a knot is `p + 1`-fold inside the domain, or the knots coincide to rounding, `g′` is 0 and
+/// `|Q|` infinite: the leg then counts its whole `|ΔP_i|`, which no knot error can exceed, so
+/// such a curve gets a (large) bound, not a refusal, and the cap then declines it.
+///
+/// Computing it. The windows' ends are non-decreasing in `i` (the knots are), so the largest
+/// total weight over a point is found at a window's start, where the legs covering it are a
+/// contiguous range found by two pointers, and its weight is a difference of prefix sums. Each
+/// window is widened by `2 δ + 4 u M` (`M` the largest knot, so the rounding of its ends, at
+/// most `u M`, cannot narrow it below `δ`; the windows are taken closed). Roundings: each leg's
+/// length is `norm_up` of the coordinate differences, scaled by the largest so that nothing
+/// underflows and rounded up (`γ₈`, its three subtractions included), the share is a subtraction
+/// of knots, a product and a quotient (`γ₃`) and the weight one more product (`γ₁`), so each
+/// weight is within `γ₁₂ ≤ γ₁₆` of its exact value, and the prefix sums add `γ_(n)` each side of a
+/// difference: the result is `(best + 2 γ_(n+2) Σ w)(1 + γ₁₆)`, plus one subnormal step a leg for
+/// a weight that underflows (a product with a share below one is the one thing `norm_up` does not
+/// scale). A leg whose coordinates differ by so little that their squares underflow
+/// is read as its true length, not as zero.
+pub(crate) fn knot_shift_bound(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    delta: f64,
+) -> Option<f64> {
+    let n = points.len();
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+    if degree == 0
+        || n == 0
+        || knots.len() != n.checked_add(degree)?.checked_add(1)?
+        || !(delta >= 0.0 && delta.is_finite())
+        || knots.iter().any(|k| !k.is_finite())
+        || knots.windows(2).any(|w| w.first() > w.get(1))
+    {
+        return None;
+    }
+    let d = degree as f64;
+    let big = knots.iter().fold(0.0_f64, |m, k| m.max(k.abs()));
+    let slack = 2.0 * delta + 4.0 * UNIT * big;
+    let (mut lo, mut hi, mut weight) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, w) in points.windows(2).enumerate() {
+        let (c, e) = (w.first()?, w.get(1)?);
+        // Scaled and rounded up, so a leg of tiny coordinates is not read as zero.
+        let step = norm_up(e.x - c.x, e.y - c.y, e.z - c.z)?;
+        let (first, last) = (*knots.get(i + 1)?, *knots.get(i + degree + 1)?);
+        let gap = last - first;
+        let share = if gap > 0.0 {
+            (d * delta / gap).min(1.0)
+        } else {
+            1.0
+        };
+        lo.push(first - slack);
+        hi.push(last + slack);
+        weight.push(step * share);
+    }
+    let legs = weight.len();
+    let mut prefix = Vec::new();
+    prefix.push(0.0_f64);
+    for (i, w) in weight.iter().enumerate() {
+        prefix.push(prefix.get(i)? + w);
+    }
+    let total = *prefix.last()?;
+    let (mut from, mut to, mut best) = (0, 0, 0.0_f64);
+    for start in lo.iter().copied() {
+        while hi.get(from).is_some_and(|h| *h < start) {
+            from += 1;
+        }
+        while lo.get(to).is_some_and(|l| *l <= start) {
+            to += 1;
+        }
+        best = best.max(prefix.get(to)? - prefix.get(from)?);
+    }
+    let bound = (best + 2.0 * gamma(legs + 2) * total) * (1.0 + gamma(16))
+        + 4.0 * f64::from_bits(1) * legs as f64;
+    bound.is_finite().then_some(bound)
 }
 
 /// The common spans of `a` and `b` with their bounds, the refusals named by `op`: the one
@@ -1932,6 +2108,106 @@ mod tests {
                 for w in spans.windows(2) {
                     assert_eq!(w[0].to, w[1].from);
                 }
+            }
+        }
+    }
+
+    /// The clamped curve on `[0, w]` with the interior knots `w` times `inner`.
+    fn on_length(w: f64, inner: &[f64], points: &[[f64; 3]], degree: usize) -> Curve {
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend(inner.iter().map(|k| w * k));
+        knots.extend(vec![w; degree + 1]);
+        let pw = points
+            .iter()
+            .map(|&[x, y, z]| CPoint::from_point(Vec3::new(x, y, z)))
+            .collect();
+        Curve::new(pw, degree, knots).unwrap()
+    }
+
+    /// Dyadic knots times 49 are exact, and 1/49 is not: the mapped knots round. The bound holds
+    /// the gap between the mapped curve and the curve on the dyadic knots themselves, sampled at
+    /// the knots and between them (but for the evaluation's own rounding), for a pair of knots
+    /// `2^-30` apart. Degree 1, by hand: a leg from (2, 0) to (3, 1) runs between the two, and
+    /// the knot 24.5 becomes `1/2 - 2^-54`, so at 1/2 the mapped curve is `2^-54 / 2^-30 = 2^-24`
+    /// of that leg's √2 along it (8.4e-8) where the exact one has not begun it. The bound counts
+    /// `γ_4 / 2^-30 = 2^-21` of it (6.7e-7).
+    #[test]
+    fn the_rounding_of_mapped_knots_is_bounded() {
+        let near = 0.5 + det::powi(2.0_f64, -30);
+        for degree in 1..=5_usize {
+            let inner = [0.25, 0.5, near, 0.75];
+            let points: Vec<[f64; 3]> = (0_u32..)
+                .take(degree + 5)
+                .map(|i| [f64::from(i), f64::from(i % 2), 0.0])
+                .collect();
+            let exact = on_length(1.0, &inner, &points, degree);
+            let long = on_length(49.0, &inner, &points, degree);
+            let (unit, bound) = onto_unit_interval(&long, 0.0).unwrap().unwrap();
+            assert_eq!(unit.cpts(), exact.cpts());
+            assert_ne!(unit.knots(), exact.knots(), "a rounding to bound");
+            let mut largest = 0.0_f64;
+            for t in (0..=64)
+                .map(|i| f64::from(i) / 64.0)
+                .chain([near, (0.5 + near) / 2.0])
+            {
+                let (p, q) = (
+                    unit.eval(t, Side::Left).unwrap(),
+                    exact.eval(t, Side::Left).unwrap(),
+                );
+                largest = largest.max(p.distance(q));
+            }
+            assert!(
+                largest <= bound + 1e-13,
+                "degree {degree}: {largest} past {bound}"
+            );
+            if degree == 1 {
+                assert!(
+                    largest > 8e-8 && largest <= bound && bound < 7e-7,
+                    "{largest} {bound}"
+                );
+            }
+            // what the curve was within is added to
+            let (_, more) = onto_unit_interval(&long, 1.0).unwrap().unwrap();
+            assert!(more >= 1.0 + bound, "{more}");
+        }
+    }
+
+    /// Nothing is added where nothing rounds: a curve on `[0, 1]` and one of a single span.
+    /// A knot that `[0, 1]` cannot keep apart from the end, and a domain whose length has no
+    /// reciprocal, give no curve; what [`certified_distance`] refuses is refused.
+    #[test]
+    fn a_mapping_that_does_not_round_adds_nothing_and_one_that_loses_a_span_is_none() {
+        let within = 0.125;
+        let on_unit = spline(&WAVE, 3);
+        assert_eq!(
+            onto_unit_interval(&on_unit, within).unwrap(),
+            Some((on_unit.clone(), within))
+        );
+        let one_span = on_length(49.0, &[], &WAVE[..4], 3);
+        let (unit, bound) = onto_unit_interval(&one_span, within).unwrap().unwrap();
+        assert_eq!((unit.knots().last(), bound), (Some(&1.0), within));
+        let pw = |n: usize| -> Vec<CPoint> {
+            WAVE[..n]
+                .iter()
+                .map(|&[x, y, z]| CPoint::from_point(Vec3::new(x, y, z)))
+                .collect()
+        };
+        let last = 1.0 - f64::EPSILON / 2.0;
+        let lost = Curve::new(pw(3), 1, vec![-1.0, -1.0, last, 1.0, 1.0]).unwrap();
+        assert_eq!(onto_unit_interval(&lost, within).unwrap(), None);
+        let far = f64::MAX;
+        let endless = Curve::new(pw(3), 1, vec![-far, -far, 0.0, far, far]).unwrap();
+        assert_eq!(onto_unit_interval(&endless, within).unwrap(), None);
+        let unclamped = Curve::new(pw(3), 1, vec![0.0, 1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert!(onto_unit_interval(&unclamped, within).is_err());
+        // What is no bound is refused, also where nothing would have been added to it.
+        for no_bound in [f64::NAN, f64::INFINITY, -1e-9] {
+            for c in [&on_unit, &one_span, &lost] {
+                let refused = onto_unit_interval(c, no_bound);
+                assert!(
+                    matches!(refused, Err(SolidError::InvalidInput { .. })),
+                    "{no_bound}: {refused:?}"
+                );
             }
         }
     }

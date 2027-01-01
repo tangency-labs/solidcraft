@@ -3567,6 +3567,10 @@ pub fn offset_ends_on_surface_over(
 /// circle's arc. Refused when the measured deviation is still past `tolerance` at the kernel's
 /// most stations.
 ///
+/// On a cylinder the arc is built on its continued exact support, including portions outside
+/// the face's box. A caller that needs only the portions on the face clips the returned arc
+/// against the original face boundary.
+///
 /// # Errors
 /// [`Error::Argument`] for a radius or a tolerance not finite and positive, a coordinate past the
 /// bound, or a sheet that is not one face with a surface; [`Error::OffsetPastTolerance`] for an

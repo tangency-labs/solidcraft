@@ -5,10 +5,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use cad_geom::about_line::{lean, off_line};
+use cad_geom::round_form::RoundForm;
+use cad_geom::stock_surf::runs_near;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurve, FaceSurface};
 
+use crate::room::alike;
 use crate::surf::Surf;
 
 /// Points read along each rim edge.
@@ -43,9 +47,7 @@ impl Rim {
 
     /// The way the edge runs near `p` (a point of it), from the points read along it.
     pub(crate) fn along(&self, p: Vec3) -> Option<Vec3> {
-        let (nearest, _) = self.ps.iter().enumerate().min_by(|(_, a), (_, b)| (**a - p).len().total_cmp(&(**b - p).len()))?;
-        let (before, after) = (self.ps.get(nearest.saturating_sub(1))?, self.ps.get((nearest + 1).min(self.ps.len() - 1))?);
-        (*after - *before).normalized()
+        runs_near(&self.ps, p)
     }
 
     /// Whether every point of the edge is further than `reach` from `p` (by its box).
@@ -60,7 +62,7 @@ impl Rim {
     /// leaving the plane at once. An edge that lies in the plane (a leg that runs along its
     /// face's rim) crosses nothing.
     pub(crate) fn crossings(&self, on: Vec3, t: Vec3, out: &mut Vec<Vec3>) {
-        let g = |p: Vec3| (p - on).dot(t);
+        let g = |p: Vec3| lean(p - on, t);
         let side: Vec<f64> = self.ps.iter().map(|&p| g(p)).collect();
         let on_plane = |i: usize| side.get(i).is_some_and(|x| x.abs() <= ON_PLANE);
         // The last sample off the plane before `i`.
@@ -122,8 +124,10 @@ impl Rim {
 
 /// One face of a part.
 pub(crate) struct Face {
-    /// `None` for a face that is no plane or cylinder, or whose material side cannot be read.
+    /// `None` for a face with none of [`Surf`]'s forms, or whose material side cannot be read.
     pub surf: Option<Surf>,
+    /// The edges round it. Round a ball, cone or ring in several faces (a ball is two or more, split
+    /// from pole to pole): the edges round them all, for a leg runs over a split as if it were not there.
     pub rims: Vec<Rim>,
     /// What the kernel said of a leg that starts on a rim edge (by its edge): the side of the
     /// edge the leg set off to, and whether it stayed on the face. One question to an edge: a
@@ -153,13 +157,12 @@ impl<'a> Part<'a> {
         if let Some(face) = self.faces.borrow().get(&f) {
             return face.clone();
         }
-        let face = Rc::new(Face {
-            surf: surface(self.body, f),
-            rims: rims(self.body, f),
-            starts: RefCell::default(),
-            beyond: RefCell::default(),
-            left: RefCell::default(),
-        });
+        let surf = surface(self.body, f).or_else(|| rounded(self.body, f));
+        let mut round_it = rims(self.body, f);
+        if let Some(own) = surf.filter(Surf::round) {
+            unsplit(self.body, f, &own, &mut round_it);
+        }
+        let face = Rc::new(Face { surf, rims: round_it, starts: RefCell::default(), beyond: RefCell::default(), left: RefCell::default() });
         self.faces.borrow_mut().insert(f, face.clone());
         face
     }
@@ -180,13 +183,45 @@ pub(crate) fn surface(body: &Body, f: usize) -> Option<Surf> {
                 None => {
                     let p = rim_point(body, f)?;
                     let n = body.face_normal_at(f, p).ok().flatten()?;
-                    let v = p - origin;
-                    if (v - axis * v.dot(axis)).dot(n) >= 0.0 { 1.0 } else { -1.0 }
+                    if lean(off_line(p, origin, axis), n) >= 0.0 { 1.0 } else { -1.0 }
                 }
             };
             Some(Surf::Cylinder { origin, axis, radius, out })
         }
         _ => None,
+    }
+}
+
+/// Face `f`'s surface when it is a ball's, a cone's or a ring's. Which side its material is on is
+/// the kernel's normal at a point of its rim.
+fn rounded(body: &Body, f: usize) -> Option<Surf> {
+    let form = match solidcraft_kernel::face_surface(body, f)? {
+        FaceSurface::Sphere { center, radius } => RoundForm::Sphere { center, radius },
+        FaceSurface::Cone { apex, axis, half_angle } => RoundForm::Cone { apex, axis: axis.vec(), half_angle },
+        FaceSurface::Torus { center, axis, major, minor } if major > minor => RoundForm::Torus { center, axis: axis.vec(), major, minor },
+        _ => return None,
+    };
+    let p = rim_point(body, f)?;
+    let side = lean(form.normal(p)?, body.face_normal_at(f, p).ok().flatten()?);
+    (side.abs() > 0.5).then(|| Surf::Round { form, out: side.signum() })
+}
+
+/// `round_it`, the edges round face `f` on the surface `own`, made the edges round it and every face
+/// that carries it on over the same surface.
+fn unsplit(body: &Body, f: usize, own: &Surf, round_it: &mut Vec<Rim>) {
+    let mut taken = vec![f];
+    let mut k = 0;
+    while let Some(other) = round_it.get(k).map(|rim| rim.other) {
+        match other {
+            Some(g) if taken.contains(&g) => {
+                round_it.remove(k);
+            }
+            Some(g) if rounded(body, g).is_some_and(|other| alike(own, &other)) => {
+                taken.push(g);
+                round_it.extend(rims(body, g));
+            }
+            _ => k += 1,
+        }
     }
 }
 
@@ -199,7 +234,7 @@ fn rim_point(body: &Body, f: usize) -> Option<Vec3> {
 }
 
 /// The edges round face `f`, each once; a seam (an edge the face uses on both sides) is no rim.
-fn rims(body: &Body, f: usize) -> Vec<Rim> {
+pub(crate) fn rims(body: &Body, f: usize) -> Vec<Rim> {
     let topology = body.topology();
     let mut out: Vec<Rim> = Vec::new();
     for (edge, _) in topology.face_edge_loops(f).unwrap_or_default().into_iter().flatten() {

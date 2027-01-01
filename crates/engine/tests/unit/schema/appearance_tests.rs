@@ -14,13 +14,13 @@ use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AppearanceAssignParams>(),
-        &["appearance", "bodies", "body", "color", "components", "entry", "faces", "name", "opacity", "pbr"],
+        &["appearance", "bodies", "body", "color", "components", "emissive", "entry", "faces", "name", "opacity", "pbr"],
     );
     assert_keys(input_schema_for::<AppearanceChainParams>(), &["target"]);
     assert_keys(input_schema_for::<AppearanceLibraryParams>(), &[]);
     assert_keys(input_schema_for::<AppearanceFavoriteParams>(), &["favorite", "look"]);
     assert_keys(input_schema_for::<AppearanceListParams>(), &["active_only", "body"]);
-    assert_keys(input_schema_for::<AppearancePaintParams>(), &["appearance", "color", "done", "name", "opacity", "pbr"]);
+    assert_keys(input_schema_for::<AppearancePaintParams>(), &["appearance", "color", "done", "emissive", "name", "opacity", "pbr"]);
     assert_keys(input_schema_for::<AppearancePasteParams>(), &["bodies", "body", "components", "faces"]);
     assert_keys(input_schema_for::<AppearancePickUpParams>(), &["target"]);
     assert_keys(input_schema_for::<AppearanceReplaceParams>(), &["from", "scope", "to"]);
@@ -37,6 +37,10 @@ fn strict_keeps_todays_errors() {
         ("appearance.assign", json!({"color": "#ff0000", "pbr": {"metallic": 1}})),
         ("appearance.assign", json!({"color": "#ff0000", "pbr": {"metallic": "1", "roughness": 0.5, "dielectric_ior": 1.5}})),
         ("appearance.assign", json!({"color": "#ff0000", "pbr": {"metallic": 2, "roughness": 0.5, "dielectric_ior": 1.5}})),
+        ("appearance.assign", json!({"color": "#ff0000", "emissive": {"color": "#ff0000"}})),
+        ("appearance.assign", json!({"color": "#ff0000", "emissive": {"color": "red", "strength": 1}})),
+        ("appearance.assign", json!({"color": "#ff0000", "emissive": {"color": "#ff0000", "strength": -1}})),
+        ("appearance.assign", json!({"color": "#ff0000", "emissive": {"color": "#ff0000", "strength": 10001}})),
         // The paint request reads its look through the same parser, so its refusals are the same.
         ("appearance.paint", json!({"color": "red"})),
         ("appearance.paint", json!({"color": "#ff0000", "name": ""})),
@@ -339,9 +343,10 @@ fn a_copied_look_answers_with_its_schema() {
     let made = run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
     let body = made["created_bodies"][0].as_str().unwrap_or_default().to_string();
     let pbr = json!({"metallic": 0.2, "roughness": 0.3, "dielectric_ior": 1.6});
-    run("appearance.assign", json!({"bodies": [body], "color": "#345678", "name": "Copied", "pbr": pbr.clone()}));
+    let emissive = json!({"color": "#ff2800", "strength": 2.5});
+    run("appearance.assign", json!({"bodies": [body], "color": "#345678", "name": "Copied", "pbr": pbr.clone(), "emissive": emissive.clone()}));
     let copied = run("appearance.copy", json!({"target": {"body": body}}));
-    assert_eq!(copied["look"], json!({"name": "Copied", "color": "#345678", "opacity": 1.0, "pbr": pbr}), "{copied}");
+    assert_eq!(copied["look"], json!({"name": "Copied", "color": "#345678", "opacity": 1.0, "pbr": pbr, "emissive": emissive}), "{copied}");
     assert!(copied.get("param_warnings").is_none(), "{copied}");
     matches(output_schema_for::<AppearanceCopyResult>(), "appearance.copy", &copied);
     // A face of that body reads the same look, and the clipboard is what paste applies.
@@ -378,7 +383,7 @@ fn paste_takes_the_targets_and_no_look_of_its_own() {
         let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.paste", &p).err().map(|e| e.to_string())
     };
-    for key in ["appearance", "color", "opacity", "name", "pbr"] {
+    for key in ["appearance", "color", "opacity", "name", "pbr", "emissive"] {
         let mut p = json!({"bodies": ["Box1"]});
         p[key] = json!("#ff0000");
         for level in [ParamCheck::Off, ParamCheck::Warn] {

@@ -769,3 +769,38 @@ fn cavities_sharing_an_edge_are_cut_saved_and_cut_again() {
     let record = three.to_native().unwrap();
     assert_eq!((record.regions.len(), record.shells.len(), record.faces.len()), (5, 4, 24));
 }
+
+/// tangency-labs/solidcraft#40674: a cylinder of radius 5 and height 20 in two halves through
+/// its axis, the half without the seam slid `d` along the cut and the half with the seam joined
+/// into it, each handed over through its record as the app hands SMLib a body. The wall that
+/// takes the seam in was itself made by a merge, so its seam edge lay between two faces until
+/// then and was not looked at again: it stayed `d` beside the merged wall's seam, and the join
+/// was refused by the seam test (#36) from 2e-9 to 5e-7. It is the whole cylinder: two caps
+/// and one wall, `pi 25 20`.
+#[test]
+fn split_halves_of_a_cylinder_a_hair_along_the_cut_join_into_one_cylinder() {
+    let tau = std::f64::consts::TAU;
+    // the seam at 0.6131 rad, on the side x > 0, as Cylinder makes it
+    let circle = crate::sweeps::Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: 0.6131,
+        end: 0.6131 + tau,
+    };
+    let rod = Brep::extrude(&[circle], [0.0, 0.0, 1.0], 20.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let handed_over = |b: &Brep| Brep::from_record(&b.to_native().unwrap(), true).unwrap();
+    let half = |x: f64| rod.boolean(&Brep::make_box([x, -10.0, -5.0], [10.0, 20.0, 30.0]).unwrap(), BooleanOp::Intersect).unwrap().unwrap();
+    let (seamless, with_seam) = (handed_over(&half(-10.0)), handed_over(&half(0.0)));
+    for d in [0.0, 2e-9, 1e-8, 1e-7, 5e-7] {
+        let slide = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, d, 0.0, 1.0]];
+        let slid = handed_over(&seamless.transformed(&slide).unwrap());
+        let joined = slid.boolean_tagged(&with_seam, BooleanOp::Union).unwrap_or_else(|e| panic!("{d:e}: {e}")).unwrap();
+        let kept = handed_over(&joined);
+        let report = kept.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d:e}: {}", report.text);
+        assert_eq!(kept.counts().unwrap(), [3, 5, 4], "{d:e}");
+        assert_close(volume(&kept), std::f64::consts::PI * 25.0 * 20.0, 1e-9, "the cylinder");
+    }
+}

@@ -1081,6 +1081,22 @@ pub(crate) fn probe<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Not upstream: the largest tolerance of face `f`, its edges and its vertices.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(crate) fn widest_tolerance(b: &Brep, f: FaceId) -> Result<f64> {
+    let mut tol = fp2::tolerance(b, f)?;
+    for e in topology_traverser::face_edges(b, f)? {
+        tol = tol.max(edge::tolerance(b, e)?);
+    }
+    for v in super::p2::face_vertices(b, f, false, None)? {
+        tol = tol.max(vertex::tolerance(b, v)?);
+    }
+    Ok(tol)
+}
+
 /// Not upstream: a box that provably holds every point of the face within its zone
 /// tolerance, or `None` when none is known; for ruling out pairs of faces that cannot meet
 /// (the boolean's face pairs). [`calculate_bounding_box`]'s box of a curved face is its
@@ -1194,28 +1210,10 @@ pub(super) fn proved_domain(
     // were read (a trim made there can have raised its edge's tolerance to cover it)
     let mut tol: f64 = 0.0;
     for on in [b, trims_on] {
-        let Some(t) = probe(fp2::tolerance(on, f))? else {
+        let Some(t) = probe(widest_tolerance(on, f))? else {
             return Ok(None);
         };
         tol = tol.max(t);
-        let Some(edges) = probe(topology_traverser::face_edges(on, f))? else {
-            return Ok(None);
-        };
-        for e in edges {
-            let Some(t) = probe(edge::tolerance(on, e))? else {
-                return Ok(None);
-            };
-            tol = tol.max(t);
-        }
-        let Some(vertices) = probe(super::p2::face_vertices(on, f, false, None))? else {
-            return Ok(None);
-        };
-        for v in vertices {
-            let Some(t) = probe(vertex::tolerance(on, v))? else {
-                return Ok(None);
-            };
-            tol = tol.max(t);
-        }
     }
     // twice it: the trims the intersections make on `b` later, which may differ from those
     // made on the copy by up to their own raise of that tolerance, are covered too
@@ -2115,6 +2113,22 @@ pub fn point_on_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<Point3>> {
+    point_on_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_on_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_on_face_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
     point_on_face_within(k, b, f, point, tolerance, Point3dClassifyOptions::default())
 }
 
@@ -2131,6 +2145,22 @@ pub fn point_on_face(
 pub fn point_within_face_outline(
     k: &Kernel,
     b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
+    point_within_face_outline_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_within_face_outline`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written
+/// only where the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_within_face_outline_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
@@ -2192,14 +2222,16 @@ pub fn point_inside_face_edit(
 /// [`point_on_face`] with the classification's loop options `opts`.
 fn point_on_face_within(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point3>> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(None);
     };
     if !matches!(
@@ -2208,7 +2240,7 @@ fn point_on_face_within(
     ) {
         return Ok(None);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(None);
@@ -2790,6 +2822,16 @@ mod tests {
             ray.max_at(2) >= 1.0,
             "the ray box holds the bulge at z = 1: {ray:?}"
         );
+        // k360: a point under the bulge, over the loose box, is not clear of the body
+        let query = BrepQuery::of_brep(&b);
+        for (z, clear) in [(0.5, false), (3.0, true)] {
+            let at = Point3::new(0.5, 0.5, z);
+            assert_eq!(
+                query.is_clear_of(&k, &mut b, at, 0.0).unwrap(),
+                clear,
+                "{z}"
+            );
+        }
         let bulge = [0.5, 0.5, 1.0];
         assert!(
             bulge

@@ -11,6 +11,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
+use crate::dialogs::measure_picks;
 
 /// A measurement running beside the window. Dropped with the panel or for other picks, it is
 /// asked to stop.
@@ -47,12 +48,12 @@ pub(crate) enum Started {
     Running(Measuring),
 }
 
-/// Measure `items`: beside the window where the app works off its thread, here otherwise
+/// Measure `items` ([`measure_picks`]): beside the window where the app works off its thread, here otherwise
 /// (headless, on the web, or when no thread starts).
-pub(crate) fn start(app: &SolveApp, items: &[Sel]) -> Started {
-    let Some(wait) = app.apply_off_thread else { return Started::Done(app.session.measure_items(items)) };
+pub(crate) fn start(app: &SolveApp, items: &[Sel], asked: bool) -> Started {
+    let Some(wait) = app.apply_off_thread else { return Started::Done(measure_picks(&app.session, items, asked)) };
     let progress = Arc::new(Progress::default());
-    let Some(rx) = beside(app, items, progress.clone()) else { return Started::Done(app.session.measure_items(items)) };
+    let Some(rx) = beside(app, items, asked, progress.clone()) else { return Started::Done(measure_picks(&app.session, items, asked)) };
     match rx.recv_timeout(wait) {
         Ok(result) => Started::Done(result),
         Err(RecvTimeoutError::Timeout) => Started::Running(Measuring(Arc::new(Running { rx: Mutex::new(rx), progress }))),
@@ -66,7 +67,7 @@ fn failed() -> Value {
 
 /// Measure `items` on a copy of the session, on a worker watched by `progress`.
 #[cfg(not(target_arch = "wasm32"))]
-fn beside(app: &SolveApp, items: &[Sel], progress: Arc<Progress>) -> Option<Receiver<Value>> {
+fn beside(app: &SolveApp, items: &[Sel], asked: bool, progress: Arc<Progress>) -> Option<Receiver<Value>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (mut copy, items) = (app.session.scratch(), items.to_vec());
     // Measured as the window's own session shows it: a cut face where the section on show cuts,
@@ -80,7 +81,7 @@ fn beside(app: &SolveApp, items: &[Sel], progress: Arc<Progress>) -> Option<Rece
     std::thread::Builder::new()
         .name("measure".into())
         .spawn(move || {
-            let result = solidcraft_engine::doc::progress::watch(progress, || copy.measure_items(&items));
+            let result = solidcraft_engine::doc::progress::watch(progress, || measure_picks(&copy, &items, asked));
             #[cfg(test)]
             if let Some(gate) = gate
                 && let Ok(gate) = gate.lock()
@@ -95,6 +96,6 @@ fn beside(app: &SolveApp, items: &[Sel], progress: Arc<Progress>) -> Option<Rece
 
 /// No threads on the web: measured in place.
 #[cfg(target_arch = "wasm32")]
-fn beside(_app: &SolveApp, _items: &[Sel], _progress: Arc<Progress>) -> Option<Receiver<Value>> {
+fn beside(_app: &SolveApp, _items: &[Sel], _asked: bool, _progress: Arc<Progress>) -> Option<Receiver<Value>> {
     None
 }

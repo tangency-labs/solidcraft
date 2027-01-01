@@ -19,7 +19,7 @@
 
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -120,11 +120,60 @@ struct BodyFaces {
     planes: Vec<PlaneFace>,
     /// Every face's box from the kernel, read at the first hole that measures a plane face.
     boxes: OnceCell<Option<Vec<Aabb3>>>,
+    /// Exact distances from a point to a plane face, by the face and [`point_key`], measured
+    /// ahead in one kernel call ([`BodyFaces::measure_ahead`]).
+    measured: HashMap<(usize, [u64; 3]), f64>,
 }
 
 impl BodyFaces {
+    /// Tells [`host_deviation`] ahead what it is going to ask for at the ends of `open`, since a
+    /// call a point made the time grow with the square of the holes on one face (#42840). Where
+    /// one plane face alone can be a hole's at an end, and it shares an edge with the hole's wall,
+    /// the rim is on it: it is the hole's radius away, with nothing to measure. The others are
+    /// measured in one kernel call; what is left out here is measured there.
+    fn measure_ahead(&mut self, body: &Body, open: &[OpenRun]) {
+        if body.held_body().is_some() {
+            return;
+        }
+        let Ok(record) = body.try_record() else { return };
+        let mut meeting: HashSet<(usize, usize)> = HashSet::new();
+        for edge in &record.edges {
+            for a in &edge.uses {
+                meeting.extend(edge.uses.iter().map(|b| (a.face as usize, b.face as usize)));
+            }
+        }
+        let boxes = self.boxes.get_or_init(|| body.face_boxes());
+        let mut pairs = Vec::new();
+        for hole in open {
+            let radius = hole.run.r_lo.max(hole.run.r_hi);
+            let reach = radius * 1.001 + 1e-6;
+            for (end, out, r) in hole.run.ends() {
+                let near: Vec<usize> = self
+                    .planes
+                    .iter()
+                    .filter(|p| cosine(out, p.normal) > 1e-9 && along(p.point, p.normal, end).abs() <= reach)
+                    .filter(|p| boxes.as_ref().and_then(|v| v.get(p.face)).is_none_or(|x| !beyond(x, end, reach * 2.0)))
+                    .map(|p| p.face)
+                    .collect();
+                match (near.as_slice(), hole.wall) {
+                    (&[face], Some(wall)) if meeting.contains(&(face, wall)) => {
+                        self.measured.insert((face, point_key(end)), r);
+                    }
+                    _ => pairs.extend(near.iter().map(|&face| (face, [end.x, end.y, end.z]))),
+                }
+            }
+        }
+        if !pairs.is_empty()
+            && let Ok(found) = body.closest_on_faces(&pairs)
+        {
+            let known = pairs.iter().zip(found).filter_map(|(&(face, p), c)| Some(((face, p.map(f64::to_bits)), c?.distance)));
+            self.measured.extend(known);
+        }
+    }
+
     fn of(body: &Body) -> Self {
-        let mut out = BodyFaces { cones: Vec::new(), thread_seats: HashMap::new(), planes: Vec::new(), boxes: OnceCell::new() };
+        let mut out =
+            BodyFaces { cones: Vec::new(), thread_seats: HashMap::new(), planes: Vec::new(), boxes: OnceCell::new(), measured: HashMap::new() };
         for face in 0..body.face_count() {
             match solidcraft_kernel::face_surface(body, face) {
                 Some(FaceSurface::Cone { apex, axis, half_angle }) => out.cones.push(ConeFace { face, apex, axis: axis.vec(), half: half_angle }),
@@ -318,7 +367,8 @@ fn body_holes<'a>(
     if bores.len() > MAX_BORES {
         return Err(format!("more than {MAX_BORES} bores"));
     }
-    let faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
+    let mut faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
+    faces.cones.retain(|c| !taper_thread_crest(c, threads));
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut open: Vec<_> = runs
@@ -330,12 +380,28 @@ fn body_holes<'a>(
         })
         .collect();
     find_bore_faces(&b.body, &mut open);
+    faces.measure_ahead(&b.body, &open);
     let mut found: Vec<Found> = open.into_iter().map(|hole| one_hole(doc, b, &faces, hole, threads, tolerance, &mut sources)).collect();
     found.sort_by(|a, c| {
         let (p, q) = (a.hole.center, c.hole.center);
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
     });
     Ok(found)
+}
+
+/// Whether cone `c` is the crests of a modelled taper thread (NPT, Rc: 1:16 on the diameter):
+/// that cone is the thread, not a countersink of its hole.
+fn taper_thread_crest(c: &ConeFace, threads: &[(&ThreadInfo, bool)]) -> bool {
+    threads.iter().any(|&(t, modeled)| {
+        let axis = t.axis.vec();
+        modeled
+            && cosine(c.axis, axis).abs() >= PARALLEL
+            && off_line(t.axis_point, axis, c.apex) <= COAXIAL_MM
+            && solidcraft_doc::read_thread(&t.designation)
+                .ok()
+                .and_then(|s| s.taper)
+                .is_some_and(|taper| (c.half - (taper * 0.5).det_atan()).abs() <= 1e-6)
+    })
 }
 
 #[derive(Default)]
@@ -1040,6 +1106,9 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
+        if let Some(&d) = faces.measured.get(&(p.face, point_key(entry))) {
+            return d;
+        }
         #[cfg(test)]
         EXACT_CALLS.with(|n| n.set(n.get() + 1));
         solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
@@ -1418,6 +1487,24 @@ mod backing_face_tests {
             }
         }
         (old, new)
+    }
+
+    /// #42840: holes on one face are told ahead by the edge each wall shares with it, so none
+    /// is measured one by one, and the answer is the one measuring gives.
+    #[test]
+    fn holes_on_one_face_are_not_measured_one_by_one() {
+        let s = session(&[
+            ("solid.box", json!({"length": 80, "width": 20, "height": 30, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [10, 10, 30], "diameter": 4, "extent": "through_all", "name": "Hole"})),
+            ("solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 12})),
+        ]);
+        calls();
+        let st = s.world_state().unwrap();
+        let found = body_holes(&s.doc, None, &st.bodies[0], &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
+        assert_eq!((found.len(), calls()), (5, 0));
+        for f in &found {
+            assert_eq!(f.hole.normal_deviation_deg, Some(0.0), "{:?}", f.hole.center);
+        }
     }
 
     #[test]
