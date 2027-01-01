@@ -73,6 +73,70 @@ use super::units::{self, Context, Units};
 /// Deepest assembly nesting, and deepest chain of mapped items, read: the root is at depth 0,
 /// so at most 33 levels.
 pub const MAX_ASSEMBLY_DEPTH: usize = 32;
+/// Bytes of names that are kept again at each place that lists them, beside four times the file's
+/// own length.
+const MAX_COPIED_TEXT: usize = 64 << 20;
+/// Steps of reading styles, beside [`STYLE_STEPS`] for each styled item.
+const MAX_STYLE_STEPS: usize = 8_000_000;
+/// Steps of reading one styled item's styles: a style kept is eight, an element looked at is one.
+const STYLE_STEPS: usize = 64;
+
+/// What is left for the parts of a file that are kept at every place that names them. What is past
+/// it is left out, and [`Copies::notes`] says so.
+struct Copies {
+    text: usize,
+    styles: usize,
+    /// A name was left out.
+    no_name: bool,
+    /// A styled item was left out.
+    no_style: bool,
+}
+
+impl Copies {
+    fn of(ex: &Exchange) -> Self {
+        Self::new(
+            MAX_COPIED_TEXT.saturating_add(ex.source_bytes.saturating_mul(4)),
+            MAX_STYLE_STEPS,
+        )
+    }
+
+    fn new(text: usize, styles: usize) -> Self {
+        Self {
+            text,
+            styles,
+            no_name: false,
+            no_style: false,
+        }
+    }
+
+    /// `name`, counted; empty where it doesn't fit, and then not copied either: the names past the
+    /// limit are still read, as often as the file gives them.
+    fn name(&mut self, name: &str) -> String {
+        if let Some(left) = self.text.checked_sub(name.len()) {
+            self.text = left;
+            return name.to_string();
+        }
+        self.no_name = true;
+        String::new()
+    }
+
+    /// `n` more steps of reading styles; none where they don't fit.
+    fn style_steps(&mut self, n: usize) -> Option<()> {
+        self.styles = self.styles.checked_sub(n)?;
+        Some(())
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let note = |what: &str| {
+            format!("Some {what} in this file were left out because it repeats them too often.")
+        };
+        let said = [(self.no_name, "names"), (self.no_style, "colours")];
+        said.iter()
+            .filter(|(out, _)| *out)
+            .map(|(_, what)| note(what))
+            .collect()
+    }
+}
 /// Most instances [`ProductStructure::instances`] expands (a sub-assembly used twice at every
 /// level would otherwise grow exponentially).
 pub const MAX_VISITS: usize = 100_000;
@@ -408,7 +472,11 @@ fn reference(p: Option<&Param>, what: &str) -> R<u64> {
 
 /// A string attribute; `$`, or anything that is not a string, is empty.
 fn text(p: Option<&Param>) -> String {
-    p.and_then(Param::as_str).unwrap_or("").to_string()
+    str_of(p).to_string()
+}
+
+fn str_of(p: Option<&Param>) -> &str {
+    p.and_then(Param::as_str).unwrap_or("")
 }
 
 fn colour_number(p: Option<&Param>, what: &str) -> R<f64> {
@@ -604,12 +672,12 @@ fn frame(ex: &Exchange, id: u64, units: Units) -> R<Frame> {
 }
 
 /// A colour entity: `COLOUR_RGB` or `DRAUGHTING_PRE_DEFINED_COLOUR`; any other kind is none.
-fn colour(ex: &Exchange, id: u64) -> R<Option<Colour>> {
+fn colour(ex: &Exchange, id: u64, copies: &mut Copies) -> R<Option<Colour>> {
     let e = entity(ex, id)?;
     let p = e.params();
     match e.name() {
         "COLOUR_RGB" => Ok(Some(Colour::Rgb {
-            name: text(p.first()),
+            name: copies.name(str_of(p.first())),
             rgb: [
                 colour_number(p.get(1), "red")?,
                 colour_number(p.get(2), "green")?,
@@ -617,9 +685,12 @@ fn colour(ex: &Exchange, id: u64) -> R<Option<Colour>> {
             ],
         })),
         "DRAUGHTING_PRE_DEFINED_COLOUR" => {
-            let name = text(p.first());
-            let rgb = pre_defined_rgb(&name);
-            Ok(Some(Colour::PreDefined { name, rgb }))
+            let name = str_of(p.first());
+            let rgb = pre_defined_rgb(name);
+            Ok(Some(Colour::PreDefined {
+                name: copies.name(name),
+                rgb,
+            }))
         }
         _ => Ok(None),
     }
@@ -627,14 +698,18 @@ fn colour(ex: &Exchange, id: u64) -> R<Option<Colour>> {
 
 /// The references of a list parameter.
 fn refs<'a>(p: Option<&'a Param>, what: &str) -> R<impl Iterator<Item = u64> + 'a> {
-    let list = p
-        .and_then(Param::as_list)
-        .ok_or_else(|| format!("{what}: expected a list"))?;
-    Ok(list.iter().filter_map(Param::as_ref_id))
+    Ok(list(p, what)?.iter().filter_map(Param::as_ref_id))
 }
 
-/// A `SURFACE_STYLE_USAGE`'s side and its side style's colours.
-fn surface_style(ex: &Exchange, usage: &Entity) -> R<SurfaceStyle> {
+/// A list parameter, for a list that many places name: each entry is a step, also one that is no
+/// reference.
+fn list<'a>(p: Option<&'a Param>, what: &str) -> R<&'a [Param]> {
+    p.and_then(Param::as_list)
+        .ok_or_else(|| format!("{what}: expected a list"))
+}
+
+/// A `SURFACE_STYLE_USAGE`'s side and its side style's colours; `None` past the steps [`Copies`] has.
+fn surface_style(ex: &Exchange, usage: &Entity, copies: &mut Copies) -> R<Option<SurfaceStyle>> {
     let p = usage.params();
     let side = match p.first().and_then(Param::as_enum) {
         Some("POSITIVE") => Side::Positive,
@@ -649,18 +724,27 @@ fn surface_style(ex: &Exchange, usage: &Entity) -> R<SurfaceStyle> {
     };
     let side_style = entity(ex, reference(p.get(1), "surface style usage")?)?;
     if side_style.name() != "SURFACE_SIDE_STYLE" {
-        return Ok(out);
+        return Ok(Some(out));
     }
-    for id in refs(side_style.params().get(1), "surface side style")? {
+    for p in list(side_style.params().get(1), "surface side style")? {
+        if copies.style_steps(1).is_none() {
+            return Ok(None);
+        }
+        let Some(id) = p.as_ref_id() else { continue };
         let element = entity(ex, id)?;
         let ep = element.params();
         match element.name() {
             "SURFACE_STYLE_FILL_AREA" if out.fill.is_none() => {
                 let fill = entity(ex, reference(ep.first(), "surface style fill area")?)?;
-                for c in refs(fill.params().get(1), "fill area style")? {
+                for p in list(fill.params().get(1), "fill area style")? {
+                    if copies.style_steps(1).is_none() {
+                        return Ok(None);
+                    }
+                    let Some(c) = p.as_ref_id() else { continue };
                     let fc = entity(ex, c)?;
                     if fc.name() == "FILL_AREA_STYLE_COLOUR" {
-                        out.fill = colour(ex, reference(fc.params().get(1), "fill colour")?)?;
+                        out.fill =
+                            colour(ex, reference(fc.params().get(1), "fill colour")?, copies)?;
                         if out.fill.is_some() {
                             break;
                         }
@@ -670,9 +754,19 @@ fn surface_style(ex: &Exchange, usage: &Entity) -> R<SurfaceStyle> {
             "SURFACE_STYLE_RENDERING" | "SURFACE_STYLE_RENDERING_WITH_PROPERTIES"
                 if out.rendering.is_none() =>
             {
-                out.rendering = colour(ex, reference(ep.get(1), "surface rendering colour")?)?;
+                out.rendering = colour(
+                    ex,
+                    reference(ep.get(1), "surface rendering colour")?,
+                    copies,
+                )?;
                 if element.name() == "SURFACE_STYLE_RENDERING_WITH_PROPERTIES" {
-                    for prop in refs(ep.get(2), "rendering properties")? {
+                    for p in list(ep.get(2), "rendering properties")? {
+                        if copies.style_steps(1).is_none() {
+                            return Ok(None);
+                        }
+                        let Some(prop) = p.as_ref_id() else {
+                            continue;
+                        };
                         let pe = entity(ex, prop)?;
                         if pe.name() == "SURFACE_STYLE_TRANSPARENT" {
                             out.transparency =
@@ -685,34 +779,52 @@ fn surface_style(ex: &Exchange, usage: &Entity) -> R<SurfaceStyle> {
             _ => {}
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The styles a `PRESENTATION_STYLE_ASSIGNMENT` (or a style the styled item lists directly)
-/// gives, added to `out`.
-fn add_styles(ex: &Exchange, id: u64, out: &mut StyledItem, nested: bool) -> R<()> {
+/// gives, added to `out`. False past the steps [`Copies`] has.
+fn add_styles(
+    ex: &Exchange,
+    id: u64,
+    out: &mut StyledItem,
+    nested: bool,
+    copies: &mut Copies,
+) -> R<bool> {
+    if copies.style_steps(8).is_none() {
+        return Ok(false);
+    }
     let e = entity(ex, id)?;
     let p = e.params();
     match e.name() {
         "PRESENTATION_STYLE_ASSIGNMENT" | "PRESENTATION_STYLE_BY_CONTEXT" if !nested => {
-            for s in refs(p.first(), "presentation style assignment")? {
-                add_styles(ex, s, out, true)?;
+            for s in list(p.first(), "presentation style assignment")? {
+                if copies.style_steps(1).is_none() {
+                    return Ok(false);
+                }
+                let Some(s) = s.as_ref_id() else { continue };
+                if !add_styles(ex, s, out, true, copies)? {
+                    return Ok(false);
+                }
             }
         }
-        "SURFACE_STYLE_USAGE" => out.surface.push(surface_style(ex, e)?),
+        "SURFACE_STYLE_USAGE" => match surface_style(ex, e, copies)? {
+            Some(style) => out.surface.push(style),
+            None => return Ok(false),
+        },
         "CURVE_STYLE" => {
             if let Some(c) = p.get(3).and_then(Param::as_ref_id)
-                && let Some(c) = colour(ex, c)?
+                && let Some(c) = colour(ex, c, copies)?
             {
                 out.curve.push(c);
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(true)
 }
 
-fn styled_item(ex: &Exchange, id: u64, e: &Entity) -> R<Option<StyledItem>> {
+fn styled_item(ex: &Exchange, id: u64, e: &Entity, copies: &mut Copies) -> R<Option<StyledItem>> {
     let (p, overrides) = match e.name() {
         "STYLED_ITEM" if !e.is_complex() => (e.params(), None),
         "OVER_RIDING_STYLED_ITEM" | "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM" => {
@@ -726,6 +838,7 @@ fn styled_item(ex: &Exchange, id: u64, e: &Entity) -> R<Option<StyledItem>> {
     if let Some(o) = overrides {
         entity(ex, o)?;
     }
+    copies.styles = copies.styles.saturating_add(STYLE_STEPS);
     let mut out = StyledItem {
         entity: id,
         name: text(p.first()),
@@ -735,7 +848,12 @@ fn styled_item(ex: &Exchange, id: u64, e: &Entity) -> R<Option<StyledItem>> {
         curve: Vec::new(),
     };
     for s in refs(p.get(1), "styled item styles")? {
-        add_styles(ex, s, &mut out, false)?;
+        if !add_styles(ex, s, &mut out, false, copies)? {
+            // Half of its styles could be the wrong colour, so the whole item is left out. What it
+            // styles then has the colour of the item this one overrides, if it overrides one.
+            copies.no_style = true;
+            return Ok(None);
+        }
     }
     Ok(Some(out))
 }
@@ -799,6 +917,19 @@ fn check_nesting(children: &[Vec<usize>], what: &str) -> R<()> {
 
 /// Reads the product structure of `ex`.
 pub fn read(ex: &Exchange) -> R<ProductStructure> {
+    Ok(read_noted(ex)?.0)
+}
+
+/// [`read`], and what was left out of it, one sentence each: a file that repeats its names or its
+/// styles more often than can be kept is read without the rest of them.
+///
+/// # Errors
+/// Those of [`read`].
+pub fn read_noted(ex: &Exchange) -> R<(ProductStructure, Vec<String>)> {
+    read_within(ex, Copies::of(ex))
+}
+
+fn read_within(ex: &Exchange, mut copies: Copies) -> R<(ProductStructure, Vec<String>)> {
     let mut out = ProductStructure::default();
     // Shape aspects of definitions: PRODUCT_DEFINITION_SHAPE / PROPERTY_DEFINITION → what it
     // defines.
@@ -944,11 +1075,11 @@ pub fn read(ex: &Exchange) -> R<ProductStructure> {
                         .map_err(|e| format!("mapped item #{item}: {e}"))?,
                 }
             } else {
-                ItemKind::Other(ie.name().to_string())
+                ItemKind::Other(copies.name(ie.name()))
             };
             items.push(Item {
                 entity: item,
-                name: text(ie.params().first()),
+                name: copies.name(str_of(ie.params().first())),
                 kind,
             });
         }
@@ -1136,11 +1267,13 @@ pub fn read(ex: &Exchange) -> R<ProductStructure> {
         .collect();
     // Styles.
     for (&id, e) in &ex.entities {
-        if let Some(s) = styled_item(ex, id, e).map_err(|e| format!("styled item #{id}: {e}"))? {
+        if let Some(s) =
+            styled_item(ex, id, e, &mut copies).map_err(|e| format!("styled item #{id}: {e}"))?
+        {
             out.styles.push(s);
         }
     }
-    Ok(out)
+    Ok((out, copies.notes()))
 }
 
 impl ProductStructure {

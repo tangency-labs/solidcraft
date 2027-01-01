@@ -1,4 +1,4 @@
-//! Fillet with "reduce" where the radius asked for fails without being refused as too large.
+//! Fillet fitting around a boss in the requested radius's band.
 
 use super::*;
 use solidcraft_derive::json;
@@ -17,20 +17,30 @@ fn step_and_boss() -> Session {
     s
 }
 
-/// A round of 3 along the step's foot would swallow the boss, which fails the round but is no refusal
-/// as too large. With "reduce" it was refused all the same; it is now the largest that
-/// the boss still stands out of, just under 2.5. A round of `r` along the foot adds
-/// `(1 - pi / 4) r^2 * 40`, less the sliver of it (under 0.1) inside the boss.
+/// A round of 3 along the step's foot keeps the boss. With either fit choice the requested
+/// radius builds: `40 (1 - pi/4) 3^2` added, less its overlap with the pin. At distance
+/// `d = 2 - 0.5 cos(a)` the round is `3 - sqrt(9 - (3-d)^2)` high; the disc's chord times
+/// dd is `0.5 sin(a)^2 da`. The pin is 2 high, above the round over its entire footprint.
 #[test]
-fn a_round_that_would_swallow_a_boss_is_reduced() {
-    let mut s = step_and_boss();
-    let plain = volume(&mut s);
-    assert!((plain - 28_000.0 - PI / 2.0).abs() < 1e-6, "{plain}");
-    let exact = s.execute("solid.fillet", &json!({"edges": [[5, 10, 20]], "radius": 3}));
-    assert!(exact.is_err_and(|e| e.to_string().contains("round it smaller")), "as before without reduce");
-    run(&mut s, "solid.fillet", json!({"edges": [[5, 10, 20]], "radius": 3, "fit": "reduce"}));
-    let r = ((volume(&mut s) - plain) / (40.0 * (1.0 - PI / 4.0))).sqrt();
-    assert!((2.49..2.5).contains(&r), "rounded at {r}");
+fn a_round_keeps_a_boss_at_the_requested_radius_with_either_fit() {
+    let steps = 20_000;
+    let step = PI / f64::from(steps);
+    let overlap: f64 = (0..steps)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let u = 1.0 + 0.5 * a.det_cos();
+            0.5 * a.det_sin() * a.det_sin() * (3.0 - (9.0 - u * u).sqrt()) * step
+        })
+        .sum();
+    let want = 28_000.0 + PI / 2.0 + 40.0 * (1.0 - PI / 4.0) * 9.0 - overlap;
+    for fit in ["exact", "reduce"] {
+        let mut s = step_and_boss();
+        let plain = volume(&mut s);
+        assert!((plain - 28_000.0 - PI / 2.0).abs() < 1e-6, "{plain}");
+        run(&mut s, "solid.fillet", json!({"edges": [[5, 10, 20]], "radius": 3, "fit": fit}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "{fit}: {got} against {want}");
+    }
 }
 
 /// #43145, the part of #40184: an oval 12 high, a loft from it down to a circle of radius 10,
@@ -110,7 +120,8 @@ fn a_round_whose_second_try_fails_the_check_is_reduced() {
     assert!((added - STEM_FILL).abs() < 1e-3, "0.502 as asked: added {added}");
     run(&mut s, "edit.undo", json!({}));
     let exact = s.execute("solid.fillet", &json!({"edges": [STEM_EDGE], "radius": 1})).unwrap_err().to_string();
-    assert!(exact.contains("not a closed solid"), "refused as in 0.75.0: {exact}");
+    // (closed, so called faulty and not open: #40400)
+    assert!(exact.contains("the result has a faulty face or edge"), "refused as in 0.75.0: {exact}");
 }
 
 /// `stem-round-reduced-0.75.0.sc`, saved by the 0.75.0 release: the part above with one edge rounded

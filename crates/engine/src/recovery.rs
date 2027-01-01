@@ -399,6 +399,8 @@ pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) ->
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
     expected.take_visibility();
+    // It also settles which kernel the design runs on, which is no part of what was saved.
+    expected.runs_on = session.doc.runs_on.clone();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }
@@ -1417,6 +1419,8 @@ mod tests {
         wrong.name = "Different base".into();
         assert!(attach_draft(&mut staged, &wrong, &draft).is_err());
         assert!(attach_draft(&mut staged, &document, b"invalid draft").is_err());
+        // Opened on a kernel of its own, it is the same design still.
+        staged.opened_on(solidcraft_doc::kernel_stamp::RunsOn::only(solidcraft_kernel::held_kernel::WorkKernel::solidcore()));
         assert!(staged.forms_prototype.is_none());
         assert!(Arc::ptr_eq(&state, &staged.model.state()));
         assert!(!staged.is_dirty());

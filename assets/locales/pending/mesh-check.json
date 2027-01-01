@@ -1,0 +1,10 @@
+{
+  "ar": {"cmd.mesh_check": "فحص الشبكة"},
+  "de": {"cmd.mesh_check": "Netz prüfen"},
+  "en": {"cmd.mesh_check": "Check Mesh"},
+  "he": {"cmd.mesh_check": "בדיקת רשת"},
+  "ja": {"cmd.mesh_check": "メッシュをチェック"},
+  "ko": {"cmd.mesh_check": "메시 검사"},
+  "vi": {"cmd.mesh_check": "Kiểm tra lưới"},
+  "zh": {"cmd.mesh_check": "检查网格"}
+}
