@@ -170,6 +170,9 @@ pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
 pub mod rigid_match;
+pub mod rim_pairing;
+#[cfg(test)]
+mod rim_pairing_tests;
 pub mod ring;
 pub mod ring_passes;
 pub mod ring_section;
