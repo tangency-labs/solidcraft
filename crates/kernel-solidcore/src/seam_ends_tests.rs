@@ -72,6 +72,37 @@ fn a_wall_running_on_past_its_floor_is_rounded() {
     three_faces(&b, 310.0 + 560.0 + 20.0 * PI);
 }
 
+/// An arch (radius 5 about z = 1, y 2…8, both feet at z = 0) standing on a floor under it with a
+/// corner missing (x 0…√24, y 5…8): the seam under the foot at x = −√24 runs the arch's whole
+/// width, the one at x = √24 stops at y = 5, where the arch runs on. The cut there would part
+/// the first seam too, so the arch is split between its feet first. Rounded by 0.5 inside, the
+/// ball touches the arch at β = asin(1/9) below its axis and the floor at x = ±√20: the arch
+/// keeps 30 (π + 2β) and, past y = 5, 5 (asin(1/5) − β) × 3; the rounds are 0.5 (π/2 − β) for
+/// each of their 6 + 3 of length, and the floor keeps √20 × 6 + √20 × 3. Four faces, the arch one
+/// of them again.
+#[test]
+fn an_arch_with_one_foot_running_on_past_its_seam_is_rounded_under_both() {
+    let (s, beta) = (0.2_f64.det_asin(), (1.0_f64 / 9.0).det_asin());
+    let (foot, rail) = (24.0_f64.sqrt(), 20.0_f64.sqrt());
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let arc = vec![solidcore_record::Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: -s, sweep: PI + 2.0 * s }];
+    let arch = extrude_sheet(&xz, &[arc], -8.0, -2.0).unwrap();
+    let xy = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let corners = [(-foot, 2.0), (foot, 2.0), (foot, 5.0), (0.0, 5.0), (0.0, 8.0), (-foot, 8.0)].map(|(x, y)| Vec2::new(x, y));
+    let floor = patch_region(&xy, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+    let sewn = stitch(&[&arch, &floor], 0.0).unwrap();
+    let seams = sewn_seams(&sewn).unwrap();
+    assert_eq!(seams.len(), 2, "{seams:?}");
+    let picks: Vec<Vec3> = seams.concat().into_iter().map(|e| edge_middle(&sewn, e).unwrap().unwrap()).collect();
+    let apart = seam_ends_set_apart(&sewn).unwrap().expect("the arch runs on past one seam's end");
+    let (blended, _) = fillet_removing(&apart.kept, &picks, 0.5, FilletTurn::Mitre).unwrap();
+    let b = seam_ends_rejoined(&apart, &blended).unwrap();
+    assert!(b.is_surface() && b.shell_count() == 1);
+    assert_eq!(b.face_count(), 4);
+    let want = 30.0 * (PI + 2.0 * beta) + 15.0 * (s - beta) + 4.5 * (PI / 2.0 - beta) + 9.0 * rail;
+    assert!((area(&b) - want).abs() < 1e-6 * want, "{} vs {want}", area(&b));
+}
+
 /// A floor that ends where the wall does has nothing to set apart.
 #[test]
 fn a_seam_ending_on_open_edges_has_nothing_to_set_apart() {

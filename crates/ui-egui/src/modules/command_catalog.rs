@@ -280,7 +280,9 @@ impl<'a> Section<'a> {
                 // The compact button face can omit part of the command name. Its
                 // tooltip and accessible name still identify the complete command.
                 help: (source != info.label).then(|| label(info.label, self.app.tr_command(command.id, info.label))),
-                shortcut: if place == RibbonPlace::Menu {
+                // A split button's primary action follows the remembered sketch variant.
+                // Show the key that starts it, just as its menu row does.
+                shortcut: if place == RibbonPlace::Menu || (place == RibbonPlace::Button && owner.is_some()) {
                     crate::keymap::display_starting(self.app, command.id)
                 } else {
                     crate::keymap::display_for(self.app, command.id)
@@ -702,6 +704,26 @@ mod tests {
         assert_eq!(action(&next_ribbon(&mut h), id).shortcut, None, "the preference keeps E out of the sketch");
         h.app.preferences.sketch_keys_only = false;
         assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("E"));
+    }
+
+    #[test]
+    fn ribbon_split_tooltip_follows_the_key_that_starts_the_selected_variant() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let first = "sketch.rectangle.two_point";
+        let selected = "sketch.rectangle.three_point";
+        h.app.preferences.sketch_variants.remember(selected);
+        let id = "catalog/sketch/create/sketch.rectangle.three_point:split:sketch.rectangle.two_point:primary";
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("R"));
+        h.app.keymap.custom.insert(first.into(), vec!["F9".into()]);
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("F9"));
+        h.app.preferences.shortcut_starts_listed_tool = true;
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut, None);
+        h.app.preferences.shortcut_starts_listed_tool = false;
+        crate::keymap::bind(&mut h.app, selected, "G", true).unwrap();
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("G"));
     }
 
     #[test]

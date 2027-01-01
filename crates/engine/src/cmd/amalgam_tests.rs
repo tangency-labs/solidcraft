@@ -168,7 +168,7 @@ fn a_tag_edit_refuses_a_seat_on_another_component() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
-    let snap = solidcraft_doc::joints::Snap::Point { point: cad_values::Vec3::ZERO, z: None, x: None };
+    let snap = solidcraft_doc::joints::Snap::Point { point: cad_values::Vec3::ZERO, z: None, x: None, slot_faces: None };
     let origin = Box::new(solidcraft_doc::joints::JointOrigin::new(occurrence, snap));
     for seat in [AlignFrame::SketchPoint { sketch: solidcraft_doc::SketchId(sketch), point: "o".into() }, AlignFrame::Origin { origin }] {
         let before = s.doc.to_json();

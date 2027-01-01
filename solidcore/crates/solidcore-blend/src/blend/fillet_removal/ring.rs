@@ -2180,7 +2180,7 @@ impl RingFilletRemoval {
         let surface = face_surface(b, face)?;
         if !matches!(
             surface.kind(),
-            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::Cone(_)
         ) {
             return Err(curved_seam_without_crossing());
         }

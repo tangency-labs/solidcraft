@@ -11,6 +11,13 @@ pub(crate) fn filter_claimed_escape(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<u64>(key) == Some(frame))
 }
 
+/// The Escape of this frame was a field's own: the dialog stays open.
+pub(super) fn claim_escape(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let key = egui::Id::unique(FILTER_ESCAPE).with(ctx.viewport_id());
+    ctx.data_mut(|data| data.insert_temp(key, frame));
+}
+
 fn report(ui: &mut egui::Ui, line: &Report) {
     match line {
         Report::Line(id, text) => {
@@ -73,7 +80,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
             ui_kit::text(ui, label, ui_kit::Text::Report(id, false));
             let response = ui_kit::text_area(ui, label, egui::Id::unique(id), value, rows, limit);
             *control_rect = Some(response.rect);
-            *changed = response.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
         }
         Content::GroupedChoice { label, selected, options, headings } => {
             *control_rect = Some(ui_kit::row(ui, label, |ui| ui_kit::dropdown_grouped(ui, id, selected, options, headings)).rect);
@@ -85,9 +92,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
                 ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     ui.memory_mut(|memory| memory.surrender_focus(editor_id));
-                    let frame = ui.ctx().cumulative_frame_nr();
-                    let key = egui::Id::unique(FILTER_ESCAPE).with(ui.ctx().viewport_id());
-                    ui.ctx().data_mut(|data| data.insert_temp(key, frame));
+                    claim_escape(ui.ctx());
                 }
             }
             *control_rect =

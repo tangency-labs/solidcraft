@@ -1,1 +1,0 @@
-boolean: a cylinder a hair wider than a bar it crosses, leaving the bar's ends through their corners, cuts the bar round instead of giving it back whole (#41364)

@@ -14,11 +14,23 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
+//! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
+//!
+//! A hole that opens on two or more faces the rounds roll on (a bore right through a rib with both
+//! sides rounded) is no island, and is watched the same way, by a probe beside its wall
+//! ([`passages_in_band`]).
+//!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
 //! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
 //! afterwards, the body as it was is joined to the rounded one, which gives the piece back
 //! (solidcraft#38335). The joined body is held to the blend's own result contract.
+//!
+//! Solid bosses in a concave round are kept by the kernel from the first construction: their
+//! own sides and caps trim the round, rather than walls swept down from their footprints as
+//! under a convex round. The cap matters when only the far side of a short pin stands out.
+//! Watching for a loss afterwards cannot construct that boundary (solidcraft#38756).
 //!
 //! A boss with a hole in its top is watched under a round of a concave edge by the hole too, and by
 //! the round over its top: a round that fills the hole, or stays open over the whole boss, is made
@@ -29,17 +41,21 @@
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! when an island reaches into a band. A solid boss in a concave round takes the kept-feature
+//! construction; other rounds are watched as before.
 
 use std::cell::Cell;
 
 use solidcore::blend::band_islands::{
-    chord_radius, holds_more, islands_in_band, left_open, BandIsland,
+    chamfer_band_width, chord_radius, holds_more, islands_in_band, islands_in_widths,
+    islands_rolled_onto, islands_rolled_onto_widths, left_open, may_roll_onto_islands,
+    passages_in_band, BandIsland,
 };
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
+use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Point3};
 
@@ -62,7 +78,8 @@ thread_local! {
 }
 
 /// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
-/// loses a boss refused at once, not made again with the boss kept.
+/// loses a boss refused at once, not made again with the boss kept. A tube that the round can't keep
+/// is left out of it (`FilletSession::set_tubes_left_to_caller`).
 /// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
 /// reads the finished body for them ([`lost_beside`]).
 pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
@@ -75,6 +92,11 @@ pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(BORES_UNREAD.with(|c| c.replace(true)));
     f()
+}
+
+/// Whether [`with_bores_unread`] is running on this thread.
+pub(super) fn bores_unread() -> bool {
+    BORES_UNREAD.with(Cell::get)
 }
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
@@ -107,7 +129,7 @@ pub fn lost_beside(
         Ok(None) | Err(_) => return Ok(None),
     };
     islands.retain(|i| i.fills && !i.bores.is_empty());
-    let Some(watch) = watch(&copy, islands, false)? else {
+    let Some(watch) = watch(&copy, islands, false, false)? else {
         return Ok(None);
     };
     let lost = lost(made, &watch)?;
@@ -173,12 +195,18 @@ fn in_material(read: Option<Result<PointClass>>) -> Result<Option<bool>> {
 }
 
 /// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
-/// boss's in its material; `pieces`, whether the bosses' pieces are watched. `None` where there is
-/// none, or none can be read.
+/// boss's in its material; `pieces`, whether the bosses' pieces are watched; `bosses_only`, when
+/// only solid bosses are watched (concave chamfers, solidcraft#43467, leaving buried blind bores
+/// and holes as before). `None` where there is none, or none can be read.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
-fn watch(body: &Body, islands: Vec<BandIsland>, pieces: bool) -> Result<Option<Watch>> {
+fn watch(
+    body: &Body,
+    islands: Vec<BandIsland>,
+    pieces: bool,
+    bosses_only: bool,
+) -> Result<Option<Watch>> {
     // all are read in one call: the body is prepared for classifying once, not once a probe
     let asked: Vec<[f64; 3]> = islands
         .iter()
@@ -214,18 +242,20 @@ fn watch(body: &Body, islands: Vec<BandIsland>, pieces: bool) -> Result<Option<W
         }
         let mut bores = Vec::new();
         for probe in &island.bores {
-            if side(read.next())? == Some(PointClass::Outside) && island.fills {
+            if side(read.next())? == Some(PointClass::Outside) && island.fills && !bosses_only {
                 bores.push(point(probe));
             }
         }
         let mut brim = Vec::new();
         for pair in island.brim {
-            if [side(read.next())?, side(read.next())?] == [Some(PointClass::Outside); 2] {
+            if [side(read.next())?, side(read.next())?] == [Some(PointClass::Outside); 2]
+                && !bosses_only
+            {
                 brim.push(pair);
             }
         }
         let kind = match first {
-            Some(PointClass::Outside) => BandFeatureKind::Hole,
+            Some(PointClass::Outside) if !bosses_only => BandFeatureKind::Hole,
             Some(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
@@ -314,16 +344,111 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
+/// Chamfers of `edges` with unequal or distance-angle `size` when at least one edge is concave:
+/// keeps any solid boss that pokes out of an all-concave fill (solidcraft#43467), and refuses a
+/// mixed concave/convex selection that would silently drop a boss inside a concave band. `None`
+/// when no edge is concave or no island reaches into a concave band, for the caller to chamfer as
+/// before.
+///
+/// # Errors
+/// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
+pub(super) fn chamfer_sides_over(
+    body: &Body,
+    order: Option<&Order>,
+    edges: &[usize],
+    size: ChamferSize,
+    options: BlendOptions,
+    normal: impl Fn(&Body, &Order) -> Result<()>,
+) -> Result<Option<()>> {
+    let order = order.cloned().unwrap_or_else(|| body.own_order());
+    let Ok(own) = super::each_once(&order.edges, edges) else {
+        return Ok(None);
+    };
+    let inner = crate::session::read_locked(body, |b| {
+        own.iter().any(|&e| {
+            edge::faces(b, e, None).is_ok_and(|faces| {
+                faces
+                    .iter()
+                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
+        })
+    });
+    if !inner {
+        return Ok(None);
+    }
+    let Ok((copy, input, searched)) = body.copy_counted_with_order(&order) else {
+        return Ok(None);
+    };
+    let Ok(picks) = super::each_once(&input.edges, edges) else {
+        return Ok(None);
+    };
+    let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+        let concave_picks: Vec<EdgeId> = picks
+            .iter()
+            .copied()
+            .filter(|&e| is_concave_edge(k, b, e).unwrap_or(false))
+            .collect();
+        if concave_picks.is_empty() {
+            return Ok(None);
+        }
+        let all_concave = concave_picks.len() == picks.len();
+        let mut widths = Vec::new();
+        for &e in &concave_picks {
+            widths.push((e, chamfer_band_width(k, b, e, size)?));
+        }
+        let mut found = islands_in_widths(k, b, &widths)?;
+        found.extend(islands_rolled_onto_widths(k, b, &widths, &found)?);
+        Ok((!found.is_empty()).then_some((found, all_concave)))
+    });
+    let (islands, all_concave) = match islands {
+        Ok(Some(found)) => found,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let Some(watch) = watch(&copy, islands, true, true)? else {
+        return Ok(None);
+    };
+    let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
+    if seen != searched {
+        return Err(Error::ChangedMeanwhile);
+    }
+    normal(&plain, &plain_order)?;
+    let mut made = super::Blended::default();
+    let plain = resolve_lost(
+        body,
+        &order,
+        &copy,
+        searched,
+        plain,
+        &mut made,
+        &watch,
+        true,
+        all_concave,
+        options,
+        |kept, kept_order| {
+            normal(kept, kept_order)?;
+            Ok(super::Blended::default())
+        },
+    )?;
+    if !body.take_from_unchanged(&plain, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(()))
+}
+
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
-/// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
-/// when no island reaches into a band, for the caller to blend as before.
+/// `sizes` (as `kind` reads them: a radius, a chord's width, or an equal chamfer's distance),
+/// refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
+/// when no island reaches into a band (or for a non-concave chamfer), for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
-/// a boss's in its material; an island whose probe reads otherwise is not watched), the round
-/// is made as before on a copy (`normal`, given the copy and its order), and the probes are
+/// a boss's in its material; an island whose probe reads otherwise is not watched). A concave
+/// round over a solid boss is constructed with its sides and cap kept. Otherwise the round
+/// is made as before on a copy (`normal`, given the copy and its order). The probes are
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
-/// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
+/// piece, seen by its other probes (or any unbored boss lost by a concave chamfer, solidcraft#43467),
+/// gets it back ([`self`]), and is refused the same way where
 /// that join fails. Where a hole in a boss's top is lost, or the boss, the round is made again
 /// keeping what stands in its fill, and refused where that fails or loses one too; under
 /// [`with_bores_unread`] a lost hole alone lets the round stand. A probe read On, or one that cannot be read, keeps the round as main makes
@@ -353,7 +478,7 @@ pub(super) fn round_over(
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
         })
     });
     if !inner {
@@ -382,27 +507,50 @@ pub(super) fn round_over(
         })
         .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
-        // the band of a chord's round is its circle's; a curvature-continuous round's rails are
-        // those of the ball of its radius
-        if kind == super::Blend::Chord {
-            for (e, size) in &mut picked {
-                *size = chord_radius(k, b, *e, *size)?;
-            }
-        }
         // (an edge that cannot be read is taken as not concave: nothing is given back)
-        let concave = picked
+        let concave_picked: Vec<(EdgeId, f64)> = picked
             .iter()
-            .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
-        let found = islands_in_band(k, b, &picked)?;
-        Ok((!found.is_empty()).then_some((found, concave)))
+            .copied()
+            .filter(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false))
+            .collect();
+        let all_concave = concave_picked.len() == picked.len();
+        // for chamfers, watch only concave bands (solidcraft#43467); mixed concave/convex
+        // selections still watch their concave bands so a lost boss is refused instead of dropped
+        if kind == super::Blend::Chamfer && concave_picked.is_empty() {
+            return Ok(None);
+        }
+        let found = if kind == super::Blend::Chamfer {
+            let mut found = islands_in_widths(k, b, &concave_picked)?;
+            found.extend(islands_rolled_onto_widths(k, b, &concave_picked, &found)?);
+            found
+        } else {
+            // the band of a chord's round is its circle's; a curvature-continuous round's rails are
+            // those of the ball of its radius
+            if kind == super::Blend::Chord {
+                for (e, size) in &mut picked {
+                    *size = chord_radius(k, b, *e, *size)?;
+                }
+            }
+            let mut found = islands_in_band(k, b, &picked)?;
+            found.extend(islands_rolled_onto(k, b, &picked, &found)?);
+            match passages_in_band(k, b, &picked) {
+                Ok(passages) => found.extend(passages),
+                Err(e) if e.is_cancelled() => return Err(e),
+                // the islands are watched all the same
+                Err(_) => {}
+            }
+            found
+        };
+        Ok((!found.is_empty()).then_some((found, all_concave)))
     });
-    let (islands, concave) = match islands {
+    let (islands, all_concave) = match islands {
         Ok(Some(found)) => found,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
     // each island watched by its probes: a hole's in its void, a boss's in its material
-    let Some(watch) = watch(&copy, islands, concave)? else {
+    let chamfer_fill = kind == super::Blend::Chamfer;
+    let Some(watch) = watch(&copy, islands, all_concave || chamfer_fill, chamfer_fill)? else {
         return Ok(None);
     };
     // the round as before, on a fresh copy (the search above may have built trims on its own),
@@ -412,62 +560,123 @@ pub(super) fn round_over(
     if seen != searched {
         return Err(Error::ChangedMeanwhile);
     }
-    let mut made = normal(&plain, &plain_order)?;
+    // A concave round adds material over a boss. Intersect it with the boss's actual boundary,
+    // including its cap, before merging: carrying the footprint down to the round is the
+    // convex construction and leaves an opening where the pin should stand. Choose the
+    // construction from the input, even when the old merge happened to keep a probe inside.
+    let mut made = if all_concave
+        && !chamfer_fill
+        && watch
+            .probes
+            .iter()
+            .any(|w| w.kind == BandFeatureKind::Boss && !w.bored)
+    {
+        with_features_kept_in_fills(|| normal(&plain, &plain_order))?
+    } else {
+        normal(&plain, &plain_order)?
+    };
+    let plain = resolve_lost(
+        body,
+        &order,
+        &copy,
+        searched,
+        plain,
+        &mut made,
+        &watch,
+        chamfer_fill,
+        all_concave,
+        options,
+        normal,
+    )?;
+    // the result installed in one step, and only on the body as it was copied
+    if !body.take_from_unchanged(&plain, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// Resolves any watched probes lost by `plain`: refuses lost holes/whole bosses (unless an
+/// all-concave chamfer lost only unbored solid bosses, which [`give_back`] restores by unioning
+/// with `before`), retries with [`with_features_kept_in_fills`] for lost bores, and joins back
+/// lost boss pieces when `can_give_back` is true (all edges concave, so unioning `before` cannot
+/// undo a convex cut).
+#[allow(clippy::too_many_arguments)]
+fn resolve_lost(
+    body: &Body,
+    order: &Order,
+    before: &Body,
+    searched: u64,
+    mut plain: Body,
+    made: &mut super::Blended,
+    watch: &Watch,
+    chamfer_fill: bool,
+    can_give_back: bool,
+    options: BlendOptions,
+    normal: impl Fn(&Body, &Order) -> Result<super::Blended>,
+) -> Result<Body> {
     let refused = |w: &Watched| Error::BandFeatureLost {
         kind: w.kind,
         at: [w.at.x, w.at.y, w.at.z],
     };
-    let mut plain = plain;
-    let mut gone = lost(&plain, &watch)?;
-    if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
+    let mut gone = lost(&plain, watch)?;
+    let whole_boss_given_back =
+        |w: &Watched| chamfer_fill && can_give_back && w.kind == BandFeatureKind::Boss && !w.bored;
+    if let Some(w) = gone
+        .iter()
+        .find(|w| w.part == Part::Whole && !w.bored && !whole_boss_given_back(w))
+    {
         return Err(refused(w));
     }
-    let bores_unread = BORES_UNREAD.with(Cell::get);
+    let bores_unread = bores_unread();
     if bores_unread {
         gone.retain(|w| w.part != Part::Bore);
     }
     // a hole in a boss, or that boss: the round once more with what stands in its fill kept
-    if let Some(w) = gone.iter().find(|w| w.part != Part::Piece).copied() {
+    if let Some(w) = gone
+        .iter()
+        .find(|w| w.part != Part::Piece && !whole_boss_given_back(w))
+        .copied()
+    {
         if bores_unread {
             return Err(refused(&w));
         }
-        let (kept, kept_order, kept_seen) = body.copy_counted_with_order(&order)?;
+        let (kept, kept_order, kept_seen) = body.copy_counted_with_order(order)?;
         if kept_seen != searched {
             return Err(Error::ChangedMeanwhile);
         }
-        made = match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
-            Ok(made) => made,
+        *made = match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
+            Ok(built) => built,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
             }
             // the loss is the refusal, not why it could not be kept
             Err(_) => return Err(refused(&w)),
         };
-        gone = lost(&kept, &watch)?;
-        if gone.iter().any(|w| w.part != Part::Piece) {
+        gone = lost(&kept, watch)?;
+        if gone
+            .iter()
+            .any(|w| w.part != Part::Piece && !whole_boss_given_back(w))
+        {
             return Err(refused(&w));
         }
         plain = kept;
     }
-    // a boss that lost only a piece gets it back, or the round is refused
-    let plain = match gone.first() {
-        None => plain,
-        Some(w) => match give_back(&copy, &plain, &mut made.made, options)? {
+    // a boss that lost a piece (or a whole unbored boss under an all-concave chamfer) gets it
+    // back when all edges are concave, or the blend is refused
+    match gone.first() {
+        None => Ok(plain),
+        Some(w) if !can_give_back => Err(refused(w)),
+        Some(w) => match give_back(before, &plain, &mut made.made, options)? {
             Some(joined)
-                if lost(&joined, &watch)?
+                if lost(&joined, watch)?
                     .iter()
                     .all(|w| bores_unread && w.part == Part::Bore) =>
             {
-                joined
+                Ok(joined)
             }
-            _ => return Err(refused(w)),
+            _ => Err(refused(w)),
         },
-    };
-    // the result installed in one step, and only on the body as it was copied
-    if !body.take_from_unchanged(&plain, seen) {
-        return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(made))
 }
 
 /// Whether `joined`, the union of `parts`, has more volume than each of them, as it must where each
@@ -506,17 +715,19 @@ fn give_back(
     made: &mut Vec<usize>,
     options: BlendOptions,
 ) -> Result<Option<Body>> {
-    // the round's faces marked, to find them again after the join
-    crate::session::with_body("blend_band_features", rounded, |_, b| {
-        let faces = b.face_list().to_vec();
-        for &f in made.iter().filter_map(|&i| faces.get(i)) {
-            b.add_attribute(
-                EntityRef::Face(f),
-                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
-            )?;
-        }
-        Ok(())
-    })?;
+    // the round's faces marked, to find them again after the join (when the caller tracks them)
+    if !made.is_empty() {
+        crate::session::with_body("blend_band_features", rounded, |_, b| {
+            let faces = b.face_list().to_vec();
+            for &f in made.iter().filter_map(|&i| faces.get(i)) {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+                )?;
+            }
+            Ok(())
+        })?;
+    }
     let joined = match crate::boolean::union_copies(before, rounded) {
         Ok(Some(joined)) => joined,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -527,34 +738,37 @@ fn give_back(
     {
         return Ok(None);
     }
-    let marked = crate::session::with_body("blend_band_features", &joined, |_, b| {
-        let mut found = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                found.push(i);
+    if !made.is_empty() {
+        let marked = crate::session::with_body("blend_band_features", &joined, |_, b| {
+            let mut found = Vec::new();
+            for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+                let marks: Vec<AttributeHandle> = b
+                    .entity_attributes(EntityRef::Face(f))
+                    .iter()
+                    .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                    .map(|&(h, _)| h)
+                    .collect();
+                if !marks.is_empty() {
+                    found.push(i);
+                }
+                for h in marks {
+                    b.remove_attribute(EntityRef::Face(f), h)?;
+                }
             }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
+            Ok(found)
+        })?;
+        // a face that lies on the body as it was is not the round's, whatever mark the join left on
+        // it: a round that only adds material has its faces outside that body
+        let order = joined.own_order();
+        let mut own = Vec::new();
+        for i in marked {
+            if before.classify_point(joined.face_internal_point(&order, i)?)? == PointClass::Outside
+            {
+                own.push(i);
             }
         }
-        Ok(found)
-    })?;
-    // a face that lies on the body as it was is not the round's, whatever mark the join left on
-    // it: a round that only adds material has its faces outside that body
-    let order = joined.own_order();
-    let mut own = Vec::new();
-    for i in marked {
-        if before.classify_point(joined.face_internal_point(&order, i)?)? == PointClass::Outside {
-            own.push(i);
-        }
+        *made = own;
     }
-    *made = own;
     let expect = crate::session::with_body("blend_band_features", before, |k, b| {
         Ok(Ok::<_, Error>(
             super::blend_expect(k, b, options.contract)?.judged_by(options.judge),
@@ -575,7 +789,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use solidcore::blend::band_islands::islands_in_band;
+    use solidcore::blend::band_islands::{islands_in_band, passages_in_band};
+    use solidcore::kernel::CancelToken;
 
     use super::{round_over, AFTER_SEARCH_COPY};
     use crate::blend::{Blend, BlendOptions, Blended};
@@ -681,5 +896,41 @@ mod tests {
                 "{inner} to {outer}"
             );
         }
+    }
+
+    /// The search for holes through a rib, given ever more fuel: stopped, or the hole found, and
+    /// never an answer without it.
+    #[test]
+    fn a_stopped_search_never_says_a_rib_has_no_hole_through_it() {
+        let join = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+        let block = |at, size| crate::make_box(at, size).unwrap();
+        let rib = join(
+            block([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]),
+            block([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]),
+            BooleanOp::Union,
+        );
+        let hole = block([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]);
+        let b = join(rib, hole, BooleanOp::Subtract);
+        let feet = crate::pick::edges(&b, &[[3.0, 10.0, 0.0], [3.0, 14.0, 0.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        let order = b.own_order();
+        let picked = [(order.edges[feet[0]], 4.0), (order.edges[feet[1]], 4.0)];
+        let (stopped, found) = crate::session::with_body("test", &b, |k, kb| {
+            let mut stopped = 0;
+            loop {
+                k.set_cancel_token(CancelToken::with_fuel(stopped));
+                let read = passages_in_band(k, kb, &picked);
+                k.clear_cancel_token();
+                match read {
+                    Err(e) if e.is_cancelled() => stopped += 1,
+                    read => return Ok(Some((stopped, read?.len()))),
+                }
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert!(stopped > 0, "the search polls");
+        assert_eq!(found, 1, "after {stopped} stops");
     }
 }

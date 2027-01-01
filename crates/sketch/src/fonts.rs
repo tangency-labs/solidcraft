@@ -2,6 +2,7 @@
 //! named by its path, or an installed font named by its family or full name, looked up in the
 //! system's and the user's font folders (plus `SOLIDCRAFT_FONT_DIRS`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::model::{Result, SketchError};
 
 pub mod fallback;
+mod names;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
 /// The drawing symbols shared by paper text and the desktop and web interfaces.
@@ -68,6 +70,8 @@ pub struct FontData {
     pub index: u32,
     /// The weight a variable face is set to (its `wght` axis), when not its default.
     pub weight: Option<f32>,
+    /// Whether the text is to be bold and the face is not: its letters are drawn heavier.
+    pub heavier: bool,
 }
 
 #[derive(Clone)]
@@ -92,11 +96,17 @@ impl FontData {
             FontBytes::File(path, _) => Some(path),
         }
     }
+
+    /// Makes a face that is not bold bold: by its weight axis, else by drawing its letters heavier.
+    pub(crate) fn embolden(&mut self) {
+        self.weight = variable_bold(self);
+        self.heavier = self.weight.is_none();
+    }
 }
 
 /// The bundled paper fallback for diameter, depth, counterbore and countersink symbols.
 pub(crate) fn drawing_symbols() -> FontData {
-    FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
+    FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None, heavier: false }
 }
 
 /// The font a text names: `None`, an empty name or the built-in family give the built-in
@@ -105,7 +115,7 @@ pub(crate) fn drawing_symbols() -> FontData {
 pub fn font_data(name: Option<&str>) -> Result<FontData> {
     let name = name.map(str::trim).unwrap_or("");
     if name.is_empty() || normalize(name) == normalize(DEFAULT_FONT_FAMILY) {
-        return Ok(FontData { bytes: FontBytes::Builtin(DEFAULT_FONT), index: 0, weight: None });
+        return Ok(FontData { bytes: FontBytes::Builtin(DEFAULT_FONT), index: 0, weight: None, heavier: false });
     }
     if too_long(name) {
         return Err(SketchError::Invalid("the font name is too long".into()));
@@ -120,7 +130,7 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
         let index = 0;
         ttf_parser::Face::parse(&bytes, index)
             .map_err(|e| SketchError::Invalid(format!("font file `{name}` is not a TrueType/OpenType font: {e}")))?;
-        return Ok(FontData { bytes: FontBytes::File(path, bytes), index, weight: None });
+        return Ok(FontData { bytes: FontBytes::File(path, bytes), index, weight: None, heavier: false });
     }
     find_family_in(&font_dirs(), name)?
         .ok_or_else(|| SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path")))
@@ -135,9 +145,15 @@ pub fn font_file_path(name: &str) -> Option<PathBuf> {
 /// The face of a font for a style: the bold and/or italic face of an installed family (or the
 /// file or built-in font itself). True with it: the font has no italic face, so the text is to
 /// be slanted instead. A variable face without a bold face of its own is set to Bold on its
-/// weight axis. A bold style the font does not have is an error (bold is not made up).
+/// weight axis; any other face without one is marked to be drawn heavier ([`FontData::heavier`]).
 pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<(FontData, bool)> {
     font_data_styled_in(name, bold, italic, font_dirs)
+}
+
+/// Whether `face` is its family's Bold: by the bold flag, or by weight 700, which is all that
+/// some of macOS's Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) set.
+pub(crate) fn marks_bold(face: &ttf_parser::Face) -> bool {
+    face.is_bold() || face.weight().to_number() == 700
 }
 
 fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
@@ -162,24 +178,10 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     if !installed || !(bold || italic) {
         let mut data = font_data(name)?;
         let (face_bold, face_italic) = ttf_parser::Face::parse(data.bytes(), data.index)
-            .map(|face| (face.is_bold(), face.is_italic() || face.is_oblique()))
+            .map(|face| (marks_bold(&face), face.is_italic() || face.is_oblique()))
             .map_err(|e| SketchError::Invalid(format!("font: {e}")))?;
         if bold && !face_bold {
-            if let Some(weight) = variable_bold(&data) {
-                data.weight = Some(weight);
-                return Ok((data, italic && !face_italic));
-            }
-            let which = if trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) {
-                "the built-in font".to_string()
-            } else {
-                format!("the font file `{trimmed}`")
-            };
-            let hint = if trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) {
-                "choose an installed font, for example Liberation Sans Bold if installed, or its bold file"
-            } else {
-                "choose an installed font, or its bold file"
-            };
-            return Err(SketchError::Invalid(format!("{which} has no bold face: {hint}")));
+            data.embolden();
         }
         return Ok((data, italic && !face_italic));
     }
@@ -190,7 +192,7 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
         return Err(SketchError::Invalid(format!("unknown font `{trimmed}`: not an installed font family, and not a .ttf/.otf file path")));
     };
     if bold && !face_bold {
-        data.weight = Some(variable_bold(&data).ok_or_else(|| SketchError::Invalid(format!("the font `{trimmed}` has no bold face")))?);
+        data.embolden();
     }
     Ok((data, italic && !face_italic))
 }
@@ -216,9 +218,8 @@ impl std::fmt::Display for SavedFontNote {
 }
 
 /// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
-/// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
-/// (the regular face of its font, else the built-in font in the text's slant) and the note says
-/// so. The text keeps the font it names, so it is set in it again where that font is installed.
+/// computer lacks the text's font, the text is not lost but set in the built-in font in the text's
+/// style, and the note says so. The text keeps the font it names, so it is set in it again where that font is installed.
 pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<SavedFontNote>)> {
     let first = match font_data_styled(name, bold, italic) {
         Ok(found) => return Ok((found, None)),
@@ -227,11 +228,7 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
     let trimmed = name.map(str::trim).unwrap_or("");
     let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
     let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
-    if bold && let Ok(regular) = font_data_styled(name, false, italic) {
-        let note = SavedFontNote { reason: format!("{which} has no bold face here"), substitution: "the text is set in its regular face".into() };
-        return Ok((regular, Some(note)));
-    }
-    let fallback = font_data_styled(None, false, italic)?;
+    let fallback = font_data_styled(None, bold, italic)?;
     let note = SavedFontNote { reason: first.to_string(), substitution: format!("the text is set in the built-in font until {which} is installed") };
     Ok((fallback, Some(note)))
 }
@@ -242,6 +239,16 @@ pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
     let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))
+}
+
+/// Regular on a variable face's weight axis: 400, within the axis, for a face whose default
+/// instance is another weight (Windows' Noto Sans JP defaults to Thin). None for a face with no
+/// such axis, and for one whose default is Regular already.
+pub(crate) fn variable_regular(data: &FontData) -> Option<f32> {
+    let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
+    let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
+    let regular = 400_f32.clamp(axis.min_value, axis.max_value);
+    (regular != axis.def_value).then_some(regular)
 }
 
 /// An installed face whose family, full or PostScript name is `name`, searched in `dirs`.
@@ -264,7 +271,7 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
     let key = lookup_key(dirs, &want, bold, italic);
     let open = |(path, index, face_bold, face_italic): FoundFace, stamp: Option<FileStamp>| {
         let bytes = read_font_stamped(&path, stamp).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
-        Ok::<_, SketchError>((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic))
+        Ok::<_, SketchError>((FontData { bytes: FontBytes::File(path, bytes), index, weight: None, heavier: false }, face_bold, face_italic))
     };
     if let Some((kept, stamp)) = kept_lookup(&key) {
         let Some(face) = kept else { return Ok(None) };
@@ -436,7 +443,11 @@ fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Searc
         let stem = p.file_stem().map(|s| normalize(&s.to_string_lossy())).unwrap_or_default();
         stem.len() >= 3 && (stem.contains(want) || want.contains(&stem))
     });
-    let mut best: Option<(u32, PathBuf, u32, bool, bool, Option<FileStamp>)> = None;
+    // The score; between faces of one file that score alike, the weight nearer the style's (of
+    // two bold faces, Bold before Black). Across files the first found stays, so that a font in
+    // an earlier folder is not passed over.
+    let target: u16 = if bold { 700 } else { 400 };
+    let mut best: Option<((u32, Reverse<u16>), PathBuf, u32, bool, bool, Option<FileStamp>)> = None;
     for group in [likely, rest] {
         for path in group {
             let Names { faces: names, readable, stamp } = face_names_read(path);
@@ -448,11 +459,12 @@ fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Searc
             }
             for face in names.iter() {
                 let score = face.score(want, bold, italic);
-                if score > 0 && best.as_ref().is_none_or(|b| score > b.0) {
-                    best = Some((score, path.clone(), face.index, face.bold, face.italic, stamp));
+                let rank = (score, Reverse(face.weight.abs_diff(target)));
+                if score > 0 && best.as_ref().is_none_or(|b| score > b.0.0 || (rank > b.0 && b.1 == *path)) {
+                    best = Some((rank, path.clone(), face.index, face.bold, face.italic, stamp));
                 }
             }
-            if best.as_ref().is_some_and(|b| b.0 >= FULL_NAME_SCORE) {
+            if best.as_ref().is_some_and(|b| b.0.0 >= FULL_NAME_SCORE) {
                 break;
             }
         }
@@ -474,6 +486,21 @@ pub struct InstalledFamily {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
+    other_names: names::OtherNames,
+}
+
+impl InstalledFamily {
+    /// What the font calls its family in the app's `language` (a tag such as `ja` or `zh-TW`).
+    /// `name` when it has no name of its own there; that is also the one to save in a design.
+    pub fn name_in(&self, language: &str) -> &str {
+        self.other_names.in_language(language).unwrap_or(&self.name)
+    }
+
+    /// Does one of the font's names, in any language, hold `query`? Case makes no difference.
+    pub fn is_called(&self, query: &str) -> bool {
+        let query = query.to_lowercase();
+        self.name.to_lowercase().contains(&query) || self.other_names.contain(&query)
+    }
 }
 
 /// The family names of the installed fonts, for choosing one by name: sorted, without repeats
@@ -507,7 +534,7 @@ pub fn family_faces_in(dirs: &[PathBuf]) -> Vec<InstalledFamily> {
             if key.is_empty() || key == builtin || candidate.name.starts_with('.') || check_family(&candidate.name).is_err() {
                 continue;
             }
-            let entry = InstalledFamily { name: candidate.name, path: path.clone(), index: candidate.index };
+            let entry = InstalledFamily { name: candidate.name, path: path.clone(), index: candidate.index, other_names: candidate.other_names };
             match best.get_mut(&key) {
                 Some((rank, current)) if candidate.rank < *rank => {
                     *rank = candidate.rank;
@@ -533,6 +560,7 @@ struct FamilyFaceCandidate {
     name: String,
     index: u32,
     rank: RegularRank,
+    other_names: names::OtherNames,
 }
 
 /// Largest name table read when listing families.
@@ -580,9 +608,9 @@ fn file_family_faces(path: &Path) -> Vec<FamilyFaceCandidate> {
             continue;
         }
         let Some(name_bytes) = read_at(u64::from(name_off), name_len as usize) else { continue };
-        let Some(name) = ttf_parser::name::Table::parse(&name_bytes).and_then(|table| family_name(&table)) else {
-            continue;
-        };
+        let Some(table) = ttf_parser::name::Table::parse(&name_bytes) else { continue };
+        let Some(name) = family_name(&table) else { continue };
+        let other_names = names::OtherNames::read(&table, &name);
         let head_bytes = find_table(b"head").and_then(|(off, len)| read_at(u64::from(off), len.min(54) as usize));
         let os2_bytes = find_table(b"OS/2").and_then(|(off, len)| read_at(u64::from(off), len.min(108) as usize));
         let post_bytes = find_table(b"post").and_then(|(off, len)| read_at(u64::from(off), len.min(16) as usize));
@@ -596,7 +624,7 @@ fn file_family_faces(path: &Path) -> Vec<FamilyFaceCandidate> {
         let is_italic = (fs_selection & 0x0201 != 0) || (mac_style & 0x0002 != 0) || italic_angle != 0;
         let is_bold = (fs_selection & 0x0020 != 0) || (mac_style & 0x0001 != 0);
         let rank = (is_italic, is_bold, weight.abs_diff(400), width.abs_diff(5));
-        out.push(FamilyFaceCandidate { name, index, rank });
+        out.push(FamilyFaceCandidate { name, index, rank, other_names });
     }
     out
 }
@@ -804,7 +832,7 @@ fn face_tables(path: &Path, tag: &[u8; 4], largest: u32) -> Vec<FaceTable> {
 /// The face `index` of the font file at `path`, for a font found by searching.
 pub(crate) fn face_at(path: &Path, index: u32) -> Option<FontData> {
     let bytes = fallback::web_font_at(path).map_or_else(|| read_font(path).ok(), Some)?;
-    Some(FontData { bytes: FontBytes::File(path.to_path_buf(), bytes), index, weight: None })
+    Some(FontData { bytes: FontBytes::File(path.to_path_buf(), bytes), index, weight: None, heavier: false })
 }
 
 /// The family name of a face.
@@ -837,6 +865,7 @@ struct FaceNames {
     index: u32,
     bold: bool,
     italic: bool,
+    weight: u16,
     names: Vec<(u16, String)>,
 }
 
@@ -938,7 +967,8 @@ fn face_names_read(path: &Path) -> Names {
                     Some((n.name_id, normalize(&text)))
                 })
                 .collect();
-            faces.push(FaceNames { index, bold: face.is_bold(), italic: face.is_italic() || face.is_oblique(), names });
+            let (bold, italic, weight) = (marks_bold(&face), face.is_italic() || face.is_oblique(), face.weight().to_number());
+            faces.push(FaceNames { index, bold, italic, weight, names });
         }
     }
     let faces = Arc::new(faces);
@@ -1475,7 +1505,13 @@ mod tests {
 
     /// A face of family "Arial" whose full name is `full`.
     fn face(full: &str, bold: bool, italic: bool) -> FaceNames {
-        FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
+        FaceNames {
+            index: 0,
+            bold,
+            italic,
+            weight: if bold { 700 } else { 400 },
+            names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))],
+        }
     }
 
     /// A font file that could not be read once is read again: giving permission back changes
@@ -1560,10 +1596,12 @@ mod tests {
         assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
         assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
         for name in [None, Some(""), Some("  ")] {
-            assert!(font_data_styled_in(name, true, false, dirs).is_err());
+            let (built_in, _) = font_data_styled_in(name, true, false, dirs).unwrap();
+            assert!(built_in.path().is_none() && built_in.heavier);
         }
-        let missing = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).err().unwrap();
-        assert!(missing.to_string().contains("Liberation Sans Bold"));
+        assert!(!data.heavier);
+        let (regular, _) = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).unwrap();
+        assert!(regular.path().is_none() && regular.heavier);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

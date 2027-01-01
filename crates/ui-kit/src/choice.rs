@@ -460,44 +460,39 @@ pub fn form_checkbox_with_help(ui: &mut egui::Ui, label: &str, on: bool, help: O
 
 fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str>, width: f32) -> (egui::Rect, egui::Response) {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
+    // A label longer than the row wraps and the row grows: a long translation is read whole.
+    let label = solidcraft_ui_text::tr_label(label);
+    let text_width = (width - t.space_14 - t.space_6).max(0.0);
+    let galley = ui.painter().layout(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, text_width);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height.max(galley.size().y)), egui::Sense::click());
     let square = super::checks::box_at(ui, egui::pos2(rect.right() - t.space_14 / 2.0, rect.center().y));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
     super::checks::paint_box(ui, square, &response, on, false);
-    let label = solidcraft_ui_text::tr_label(label);
     let painter = ui
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(rect.min, egui::pos2(square.left() - t.space_6, rect.bottom()))));
-    painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(t.font_label), t.form_ink);
+    painter.galley(egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min, galley, t.form_ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
     (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
 
-/// The host's text for [`text_emphasis`]: the two style names, and why Bold is off.
+/// The host's text for [`text_emphasis`]: the two style names.
 pub struct EmphasisLabels<'a> {
     pub bold: &'a str,
     pub italic: &'a str,
-    pub no_bold: &'a str,
 }
 
 /// Compact bold/italic toggles for text. Tokens: scope font/control tokens.
 /// The glyphs keep the familiar B/I treatment; accessible names are the host's style names.
-pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, bold_enabled: bool, labels: &EmphasisLabels<'_>) {
+pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, labels: &EmphasisLabels<'_>) {
     use crate::type_face::RichTextExt as _;
-    for (key, text, value, label, enabled) in [
-        ("Bold", egui::RichText::new("B").semibold(), bold, labels.bold, bold_enabled),
-        ("Italic", egui::RichText::new("I").italics(), italic, labels.italic, true),
-    ] {
-        if !enabled {
-            *value = false;
-        }
-        let mut response = ui.add_enabled_ui(enabled, |ui| ui.toggle_value(value, text).backing_on_hover_text(label)).inner;
-        if !enabled {
-            response = response.backing_on_disabled_hover_text(labels.no_bold);
-        }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && enabled, *value, label));
+    for (key, text, value, label) in
+        [("Bold", egui::RichText::new("B").semibold(), bold, labels.bold), ("Italic", egui::RichText::new("I").italics(), italic, labels.italic)]
+    {
+        let response = ui.toggle_value(value, text).backing_on_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *value, label));
         solidcraft_ui_registry::publish_target_as(&format!("dialog:{key}"), &format!("dialog:emphasis:{key}"), response.rect);
     }
 }
@@ -569,6 +564,37 @@ mod tests;
 pub fn list_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
     let response =
         ui.add_sized(egui::vec2(super::metrics::dimension(ui.available_width()), super::row_height()), egui::Button::selectable(selected, text));
+    solidcraft_ui_registry::publish_target(&format!("dialog:list:{key}"), response.rect);
+    response
+}
+
+/// A line of results that can be chosen: laid out as [`super::Text::Report`], so it stands among
+/// the lines that can only be read, with the selection fill behind it once chosen or pointed at.
+/// Its text can be marked and copied as theirs can: a drag marks it, a click chooses the line.
+/// The fill reaches into the card's margin and the gaps between lines, so nothing moves for it.
+/// Tokens: font_label, form_ink, space_3/6, radius_md, selected_bg, nav_hover, form_primary.
+pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
+    let t = Tokens::get();
+    let width = super::metrics::dimension(ui.available_width());
+    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, width);
+    let (id, line) = ui.allocate_space(vec2(width, galley.size().y));
+    let back = line.expand2(vec2(t.space_6, t.space_3));
+    // As a label's text: on a touch screen a drag scrolls the panel.
+    let sense = if ui.input(egui::InputState::has_touch_screen) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
+    let response = ui.interact(back, id, sense);
+    if selected {
+        // As a chosen table row: the fill with the accent bar at its start.
+        ui.painter().add(super::CardSurface(t).selection(back, response.hovered()));
+        let bar = egui::Rect::from_min_max(back.min, egui::pos2(back.left() + t.space_3, back.bottom()));
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(bar)).rect_filled(back, t.radius_md, t.form_primary);
+    } else if response.hovered() {
+        ui.painter().rect_filled(back, t.radius_md, t.nav_hover);
+    }
+    if response.has_focus() {
+        ui.painter().add(super::CardSurface(t).focus(back, t.radius_md));
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, text));
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, line.min, galley, t.form_ink, egui::Stroke::NONE);
     solidcraft_ui_registry::publish_target(&format!("dialog:list:{key}"), response.rect);
     response
 }
@@ -1083,12 +1109,12 @@ pub fn popup_list_with_icons(
     chosen
 }
 
-/// Compact draggable library thumbnail, retaining the caller's distinct payload type.
-/// Tokens: space_16, radius_sm, border.
+/// Draggable library thumbnail, wide enough to tell similar colours apart, retaining the caller's
+/// distinct payload type. Tokens: space_16, radius_sm, border.
 pub fn color_thumbnail<T: Send + Sync + 'static>(ui: &mut Ui, id: egui::Id, color: egui::Color32, tip: &str, payload: T) -> egui::Response {
     let t = Tokens::get();
     ui.dnd_drag_source(id, payload, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, t.space_16), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16 * 2.0, super::row_height() - t.space_2), egui::Sense::hover());
         ui.painter().rect(rect, t.radius_sm, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     })
     .response

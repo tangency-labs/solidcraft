@@ -483,3 +483,131 @@ fn an_amalgam_tag_supplies_no_bodies() {
     let kind: FeatureKind = serde_json::from_value(value).unwrap();
     assert!(!kind.can_supply_bodies());
 }
+
+/// #42539: the body supplies the frame for every Edit Face number. Quarter turns map
+/// (x,y,z) to (-y,x,z), (y,-x,z), (x,-z,y) or (x,z,-y); only the pick takes the shift.
+#[test]
+fn move_features_keeps_edit_face_geometry_in_the_bodys_frame() {
+    let value = serde_json::json!({"type": "edit_face", "body": "B", "face": [1, 2, 3],
+        "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2},
+            "knots": {"u": [0, 0, 1, 1], "v": [0, 0, 1, 1]}, "vectors": [[2, 3, 4], [2, 3, 4], [2, 3, 4], [2, 3, 4]]},
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}},
+        "driven": [{"points": [{"at": [1, 1]}], "by": ["2", "3", "4"]}]});
+    let original: FeatureKind = serde_json::from_value(value).unwrap();
+    let cases = [
+        ("Z+90", [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]], [3.0, 7.0, 10.0], [-3.0, 2.0, 4.0]),
+        ("Z-90", [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]], [7.0, 5.0, 10.0], [3.0, -2.0, 4.0]),
+        ("X+90", [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]], [6.0, 3.0, 9.0], [2.0, -4.0, 3.0]),
+        ("X-90", [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]], [6.0, 9.0, 5.0], [2.0, 4.0, -3.0]),
+        ("shift", [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]], [6.0, 8.0, 10.0], [2.0, 3.0, 4.0]),
+    ];
+    for (label, delta, pick, vector) in cases {
+        for (feature_moves, body_moves) in [(true, false), (false, true), (true, true)] {
+            let mut kind = original.clone();
+            assert!(kind.keeps_picks_on_bodies());
+            assert_eq!(kind.bodies_picked_on(), ["B"]);
+            kind.transform_geometry_with_bodies(if feature_moves { &delta } else { &crate::IDENTITY }, &|body| {
+                if body == "B" && body_moves { Some(delta) } else { None }
+            });
+            if !body_moves {
+                assert_eq!(kind, original, "{label}: moving only the feature keeps even its expressions verbatim");
+                continue;
+            }
+            let FeatureKind::EditFace { face, field, driven, .. } = kind else { panic!("not an Edit Face") };
+            assert_eq!([face.0.x, face.0.y, face.0.z], pick, "{label}");
+            assert_eq!(field.vectors, vec![vector; 4], "{label}");
+            let by: Vec<f64> = driven[0].by.iter().map(|e| e.parse().unwrap()).collect();
+            assert_eq!(by, vector, "{label}: driven displacement");
+        }
+    }
+}
+
+/// Origin planes here evaluate as body-local XY too. At Z=5, a quarter turn about X
+/// followed by (5,6,7) puts the origin at (5,1,7), normal -Y. Split's trim planes
+/// and its tool picks deliberately use different frames and must not follow that turn.
+#[test]
+fn move_features_keeps_draft_and_split_planes_with_their_owners() {
+    use solidcraft_geom::{PlaneGeom as _, Vec3Geom as _};
+
+    let plane = serde_json::json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "5 mm"});
+    let trim = serde_json::json!({"type": "placed", "origin": ["1", "2", "3"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let cases = [
+        serde_json::json!({"type": "draft", "body": "B", "faces": [[1, 2, 3]], "angle": "5 deg", "pull": [0, 0, 1], "neutral": plane}),
+        serde_json::json!({"type": "split", "body": "B", "plane": plane, "tool": {"body": "T", "point": [1, 2, 3]},
+            "tool_faces": [[4, 5, 6]], "plane_trim": {"planes": [trim]}}),
+    ];
+    let body_delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let other_delta = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let doc = crate::Document::default();
+    let vals = doc.evaluation_values();
+    for value in cases {
+        for feature_moves in [false, true] {
+            for body_moves in [false, true] {
+                for tool_moves in [false, true] {
+                    let mut kind: FeatureKind = serde_json::from_value(value.clone()).unwrap();
+                    let moved = |body: &str| match body {
+                        "B" if body_moves => Some(body_delta),
+                        "T" if tool_moves => Some(other_delta),
+                        _ => None,
+                    };
+                    kind.transform_geometry_with_bodies(if feature_moves { &other_delta } else { &crate::IDENTITY }, &moved);
+                    let source = match &kind {
+                        FeatureKind::Draft { neutral, .. } => neutral,
+                        FeatureKind::Split { plane, .. } => plane,
+                        _ => panic!("not a body plane"),
+                    };
+                    let resolved = doc.resolve_plane_in(&vals, source, 0, 0, None).unwrap();
+                    let (origin, normal) = if body_moves { ([5.0, 1.0, 7.0], [0.0, -1.0, 0.0]) } else { ([0.0, 0.0, 5.0], [0.0, 0.0, 1.0]) };
+                    assert!(resolved.origin.dist(cad_values::Vec3::from(origin)) < 1e-12, "{kind:?}");
+                    assert!(resolved.normal().dist(cad_values::Vec3::from(normal)) < 1e-12, "{kind:?}");
+                    if let FeatureKind::Split { tool, tool_faces, plane_trim, .. } = &kind {
+                        let want = if tool_moves { [3.0, 7.0, 10.0] } else { [1.0, 2.0, 3.0] };
+                        assert_eq!(tool.as_ref().unwrap().point.0, cad_values::Vec3::from(want));
+                        let want = if tool_moves { [0.0, 10.0, 13.0] } else { [4.0, 5.0, 6.0] };
+                        assert_eq!(tool_faces[0].0, cad_values::Vec3::from(want));
+                        let trim = doc.resolve_plane_in(&vals, &plane_trim.as_ref().unwrap().planes[0], 0, 0, None).unwrap();
+                        let want = if feature_moves { [3.0, 7.0, 10.0] } else { [1.0, 2.0, 3.0] };
+                        assert!(trim.origin.dist(cad_values::Vec3::from(want)) < 1e-12);
+                        assert!(trim.normal().dist(cad_values::Vec3::Z) < 1e-12);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #40202, #36313: a match's mirror plane given by its place is on the sheet with the picked faces:
+/// it goes with the sheet, whether the feature or the target moves or not. The quarter turn about X
+/// followed by (5,6,7) puts (1,2,3) at (6,3,9) and turns the normal +Y to +Z.
+#[test]
+fn move_features_keeps_a_matchs_mirror_plane_on_the_sheet() {
+    use solidcraft_geom::{PlaneGeom as _, Vec3Geom as _};
+
+    let sheet_delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let other_delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]];
+    let doc = crate::Document::default();
+    let vals = doc.evaluation_values();
+    let near = |a: cad_values::Vec3, b: [f64; 3]| a.dist(cad_values::Vec3::from(b)) < 1e-12;
+    for plane in [
+        serde_json::json!({"type": "placed", "origin": ["1", "2", "3"], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}),
+        serde_json::json!({"type": "custom", "plane": {"origin": [1, 2, 3], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}}),
+    ] {
+        let value = serde_json::json!({"type": "surface_match", "body": "B", "faces": [[1, 2, 3]], "target": "T", "edges": [[1, 2, 3]],
+            "order": "g1", "mirror": {"plane": plane}, "turned_side": true, "keep_other_faces": true});
+        for (feature_moves, sheet_moves, target_moves) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+            let mut kind: FeatureKind = serde_json::from_value(value.clone()).unwrap();
+            kind.transform_geometry_with_bodies(if feature_moves { &other_delta } else { &crate::IDENTITY }, &|body: &str| match body {
+                "B" if sheet_moves => Some(sheet_delta),
+                "T" if target_moves => Some(other_delta),
+                _ => None,
+            });
+            let FeatureKind::SurfaceMatch { faces, edges, mirror, .. } = &kind else { panic!("not a match") };
+            let (at, normal) = if sheet_moves { ([6.0, 3.0, 9.0], [0.0, 0.0, 1.0]) } else { ([1.0, 2.0, 3.0], [0.0, 1.0, 0.0]) };
+            let side = mirror.as_ref().and_then(|side| side.plane.as_ref()).unwrap();
+            let resolved = doc.resolve_plane_in(&vals, side, 0, 0, None).unwrap();
+            assert!(near(resolved.origin, at) && near(resolved.normal(), normal), "{kind:?}");
+            assert!(near(faces[0].0, at), "{kind:?}");
+            assert!(near(edges[0].0, if target_moves { [41.0, 2.0, 3.0] } else { [1.0, 2.0, 3.0] }), "{kind:?}");
+        }
+    }
+}

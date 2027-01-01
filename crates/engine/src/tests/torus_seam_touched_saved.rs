@@ -26,13 +26,14 @@ fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
 }
 
-/// `torus-equators-touched-by-cylinder-refused-0.69.0.sc`, saved by a CLI built from the v0.69.0
-/// tag (`--allow-errors`): #30928's torus (major 7.5, minor 2.5) joined with its cylinder (radius
-/// 7.5, height 25), first with the axes 4 apart and then, by the parameter `off`, 2.5 apart, where
-/// the cylinder's wall touches the torus's outer and inner equators at one point each. 0.69.0
-/// refused the join there and saved the two apart, with that error. This build makes it (the boolean
-/// family's pending result version, `boolean-torus-seam-equator-touched-by-cylinder.txt`). The
-/// design opens as saved, the note says both came out differently, and Undo shows them joined.
+/// `torus-equators-touched-by-cylinder-refused-0.69.0.sc`, saved by a CLI built from the v0.69.0 tag
+/// (`--allow-errors`): #30928's torus (major 7.5, minor 2.5) joined with its cylinder (radius 7.5,
+/// height 25), first with the axes 4 apart and then, by the parameter `off`, 2.5 apart, where the
+/// cylinder's wall touches the torus's outer and inner equators at one point each. 0.69.0 refused the
+/// join there and saved the two apart, with that error. This build makes it (the boolean family's
+/// pending result version, `boolean-torus-seam-equator-touched-by-cylinder.txt`). The design opens as
+/// saved, then shows them joined, the note naming the step that builds now, and Undo shows them as
+/// saved.
 #[test]
 fn a_cylinder_touching_both_equators_of_a_torus_refused_by_0_69_0_joins_on_open() {
     let (major, minor, apart) = (7.5_f64, 2.5_f64, 2.5_f64);
@@ -63,9 +64,10 @@ fn a_cylinder_touching_both_equators_of_a_torus_refused_by_0_69_0_joins_on_open(
     assert!(join(&opened).0.is_some_and(|e| e.contains("left open across the cut")), "0.69.0 refused it");
     let said = opened.settle_recheck(true).join(" ");
     assert_eq!(join(&opened), (None, None), "it builds now, said {said}");
-    assert!(said.contains("A came out differently") && said.contains("B came out differently"), "{said}");
+    assert!(said.contains("B is no longer a body of its own"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "A");
     apart_as_saved(&opened, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert_eq!(join(&opened), (None, None), "after Undo");
     sound_body(&opened, torus + cylinder - shared, "rebuilt");
 }

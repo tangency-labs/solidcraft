@@ -10,8 +10,10 @@
 //! [`constraint_residual`]): zero where the other constraints hold means it is implied, not in
 //! conflict.
 
-use super::{Block, Hold, Layout, State, block_residuals, build_blocks, columns, initial_x, layout, local_system, max_abs, points_on_curves};
-use crate::linalg::{Mat, solve as lin_solve};
+use cad_geom::isolated::{Blocks, DEPENDENT, Direction, Isolated, Solution, dot, isolated};
+
+use super::{ACCEPT, Block, Hold, Layout, State, block_residuals, build_blocks, columns, initial_x, layout, local_system, max_abs, points_on_curves};
+use crate::linalg::{Mat, Reduced, solve as lin_solve};
 use crate::model::Sketch;
 #[cfg(feature = "solver-profiling")]
 use crate::profiling::{self, Phase};
@@ -21,13 +23,9 @@ use crate::union_find::{find, union};
 #[path = "redundancy_tests.rs"]
 mod tests;
 
-/// A row is dependent on the rows before it when what is left of it, once their directions are
-/// taken out, is below this share of its length (the rank analysis' pivot tolerance is 1e-7 on
-/// rows of a comparable scale).
-const DEPENDENT: f64 = 1e-6;
 /// Variables in one component past which its constraints are not checked for redundancy: the
 /// worst case is still dense, rows × rank × variables.
-pub(super) const MAX_REDUNDANCY_VARS: usize = 400;
+pub(super) const MAX_REDUNDANCY_VARS: usize = cad_geom::isolated::MAX_UNKNOWNS;
 /// A constraint's residual (mm, or radians for angles) below which it holds.
 pub const CONSISTENT: f64 = 1e-6;
 
@@ -37,6 +35,7 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         Block::User(ci, _) | Block::TangentAt(ci, _, _) => Some(*ci),
         Block::Closure { .. }
         | Block::Arc { .. }
+        | Block::LeadIn(_)
         | Block::Frame { .. }
         | Block::FrameLength { .. }
         | Block::FrameRadius { .. }
@@ -46,45 +45,61 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// The blocks of one component as equations of its unknowns `vars`, for
+/// [`cad_geom::isolated::isolated`]. `x` is the sketch's whole pose, the unknowns moved in it.
+struct Equations<'s, 'a> {
+    sk: &'s Sketch,
+    lay: &'s Layout,
+    blocks: &'s [(Block<'a>, Vec<usize>)],
+    vars: &'s [usize],
+    col: &'s [usize],
+    x: Vec<f64>,
 }
 
-/// Keep exact nonzeros in column order; never drop a small coefficient. Dense directions
-/// retain the contiguous loop when indexing a sparse representation would cost more.
-enum Direction {
-    Dense(Vec<f64>),
-    Sparse(Vec<(usize, f64)>),
-}
-
-impl Direction {
-    fn new(w: &[f64], length: f64) -> Self {
-        let dense: Vec<f64> = w.iter().map(|v| v / length).collect();
-        let nonzero = dense.iter().filter(|v| **v != 0.0).count();
-        if nonzero < dense.len() / 2 { Self::Sparse(dense.into_iter().enumerate().filter(|(_, v)| *v != 0.0).collect()) } else { Self::Dense(dense) }
+impl Blocks for Equations<'_, '_> {
+    fn columns(&self, block: usize) -> Vec<usize> {
+        self.blocks.get(block).iter().flat_map(|(_, vars)| vars).filter_map(|v| self.col.get(*v).copied()).collect()
     }
 
-    fn remove_from(&self, w: &mut [f64]) {
-        match self {
-            Self::Dense(q) => {
-                let d = dot(q, w);
-                for (wk, qk) in w.iter_mut().zip(q) {
-                    *wk -= d * qk;
-                }
-            }
-            Self::Sparse(q) => {
-                // Same reduction order as the dense dot product, omitting only exact zeros.
-                let d: f64 = q.iter().filter_map(|(i, v)| w.get(*i).map(|wk| v * wk)).sum();
-                if d != 0.0 {
-                    for &(i, v) in q {
-                        if let Some(wk) = w.get_mut(i) {
-                            *wk -= d * v;
-                        }
-                    }
-                }
+    fn residuals(&mut self, x: &[f64], blocks: &[usize]) -> Vec<Vec<f64>> {
+        for (v, at) in self.vars.iter().zip(x) {
+            if let Some(slot) = self.x.get_mut(*v) {
+                *slot = *at;
             }
         }
+        let state = State { sk: self.sk, lay: self.lay, x: &self.x };
+        blocks
+            .iter()
+            .map(|b| {
+                let mut out = Vec::new();
+                if let Some((block, _)) = self.blocks.get(*b) {
+                    block_residuals(&state, block, &mut out);
+                }
+                out
+            })
+            .collect()
     }
+}
+
+/// What the second derivatives close of the freedoms a solved component's Jacobian `j`
+/// (`j.rows × vars.len()`) leaves, where a constraint is at a turning point: a point constrained to
+/// a circle where it meets a line tangentially ([`cad_geom::isolated`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn second_order_locks(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    col: &[usize],
+    x: &[f64],
+    r_here: &[f64],
+    j: &Mat,
+    owner: &[usize],
+    reduced: &Reduced,
+) -> Isolated {
+    let at: Vec<f64> = vars.iter().map(|v| x.get(*v).copied().unwrap_or(0.0)).collect();
+    let solution = Solution { x: &at, jacobian: &j.data, residuals: r_here, owner, accept: ACCEPT };
+    isolated(&solution, &reduced.null_basis(), &mut Equations { sk, lay, blocks, vars, col, x: x.to_vec() })
 }
 
 /// Per block of `blocks` (in order, over the variables `vars`): whether every one of its rows
@@ -121,20 +136,41 @@ pub(super) fn dependent_blocks(
     columns(&mut col, vars, vars);
     // The lifted pose: the arcs that lie on their chord have their centres off them there, so
     // their radius rows are rows, and the dimension on such an arc drives the sketch.
-    let Some(lifted) = lifted else {
-        let (_, j, owner) = {
-            #[cfg(feature = "solver-profiling")]
-            let _timer = profiling::timer(Phase::RedundancyJacobian);
-            local_system(sk, lay, blocks, x, &col, vars.len())
-        };
-        return classify_rows(&j, &owner, blocks.len(), support);
+    let (r, j, owner, pose) = match lifted {
+        None => {
+            let (r, j, owner) = {
+                #[cfg(feature = "solver-profiling")]
+                let _timer = profiling::timer(Phase::RedundancyJacobian);
+                local_system(sk, lay, blocks, x, &col, vars.len())
+            };
+            (r, j, owner, &*x)
+        }
+        Some(lifted) => {
+            let (r, j, owner) = {
+                #[cfg(feature = "solver-profiling")]
+                let _timer = profiling::timer(Phase::RedundancyJacobian);
+                local_system(sk, lay, blocks, lifted, &col, vars.len())
+            };
+            (r, j, owner, &*lifted)
+        }
     };
-    let (_, j, owner) = {
-        #[cfg(feature = "solver-profiling")]
-        let _timer = profiling::timer(Phase::RedundancyJacobian);
-        local_system(sk, lay, blocks, lifted, &col, vars.len())
-    };
-    classify_rows(&j, &owner, blocks.len(), support)
+    let (mut dependent, mut by) = classify_rows(&j, &owner, blocks.len(), support);
+    if dependent.iter().any(|d| *d) && vars.len() <= MAX_REDUNDANCY_VARS {
+        let reduced = Reduced::of(&j, 1e-7);
+        let (_, first_order_rank) = reduced.determined();
+        if first_order_rank < vars.len() && j.rows > first_order_rank {
+            let locks = second_order_locks(sk, lay, blocks, vars, &col, pose, &r, &j, &owner, &reduced);
+            for bi in locks.blocks {
+                if let Some(slot) = dependent.get_mut(bi) {
+                    *slot = false;
+                }
+            }
+            if support.is_some_and(|t| !dependent.get(t).copied().unwrap_or(false)) {
+                by.clear();
+            }
+        }
+    }
+    (dependent, by)
 }
 
 fn classify_rows(j: &Mat, owner: &[usize], block_count: usize, support: Option<usize>) -> (Vec<bool>, Vec<usize>) {

@@ -17,6 +17,7 @@
 //! | [`side_planes()`]    | (none) |
 //! | [`move_rail_station`] | (none; SolidCraft's `station_map` applied) |
 //! | [`span_normal`], [`folds_back`], [`Fold`] | (none) |
+//! | [`stations_apart`], [`stations_step`] | (none) |
 //! | `warp` (private)     | (none; SolidCraft's `warp_station`/`refine`, PR #12188) |
 //! | [`certificate`]      | (none) |
 //!
@@ -24,7 +25,10 @@
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
 //! at a parameter `v` moves each control point of each section curve along the curve through
 //! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more). A rail meets each
+//! of degree `min(3, sections - 1)` at the sections' parameters across more). Where
+//! some neighbouring sections are equal and only shifted, each control point goes from section to
+//! section on its own cubic instead, so the loft keeps their shape between them
+//! ([`HeldSections`]). A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
@@ -50,6 +54,12 @@
 //! as before elsewhere (a rail crossing a plane, a way the chord does not run, two almost
 //! parallel kept planes the rails size apart, a move whose rounding would pass the tolerance;
 //! [`mod@side_planes`], "What a kept move guarantees" and "When the station turns instead").
+//! A two-section homothetic polygon loft whose guided chord loses a kept sizing direction
+//! turns throughout its height. For that construction, each guide's exact change of contact
+//! from one polygon edge to the next is a station, including at the wire seam. The skin is
+//! built and certified separately between these stations, with independent one-sided
+//! tangents, and joined on the common station curves. Midpoint refinement alone cannot
+//! represent those corners. Other constructions keep their existing stations and skin.
 //! With three or more rails ([`MAX_RAILS`] at
 //! most) each station is warped instead ([`warp`]): the curves are refined to
 //! [`warp::WARP_SPANS`] spans or one per rail, whichever is more, one affine move fits the guided points, and an
@@ -78,6 +88,13 @@
 //! section at its middle, or two rails meeting
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
+//! Two rails whose guided points pass each other round a section while the rails themselves are
+//! apart are refused before stations are made, with either fit: both divide the rails' chord by
+//! the guided points' vanishing one, whether or not a station happened to stand there
+//! ([`scale_rails_pass`]). With [`RailFit::Stretch`] a station's area is the plain one's times
+//! that quotient: without bound on both sides of the height, and turned half round from one to
+//! the other. Rails that cross at that height, at one point within the loft's tolerance, keep
+//! the quotient finite on both sides of it, and are lofted.
 //!
 //! **One profile along two rails ([`sweep_two_rails`]).** The two-rail sweep (Piegl and
 //! Tiller, *The NURBS Book*, 2nd ed., §10.4: a sweep as a skin through placed sections): an open
@@ -108,13 +125,18 @@
 
 pub mod centerline;
 mod fold;
+mod held;
 pub mod side_planes;
+mod turned;
 mod warp;
 
 pub use fold::{folds_back, span_normal, Fold};
+pub use held::{HeldSections, SectionPoints};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
+pub use turned::{stations_apart, stations_step, GuidedPair};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::geom_utility::p2::segment_segment_closest_point;
@@ -129,12 +151,16 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
-use crate::sweep::api_surfaces::{create_skin_primitive_with_ends, SkinPrimitive};
+use crate::sweep::api_surfaces::{
+    create_skin_primitive_with_ends, create_skin_primitive_with_sources_and_ends, SkinPrimitive,
+    SkinSources,
+};
 use crate::sweep::loft_sections::runs::SectionCurve;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{
     apply, rail_crossing_in, rail_crossings_all, rail_frame, Map, RailFit,
 };
+use crate::topology::FaceId;
 
 const OP: &str = "sweep::loft_rails";
 
@@ -243,7 +269,9 @@ pub struct RailLoftOptions {
     /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
     /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
-    /// a caller that keeps the shape of a loft it made then.
+    /// a caller that keeps the shape of a loft it made then. The plain loft is then also the one
+    /// curve through all the sections it was made with, equal neighbours or not
+    /// ([`HeldSections`]).
     pub homogeneous_spacing: bool,
 }
 
@@ -285,6 +313,20 @@ pub struct RailedLoft {
     pub wires: usize,
     /// Per rail, the largest bound proved between it and the skin.
     pub bounds: Vec<f64>,
+}
+
+/// Each side face of a skin with the columns it runs along: the places in a row of the curves it
+/// was swept from, ascending, each once. `None` where the skin does not say
+/// ([`SkinSources::NotTraced`]).
+pub type SideColumns = Option<Vec<(FaceId, Vec<usize>)>>;
+
+/// The skin through placed rail stations ([`skin_rail_stations`]).
+#[derive(Debug)]
+pub struct StationSkin {
+    /// The skin.
+    pub skin: SkinPrimitive,
+    /// The columns of the rows its side faces run along.
+    pub columns: SideColumns,
 }
 
 /// A section curve as plain numbers: degree, full knots, Euclidean control points, weights
@@ -331,6 +373,16 @@ impl Plain {
             points,
             ..self.clone()
         }
+    }
+
+    /// Its control points, each with its weight.
+    fn weighted_points(&self) -> Vec<[f64; 4]> {
+        let weight = |i: usize| self.weights.as_ref().and_then(|w| w.get(i)).copied();
+        self.points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| [p.x, p.y, p.z, weight(i).unwrap_or(1.0)])
+            .collect()
     }
 
     /// Whether its weights are not all one.
@@ -442,7 +494,7 @@ fn collinear(points: &[Point3]) -> bool {
 
 /// Gives each straight curve (collinear control points, unit weights) the weights of its
 /// column's rational curve: the same line, only its parametrization changes. Solidcore pairs
-/// curves by their weights; any other curve is left as it is and refused as not pairing.
+/// curves by their weights; any other curve is left as it is, for [`common_denominators`].
 fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> {
     let n = sections.first().map_or(0, Vec::len);
     for k in 0..n {
@@ -468,9 +520,30 @@ fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> 
     Ok(())
 }
 
-/// Put compatible rational splines over the product of their denominators.
+/// The homogeneous weight of a control point, 1 on a polynomial curve.
+fn weight_of(curve: &NurbCurve, p: &CPoint) -> f64 {
+    if curve.is_rational() {
+        p.w
+    } else {
+        1.0
+    }
+}
+
+/// Whether two curves on one knot vector have one denominator: their weights are the same but for
+/// rounding. Not as loosely as [`Plain::pairs`] tells, since the other denominators multiply what
+/// differs.
+fn one_denominator(a: &NurbCurve, b: &NurbCurve) -> bool {
+    a.cpts().iter().zip(b.cpts()).all(|(x, y)| {
+        let (x, y) = (weight_of(a, x), weight_of(b, y));
+        (x - y).abs() <= 1e-14 * (1.0 + x.abs())
+    })
+}
+
+/// Put compatible splines over the product of their denominators, a polynomial's being 1.
 /// Multiplying all four homogeneous coordinates by the other denominators leaves
 /// each curve and its parameter unchanged. Bernstein products are exact to rounding.
+/// Curves with one denominator count it once, so the degree grows with the denominators there
+/// are and not with the sections.
 fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
     use crate::nurbs::bezier::{func_multiply_crv_4d, product_matrix};
     let pieces = curves
@@ -478,6 +551,17 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
         .map(NurbCurve::decompose_bez)
         .collect::<Result<Vec<_>>>()?;
     let spans = pieces.first().map_or(0, Vec::len);
+    // the curve that stands for each curve's denominator: the first with it, itself if none
+    let mut stands_for: Vec<usize> = Vec::new();
+    for (i, c) in curves.iter().enumerate() {
+        let known = stands_for
+            .iter()
+            .enumerate()
+            .filter(|(j, at)| j == *at)
+            .map(|(j, _)| j)
+            .find(|j| curves.get(*j).is_some_and(|d| one_denominator(d, c)));
+        stands_for.push(known.unwrap_or(i));
+    }
     let mut outputs = Vec::new();
     for (own, source) in pieces.iter().enumerate() {
         let mut points = Vec::new();
@@ -495,17 +579,13 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
             }
             degree = piece.degree();
             for (other, column) in pieces.iter().enumerate() {
-                if other == own {
+                if stands_for.get(other) != Some(&other) || stands_for.get(own) == Some(&other) {
                     continue;
                 }
                 let factor = column
                     .get(span)
                     .ok_or_else(|| invalid("compatible section spans"))?;
-                let weights: Vec<_> = factor
-                    .cpts()
-                    .iter()
-                    .map(|p| if factor.is_rational() { p.w } else { 1.0 })
-                    .collect();
+                let weights: Vec<_> = factor.cpts().iter().map(|p| weight_of(factor, p)).collect();
                 let next = degree
                     .checked_add(factor.degree())
                     .ok_or_else(|| invalid("section degree"))?;
@@ -563,18 +643,11 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
     }
     let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
     crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
-    // Preserve the existing refusal for a bent polynomial partner. This
-    // conversion unifies rational denominators, rather than assigning an
-    // arc's weights to a polynomial curve.
-    if can_cover_column(sections, column)
-        && curves.windows(2).any(|pair| match pair {
-            [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
-                let x = if a.is_rational() { x.w } else { 1.0 };
-                let y = if b.is_rational() { y.w } else { 1.0 };
-                (x - y).abs() > 1e-9 * (1.0 + x.abs())
-            }),
-            _ => false,
-        })
+    // A polynomial curve has the denominator 1. It is multiplied by its partners' as they are
+    // by its, so it stays the curve it was; an arc's weights are never assigned to it.
+    if curves
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if !one_denominator(a, b)))
     {
         common_denominators(&mut curves)?;
     }
@@ -604,13 +677,6 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
     Ok(())
 }
 
-fn can_cover_column(sections: &[Vec<(Plain, NurbCurve)>], column: usize) -> bool {
-    sections
-        .iter()
-        .filter_map(|s| s.get(column))
-        .all(|(p, _)| p.is_rational() || collinear(&p.points))
-}
-
 fn check_section_curves(curves: &[&Curve]) -> Result<()> {
     if curves.is_empty() || curves.len() > MAX_CURVES {
         return Err(invalid("a section has 1 to 1000 curves"));
@@ -638,36 +704,10 @@ fn paired_sections(
     // Convert each corresponding piece to a common exact spline basis before pairing.
     // Keep already paired columns unchanged, including their parameter domains.
     let columns = sections.first().map_or(0, Vec::len);
-    // Preserve the established unsupported polynomial/rational pairing refusal.
-    // These columns cannot use denominator covering. Resolve them with the same
-    // compatibility implementation before admitting rails; all coverable columns
-    // and all warp refinement wait until admission succeeds.
-    let mut preflight = Vec::new();
-    if sections.iter().all(|s| s.len() == columns) {
-        for column in 0..columns {
-            if !can_cover_column(&sections, column) {
-                pair_section_column(&mut sections, column)?;
-                let lead = sections
-                    .first()
-                    .and_then(|s| s.get(column))
-                    .ok_or_else(|| invalid("sections"))?;
-                if sections
-                    .iter()
-                    .filter_map(|s| s.get(column))
-                    .any(|p| !lead.0.pairs(&p.0))
-                {
-                    return Err(unsupported(unpaired));
-                }
-                preflight.push(column);
-            }
-        }
-    }
     admission?;
     if sections.iter().all(|s| s.len() == columns) {
         for column in 0..columns {
-            if !preflight.contains(&column) {
-                pair_section_column(&mut sections, column)?;
-            }
+            pair_section_column(&mut sections, column)?;
         }
     }
     take_partner_weights(&mut sections)?;
@@ -1166,6 +1206,85 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
     (g0 + f * d).rem_euclid(n)
 }
 
+/// Where two rails' guided points pass each other in one span of a loft, as fractions of
+/// the span: empty when they keep their order. The scale fit is singular there unless the rails
+/// themselves are at one point too, and so is the stretch fit, whose size along the chord is the
+/// scale's `|r| / |a|` below. Which way round the curves run, and which rail is first, change
+/// neither whether the parameters meet nor where.
+/// `ends[r]` is rail `r`'s wire parameter on the first and last sections, each with `curves`
+/// curves. The parameters are those used by the station fit, after section pairing.
+///
+/// In the section plane the similarity takes the chord `a` between the guided points onto
+/// the chord `r` between their rail targets: its complex multiplier is `r / a`. If the guided
+/// parameters meet, `a` vanishes and this fit is singular. Inside a smooth section piece the
+/// chord changes direction by half a turn through that zero; at a corner its one-sided
+/// directions differ, but it still vanishes. Where `r` vanishes with it, as for two rails that
+/// cross there, `r / a` stays finite on both sides: that is the caller's to ask, of the rails'
+/// points at the fractions returned. A large positive scale with no passing gives none.
+///
+/// The station interpolates *wire parameters*, not distances along the rails. Each lifted
+/// parameter is affine in the span fraction even for curved rails and rational sections.
+/// Their difference therefore meets a multiple of `curves` exactly when its two ends
+/// straddle that multiple (zero alone on an open wire). Compare the lifts as (whole laps,
+/// parameter) pairs: integer comparisons and comparisons of the supplied finite doubles
+/// decide exactly whether they pass, without adding a lap in floating point or sampling the
+/// span. The fraction itself is rounded.
+///
+/// # Errors
+///
+/// `InvalidInput` for a count or parameter outside its range.
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    if !(1..=MAX_CURVES).contains(&curves) {
+        return Err(invalid("a rail span's section curve count"));
+    }
+    #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
+    let n = curves as f64;
+    if !ends.iter().flatten().all(|g| (0.0..=n).contains(g)) {
+        return Err(invalid(
+            "a rail span's guided parameter outside its section",
+        ));
+    }
+    let [[a0, a1], [b0, b1]] = ends;
+    // Exactly the shorter-way choice of `interpolate_g`, including its half-lap tie.
+    let lap = |g0: f64, g1: f64| -> i32 {
+        if closed && g1 - g0 > n / 2.0 {
+            -1
+        } else {
+            i32::from(closed && g1 - g0 < -n / 2.0)
+        }
+    };
+    let lift = |g: f64, lap: i32| {
+        if g == n {
+            (lap + 1, 0.0)
+        } else {
+            (lap, if g == 0.0 { 0.0 } else { g })
+        }
+    };
+    let compare = |a: (i32, f64), b: (i32, f64)| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1));
+    let apart = |a: (i32, f64), b: (i32, f64)| (f64::from(a.0 - b.0) * n + (a.1 - b.1)).abs();
+    let (al, bl) = (lap(a0, a1), lap(b0, b1));
+    let mut passes = Vec::new();
+    // Each shorter-way lift moves by at most half a lap. The difference starts within
+    // one lap of zero and ends within two, so these are all possible whole-lap crossings.
+    let laps = if closed { -2..=2 } else { 0..=0 };
+    for offset in laps {
+        let (a_start, b_start) = (lift(a0, 0), lift(b0, offset));
+        let (a_end, b_end) = (lift(a1, al), lift(b1, bl + offset));
+        let (start, end) = (compare(a_start, b_start), compare(a_end, b_end));
+        if start.is_eq() {
+            passes.push(0.0);
+        } else if end.is_eq() {
+            passes.push(1.0);
+        } else if start != end {
+            let (before, after) = (apart(a_start, b_start), apart(a_end, b_end));
+            let whole = before + after;
+            // gaps too small to survive the lap's rounding leave no fraction of their own
+            passes.push(if whole > 0.0 { before / whole } else { 0.5 });
+        }
+    }
+    Ok(passes)
+}
+
 /// The point at wire parameter `g` of a station's curves.
 fn wire_point(curves: &[(Plain, NurbCurve)], g: f64) -> Result<Point3> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // floored, clamped
@@ -1178,6 +1297,18 @@ fn wire_point(curves: &[(Plain, NurbCurve)], g: f64) -> Result<Point3> {
 
 /// A station's curves, and per rail its parameter and point there.
 pub(crate) type StationAt = (Vec<Plain>, Vec<(f64, Point3)>);
+
+/// A station of the plain loft at loft parameter `v`, before the rails move it: its curves and
+/// its plane's normal, and per rail the point it guides with the rail's point there, its wire
+/// parameter, and the rail's crossing.
+struct Guided {
+    v: f64,
+    station: Vec<(Plain, NurbCurve)>,
+    normal: Vec3,
+    pairs: Vec<(Point3, Point3)>,
+    gs: Vec<f64>,
+    hits: Vec<(f64, Point3)>,
+}
 
 /// An affine move: `x` goes to `to + m (x - from)`.
 struct Affine {
@@ -1319,10 +1450,14 @@ struct Loft<'a> {
     along: Vec<f64>,
     /// Per (curve, control point), its curve across the sections (none for two sections).
     across: Vec<Vec<NurbCurve>>,
+    /// The plain loft where some neighbouring sections are equal, instead of `across`.
+    held: Option<HeldSections>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
     /// The planes its stations keep ([`side_planes()`]).
     planes: Vec<SidePlane>,
+    /// Contact changes of the whole-height turned construction, in its only section span.
+    contacts: Vec<f64>,
     size: f64,
     /// One rail, guiding each section at its middle: the stations move with it (module docs).
     centred: bool,
@@ -1479,6 +1614,15 @@ impl<'a> Loft<'a> {
             *u /= total;
         }
         let across = across_curves(&sections, &along)?;
+        let held = if opts.homogeneous_spacing {
+            None
+        } else {
+            let points: Vec<SectionPoints> = sections
+                .iter()
+                .map(|s| s.iter().map(|(c, _)| c.weighted_points()).collect())
+                .collect();
+            HeldSections::of(&points, &along)?
+        };
         let planes = if rails.len() <= 2 {
             let columns: Vec<Vec<Vec<Point3>>> = (0..n)
                 .map(|k| {
@@ -1507,9 +1651,11 @@ impl<'a> Loft<'a> {
             opts,
             along,
             across,
+            held,
             normals: Vec::new(),
             anchors: Vec::new(),
             planes,
+            contacts: Vec::new(),
             size,
             centred: false,
             tolerance,
@@ -1530,8 +1676,79 @@ impl<'a> Loft<'a> {
         }
         loft.normals = normals;
         loft.anchors = loft.anchor_rails(k, &planar_hits)?;
+        if loft.guides_pass_apart(k)? {
+            return Err(invalid(if opts.fit == RailFit::Scale {
+                "the two guide rails pass each other round the sections: the loft's scale fit would turn over"
+            } else {
+                "the points the two guide rails guide pass each other on the outline while the rails are apart: the loft's stretch fit has no size there, so the rails have to keep their order round the outline"
+            }));
+        }
+        // Decide once over the height, not independently at the stations. Otherwise a
+        // component of the guided chord can vanish between stations and the kept map
+        // approaches a pole before switching to the turn (and back again).
+        if loft.kept_chord_loses_direction(k)? {
+            loft.planes.clear();
+            let ends: Vec<[f64; 2]> = loft
+                .anchors
+                .iter()
+                .filter_map(|a| match a.as_slice() {
+                    [a, b] => Some([a.g, b.g]),
+                    _ => None,
+                })
+                .collect();
+            loft.contacts = guide_contact_stations(&ends, n, opts.closed)?;
+        }
         loft.centred = loft.guided_at_the_middles()?;
         Ok(loft)
+    }
+
+    /// The shared whole-height decision, with the anchors found by this loft.
+    fn kept_chord_loses_direction(&self, k: &Kernel) -> Result<bool> {
+        let [a, b] = self.anchors.as_slice() else {
+            return Ok(false);
+        };
+        let ([a0, a1], [b0, b1]) = (a.as_slice(), b.as_slice()) else {
+            return Ok(false);
+        };
+        kept_direction_lost(
+            k,
+            &self.sections,
+            [[a0.g, a1.g], [b0.g, b1.g]],
+            self.opts.closed,
+            &self.planes,
+        )
+    }
+
+    /// Whether the points two rails guide pass each other somewhere on the way, at a height
+    /// where the rails themselves are apart ([`scale_rails_pass`]).
+    fn guides_pass_apart(&self, k: &Kernel) -> Result<bool> {
+        let [a, b] = self.anchors.as_slice() else {
+            return Ok(false);
+        };
+        let curves = self.sections.first().map_or(0, Vec::len);
+        for (i, (a, b)) in a.windows(2).zip(b.windows(2)).enumerate() {
+            k.check_cancelled(OP)?;
+            let ([a0, a1], [b0, b1]) = (a, b) else {
+                continue;
+            };
+            for f in scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], curves, self.opts.closed)? {
+                if !self.rails_cross(k, i, f)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether two rails are at one point, within the loft's tolerance, `f` of the way across
+    /// span `i`.
+    fn rails_cross(&self, k: &Kernel, i: usize, f: f64) -> Result<bool> {
+        let guided = self.guided(k, i, f)?;
+        let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
+        Ok(match guided.pairs.as_slice() {
+            [(_, a), (_, b)] => a.distance(*b) <= reach,
+            _ => false,
+        })
     }
 
     /// Whether there is one rail and, at every section, the point it guides is the section's
@@ -1617,9 +1834,21 @@ impl<'a> Loft<'a> {
         Ok(out)
     }
 
-    /// The plain loft's control points at `v`.
+    /// The plain loft's control points at `v`, with the first section's weights.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        blend(&self.sections, &self.across, v)
+        let Some(held) = &self.held else {
+            return blend(&self.sections, &self.across, v);
+        };
+        let lead = self.sections.first().ok_or_else(|| invalid("sections"))?;
+        lead.iter()
+            .zip(held.at(v)?)
+            .map(|((c, _), points)| {
+                let points = points.iter().map(|p| Point3::new(p[0], p[1], p[2]));
+                let plain = c.with(points.collect());
+                let nurb = plain.nurb()?;
+                Ok((plain, nurb))
+            })
+            .collect()
     }
 
     /// The plain loft's middle at `v` and its unit direction there (SolidCraft's central
@@ -1634,9 +1863,9 @@ impl<'a> Loft<'a> {
         Ok((centroid(&self.plain(v)?)?, d))
     }
 
-    /// The station `f` of the way across span `i`, at loft parameter `v`, and per rail the
-    /// point it lands on (the rail's crossing, nudged) and that crossing's rail parameter.
-    fn station(&self, k: &Kernel, i: usize, f: f64) -> Result<StationAt> {
+    /// The plain loft's station `f` of the way across span `i`, before the rails move it, and
+    /// where each rail crosses its plane.
+    fn guided(&self, k: &Kernel, i: usize, f: f64) -> Result<Guided> {
         let (Some(&v0), Some(&v1), Some(&n0), Some(&n1)) = (
             self.along.get(i),
             self.along.get(i + 1),
@@ -1647,7 +1876,6 @@ impl<'a> Loft<'a> {
         };
         let v = v0 + f * (v1 - v0);
         let station = self.plain(v)?;
-        let (mid, dir) = self.middle(v)?;
         let normal = (n0 + (n1 - n0) * f)
             .unitize()
             .map_err(|_| invalid("section planes turning through each other"))?;
@@ -1668,6 +1896,28 @@ impl<'a> Loft<'a> {
             pairs.push((anchor, target));
             hits.push((t, hit));
         }
+        Ok(Guided {
+            v,
+            station,
+            normal,
+            pairs,
+            gs,
+            hits,
+        })
+    }
+
+    /// The station `f` of the way across span `i`, and per rail the point it lands on (the
+    /// rail's crossing, nudged) and that crossing's rail parameter.
+    fn station(&self, k: &Kernel, i: usize, f: f64) -> Result<StationAt> {
+        let Guided {
+            v,
+            station,
+            normal,
+            pairs,
+            gs,
+            hits,
+        } = self.guided(k, i, f)?;
+        let (mid, dir) = self.middle(v)?;
         let moved = if pairs.len() >= 3 {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
             warp_station(
@@ -1695,6 +1945,262 @@ impl<'a> Loft<'a> {
         };
         Ok((moved, hits))
     }
+}
+
+/// Whether two homothetic polygon sections lose a kept sizing direction anywhere between
+/// them. `ends[r]` holds rail `r`'s guided wire parameter on the two sections, after pairing,
+/// using the same shorter-way interpolation as [`move_rail_station`]'s caller.
+/// Other section families return false and retain their existing construction.
+/// A true result selects the turned construction over the whole height, before stations
+/// are placed; it never asks the caller to refuse the loft.
+///
+/// # Errors
+/// `InvalidInput` for invalid section curves or guided parameters; cancellation is propagated.
+pub fn loft_kept_direction_lost(
+    k: &Kernel,
+    sections: &[Vec<SectionCurve>],
+    ends: [[f64; 2]; 2],
+    closed: bool,
+    planes: &[SidePlane],
+) -> Result<bool> {
+    if sections.len() != 2 || planes.is_empty() {
+        return Ok(false);
+    }
+    let sections = sections
+        .iter()
+        .map(|s| {
+            s.iter()
+                .map(|c| {
+                    let plain = plain_of(c)?;
+                    let nurb = plain.nurb()?;
+                    Ok((plain, nurb))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    kept_direction_lost(k, &sections, ends, closed, planes)
+}
+
+/// Interior stations where a guide changes section curves, including the closed wire's seam.
+/// `ends[r]` contains that guide's wire parameters at the two sections. The same shorter-way
+/// lift as [`move_rail_station`]'s callers is used in either direction. These are geometric
+/// events, rather than points on a refinement grid.
+///
+/// # Errors
+/// `InvalidInput` for a curve count or guided parameter outside the section.
+pub fn guide_contact_stations(ends: &[[f64; 2]], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    #[allow(clippy::cast_precision_loss)] // checked below against MAX_CURVES
+    let count = curves as f64;
+    if !(1..=MAX_CURVES).contains(&curves)
+        || !ends.iter().flatten().all(|g| (0.0..=count).contains(g))
+    {
+        return Err(invalid(
+            "a rail span's guided parameter outside its section",
+        ));
+    }
+    let mut cuts = Vec::new();
+    for &[start, end] in ends {
+        let delta = guide_lift(start, end, count, closed);
+        if delta == 0.0 {
+            continue;
+        }
+        // A shorter-way lift stays between -one and two laps. Every integer is a
+        // contact change; 0 and count represent the same vertex of a closed section.
+        #[allow(clippy::cast_possible_wrap)] // at most MAX_CURVES
+        let edges = curves as isize;
+        for edge in -edges..=2 * edges {
+            #[allow(clippy::cast_precision_loss)] // at most 2 * MAX_CURVES
+            let f = (edge as f64 - start) / delta;
+            if f > 0.0 && f < 1.0 {
+                cuts.push(f);
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    // Two guides that reach a corner together do so at one height, but for the rounding of the
+    // division above. Kept apart, they would leave a piece of no height between them.
+    cuts.dedup_by(|later, earlier| *later - *earlier <= CONTACT_ROUNDING);
+    Ok(cuts)
+}
+
+/// How far apart, as a fraction of the height, two contact changes are still one: the rounding
+/// of `(edge - start) / delta`, far below any tolerance of the skin.
+const CONTACT_ROUNDING: f64 = 1e-12;
+
+/// The evenly spaced interior stations `even` and the guides' `contacts`
+/// ([`guide_contact_stations`]) as one rising list, and where the contacts are in it. An even
+/// station closer to a contact than a hundredth of the even step is left out: the contact's own
+/// row stands there, and two rows that close would leave a piece of almost no height.
+#[must_use]
+pub fn stations_with_contacts(even: &[f64], contacts: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    #[allow(clippy::cast_precision_loss)] // a loft's stations are a few hundred at most
+    let near = 0.01 / (even.len() as f64 + 1.0);
+    let mut all: Vec<(f64, bool)> = even
+        .iter()
+        .filter(|f| contacts.iter().all(|c| (*c - **f).abs() >= near))
+        .map(|f| (*f, false))
+        .chain(contacts.iter().map(|c| (*c, true)))
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let places = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, contact))| contact.then_some(i))
+        .collect();
+    (all.into_iter().map(|(f, _)| f).collect(), places)
+}
+
+fn guide_lift(start: f64, end: f64, count: f64, closed: bool) -> f64 {
+    let delta = end - start;
+    if closed && delta > count * 0.5 {
+        delta - count
+    } else if closed && delta < -count * 0.5 {
+        delta + count
+    } else {
+        delta
+    }
+}
+
+/// Shared by the kernel loft and the station-building adapter. Homothety makes the frame
+/// constant, and each polygon guide is quadratic on every edge/height piece.
+fn kept_direction_lost(
+    k: &Kernel,
+    sections: &[Vec<(Plain, NurbCurve)>],
+    ends: [[f64; 2]; 2],
+    closed: bool,
+    planes: &[SidePlane],
+) -> Result<bool> {
+    let [a, b] = sections else {
+        return Ok(false);
+    };
+    if planes.is_empty() || !homothetic_lines(a, b) {
+        return Ok(false);
+    }
+    let [[ag0, ag1], [bg0, bg1]] = ends;
+    let n = a.len();
+    #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
+    let count = n as f64;
+    if !(1..=MAX_CURVES).contains(&n) || !ends.iter().flatten().all(|g| (0.0..=count).contains(g)) {
+        return Err(invalid(
+            "a rail span's guided parameter outside its section",
+        ));
+    }
+    let guides = [
+        (ag0, guide_lift(ag0, ag1, count, closed)),
+        (bg0, guide_lift(bg0, bg1, count, closed)),
+    ];
+    let cuts: Vec<f64> = std::iter::once(0.0)
+        .chain(guide_contact_stations(&ends, n, closed)?)
+        .chain(std::iter::once(1.0))
+        .collect();
+    // Homothety makes the length centroid affine too, so this is the constant
+    // direction of every station, rather than a sampled test of a changing frame.
+    let dir = (centroid(b)? - centroid(a)?)
+        .unitize()
+        .map_err(|_| invalid("two loft sections sit on top of each other"))?;
+    for (&lo, &hi) in cuts.iter().zip(cuts.iter().skip(1)) {
+        k.check_cancelled(OP)?;
+        let loci =
+            guides.map(|(start, delta)| polygon_guide(a, b, [start, delta], closed, [lo, hi]));
+        let [Some(p), Some(q)] = loci else {
+            return Err(invalid("a polygon guide's edge"));
+        };
+        let difference =
+            |[qx, qy, qz]: [Ivl; 3], [px, py, pz]: [Ivl; 3]| [qx - px, qy - py, qz - pz];
+        let ([p0, p1, p2], [q0, q1, q2]) = (p, q);
+        let chord = [difference(q0, p0), difference(q1, p1), difference(q2, p2)];
+        if side_planes::chord_loses_direction(k, &chord, planes, dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the two polygon sections differ only by a positive scale and a translation.
+/// Their centroid then follows the same affine motion as their vertices.
+fn homothetic_lines(a: &[(Plain, NurbCurve)], b: &[(Plain, NurbCurve)]) -> bool {
+    let lines = |s: &[(Plain, NurbCurve)]| {
+        s.iter()
+            .all(|(p, _)| p.degree == 1 && p.points.len() == 2 && !p.is_rational())
+    };
+    if !lines(a) || !lines(b) {
+        return false;
+    }
+    let Some(((p, _), (q, _))) = a.first().zip(b.first()) else {
+        return false;
+    };
+    let ([p0, p1], [q0, q1]) = (p.points.as_slice(), q.points.as_slice()) else {
+        return false;
+    };
+    let edge = *p1 - *p0;
+    let squared = edge.dot(edge);
+    if squared <= 0.0 {
+        return false;
+    }
+    let ratio = (*q1 - *q0).dot(edge) / squared;
+    // The sections' own coordinates are rounded, so equality holds only to their last digits.
+    let size = b
+        .iter()
+        .flat_map(|(q, _)| &q.points)
+        .map(|q| (*q - *q0).length())
+        .fold(0.0, f64::max);
+    let rounding = 1e-12 * size;
+    ratio > 0.0
+        && a.iter().zip(b).all(|((p, _), (q, _))| {
+            p.points
+                .iter()
+                .zip(&q.points)
+                .all(|(p, q)| ((*q - *q0) - (*p - *p0) * ratio).length() <= rounding)
+        })
+}
+
+/// The quadratic Bernstein net of a guided point over one polygon edge and height interval.
+/// The edge parameter and height are affine; their bilinear blend has these three blossom
+/// values. Every arithmetic operation is enclosed, including the edge's lifted parameter.
+fn polygon_guide(
+    a: &[(Plain, NurbCurve)],
+    b: &[(Plain, NurbCurve)],
+    [start, delta]: [f64; 2],
+    closed: bool,
+    [lo, hi]: [f64; 2],
+) -> Option<[[Ivl; 3]; 3]> {
+    #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
+    let count = a.len() as f64;
+    let lifted = (start + delta * (0.5 * (lo + hi))).floor();
+    // An open wire's last end belongs to its last edge; a closed one goes on at the first.
+    let lifted = if closed {
+        lifted
+    } else {
+        lifted.min(count - 1.0)
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // reduced to one lap
+    let edge = lifted.rem_euclid(count) as usize;
+    let (p, q) = (
+        a.get(edge)?.0.points.as_slice(),
+        b.get(edge)?.0.points.as_slice(),
+    );
+    let ([p0, p1], [q0, q1]) = (p, q) else {
+        return None;
+    };
+    let edge_at = |p: Point3, q: Point3, f: f64| {
+        let u = Ivl::from(start) + Ivl::from(delta) * Ivl::from(f) - Ivl::from(lifted);
+        let lerp = |p: f64, q: f64| Ivl::from(p) + (Ivl::from(q) - Ivl::from(p)) * u;
+        [lerp(p.x, q.x), lerp(p.y, q.y), lerp(p.z, q.z)]
+    };
+    let blend = |[px, py, pz]: [Ivl; 3], [qx, qy, qz]: [Ivl; 3], f: f64| {
+        let f = Ivl::from(f);
+        [px + (qx - px) * f, py + (qy - py) * f, pz + (qz - pz) * f]
+    };
+    let (p_lo, p_hi) = (edge_at(*p0, *p1, lo), edge_at(*p0, *p1, hi));
+    let (q_lo, q_hi) = (edge_at(*q0, *q1, lo), edge_at(*q0, *q1, hi));
+    let [ax, ay, az] = blend(p_lo, q_lo, hi);
+    let [bx, by, bz] = blend(p_hi, q_hi, lo);
+    let half = Ivl::from(0.5);
+    Some([
+        blend(p_lo, q_lo, lo),
+        [(ax + bx) * half, (ay + by) * half, (az + bz) * half],
+        blend(p_hi, q_hi, hi),
+    ])
 }
 
 /// A wire of the loft: a section's curves or a station's, at loft parameter `(span, f)`, and
@@ -1978,7 +2484,11 @@ pub fn loft_rails_space(
     rails: &[&Curve],
     opts: &RailLoftOptions,
 ) -> Result<RailedLoft> {
+    k.check_cancelled(OP)?;
     let loft = Loft::new(k, sections, rails, opts)?;
+    if !loft.contacts.is_empty() {
+        return loft_contact_pieces(k, &loft);
+    }
     let spans = sections.len() - 1;
     // the sections, with the rails' own hits
     let mut wires: Vec<Wire> = Vec::new();
@@ -2384,6 +2894,51 @@ fn skin_through(
     ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
+    let (counts, curves) = wire_curves(wires)?;
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
+}
+
+/// [`skin_through`], the same skin bit for bit, and the columns of the wires each of its side
+/// faces runs along, as the skin's construction traces them.
+fn skin_through_traced(
+    k: &mut Kernel,
+    wires: &[&[Plain]],
+    degree: usize,
+    cap: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+) -> Result<(SkinPrimitive, SideColumns)> {
+    let (counts, curves) = wire_curves(wires)?;
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let (skin, sources) =
+        create_skin_primitive_with_sources_and_ends(k, &counts, &refs, degree, cap, ends, starts)?;
+    // The sources number the curves on through all the wires, so with as many in each a curve's
+    // column is what is left of its number after the wires before it.
+    let row = counts
+        .first()
+        .copied()
+        .filter(|n| counts.iter().all(|c| c == n));
+    let (SkinSources::Traced(faces), Some(row)) = (sources, row) else {
+        return Ok((skin, None));
+    };
+    let columns = faces
+        .into_iter()
+        .map(|(face, swept)| {
+            let mut columns: Vec<usize> = swept
+                .into_iter()
+                .filter_map(|curve| curve.checked_rem(row))
+                .collect();
+            columns.sort_unstable();
+            columns.dedup();
+            (face, columns)
+        })
+        .collect();
+    Ok((skin, Some(columns)))
+}
+
+/// How many curves each wire has, and all their curves, wire by wire.
+fn wire_curves(wires: &[&[Plain]]) -> Result<(Vec<usize>, Vec<Curve>)> {
     let mut curves = Vec::new();
     let mut counts = Vec::new();
     for w in wires {
@@ -2392,8 +2947,259 @@ fn skin_through(
             curves.push(c.curve()?);
         }
     }
-    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
+    Ok((counts, curves))
+}
+
+/// Skin a bounded turn on each smooth contact interval. Refinement stays inside those
+/// intervals: neither a cubic nor a rail certificate may bridge a section corner.
+fn loft_contact_pieces(k: &mut Kernel, loft: &Loft<'_>) -> Result<RailedLoft> {
+    let cuts: Vec<f64> = std::iter::once(0.0)
+        .chain(loft.contacts.iter().copied())
+        .chain(std::iter::once(1.0))
+        .collect();
+    let mut skins = Vec::new();
+    let mut wires = 0usize;
+    let mut bounds = vec![0.0_f64; loft.rails.len()];
+    for (&lo, &hi) in cuts.iter().zip(cuts.iter().skip(1)) {
+        k.check_cancelled(OP)?;
+        let mut opts = *loft.opts;
+        // Shared event wires count only once against the original global cap.
+        opts.max_wires = opts.max_wires.saturating_sub(wires.saturating_sub(1));
+        opts.ends = [
+            if lo == 0.0 {
+                opts.ends[0]
+            } else {
+                SkinEnd::Free
+            },
+            if hi == 1.0 {
+                opts.ends[1]
+            } else {
+                SkinEnd::Free
+            },
+        ];
+        let at = |k: &Kernel, f: f64| -> Result<StationAt> {
+            if f == 0.0 || f == 1.0 {
+                let i = usize::from(f == 1.0);
+                let curves = loft.sections.get(i).ok_or_else(|| invalid("sections"))?;
+                let hits = loft
+                    .anchors
+                    .iter()
+                    .map(|a| {
+                        let a = a.get(i).ok_or_else(|| invalid("a rail's anchors"))?;
+                        Ok((a.t, a.hit))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok((curves.iter().map(|(p, _)| p.clone()).collect(), hits));
+            }
+            loft.station(k, 0, f)
+        };
+        let mut ends = Vec::new();
+        for (f, global) in [(0.0, lo), (1.0, hi)] {
+            let (curves, hits) = at(k, global)?;
+            ends.push(Wire {
+                span: 0,
+                f,
+                curves,
+                hits,
+            });
+        }
+        let made = skin_and_certify(
+            k,
+            ends,
+            1,
+            loft.rails,
+            &opts,
+            loft.tolerance,
+            &mut |k, _, f| at(k, lo + (hi - lo) * f),
+        )?;
+        wires += made.wires - usize::from(!skins.is_empty());
+        for (bound, here) in bounds.iter_mut().zip(made.bounds) {
+            *bound = bound.max(here);
+        }
+        skins.push((made.skin, None));
+    }
+    let (skin, _) = join_contact_skins(k, skins)?;
+    Ok(RailedLoft {
+        skin,
+        wires,
+        bounds,
+    })
+}
+
+/// Skin already placed rail stations, splitting at the interior row indices `contacts`.
+/// Each piece interpolates the common contact row, with independent one-sided tangents.
+/// Only the first and last pieces retain their caps and end conditions. This is also the
+/// station-building adapter's skin; no rail certificate is implied by this entry point.
+/// With the skin, the columns of `rows` each side face runs along, on every piece: a wall
+/// between two contacts reaches neither end row, so nothing there says what it comes from.
+///
+/// # Errors
+/// `InvalidInput` for contact indices out of order or outside the interior rows; those of
+/// the section curves, the skin, and stitching the identical contact curves.
+pub fn skin_rail_stations(
+    k: &mut Kernel,
+    rows: &[Vec<SectionCurve>],
+    contacts: &[usize],
+    opts: &RailLoftOptions,
+) -> Result<StationSkin> {
+    let plains = rows
+        .iter()
+        .map(|row| row.iter().map(plain_of).collect::<Result<Vec<_>>>())
+        .collect::<Result<Vec<_>>>()?;
+    let last = rows
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| invalid("sections"))?;
+    let mut skins = Vec::new();
+    let mut start = 0usize;
+    for end in contacts.iter().copied().chain(std::iter::once(last)) {
+        if end <= start || end > last || (end == last && skins.len() < contacts.len()) {
+            return Err(invalid("contact stations must be ordered interior rows"));
+        }
+        k.check_cancelled(OP)?;
+        let piece = plains.get(start..=end).ok_or_else(|| invalid("sections"))?;
+        let curves: Vec<&[Plain]> = piece.iter().map(Vec::as_slice).collect();
+        let ends = [
+            if start == 0 {
+                opts.ends[0]
+            } else {
+                SkinEnd::Free
+            },
+            if end == last {
+                opts.ends[1]
+            } else {
+                SkinEnd::Free
+            },
+        ];
+        skins.push(skin_through_traced(
+            k,
+            &curves,
+            opts.degree,
+            opts.cap,
+            ends,
+            SkinStarts {
+                homogeneous_spacing: opts.homogeneous_spacing,
+                ..SkinStarts::default()
+            },
+        )?);
+        start = end;
+    }
+    let (skin, columns) = join_contact_skins(k, skins)?;
+    Ok(StationSkin { skin, columns })
+}
+
+/// Delete a contact piece's start caps and its end caps, each where asked: another piece goes on
+/// there.
+fn delete_caps(k: &mut Kernel, skin: &mut SkinPrimitive, start: bool, end: bool) -> Result<()> {
+    use crate::topology::brep::p3::{delete_face, edit_brep, DeleteFaceOptions};
+
+    let starts = skin.start_faces.iter().filter(|_| start);
+    let discard: Vec<_> = starts
+        .chain(skin.end_faces.iter().filter(|_| end))
+        .copied()
+        .collect();
+    for face in discard {
+        edit_brep(k, &mut skin.brep, |k, b, scope| {
+            delete_face(
+                k,
+                b,
+                scope.env,
+                &mut scope.marks,
+                face,
+                DeleteFaceOptions::default(),
+            )?;
+            Ok(())
+        })?;
+    }
+    if start {
+        skin.start_faces.clear();
+    }
+    if end {
+        skin.end_faces.clear();
+    }
+    Ok(())
+}
+
+/// Join contact pieces along their identical boundary curves, without interior caps.
+/// Keep the face maps for the rail certificate and the callers' cap and wall naming: the first
+/// piece's faces stay themselves, and a later piece's are followed to their copies. The stitch
+/// renumbers none (it glues edges and turns faces over in place, and without the removal of
+/// slivers it deletes no face). The columns are known only where every piece's are.
+fn join_contact_skins(
+    k: &mut Kernel,
+    skins: Vec<(SkinPrimitive, SideColumns)>,
+) -> Result<(SkinPrimitive, SideColumns)> {
+    use crate::topology::brep::p3::{
+        merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
+    };
+    use crate::topology::brep::p5::stitch_and_orient_exact_sweep_with;
+    use crate::topology::proto_topology::p1::CopyBrepMap;
+    use solidcore_kernel::EntityRef;
+
+    let count = skins.len();
+    let mut joined: Option<(SkinPrimitive, SideColumns)> = None;
+    for (i, (mut skin, columns)) in skins.into_iter().enumerate() {
+        k.check_cancelled(OP)?;
+        delete_caps(k, &mut skin, i > 0, i + 1 < count)?;
+        if let Some((all, along)) = &mut joined {
+            let serial = notify_serial(&mut k.context, &mut skin.brep)?;
+            let source_key = move |e| topology_ref(serial, e);
+            let mut copies = CopyBrepMap::new();
+            with_kernel_callbacks(k, &mut all.brep, |k, b, env| {
+                merge_brep(
+                    k,
+                    env,
+                    b,
+                    &skin.brep,
+                    &source_key,
+                    None,
+                    Some(&mut copies),
+                    false,
+                )
+            })?;
+            let face_copy = |f| match copies.get_at(Some(EntityRef::Face(f)))? {
+                Some(EntityRef::Face(f)) => Ok(f),
+                _ => Err(invalid("a contact skin's copied face")),
+            };
+            all.side_faces.extend(
+                skin.side_faces
+                    .into_iter()
+                    .map(face_copy)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            all.end_faces.extend(
+                skin.end_faces
+                    .into_iter()
+                    .map(face_copy)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            *along = match (along.take(), columns) {
+                (Some(mut along), Some(columns)) => {
+                    for (f, columns) in columns {
+                        along.push((face_copy(f)?, columns));
+                    }
+                    Some(along)
+                }
+                _ => None,
+            };
+        } else {
+            joined = Some((skin, columns));
+        }
+    }
+    let (mut joined, columns) = joined.ok_or_else(|| invalid("no contact skin pieces"))?;
+    if count > 1 {
+        let tolerance = joined.brep.tolerance();
+        stitch_and_orient_exact_sweep_with(
+            k,
+            &mut joined.brep,
+            None,
+            Some(tolerance),
+            false,
+            false,
+        )?;
+        joined.brep.refresh_cached_topology();
+    }
+    Ok((joined, columns))
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
@@ -2445,42 +3251,56 @@ fn certify(
             else {
                 continue;
             };
-            // the span's surface: the one both ends lie nearest at once (the least of the larger
-            // of their two distances; a rail along an edge between two faces lies on both, and
-            // either serves: the bound holds on any)
-            let mut pick: Option<(usize, Point2, Point2, f64)> = None;
-            for (si, (a, b)) in fa.iter().zip(fb).enumerate() {
-                if let (Some((uva, da)), Some((uvb, db))) = (a, b) {
-                    let far = da.max(*db);
-                    if pick.is_none_or(|p| far < p.3) {
-                        pick = Some((si, *uva, *uvb, far));
-                    }
+            // the span's surfaces: every one both ends lie on, each of which must hold the
+            // rail (a rail along an edge between two faces lies on both; a flat wall's plane
+            // runs past its face, so the bound on it alone says nothing of the edge), or,
+            // with none, the one both ends lie nearest at once
+            let both: Vec<(usize, Point2, Point2, f64)> = fa
+                .iter()
+                .zip(fb)
+                .enumerate()
+                .filter_map(|(si, (a, b))| {
+                    let ((uva, da), (uvb, db)) = (a.as_ref()?, b.as_ref()?);
+                    Some((si, *uva, *uvb, da.max(*db)))
+                })
+                .collect();
+            let nearest = both
+                .iter()
+                .copied()
+                .min_by(|p, q| p.3.total_cmp(&q.3))
+                .ok_or_else(|| unsupported("a rail point with no foot on the loft"))?;
+            let on: Vec<_> = both.iter().copied().filter(|p| p.3 <= tol).collect();
+            let on = if on.is_empty() { vec![nearest] } else { on };
+            let mut bound = 0.0_f64;
+            for (si, uva, uvb, _) in on {
+                let surf = surfaces.get(si).ok_or_else(|| invalid("a skin surface"))?;
+                let slot = patches
+                    .get_mut(si)
+                    .ok_or_else(|| invalid("a skin surface"))?;
+                if slot.is_none() {
+                    *slot = Some(BezierPatches::of(k, surf)?);
                 }
+                let patches = slot
+                    .as_ref()
+                    .ok_or_else(|| invalid("a skin surface's patches"))?;
+                let spans = certificate::RailSpans::about(&nurb, qa)?;
+                let here = certificate::span_bound(
+                    k,
+                    surf,
+                    patches,
+                    rail,
+                    &spans,
+                    qa,
+                    certificate::Node { t: ta, uv: uva },
+                    certificate::Node { t: tb, uv: uvb },
+                    tol,
+                )?;
+                bound = if here.is_finite() {
+                    bound.max(here)
+                } else {
+                    f64::INFINITY
+                };
             }
-            let (si, uva, uvb, _) =
-                pick.ok_or_else(|| unsupported("a rail point with no foot on the loft"))?;
-            let surf = surfaces.get(si).ok_or_else(|| invalid("a skin surface"))?;
-            let slot = patches
-                .get_mut(si)
-                .ok_or_else(|| invalid("a skin surface"))?;
-            if slot.is_none() {
-                *slot = Some(BezierPatches::of(k, surf)?);
-            }
-            let patches = slot
-                .as_ref()
-                .ok_or_else(|| invalid("a skin surface's patches"))?;
-            let spans = certificate::RailSpans::about(&nurb, qa)?;
-            let bound = certificate::span_bound(
-                k,
-                surf,
-                patches,
-                rail,
-                &spans,
-                qa,
-                certificate::Node { t: ta, uv: uva },
-                certificate::Node { t: tb, uv: uvb },
-                tol,
-            )?;
             worst = worst.max(bound);
             if bound > tol && !failing.contains(&j) {
                 failing.push(j);
@@ -2495,6 +3315,218 @@ fn certify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wire of the three sides (0,-1) (1,-1) (1,1) (-1,1/2). A guide that stays on its last
+    /// end, wire parameter 3, is at (-1,1/2) where the wire is open. The same parameter of a
+    /// closed wire of three curves is its first point again.
+    #[test]
+    fn a_guide_on_the_last_end_of_an_open_wire_stays_there() {
+        let corners = [[0.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 0.5]];
+        let wire: Vec<_> = corners
+            .iter()
+            .zip(corners.iter().skip(1))
+            .map(|(p, q)| {
+                let points = vec![[p[0], p[1], 0.0, 1.0], [q[0], q[1], 0.0, 1.0]];
+                let plain = plain_of(&SectionCurve {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points,
+                })
+                .unwrap();
+                let nurb = plain.nurb().unwrap();
+                (plain, nurb)
+            })
+            .collect();
+        for (closed, [x, y]) in [(false, [-1.0, 0.5]), (true, [0.0, -1.0])] {
+            let net = polygon_guide(&wire, &wire, [3.0, 0.0], closed, [0.0, 1.0]).unwrap();
+            for [gx, gy, _] in net {
+                assert!((gx.mid() - x).abs() < 1e-12, "closed {closed}: {gx:?}");
+                assert!((gy.mid() - y).abs() < 1e-12, "closed {closed}: {gy:?}");
+            }
+        }
+    }
+
+    /// The moving contact crosses vertices 1 and 0 on its shorter lift, at 7/88 and
+    /// 57/88. Reversing the loft complements the fractions; swapping guides or
+    /// shifting the wire seam preserves the events. Fixed contacts need no split.
+    #[test]
+    fn contact_events_follow_the_guides_through_the_seam_in_either_direction() {
+        let events = |ends: &[[f64; 2]]| guide_contact_stations(ends, 4, true).unwrap();
+        let want = [7.0 / 88.0, 57.0 / 88.0];
+        for ends in [
+            [[1.14, 3.38], [2.74, 2.55]],
+            [[2.74, 2.55], [1.14, 3.38]],
+            [[2.14, 0.38], [3.74, 3.55]],
+        ] {
+            let found = events(&ends);
+            assert_eq!(found.len(), want.len());
+            for (got, want) in found.iter().zip(want) {
+                assert!((got - want).abs() < 1e-14, "{found:?}");
+            }
+        }
+        let reversed = events(&[[3.38, 1.14], [2.55, 2.74]]);
+        assert_eq!(reversed.len(), want.len());
+        for (got, want) in reversed.iter().zip(want.into_iter().rev().map(|f| 1.0 - f)) {
+            assert!((got - want).abs() < 1e-14, "{reversed:?}");
+        }
+        assert!(events(&[[1.14, 1.14], [2.74, 2.74]]).is_empty());
+        // A contact at an end already is a section: do not duplicate it.
+        assert!(events(&[[0.0, 1.0], [2.0, 2.0]]).is_empty());
+    }
+
+    /// Wire parameters 0.92 to 2.2 and 2.92 to 4.2, which is 0.2 after the seam, both reach a
+    /// corner after 0.08 of 1.28, at 1/16 of the height, and the next after 1.08, at 27/32.
+    /// Rounding puts the two divisions on either side of 1/16: still one event each.
+    #[test]
+    fn two_guides_at_a_corner_together_make_one_contact_event() {
+        let found = guide_contact_stations(&[[0.92, 2.2], [2.92, 0.2]], 4, true).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!((found[0] - 1.0 / 16.0).abs() < 1e-14, "{found:?}");
+        assert!((found[1] - 27.0 / 32.0).abs() < 1e-14, "{found:?}");
+    }
+
+    /// Seven even stations are 1/8 apart. A contact a rounding below 1/8 takes that station's
+    /// place, and so does one 0.001 above 1/2, less than a hundredth of the step. One at 0.7,
+    /// 0.05 from the nearest, stands beside them all.
+    #[test]
+    fn a_contact_takes_the_place_of_the_even_station_it_falls_on() {
+        let even: Vec<f64> = (1..8).map(|i| f64::from(i) / 8.0).collect();
+        let below = 0.125 - 4e-17;
+        assert!(below < 0.125);
+        let (all, places) = stations_with_contacts(&even, &[below, 0.501, 0.7]);
+        assert_eq!(all, [below, 0.25, 0.375, 0.501, 0.625, 0.7, 0.75, 0.875]);
+        assert_eq!(places, [0, 3, 5]);
+        assert_eq!(stations_with_contacts(&even, &[]), (even, Vec::new()));
+    }
+
+    #[test]
+    fn a_kept_direction_is_decided_over_the_height_not_at_stations() {
+        // The report at one tenth size, so the input box has volume 16,000 mm³.
+        // In the turned construction the area is 4 h² |r|²/|a|²: the square's
+        // area times the similarity's determinant. No fitted body supplies the oracle.
+        for (name, end) in [
+            ("crossing", Point3::new(-1.44, -6.0, 40.0)),
+            ("close without crossing", Point3::new(6.0, -0.5994, 40.0)),
+            ("level at the end", Point3::new(6.0, -0.6, 40.0)),
+        ] {
+            let k = Kernel::default();
+            let square = |h, z| {
+                let points = [
+                    Point3::new(h, -h, z),
+                    Point3::new(h, h, z),
+                    Point3::new(-h, h, z),
+                    Point3::new(-h, -h, z),
+                ];
+                points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(&a, &b)| line_curve(a, b))
+                    .collect::<Vec<_>>()
+            };
+            let (a, b) = (square(10.0, 0.0), square(6.0, 40.0));
+            let sources = [
+                SpaceRailSection {
+                    plane: Some((Point3::ZERO, Vec3::Z)),
+                    curves: a.iter().collect(),
+                },
+                SpaceRailSection {
+                    plane: Some((Point3::new(0.0, 0.0, 40.0), Vec3::Z)),
+                    curves: b.iter().collect(),
+                },
+            ];
+            let moving = line_curve(Point3::new(7.2, 10.0, 0.0), end);
+            let kept = line_curve(Point3::new(-10.0, -4.8, 0.0), Point3::new(-6.0, -0.6, 40.0));
+            let rails = [&moving, &kept];
+            let opts = RailLoftOptions {
+                closed: true,
+                cap: true,
+                ..RailLoftOptions::new(1e-6)
+            };
+            let loft =
+                Loft::new(&k, &sources, &rails, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(
+                loft.planes.is_empty(),
+                "{name}: a station-local kept map survived"
+            );
+            for f in [0.2, 0.45, 0.7, 0.999] {
+                let guided = loft
+                    .guided(&k, 0, f)
+                    .unwrap_or_else(|e| panic!("{name}, f={f}: {e:?}"));
+                let [(g0, r0), (g1, r1)] = guided.pairs.as_slice() else {
+                    panic!("{name}: two guides required");
+                };
+                let a = *g1 - *g0;
+                let r = *r1 - *r0;
+                let h = 10.0 - 4.0 * f;
+                let want = 4.0 * h * h * r.dot(r) / a.dot(a);
+                let (station, _) = loft
+                    .station(&k, 0, f)
+                    .unwrap_or_else(|e| panic!("{name}, f={f}: station: {e:?}"));
+                let points: Vec<_> = station.iter().map(|c| c.points[0]).collect();
+                let twice_area: f64 = points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(a, b)| a.x * b.y - a.y * b.x)
+                    .sum();
+                assert!(
+                    (0.5 * twice_area.abs() - want).abs() < 1e-9,
+                    "{name}, f={f}: area {} vs {want}",
+                    0.5 * twice_area.abs()
+                );
+                assert!(
+                    points.iter().all(|p| (p.z - 40.0 * f).abs() < 1e-10),
+                    "{name}, f={f}: station tipped out of its plane"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scale_rail_passing_is_decided_over_the_whole_span() {
+        let pass =
+            |ends, curves, closed| -> Vec<f64> { scale_rails_pass(ends, curves, closed).unwrap() };
+        let at = |found: Vec<f64>, want: f64| {
+            assert!(
+                matches!(found.as_slice(), [f] if (f - want).abs() < 1e-14),
+                "{found:?} vs {want}"
+            );
+        };
+        for closed in [false, true] {
+            // Square: g_a = 1.5 f, g_b = 1. They meet at f = 2/3, off a dyadic grid.
+            at(pass([[0.0, 1.5], [1.0, 1.0]], 4, closed), 2.0 / 3.0);
+            at(pass([[1.0, 1.0], [0.0, 1.5]], 4, closed), 2.0 / 3.0);
+            // g_a = f and g_b = 0.5 - 0.25 f meet at f = 0.4.
+            at(pass([[0.0, 1.0], [0.5, 0.25]], 4, closed), 0.4);
+            // An arbitrarily small positive gap is not passing. No length/scale cutoff.
+            let before = 1.0 - f64::EPSILON;
+            assert!(pass([[0.0, before], [1.0, 1.0]], 4, closed).is_empty());
+            // Both points really travel a quarter of the square, keeping their order.
+            assert!(pass([[0.0, 1.0], [1.0, 2.0]], 4, closed).is_empty());
+        }
+        // A single rational circle has one wire parameter range, not four edges: 0.3 f = 0.25.
+        at(pass([[0.0, 0.3], [0.25, 0.25]], 1, true), 5.0 / 6.0);
+        // A crossing through the closed wire's seam: the unwrapped ends exchange order, one a
+        // lap behind the other halfway up.
+        at(pass([[3.5, 0.5], [0.5, 3.5]], 4, true), 0.5);
+        // Both cross the seam together, keeping a positive gap.
+        assert!(pass([[3.5, 0.5], [3.75, 0.75]], 4, true).is_empty());
+        // The positive gap survives even when adding a lap in doubles would lose it.
+        assert!(pass([[3.5, 0.0], [3.75, 1e-20]], 4, true).is_empty());
+        assert!(scale_rails_pass([[0.0, f64::NAN], [1.0, 1.0]], 4, true).is_err());
+        assert!(scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 0, true).is_err());
+    }
+
+    #[test]
+    fn a_quarter_turn_similarity_keeps_its_map() {
+        assert!(scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 4, true)
+            .unwrap()
+            .is_empty());
+        let pairs = [(Point3::ZERO, Point3::ZERO), (Vec3::X, Vec3::Y)];
+        let map = station_map(&pairs, &[], Point3::ZERO, Vec3::Z, RailFit::Scale, 1.0).unwrap();
+        // Multiplication by i: (x, y, z) -> (-y, x, z), exactly a quarter turn.
+        let p = Point3::new(2.0, 3.0, 4.0);
+        assert!((map.apply(p) - Point3::new(-3.0, 2.0, 4.0)).length() < 1e-14);
+    }
 
     #[test]
     fn a_relative_tolerance_is_its_fraction_of_the_size_at_least_the_floor() {
@@ -2537,6 +3569,32 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Refinement must not insert a second interior knot into a degree-one follower
+    /// whose existing knot differs from the leader's within the pairing tolerance.
+    #[test]
+    fn refined_near_knots_stay_valid_in_every_curve() {
+        let section = |knot, z| SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, knot, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, z, 1.0],
+                [0.0, 10.0, z, 1.0],
+                [-10.0, 0.0, z, 1.0],
+            ],
+        };
+        // Exercise both column orders: the decision must consider the follower too.
+        for knots in [[0.5 + 1e-10, 0.5], [0.5, 0.5 + 1e-10]] {
+            let columns = vec![vec![section(knots[0], 0.0), section(knots[1], 20.0)]];
+            let refined = refine_for_rails(&columns, 3).unwrap();
+            let column = &refined[0];
+            for c in column {
+                // Three original points plus six new knots; 0.5 is skipped together.
+                assert_eq!(c.points.len(), 9);
+                crate::sweep::loft_sections::runs::check(c).unwrap();
+            }
+        }
     }
 
     fn wire_at(curves: &[SectionCurve], g: f64) -> Point3 {

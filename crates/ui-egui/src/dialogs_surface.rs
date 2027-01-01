@@ -19,10 +19,10 @@ use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OPS, op_index};
+use crate::dialogs::{FROM_OBJECT, Kind, OPS, object_on, object_point, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
+    BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
     point_value as pt,
 };
 
@@ -31,14 +31,21 @@ crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Surf {
         Offset("surface.offset", "OFFSET SURFACE", [("Faces", FACES, true)],
-            FeatureKind::SurfaceOffset { distance, chain, .. }) {
+            FeatureKind::SurfaceOffset { distance, chain, corners, tolerance, .. }) {
             distance: String = "2 mm".into() => distance.to_string(),
             chain: bool = false => *chain,
-        } => json!({"distance": distance});
+            // Saved before the choice (#32027): each face moves on its own.
+            apart: bool = false => corners.is_none_or(|c| c == solidcraft_engine::kernel::OffsetCorners::Apart),
+            tolerance: String = String::new() => tolerance.as_ref().map(ToString::to_string).unwrap_or_default(),
+            // Open Advanced, which holds the tolerance, once when it is next drawn (one is in use).
+            show_advanced: bool = false => tolerance.is_some(),
+        } => json!({"distance": distance, "corners": if *apart { "apart" } else { "extended" }});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
-            FeatureKind::Stitch { tolerance, .. }) {
+            FeatureKind::Stitch { tolerance, allow_open, stays_surface, .. }) {
             tolerance: String = String::new() => if tolerance.trim() == "0" { String::new() } else { tolerance.to_string() },
-        } => json!({});
+            allow_open: bool = false => *allow_open,
+            stays_surface: bool = false => *stays_surface,
+        } => json!({"allow_open": allow_open, "stays_surface": stays_surface});
         Thicken("surface.thicken", "THICKEN", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Thicken { thickness, symmetric, operation, .. }) {
             thickness: String = "2 mm".into() => thickness.to_string(),
@@ -47,30 +54,39 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
         // distance; `each_other`: the end edges of two faces at a corner are extended at each
-        // other (Each Other, #31078), no distance either. An extension back to the surface's own
-        // bounds shows as Distance (its `up_to` kept as stored).
+        // other (Each Other, #31078), no distance either; `bounds`: the face goes back to its
+        // surface's own bounds (Back to Bounds), with no distance, Type or Continuity to choose.
         // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
         // tangent (G1, flat), 2 curvature (G2), as the Continuity row shows them, 3 a law
         // extension (Type: Angle), which leaves the edges at `angle` to the surface (#22415), or 4
         // a perpendicular one (Type: Perpendicular): a law extension at a right angle, toward the
         // side the face's normal points to, or the other side with `flip`. The angle is sent with
-        // a law extension only: the command refuses it with any other mode.
+        // a law extension only: the command refuses it with any other mode. An extent that can't
+        // take the mode chosen for another one sends natural ([`extend_sent_mode`]).
+        // `level`: the Continuity row's choice while `mode` holds a strip's Type (3 or 4), so that
+        // neither row changes the other's: Each Other shows and sends it, and Continue takes it back.
+        // `extend_target`: up to a whole surface body, that body grows to meet the extension too
+        // (Extend the target too, [`extend_options`]); sent with a whole body only (`commands`).
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, extend_target, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
+            bounds: bool = false => matches!(up_to, Some(ExtendTo::Bounds)),
             mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
+            level: usize = 0 => 0,
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
             flip: bool = false => angle.as_ref().is_some_and(|a| a.to_string().trim() == EXTEND_RIGHT_ANGLES[1]),
+            extend_target: bool = false => *extend_target,
         } => {
-            let mut p = if *to_object || *each_other { json!({}) } else { json!({"distance": distance}) };
-            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| *mode > 0) {
+            let mut p = if *to_object || *each_other || *bounds { json!({}) } else { json!({"distance": distance}) };
+            let mode = extend_sent_mode(*mode, *level, *each_other, *bounds);
+            if let Some(word) = EXTEND_MODES.get(mode).filter(|_| mode > 0) {
                 p["mode"] = json!(word);
             }
-            if *mode == EXTEND_LAW {
+            if mode == EXTEND_LAW {
                 p["angle"] = json!(angle);
-            } else if *mode == EXTEND_PERPENDICULAR {
+            } else if mode == EXTEND_PERPENDICULAR {
                 p["mode"] = json!("law");
                 p["angle"] = json!(EXTEND_RIGHT_ANGLES[usize::from(*flip)]);
             }
@@ -86,6 +102,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES, true)],
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
+            mirror: Option<crate::mirror_edges::Side> = None => None,
         } => json!({"order": order.as_str()});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
@@ -147,6 +164,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             trim_params(p, *trim)
         };
         ; custom {
+            /// `start`: the Start offset from the sketch plane (empty: none), shown while
+            /// `offset_start` (Start is Offset).
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
@@ -160,6 +179,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                start: String,
+                offset_start: bool,
             },
             /// `axis`: a stored {origin, dir} axis, used while no axis is picked.
             Revolve {
@@ -207,6 +228,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 crown: f64,
                 join: bool,
                 curves: Vec<crate::boundary_curves::CurveSetting>,
+                /// The network's curves that lie in a mirror plane (#40202).
+                mirrors: Vec<crate::mirror_edges::Mirrored>,
             },
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop); `crown`: how full its middle is (0: the plain patch);
@@ -218,6 +241,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 continuity: Continuity,
                 crown: f64,
                 edges: Vec<PatchEdge>,
+                /// The loop's edges that lie in a mirror plane (#40202).
+                mirrors: Vec<crate::mirror_edges::Mirrored>,
                 loops: Vec<(u64, usize, Vec<String>)>,
                 lost: Option<(u64, Vec<Sel>)>,
             },
@@ -241,8 +266,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 face_normal: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
-            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
-            /// while `outer` stays on; the dialog has no control for it.
+            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit and
+            /// sent only while `outer` is on ([`untrim_rows`]).
             Untrim {
                 holes: usize,
                 outer: bool,
@@ -288,8 +313,9 @@ impl Surf {
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
         Some(match self {
             Surf::Thicken { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
-            // Extending to an object, or two faces at each other, has no distance to drag.
-            Surf::Extend { to_object: true, .. } | Surf::Extend { each_other: true, .. } => return None,
+            // Extending to an object, two faces at each other, or back to the surface's bounds has
+            // no distance to drag.
+            Surf::Extend { to_object: true, .. } | Surf::Extend { each_other: true, .. } | Surf::Extend { bounds: true, .. } => return None,
             Surf::Extrude { to_object: true, to_offset, .. } => ("To Offset", ValueKind::Length, to_offset),
             // To Next has no length to type or drag: the bodies in the way end the walls.
             Surf::Extrude { to_next: true, .. } => return None,
@@ -482,9 +508,15 @@ fn patch_edge_holds(e: &PatchEdge, x: &Sel) -> bool {
 /// picks names it, with the same picker. An edge follows the Continuity row until its own row is
 /// set to another level; setting it back to the row's level makes it follow again. Shown folded,
 /// as most patches meet every edge alike.
-fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<PatchEdge>, picks: &[Sel]) {
-    let edges: Vec<(&String, usize, Vec3)> =
-        picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point)) } else { None }).collect();
+fn patch_edge_rows(
+    host: &mut impl ToolBody,
+    all: Continuity,
+    own: &mut Vec<PatchEdge>,
+    mirrors: &mut Vec<crate::mirror_edges::Mirrored>,
+    picks: &[Sel],
+) {
+    let edges: Vec<(&String, usize, Vec3, &Sel)> =
+        picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point, x)) } else { None }).collect();
     // What is not on a picked edge goes, so a row never stands for an edge that is not there.
     own.retain(|e| picks.iter().any(|x| patch_edge_holds(e, x)));
     // Only a loop of edges takes a continuity per edge.
@@ -493,26 +525,37 @@ fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<Patc
     }
     let orders = patch_orders();
     let levels = levels(&orders);
-    let help = continuity_help(levels, None);
+    let help = crate::mirror_edges::help(levels, None);
+    let labels: Vec<&str> = levels.labels().iter().copied().chain([crate::mirror_edges::MIRROR_PLANE]).collect();
+    let mirror = levels.labels().len();
     let rows: Vec<(String, String)> =
-        edges.iter().enumerate().map(|(n, (body, index, _))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
+        edges.iter().enumerate().map(|(n, (body, index, ..))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
     let before: Vec<usize> = edges
         .iter()
-        .map(|(body, _, point)| {
+        .map(|(body, _, point, x)| {
+            if crate::mirror_edges::of(mirrors, 0, &[x]).is_some() {
+                return mirror;
+            }
             let g = own.iter().find(|e| e.body == **body && e.point == *point).map_or(all, |e| e.g);
             levels.index(g.order())
         })
         .collect();
     let mut chosen = before.clone();
     let children: Vec<Field> =
-        rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, levels.labels()).with_help(&help)).collect();
+        rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, &labels).with_help(&help)).collect();
     render(host, [Field::section("pa_edges", "ui.patch_edge_continuity", false, children)]);
-    for ((body, _, point), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
+    for ((body, _, point, x), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
         if now == was {
             continue;
         }
-        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
+        let side = (*now == mirror).then(|| (String::new(), crate::mirror_edges::Side::default()));
+        let mirrored = side.is_some();
+        crate::mirror_edges::set(mirrors, 0, &[x], side);
         own.retain(|e| !(e.body == **body && e.point == *point));
+        if mirrored {
+            continue;
+        }
+        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
         if g != all {
             own.push(PatchEdge { body: (*body).clone(), point: *point, g });
         }
@@ -551,11 +594,18 @@ impl KeptShape {
 /// Whether Fullness shapes a patch on `picks`: one on a loop of a body's edges (a sketch's profiles
 /// and loops are filled flat), and with points to pass `through` only where one of its edges is
 /// Tangent or higher, as the command takes it.
-fn patch_takes_fullness(picks: &[Sel], through: &[Sel], all: Continuity, own: &[PatchEdge], kept: &KeptShape) -> bool {
+fn patch_takes_fullness(
+    picks: &[Sel],
+    through: &[Sel],
+    all: Continuity,
+    (own, mirrors): (&[PatchEdge], &[crate::mirror_edges::Mirrored]),
+    kept: &KeptShape,
+) -> bool {
+    let mirrored = |x: &Sel| crate::mirror_edges::of(mirrors, 0, &[x]).is_some();
     let order = |x: &Sel| own.iter().find(|e| patch_edge_holds(e, x)).map_or(all, |e| e.g);
     !picks.is_empty()
         && picks.iter().all(|x| matches!(x, Sel::Edge { .. }))
-        && (through.is_empty() && !kept.points || kept.smooth.unwrap_or_else(|| picks.iter().any(|x| order(x) != Continuity::G0)))
+        && (through.is_empty() && !kept.points || kept.smooth.unwrap_or_else(|| picks.iter().any(|x| mirrored(x) || order(x) != Continuity::G0)))
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -655,22 +705,50 @@ const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
 /// Which holes Untrim takes away: every one, the picked ones, or none (the outer boundary only).
 const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
-/// How far Extend goes: a distance, up to a picked plane, face or body, or two faces' end edges
-/// at each other.
-const EXTENTS: [&str; 3] = ["ui.distance", "ui.to_object", "ui.extend_each_other"];
+/// How far Extend goes: a distance, up to a picked plane, face or body, two faces' end edges at
+/// each other, or back to the surface's own bounds.
+const EXTENTS: [&str; 4] = ["ui.distance", "ui.to_object", "ui.extend_each_other", "ui.extend_bounds"];
 
 /// Whether Extend's kept `up_to` (in the window's `extra`) is a plane, face or body the window
-/// couldn't pick, which To Object keeps: not a null (one already dropped), nor `bounds`, which
-/// goes with Distance as stored, nor `each_other`, which Each Other shows.
+/// couldn't pick, which To Object keeps: not a null (one already dropped), nor `bounds` or
+/// `each_other`, which are extents of their own.
 pub(crate) fn extend_kept_target(v: &Value) -> bool {
     !v.is_null() && v != "bounds" && v != "each_other"
 }
 
-/// Whether Extend's Distance drops the kept `up_to` (in the window's `extra`): a plane, face or
-/// body the window couldn't pick ([`extend_kept_target`]), or a stored Each Other, so the edit
-/// clears it from the feature; `bounds` goes with Distance as stored.
+/// Whether Extend's Distance drops the kept `up_to` (in the window's `extra`), so the edit clears
+/// it from the feature: a plane, face or body the window couldn't pick ([`extend_kept_target`]),
+/// or a stored Each Other or Back to Bounds.
 pub(crate) fn extend_dropped_by_distance(v: &Value) -> bool {
-    extend_kept_target(v) || v == "each_other"
+    !v.is_null()
+}
+
+/// The `mode` an extension sends, as the dialog's index: the one its rows show. Each Other only
+/// continues the faces, as its Continuity row (`level` beside a strip's Type) says, and Back to
+/// Bounds is the surface itself, so a Type or Continuity chosen for another extent waits there,
+/// unsent, until that extent is chosen again.
+fn extend_sent_mode(mode: usize, level: usize, each_other: bool, bounds: bool) -> usize {
+    if bounds {
+        0
+    } else if each_other && mode >= EXTEND_LAW {
+        level
+    } else {
+        mode
+    }
+}
+
+/// Extend's Options, the last of its rows. Extend the target too shows with a whole surface body in
+/// To Object: a solid's faces can't grow, and a plane or one face has nothing to. Turned on, it
+/// stays shown while a body is picked, so it can be turned off.
+pub(crate) fn extend_options(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) {
+    let Surf::Extend { to_object: true, extend_target, .. } = k else { return };
+    let Some(Sel::Body { name }) = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first()) else { return };
+    let solid = crate::open_meshing::session_world(&app.session).body(name).is_some_and(|b| !b.is_surface());
+    if solid && !*extend_target {
+        return;
+    }
+    let target = Field::toggle("extend_target", "ui.extend_target_too", extend_target).with_help(tr!("ui.extend_target_too_tip"));
+    render(host, [Field::options("extend_options", vec![target])]);
 }
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
@@ -739,15 +817,17 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
-        Surf::Sweep(_) => {
+        Surf::Sweep(opts) => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
-            vec![
-                SelInput::new("Profiles or curves", PROFILES | CURVES, true),
+            let mut v = vec![
+                SelInput::new("Profiles or curves", PROFILES | CURVES | EDGES, true).tip("ui.surface_sweep_profile_tip"),
                 SelInput::new("Path", CURVES | EDGES, true).chains(),
                 crate::dialogs_sweep::direction_input(),
                 rail,
                 rail2,
-            ]
+            ];
+            v.extend((opts.orientation == crate::dialogs_sweep::SQUARE_TO_FACES).then(crate::dialogs_sweep::faces_input));
+            v
         }
         Surf::Loft { .. } => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SURFACE_LOFT_RAIL_TIP);
@@ -773,14 +853,10 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             ]
         }
         Surf::RefinedWeld => vec![SelInput::new("forms.weld.sources", BODIES, true).tip("forms.weld.pick_help")],
-        Surf::Unstitch => vec![SelInput::new("Body, or faces to take out", BODIES | FACES, true)],
+        Surf::Unstitch => vec![SelInput::new("ui.unstitch_picks", BODIES | FACES | EDGES, true).tip("ui.unstitch_picks_tip")],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
         Surf::Ruled { .. } => {
-            vec![
-                SelInput::new("Edges", EDGES, true).chains(),
-                SelInput::new("Reference face", FACES, false),
-                SelInput::new("Direction", AXES | EDGES, false),
-            ]
+            vec![SelInput::new("Edges", EDGES, true).chains(), SelInput::new("Reference face", FACES, false), SelInput::direction("Direction")]
         }
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
@@ -798,7 +874,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             // its picks are 3D curves of one sketch does it take several ([`sync_split_tool`]).
             SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false).tip("ui.split_face_tool_tip"),
             // The direction the sketch's curves are swept along (optional).
-            SelInput::new("Direction", AXES | EDGES, false).tip("ui.split_face_direction_tip"),
+            SelInput::direction("Direction").tip("ui.split_face_direction_tip"),
         ],
         _ => k.simple_inputs(),
     }
@@ -815,6 +891,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            start: String::new(),
+            offset_start: false,
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
@@ -825,8 +903,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
-        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), loops: Vec::new(), lost: None },
+        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new(), mirrors: Vec::new() },
+        "surface.patch" => {
+            Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), mirrors: Vec::new(), loops: Vec::new(), lost: None }
+        }
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -842,14 +922,32 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((crate::length_input::defaults(&app.session.doc, Kind::Surface(k)), i))
 }
 
+/// Whether an offset of `inputs` can meet at corners. Corners and the tolerance are about faces that
+/// share an edge: one face alone has none.
+fn offset_joins(chain: bool, inputs: &[SelInput]) -> bool {
+    chain || items(inputs, 0).len() > 1
+}
+
+/// Offset's Advanced, under every other row of its window. True when Enter was pressed in it.
+pub(crate) fn offset_advanced(host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
+    let Surf::Offset { chain, tolerance, show_advanced, .. } = k else { return false };
+    if !offset_joins(*chain, inputs) {
+        return false;
+    }
+    let tolerance = Field::expr("offset_tolerance", "Tolerance", tolerance, "0.01 mm").with_help(tr!("ui.offset_tolerance_tip"));
+    render(host, [Field::advanced("offset_advanced", vec![tolerance]).reveal(std::mem::take(show_advanced))])
+}
+
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
+/// `opening_offset` is the offset Surface Extrude's Start takes when Offset is first chosen.
 pub(crate) fn rows(
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
+    opening_offset: String,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -859,8 +957,9 @@ pub(crate) fn rows(
             enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"))]);
             render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
-        Surf::Match { order } => {
-            continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+        Surf::Match { order, mirror } => {
+            crate::mirror_edges::row(host, "match_order", order, mirror, &Construction::Match.offered(), None);
+            crate::mirror_edges::sync_input(inputs, active, drafts, mirror.is_some());
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
@@ -907,8 +1006,21 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Stitch { tolerance } => {
-            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"))]);
+        Surf::Stitch { tolerance, allow_open, stays_surface } => {
+            enter |= render(
+                host,
+                [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint")).with_help(tr!("ui.stitch_tolerance_tip"))],
+            );
+            render(
+                host,
+                [Field::options(
+                    "stitch_options",
+                    vec![
+                        Field::toggle("stays_surface", "ui.keep_as_surface", stays_surface).with_help(tr!("ui.stitch_keep_surface_tip")),
+                        Field::toggle("allow_open", "ui.stitch_allow_open", allow_open).with_help(tr!("ui.stitch_allow_open_tip")),
+                    ],
+                )],
+            );
         }
         Surf::Thicken { thickness, symmetric, operation } => {
             enter |= render(host, [Field::expr("thickness", "Thickness", thickness, "")]);
@@ -920,25 +1032,46 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, each_other, mode, angle, flip } => {
-            let mut extent = if *each_other { 2 } else { usize::from(*to_object) };
-            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
+        Surf::Extend { distance, to_object, each_other, bounds, mode, level, angle, flip, .. } => {
+            let mut extent = if *bounds {
+                3
+            } else if *each_other {
+                2
+            } else {
+                usize::from(*to_object)
+            };
+            render(
+                host,
+                [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO]).with_help(tr!("ui.extend_extent_tip"))],
+            );
             *to_object = extent == 1;
             *each_other = extent == 2;
+            *bounds = extent == 3;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
-            // Each Other has no distance: the two faces go as far as they need to meet.
+            // Each Other has no distance: the two faces go as far as they need to meet. Nor has
+            // Back to Bounds: the face goes as far as its surface does.
             if extent == 0 {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
+            // Back to Bounds is the surface itself: no Type or Continuity to choose.
+            if *bounds {
+                return enter;
+            }
             // Type: the surface goes on, as the Continuity row says, a strip stands square to the
             // surface (Flip: on the other side), or a law strip leaves the edges at the Angle. Each
-            // shows its own row.
+            // shows its own row. Each Other only continues the faces: it has no Type row.
             let mut kind = match *mode {
-                EXTEND_PERPENDICULAR => 1,
-                EXTEND_LAW => 2,
+                EXTEND_PERPENDICULAR if !*each_other => 1,
+                EXTEND_LAW if !*each_other => 2,
                 _ => 0,
             };
-            render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
+            if !*each_other {
+                render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
+            }
+            // The Continuity chosen waits beside a strip's Type, and comes back with Continue.
+            if kind > 0 && *mode < EXTEND_LAW {
+                *level = *mode;
+            }
             if kind == 1 {
                 *mode = EXTEND_PERPENDICULAR;
                 render(host, [Field::toggle("sx_flip", "Flip", flip)]);
@@ -946,16 +1079,18 @@ pub(crate) fn rows(
                 *mode = EXTEND_LAW;
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             } else {
-                if *mode >= EXTEND_LAW {
-                    *mode = 0;
+                if *mode >= EXTEND_LAW && !*each_other {
+                    *mode = *level;
                 }
-                // The shared continuity picker, with Natural (the surface itself) first.
-                let mut level = (*mode > 0).then_some(*mode);
+                // The shared continuity picker, with Natural (the surface itself) first. With a
+                // strip's Type waiting for another extent, Each Other's choice is kept beside it.
+                let chosen = if *mode >= EXTEND_LAW { level } else { mode };
+                let mut level = (*chosen > 0).then_some(*chosen);
                 // Natural's own hover line first, then a line per level.
                 let levels = extend_levels(level);
                 let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
                 continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
-                *mode = level.unwrap_or(0);
+                *chosen = level.unwrap_or(0);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
@@ -964,9 +1099,19 @@ pub(crate) fn rows(
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
         }
-        Surf::Offset { distance, chain } => {
+        Surf::Offset { distance, chain, apart, .. } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
-            render(host, [Field::section("offset_options", "Options", true, vec![Field::toggle("chain", "Tangent chain", chain)])]);
+            let mut corners = usize::from(*apart);
+            let several = offset_joins(*chain, inputs);
+            let mut options = vec![Field::toggle("chain", "Tangent chain", chain)];
+            if several {
+                options.push(
+                    Field::segments("offset_corners", "Corners", &mut corners, &["ui.offset_joined", "ui.offset_apart"], &[])
+                        .with_help(tr!("ui.offset_corners_tip")),
+                );
+            }
+            render(host, [Field::section("offset_options", "Options", true, options)]);
+            *apart = corners == 1;
         }
         Surf::Ruled { distance, mode, angle, flip, round } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
@@ -979,7 +1124,20 @@ pub(crate) fn rows(
             *round = corner == 1;
             render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, offset_start } => {
+            let old_start = if object_on(inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
+            let mut start_mode = old_start;
+            render(host, [Field::choice("se_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])]);
+            if start_mode != old_start {
+                *offset_start = start_mode == 1;
+                // The From Object input, the same one Extrude picks its object in.
+                drafts.object(inputs, active, FROM_OBJECT, start_mode == 2);
+                drafts.start_changed(start, old_start, start_mode, opening_offset);
+            }
+            // From Object takes an offset too, as Extrude's does.
+            if start_mode != 0 {
+                enter |= render(host, [Field::expr("start_offset", "Offset", start, "")]);
+            }
             let mut extent = if *to_object {
                 1
             } else if *to_next {
@@ -1037,27 +1195,24 @@ pub(crate) fn rows(
                 }
             }
         }
-        Surf::Untrim { holes, outer, in_place, .. } => {
-            enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
-            render(
-                host,
-                [Field::section(
-                    "untrim_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("outer", "Restore outer boundary", outer), Field::toggle("in_place", "In place (surfaces)", in_place)],
-                )],
-            );
-        }
-        Surf::Patch { continuity, crown, edges, lost, .. } => {
+        Surf::Patch { continuity, crown, edges, mirrors, lost, .. } => {
             // Once the picks change, what is picked is what is wanted, also the same ones again.
             if lost.as_ref().is_some_and(|(_, opened)| opened != items(inputs, 0)) {
                 *lost = None;
             }
-            continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
-            patch_edge_rows(host, *continuity, edges, items(inputs, 0));
+            crate::mirror_edges::retain(mirrors, inputs);
+            // One closed edge takes the Continuity row's choice; the edges of a loop each their own.
+            if let [edge @ Sel::Edge { .. }] = items(inputs, 0) {
+                let mut side = crate::mirror_edges::of(mirrors, 0, &[edge]).map(|m| m.side.clone());
+                crate::mirror_edges::row(host, "pa_cont", continuity, &mut side, &patch_orders(), Some(&patch_corner_note()));
+                crate::mirror_edges::set(mirrors, 0, &[edge], side.map(|side| (String::new(), side)));
+            } else {
+                continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
+            }
+            patch_edge_rows(host, *continuity, edges, mirrors, items(inputs, 0));
+            crate::mirror_edges::sync_input(inputs, active, drafts, !mirrors.is_empty());
             // A value a script saved where it shapes nothing stays in view, as it is sent again.
-            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, edges, &drafts.kept_shape) || *crown != 0.0 {
+            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, (edges, mirrors), &drafts.kept_shape) || *crown != 0.0 {
                 enter |= fullness_row(host, "pa_fullness", "ui.fullness", crown, tr!("ui.fullness_patch_tip"));
             }
         }
@@ -1070,7 +1225,7 @@ pub(crate) fn rows(
             enter |= render(host, [Field::numeric("to_bulge", Numeric::Number("End bulge", to_bulge, -0.9..=3.0, 0.01, ""))]);
             render(host, [Field::section("blend_options", "Options", true, vec![Field::toggle("stitch", "Stitch to both bodies", stitch)])]);
         }
-        Surf::Boundary { continuity, crown, join, .. } => {
+        Surf::Boundary { continuity, crown, join, mirrors, .. } => {
             // Every curve on a body's edges takes this row's continuity, except a curve whose own
             // was chosen in the list of curves: that one keeps its own whatever this row says, as
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
@@ -1085,6 +1240,9 @@ pub(crate) fn rows(
                 *continuity = *top;
             }
             continuity_row(host, "Continuity", "bo_cont", continuity, &orders);
+            // A loop of one sketch's curves is no network: none of its sides lies in a mirror plane.
+            let mirrored = !mirrors.is_empty() && !boundary_loop_shape(*join, inputs);
+            crate::mirror_edges::sync_input(inputs, active, drafts, mirrored);
             let mut op = usize::from(*join);
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
@@ -1106,7 +1264,7 @@ pub(crate) fn rows(
             }
             render(host, [Field::section("trim_options", "Options", true, options)]);
         }
-        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
+        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, crate::dialogs_sweep::Picks { inputs, active, drafts }, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
@@ -1151,8 +1309,54 @@ pub(crate) fn rows(
         Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
         // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
         Surf::Midsurface(_) => {}
+        // Its rows go by the picked face: drawn by the dense dialog too ([`untrim_rows`]).
+        Surf::Untrim { .. } => {}
     }
     enter
+}
+
+/// Untrim's rows. Full turn goes with Restore outer boundary, which it takes all the way round, on
+/// a face that turns round an axis, the only ones it changes. Turned on, it stays shown for any
+/// face, so it can be turned off. It is the last row, so that none moves when it comes or goes.
+pub(crate) fn untrim_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
+    let Surf::Untrim { holes, outer, in_place, full } = k else { return false };
+    let enter = render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
+    let offers_full = *outer && (*full || turns_round(&app.session, items(inputs, 0)));
+    let mut options = vec![Field::toggle("outer", "Restore outer boundary", outer), Field::toggle("in_place", "In place (surfaces)", in_place)];
+    if offers_full {
+        options.push(Field::toggle("full", "ui.untrim_outer_full", full).with_help(tr!("ui.untrim_outer_full_tip")));
+    }
+    enter | render(host, [Field::section("untrim_options", "Options", true, options)])
+}
+
+/// Whether a picked face is held as a cylinder, cone, sphere or torus: Untrim takes those all the
+/// way round. One held as a spline has no turn to complete, whatever its shape.
+fn turns_round(s: &solidcraft_engine::Session, picks: &[Sel]) -> bool {
+    use solidcraft_engine::kernel::{self, FaceLabel, FaceSurface};
+    let st = crate::open_meshing::session_world(s);
+    picks.iter().any(|pick| {
+        let Sel::Face { body, index, .. } = pick else { return false };
+        st.body(body).is_some_and(|b| {
+            kernel::face_label(&b.body, *index) != FaceLabel::Spline
+                && matches!(
+                    kernel::guard("untrim face surface", || Ok(kernel::face_surface(&b.body, *index))),
+                    Ok(Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. } | FaceSurface::Sphere { .. } | FaceSurface::Torus { .. }))
+                )
+        })
+    })
+}
+
+/// What the engine's warning of a Stitch that stays open holds, whatever the body is called.
+const STITCH_OPEN: &str = "` remains open (boundary edges: ";
+
+/// What the previewed Stitch warns of, and what to try where it stays open. Said below every row,
+/// so that none moves when it comes or goes.
+pub(crate) fn stitch_warning(app: &SolveApp, host: &mut impl ToolBody) {
+    let Some(warning) = app.preview.warning.as_deref() else { return };
+    render(host, [Field::warning("stitch_warning", &crate::i18n::tr_diagnostic(warning))]);
+    if warning.contains(STITCH_OPEN) {
+        render(host, [Field::hint("stitch_open_hint", tr!("ui.stitch_open_hint")).target("dialog:stitch_open_hint")]);
+    }
 }
 
 /// Split Face's inputs: the faces, the splitting tool and the direction.
@@ -1378,6 +1582,20 @@ fn body_and_edges(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     Ok((body, edges))
 }
 
+/// Unstitch's parameters for picks with an edge among them: the edges to open, on one body, which
+/// may be picked beside them. Faces are taken out instead, never both.
+fn unstitch_edges(app: &SolveApp, picks: &[Sel]) -> Result<Value, String> {
+    if picks.iter().any(|x| matches!(x, Sel::Face { .. })) {
+        return Err(tr!(app, "ui.unstitch_faces_or_edges").to_string());
+    }
+    let edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).cloned().collect();
+    let (body, points) = body_and_edges(&edges)?;
+    if picks.iter().any(|x| matches!(x, Sel::Body { name } if *name != body)) {
+        return Err("pick edges of one body".into());
+    }
+    Ok(json!({"body": body, "faces": [], "edges": points}))
+}
+
 /// The sketch, profiles and curves of a surface builder's picks (all in one sketch).
 fn sheet_picks(app: &SolveApp, picks: &[Sel]) -> Result<Value, String> {
     let profiles: Vec<(u64, usize)> = picks.profiles();
@@ -1410,9 +1628,11 @@ fn sheet_sels(app: &SolveApp, sketch: u64, profiles: Option<&ProfileSel>, curves
     sels
 }
 
-/// The planar 3D loops of a sketch that the picked curves bound (#16186). A curve of a 3D sketch
-/// that closes a loop in a plane of its own is the boundary of a patch in that plane, so the loop
-/// is what the patch takes, not the one curve picked. Nothing when the picks are no curves.
+/// The closed 3D loops of a sketch that the picked curves bound (#16186), by their indices in
+/// `sketch.inspect`'s list. A curve of a 3D sketch that closes a loop in a plane of its own is the
+/// boundary of a patch in that plane, and one of a loop that lies in no plane that of a fitted
+/// patch (#34059), so the loop is what the patch takes, not the one curve picked. Nothing when the
+/// picks are no curves.
 ///
 /// A curve can bound two loops: the edge of a hole bounds the plate and the plug that fits it. A curve that stands
 /// for a loop the edited patch was made on (`kept`) means that loop alone; any other means every loop it bounds.
@@ -1439,6 +1659,7 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
     if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
         return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
     }
+    let listed = ss.closed_3d_loops();
     let mut loops: Vec<usize> = Vec::new();
     for id in &ids {
         let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
@@ -1450,8 +1671,8 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
             }
             continue;
         }
-        for (i, p) in ss.profiles_3d.iter().enumerate() {
-            if (p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))) && !loops.contains(&i) {
+        for (i, l) in listed.iter().enumerate() {
+            if l.bounded_by(id) && !loops.contains(&i) {
                 loops.push(i);
             }
         }
@@ -1639,11 +1860,24 @@ const KEPT_TOOL: &str = "_kept_tool";
 
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
+    commands_in(app, app.session.active_component, k, inputs, extra)
+}
+
+/// [`commands`] for a surface of component `made_in`: the active one, or that of the feature edited.
+pub(crate) fn commands_in(
+    app: &SolveApp,
+    made_in: u64,
+    k: &Surf,
+    inputs: &[SelInput],
+    extra: &Map<String, Value>,
+) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
+            // Sent empty too: an edit that leaves it out keeps the stored offset.
+            p["start_offset"] = json!(start.trim());
             if *to_next {
                 p["to_next"] = json!(true);
                 p["direction"] = json!(if *direction == 2 { "negative" } else { "positive" });
@@ -1661,6 +1895,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 if extrude_tapers(*direction) && (*taper_present || tapered) {
                     p["taper"] = json!(taper);
                 }
+            }
+            if object_on(inputs, FROM_OBJECT) {
+                p["from"] = object_point(inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             ("surface.extrude", p)
         }
@@ -1685,9 +1922,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::Sweep(opts) => {
             need(0, "profiles or curves to sweep")?;
             need(1, "the path")?;
-            let mut p = sheet_picks(app, items(inputs, 0))?;
+            // The profile is the edges of a body or the profiles and curves of a sketch (#14313).
+            let mut p = match crate::dialogs_sweep::edge_profile(items(inputs, 0))? {
+                Some((body, edges)) => json!({"profile_body": body, "profile_edges": edges}),
+                None => sheet_picks(app, items(inputs, 0))?,
+            };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(items(inputs, 1))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
@@ -1697,7 +1938,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 );
                 p["path"] = json!(path);
             }
-            crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
+            crate::dialogs_sweep::params(app, opts, inputs, &mut p)?;
             ("surface.sweep", p)
         }
         Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
@@ -1778,7 +2019,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.blend", p)
         }
-        Surf::Boundary { continuity, crown, join, curves } => {
+        Surf::Boundary { continuity, crown, join, curves, mirrors } => {
             need(0, "the curves (sketch curves or edges)")?;
             // Two to four sketch curves of one sketch and nothing across: the loop patch.
             match boundary_loop(&app.session, *join, inputs) {
@@ -1798,22 +2039,32 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     // its own continuity and tangent strength, else the Continuity row's.
                     let side = |input: usize| -> Result<Vec<Value>, String> {
                         let picks = items(inputs, input);
-                        let curve = |(c, held): (Chain, Vec<usize>)| match c {
-                            Chain::Sketch { sketch, ids } => json!({"sketch": sketch, "curves": ids}),
-                            Chain::Edges { body, points } => {
-                                let sels: Vec<&Sel> = held.iter().filter_map(|k| picks.get(*k)).collect();
-                                let (g, strength) = crate::boundary_curves::sent(curves, *continuity, input, &sels);
-                                let mut v = json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()});
+                        let curve = |(c, held): (Chain, Vec<usize>)| -> Result<Value, String> {
+                            let sels: Vec<&Sel> = held.iter().filter_map(|k| picks.get(*k)).collect();
+                            let mirrored = crate::mirror_edges::of(mirrors, input, &sels);
+                            let (mut v, own) = match c {
+                                Chain::Sketch { sketch, ids } => (json!({"sketch": sketch, "curves": ids}), (Continuity::G0, None)),
+                                Chain::Edges { body, points } => (
+                                    json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()}),
+                                    crate::boundary_curves::sent(curves, *continuity, input, &sels),
+                                ),
+                            };
+                            let strength = if let Some(m) = mirrored {
+                                crate::mirror_edges::send(app, made_in, inputs, &sels, &m.side, "continuity", &mut v)?;
+                                crate::boundary_curves::sent_strength(&m.strength)
+                            } else {
+                                let (g, strength) = own;
                                 if g != Continuity::G0 {
                                     v["continuity"] = json!(g.as_str());
                                 }
-                                if let Some(strength) = strength {
-                                    v["strength"] = json!(strength);
-                                }
-                                v
+                                strength
+                            };
+                            if let Some(strength) = strength {
+                                v["strength"] = json!(strength);
                             }
+                            Ok(v)
                         };
-                        Ok(grouped(&app.session, picks)?.into_iter().map(curve).collect())
+                        grouped(&app.session, picks)?.into_iter().map(curve).collect()
                     };
                     let u: Vec<Value> = side(0)?;
                     let v: Vec<Value> = side(1)?;
@@ -1828,7 +2079,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, crown, edges: own, loops: kept, lost } => {
+        Surf::Patch { continuity, crown, edges: own, mirrors, loops: kept, lost } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             // Left as it opened, it would be saved without the loop that is gone.
@@ -1855,13 +2106,20 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
                 let mut p = json!({"edges": edges, "body": body});
                 // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
-                let own: Vec<Value> = own
+                let mut entries: Vec<Value> = own
                     .iter()
-                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x)))
+                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x) && crate::mirror_edges::of(mirrors, 0, &[x]).is_none()))
                     .map(|e| json!({"edge": pt(e.point), "g": e.g.as_str()}))
                     .collect();
-                if !own.is_empty() {
-                    p["continuity"] = json!({"all": continuity.as_str(), "edges": own});
+                for x in picks {
+                    if let (Sel::Edge { point, .. }, Some(m)) = (x, crate::mirror_edges::of(mirrors, 0, &[x])) {
+                        let mut entry = json!({"edge": pt(*point)});
+                        crate::mirror_edges::send(app, made_in, inputs, &[x], &m.side, "g", &mut entry)?;
+                        entries.push(entry);
+                    }
+                }
+                if !entries.is_empty() {
+                    p["continuity"] = json!({"all": continuity.as_str(), "edges": entries});
                 } else if *continuity != Continuity::G0 {
                     p["continuity"] = json!(continuity.as_str());
                 }
@@ -1882,7 +2140,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.patch", p)
         }
-        Surf::Offset { chain, .. } => {
+        Surf::Offset { chain, tolerance, .. } => {
             need(0, "the faces to offset")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             if faces.is_empty() {
@@ -1892,6 +2150,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if *chain {
                 p["chain"] = json!(true);
             }
+            put(&mut p, &[("tolerance", tolerance)]);
             ("surface.offset", p)
         }
         Surf::Ruled { distance, mode, angle, flip, round } => {
@@ -1945,17 +2204,28 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             (cmd, p)
         }
-        Surf::Match { .. } => {
+        Surf::Match { mirror, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
-            if items(inputs, 1).len() != 1 {
-                return Err("select the target body first".into());
-            }
-            let (target, _) = body_and_faces(items(inputs, 1))?;
+            // Edges in a mirror plane need no face beside them, so no target either: they can be the
+            // surface's own.
+            let target = match (items(inputs, 1), mirror) {
+                ([], Some(_)) => None,
+                ([_], _) => Some(body_and_faces(items(inputs, 1))?.0),
+                _ => return Err("select the target body first".into()),
+            };
             let (edge_body, edges) = body_and_edges(items(inputs, 2))?;
-            if edge_body != target {
+            if target.as_ref().is_some_and(|target| *target != edge_body) {
                 return Err("pick edges of the target body".into());
             }
-            ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
+            let mut p = json!({"body": body, "faces": faces, "edges": edges});
+            if target.is_some() || edge_body != body {
+                p["target"] = json!(edge_body);
+            }
+            if let Some(side) = mirror {
+                let picks: Vec<&Sel> = items(inputs, 2).iter().collect();
+                crate::mirror_edges::send(app, made_in, inputs, &picks, side, "order", &mut p)?;
+            }
+            ("surface.match", p)
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -1977,13 +2247,16 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             put(&mut p, &[("scale", scale), ("tolerance", tolerance)]);
             ("surface.morph", p)
         }
+        Surf::Unstitch if items(inputs, 0).iter().any(|x| matches!(x, Sel::Edge { .. })) => {
+            ("surface.unstitch", unstitch_edges(app, items(inputs, 0))?)
+        }
         Surf::Unstitch | Surf::ReverseNormal => {
             need(0, "a body or some of its faces")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             let cmd = if matches!(k, Surf::Unstitch) { "surface.unstitch" } else { "surface.reverse_normal" };
             let mut p = json!({"body": body, "faces": faces});
-            // Edges an Unstitch opens, kept from the feature (Edit Feature): on the body they were
-            // picked on, while no faces are picked instead.
+            // Edges an Unstitch opens that the box could not show, kept from the feature (Edit
+            // Feature): on the body they were picked on, while no faces are picked instead.
             if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges"))
                 && p["faces"].as_array().is_none_or(Vec::is_empty)
                 && extra.get("edges_body") == Some(&p["body"])
@@ -1992,7 +2265,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             (cmd, p)
         }
-        Surf::Stitch { tolerance } => {
+        Surf::Stitch { tolerance, .. } => {
             need(0, "the surfaces to stitch")?;
             let mut p = json!({});
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
@@ -2030,27 +2303,32 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
             ("surface.thicken", p)
         }
-        Surf::Extend { to_object, each_other, .. } => {
+        Surf::Extend { to_object, each_other, bounds, extend_target, .. } => {
             need(0, "the edges to extend")?;
             let body =
                 items(inputs, 0).iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }).unwrap_or_default();
             let edges: Vec<Value> = items(inputs, 0).edge_points().into_iter().map(pt).collect();
             let mut p = json!({"body": body, "edges": edges});
             let picked = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
-            // A plane or face kept from the feature (one the dialog can't pick); a stored "bounds"
-            // goes with Distance, and a null is one Distance dropped. Distance drops a kept target
-            // or a stored Each Other.
+            // A plane or face kept from the feature (one the dialog can't pick); a null is one
+            // Distance dropped. Distance drops a kept target, or a stored Each Other or Back to
+            // Bounds.
             let kept = extra.get("up_to").is_some_and(extend_kept_target);
             let dropped = extra.get("up_to").is_some_and(extend_dropped_by_distance);
-            // Each Other sends its word, whatever was stored.
+            // Back to Bounds and Each Other send their words, whatever was stored.
             match (*each_other, *to_object, picked) {
+                _ if *bounds => p["up_to"] = json!("bounds"),
                 (true, ..) => p["up_to"] = json!("each_other"),
                 (_, true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
                 (_, true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),
-                (_, true, Some(Sel::Body { name })) => p["up_to"] = json!({"body": name}),
+                (_, true, Some(Sel::Body { name })) => {
+                    p["up_to"] = json!({"body": name});
+                    // Said when it is off too: an edit that leaves it out keeps the feature's own.
+                    p["extend_target"] = json!(extend_target);
+                }
                 (_, true, None) if kept => {}
                 (_, true, _) => return Err("select the plane, face or body to extend up to first".into()),
-                // A distance replaces the kept target, or the stored Each Other.
+                // A distance replaces the kept target, or the stored Each Other or Back to Bounds.
                 (_, false, _) if dropped => p["up_to"] = Value::Null,
                 (_, false, _) => {}
             }
@@ -2256,8 +2534,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
         // A kept plane is sent above, and only while nothing else is picked in its place.
         // An Unstitch's kept edges are sent above, and only on their body with no faces picked.
+        // A distance saved beside Extend's "bounds" goes with Back to Bounds only.
+        let off_bounds = matches!(k, Surf::Extend { bounds: false, .. });
         let replaced = |k: &str| {
-            (k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim")) || (matches!(k, "edges" | "edges_body") && cmd == "surface.unstitch")
+            (k == "distance" && off_bounds)
+                || (k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim"))
+                || (matches!(k, "edges" | "edges_body") && cmd == "surface.unstitch")
         };
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction")
@@ -2267,6 +2549,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 && !replaced(k)
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        // Hidden for one face alone, Corners and the tolerance neither stop it nor change what the
+        // feature has saved: a redefine that names neither keeps them.
+        if let Surf::Offset { chain, .. } = k
+            && !offset_joins(*chain, inputs)
+        {
+            m.remove("corners");
+            m.remove("tolerance");
         }
     }
     if matches!(k, Surf::SplitFace { .. }) {
@@ -2356,9 +2646,46 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// `kind` with an extension's picks where their edges are in the model the window shows, before the
+/// feature: the stored points are where the edges were picked, which a change before it may have
+/// left on no edge or on another one (#38231).
+pub fn with_picks_now(s: &solidcraft_engine::Session, kind: &FeatureKind, edge_names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } = &mut kind
+        && let Some(sheet) = s.model.state().body(body)
+    {
+        *edges = solidcraft_engine::doc::extend_picks_now(sheet, edge_names, edges);
+    }
+    kind
+}
+
+/// End an edited surface's mirrored edges: the Mirror Plane input with the planes picked for them,
+/// which each edge keeps its own of until they are changed.
+fn open_mirrors(k: &mut Surf, inputs: &mut Vec<SelInput>, planes: Vec<Sel>) {
+    let sides: Vec<&mut crate::mirror_edges::Side> = match k {
+        Surf::Boundary { mirrors, .. } | Surf::Patch { mirrors, .. } => mirrors.iter_mut().map(|m| &mut m.side).collect(),
+        Surf::Match { mirror, .. } => mirror.iter_mut().collect(),
+        _ => return,
+    };
+    if sides.is_empty() {
+        return;
+    }
+    for side in sides {
+        crate::mirror_edges::opened(side, &planes);
+    }
+    crate::mirror_edges::restore_input(inputs, planes);
+}
+
 /// The dialog for editing a surface feature.
-/// `frame` maps the feature's component frame to the world, for an axis stored as a line.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// `frame` maps the frame of the feature's component, `component`, to the world, for an axis stored
+/// as a line.
+pub fn for_feature(
+    app: &SolveApp,
+    kind: &FeatureKind,
+    component: u64,
+    frame: &Mat,
+    face_names: &[String],
+) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
@@ -2367,9 +2694,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
     let mut kept = Map::new();
     // A stored point is in the feature's component; the command takes it where it is shown.
     let shown = |p: &solidcraft_engine::doc::Position| pt(solidcraft_engine::doc::apply_point(frame, p.0));
-    let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
+    // The planes picked for the edges in a mirror plane, where the surface has any (#40202).
+    let mut mirror_planes: Vec<Sel> = Vec::new();
+    let (mut k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceMidsurface { .. } => {
-            // The thinnest wall has no box: the options keep it, for Find Pairs and for OK.
+            // The options hold every stored value, for Find Pairs and for OK.
             let (o, ins) = crate::dialogs_midsurface::for_feature(kind)?;
             return Some((Kind::Surface(Surf::Midsurface(o)), ins, kept));
         }
@@ -2432,6 +2761,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     direction.into_iter().collect(),
                     sweep_rails.next().unwrap_or_default(),
                     sweep_rails.next().unwrap_or_default(),
+                    crate::dialogs_sweep::face_sels(s, orientation, frame, face_names),
                 ],
             )
         }
@@ -2469,7 +2799,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !offered || orders.iter().any(|o| *o != first) {
                 extra.insert("continuity".into(), json!(orders.iter().map(|o| o.as_str()).collect::<Vec<_>>()));
             }
-            let k = Surf::Boundary { continuity: if offered { first } else { Continuity::G1 }, crown: *crown, join: false, curves: Vec::new() };
+            let k = Surf::Boundary {
+                continuity: if offered { first } else { Continuity::G1 },
+                crown: *crown,
+                join: false,
+                curves: Vec::new(),
+                mirrors: Vec::new(),
+            };
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
@@ -2483,26 +2819,35 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             // The Continuity row shows the first edge curve's; a curve that differs from it, or has a
             // tangent strength, keeps its own on its edges (#24168).
-            let g = u.iter().chain(v).find(|c| c.body.is_some()).map_or(Continuity::G0, |c| c.continuity);
+            // A curve in a mirror plane has neither.
+            let g = u.iter().chain(v).find(|c| c.body.is_some() && c.mirror.is_none()).map_or(Continuity::G0, |c| c.continuity);
             let mut settings = Vec::new();
+            let mut mirrors = Vec::new();
             let mut fill = Vec::with_capacity(2);
             for (input, list) in [u, v].into_iter().enumerate() {
                 let mut picks: Vec<Sel> = Vec::new();
                 for c in list {
+                    let first = picks.len();
                     picks.extend(c.curves.iter().map(|id| match c.sketch {
                         Some(k) => crate::selection::curve_pick(id, k.0, s.active_sketch),
                         None => Sel::SketchCurve { id: id.clone(), sketch: None },
                     }));
                     let edges: Vec<Sel> = c.edges.iter().filter_map(edge).collect();
-                    if c.body.is_some() {
-                        let strength = c.strength.as_ref().map(|e| e.as_str().to_string());
-                        settings.extend(crate::boundary_curves::restored(input, &edges, c.continuity, g, strength));
+                    let strength = c.strength.as_ref().map(|e| e.as_str().to_string());
+                    if c.body.is_some() && c.mirror.is_none() {
+                        settings.extend(crate::boundary_curves::restored(input, &edges, c.continuity, g, strength.clone()));
                     }
                     picks.extend(edges);
+                    if let Some(saved) = &c.mirror {
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
+                        let held: Vec<&Sel> = picks.iter().skip(first).collect();
+                        crate::mirror_edges::set(&mut mirrors, input, &held, Some((strength.unwrap_or_default(), side)));
+                    }
                 }
                 fill.push(picks);
             }
-            (Surf::Boundary { continuity: g, crown: 0.0, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
+            let join = *operation == solidcraft_engine::doc::Operation::Join;
+            (Surf::Boundary { continuity: g, crown: 0.0, join, curves: settings, mirrors }, fill)
         }
         FeatureKind::SurfaceLoft {
             sections,
@@ -2572,6 +2917,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
+                offset_start: extent.start_offset.is_some() && extent.from.is_none(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {
@@ -2581,7 +2928,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let mut active = 0;
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
-                    input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point: to.0 })];
+                    // The face where the part is shown; with none there, the point itself.
+                    let point = solidcraft_engine::doc::apply_point(frame, to.0);
+                    input.items = vec![crate::dialogs::face_sel_shown(s, point).unwrap_or(Sel::Vertex { body: String::new(), point })];
+                }
+            }
+            // From Object comes back as Extrude's does: a plane or construction point as itself,
+            // else the stored point, where it is shown.
+            if let Some(from) = extent.from {
+                let mut active = 0;
+                crate::dialogs::set_object(&mut ins, &mut active, FROM_OBJECT, true);
+                if let Some(input) = ins.iter_mut().find(|i| i.label == FROM_OBJECT) {
+                    let pick = extent.from_ref.as_ref().and_then(|r| crate::dialogs::reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(frame, from.0) })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made
@@ -2596,7 +2956,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, edges, crown, continuity, points, .. } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             let mut loops = Vec::new();
             let mut loop_gone = None;
@@ -2613,6 +2973,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             loop_gone = Some(sk.0);
                         }
                     }
+                    // Then those that lie in no plane, saved by their curves (#34059).
+                    if !spatial_loops.is_empty() {
+                        let listed = ss.closed_3d_loops();
+                        for ids in spatial_loops {
+                            if let Some((i, l)) = listed.made_of(ids).filter(|(_, l)| l.whole()) {
+                                sels.extend(l.curves().iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                                loops.push((sk.0, i, l.curves().to_vec()));
+                            } else {
+                                loop_gone = Some(sk.0);
+                            }
+                        }
+                    }
                 }
             }
             // An edge with a continuity of its own comes back on the pick it was made from. What
@@ -2621,18 +2993,28 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let through: Vec<Sel> = points.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
             let mut extra = Map::new();
             let mut own = Vec::new();
+            let mut mirrors = Vec::new();
             let mut lost = false;
             for e in &continuity.edges {
-                let picked = sels.iter().find_map(|x| match x {
-                    Sel::Edge { body, point, .. } if *point == e.edge.0 => Some(body),
+                // Both are kept in the frame of the feature's component; the pick is where it is shown.
+                let picked = edges.iter().position(|p| p.0 == e.edge.0).and_then(|k| sels.get(k)).and_then(|x| match x {
+                    Sel::Edge { body, point, .. } => Some((x, body, *point)),
                     _ => None,
                 });
-                match picked {
-                    Some(body) => own.push(PatchEdge { body: body.clone(), point: e.edge.0, g: e.g }),
-                    None => lost = true,
+                match (picked, &e.mirror) {
+                    (Some((x, ..)), Some(saved)) => {
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
+                        crate::mirror_edges::set(&mut mirrors, 0, &[x], Some((String::new(), side)));
+                    }
+                    (Some((_, body, point)), None) => own.push(PatchEdge { body: body.clone(), point, g: e.g }),
+                    (None, _) => lost = true,
                 }
             }
             if lost {
+                // The command can't be sent a saved mirror plane as it is stored.
+                if continuity.edges.iter().any(|e| e.mirror.is_some()) {
+                    return None;
+                }
                 let mut moved = continuity.clone();
                 for e in &mut moved.edges {
                     e.edge.0 = solidcraft_engine::doc::apply_point(frame, e.edge.0);
@@ -2643,15 +3025,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k =
-                Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, loops, lost: loop_gone.map(|sketch| (sketch, sels.clone())) };
+            let lost = loop_gone.map(|sketch| (sketch, sels.clone()));
+            let mut k = Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, mirrors, loops, lost };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;
             }
+            open_mirrors(&mut k, &mut ins, mirror_planes);
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceOffset { faces, body, .. } => {
+        FeatureKind::SurfaceOffset { faces, body, tolerance, .. } => {
+            // The box emptied goes back to the default: named, or the edit keeps the saved value.
+            if tolerance.is_some() {
+                kept.insert("tolerance".into(), Value::Null);
+            }
             let on = body.as_ref().map(|b| b.as_ref());
             (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
         }
@@ -2691,11 +3078,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 faces.iter().map(|p| crate::dialogs::face_sel_on(s, Some(body.as_ref()), p.0)).collect::<Option<Vec<_>>>()?
             };
             let mut fill = vec![source];
-            if let FeatureKind::SurfaceMatch { target, edges, .. } = kind {
-                fill.push(vec![Sel::Body { name: target.to_string() }]);
+            let mut k = Surf::simple_restore(kind)?;
+            if let FeatureKind::SurfaceMatch { target, edges, mirror, .. } = kind {
+                // Edges of the surface itself were matched with no target.
+                fill.push(if target == body && mirror.is_some() { Vec::new() } else { vec![Sel::Body { name: target.to_string() }] });
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
+                if let (Surf::Match { mirror: side, .. }, Some(saved)) = (&mut k, mirror) {
+                    // Its plane is kept on the body, wherever the target is.
+                    let kept = shown_frame(s, body.as_ref(), frame);
+                    *side = Some(crate::mirror_edges::restored(s, saved, (component, &kept), &mut mirror_planes)?);
+                }
             }
-            (Surf::simple_restore(kind)?, fill)
+            (k, fill)
         }
         FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the
@@ -2733,14 +3127,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             } else {
                 faces.iter().map(|p| crate::dialogs::face_sel_on(s, Some(body.as_ref()), p.0)).collect::<Option<Vec<_>>>()?
             };
-            let base_sel = match base_face {
-                Some(p) => vec![crate::dialogs::face_sel_on(s, Some(base.as_ref()), p.0)?],
-                None => vec![Sel::Body { name: base.to_string() }],
+            // Each reference face as the feature finds it, by the name saved after those of `faces`
+            // (#38548). One that is gone leaves its input empty, to be picked again.
+            let reference = |body: &str, face: Option<&Position>, slot: usize| -> Option<Vec<Sel>> {
+                let Some(p) = face else { return Some(vec![Sel::Body { name: body.to_string() }]) };
+                match face_names.get(slot).filter(|name| !name.is_empty()) {
+                    Some(name) => Some(crate::dialogs::tool_face_refill(s, body, name, p.0, None).into_iter().collect()),
+                    None => Some(vec![crate::dialogs::face_sel_on(s, Some(body), p.0)?]),
+                }
             };
-            let control_sel = match control_face {
-                Some(p) => vec![crate::dialogs::face_sel_on(s, Some(control.as_ref()), p.0)?],
-                None => vec![Sel::Body { name: control.to_string() }],
-            };
+            let base_sel = reference(base.as_ref(), base_face.as_ref(), faces.len())?;
+            let control_sel = reference(control.as_ref(), control_face.as_ref(), faces.len() + usize::from(base_face.is_some()))?;
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             for (inp, items) in ins.iter_mut().zip([source, base_sel, control_sel]) {
@@ -2754,17 +3151,25 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
-            // Edges an Unstitch opens have no box: they are kept where they are shown on their
-            // body (kept in its frame, as its faces are) and sent back unchanged while the body
-            // stays the one picked and no faces are picked in their place.
+            // Edges an Unstitch opens come back in the box, where they are shown on their body
+            // (kept in its frame, as its faces are). When one of them is not there to pick any more,
+            // the body stands in the box and they are sent back unchanged while it stays the one
+            // picked and no faces are picked in their place.
+            let mut opened = None;
             if let FeatureKind::Unstitch { edges, .. } = kind
                 && !edges.is_empty()
             {
                 let on_body = body_frame(s, body.as_ref(), frame);
-                kept.insert("edges".into(), edges.iter().map(|p| pt(solidcraft_engine::doc::apply_point(&on_body, p.0))).collect());
-                kept.insert("edges_body".into(), json!(body.to_string()));
+                let places: Vec<Vec3> = edges.iter().map(|p| solidcraft_engine::doc::apply_point(&on_body, p.0)).collect();
+                opened = places.iter().map(|p| crate::dialogs::edge_sel_shown_on(s, body.as_ref(), *p)).collect::<Option<Vec<Sel>>>();
+                if opened.is_none() {
+                    kept.insert("edges".into(), places.into_iter().map(pt).collect());
+                    kept.insert("edges_body".into(), json!(body.to_string()));
+                }
             }
-            let sels: Vec<Sel> = if faces.is_empty() {
+            let sels: Vec<Sel> = if let Some(edges) = opened {
+                edges
+            } else if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
             } else {
                 faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).collect()
@@ -2816,11 +3221,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 _ => None,
             };
             match up_to {
+                // Back to the bounds shows as Back to Bounds, and two faces at each other as Each
+                // Other; kept here too, so that choosing Distance drops it from the feature.
                 Some(ExtendTo::Bounds) => {
                     extra.insert("up_to".into(), json!("bounds"));
                 }
-                // Two faces at each other show as Each Other; kept here too, so that choosing
-                // Distance drops it from the feature.
                 Some(ExtendTo::EachOther) => {
                     extra.insert("up_to".into(), json!("each_other"));
                 }
@@ -2845,7 +3250,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 }
                 _ => {}
             }
-            let k = Surf::simple_restore(kind)?;
+            let mut k = Surf::simple_restore(kind)?;
+            if let Surf::Extend { bounds: true, distance, .. } = &mut k {
+                // A distance saved beside "bounds" has no row; Back to Bounds sends it as it was.
+                extra.insert("distance".into(), json!(distance));
+                // The command saves 0 mm for none given, which Distance refuses: that extent then
+                // starts as in a new window.
+                if *distance == "0 mm"
+                    && let Some((Kind::Surface(Surf::Extend { distance: first, .. }), _)) = start(app, "surface.extend")
+                {
+                    *distance = first;
+                }
+            }
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 // Each edge on the sheet, in its frame: not an edge of another body that lies at
@@ -3082,6 +3498,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         for (inp, items) in ins.iter_mut().zip(fill) {
             inp.items = items;
         }
+        open_mirrors(&mut k, &mut ins, mirror_planes);
     }
     if matches!(k, Surf::SplitFace { .. }) {
         // A plane, face or planar sketch tool reopens as the one pick it was; 3D curves as several.
@@ -3149,17 +3566,20 @@ mod tests {
         h.app.home.open = false;
         h.call("ui.start", json!({"command": "surface.match"}));
         h.frames(3);
-        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order, .. }), .. }) = h.app.dialog.as_mut() {
             *order = Continuity::G4;
         }
         h.frames(3);
         assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
-        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4, .. })), "and is kept");
         h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
         h.frames(2);
-        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+        assert!(
+            matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2, .. })),
+            "an offered level is chosen"
+        );
     }
 
     /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match

@@ -134,6 +134,23 @@ fn remap_amalgam_frame(frame: &mut crate::AlignFrame, ids: &BTreeMap<u64, u64>) 
 }
 
 impl Document {
+    /// The edge flanges and hems, by name, that a cut of the line `curve` of sketch `sketch`, which draws
+    /// their side of a sheet, leaves on the piece that keeps its id. A flange with a profile of its own is
+    /// left out: it need not run along the whole side. So is one whose edge isn't named by the line, as on a
+    /// sheet recognized in a solid, where the pieces stay one side.
+    pub fn left_on_one_piece(&self, sketch: u64, curve: &str) -> Vec<String> {
+        let active = || self.features.iter().filter(|f| !f.suppressed);
+        let sides: Vec<String> = active()
+            .filter(|f| matches!(&f.kind, FeatureKind::SheetBase { sketch: s, .. } if s.0 == sketch))
+            .map(|f| format!("F{}:side:{curve}", f.id))
+            .collect();
+        let on_side = |edges: &[String]| edges.iter().any(|name| name.split('|').any(|face| sides.iter().any(|side| side == face)));
+        let on_it = |f: &&crate::Feature| {
+            matches!(&f.kind, FeatureKind::SheetFlange { profile: None, .. } | FeatureKind::SheetHem { .. }) && on_side(&f.edge_names)
+        };
+        active().filter(on_it).map(|f| f.name.clone()).collect()
+    }
+
     /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces`: every feature that
     /// lists the curve now lists all of them.
     pub fn follow_split_curve(&mut self, sketch: u64, curve: &str, pieces: &[String]) {
@@ -256,6 +273,36 @@ impl FeatureKind {
         if let FeatureKind::AmalgamTag { seat, .. } = self { seat.iter().collect() } else { Vec::new() }
     }
 
+    /// The sheet metal body that a feature working on one sheet names, `Some(None)` where it leaves
+    /// it to its pick. `None` for another feature, and for a tab, a bead and a corner join, which
+    /// find their sheet by trying each.
+    pub(crate) fn sheet_body(&self) -> Option<&Option<BodyName>> {
+        match self {
+            FeatureKind::SheetFlange { body, .. }
+            | FeatureKind::SheetHem { body, .. }
+            | FeatureKind::SheetPath { body, .. }
+            | FeatureKind::SheetFold { body, .. }
+            | FeatureKind::SheetJog { body, .. }
+            | FeatureKind::SheetPerforate { body, .. }
+            | FeatureKind::SheetUnfold { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// [`Self::sheet_body`], to change.
+    pub(crate) fn sheet_body_mut(&mut self) -> Option<&mut Option<BodyName>> {
+        match self {
+            FeatureKind::SheetFlange { body, .. }
+            | FeatureKind::SheetHem { body, .. }
+            | FeatureKind::SheetPath { body, .. }
+            | FeatureKind::SheetFold { body, .. }
+            | FeatureKind::SheetJog { body, .. }
+            | FeatureKind::SheetPerforate { body, .. }
+            | FeatureKind::SheetUnfold { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     fn follow_joined_curve(&mut self, sketch: u64, joined: &Joined) {
         match self {
             // The line and the curves are one chain.
@@ -269,6 +316,13 @@ impl FeatureKind {
             }
             // A boundary has one side for each curve, at most four: it takes no more.
             FeatureKind::SurfaceBoundary { .. } => {}
+            // A patch's 3D loop is found by its ids, sorted (#34059).
+            FeatureKind::Patch { sketch: Some(s), spatial_loops, .. } if s.0 == sketch => {
+                for curves in spatial_loops {
+                    joined.ids(curves);
+                    curves.sort_unstable();
+                }
+            }
             _ => self.curve_lists(&mut |list| match list {
                 CurveList::Ids(of, ids) if of.0 == sketch => joined.ids(ids),
                 CurveList::Ids(..) => {}
@@ -410,6 +464,14 @@ impl FeatureKind {
                     ids(s.0, curves);
                 }
             }
+            // A patch's 3D loop is found by its ids, sorted. A curve deleted (no pieces) stays named:
+            // its loop is gone, and the refusal says which curves it was made of (#34059).
+            FeatureKind::Patch { sketch: Some(s), spatial_loops, .. } if !pieces.is_empty() => {
+                for curves in spatial_loops {
+                    ids(s.0, curves);
+                    curves.sort_unstable();
+                }
+            }
             // A T-spline side along sketch curves keeps its whole run: the pieces take the cut
             // curve's place, and the kernel puts them end to end.
             FeatureKind::SurfaceTspline { attached, .. } => {
@@ -538,7 +600,7 @@ impl FeatureKind {
         }
         // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
         // built from that sketch (`input_sketches`), so the walk does not list it.
-        if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
+        if let Some(axis) = self.turning_axis_mut() {
             axis.remap_owner(ids);
         }
     }

@@ -3,10 +3,13 @@
 //! datum's content takes the same parameters as `drawing.gdt.*` ([`super::drawing_gdt`]), with
 //! `plane` in place of `view` and a model face or edge in place of a view pick.
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use solidcraft_doc::annotations::FlatnessFilter;
+use solidcraft_geom::gdt::Standard;
 
+use super::annotation_standard::{ComponentStandard, StandardInUse};
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
 
@@ -84,7 +87,8 @@ pub struct PlaneResult {
     pub name: String,
     /// What it lies on, as saved.
     pub on: Value,
-    /// `ok` or `lost` (its face or named plane is gone; it stays where it was last found).
+    /// `ok`, `lost` (its face or named plane is gone), or `suppressed` or `failed` (away with the
+    /// feature that made its face). It stays where it was last found.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -116,6 +120,33 @@ pub enum ModelControlsParam {
     Dimension(String),
 }
 
+/// The same declarations are used for a frame and for the filter applied to measured points.
+pub(super) fn filters_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": 2,
+        "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["kind", "owner", "parameters"],
+            "properties": {
+                "kind": {"type": "string", "enum": ["gaussian"]},
+                "owner": {"type": "string", "enum": ["feature", "tolerance"]},
+                "parameters": {
+                    "description": "Cut-off length first. Keep subsequent length and count parameters in order.",
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "items": {
+                        "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
+                        "properties": {
+                            "mm": {"type": "number", "exclusiveMinimum": 0},
+                            "um": {"type": "number", "exclusiveMinimum": 0},
+                            "count": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// What `annotation.frame.add` takes: `drawing.gdt.frame.add`'s parameters on a plane.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +170,10 @@ pub struct FrameAddParams {
     /// plane's component.
     #[serde(default)]
     pub datums: Vec<DatumRefParam>,
+    /// Filter declarations for flatness on a face. Omitted means no filter.
+    #[serde(default)]
+    #[schemars(schema_with = "filters_schema")]
+    pub filters: Vec<FlatnessFilter>,
     /// Check and answer without adding.
     #[serde(default)]
     pub dry_run: bool,
@@ -158,6 +193,10 @@ pub struct FrameSet {
     /// A height, or 0 to take the projected zone away.
     pub projected_height_mm: Option<f64>,
     pub datums: Option<Vec<DatumRefParam>>,
+    /// Replace the filter declarations. An empty list clears them.
+    #[serde(default)]
+    #[schemars(schema_with = "filters_schema")]
+    pub filters: Option<Vec<FlatnessFilter>>,
 }
 
 /// What `annotation.frame.edit` takes.
@@ -224,6 +263,58 @@ pub struct DatumParams {
     pub datum: u64,
 }
 
+/// Which model frames to read for `annotation.datum_system.list`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumSystemListParams {
+    /// Omit for all components. Zero is the root.
+    #[serde(default)]
+    pub component: Option<u64>,
+}
+
+/// The match of one letter designation to a saved datum feature in the frame's component.
+/// This says nothing about the condition of the geometry the datum refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DatumLink {
+    Resolved { datum: u64 },
+    Missing,
+    Ambiguous,
+}
+
+/// One reference in precedence order, with the modifier on that reference.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+pub struct DatumMember {
+    pub letters: String,
+    pub material: MaterialParam,
+    #[serde(flatten)]
+    pub link: DatumLink,
+}
+
+/// Frames sharing exactly this ordered list of datum features and modifiers.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DatumSystem {
+    pub component: u64,
+    pub datums: Vec<DatumMember>,
+    pub frames: Vec<u64>,
+}
+
+/// A frame that cannot be assigned to a system without guessing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnresolvedFrame {
+    pub component: u64,
+    pub frame: u64,
+    pub datums: Vec<DatumMember>,
+}
+
+/// What `annotation.datum_system.list` returns. Frames without references use no system.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DatumSystemListResult {
+    pub systems: Vec<DatumSystem>,
+    pub unresolved: Vec<UnresolvedFrame>,
+}
+
 /// What `annotation.standard` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -231,18 +322,29 @@ pub struct DatumParams {
 pub struct StandardParams {
     #[serde(default)]
     pub component: u64,
-    pub standard: StandardParam,
+    /// `iso` or `asme`; or `automatic`, which takes the component's choice away, so that its
+    /// standard goes with the design's units again.
+    #[serde(deserialize_with = "super::annotation_standard::chosen")]
+    #[schemars(with = "ComponentStandard")]
+    pub standard: Option<StandardParam>,
+    /// Check and answer without changing anything.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// What `annotation.standard` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StandardResult {
-    pub component: u64,
-    pub standard: String,
+    /// What the component's annotations read in now (would read in, with `dry_run`).
+    #[serde(flatten)]
+    pub now: StandardInUse,
+    /// Whether what the component has chosen changed (would change, with `dry_run`).
     pub changed: bool,
     /// Frames the new standard refuses (concentricity and symmetry are ISO only): kept, and they
     /// need attention.
     pub needs_attention: Vec<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 /// What a model frame is on: a surface (a face or an edge), or a size dimension on its plane.
@@ -331,6 +433,22 @@ pub enum ShapeWord {
     Unknown,
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckApplicability {
+    MatchesRequirement,
+    Historical,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FlatnessInspection {
+    /// The component's current standard including its edition.
+    #[schemars(with = "String")]
+    pub standard: Standard,
+    /// In record.checks order. A match compares the requirement, not the condition of a manufactured part.
+    pub checks: Vec<CheckApplicability>,
+}
+
 /// A frame or a datum, as add, inspect and the list give it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ItemResult {
@@ -338,10 +456,17 @@ pub struct ItemResult {
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,
-    pub plane: u64,
+    /// The annotation plane it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    /// The sketch it is in, for a dimension of an ordinary sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
     pub component: u64,
     /// The record as saved.
     pub record: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<FlatnessInspection>,
     /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`, its tolerance in mm), a datum's letters, a dimension's
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -361,10 +486,10 @@ pub struct ItemResult {
     pub dry_run: bool,
 }
 
-/// One face or edge an annotation references.
-#[derive(Debug, Serialize, JsonSchema)]
+/// One face, edge or corner an annotation references.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct ReferenceResult {
-    /// `face` or `edge`.
+    /// `face` or `edge`, or in `annotation.query` `vertex`, a corner a dimension is taken from.
     pub kind: String,
     pub body: String,
     pub name: String,
@@ -400,7 +525,7 @@ pub struct ListParams {
 }
 
 /// An annotation kind.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KindParam {
     Frame,
@@ -411,6 +536,9 @@ pub enum KindParam {
 /// What `annotation.list` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListResult {
+    /// What each component asked about that has an annotation plane or has chosen a standard reads
+    /// in, by component id.
+    pub standards: Vec<StandardInUse>,
     pub items: Vec<ItemResult>,
 }
 
@@ -440,6 +568,9 @@ pub struct ModeResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckParams {
+    /// Include the per-occurrence rule report for annotation.check.compare.
+    #[serde(default)]
+    pub coverage: bool,
     /// Only this component's annotations (default: every component's).
     #[serde(default)]
     pub component: Option<u64>,
@@ -470,6 +601,9 @@ pub enum CheckKind {
     /// A frame or datum feature on a plane dimension that measures no feature of size: a
     /// location, a pitch, a length along an arc, or two faces that face the same way.
     NotASize,
+    /// A plane with dimensions that an older version put on a face of a part standing turned: they measure
+    /// the face as if seen from another side.
+    TurnedPart,
     /// A form tolerance on a shape it is not the form of, such as flatness on a hole's wall.
     ShapeMismatch,
     /// A frame that names its own feature as a datum.
@@ -495,6 +629,7 @@ impl CheckKind {
         CheckKind::DuplicateDatum,
         CheckKind::OtherComponent,
         CheckKind::NotASize,
+        CheckKind::TurnedPart,
         CheckKind::ShapeMismatch,
         CheckKind::SelfDatum,
         CheckKind::AngleMismatch,
@@ -517,9 +652,12 @@ pub struct CheckedRecord {
 pub struct CheckFinding {
     pub kind: CheckKind,
     pub object: CheckedRecord,
-    /// The plane it is on (none for a bend note on no plane).
+    /// The plane it is on (none for a bend note on no plane, or a dimension of an ordinary sketch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// The sketch it is in, for a dimension of an ordinary sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
     pub component: u64,
     /// What is wrong.
     pub why: String,
@@ -549,9 +687,93 @@ pub struct UncheckedResult {
 /// What `annotation.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
+    /// The standard each component's annotations are checked by, as `annotation.list` gives it.
+    pub standards: Vec<StandardInUse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
     pub findings: Vec<CheckFinding>,
     pub counts: Vec<CheckCount>,
     /// What the rules couldn't judge (left out when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedResult>,
+}
+
+/// Snapshot of the checks actually offered by this checker. No inspection or compliance result.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageReport {
+    pub format: u32,
+    /// SHA-256 of the saved file, or `unsaved:` plus a digest valid only for this checker version.
+    pub design_sha256: String,
+    /// `all` or `component:<id>`.
+    pub scope: String,
+    pub standards: Vec<CoverageStandard>,
+    pub checker_version: String,
+    pub rows: Vec<CoverageRow>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageStandard {
+    pub component: u64,
+    pub standard: String,
+    pub edition: String,
+}
+
+/// Stable within one design. Neither the order of the rows nor a rule revision identifies a check.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageKey {
+    pub component: u64,
+    /// Full path of occurrence IDs. Empty at the root.
+    pub occurrence: Vec<u64>,
+    pub plane: Option<u64>,
+    pub sketch: Option<u64>,
+    pub kind: String,
+    pub id: String,
+    /// Target kind and a digest of its saved reference, without paths or body names in clear text.
+    pub target: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Evaluated,
+    Finding(String),
+    NotApplicable,
+    Unchecked(String),
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageRow {
+    pub key: CoverageKey,
+    pub revision: u32,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompareChecks {
+    pub before: CoverageReport,
+    pub after: CoverageReport,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CoverageChange {
+    pub key: CoverageKey,
+    /// Null means that the report did not include this row.
+    pub before: Option<Outcome>,
+    pub after: Option<Outcome>,
+}
+
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct CoverageDiff {
+    /// Any entry prevents comparison.
+    pub incompatible: Vec<String>,
+    pub lost_coverage: Vec<CoverageChange>,
+    pub newly_evaluated: Vec<CoverageChange>,
+    pub changed_findings: Vec<CoverageChange>,
+    pub unknown: Vec<CoverageChange>,
 }

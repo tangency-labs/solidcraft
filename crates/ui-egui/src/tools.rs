@@ -13,12 +13,412 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[|| {
-    Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-        command: "solid.amalgam_tag",
-        reason: "The tag is made by command only until Amalgamate has its dialog",
-    })
-}];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "construct.plane.best_fit",
+            reason: "takes its points as parameters, and has no button or dialog yet",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.graphics.read",
+            reason: "searches the text of an imported STEP file and returns the evidence",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.query",
+            reason: "reads the annotations of a model for a script or an agent, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.save_check",
+            reason: "takes measured points from a program and saves their flatness check",
+        })
+    },
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.camera",
+            reason: "reads where the view looks from and to, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.audit",
+            reason: "compares a list of checks with a report, both given by a program, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.save_check",
+            reason: "checks every body with the values given and saves what it found",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.compare",
+            reason: "compares two saved reports a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.set",
+            reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.components",
+            reason: "it selects at once, from the component given or the selection",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.name_order",
+            reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "canvas.check_dimensions",
+            reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "motion.motor_check",
+            reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "mesh.check",
+            reason: "it only reads the mesh and returns a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.add",
+            reason: "keeps a measurement of the items given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.delete",
+            reason: "deletes the kept measurement given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.edit",
+            reason: "changes the kept measurement given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.list",
+            reason: "lists the kept measurements",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.toggle_bodies",
+            reason: "hides or shows every body at once and takes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.list",
+            reason: "lists files in an allowed folder and never opens a tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.export_parts",
+            reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.fillet.edit",
+            reason: "takes rounds already in the sketch and has no window yet",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "scan.mesh",
+            reason: "a script supplies the cloud, direction and edge limit to preview or create the mesh",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "scan.mesh_source",
+            reason: "reports the measurements that produced a saved mesh",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.line.segment_kind",
+            reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.sketch.line_weight",
+            reason: "takes the sketch, its curves and the line as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "occurrence.rename",
+            reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.same_surface",
+            reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.own_grants",
+            reason: "tells a running plugin what the user approved for it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.undo_own",
+            reason: "a running plugin asks for its own last step to be undone",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "tolerance.study.simulate",
+            reason: "draws samples of a study a program gives it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.snap.hold",
+            reason: "it holds the snap of the sketch tool that is already out",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "solid.amalgam_tag",
+            reason: "The tag is made by command only until Amalgamate has its dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.weld_check",
+            reason: "colours the weld beads by how they stand, on or off, and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.dialog_apply",
+            reason: "presses Apply in the dialog that is open and opens none",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.along",
+            reason: "makes the welds of copied parts again, called by paste with the placements it made",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.inspection",
+            reason: "takes the welds and the test result as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.library.apply",
+            reason: "takes the procedure's number and the welds as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.library.check",
+            reason: "compares welds with the library's procedures and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.library.delete",
+            reason: "deletes the entry given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.library.export",
+            reason: "writes the library to the file given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.library.import",
+            reason: "takes the library from the file given",
+        })
+    },
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "weld.library.list", reason: "lists the library" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.like",
+            reason: "makes a weld with another weld's settings on the picks given; the app opens the Weld panel by itself for it",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.next",
+            reason: "steps to another weld and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.part.edit",
+            reason: "takes the part and what changes as parameters; the panel opens from the part in the Browser",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.previous",
+            reason: "steps to another weld and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.procedure.apply",
+            reason: "takes the procedure's number and the welds as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.procedure.check",
+            reason: "compares welds with the design's procedures and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.procedure.delete",
+            reason: "deletes the procedure given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.procedure.list",
+            reason: "lists the design's procedures",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.procedure.set",
+            reason: "takes the whole procedure as a parameter",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.rename",
+            reason: "takes the weld and its name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.renumber",
+            reason: "numbers every weld of the design and takes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "weld.review",
+            reason: "takes the welds and the mark as parameters",
+        })
+    },
+    || {
+        let (boundary, modes) = crate::dialogs_weld_library::definition()?;
+        Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "weld.library.set", boundary, modes, inventory: None })
+    },
+    || {
+        let (boundary, modes) = crate::weld_part_definition::library()?;
+        Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "weld.part.library", boundary, modes, inventory: None })
+    },
+    || {
+        let (boundary, modes) = crate::weld_part_definition::place()?;
+        Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "weld.part.place", boundary, modes, inventory: None })
+    },
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -274,7 +674,8 @@ pub fn hint(id: &str) -> String {
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
         "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
-        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        // Curvature and Polygon have a hint of their own.
+        _ if id.starts_with("sketch.constraint.") => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.constraint.generic").into()),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
@@ -467,6 +868,7 @@ pub fn on_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         crate::sketch_line_arc::rejoin(app, &mut tool);
         app.tool = Some(tool);
     }
+    crate::sketch_line_arc::follow_direction(app, proj, pos);
     // The alignment tool takes a line's middle as a point: with Shift held, from anywhere on the
     // line; with a point already picked, where the cursor is on the middle (#20442). With no
     // point picked the cursor takes the line, so a line picked on its own is still made
@@ -718,12 +1120,24 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     .map(|r| r.to_string())
             };
             let three_d = plane_pick_open(app, &tool);
+            // An axis is drawn over an origin plane behind it, and is what the click is on: for
+            // Parallel and Perpendicular that plane is never taken in its place, nor any plane
+            // behind the axis (#39709). Faces and other planes keep their order.
+            let direction = three_d && takes_axis_direction(tool.cmd);
+            let on_axis = direction && hits.iter().any(|h| matches!(h, Hit::Axis { .. }));
             let plane_pick = || {
                 if !three_d {
                     return None;
                 }
+                let mut behind_axis = false;
                 hits.iter().find_map(|h| match h {
                     Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
+                    Hit::Axis { name, feature } => {
+                        behind_axis = true;
+                        if direction && feature.is_none() { axis_direction(name) } else { None }
+                    }
+                    Hit::Plane { feature: None, .. } if on_axis => None,
+                    Hit::Plane { .. } if direction && behind_axis => None,
                     Hit::Plane { name, .. } => Some(name.clone()),
                     _ => None,
                 })
@@ -732,6 +1146,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h], tool.cmd)))
                 .or_else(|| if projects { foreign_pick(app, &hits, tool.cmd) } else { None })
+                // A plane seen edge-on, a line in the view, as the line where it cuts the sketch (#7705).
+                .or_else(|| plane_line_pick(app, &tool, proj, pos, &hits))
                 .or_else(plane_pick)
                 // An origin axis that is not the sketch's own x or y, for Symmetry (#24314): only
                 // where nothing else is picked. Seen from the top it lies under a body's edge over
@@ -834,6 +1250,11 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         }
                         _ => None,
                     })
+                })
+                // A plane seen edge-on waits in the same way (#7705).
+                .or_else(|| {
+                    let line = if tool.picks.len() < 2 { plane_line_pick(app, &tool, proj, pos, &hits) } else { None };
+                    line.map(|id| (id, false, false))
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
             // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
@@ -983,13 +1404,13 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         }
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
-            let angled = crate::sketch_dims::has_locked(&tool, "Angle");
+            let infer = app.preferences.sketch_infer_constraints && !crate::sketch_dims::has_locked(&tool, "Angle");
             let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
-            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
+            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": infer})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
                 if let Some(id) = curves.first() {
-                    if angled {
+                    if !infer {
                         crate::inference::clear();
                         tool.lined.clear();
                     } else {
@@ -1068,13 +1489,14 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         // type while retaining the draw's undo history, including at the history limit.
         let history = std::mem::take(&mut app.session.undo);
         crate::sketch_palette::apply_mode(app, t.cmd, &result);
+        crate::sketch_palette::apply_mirror(app, t.cmd, None, &result);
         app.session.undo = history;
         // A box typed `name = expression` defined the parameter `name` (#7567).
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();
         match defined.as_slice() {
             [] => {}
-            [name] => app.set_status(format!("Parameter {name} defined"), false),
-            names => app.set_status(format!("Parameters {} defined", names.join(", ")), false),
+            [name] => app.set_localized_status(tr!(app, "sketch.parameter_defined", name = name), false),
+            names => app.set_localized_status(tr!(app, "sketch.parameters_defined", names = &names.join(", ")), false),
         }
         Ok(result)
     }
@@ -1108,7 +1530,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             let d = (p1 - a).normalized().ok_or("the edge's end must differ from its middle")?;
             let corner = a + d * (p1 - a).len() + d.perp() * (p[2].0 - a).dot(d.perp());
             let anchor = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             json!({"anchor": anchor, "direction": [d.x, d.y], "corner": xy(&(corner, None))})
@@ -1119,7 +1541,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // body-vertex snap goes as itself, so the centre is held there. A second click
             // snapped to a point keeps the circle on that point (#3099).
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             let mut v = json!({"center": center, "radius": d(0, 1)});
@@ -1138,7 +1560,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // them with a Coincident the sketch shows (#7299); a midpoint, on-curve, crossing or
             // body-vertex snap goes as itself, so the centre is held there.
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             match crate::sketch_dims::locked_value(app, t, "Sweep") {
@@ -1165,7 +1587,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         // there (#4691, #15387); a snap to an existing point goes as its place, where `connect`
         // joins them.
         "sketch.point" => match &p[0].1 {
-            Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!({"point": id}),
+            Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!({"point": id}),
             _ => json!({"point": xy(&p[0])}),
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
@@ -1357,7 +1779,7 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
             // A construction axis (`feature`) is no origin axis, though it may be called `X`.
-            Axis { name, feature: None } => axis_pick(app, tool, name),
+            Axis { name, feature: None } => axis_pick(app, tool, name).or_else(|| axis_direction_pick(app, tool, name)),
             _ => None,
         }) else {
             return false;
@@ -1398,7 +1820,7 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
     true
 }
 
-pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
+pub(crate) fn projection_preselection(doc: &solidcraft_engine::doc::Document, selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
     use solidcraft_engine::Sel;
     // The projection command processes at most 1000 references; never consume a subset.
     if selection.is_empty() || selection.len() > 1000 {
@@ -1409,6 +1831,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
         .map(|item| {
             Some(match item {
                 Sel::Body { name } => json!({"body":name}),
+                Sel::Feature { id } if doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()) => json!({"feature":id}),
                 Sel::ExternalSketchCurve { sketch, id } => json!({"sketch":sketch,"curve":id}),
                 // A straight line of another sketch, picked into the dialog, names its sketch
                 // (#3726): the same reference the external pick stands for (#10291).
@@ -1456,6 +1879,65 @@ pub(crate) fn takes_axis_curve(command: &str) -> bool {
     matches!(command, "sketch.constraint.tangent" | "sketch.constraint.collinear")
 }
 
+/// Whether `tool` takes a plane seen edge-on for the line where it cuts the sketch (#7705): a
+/// dimension, and the constraints that hold something to a line whatever its length.
+pub(crate) fn takes_plane_line(tool: &Tool) -> bool {
+    tool.kind == Kind::Dimension
+        || takes_axis_curve(tool.cmd)
+        || matches!(
+            tool.cmd,
+            "sketch.constraint.coincident" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.symmetry"
+        )
+}
+
+/// The plane seen edge-on under the cursor as `tool`'s pick: its reference, which the command
+/// turns into the line where it cuts the sketch. A plane seen at any other angle is an area, not a
+/// line, and stays out of the way of a click on what lies over it. In a 3D sketch these tools take
+/// the plane itself ([`plane_pick_open`]), so none is given there.
+fn plane_line_pick(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2, hits: &[Hit]) -> Option<String> {
+    if !takes_plane_line(tool) {
+        return None;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    if st.sketch(app.session.active_sketch?)?.sketch.view.three_d {
+        return None;
+    }
+    let (_, ray) = proj.ray(pos);
+    hits.iter().find_map(|h| match h {
+        Hit::Plane { name, feature, .. }
+            if crate::dialogs::plane_of_pick(&app.session, name, *feature).is_some_and(|plane| crate::viewport::edge_on(plane.normal(), ray)) =>
+        {
+            crate::sketch_tools::model_ref(app, h).map(|r| r.to_string())
+        }
+        _ => None,
+    })
+}
+
+/// The constraints that hold a drawn 3D line to the direction of an origin axis.
+fn takes_axis_direction(command: &str) -> bool {
+    matches!(command, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+}
+
+/// Whether `tool` picks in 3D: the active sketch is a 3D one, or a 3D curve is picked already.
+fn picks_in_3d(app: &SolveApp, tool: &Tool) -> bool {
+    app.session.active_sketch.is_some_and(|sid| {
+        crate::open_meshing::session_world(&app.session)
+            .sketch(sid)
+            .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
+    })
+}
+
+/// An origin axis as the direction Parallel or Perpendicular holds a 3D line to (#39709), or None
+/// for every other tool and in a flat sketch.
+fn axis_direction_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
+    if takes_axis_direction(tool.cmd) && picks_in_3d(app, tool) { axis_direction(name) } else { None }
+}
+
+/// Origin axis `name` as the operand of a direction constraint.
+fn axis_direction(name: &str) -> Option<String> {
+    matches!(name, "X" | "Y" | "Z").then(|| json!({"axis": name}).to_string())
+}
+
 /// Origin axis `name` as a constraint operand: the sketch's own `x` / `y`, unless a curve or point
 /// of the sketch is called that; then the axis reference, which can't be mistaken for it.
 pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
@@ -1470,8 +1952,9 @@ fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
-/// clicking it in the view. False when there is no such tool.
-pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
+/// clicking it in the view. False when there is no such tool. A construction axis (`feature`) is
+/// no origin axis, though it may be called `X`: it gives no direction to hold a 3D line to.
+pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Option<u64>) -> bool {
     let Some(mut tool) = app.tool.take() else { return false };
     // A dimension measures the axis's projection against the other pick, as a click in the view does.
     if matches!(tool.kind, Kind::Dimension) && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
@@ -1492,7 +1975,9 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         return true;
     }
     let picked = match tool.kind {
-        Kind::Pick(n) => axis_pick(app, &tool, name).map(|id| (n, id)),
+        Kind::Pick(n) => {
+            axis_pick(app, &tool, name).or_else(|| if feature.is_none() { axis_direction_pick(app, &tool, name) } else { None }).map(|id| (n, id))
+        }
         _ => None,
     };
     let Some((n, id)) = picked else {
@@ -1735,7 +2220,7 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
                 })
             };
             let Some(params) = params else {
-                app.set_status("Symmetry: pick two points or two curves and the line between them", true);
+                app.set_status(tr!(app, "sketch.symmetry_pick"), true);
                 return false;
             };
             params
@@ -2004,10 +2489,16 @@ pub(crate) fn preview_curve(
             sk.add_arc(c1, c1 - n, c1 + n, [None; 3], None).ok()?;
             sk.add_line(c1 + n, c0 + n, None, None, None).ok()?;
             sk.add_arc(c0, c0 + n, c0 - n, [None; 3], None).ok()?;
-            // The construction line between the arc centres the slot's middle sits on (#7908).
-            let axis = sk.add_line(c0, c1, None, None, None).ok()?;
+            // Overall Slot spans its construction centre line between the outer ends (#35713);
+            // the other straight slots span between the arc centres (#7908).
+            let (ax0, ax1) = if t.cmd == "sketch.slot.overall" { (*a, *b) } else { (c0, c1) };
+            let axis = sk.add_line(ax0, ax1, None, None, None).ok()?;
             sk.curves.get_mut(axis)?.construction = true;
             sk.add_point((c0 + c1) * 0.5, None).ok()?;
+            if t.cmd == "sketch.slot.overall" {
+                sk.add_point(*a, None).ok()?;
+                sk.add_point(*b, None).ok()?;
+            }
         }
         ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", [a, b, c]) => {
             let (centre, start, end, radius, width) = if t.cmd == "sketch.slot.arc_center" {
@@ -2161,6 +2652,7 @@ pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
 
 /// Highlight an affected sketch curve with the viewport's normal selection style.
 pub(crate) fn highlight_curve(
+    app: &SolveApp,
     sk: &solidcraft_engine::sketch::Sketch,
     ci: usize,
     plane: &cad_values::Plane,
@@ -2169,7 +2661,7 @@ pub(crate) fn highlight_curve(
     budget: &mut solidcraft_engine::render::SamplingBudget,
 ) {
     let tk = solidcraft_theme::Tokens::view();
-    paint_curve(sk, ci, plane, painter, proj, Stroke::new(3.5, tk.sel_edge), budget);
+    paint_curve(sk, ci, plane, painter, proj, Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge), budget);
 }
 
 /// Highlight an affected sketch point or center with the viewport's normal selection style.
@@ -2237,7 +2729,8 @@ enum HeldPick {
     /// A place on screen: a point of the sketch, a line's middle, a body's vertex or its edge where
     /// it was picked, or another sketch's point.
     At(Pos2),
-    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`.
+    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`; or the line
+    /// where a plane (`{"plane":"XZ"}`) cuts the sketch.
     Axis { origin: cad_values::Vec3, dir: cad_values::Vec3 },
 }
 
@@ -2268,6 +2761,12 @@ fn held_pick(app: &SolveApp, t: &Tool, sk: &solidcraft_engine::sketch::Sketch, p
         // A body's edge, picked at its middle.
         Some(edge) => return external_pick_screen_pos(app, edge, proj).map(HeldPick::At),
         None => {}
+    }
+    if let Some(name) = v.get("plane").and_then(Value::as_str) {
+        // By its id or its name, as `Sel::pick_key` writes it.
+        let cut = crate::dialogs::plane_of_pick(&app.session, name, name.parse().ok())?;
+        let (origin, dir) = solidcraft_kernel::datum::planes_meet(plane, &cut).ok()?;
+        return Some(HeldPick::Axis { origin, dir });
     }
     let world = |dir| Some(HeldPick::Axis { origin: cad_values::Vec3::ZERO, dir });
     match v.get("axis").and_then(Value::as_str) {
@@ -2365,6 +2864,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = solidcraft_theme::Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     if let Some((hp, snap)) = &t.hover
         && let Some(sp) = to(*hp)
     {
@@ -2387,7 +2888,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     if matches!(t.kind, Kind::Pick(_) | Kind::Dimension) {
         let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-        let curve_stroke = Stroke::new(3.5, tk.sel_edge);
+        let curve_stroke = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.5), tk.sel_edge);
         for id in &t.picks {
             // A 3D wire and a point on one live in space, not on the sketch plane: drawn here
             // only, so the pick numbers (which do not place them) stay as they are.
@@ -2400,7 +2901,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                 continue;
             }
             match held_pick(app, t, &ss.sketch, &ss.plane, proj, id) {
-                Some(HeldPick::Curve(ci)) => highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
+                Some(HeldPick::Curve(ci)) => highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
                 Some(HeldPick::At(sp)) => highlight_point(painter, sp),
                 Some(HeldPick::Axis { origin, dir }) => {
                     let span = app.cam.half_height() * 2.0;
@@ -2433,7 +2934,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let h = crate::sketch_dims::shown(app, t, hover);
     if let Some(corners) = polygon_outline(t, h, crate::sketch_dims::locked_value(app, t, "Sides").unwrap_or(6.0)) {
         let outline: Vec<_> = corners.iter().map(|c| ss.plane.to_world(*c)).collect();
-        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         crate::scenario::publish_count("polygon_preview_edges", (corners.len() - 1) as f64);
         if t.cmd == "sketch.polygon.edge" {
             return;
@@ -2447,12 +2948,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         crate::sketch_dims::locked_value(app, t, "Rho"),
         crate::sketch_dims::locked_value(app, t, "Width"),
     ) {
-        paint_preview_curve(curve, &ss.plane, painter, proj, stroke, crate::sketch_palette::mode(app));
+        paint_preview_curve(curve, &ss.plane, painter, proj, drawn, crate::sketch_palette::mode(app));
         return;
     }
     let pts: Vec<Vec2> = t.pts.iter().map(|p| p.0).collect();
     let line = |a: Vec2, b: Vec2| {
-        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        paint_sketch_path(&[ss.plane.to_world(a), ss.plane.to_world(b)], crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
     };
     match (t.cmd, pts.as_slice()) {
         ("sketch.line", [.., last]) => {
@@ -2468,7 +2969,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         ("sketch.rectangle.rounded", [a]) => {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, drawn);
         }
         ("sketch.rectangle.three_point", [a, b]) if crate::sketch_dims::square_rectangle(t) => {
             if let Some(corners) = solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [h.x, h.y], true) {

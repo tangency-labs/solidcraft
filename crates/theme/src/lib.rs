@@ -650,6 +650,16 @@ pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
     (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
 }
 
+/// `surface` made solid and mixed half and half with `hue`, and the ink for text on it: black or
+/// white, whichever reads better. One of the two always reaches 4.5:1 on a solid fill, so the
+/// hue is as strong in every theme.
+pub fn tinted(surface: Color32, hue: Color32) -> (Color32, Color32) {
+    let [r, g, b, _] = surface.to_srgba_unmultiplied();
+    let fill = Color32::from_rgb(r, g, b).lerp_to_gamma(hue, 0.5);
+    let ink = if contrast_ratio(Color32::WHITE, fill) > contrast_ratio(Color32::BLACK, fill) { Color32::WHITE } else { Color32::BLACK };
+    (fill, ink)
+}
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();

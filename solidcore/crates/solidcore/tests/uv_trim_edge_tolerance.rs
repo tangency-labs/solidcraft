@@ -13,6 +13,7 @@
 use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
+use solidcore::curve::line::Line;
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
@@ -460,4 +461,71 @@ fn a_refused_refit_leaves_the_edges_other_trim_whole() {
             );
         }
     }
+}
+
+/// #39019: a 10 cube as a file gives it whose four top corners lie 5e-4 above the top's plane
+/// (the edges unbounded lines, no flat face with a trim). Each top edge's largest distance from
+/// that plane is 5e-4, so building its trim raises it to twice that, 1e-3, and the other edges
+/// stay at the body's tolerance. The distance is read from the edge's ends: no bisection runs.
+/// (Each such edge took one before, 8 to 20 ms.)
+#[test]
+fn trims_of_edges_off_a_flat_face_are_bounded_without_a_bisection() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let off = 5e-4;
+    for e in bp1::edges(&b, None).unwrap() {
+        let rec = b.edge_mut(e).unwrap();
+        let (lo, hi) = (rec.interval.min(), rec.interval.max());
+        let curve = rec.curve.as_ref().unwrap();
+        let [p, q] = [lo, hi].map(|t| curve.evaluate_point(&k, t).unwrap());
+        let v = (q - p) / (hi - lo);
+        rec.curve = Some(Curve::from(Line::infinite(p - v * lo, v, 3, false)));
+    }
+    let on_top = |b: &Brep, e: EdgeId| {
+        edge::vertices(b, e, None)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .all(|v| b.vertex(v).unwrap().point.z > 9.0)
+    };
+    let top = bp1::faces(&b, None)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            let s = face::surface(&b, f).unwrap().unwrap();
+            let d = s.natural_uv_domain_with_nurb(&k).unwrap();
+            (s.evaluate_point(&k, d.mid()).unwrap().z - 10.0).abs() <= 1e-9
+        })
+        .unwrap();
+    let down = Axis2Placement::new(
+        Point3::new(0.0, 0.0, -off),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let mut plane = b.face(top).unwrap().surface.clone().unwrap();
+    plane.transform(&k, &down, None).unwrap();
+    b.face_mut(top).unwrap().surface = Some(plane);
+    let own = b.tolerance();
+    for eu in edgeuses(&b, None).unwrap() {
+        edgeuse::p1::delete_uv_trim_curve(&mut b, eu).unwrap();
+    }
+    k.work_counters.reset();
+
+    create_missing_uv_trim_curves(&k, &mut b).unwrap();
+
+    let (_, without) = face_uses_by_trim(&b);
+    assert_eq!(without, Vec::<EdgeuseId>::new());
+    let mut lifted = 0;
+    for e in bp1::edges(&b, None).unwrap() {
+        let tol = edge::tolerance(&b, e).unwrap();
+        if on_top(&b, e) {
+            lifted += 1;
+            assert!((tol - 2.0 * off).abs() <= 1e-12, "{tol:e}");
+        } else {
+            assert!(tol <= own, "{tol:e}");
+        }
+    }
+    assert_eq!(lifted, 4);
+    assert_eq!(k.work_counters.trim_bisection_pieces(), 0);
+    assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
 }

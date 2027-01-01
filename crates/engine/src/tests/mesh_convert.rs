@@ -800,6 +800,78 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn checking_a_damaged_mesh_previews_fills_without_consuming_the_source() {
+    let mut s = damaged_box();
+    s.selection = vec![crate::Sel::Body { name: "Mesh".into() }];
+    let before = s.doc.to_json();
+    let recomputed = s.model.recomputed;
+    let r = run(&mut s, "mesh.check", json!({}));
+    assert_eq!(r["body"], "Mesh");
+    assert_eq!(r["closed"], false);
+    assert_eq!(r["triangles"], r["repair"]["triangles_before"]);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["open_edges"], 0);
+    assert_eq!(r["repair"]["crowded_edges"], 0);
+    assert!(r["repair"]["holes_filled"].as_u64().unwrap() >= 1);
+    assert!(r["repair"]["triangles_added"].as_u64().unwrap() >= 2);
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.recomputed, recomputed);
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+}
+
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn mesh_check_reports_a_closed_source_and_keeps_cancellation_distinct_from_damage() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    let p = json!({"body":"Mesh"});
+    let r = run(&mut s, "mesh.check", p.clone());
+    assert_eq!(r["closed"], true);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["holes_filled"], 0);
+    assert_eq!(r["repair"]["triangles_added"], 0);
+    for invalid in [json!({"body":"Missing"}), json!({"body":false})] {
+        assert!(s.execute("mesh.check", &invalid).is_err());
+    }
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("mesh.check", &p)).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The window's `mesh.check` takes the report of the copy that repaired the mesh beside it. A mesh
+/// that moved is another mesh. A refusal is taken once, as the repair can also be refused for want
+/// of memory: the check after it tries again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_mesh_checked_on_a_copy_is_not_repaired_again() {
+    let mut s = damaged_box();
+    let p = json!({"body": "Mesh"});
+    let repairs = |s: &Session| s.mesh_checks.lock().unwrap().repairs;
+    let beside = run(&mut s.scratch(), "mesh.check", p.clone());
+    assert_eq!(beside["repair"]["closed"], true);
+    assert!(s.has_mesh_check("Mesh"));
+    assert_eq!(run(&mut s, "mesh.check", p.clone()), beside);
+    assert_eq!(repairs(&s), 1, "the copy's repair alone");
+
+    run(&mut s, "solid.move", json!({"bodies": ["Mesh"], "translate": [5, 0, 0]}));
+    assert!(!s.has_mesh_check("Mesh"));
+    run(&mut s, "mesh.check", p.clone());
+    assert_eq!(repairs(&s), 2, "the mesh where it stands now");
+
+    let mut s = damaged_box();
+    let key = s.model.state().body("Mesh").unwrap().geometry_key().unwrap();
+    s.mesh_checks.lock().unwrap().keep(key, &Err("no memory".into()), true);
+    let refused = s.execute("mesh.check", &p).unwrap_err().to_string();
+    assert!(refused.contains("no memory"), "{refused}");
+    assert_eq!(repairs(&s), 0, "the copy's refusal, not another try");
+    assert_eq!(run(&mut s, "mesh.check", p)["repair"]["closed"], true);
+    assert_eq!(repairs(&s), 1);
+}
+
 /// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
 /// mesh cannot close it either, so the refusal does not send the user to that option: it is
 /// refused unchanged, and the repair on is refused too.
@@ -823,6 +895,13 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
         let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
         assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
     }
+    let before = s.doc.to_json();
+    let checked = run(&mut s, "mesh.check", json!({"body":"Sheet"}));
+    assert_eq!(checked["closed"], false);
+    assert_eq!(checked["repair"]["closed"], false);
+    assert_eq!(checked["repair"]["open_edges"], 4);
+    assert_eq!(checked["repair"]["holes_filled"], 0);
+    assert_eq!(s.doc.to_json(), before);
     assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 
@@ -893,6 +972,34 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     }
     run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
     assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
+/// Where finding out whether Repair mesh would close the mesh takes most of the repair's own work,
+/// the refusal names the option and promises nothing: a hundred long facets with an open edge each
+/// along the open edge of a strip of a thousand facets.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_whose_repair_is_long_work_says_repair_mesh_first_may_close_it() {
+    let mut s = cube_mesh(|positions, triangles| {
+        positions.clear();
+        triangles.clear();
+        let strip = 1_000_u32;
+        for i in 0..=strip {
+            positions.extend([0.1 * f64::from(i), 0., 0.]);
+        }
+        for i in 0..strip {
+            triangles.extend([i + 1, i, strip + 1 + i]);
+            positions.extend([0.1 * f64::from(i) + 0.05, 3., 0.]);
+        }
+        for i in 0..100_u32 {
+            let (first, by) = (2 * strip + 1 + 3 * i, f64::from(i));
+            let past = 0.005 * (by + 1.);
+            positions.extend([-past, 0., 0., 100. + past, 0., 0., 50., -10. - 0.01 * by, 5. + 0.02 * by]);
+            triangles.extend([first, first + 1, first + 2]);
+        }
+    });
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(refused.ends_with("; Repair mesh first (under Options) may close this mesh: turn it on and convert again"), "{refused}");
 }
 
 /// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
@@ -1275,6 +1382,23 @@ fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, 
     };
     let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
     (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
+}
+
+/// #28876: a plate with a boss lower than the tolerance was refused ("an edge is used by one face only"): the
+/// plate's top and the boss's end came on one plane. The solid has both, and the volume of the boss, round or square.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_boss_lower_than_the_tolerance() {
+    for (n, height) in [(64, 0.01), (64, 0.025), (64, 0.04), (4, 0.025), (4, 0.04)] {
+        let (low, high) = (ring(4, 14.0, 0.0), ring(4, 14.0, 3.0));
+        let (foot, end) = (ring(n, 4.0, 3.0), ring(n, 4.0, 3.0 + height));
+        let facets = [flat(&low, &[], false), side(&low, &high, false), flat(&high, &foot, true), side(&foot, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, volume) = reconstructed(&facets.concat(), &format!("boss {n} {height}"));
+        let (made, base) = if n == 4 { ((11, 0, 11), 32.0) } else { ((7, 1, 8), std::f64::consts::PI * 16.0) };
+        assert_eq!((planes, cylinders, faces), made, "boss {n} {height}");
+        let want = 2.0 * 14.0 * 14.0 * 3.0 + base * height;
+        assert!((volume - want).abs() < 1e-3, "boss {n} {height}: {volume}, not {want}");
+    }
 }
 
 /// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
@@ -2366,6 +2490,31 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #36432: opening or inserting an elevation map (.tif) says that a mesh of the terrain can be
+/// inserted instead, not to export STEP from the program that made it.
+#[test]
+fn a_tiff_points_at_a_mesh_of_the_terrain() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-tiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hill.tif", "hill.TIFF"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"II*\0\x08\0\0\0\0\0").unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let error = Session::default().execute(command, &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("GeoTIFF") && error.contains("Insert Mesh"), "{command}: {error}");
+            assert!(!error.contains("export STEP"), "{command}: {error}");
+        }
+    }
+    let error = Session::default().execute("doc.open", &json!({"path": dir.join("gone.tif").to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("file not found"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": dir.join("hill.tif").to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && !refused.contains("GeoTIFF"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
 /// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
 #[test]
@@ -2408,6 +2557,28 @@ fn open_points_a_material_library_at_its_obj() {
     });
     assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
     assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Opening a drawing template (a double-click in Finder opens `.scdwgt` with SolidCraft) says it
+/// is a template and how to use it, not to export STEP or to rename it to a drawing.
+#[test]
+fn open_names_a_drawing_template_and_says_how_to_use_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = dir.join("company.SCDWGT");
+    let mut maker = Session::default();
+    maker.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+    maker.execute("drawing.create", &json!({})).unwrap();
+    let written = maker.execute("drawing.template.save", &json!({"path": template.to_string_lossy()})).unwrap();
+    let error = Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string();
+    assert!(error.contains("drawing template, not a design") && error.contains("Apply Drawing Template"), "{error}");
+    assert!(!error.contains("export STEP") && !error.contains("importer plugin") && !error.contains(".scdwg name"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("--allow-path") && !refused.contains("drawing template"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3672,4 +3843,63 @@ fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
     assert_eq!((planes, cylinders), (7, 1), "shaft on a plate");
     let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
     assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
+}
+
+/// #41169: a shaft's straight foot in one row of facets below a ball whose centre sits about half-way
+/// up the foot has both end circles on the ball within 0.05 mm, while the middles of the foot's sides
+/// lie 0.15–0.38 mm inside it. Reconstruct keeps the foot as a cylinder and the ball as a sphere,
+/// matching the closed-form volume `π r² h + π (R² (z₂ - z₁) - (z₂³ - z₁³) / 3)`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
+    let foot_rings = |r_foot: f64, h_foot: f64, r_ball: f64, z_c: f64, top_deg: f64, rows: u32| -> (Vec<(f64, f64)>, f64) {
+        let low_rad = ((h_foot - z_c) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_c + r_ball * s, r_ball * c));
+        }
+        let z1 = h_foot - z_c;
+        let z2 = r_ball * high_rad.det_sin();
+        let exact = PI * r_foot * r_foot * h_foot + PI * (r_ball * r_ball * (z2 - z1) - (z2 * z2 * z2 - z1 * z1 * z1) / 3.0);
+        (rings, exact)
+    };
+
+    // #41169 main repro: cyl 12558.51 + zone 17318.90 = 29877.41 mm³ (was 30093.94), both ways up
+    // and with either flat-end triangulation.
+    let (rings, exact) = foot_rings(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    assert!((exact - 29_877.41).abs() < 0.02, "issue_41169 closed-form {exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, also_round) in converted_part(&rings, 96, Some("0.05 mm"), from_a_corner) {
+            assert!(!also_round, "issue_41169 (corner={from_a_corner}): unexpected also_round");
+            assert_eq!(
+                (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+                (Some(&1), Some(&1), Some(&2), 4),
+                "issue_41169 (corner={from_a_corner}): {faces:?}"
+            );
+            assert!((got - exact).abs() < 0.1, "issue_41169 (corner={from_a_corner}): got {got} vs exact {exact}");
+        }
+    }
+
+    // #41169 comment cases (ball centre exactly half-way up the foot): exact 65219.15 mm³ (was
+    // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
+    // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
+    // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
+    // orientations directly).
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
+        [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
+    {
+        let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
+        assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
+        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
+        assert!(!also_round, "{name}: unexpected also_round");
+        assert_eq!(
+            (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+            (Some(&1), Some(&1), Some(&2), 4),
+            "{name}: {faces:?}"
+        );
+        assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
+    }
 }

@@ -5,15 +5,21 @@
 //! name properties) and colours (314). Geometry is the record's, exact, in the same STEP form
 //! the STEP export writes ([`solidcore_step::write::topology`]); IGES loops run
 //! counter-clockwise about their surface's normal.
+//!
+//! The curves of a sketch ([`CurveSet`]) are lines (110), arcs (100, each in the plane of its
+//! transformation, 124), ellipses (104) and rational B-splines (126), each with its name, and one
+//! group (402 form 7) of them with the set's name. Their ends are
+//! [`solidcore_step::write::curves::bounded`]'s, as in the STEP export.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_step::geom::{Curve, Placement, Surface};
+use solidcore_step::write::curves::bounded;
 use solidcore_step::write::topology;
 
-use crate::{ExportBody, KernelError, Result, StepHeader};
+use crate::{CurveSet, ExportBody, KernelError, Result, StepHeader};
 
 type V3 = [f64; 3];
 
@@ -52,6 +58,19 @@ fn holl(s: &str) -> String {
     format!("{}H{clean}", clean.len())
 }
 
+/// An entity's status (IGES 5.3 §2.2.4.4.9), two digits each: blank, subordinate switch, entity
+/// use, hierarchy. This one stands on its own.
+const INDEPENDENT: &str = "00000000";
+/// The entity is part of the one that points to it.
+const PART: &str = "00010000";
+/// The entity belongs to a group, and stands without it too.
+const MEMBER: &str = "00020000";
+/// A colour definition (314): an independent entity with use flag 02, "definition" (§4.76).
+const DEFINITION: &str = "00000200";
+
+/// The resolution the file states (global parameter 19), in mm: the exports' own.
+const RESOLUTION: f64 = 1e-6;
+
 struct Ent {
     typ: i64,
     form: i64,
@@ -59,7 +78,7 @@ struct Ent {
     xform: i64,
     color: i64,
     label: String,
-    dependent: bool,
+    status: &'static str,
 }
 
 #[derive(Default)]
@@ -72,7 +91,7 @@ struct W {
 
 impl W {
     fn add(&mut self, typ: i64, form: i64, params: Vec<String>) -> i64 {
-        self.ents.push(Ent { typ, form, params, xform: 0, color: 0, label: String::new(), dependent: true });
+        self.ents.push(Ent { typ, form, params, xform: 0, color: 0, label: String::new(), status: PART });
         2 * self.ents.len() as i64 - 1
     }
     fn get_mut(&mut self, de: i64) -> Option<&mut Ent> {
@@ -80,8 +99,12 @@ impl W {
     }
     /// Coordinates of a model point, noted for the maximum coordinate.
     fn coords(&mut self, p: V3) -> [String; 3] {
-        self.max_coord = p.iter().fold(self.max_coord, |m, x| if x.is_finite() { m.max(x.abs()) } else { m });
+        self.note(p);
         p.map(real)
+    }
+    /// Take a model point into the maximum coordinate.
+    fn note(&mut self, p: V3) {
+        self.max_coord = p.iter().fold(self.max_coord, |m, x| if x.is_finite() { m.max(x.abs()) } else { m });
     }
     fn point(&mut self, p: V3) -> i64 {
         let c = self.coords(p);
@@ -105,7 +128,7 @@ impl W {
         // the field is omitted (a Hollerith count is at least one, so `0H` is not an empty name).
         let d = self.add(314, 0, vec![real(c[0] as f64 * 100.0), real(c[1] as f64 * 100.0), real(c[2] as f64 * 100.0)]);
         if let Some(e) = self.get_mut(d) {
-            e.dependent = false;
+            e.status = DEFINITION;
         }
         self.colors.insert(key, d);
         d
@@ -384,6 +407,11 @@ fn shell(w: &mut W, b: &Brep, si: u32, paint: &HashMap<usize, [f32; 3]>) -> Resu
     Ok(sp)
 }
 
+/// The directory entry's label of an entity called `name`: up to eight letters and digits.
+fn label(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).take(8).collect()
+}
+
 /// An independent, named, coloured entity: its name as a name property (406 form 15).
 fn top_level(w: &mut W, typ: i64, form: i64, mut params: Vec<String>, name: &str, color: Option<[f32; 3]>) -> i64 {
     let np = w.add(406, 15, vec!["1".into(), holl(name)]);
@@ -391,8 +419,8 @@ fn top_level(w: &mut W, typ: i64, form: i64, mut params: Vec<String>, name: &str
     let d = w.add(typ, form, params);
     let c = color.map(|c| w.color(c));
     if let Some(ent) = w.get_mut(d) {
-        ent.dependent = false;
-        ent.label = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+        ent.status = INDEPENDENT;
+        ent.label = label(name);
         if let Some(c) = c {
             ent.color = -c;
         }
@@ -400,8 +428,46 @@ fn top_level(w: &mut W, typ: i64, form: i64, mut params: Vec<String>, name: &str
     d
 }
 
+/// Give the entity `de` its name, as a name property (406 form 15), and its status.
+fn name_entity(w: &mut W, de: i64, name: &str, status: &'static str) {
+    let property = w.add(406, 15, vec!["1".into(), holl(name)]);
+    if let Some(ent) = w.get_mut(de) {
+        ent.params.extend(["0".into(), "1".into(), property.to_string()]);
+        ent.status = status;
+        ent.label = label(name);
+    }
+}
+
+/// The curves of `set` and the group (402 form 7, unordered and without back pointers) that holds
+/// them; nothing for a set without curves.
+fn curve_set(w: &mut W, set: &CurveSet) -> Result<()> {
+    let mut members = Vec::with_capacity(set.curves.len());
+    for c in &set.curves {
+        let bad = |e: String| failed(format!("{}: curve {}: {e}", set.name, c.name));
+        let b = bounded(&c.curve, c.interval, RESOLUTION).map_err(bad)?;
+        // An arc's own coordinates are in its plane, so its ends in the model are noted here.
+        w.note(b.start);
+        w.note(b.end);
+        let de = curve(w, &b.basis, b.range, b.start, b.end, b.closed)?;
+        name_entity(w, de, &c.name, MEMBER);
+        members.push(de.to_string());
+    }
+    if !members.is_empty() {
+        members.insert(0, members.len().to_string());
+        let group = w.add(402, 7, members);
+        name_entity(w, group, &set.name, INDEPENDENT);
+    }
+    Ok(())
+}
+
 /// IGES text (5.3, millimetres) for bodies.
 pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<String> {
+    iges_export_bodies_with_curves(bodies, &[], header)
+}
+
+/// [`iges_export_bodies`] with the curves of sketches beside the bodies, placed as they are: one
+/// named group for each set. There may be curves and no body.
+pub fn iges_export_bodies_with_curves(bodies: &[ExportBody], curves: &[CurveSet], header: &StepHeader) -> Result<String> {
     let mut w = W { max_coord: 1.0, ..W::default() };
     for eb in bodies {
         eb.body.require_brep("IGES export")?;
@@ -427,6 +493,9 @@ pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<
             let params = shell(&mut w, b, si, &paint)?;
             top_level(&mut w, 514, 1, params, &eb.name, eb.color);
         }
+    }
+    for set in curves {
+        curve_set(&mut w, set)?;
     }
     if w.ents.is_empty() {
         return Err(KernelError::Invalid("nothing to export".into()));
@@ -466,7 +535,7 @@ fn layout(w: &W, header: &StepHeader, max_coord: f64) -> String {
         "1".into(),
         real(1.0),
         holl(&stamp),
-        real(1e-6),
+        real(RESOLUTION),
         real(max_coord),
         holl(&header.author),
         holl(&header.organization),
@@ -494,13 +563,7 @@ fn layout(w: &W, header: &StepHeader, max_coord: f64) -> String {
     }
     let f8 = |x: i64| format!("{x:>8}");
     for (k, e) in w.ents.iter().enumerate() {
-        // Status (IGES 5.3 §2.2.4.4.9): blank, subordinate switch, entity use, hierarchy. A colour
-        // definition (314) is an independent entity with use flag 02, "definition" (§4.76).
-        let status = match (e.typ, e.dependent) {
-            (314, _) => "00000200",
-            (_, true) => "00010000",
-            (_, false) => "00000000",
-        };
+        let status = e.status;
         let a = format!("{}{}{}{}{}{}{}{}{status}", f8(e.typ), f8(pstart[k] as i64), f8(0), f8(0), f8(0), f8(0), f8(e.xform), f8(0));
         let b = format!("{}{}{}{}{}{}{}{:>8}{}", f8(e.typ), f8(0), f8(e.color), f8(pdata[k].len() as i64), f8(e.form), f8(0), f8(0), e.label, f8(0));
         line(&mut out, &a, 'D', 2 * k + 1);
