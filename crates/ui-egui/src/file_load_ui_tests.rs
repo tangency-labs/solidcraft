@@ -702,13 +702,17 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     h.app.home.open = false;
     let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     let local = h.app.session.doc.point_clouds[0].source.clone();
-    let until_idle = |h: &mut crate::scenario::Harness| {
+    // On Windows the look for network locations can finish in a later frame.
+    let wait_until = |h: &mut crate::scenario::Harness, done: fn(&crate::scenario::Harness) -> bool, what: &str| {
         let began = std::time::Instant::now();
-        while !h.app.file_load.idle() {
-            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the reload went on");
+        while !done(h) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "{what} went on");
             h.frames(1);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    };
+    let until_idle = |h: &mut crate::scenario::Harness| {
+        wait_until(h, |h| h.app.file_load.idle(), "the reload");
         h.frames(3);
     };
 
@@ -716,6 +720,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     h.app.session.doc_mut().point_clouds[0].source = crafted.into();
     let design = h.app.session.doc.clone();
     reload_cloud(&mut h.app, id, crafted);
+    wait_until(&mut h, |h| h.app.network_prompt.is_some(), "the look for servers");
     assert_eq!(
         h.app.network_prompt,
         Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid, scope: None })
@@ -728,6 +733,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
 
     // Allow once holds for that reload alone, and the preferences keep nothing.
     reload_cloud(&mut h.app, id, crafted);
+    wait_until(&mut h, |h| h.app.network_prompt.is_some(), "the look for servers");
     answer(&mut h.app, Answer::Once);
     assert!(!h.app.file_load.idle(), "the file operation runs");
     until_idle(&mut h);
@@ -739,6 +745,11 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     h.app.session.doc_mut().point_clouds[0].source = local.clone();
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
     reload_cloud(&mut h.app, id, &local);
+    wait_until(
+        &mut h,
+        |h| h.app.network_prompt.is_some() || !h.app.file_load.idle() || h.app.session.doc.point_clouds[0].len() == 3,
+        "the look for a local file",
+    );
     assert!(h.app.network_prompt.is_none());
     until_idle(&mut h);
     assert_eq!(h.app.session.doc.point_clouds[0].len(), 3);
