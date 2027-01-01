@@ -1,0 +1,1 @@
+sketch: nearly touching outlines are cut where their curves cross, and a region of overlapping letters is no longer taken for a counter and left out (#31446)

@@ -149,6 +149,53 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
 }
 
+/// An outline drawn twice a few micrometres apart, extruded with every region picked and saved by
+/// 0.70.0: the regions its curves bound no longer have the saved pick, and the feature finds it by
+/// their chords (#31446). The Extrude window shows the regions it covers, OK with nothing changed
+/// keeps the pick and the body, and another height is that height of the same regions.
+#[test]
+fn ok_in_the_extrude_window_keeps_a_pick_of_an_outline_drawn_twice() {
+    use solidcraft_engine::doc::FeatureKind;
+    // As in `every_region_of_an_outline_drawn_twice_saved_by_0_70_0_opens_with_its_body`.
+    let saved_volume = 772.358_355_717_f64;
+    let mut h = Harness::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/outline-drawn-twice-every-region-0.70.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.frames(3);
+    let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let pick = |h: &Harness| match &h.app.session.doc.find_feature("Extrude1").unwrap().kind {
+        FeatureKind::Extrude { sketch, profiles, .. } => (sketch.0, profiles.clone()),
+        other => panic!("{other:?}"),
+    };
+    let (sketch, saved) = pick(&h);
+    let feature = h.app.session.doc.find_feature("Extrude1").unwrap().id;
+    for (height, times) in [(None, 1.0), (Some("6 mm"), 2.0)] {
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the Extrude window");
+        let picked: Vec<usize> = d.inputs[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                Sel::Profile { sketch: of, index } if *of == sketch => *index,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        if let (Some(height), Kind::Extrude { distance, .. }) = (height, &mut d.kind) {
+            *distance = height.into();
+        }
+        // The regions shown cover what the feature builds, 3 mm high as saved.
+        let state = h.app.session.world_state().unwrap();
+        let area: f64 = picked.iter().map(|i| state.sketch(sketch).unwrap().profiles[*i].region.area()).sum();
+        assert!((3.0 * area - saved_volume).abs() < 1e-3, "{picked:?} cover {area} mm²");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "{height:?}: closed");
+        assert!((volume(&mut h) - times * saved_volume).abs() < 1e-6, "{height:?}: {}", volume(&mut h));
+        assert_eq!(pick(&h), (sketch, saved.clone()), "{height:?}");
+    }
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {

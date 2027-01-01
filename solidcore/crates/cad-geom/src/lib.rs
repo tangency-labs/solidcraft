@@ -64,6 +64,7 @@ pub mod correlation;
 pub mod cover;
 pub mod crowned_face;
 pub mod csg;
+pub mod curve_crossings;
 pub mod curve_joins;
 pub mod curved;
 pub mod cylinder;

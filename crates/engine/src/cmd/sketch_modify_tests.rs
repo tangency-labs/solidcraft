@@ -15306,6 +15306,188 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
 
+/// Two strokes drawn as closed outlines that overlap, their lower sides a few micrometres apart
+/// there and crossing two or three times, as joined letters of a cursive word lie on their
+/// baseline (#31446). Picked as "all" or one by one they extrude into the one solid the outlines
+/// show. The first was refused ("SMLib failed"), the second came out as two bodies of 2.94 mm³ in
+/// all with no warning, the fourth as three of 6.54 mm³, the others a little out.
+#[test]
+fn near_parallel_outlines_extrude_as_drawn() {
+    // The control heights of the lower sides, and three times the outlines' joint area: the area
+    // under y = 0.6 over 0..2.4 and under y = 0.61 over 2..4, less the overlap. Each lower side is
+    // a quadratic in x, so the overlap is integrated in closed form between the crossings
+    // (`near_parallel_outlines_are_cut_where_the_curves_cross` in crates/sketch works it out).
+    for (h, volume) in [
+        ([-0.0018, 0.0009, -0.0001, 0.0018, -0.0004, 0.0017], 7.260291563),
+        ([0.0009, -0.0002, 0.0002, -0.0006, 0.0008, 0.0008], 7.255951110),
+        ([-0.0013, 0.0039, 0.0032, -0.0009, 0.0032, -0.0017], 7.253701429),
+        // Two crossings 0.0013 apart, then 0.0024: pieces as short as the issue's.
+        ([-0.0001, -0.0001, -0.0001, 0.0002, -0.0001, 0.0005], 7.259737289),
+        ([-0.0002, -0.0002, -0.0004, 0.0002, -0.0002, 0.0004], 7.260529345),
+        // Samples of both sides between two crossings, within the node tolerance of each other:
+        // the overlap was lost.
+        ([0.00075445, -0.0007851, -0.000922, -0.00039665, -0.00090138, -0.00030035], 7.262021126),
+        ([-0.00016583, -0.00057577, 0.00013376, -0.00093639, -0.0001491, -0.0001815], 7.262283859),
+        // A side starting or ending just off the other: a sliver was left open.
+        ([0.00003958, -0.00002082, 0.00000242, 0.00007882, -0.00006187, -0.00006636], 7.260179337),
+        ([0.0000477, -0.0000316, -0.00004911, 0.00007736, -0.00001194, 0.00006272], 7.259869493),
+    ] {
+        for each in [false, true] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [1.2, h[0]], "end": [2.4, h[1]]}));
+            run(&mut s, "sketch.line", json!({"points": [[2.4, h[1]], [2.4, 0.6], [0, 0.6], [0, 0]]}));
+            run(&mut s, "sketch.conic", json!({"start": [2, h[2]], "apex": [2.1, h[3]], "end": [2.2, h[4]]}));
+            run(&mut s, "sketch.conic", json!({"start": [2.2, h[4]], "apex": [3.1, h[5]], "end": [4, 0]}));
+            run(&mut s, "sketch.line", json!({"points": [[4, 0], [4, 0.61], [2, 0.61], [2, h[2]]]}));
+            let count = solidcraft_sketch::find_profiles(&sketch(&s)).len();
+            run(&mut s, "sketch.finish", json!({}));
+            let profiles = if each { json!((0..count).collect::<Vec<_>>()) } else { json!("all") };
+            run(&mut s, "solid.extrude", json!({"profiles": profiles, "distance": 3, "operation": "new"}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{h:?}, each {each}");
+            let body = &state.bodies[0].body;
+            assert!(body.is_manifold_solid().unwrap(), "{h:?}, each {each}");
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - volume).abs() < 1e-6, "{h:?}, each {each}: {got}, not {volume}");
+        }
+    }
+}
+
+/// An ellipse as wide and as tall as a rectangle touches its four sides. With its axis a hair off
+/// square, or a hair too wide, its curves meet each side twice within the node tolerance, and no
+/// longer crossing there it must stay the five profiles the drawing has: the ellipse and four
+/// corners (#31446).
+#[test]
+fn an_ellipse_touching_a_rectangle_keeps_its_five_profiles() {
+    // The ellipse and the corners fill the rectangle: 110 x 130 x 1. What bulges past a side is
+    // under 1e-4 mm².
+    for (major, minor) in [([0.0003, 65.0], 55.0), ([0.0, 65.0], 55.000001)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-55, -65], "p1": [55, 65]}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": major, "minor_radius": minor}));
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch(&s)).len(), 5, "{major:?} {minor}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 1, "operation": "new"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{major:?} {minor}");
+        let got = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((got - 14300.0).abs() < 1e-3, "{major:?} {minor}: {got}");
+    }
+}
+
+/// Two closed splines that cross at four points, their regions picked by number and extruded:
+/// 0.69.0 saved `two-splines-picked-by-number-0.69.0.sc` from the commands below. A saved pick
+/// lists a free-form curve once for each chord along its region, so curves that cross plainly
+/// must keep the chords they had, or the pick is lost (#31446).
+#[test]
+fn a_pick_of_crossing_splines_saved_by_0_69_0_opens_as_saved() {
+    // The union of the two splines' areas by Green's theorem on their cubic pieces (periodic
+    // chord-length interpolation, Gauss quadrature, exact for cubics), each cut where it crosses
+    // the other: 326.683506763 mm², times 3.
+    let volume = 980.050520288;
+    let first = json!([[13.1536, -2.8236], [1.9156, 7.7018], [-9.2238, -2.8236], [1.9156, -10.1079], [13.1536, -2.8236]]);
+    let second = json!([
+        [11.8201, -1.3388],
+        [12.0211, 6.9435],
+        [2.9678, 6.2237],
+        [-0.1602, 1.6075],
+        [-5.3738, -6.7357],
+        [3.4518, -7.3419],
+        [10.9734, -7.1379],
+        [11.8201, -1.3388]
+    ]);
+    let mut fresh = new_sketch();
+    for points in [first, second] {
+        run(&mut fresh, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+    }
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "solid.extrude", json!({"profiles": [0, 1, 2, 3, 4], "distance": 3, "operation": "new"}));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-splines-picked-by-number-0.69.0.sc");
+    // As a window opens it, so the rebuild compares what it makes with what was saved.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    // The same pick, with each curve as many times as then.
+    let loops = |s: &Session| serde_json::from_str::<Value>(&s.doc.to_json()).unwrap()["features"][1]["profiles"]["loops"].clone();
+    assert_eq!(loops(&opened).as_array().map(Vec::len), Some(5));
+    assert_eq!(loops(&fresh), loops(&opened));
+    for s in [&opened, &fresh] {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+    }
+}
+
+/// A closed spline drawn twice 0.003 to 0.02 mm apart, extruded with every region picked by number:
+/// 0.70.0 saved `outline-drawn-twice-every-region-0.70.0.sc` so. Its pick lists a curve once for
+/// each chord along a region, and the regions the curves themselves bound have other counts, so the
+/// body was gone when the design opened (#31446).
+#[test]
+fn every_region_of_an_outline_drawn_twice_saved_by_0_70_0_opens_with_its_body() {
+    // Three times the area inside either drawing: both splines from the cubic pieces of the periodic
+    // chord-length interpolation, and half the square of the farther one's distance from the origin
+    // summed over 80,000 directions. The saved regions are cut where chords cross, 0.0003 mm³ short.
+    let (true_volume, volume) = (772.358_679_6_f64, 772.358_355_717_f64);
+    assert!((true_volume - volume).abs() < 1e-3);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/outline-drawn-twice-every-region-0.70.0.sc");
+    // As a window opens it, so the rebuild compares what it makes with what was saved.
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    let holds = |s: &Session, volume: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+    };
+    holds(&s, volume);
+    // The body is built again from the pick, not only kept as saved.
+    run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "6"}}));
+    holds(&s, 2.0 * volume);
+}
+
+/// The letters "vS" overlapping: their outlines are lines and parabolas, and extruded with
+/// nothing picked they are one body of the outlines' joint area times 3. Whether a region was a
+/// letter's counter was asked at a point on a side it shares with its neighbours, so round-off
+/// took the overlap of the letters, or a piece next to it, for a counter and left it out. 0.69.0
+/// saved `text-overlapping-letters-0.69.0.sc` so, without a piece of 0.003 mm².
+#[test]
+fn overlapping_letters_keep_the_regions_they_share() {
+    // By Green's theorem on the outlines (Gauss quadrature, exact for lines and parabolas), each
+    // cut where it crosses the other: v 1.693941059 mm², plus S 2.893132572 mm², less their
+    // overlap 0.158566308 mm², is 4.428507323 mm²; times 3.
+    let volume = 13.285521968;
+    let saved_volume = 13.275973182282232;
+    let measured = |s: &Session| {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        solidcraft_kernel::measure(&bodies[0].body).unwrap().volume
+    };
+    let mut fresh = new_sketch();
+    run(&mut fresh, "sketch.text", json!({"text": "vS", "at": [0, 0], "height": 3, "letter_spacing": -0.8}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+    let got = measured(&fresh);
+    assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/text-overlapping-letters-0.69.0.sc");
+    // As a window opens it: the saved bodies at once, rebuilt beside it.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((measured(&opened) - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((measured(&opened) - saved_volume).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let got = measured(&opened);
+    assert!((got - volume).abs() < 1e-6, "rebuilt: {got}, not {volume}");
+}
+
 /// An outline of more than 500 curves is offset when all of them are picked, as it is from one
 /// of them with `chain`; 501 curves apart from each other are refused, and nothing changes.
 #[test]

@@ -464,7 +464,40 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
     {
         return Vec::new();
     }
-    profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
+    match profile_selection_indices_lenient(ss, selection) {
+        Ok((_, notes)) => notes,
+        Err(_) => picked_by_chords(ss, selection).map(|(_, notes)| notes).unwrap_or_default(),
+    }
+}
+
+/// The profiles a saved pick names among the regions the curves' chords alone bound, and the notes
+/// of [`profile_selection_indices_lenient`] there: for a pick that names none of `ss.profiles`. An
+/// outline drawn twice a few micrometres apart, saved with every region picked, was found by its
+/// chords, and is no longer when the regions come from the curves themselves (#31446). `None` where
+/// the chords bound the same regions, or the pick is not found there either.
+pub(crate) fn picked_by_chords(ss: &SolvedSketch, selection: &ProfileSel) -> Option<(Vec<solidcraft_sketch::Profile>, Vec<String>)> {
+    let profiles = solidcraft_sketch::find_profiles_by_chords(&ss.sketch)?;
+    let then = SolvedSketch { profiles, ..ss.clone() };
+    let (indices, notes) = profile_selection_indices_lenient(&then, selection).ok()?;
+    let picked = indices.iter().map(|&i| then.profiles.get(i).cloned()).collect::<Option<Vec<_>>>()?;
+    (!picked.is_empty()).then_some((picked, notes))
+}
+
+/// The profiles of `ss`, in order, that show what a feature builds from a saved pick which names
+/// none of them and is found by the curves' chords instead (#31446): those with their inside in a
+/// region the pick names there. `None` for a pick that still names a profile of `ss`, or one the
+/// chords don't find either.
+pub fn profiles_picked_by_chords(ss: &SolvedSketch, selection: &ProfileSel) -> Option<Vec<usize>> {
+    if !matches!(
+        selection,
+        ProfileSel::Curves { .. } | ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }
+    ) || profile_selection_indices_lenient(ss, selection).is_ok()
+    {
+        return None;
+    }
+    let (picked, _) = picked_by_chords(ss, selection)?;
+    let inside = profiles_inside(ss, &picked);
+    (!inside.is_empty()).then_some(inside)
 }
 
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
@@ -1191,9 +1224,15 @@ fn selection_indices_in(
                     }
                     // An outline drawn twice, a hair apart (#38512): its area is bounded by the first
                     // drawing now, where the saved loop changed between the two at each crossing.
-                    // Only while a feature is evaluated: a command's pick stays exact.
+                    // Only while a feature is evaluated: a command's pick stays exact. A free curve is
+                    // saved once for all its pieces, so a loop of exactly these curves is the one
+                    // picked, also a strip between two outlines a few micrometres apart (#31446).
+                    let bounds = |profile: &solidcraft_sketch::Profile| {
+                        same_ids(curves, &profile.outer_curves)
+                            || (!repeated && same_ids(curves, &solidcraft_sketch::distinct_curves(&profile.outer_curves)))
+                    };
                     if notes.is_some()
-                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                        && !ss.profiles.iter().any(bounds)
                         && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
                     {
                         let mut add = |index: usize| {

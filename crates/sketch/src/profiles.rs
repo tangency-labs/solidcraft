@@ -11,6 +11,7 @@
 //! rectangle with a hole, and the disc.
 
 use crate::drawn_twice::{Drawings, LeaveOut};
+use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined, runs_within, touches_line};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -320,7 +321,7 @@ fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
 /// the curve it belongs to still bounds the regions beside it (#20503). A line and an arc that
 /// touch along a piece are one only between the nodes `joins` allows ([`settled_overlaps`]), and
-/// pieces of two free-form curves where `one_course` says so.
+/// pieces of a free-form curve and another curve where `one_course` says so.
 fn without_overlaps(
     edges: &[Edge],
     tol: f64,
@@ -330,9 +331,10 @@ fn without_overlaps(
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
     // line and an arc do only where they touch ([`touches_along`]), and a sampled piece of a
-    // free-form curve never does: a chord and its curve bound a region, however thin.
+    // free-form curve only where `one_course` says so: a chord and its curve bound a region,
+    // however thin.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
-        (Seg2::Line { .. }, Seg2::Line { .. }) if a.tag.is_some() && b.tag.is_some() && a.curve != b.curve => one_course(a, b),
+        (Seg2::Line { .. }, Seg2::Line { .. }) if (a.tag.is_some() || b.tag.is_some()) && a.curve != b.curve => one_course(a, b),
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
@@ -526,7 +528,7 @@ fn half_edge(edges: &[Edge], h: usize) -> Option<(Seg2, usize, usize)> {
 /// sides a hair from a corner leaves a sliver of 5e-11 mm squared that is 3e-6 mm wide (#20992).
 /// Only a loop thinner than that (round-off) is no region.
 fn bounds_a_region(area: f64, perimeter: f64) -> bool {
-    area > 1e-9 || (area > 0.0 && 2.0 * area / perimeter.max(1e-12) > MERGE_TOL)
+    cad_geom::profile::resolvable_region(area, perimeter, MERGE_TOL)
 }
 
 /// The closed walks along the `alive` edges, as half-edges from the one each starts at: at each
@@ -785,6 +787,7 @@ fn restore_exact(
     walk: &Walk,
     (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     straight_conics: &std::collections::HashMap<usize, Seg2>,
+    crossed: &ExactCrossings,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
     let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
@@ -857,10 +860,20 @@ fn restore_exact(
             }
             _ => false,
         };
+        let on_curves = k0.is_some_and(|(ci, k, _)| crossed.takes((ci, k)));
+        let exact_run = |seg, t0, t1, fixed, plain, meta| Run::Exact {
+            seg: Box::new(seg),
+            t0,
+            t1,
+            fixed,
+            plain,
+            chords: (false, false),
+            meta,
+            on_curves,
+            pins: (None, None),
+        };
         runs.push(match (full, meta) {
-            (Some(seg), Some(meta)) if whole => {
-                Run::Exact { seg: Box::new(seg), t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta }
-            }
+            (Some(seg), Some(meta)) if whole => exact_run(seg, 0.0, 1.0, (true, true), plain, meta),
             (Some(seg), Some(meta)) => {
                 let a = plain.first().map(|(s, _)| s.start()).unwrap_or_default();
                 let b = plain.last().map(|(s, _)| s.end()).unwrap_or_default();
@@ -869,7 +882,7 @@ fn restore_exact(
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg: Box::new(seg), t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { exact_run(seg, t0, t1, fixed, plain, meta) } else { Run::Plain(plain) }
             }
             _ => Run::Plain(plain),
         });
@@ -895,15 +908,20 @@ fn restore_exact(
         // ending on a curve within the join tolerance, or a chord of the polyline): where the
         // search finds none near the junction, the junction itself is the crossing, moved onto
         // the exact curve.
-        let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
-        let crossing = crossing.filter(|(p, ..)| p.dist(p0) < 1e-2);
+        let kept_chords = corners.is_some_and(|(by_chords, _)| ends_at.get(a).copied().flatten().is_some_and(|n| by_chords.contains(&n)));
+        let crossing = refine_crossing(ra, rb, p0)
+            .filter(|(p, ta, tb)| p.dist(p0) < CROSSING_REACH && meet_at(ra, *ta, rb, *tb, *p))
+            .or_else(|| project_junction(ra, rb, p0))
+            .filter(|(p, ..)| !kept_chords && p.dist(p0) < CROSSING_REACH);
         let crossing = match corners {
             None => crossing,
-            Some((by_chords, _)) => crossing
-                .filter(|_| !ends_at.get(a).copied().flatten().is_some_and(|n| by_chords.contains(&n)))
+            Some(_) => crossing
                 .and_then(|found| on_the_curves(ra, rb, found))
-                .filter(|(p, ta, tb)| p.dist(p0) < 1e-2 && ra.may_end_at(*ta) && rb.may_start_at(*tb)),
+                .filter(|(p, ta, tb)| p.dist(p0) < CROSSING_REACH && ra.may_end_at(*ta) && rb.may_start_at(*tb)),
         };
+        // Every loop at the corner finds the same end and the same point of the other curve, so
+        // the pieces two regions share stay the same in both.
+        let pinned = if crossing.is_none() && !kept_chords { end_on_curve(ra, rb) } else { None };
         match crossing {
             Some((p, ta, tb)) => {
                 joined.push(a);
@@ -912,6 +930,19 @@ fn restore_exact(
                 }
                 if let Some(x) = runs.get_mut(b) {
                     x.set_start(p, tb, straight_conics);
+                }
+            }
+            // One curve's own end lies on the other: that end is the corner.
+            _ if pinned.is_some() => {
+                let Some(pin) = pinned else { continue };
+                joined.push(a);
+                if let Some(x) = runs.get_mut(a) {
+                    x.set_end(pin.at, pin.t1, straight_conics);
+                    x.pin_end(pin.end);
+                }
+                if let Some(x) = runs.get_mut(b) {
+                    x.set_start(pin.at, pin.t0, straight_conics);
+                    x.pin_start(pin.start);
                 }
             }
             // The chords' crossing isn't the curves': only the piece holding it stays a chord.
@@ -999,7 +1030,8 @@ enum Cut {
     /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
     Firm,
     /// A crossing next to another curve's end that lies on only one of the two, or an exact chord's
-    /// crossing on a full circle: one cut only with a cut within the tolerance of it.
+    /// crossing on a full circle, or the point where a free-form curve and a line cross on the
+    /// curves themselves: one cut only with a cut within the tolerance of it.
     Apart,
 }
 
@@ -1016,6 +1048,10 @@ enum Run {
         plain: Vec<(Seg2, LoopSegSource)>,
         chords: (bool, bool),
         meta: ExactSpanMeta,
+        /// Its crossings were taken from the curves themselves ([`ExactCrossings`]).
+        on_curves: bool,
+        /// Where an end of the part moves to, onto the curve this one's own end lies on.
+        pins: (Option<Vec2>, Option<Vec2>),
     },
 }
 
@@ -1038,6 +1074,16 @@ impl Run {
         match self {
             Run::Plain(v) => v.first().map(|(s, _)| (*s, 0.0)),
             Run::Exact { seg, t0, .. } => Some((**seg, *t0)),
+        }
+    }
+    fn pin_start(&mut self, p: Option<Vec2>) {
+        if let Run::Exact { pins, .. } = self {
+            pins.0 = p;
+        }
+    }
+    fn pin_end(&mut self, p: Option<Vec2>) {
+        if let Run::Exact { pins, .. } = self {
+            pins.1 = p;
         }
     }
     /// Whether a crossing at parameter `t` can be the run's end: after its start.
@@ -1133,7 +1179,7 @@ impl Run {
         };
         match self {
             Run::Plain(v) => v.into_iter().for_each(|(seg, src)| push(seg, src)),
-            Run::Exact { seg, t0, t1, plain, chords, meta, .. } => {
+            Run::Exact { seg, t0, t1, plain, chords, meta, pins, .. } => {
                 let (u0, u1) = if meta.forward { (t0, t1) } else { (1.0 - t0, 1.0 - t1) };
                 let on_curve = |u: f64| (meta.seg_index as f64 + u) / meta.seg_count as f64;
                 if let Some((mut head, mut src)) = plain.first().filter(|_| chords.0).cloned() {
@@ -1146,7 +1192,13 @@ impl Run {
                     push(head, src);
                 }
                 let part = (!together || t1 - t0 > 1e-9).then(|| exact_part(*seg, t0, t1)).filter(|s| !together || s.length() > MERGE_TOL);
-                if let Some(part) = part {
+                if let Some(mut part) = part {
+                    if let Some(p) = pins.0 {
+                        part = started_at(part, p);
+                    }
+                    if let Some(p) = pins.1 {
+                        part = started_at(part.reversed(), p).reversed();
+                    }
                     let span = Some(LoopParamSpan::Exact { seg_index: meta.seg_index, seg_count: meta.seg_count, u0, u1 });
                     push(part, LoopSegSource { curve: meta.curve, id: meta.id, span, closed: false });
                 }
@@ -1161,6 +1213,53 @@ impl Run {
                 }
             }
         }
+    }
+}
+
+/// Whether the point `p`, at `ta` of run `a`'s segment and `tb` of run `b`'s, is where the two
+/// meet. Between two runs whose crossings were taken from the curves it must lie on both segments
+/// and not on their extensions: an end of one lying just off the other sends Newton on to a root
+/// past that end, which left the loop open and lost the overlap of two joined letters (#31446).
+fn meet_at(a: &Run, ta: f64, b: &Run, tb: f64, p: Vec2) -> bool {
+    let (Run::Exact { seg: sa, on_curves: true, .. }, Run::Exact { seg: sb, on_curves: true, .. }) = (a, b) else { return true };
+    [(sa, ta), (sb, tb)].into_iter().all(|(s, t)| s.point_at(t.clamp(0.0, 1.0)).dist(p) <= MERGE_TOL * 10.0)
+}
+
+/// The corner [`end_on_curve`] found.
+struct Pin {
+    at: Vec2,
+    /// The parameter the first run now ends at, and the second starts at.
+    t1: f64,
+    t0: f64,
+    /// Where the first run's end, or the second's start, is moved to.
+    end: Option<Vec2>,
+    start: Option<Vec2>,
+}
+
+/// Where run `a` meets run `b` when they do not cross but one stops at its curve's own end, lying
+/// on the other within the tolerance: the other stops nearest it, and the own end moves those few
+/// nanometres onto it. The region on the far side of the two has the same segment and is cancelled
+/// there when the regions are merged.
+fn end_on_curve(a: &Run, b: &Run) -> Option<Pin> {
+    let (
+        Run::Exact { seg: sa, t0: a0, t1: a1, fixed: fa, on_curves: true, .. },
+        Run::Exact { seg: sb, t0: b0, t1: b1, fixed: fb, on_curves: true, .. },
+    ) = (a, b)
+    else {
+        return None;
+    };
+    if fb.0 && !fa.1 {
+        let own = sb.point_at(*b0);
+        let t = sa.closest_param(own);
+        let at = sa.point_at(t);
+        (t > *a0 && at.dist(own) <= MERGE_TOL * 10.0).then_some(Pin { at, t1: t, t0: *b0, end: None, start: Some(at) })
+    } else if fa.1 && !fb.0 {
+        let own = sa.point_at(*a1);
+        let t = sb.closest_param(own);
+        let at = sb.point_at(t);
+        (t < *b1 && at.dist(own) <= MERGE_TOL * 10.0).then_some(Pin { at, t1: *a1, t0: t, end: Some(at), start: None })
+    } else {
+        None
     }
 }
 
@@ -2028,7 +2127,10 @@ pub fn text_counters(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     let polys: Vec<Ring<Vec2>> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.polyline(1e-3))).collect();
     let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
     let areas: Vec<f64> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.signed_area().abs())).collect();
-    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid)).collect();
+    // A point inside each region, not on its boundary: letters that overlap leave regions sharing
+    // sides, and whether a point of a shared side lies inside the neighbour is left to round-off,
+    // which took the overlap of two letters for a counter and left it out.
+    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).map(|p| p.region.interior_point())).collect();
     if areas.iter().any(|a| !a.is_finite()) {
         for (i, &orig_i) in text_indices.iter().enumerate() {
             let Some(probe) = probes.get(i).copied().flatten() else { continue };
@@ -2311,6 +2413,33 @@ pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
     search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
 }
 
+/// The profiles of `sk` with every crossing of free-form curves taken from their chords, as releases
+/// up to 0.77 found them all; `None` where that search is the one [`find_profiles`] keeps. A pick
+/// saved then can list a curve once for each chord along its region, and an outline drawn twice a
+/// few micrometres apart has other regions, with other counts, by the curves themselves (#31446).
+pub fn find_profiles_by_chords(sk: &Sketch) -> Option<Vec<Profile>> {
+    let mut on_curves = false;
+    let since = island_cache::now();
+    let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
+        .iter()
+        .map(|group| {
+            let key = fingerprint(sk, group, MAX_EDGES);
+            let kept = island_cache::get(key).unwrap_or_else(|| Arc::new(island_drawn_once(sk, group, MAX_EDGES)));
+            if !kept.on_curves {
+                return kept;
+            }
+            on_curves = true;
+            // (the same group's other search is kept under the inverted fingerprint)
+            island_cache::get(!key).unwrap_or_else(|| {
+                let by_chords = Arc::new(island_drawn_once_by(sk, group, MAX_EDGES, Crossings::OfChords));
+                island_cache::put(!key, &by_chords, since);
+                by_chords
+            })
+        })
+        .collect();
+    on_curves.then(|| assemble(sk, &found, shown_area))
+}
+
 /// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
 /// this share of the area, and [`FAR_ROUNDING`] of the square of its distance from there.
 const SAME_AREA: f64 = 1e-9;
@@ -2538,12 +2667,38 @@ enum Turns {
     ByPieces,
 }
 
+/// Where the crossings of free-form curves come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crossings {
+    /// From the curves themselves where their chords get them wrong ([`ExactCrossings`]).
+    OfCurves,
+    /// From their chords alone.
+    OfChords,
+}
+
 /// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
+///
+/// Where the crossings of some curves were taken from the curves themselves ([`ExactCrossings`]),
+/// the search by the chords' crossings alone is kept if it finds more area: an outline drawn twice
+/// a few micrometres apart crosses itself all along, and closes by its chords (#40959).
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+    let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
+    let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    let own = island_drawn_once_by(sk, curves, max_edges, Crossings::OfCurves);
+    if !own.on_curves {
+        return own;
+    }
+    let by_chords = island_drawn_once_by(sk, curves, max_edges, Crossings::OfChords);
+    if !by_chords.incomplete && area(&by_chords) > area(&own) + strip(&by_chords) { by_chords } else { own }
+}
+
+/// [`island_drawn_once`] with the crossings `from` one of the two.
+fn island_drawn_once_by(sk: &Sketch, curves: &[usize], max_edges: usize, from: Crossings) -> Island {
+    let all = island_loops(sk, curves, max_edges, Turns::ByCurves, from);
+    let on_curves = all.on_curves;
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
@@ -2559,11 +2714,11 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         return all;
     }
     let only_crumbs = straight && !settled && area(&all) <= strip(&all);
-    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces, from)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces, from);
     let better = |one: &Island, leave_out: LeaveOut| {
         let strip = strip(one);
         let found_again = area(one) > area(&all) + strip;
@@ -2589,6 +2744,7 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         Some(closed)
     });
     let Some(mut one) = found else { return all };
+    one.on_curves |= on_curves;
     // A pick saved with the names of the second drawing's curves still finds its area.
     let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
     let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
@@ -2663,6 +2819,8 @@ struct Island {
     whole: bool,
     /// Whether an edge was left out because it leads nowhere.
     loose: bool,
+    /// Whether crossings were taken from the curves themselves ([`ExactCrossings`]).
+    on_curves: bool,
 }
 
 struct IslandLoop {
@@ -3189,7 +3347,156 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+/// Pairs of near segments whose crossings are looked for on the curves themselves; a search with
+/// more of them takes its chords' crossings, as for the pairs [`curve_crossings`] leaves open.
+const EXACT_PAIRS: usize = 100_000;
+
+/// A free-form segment (curve, segment), or a line (curve, 0).
+type SegKey = (usize, usize);
+/// A segment of a search with its key, its box, and whether it is free-form.
+type BoxedSeg = (SegKey, Seg2, Aabb2, bool);
+
+/// How far from the chords' junction the curves' crossing is looked for ([`restore_exact`]).
+const CROSSING_REACH: f64 = 1e-2;
+
+/// Where the free-form segments of a search cross each other and its lines, on the curves
+/// themselves, for the segments whose chords get that wrong. Their chords stray from them by up to
+/// [`SAMPLE_TOL`]: outlines nearer than that to each other (the joined letters of a cursive word,
+/// along the baseline) have chords that cross where the outlines do not and miss where they do,
+/// and a region traced from those keeps chords in its boundary, which neither the region beside it
+/// nor the kernel can match (#31446). Where the chords' crossings stand for the curves'
+/// ([`chords_stand_for`]) the chords are left as they are: a saved pick lists a free-form curve
+/// once for each chord along its region, so one more sample would lose the pick.
+struct ExactCrossings {
+    /// The crossings of each pair taken from the curves, the lesser key first.
+    at: std::collections::HashMap<(SegKey, SegKey), Vec<Vec2>>,
+    /// The segments in those pairs.
+    segs: HashSet<SegKey>,
+}
+
+impl ExactCrossings {
+    fn none() -> ExactCrossings {
+        ExactCrossings { at: std::collections::HashMap::new(), segs: HashSet::default() }
+    }
+
+    /// The crossings between the free-form segments `exact` (by curve) and between them and
+    /// `lines`, where their chords through the curve ends `ends` miss or misplace them.
+    fn new(exact: &std::collections::HashMap<usize, Vec<Seg2>>, lines: &[(usize, Seg2)], ends: &[Vec2], tol: f64) -> ExactCrossings {
+        let mut segs: Vec<BoxedSeg> = Vec::new();
+        let free = exact.iter().flat_map(|(ci, ex)| ex.iter().enumerate().map(|(k, seg)| ((*ci, k), *seg, true)));
+        for (key, seg, free_form) in free.chain(lines.iter().map(|(ci, seg)| ((*ci, 0), *seg, false))) {
+            if let Some(b) = control_box(&seg) {
+                segs.push((key, seg, b.inflated(tol), free_form));
+            }
+        }
+        // By the boxes' left sides: a box meets only those that start before it ends.
+        segs.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x).then(a.0.cmp(&b.0)));
+        // Two lines cross where their chords do, so a line is compared with the free-form segments
+        // alone: a drawing of lines looks at no pair, however many they are.
+        let free_form: Vec<_> = segs.iter().filter(|s| s.3).collect();
+        let mut chords = std::collections::HashMap::<SegKey, Vec<Vec2>>::new();
+        let mut settled = Vec::new();
+        let mut looked_at = 0;
+        for (i, (ka, a, ba, fa)) in segs.iter().enumerate() {
+            let later: Box<dyn Iterator<Item = &BoxedSeg>> = if *fa {
+                Box::new(segs.iter().skip(i + 1))
+            } else {
+                let before = free_form.partition_point(|s| s.2.min.x.total_cmp(&ba.min.x).then(s.0.cmp(ka)).is_le());
+                Box::new(free_form.iter().skip(before).copied())
+            };
+            for (kb, b, bb, fb) in later.take_while(|s| s.2.min.x <= ba.max.x) {
+                if ka.0 == kb.0 || !ba.meets(bb) {
+                    continue;
+                }
+                looked_at += 1;
+                if looked_at > EXACT_PAIRS {
+                    return ExactCrossings::none();
+                }
+                // A curve that only touches a line keeps its chords: crossings a hair over the
+                // line, taken from the curves, are corners the drawing does not have (#31446).
+                let touch = (!*fa && touches_line(b, a.start(), a.end(), tol)) || (!*fb && touches_line(a, b.start(), b.end(), tol));
+                // So do two pieces joined at an end, as a letter's tight curve and the pieces beside
+                // it are, and two drawings of one side.
+                if touch || joined(a, b, ENDPOINT_JOIN_TOL) {
+                    continue;
+                }
+                let Some(found) = curve_crossings(a, b, tol) else { continue };
+                for (key, seg, free_form) in [(ka, a, fa), (kb, b, fb)] {
+                    chords.entry(*key).or_insert_with(|| if *free_form { polyline_through(seg, ends, tol).0 } else { vec![seg.start(), seg.end()] });
+                }
+                let (Some(p), Some(q)) = (chords.get(ka), chords.get(kb)) else { continue };
+                // What happens at a segment's own end is the ends' business, not a crossing.
+                let inner = |x: &Vec2| [a.start(), a.end(), b.start(), b.end()].iter().all(|e| e.dist(*x) > tol);
+                let crossed: Vec<Vec2> = chord_crossings(p, q, tol).into_iter().filter(inner).collect();
+                let on_curves: Vec<Vec2> = found.iter().copied().filter(inner).collect();
+                settled.push(((*ka, *fa), (*kb, *fb), found, on_curves, crossed));
+            }
+        }
+        let mut all: Vec<Vec2> = settled.iter().flat_map(|s| s.3.iter().copied()).collect();
+        all.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        // A segment with one crossing the chords get wrong takes every crossing from the curves:
+        // the samples at them change its chords.
+        let missed: HashSet<SegKey> = settled
+            .iter()
+            .filter(|(.., on_curves, crossed)| !chords_stand_for(on_curves, crossed, &all, CROSSING_REACH, tol))
+            .flat_map(|(a, b, ..)| [a, b].into_iter().filter(|s| s.1).map(|s| s.0))
+            .collect();
+        let at: std::collections::HashMap<_, _> = settled
+            .into_iter()
+            .filter(|(a, b, ..)| missed.contains(&a.0) || missed.contains(&b.0))
+            .map(|(a, b, found, ..)| ((a.0.min(b.0), a.0.max(b.0)), found))
+            .collect();
+        let segs = at.keys().flat_map(|&(a, b)| [a, b]).collect();
+        ExactCrossings { at, segs }
+    }
+
+    /// Whether crossings of `seg` were taken from the curves.
+    fn takes(&self, seg: SegKey) -> bool {
+        self.segs.contains(&seg)
+    }
+
+    /// Every crossing of `a` and `b`, or `None` where the chords' crossings are all there is.
+    fn between(&self, a: SegKey, b: SegKey) -> Option<&[Vec2]> {
+        self.at.get(&(a.min(b), a.max(b))).map(Vec::as_slice)
+    }
+
+    fn points(&self) -> impl Iterator<Item = Vec2> + '_ {
+        self.at.values().flatten().copied()
+    }
+}
+
+/// Where the chords of the polyline `p` meet those of `q`, each point once.
+fn chord_crossings(p: &[Vec2], q: &[Vec2], tol: f64) -> Vec<Vec2> {
+    let boxed = |line: &[Vec2]| -> Vec<(Shape, Aabb2)> {
+        line.windows(2)
+            .filter_map(|w| match *w {
+                [a, b] => Some((Shape::Line { a, b }, [a, b].into_iter().collect::<Aabb2>().inflated(tol))),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut other = boxed(q);
+    other.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+    let widest = other.iter().map(|(_, b)| b.size().x).fold(0.0, f64::max);
+    let mut found: Vec<Vec2> = Vec::new();
+    for (x, bx) in boxed(p) {
+        let from = other.partition_point(|(_, b)| b.min.x < bx.min.x - widest);
+        for (y, by) in other.iter().skip(from).take_while(|(_, b)| b.min.x <= bx.max.x) {
+            if !bx.meets(by) {
+                continue;
+            }
+            for at in intersections_within(&x, y, tol) {
+                // Two lines meet as unbounded lines: only what is on both chords counts.
+                if x.dist(at) <= tol && y.dist(at) <= tol && found.iter().all(|f| f.dist(at) > tol * 100.0) {
+                    found.push(at);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, from: Crossings) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -3217,16 +3524,27 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // Analytic shapes of the profile curves.
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
+    let on_paper = |ci: usize| sk.curves.get(ci).filter(|c| !c.construction && !c.centerline && !c.infinite);
+    let exact: std::collections::HashMap<usize, Vec<Seg2>> =
+        curves.iter().filter(|ci| on_paper(**ci).is_some() && !analytic(**ci)).filter_map(|&ci| Some((ci, sk.exact_segs(ci)?))).collect();
+    let lines: Vec<(usize, Seg2)> = curves
+        .iter()
+        .filter_map(|&ci| match on_paper(ci)?.kind {
+            CurveKind::Line { a, b } => Some((ci, a, b)),
+            CurveKind::Conic { a, b, .. } if analytic(ci) => Some((ci, a, b)),
+            _ => None,
+        })
+        .filter_map(|(ci, a, b)| Some((ci, Seg2::Line { a: sk.point(a)?, b: sk.point(b)? })))
+        .collect();
     let mut shape_ranges: Vec<Option<[f64; 2]>> = Vec::new();
     let mut straight_conic_segs: std::collections::HashMap<usize, Seg2> = std::collections::HashMap::new();
     let mut closed_curves: HashSet<usize> = HashSet::new();
-    let mut exact: std::collections::HashMap<usize, Vec<Seg2>> = std::collections::HashMap::new();
     // Where the samples of each exact segment lie on it: its chord `j` runs from the j-th to the next.
     let mut places: Places = Places::new();
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
     // End points of the profile curves, by x: free-form polylines pass through those lying on
-    // them ([`polyline_through`]).
+    // them ([`polyline_through`]), and through the crossings their chords get wrong.
     let mut curve_ends: Vec<Vec2> = curves
         .iter()
         .filter_map(|ci| sk.curves.get(*ci))
@@ -3236,6 +3554,24 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         .flatten()
         .filter(|p| p.is_finite())
         .collect();
+    curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let crossed = match from {
+        Crossings::OfCurves => ExactCrossings::new(&exact, &lines, &curve_ends, tol),
+        Crossings::OfChords => ExactCrossings::none(),
+    };
+    let drawn_ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends()).and_then(|(a, b)| sk.point(a).zip(sk.point(b)));
+    // The whole segment a piece is part of.
+    let drawn_seg = |(ci, k): SegKey| exact.get(&ci).and_then(|ex| ex.get(k)).copied().or_else(|| drawn_ends(ci).map(|(a, b)| Seg2::Line { a, b }));
+    // Whether curve `ci` ends on the segment `other` at a point where `other`'s curve does not end.
+    let ends_on = |ci: usize, other: SegKey| {
+        let their_ends = drawn_ends(other.0);
+        drawn_ends(ci).zip(drawn_seg(other)).is_some_and(|((a, b), seg)| {
+            [a, b].into_iter().any(|p| seg.distance_to(p) <= tol && !their_ends.is_some_and(|(c, d)| c.dist(p) <= tol || d.dist(p) <= tol))
+        })
+    };
+    let mut crossing_points: Vec<Vec2> = crossed.points().collect();
+    crossing_points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    curve_ends.extend(&crossing_points);
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
@@ -3283,7 +3619,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             }
             // Free-form curves take part as polylines of their exact segments; loops that use
             // a whole segment get the exact one back.
-            _ => match sk.exact_segs(ci) {
+            _ => match exact.get(&ci) {
                 Some(ex) => {
                     if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
                         || ex.first().zip(ex.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
@@ -3308,7 +3644,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         places.insert((ci, k), at);
                     }
                     expected.insert(ci, spans);
-                    exact.insert(ci, ex);
                 }
                 None => {
                     let segs = sk.segs(ci);
@@ -3347,6 +3682,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // Past this many shapes the crossings below are not looked for.
     let crossings = shapes.len() <= MAX_EDGES;
     incomplete |= !crossings;
+    let crossing_index = CurveEndIndex::new(&crossing_points, tol);
     // Split parameters per shape: end points of other curves on it, and crossings.
     let mut ends: Vec<Vec2> = Vec::new();
     // For the ends of lines and arcs: the corner each was joined into ([`merge_nearby_endpoints`])
@@ -3361,8 +3697,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             .unwrap_or([None, None])
     };
     let mut end_corners: Vec<Corner> = Vec::new();
+    // The free-form segment each end is a sample of.
+    let mut end_segs: Vec<Option<SegKey>> = Vec::new();
+    let seg_of = |s: usize| -> Option<SegKey> { tags.get(s).copied().flatten().map(|(ci, k, _, _)| (ci, k)) };
     let mut own_corners: Vec<[Corner; 2]> = Vec::new();
-    for (ci, sh) in &shapes {
+    for (i, (ci, sh)) in shapes.iter().enumerate() {
         let corners = corner_of(*ci);
         own_corners.push(corners);
         match *sh {
@@ -3371,6 +3710,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             Shape::Round { .. } => continue,
         }
         end_corners.extend(corners);
+        end_segs.extend([seg_of(i); 2]);
     }
     let mut carriers = std::collections::HashMap::<usize, Option<Carrier>>::new();
     // Whether the end (corner, point, curve) `e` was joined with an end of the shape's own curve
@@ -3451,11 +3791,25 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             if touches_own_end(end_corners.get(k).copied().flatten(), own) {
                 continue;
             }
+            // A sample of one free-form segment near a chord of another: where the two segments
+            // meet both have a sample already, and elsewhere only the chord is near.
+            if let (Some(a), Some(b)) = (end_segs.get(k).copied().flatten(), seg_of(i))
+                && crossed.between(a, b).is_some()
+            {
+                continue;
+            }
             if let Some(p) = ends.get(k)
                 && let Some(t) = sh.param_on(*p, tol)
+                // A segment whose crossings were taken from the curves had a chord that was wrong
+                // about where it runs: an end near the chord alone, off the curve, cuts nothing.
+                && !seg_of(i).is_some_and(|key @ (ci, s)| {
+                    crossed.takes(key) && exact.get(&ci).and_then(|ex| ex.get(s)).is_some_and(|seg| seg.distance_to(*p) > tol)
+                })
                 && let Some(cu) = cuts.get_mut(i)
             {
-                cu.push((t, Cut::Firm));
+                // Two curves a few micrometres apart cross a line at two points nearer each other
+                // than cuts are merged at: each curve goes on from its own.
+                cu.push((t, if crossing_index.contains(*p) { Cut::Apart } else { Cut::Firm }));
             }
         }
     }
@@ -3552,11 +3906,19 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         _ => None,
                     }
                 };
+                // The segments' own crossings, where they are settled: both have a sample at each,
+                // so the chords meet there, and any other crossing is the chords' alone.
+                let key = |c: usize| seg_of(c).or_else(|| shapes.get(c).filter(|(_, s)| matches!(s, Shape::Line { .. })).map(|(ci, _)| (*ci, 0)));
+                let settled = key(gi).zip(key(gj)).and_then(|(a, b)| crossed.between(a, b));
                 let unsampled = |c: usize| tags.get(c).copied().flatten().is_none();
                 let touch = if unsampled(gj) { sampled(i, gy) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gx) } else { None });
+                let touch = touch.filter(|_| settled.is_none());
                 let mut pts = intersections_within(gx, gy, tol);
                 if let Some(on) = touch {
                     pts.retain(|p| p.dist(on) <= tol * 100.0);
+                }
+                if let Some(at) = settled {
+                    pts.retain(|p| at.iter().any(|q| q.dist(*p) <= tol));
                 }
                 // A tangent touch gives two nearly equal roots: one point.
                 if let [p, q] = pts[..]
@@ -3646,8 +4008,21 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // Grid buckets of `tol`-sized cells: merging looks only at neighbouring cells.
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     let mut endpoint_nodes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    // The segments with a sample at each node, where their crossings were taken from the curves.
+    let mut sampled_by: std::collections::HashMap<usize, Vec<SegKey>> = std::collections::HashMap::new();
+    let own_ends = CurveEndIndex::new(&curve_ends, tol);
+    // The segment a piece's end at `p` is a sample of, away from crossings and curve ends.
+    let sample_of = |tag: Option<Piece>, p: Vec2| {
+        tag.map(|(ci, k, _, _)| (ci, k)).filter(|key| crossed.takes(*key) && !crossing_index.contains(p) && !own_ends.contains(p))
+    };
+    // Whether two segments that cross keep their samples apart. Between crossings they can run
+    // nearer each other than nodes are merged at; one node for a sample of each made the two
+    // meet where they do not cross, their tangents there put them on the wrong sides of each
+    // other, and the walk round the regions lost the one between them (#31446). Where a curve ends
+    // on the other the two can be one path, and share their nodes.
+    let apart = |a: SegKey, b: SegKey| a.0 != b.0 && crossed.between(a, b).is_some_and(|at| !at.is_empty()) && !(ends_on(a.0, b) || ends_on(b.0, a));
     let cell = |p: Vec2| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
-    let mut node = |p: Vec2, endpoint: Option<usize>| -> usize {
+    let mut node = |p: Vec2, endpoint: Option<usize>, sample: Option<SegKey>| -> usize {
         let group = endpoint.and_then(|i| endpoint_groups.get(i).copied());
         if let Some(i) = group.and_then(|group| endpoint_nodes.get(&group).copied()) {
             return i;
@@ -3656,8 +4031,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some(v) = grid.get(&(cx + dx, cy + dy))
-                    && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
+                    && let Some(i) = v.iter().copied().find(|i| {
+                        nodes.get(*i).is_some_and(|q| q.dist(p) <= tol)
+                            && !sample.is_some_and(|a| sampled_by.get(i).is_some_and(|of| of.iter().any(|b| apart(a, *b))))
+                    })
                 {
+                    if let Some(a) = sample {
+                        sampled_by.entry(i).or_default().push(a);
+                    }
                     if let Some(group) = group {
                         endpoint_nodes.insert(group, i);
                     }
@@ -3668,6 +4049,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         nodes.push(p);
         let i = nodes.len() - 1;
         grid.entry((cx, cy)).or_default().push(i);
+        if let Some(a) = sample {
+            sampled_by.entry(i).or_default().push(a);
+        }
         if let Some(group) = group {
             endpoint_nodes.insert(group, i);
         }
@@ -3676,7 +4060,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // Where curves meet at their carriers' crossing, the cuts on each lie within the tolerance of
     // that point, though not always of each other: they meet at a node there.
     for a in &anchors {
-        node(*a, None);
+        node(*a, None, None);
     }
     let mut loops: Vec<IslandLoop> = Vec::new();
     // The whole circles that made loops of their own: centre, radius and whether the curve is
@@ -3760,8 +4144,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     if p.dist(q) > MERGE_TOL {
                         let first = piece == 0;
                         let last = piece + 2 == ps.len();
-                        let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
-                        let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
+                        let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten(), sample_of(tag, p));
+                        let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten(), sample_of(tag, q));
                         let param_range = match straight_conic_segs.get(ci) {
                             Some(conic) => Some([conic.closest_param(p), conic.closest_param(q)]),
                             None => base_range.map(|[r0, r1]| [r0 + (r1 - r0) * fw[0], r0 + (r1 - r0) * fw[1]]),
@@ -3820,8 +4204,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let seg = Seg2::Arc { center: c, radius: r, start: start + t0, sweep: t1 - t0 };
                     let first = !full && piece == 0;
                     let last = !full && piece + 2 == bounds.len();
-                    let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
-                    let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten());
+                    let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten(), None);
+                    let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten(), None);
                     edges.push(Edge {
                         seg,
                         u,
@@ -3905,22 +4289,27 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let corners = (turns == Turns::ByPieces).then_some(nodes.as_slice());
     // One edge where pieces overlap, then prune dangling edges.
     let (twins, before) = {
-        // Two sampled pieces of two curves between the same nodes are one where a crossing cut
-        // one: the curves cross next to a sample point, with nothing between them. Kept both,
-        // they turn one way at one end and the other way at the other (#38165). So are two whose
-        // curves stay within the tolerance of each other all the way, as near the ends of a side
-        // drawn twice.
-        let part = |e: &Edge| exact_under(&exact, &places, e.tag?, (e.seg.start(), e.seg.end()), tol);
-        let one_course = |a: &Edge, b: &Edge| {
-            turns == Turns::ByPieces
-                && (a.cut
-                    || b.cut
-                    || part(a).zip(part(b)).is_some_and(|(a, b)| {
-                        [0.25, 0.5, 0.75].iter().all(|t| {
-                            let p = a.point_at(*t);
-                            b.point_at(b.closest_param(p)).dist(p) <= tol
-                        })
-                    }))
+        let key = |e: &Edge| e.tag.map_or((e.curve, 0), |(ci, k, _, _)| (ci, k));
+        let part = |e: &Edge| match e.tag {
+            Some(tag) => exact_under(&exact, &places, tag, (e.seg.start(), e.seg.end()), tol),
+            None => Some(e.seg),
+        };
+        let beside = |a: &Edge, b: &Edge| part(a).zip(part(b)).is_some_and(|(a, b)| runs_within(&a, &b, tol));
+        // Whether two pieces of two curves between the same nodes, one or both of them sampled,
+        // are one path.
+        let one_course = |a: &Edge, b: &Edge| match crossed.between(key(a), key(b)) {
+            // Their crossings were taken from the curves, so what lies between two of them is a
+            // region, however thin. Only where one curve also ends on the other within the
+            // tolerance can the two stay that near all the way between: kept both, their
+            // directions at the node the end made do not tell which side of each other they are
+            // on further along, and the walk round a region beside them leaves it (#31446).
+            Some(at) => !at.is_empty() && (ends_on(a.curve, key(b)) || ends_on(b.curve, key(a))) && beside(a, b),
+            // Only the chords' crossings are known. Two sampled pieces are one where such a
+            // crossing cut one: the curves cross next to a sample point, with nothing between
+            // them. Kept both, they turn one way at one end and the other way at the other
+            // (#38165). So are two whose curves stay within the tolerance of each other all the
+            // way, as near the ends of a side drawn twice.
+            None => turns == Turns::ByPieces && a.tag.is_some() && b.tag.is_some() && (a.cut || b.cut || beside(a, b)),
         };
         settled_overlaps(n, &edges, tol, corners, &one_course, &course)
     };
@@ -4039,7 +4428,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, sources, without) = restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)));
+                let (segs, sources, without) =
+                    restore_exact(w, (&exact, &places), &straight_conic_segs, &crossed, corners.map(|at| (&by_chords, at)));
                 *to = (segs, sources);
                 more.extend(without);
             }
@@ -4062,12 +4452,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // only touch: the tangent contact is found as two crossings a few hundredths apart. The
             // drawing has no region there, so its longest chord goes and the sliver joins the region
             // across it (one more pass) -- but only where its corners are crossings, not a curve's own
-            // ends: a thin region a curve closes against its chord, at its ends, is a region.
+            // ends: a thin region a curve closes against its chord, at its ends, is a region. So is
+            // one whose corners are all crossings found on the curves.
             if pass == 0
                 && area > 1e-9
                 && area < SLIVER_AREA
                 && 2.0 * area / perimeter.max(1e-12) < SLIVER_WIDTH
                 && !lp.segs.iter().any(|s| curve_end_index.contains(s.start()))
+                && !lp.segs.iter().all(|s| crossing_index.contains(s.start()))
             {
                 let chord = hs
                     .iter()
@@ -4114,7 +4506,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole, loose }
+    Island { loops, incomplete, whole, loose, on_curves: !crossed.at.is_empty() }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -5636,7 +6028,11 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         let is_single_line = lp.len() == 1 && matches!(lp.first(), Some(Seg2::Line { .. }));
         if !lp.is_empty() && !is_single_line && lp.first().zip(lp.last()).is_some_and(|(f, l)| l.end().dist(f.start()) <= tol) {
             let lp = Loop2 { segs: rejoined(lp, &rejoin) };
-            if area_about_start(&lp.segs).abs() > 1e-9 {
+            // Use the same resolvability test as profile tracing: a selected
+            // small disc is not a collapsed boundary merely because of its area.
+            let area = area_about_start(&lp.segs).abs();
+            let perimeter = lp.segs.iter().map(Seg2::length).sum();
+            if cad_geom::profile::resolvable_region(area, perimeter, MERGE_TOL) {
                 loops.push(lp);
             }
         } else {
@@ -7224,6 +7620,7 @@ mod tests {
                 incomplete: false,
                 whole: true,
                 loose: false,
+                on_curves: false,
             }));
             curve_seq += 1;
             cid
@@ -7275,7 +7672,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false, on_curves: false }));
         assert_same(&assemble(&sk, &with_nan, shown_area), &assemble_naive(&sk, &with_nan));
     }
 
@@ -8331,7 +8728,7 @@ mod tests {
                         return hit;
                     }
                     *computed += 1;
-                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves));
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
                     cache.put(key, &island, since);
                     island
                 })
@@ -8355,7 +8752,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
+            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false, on_curves: false })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
@@ -8369,7 +8766,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
             let moved = 10;
             let held = MAX_WEIGHT / w - moved - 1;
             for k in 1..held + moved {
@@ -8489,7 +8886,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Crossings::OfCurves));
             let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
             let extra = 40;
             for k in 1..fit + extra {
