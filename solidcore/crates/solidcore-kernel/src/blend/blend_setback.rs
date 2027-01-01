@@ -1325,50 +1325,59 @@ fn xyz(h: &Hom) -> Vec3 {
     Vec3::new(h[0], h[1], h[2])
 }
 
-/// `sm_SbSecond`: the second derivatives `R_uu`, `R_uv`, `R_vv` (Euclidean) at `(u, v)`.
+/// `sm_SbSecond`: the second derivatives `R_uu`, `R_uv`, `R_vv` (Euclidean) at `(u, v)`, one
+/// point at a time: [`GaussBases::energy_rows`] takes all its points at once, to these bits.
+#[cfg(test)]
 fn second(net: &Net, u: f64, v: f64) -> Result<[Vec3; 3]> {
-    second_on(net, &basis(net.p, u)?, &basis(net.q, v)?)
-}
-
-/// A degree's [`basis`] (value, first and second derivatives) at one parameter.
-type Basis = (Vec<f64>, Vec<f64>, Vec<f64>);
-
-/// [`second`] from the bases at `u` and `v` ([`basis`] of the net's degrees), so a caller
-/// asking at the same parameters again works them out once: the same values, so the same
-/// bits.
-fn second_on(net: &Net, (u0, u1, u2): &Basis, (v0, v1, v2): &Basis) -> Result<[Vec3; 3]> {
-    // homogeneous derivatives: 0 value, 1 u, 2 v, 3 uu, 4 uv, 5 vv
+    let (bu, bv) = (basis(net.p, u)?, basis(net.q, v)?);
     let mut h = [HOM_ZERO; 6];
     for i in 0..=net.p {
         for j in 0..=net.q {
             let a = el_ref(&net.pts, i * (net.q + 1) + j)?;
-            let (ui0, ui1, ui2) = (el(u0, i)?, el(u1, i)?, el(u2, i)?);
-            let (vj0, vj1, vj2) = (el(v0, j)?, el(v1, j)?, el(v2, j)?);
-            let b = [
-                ui0 * vj0,
-                ui1 * vj0,
-                ui0 * vj1,
-                ui2 * vj0,
-                ui1 * vj1,
-                ui0 * vj2,
-            ];
-            for (hk, bk) in h.iter_mut().zip(b) {
+            for (hk, bk) in h.iter_mut().zip(second_products(&bu, &bv, i, j)?) {
                 for (hkc, ac) in hk.iter_mut().zip(a) {
                     *hkc += bk * ac;
                 }
             }
         }
     }
-    let [h0, h1, h2, h3, h4, h5] = h;
+    Ok(euclidean_second(h))
+}
+
+/// A degree's [`basis`] (value, first and second derivatives) at one parameter.
+type Basis = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Control point `(i, j)`'s factor in each homogeneous derivative at the point of the bases
+/// `u` and `v`: the value, by u, by v, by uu, uv and vv.
+fn second_products(
+    (u0, u1, u2): &Basis,
+    (v0, v1, v2): &Basis,
+    i: usize,
+    j: usize,
+) -> Result<[f64; 6]> {
+    let (ui0, ui1, ui2) = (el(u0, i)?, el(u1, i)?, el(u2, i)?);
+    let (vj0, vj1, vj2) = (el(v0, j)?, el(v1, j)?, el(v2, j)?);
+    Ok([
+        ui0 * vj0,
+        ui1 * vj0,
+        ui0 * vj1,
+        ui2 * vj0,
+        ui1 * vj1,
+        ui0 * vj2,
+    ])
+}
+
+/// `R_uu`, `R_uv`, `R_vv` from the homogeneous derivatives in [`second_products`]' order.
+fn euclidean_second([h0, h1, h2, h3, h4, h5]: [Hom; 6]) -> [Vec3; 3] {
     let w = h0[3];
     let r = xyz(&h0) / w;
     let ru = (xyz(&h1) - r * h1[3]) / w;
     let rv = (xyz(&h2) - r * h2[3]) / w;
-    Ok([
+    [
         (xyz(&h3) - ru * 2.0 * h1[3] - r * h3[3]) / w,
         (xyz(&h4) - ru * h2[3] - rv * h1[3] - r * h4[3]) / w,
         (xyz(&h5) - rv * 2.0 * h2[3] - r * h5[3]) / w,
-    ])
+    ]
 }
 
 /// `sm_SbFirst`: the point and its first derivatives (Euclidean) at `(u, v)`.
@@ -2079,7 +2088,13 @@ const GW: [f64; 8] = [
 #[derive(Debug, Default)]
 struct GaussBases {
     by_degree: Vec<Option<Vec<Basis>>>,
+    /// Per pair of degrees asked: [`second_products`] of each control point in turn, each of
+    /// its six over all points of [`GX`] squared.
+    products: Vec<((usize, usize), Vec<f64>)>,
 }
+
+/// The points of [`GX`] squared.
+const GAUSS_POINTS: usize = GX.len() * GX.len();
 
 impl GaussBases {
     /// Works out degree `p`'s bases where not yet.
@@ -2094,12 +2109,89 @@ impl GaussBases {
         Ok(())
     }
 
+    /// The products of degrees `p` and `q`, worked out where not yet.
+    fn products(&mut self, p: usize, q: usize) -> Result<&[f64]> {
+        if !self.products.iter().any(|(d, _)| *d == (p, q)) {
+            self.ensure(p)?;
+            self.ensure(q)?;
+            let (bu, bv) = (self.at(p)?, self.at(q)?);
+            let mut all = vec![0.0; (p + 1) * (q + 1) * 6 * GAUSS_POINTS];
+            for (ij, of) in all.chunks_exact_mut(6 * GAUSS_POINTS).enumerate() {
+                let points = bu.iter().flat_map(|u| bv.iter().map(move |v| (u, v)));
+                for (g, (u, v)) in points.enumerate() {
+                    let six = second_products(u, v, ij / (q + 1), ij % (q + 1))?;
+                    for (k, b) in six.into_iter().enumerate() {
+                        *el_mut(of, k * GAUSS_POINTS + g)? = b;
+                    }
+                }
+            }
+            self.products.push(((p, q), all));
+        }
+        let found = self.products.iter().find(|(d, _)| *d == (p, q));
+        found.map(|(_, all)| &all[..]).ok_or_else(past_table)
+    }
+
+    /// A net's bending energy as rows, each to be squared and summed: per point of [`GX`]
+    /// squared `R_uu`, `sqrt 2 R_uv`, `R_vv` of each coordinate, times the point's weight.
+    ///
+    /// Each point's sums run over the control points in their order, as they would one point at
+    /// a time, so the bits are the same. Here the inner loop runs over the points, whose sums
+    /// don't wait on each other.
+    fn energy_rows(&mut self, net: &Net) -> Result<Vec<f64>> {
+        if net.pts.len() < (net.p + 1) * (net.q + 1) {
+            return Err(past_table());
+        }
+        // per derivative, per coordinate: one sum per point
+        let mut sums = vec![0.0; 6 * 4 * GAUSS_POINTS];
+        let products = self.products(net.p, net.q)?;
+        for (a, six) in net.pts.iter().zip(products.chunks_exact(6 * GAUSS_POINTS)) {
+            for (of, b) in sums
+                .chunks_exact_mut(4 * GAUSS_POINTS)
+                .zip(six.chunks_exact(GAUSS_POINTS))
+            {
+                add_to_sums(of, b, a);
+            }
+        }
+        let mut rows = Vec::with_capacity(9 * GAUSS_POINTS);
+        let weights = GW
+            .iter()
+            .flat_map(|g1| GW.iter().map(move |g2| sqrt(g1 * g2)));
+        for (g, w) in weights.enumerate() {
+            let mut h = [HOM_ZERO; 6];
+            for (k, hk) in h.iter_mut().enumerate() {
+                for (c, hkc) in hk.iter_mut().enumerate() {
+                    *hkc = el(&sums, (4 * k + c) * GAUSS_POINTS + g)?;
+                }
+            }
+            let [ruu, ruv, rvv] = euclidean_second(h);
+            for c in 0..3 {
+                rows.push(w * ruu.component(c));
+                rows.push(w * sqrt(2.0) * ruv.component(c));
+                rows.push(w * rvv.component(c));
+            }
+        }
+        Ok(rows)
+    }
+
     /// Degree `p`'s bases, one per point of [`GX`] ([`Self::ensure`] first).
     fn at(&self, p: usize) -> Result<&[Basis]> {
         self.by_degree
             .get(p)
             .and_then(Option::as_deref)
             .ok_or_else(past_table)
+    }
+}
+
+/// Adds `b[g] a` to each point `g`'s sums: `of` holds the four coordinates' one after another.
+fn add_to_sums(of: &mut [f64], b: &[f64], a: &Hom) {
+    let (x, rest) = of.split_at_mut(b.len());
+    let (y, rest) = rest.split_at_mut(b.len());
+    let (z, w) = rest.split_at_mut(b.len());
+    for ((((x, y), z), w), &b) in x.iter_mut().zip(y).zip(z).zip(w).zip(b) {
+        *x += b * a[0];
+        *y += b * a[1];
+        *z += b * a[2];
+        *w += b * a[3];
     }
 }
 
@@ -3365,34 +3457,17 @@ fn fill_hole_with(
             }
             Ok(out)
         };
-        // the bending energy's terms, each squared and summed
-        let energy = |nets: &[Net]| -> Result<Vec<f64>> {
-            let mut out = Vec::new();
-            for net in nets {
-                for (&gx1, &gw1) in GX.iter().zip(&GW) {
-                    for (&gx2, &gw2) in GX.iter().zip(&GW) {
-                        let [ruu, ruv, rvv] = second(net, gx1, gx2)?;
-                        let w = sqrt(gw1 * gw2);
-                        for (uu, (uv, vv)) in [ruu.x, ruu.y, ruu.z]
-                            .into_iter()
-                            .zip([ruv.x, ruv.y, ruv.z].into_iter().zip([rvv.x, rvv.y, rvv.z]))
-                        {
-                            out.push(w * uu);
-                            out.push(w * sqrt(2.0) * uv);
-                            out.push(w * vv);
-                        }
-                    }
-                }
-            }
-            Ok(out)
-        };
 
         // both affine in x: their matrices column by column
         let mut bases = GaussBases::default();
         let x0 = vec![0.0; unknowns];
         let nets0 = nets(&x0)?;
         let c0 = conditions(&nets0)?;
-        let e0 = energy(&nets0)?;
+        // the bending energy's terms, each squared and summed
+        let mut e0 = Vec::new();
+        for net in &nets0 {
+            e0.extend(bases.energy_rows(net)?);
+        }
         let (lc, le) = (c0.len(), e0.len());
         let mut ac = vec![0.0; lc * unknowns];
         let mut ae = vec![0.0; le * unknowns];
@@ -3421,10 +3496,7 @@ fn fill_hole_with(
                     .ok_or_else(past_table)?;
                 if map.change(from, to, out)?.is_none() {
                     // a weight moved (none does): the energy's difference, as worked out at both
-                    let (e_to, e_from) = (
-                        energy(core::slice::from_ref(to))?,
-                        energy(core::slice::from_ref(from))?,
-                    );
+                    let (e_to, e_from) = (bases.energy_rows(to)?, bases.energy_rows(from)?);
                     for ((o, &a), &b) in out.iter_mut().zip(&e_to).zip(&e_from) {
                         *o = a - b;
                     }
@@ -3851,6 +3923,35 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn energy_rows_have_the_bits_of_their_points_taken_one_by_one() {
+        let mut bases = GaussBases::default();
+        for seed in 1..=20 {
+            let (net, moved) = net_and_moved(seed);
+            let turned = Net {
+                p: net.q,
+                q: net.p,
+                pts: net.pts.clone(),
+            };
+            for net in [&net, &moved, &turned] {
+                let got = bases.energy_rows(net).unwrap();
+                let want = energy_rows(net);
+                assert_eq!(got.len(), want.len());
+                let same = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "seed {seed}, degree ({}, {})", net.p, net.q);
+            }
+        }
+        let short = Net {
+            p: 2,
+            q: 2,
+            pts: vec![[0.0, 0.0, 0.0, 1.0]; 8],
+        };
+        assert!(bases.energy_rows(&short).is_err());
     }
 
     /// A rational net of degree (5, 7) with weights of 0.6 .. 1.4 and points spread over a

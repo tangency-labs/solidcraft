@@ -283,7 +283,7 @@ fn dual_run(
             let mut violated = Vec::new();
             let mut worst = -tol;
             pick(cm, b, y, n, rounding, &all, &mut worst, &mut p, |s, i| {
-                if short && s < -tol {
+                if short {
                     violated.push((s, i));
                 }
             })?;
@@ -458,7 +458,11 @@ const SHORTLIST: usize = 1024;
 const FAR_LESS: f64 = 0.1;
 
 /// The first row of `of` with the least value under `worst` into `p`, and its value into `worst`;
-/// each row's value is told to `seen`.
+/// each value under the first `worst` is told to `seen`. A row's value is its [`violation`] when
+/// `rounding`, else its slack `C_i y - b_i`.
+///
+/// The violation is the slack plus a bound that is never negative, so a row whose slack isn't
+/// under the first `worst` has no value that is: its bound is not worked out. Most rows hold.
 #[allow(clippy::too_many_arguments)] // the programme, the rows and the pick so far
 fn pick(
     cm: &[f64],
@@ -471,10 +475,21 @@ fn pick(
     p: &mut usize,
     mut seen: impl FnMut(f64, usize),
 ) -> Result<()> {
+    let from = *worst;
     for four in of.chunks(LANES) {
-        let values = scan_rows(cm, b, y, four, n, rounding)?;
-        for (&i, &s) in four.iter().zip(&values) {
-            seen(s, i);
+        let slacks = scan_rows(cm, b, y, four, n)?;
+        for (&i, &slack) in four.iter().zip(&slacks) {
+            if !(slack < from) {
+                continue;
+            }
+            let s = if rounding {
+                violation(cm, b, y, i, n)?
+            } else {
+                slack
+            };
+            if s < from {
+                seen(s, i);
+            }
             if s < *worst {
                 *worst = s;
                 *p = i;
@@ -487,31 +502,18 @@ fn pick(
 /// The rows a scan sums side by side ([`scan_rows`]).
 const LANES: usize = 4;
 
-/// The values a scan compares for the rows `of` (at most [`LANES`]): [`violation`] when
-/// `rounding`, else the slack `C_i y - b_i`, each row summed in the same order with the same
-/// operations as those compute it. Only the rows' sums are interleaved, so the processor
-/// overlaps four dependent chains of additions instead of waiting on one.
-fn scan_rows(
-    cm: &[f64],
-    b: &[f64],
-    y: &[f64],
-    of: &[usize],
-    n: usize,
-    rounding: bool,
-) -> Result<[f64; LANES]> {
+/// The slacks `C_i y - b_i` of the rows `of` (at most [`LANES`]), each summed in the order of its
+/// columns. Only the rows' sums are interleaved, so the processor overlaps four dependent chains
+/// of additions instead of waiting on one.
+fn scan_rows(cm: &[f64], b: &[f64], y: &[f64], of: &[usize], n: usize) -> Result<[f64; LANES]> {
     let mut out = [0.0; LANES];
     let &[i0, i1, i2, i3] = of else {
         for (o, &i) in out.iter_mut().zip(of) {
-            *o = if rounding {
-                violation(cm, b, y, i, n)?
-            } else {
-                let ci = row_of(cm, i, n)?;
-                let mut s = -at(b, i)?;
-                for (&c, &yk) in ci.iter().zip(y) {
-                    s += c * yk;
-                }
-                s
-            };
+            let mut s = -at(b, i)?;
+            for (&c, &yk) in row_of(cm, i, n)?.iter().zip(y) {
+                s += c * yk;
+            }
+            *o = s;
         }
         return Ok(out);
     };
@@ -521,31 +523,14 @@ fn scan_rows(
         row_of(cm, i2, n)?,
         row_of(cm, i3, n)?,
     );
-    let bs = [at(b, i0)?, at(b, i1)?, at(b, i2)?, at(b, i3)?];
-    let mut s = bs.map(|v| -v);
-    let rows = r0.iter().zip(r1).zip(r2).zip(r3).zip(y);
-    if rounding {
-        let mut size = bs.map(f64::abs);
-        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
-            let t = [c0 * yk, c1 * yk, c2 * yk, c3 * yk];
-            for ((sj, zj), tj) in s.iter_mut().zip(size.iter_mut()).zip(t) {
-                *sj += tj;
-                *zj += tj.abs();
-            }
-        }
-        for ((o, sj), zj) in out.iter_mut().zip(s).zip(size) {
-            *o = sj + (n + 1) as f64 * f64::EPSILON * zj;
-        }
-    } else {
-        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
-            s[0] += c0 * yk;
-            s[1] += c1 * yk;
-            s[2] += c2 * yk;
-            s[3] += c3 * yk;
-        }
-        out = s;
+    let mut s = [-at(b, i0)?, -at(b, i1)?, -at(b, i2)?, -at(b, i3)?];
+    for ((((&c0, &c1), &c2), &c3), &yk) in r0.iter().zip(r1).zip(r2).zip(r3).zip(y) {
+        s[0] += c0 * yk;
+        s[1] += c1 * yk;
+        s[2] += c2 * yk;
+        s[3] += c3 * yk;
     }
-    Ok(out)
+    Ok(s)
 }
 
 /// Row `i`'s slack `C_i y - b_i` past its own rounding bound: the slack plus
