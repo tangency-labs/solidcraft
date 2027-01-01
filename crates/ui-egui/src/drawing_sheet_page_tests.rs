@@ -7223,6 +7223,39 @@ fn esc_during_a_placed_drag_moves_nothing() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
+/// Ctrl+Z with a drag held on the sheet ends the drag and takes back the last step. Going on, the
+/// release moved what was dragged, and the step just taken back could no longer be redone. A drag
+/// the sheet has already moved while the pointer rested goes back where it began.
+#[test]
+fn ctrl_z_during_a_sheet_drag_ends_it_and_leaves_the_step_to_redo() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let placed = h.app.session.doc.to_json();
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [50, 50], "content": "Last step"})).unwrap();
+    let noted = h.app.session.doc.to_json();
+    let from = screen_of(&mut h, table);
+    let by = egui::vec2(40.0, 25.0);
+    let ctrl_z = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    drag_in_frames(&mut h, from, by, 20);
+    assert!(crate::dim_view::preview().is_some(), "the drag is going");
+    h.frame_with_modifiers(vec![ctrl_z.clone()], egui::Modifiers::COMMAND);
+    assert!(crate::dim_view::dragged().is_none(), "Ctrl+Z ended the drag");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.doc.to_json(), placed, "the note is taken back and the table stays");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), noted, "the note can be redone");
+
+    let from = screen_of(&mut h, table);
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), noted, "the rest moved the table");
+    h.frame_with_modifiers(vec![ctrl_z], egui::Modifiers::COMMAND);
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.doc.to_json(), noted, "the table is back where the drag began");
+}
+
 /// A drag that goes on after a command ran with the button held moves in a step after that
 /// command's: the command's own step stays, so one undo takes back the drag's later move alone.
 #[test]
