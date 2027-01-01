@@ -4489,7 +4489,7 @@ fn start_extract_component_worker(
                         return Err(format!("file operation cancelled; {file_note} may already have been written"));
                     }
                     let world = crate::open_meshing::session_world(session);
-                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
                         let _ = b.outline_bounds();
                     });
                     drop(world);
