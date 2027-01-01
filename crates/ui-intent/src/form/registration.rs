@@ -81,7 +81,13 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             | Element::Hint(_)
             | Element::Status(..)
             | Element::Content(
-                Content::Caption(_) | Content::Note(_) | Content::Error(_) | Content::Divider | Content::Heading(_) | Content::Link { .. },
+                Content::Caption(_)
+                | Content::Note(_)
+                | Content::Error(_)
+                | Content::Divider
+                | Content::Heading(_)
+                | Content::ActionHeading { .. }
+                | Content::Link { .. },
             ) => continue,
             Element::Value(..) | Element::Content(Content::ReadOnly(_) | Content::Report(_) | Content::ReportSection { .. }) => Slot::Derived,
             Element::Accessory(Accessory::GeometryPick(..)) | Element::Control(Control::Pick { .. }) => Slot::Pick,

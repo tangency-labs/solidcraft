@@ -8164,19 +8164,29 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let open_id = egui::Id::unique("sc_dialog_refused_open");
             let was_open = ui.data(|m| m.get_temp::<OpenRefusedRows>(open_id));
             let mut open = was_open.filter(|o| o.listing == listing).map(|o| o.rows).unwrap_or_default();
-            let mut listed = refused_list(app, &error, &open);
+            // A Parting Draft's list can put its faces into Keep undrafted.
+            let kept = matches!(d.kind, Kind::PartingDraft { .. }).then(|| sels(d, KEEP_UNDRAFTED));
+            let mut listed = refused_list(app, &error, &open, kept);
             let readouts: Vec<Vec<solidcraft_ui_intent::form::Readout>> =
                 listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
             let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
             let mut chosen: Vec<Option<usize>> = hovered.clone();
             let mut acted: Vec<Option<usize>> = hovered.clone();
+            let mut added: Vec<bool> = vec![false; hovered.len()];
+            let add_all = tr!("refused_faces.add_all");
             let mut fields = Vec::new();
             if let Some(list) = &listed {
                 fields.push(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
                 let mut rows = Vec::new();
-                let events = hovered.iter_mut().zip(chosen.iter_mut()).zip(acted.iter_mut());
-                for ((group, readout), ((hover, choice), act)) in list.groups.iter().zip(readouts).zip(events) {
-                    rows.push(Field::content(&group.heading_id, Content::Heading(&group.reason)));
+                let events = hovered.iter_mut().zip(chosen.iter_mut()).zip(acted.iter_mut()).zip(added.iter_mut());
+                for ((group, readout), (((hover, choice), act), pressed)) in list.groups.iter().zip(readouts).zip(events) {
+                    let heading = match &group.add {
+                        Some((action, missing)) => {
+                            Content::ActionHeading { label: &group.reason, action, icon: "plus", tooltip: add_all, enabled: *missing > 0, pressed }
+                        }
+                        None => Content::Heading(&group.reason),
+                    };
+                    rows.push(Field::content(&group.heading_id, heading));
                     rows.push(Field::content(&group.advice_id, Content::Note(&group.advice)));
                     rows.push(Field::accessory(
                         &group.rows_id,
@@ -8228,6 +8238,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             let rect = render_region(ui, fields);
             if let Some(list) = &listed {
+                let used = chosen.iter().any(Option::is_some) || added.contains(&true);
+                // its rows, and its scroll handle beside them
+                let view = crate::scenario::rect_of("scroll:refused_faces").map(|view| egui::Rect::from_x_y_ranges(rect.x_range(), view.y_range()));
+                let pressed = ui.input(|i| i.pointer.primary_pressed()) && view.is_some_and(|view| ui.rect_contains_pointer(view));
+                if used || pressed {
+                    crate::dialog_drag_undo::on_list(d, ctx, pressed);
+                }
                 ring_refused(app, list, &hovered);
                 // a click on a feature's row opens or closes it
                 let mut toggled = false;
@@ -8243,6 +8260,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 if toggled {
                     ui.data_mut(|m| m.insert_temp(open_id, OpenRefusedRows { listing, rows: open }));
                     ctx.request_repaint();
+                }
+                let target = sels(d, 1).body_names().first().cloned();
+                let (clicked, adds) = refused_picks(app, list, target.as_deref(), &chosen, &added);
+                if keep_picks(d, clicked, adds) {
+                    ctx.request_repaint();
+                    return;
                 }
             }
             if copy {
@@ -8301,17 +8324,37 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
 /// face of a feature's row.
 fn ring_refused(app: &mut SolveApp, list: &RefusedList, hovered: &[Option<usize>]) {
     for (group, hover) in list.groups.iter().zip(hovered) {
-        let faces = match hover.and_then(|i| group.entries.get(i)) {
-            Some(RefusedEntry::Feature { faces, .. }) => faces.as_slice(),
-            Some(RefusedEntry::Face(k)) => std::slice::from_ref(k),
-            None => &[],
-        };
-        for (face, name) in faces.iter().filter_map(|k| group.faces.get(*k)) {
-            if let Some(face) = refused_face_now(app, &list.body, *face, name) {
-                crate::refused_part::ring_listed(app, &list.body, face);
+        let now = match hover.and_then(|i| group.entries.get(i)) {
+            Some(RefusedEntry::Feature { faces, .. }) => refused_faces_now(app, &list.body, faces.iter().filter_map(|k| group.faces.get(*k))),
+            Some(RefusedEntry::Face(k)) => {
+                group.faces.get(*k).and_then(|(face, name)| refused_face_now(app, &list.body, *face, name)).into_iter().collect()
             }
+            None => continue,
+        };
+        for face in now {
+            crate::refused_part::ring_listed(app, &list.body, face);
         }
     }
+}
+
+/// What the `list` puts into Keep undrafted of the dialog's Body, `target`: the face whose own row was
+/// clicked (`chosen`, by group) with the other pieces of its surface, as a click on it in the view picks
+/// them, and every face of a group whose + was pressed (`added`, by group).
+fn refused_picks(app: &SolveApp, list: &RefusedList, target: Option<&str>, chosen: &[Option<usize>], added: &[bool]) -> (Vec<Sel>, Vec<Sel>) {
+    let (mut clicked, mut adds) = (Vec::new(), Vec::new());
+    for ((group, choice), pressed) in list.groups.iter().zip(chosen).zip(added) {
+        if group.takes_click
+            && let Some(RefusedEntry::Face(k)) = choice.and_then(|i| group.entries.get(i))
+            && let Some(face) = group.faces.get(*k)
+        {
+            let picks = listed_face_picks(app, &list.body, target, std::slice::from_ref(face));
+            clicked.extend(picks.iter().flat_map(|pick| crate::viewport::grouped_selection(&app.session, pick)));
+        }
+        if *pressed {
+            adds.extend(listed_face_picks(app, &list.body, target, &group.faces));
+        }
+    }
+    (clicked, adds)
 }
 
 /// How many rows of a refusal's face list show before it scrolls.
@@ -8336,6 +8379,11 @@ struct RefusedRows {
     faces: Vec<(usize, String)>,
     /// What each row stands for ([`refused_entries`]).
     entries: Vec<RefusedEntry>,
+    /// A click on a face's row puts it into Keep undrafted, or takes it out ([`refused_takes_click`]).
+    takes_click: bool,
+    /// The heading's +, which puts every face of the group into Keep undrafted ([`refused_adds_all`]):
+    /// its id, and how many of the faces aren't there yet.
+    add: Option<(String, usize)>,
 }
 
 /// Which features' rows are open in the list of one refusal, `listing`: the dialog's opening and the
@@ -8548,11 +8596,107 @@ fn refused_kind_id(kind: solidcraft_engine::doc::RefusedKind) -> &'static str {
 /// second one (named after its placement).
 pub(crate) fn refused_face_now(app: &SolveApp, body: &str, face: usize, name: &str) -> Option<usize> {
     let st = app.session.model.state();
-    let names = solidcraft_engine::doc::naming::face_names(st.body(body)?);
+    face_now(&solidcraft_engine::doc::naming::face_names(st.body(body)?), face, name)
+}
+
+/// [`refused_face_now`] of each of `faces` (its index and name), the body's names read once. Leaves out
+/// those the body no longer has.
+fn refused_faces_now<'a>(app: &SolveApp, body: &str, faces: impl IntoIterator<Item = &'a (usize, String)>) -> Vec<usize> {
+    let st = app.session.model.state();
+    let Some(body) = st.body(body) else { return Vec::new() };
+    let names = solidcraft_engine::doc::naming::face_names(body);
+    faces.into_iter().filter_map(|(face, name)| face_now(&names, *face, name)).collect()
+}
+
+/// [`refused_face_now`] among a body's face `names`, already read.
+fn face_now(names: &[String], face: usize, name: &str) -> Option<usize> {
     if names.get(face).is_some_and(|n| n == name) {
         return Some(face);
     }
     names.iter().position(|n| n == name)
+}
+
+/// The input of a Parting Draft's dialog that holds the faces to keep undrafted.
+const KEEP_UNDRAFTED: usize = 2;
+
+/// Whether a click on a face refused for `why` puts it into Keep undrafted, or takes it out where it is
+/// there already: a reason whose advice is to keep it undrafted, or where that leaves the face as
+/// drawn, which is the designer's choice; and a face refused because it is kept. Not a round that
+/// can't follow the drafted walls (kept, it is nearly always refused next, as tangent to them), walls
+/// that would grow into each other, or a failure of the draft itself, whose advice is something else.
+pub(crate) fn refused_takes_click(why: solidcraft_engine::doc::RefusedWhy) -> bool {
+    use solidcraft_engine::doc::RefusedWhy as W;
+    matches!(why, W::Undercut | W::HoleAcross | W::DraftedLess | W::NearlySquare | W::FreeformLess | W::Unproved | W::KeptTangent)
+}
+
+/// Whether a group refused for `why` has a + that puts all its faces into Keep undrafted: as
+/// [`refused_takes_click`], except the faces refused because they are there.
+pub(crate) fn refused_adds_all(why: solidcraft_engine::doc::RefusedWhy) -> bool {
+    refused_takes_click(why) && why != solidcraft_engine::doc::RefusedWhy::KeptTangent
+}
+
+/// The listed `faces` of the model's body `body` (each with its name) as clicks on them in the view pick
+/// them: where each is in the body now ([`refused_face_now`]), at a point on the face
+/// ([`points_on_faces`]), named and placed as the view shows the body. A body placed more than once is
+/// picked on the placement `target`, or on its first. Leaves out a face the body no longer has, and one
+/// with no such point.
+pub(crate) fn listed_face_picks(app: &SolveApp, body: &str, target: Option<&str>, faces: &[(usize, String)]) -> Vec<Sel> {
+    let st = app.session.model.state();
+    let Some(now) = st.body(body) else { return Vec::new() };
+    let indices = refused_faces_now(app, body, faces);
+    let points = points_on_faces(now, &indices, &now.body.points_inside_faces(&indices).unwrap_or_default());
+    let mut placed = app.session.placed_document().body_frames_with_source(&st);
+    placed.retain(|(_, definition, ..)| definition == now.definition_name());
+    let at = placed.iter().position(|(world, ..)| Some(world.as_str()) == target).unwrap_or(0);
+    let (body, frame) =
+        placed.into_iter().nth(at).map_or_else(|| (now.name.clone(), solidcraft_engine::doc::IDENTITY), |(world, .., frame)| (world, frame));
+    let pick = |(index, at): (usize, Option<Vec3>)| {
+        at.map(|point| Sel::Face { body: body.clone(), index, point: solidcraft_engine::doc::apply_point(&frame, point) })
+    };
+    indices.into_iter().zip(points).filter_map(pick).collect()
+}
+
+/// A point on each of `faces` of `body`, in their order: the one the kernel found `inside` it
+/// ([`solidcraft_kernel::Body::points_inside_faces`]; empty where that failed for all of them), else the
+/// one `model.faces` lists for it. `None` for a face with neither, which isn't drawn either.
+pub(crate) fn points_on_faces(body: &solidcraft_engine::doc::ModelBody, faces: &[usize], inside: &[Option<(Vec3, Vec3)>]) -> Vec<Option<Vec3>> {
+    let found: Vec<Option<Vec3>> = (0..faces.len()).map(|k| inside.get(k).copied().flatten().map(|(point, _)| point)).collect();
+    if found.iter().all(Option::is_some) {
+        return found;
+    }
+    let listed = solidcraft_engine::doc::naming::face_spots(body);
+    let spot = |face: usize| listed.get(face).copied().flatten().map(|spot| spot.point);
+    found.into_iter().zip(faces).map(|(point, &face)| point.or_else(|| spot(face))).collect()
+}
+
+/// Puts listed faces into a Parting Draft dialog's Keep undrafted: what a click picks, `clicked` (its
+/// face first, then the other pieces of that face's surface), in, or out where the face is in already;
+/// and those of `adds` that aren't in yet, never out. One Undo takes it back. Whether Keep undrafted
+/// changed.
+pub(crate) fn keep_picks(d: &mut Dialog, clicked: Vec<Sel>, adds: Vec<Sel>) -> bool {
+    if !matches!(d.kind, Kind::PartingDraft { .. }) {
+        return false;
+    }
+    let Some(keep) = d.inputs.get(KEEP_UNDRAFTED) else { return false };
+    let places = keep.places;
+    let is_in = |face: &Sel| keep.items.iter().any(|k| crate::selection::same_pick(places, k, face));
+    let missing: Vec<Sel> = adds.into_iter().filter(|a| !is_in(a)).collect();
+    let takes_out = clicked.first().is_some_and(is_in);
+    if clicked.is_empty() && missing.is_empty() {
+        return false;
+    }
+    crate::dialog_drag_undo::before_change(d);
+    let Some(keep) = d.inputs.get_mut(KEEP_UNDRAFTED) else { return false };
+    keep.toggle(missing);
+    if takes_out {
+        keep.items.retain(|k| !clicked.iter().any(|c| crate::selection::same_pick(places, k, c)));
+    } else {
+        keep.toggle(clicked);
+    }
+    d.awaiting_pick = false;
+    d.pick_refused = None;
+    d.error = None;
+    true
 }
 
 /// What a Parting Draft dialog says while its preview builds with holes or inside rounds left as
@@ -8590,8 +8734,9 @@ pub(crate) fn refused_group_text(
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
 /// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2"),
 /// with a feature's faces under one reason folded into one row ("Coil1 · 28 faces") unless `open`
-/// holds that reason's place and the feature.
-fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(usize, String)>) -> Option<RefusedList> {
+/// holds that reason's place and the feature. `kept`: what a Parting Draft's Keep undrafted holds,
+/// which its list can add to; `None` in another tool's dialog.
+fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(usize, String)>, kept: Option<&[Sel]>) -> Option<RefusedList> {
     let refused = app.preview.refused.as_ref()?;
     let shown = app.preview.error.as_deref()?;
     if !(error == shown || error.ends_with(shown)) {
@@ -8606,6 +8751,14 @@ fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(
     // Where any feature's faces fold into one row, every row of the list is a row of a tree, so a
     // feature with one face lines up with those that fold.
     let tree = entries.iter().flatten().any(|entry| matches!(entry, RefusedEntry::Feature { .. }));
+    // The body's face names, read once, where the list can add to Keep undrafted; and the faces kept
+    // undrafted there, which are all of the body drafted, whatever its placement is called.
+    let names_now = kept.and_then(|_| app.session.model.state().body(&refused.body).map(solidcraft_engine::doc::naming::face_names));
+    let kept_now: std::collections::HashSet<usize> =
+        kept.unwrap_or_default().iter().filter_map(|k| if let Sel::Face { index, .. } = k { Some(*index) } else { None }).collect();
+    let is_kept = |face: &solidcraft_engine::doc::RefusedFace| {
+        names_now.as_deref().and_then(|names| face_now(names, face.face, &face.name)).is_some_and(|now| kept_now.contains(&now))
+    };
     let groups = refused
         .groups
         .iter()
@@ -8613,6 +8766,9 @@ fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(
         .enumerate()
         .map(|(g, (group, entries))| {
             let (names, kinds) = (refused_row_names(&group.faces), refused_row_kinds(&group.faces));
+            let takes_click = kept.is_some() && refused_takes_click(group.why);
+            let add = (kept.is_some() && refused_adds_all(group.why))
+                .then(|| (format!("dialog:refused_add:{g}"), group.faces.iter().filter(|face| !is_kept(face)).count()));
             // the faces still to come under the open feature's row just listed
             let mut under = 0;
             let rows = entries
@@ -8644,6 +8800,7 @@ fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(
                         name,
                         selected,
                         flagged: true,
+                        pickable: takes_click && matches!(entry, RefusedEntry::Face(_)),
                         tree: tree.then_some(solidcraft_ui_intent::form::ReadoutTree { depth, shown }),
                         ..Default::default()
                     }
@@ -8659,6 +8816,8 @@ fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(
                 rows,
                 faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
                 entries,
+                takes_click,
+                add,
             }
         })
         .collect();
@@ -10147,6 +10306,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             d.collapsed = collapsed;
             cancel |= closed;
+            // The card is shorter without its refused-faces list, so OK or Cancel can come under the second
+            // click of a double-click on that list's first + or row.
+            let action = if d.drag_undo.ends_list_double_click(ctx) { crate::ui_kit::Action::None } else { action };
+            crate::dialog_drag_undo::after_dialog(&mut d, ctx);
             if app.issue_report.draft.is_none() {
                 match action {
                     crate::ui_kit::Action::Ok => {

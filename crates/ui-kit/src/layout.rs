@@ -736,6 +736,24 @@ pub fn section_heading(ui: &mut Ui, title: &str) {
 
 /// A static section caption with a trailing delete action on the same line.
 pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &str) -> Response {
+    heading_with_action(ui, title, action_name, |ui, _| super::bin_button(ui, tooltip))
+}
+
+/// A static section caption with one icon button at its end, on the same line, as
+/// [`removable_heading`] has its delete button: `icon` with `tooltip` on hover, off when not
+/// `enabled`. The button is published as `action_name`. A caption cut to its room shows all of it on
+/// hover.
+pub fn action_heading(ui: &mut Ui, title: &str, action_name: &str, icon: &str, tooltip: &str, enabled: bool) -> Response {
+    heading_with_action(ui, title, action_name, |ui, rect| {
+        solidcraft_ui_registry::publish_handle(action_name, rect.center());
+        solidcraft_ui_registry::publish_rect(action_name, rect);
+        ui.add_enabled_ui(enabled, |ui| super::actions::icon_button_at(ui, rect, icon, tooltip)).inner
+    })
+}
+
+/// A static section caption with the control `add` at its end, on the same line, in the square it is
+/// given.
+fn heading_with_action(ui: &mut Ui, title: &str, action_name: &str, add: impl FnOnce(&mut Ui, egui::Rect) -> Response) -> Response {
     let t = Tokens::get();
     let size = t.control_height.min(dimension(ui.available_width()));
     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height), egui::Sense::hover());
@@ -749,10 +767,13 @@ pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &
         action.min.x = action.right() - size;
         caption.max.x = (action.left() - t.space_4).max(rect.left());
     }
-    let _ = paint_section_heading(ui, title, caption);
+    if paint_section_heading(ui, title, caption) {
+        ui.interact(caption, ui.make_persistent_id(("heading_with_action", action_name)), egui::Sense::hover())
+            .backing_on_hover_text(solidcraft_ui_text::tr_label(title));
+    }
     ui.scope_builder(egui::UiBuilder::new().max_rect(action).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(action));
-        named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
+        named_control(ui, action_name, |ui| add(ui, action))
     })
     .inner
 }

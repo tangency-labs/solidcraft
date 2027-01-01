@@ -15100,6 +15100,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
     }
     let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
+    // The second click of a double-click on a dialog's refused-faces list picks nothing behind the list either.
+    let menu_click = menu_click || app.dialog.as_ref().is_some_and(|d| d.drag_undo.ends_list_double_click(ui.ctx()));
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }

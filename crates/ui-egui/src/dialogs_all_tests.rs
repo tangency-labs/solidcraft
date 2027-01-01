@@ -9441,6 +9441,11 @@ fn bores_and_two_rounds_refused(h: &mut Harness) -> u64 {
 /// list's rectangle and how far it scrolled.
 fn open_and_scroll_the_refused_list(h: &mut Harness, id: u64) -> (egui::Rect, f64) {
     h.app.edit_feature(id);
+    scroll_the_refused_list(h)
+}
+
+/// [`open_and_scroll_the_refused_list`] in the dialog already open.
+fn scroll_the_refused_list(h: &mut Harness) -> (egui::Rect, f64) {
     first_heading_shown(h, 6);
     let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
     h.call("ui.scroll", json!({"x": list.center().x, "y": list.center().y, "delta": -1000}));
@@ -9521,4 +9526,363 @@ fn a_refused_list_with_more_below_shows_its_scroll_handle_without_a_hover() {
     let strip = egui::Rect::from_min_max(egui::pos2(list.right(), list.top()), egui::pos2(list.right() + 12.0, list.bottom()));
     let painted: usize = h.shapes.iter().map(|c| handles_in(&c.shape, strip)).sum();
     assert!(painted > 0, "a scroll handle beside the list's rows while the pointer is away");
+}
+
+/// The faces in a Parting Draft dialog's Keep undrafted, in pick order.
+fn kept_undrafted(h: &Harness) -> Vec<Sel> {
+    h.app.dialog.as_ref().and_then(|d| d.inputs.get(2)).map(|i| i.items.clone()).unwrap_or_default()
+}
+
+/// A click on a face in a refused Parting Draft's list puts that face into Keep undrafted, as a click
+/// on it in the view would: a bore's wall of the body being drafted, at a point on it. Undo takes the
+/// click back, and leaves the design as it was.
+#[test]
+fn a_click_on_a_refused_face_puts_it_into_keep_undrafted_and_undo_takes_it_back() {
+    use cad_geom::det::DetMath;
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = twelve_bores_refused(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    assert!(kept_undrafted(&h).is_empty(), "the setup: nothing kept");
+    let refused: Vec<String> = h.app.preview.refused.as_ref().map(|r| r.groups[0].faces.iter().map(|f| f.name.clone()).collect()).unwrap_or_default();
+    assert_eq!(refused.len(), 12, "the setup: the twelve bores under one reason");
+    let depth = h.app.session.undo.len();
+    let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+    let (row, at) = scenario::handles("dialog:pick:0:").into_iter().find(|(_, at)| list.shrink(4.0).contains(*at)).expect("a face's row in view");
+    let k: usize = row.rsplit(':').next().and_then(|i| i.parse().ok()).expect("the row's place");
+    h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    h.frames(2);
+    let kept = kept_undrafted(&h);
+    let [Sel::Face { body, index, point }] = kept.as_slice() else { panic!("{row}: one face kept, not {kept:?}") };
+    assert_eq!(body, "Part");
+    let names = solidcraft_engine::doc::naming::face_names(h.app.session.model.state().body("Part").expect("the part"));
+    assert_eq!(names.get(*index), refused.get(k), "{row} keeps the face it lists");
+    // on one bore's wall: 0.6 from its axis, which runs along X at z = 5 and y = -11, -9, … 11
+    let off = (0..12).map(|i| (point.y + 11.0 - 2.0 * f64::from(i)).det_hypot(point.z - 5.0)).fold(f64::INFINITY, f64::min);
+    assert!((off - 0.6).abs() < 1e-6, "{row}'s point {point:?} is {off} from the nearest bore's axis");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(kept_undrafted(&h).is_empty(), "Undo takes the click back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+}
+
+/// A reason whose faces can be kept undrafted has a + on its heading that puts them all into Keep
+/// undrafted at once, which one Undo takes back.
+#[test]
+fn a_reason_s_plus_puts_all_its_faces_into_keep_undrafted_in_one_undo_step() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = twelve_bores_refused(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    let depth = h.app.session.undo.len();
+    let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
+    // at the button's outer edge, which the list's scroll handle must leave free
+    h.call("ui.click", json!({"x": plus.right() - 2.0, "y": plus.center().y}));
+    h.frames(2);
+    let kept = kept_undrafted(&h);
+    assert_eq!(kept.len(), 12, "every bore's wall: {kept:?}");
+    assert!(kept.iter().all(|k| matches!(k, Sel::Face { body, .. } if body == "Part")), "{kept:?}");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "one Undo takes all twelve back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+}
+
+/// Rounds that can't follow the drafted walls take neither a click nor a +: kept undrafted, a round
+/// tangent to a drafted wall is refused next. Their Fillet's row still opens, and keeps nothing. The
+/// holes beside them have their +.
+#[test]
+fn rounds_that_can_t_follow_have_no_plus_and_their_row_still_opens() {
+    use solidcraft_engine::doc::RefusedWhy;
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = bores_and_two_rounds_refused(&mut h);
+    let (list, _) = open_and_scroll_the_refused_list(&mut h, draft);
+    let whys: Vec<RefusedWhy> = h.app.preview.refused.as_ref().map(|r| r.groups.iter().map(|g| g.why).collect()).unwrap_or_default();
+    let place = |why| whys.iter().position(|w| *w == why).unwrap_or_else(|| panic!("the setup: {why:?} in {whys:?}"));
+    let (rounds, holes) = (place(RefusedWhy::TooLittle), place(RefusedWhy::HoleAcross));
+    assert!(scenario::rect_of(&format!("dialog:refused_add:{rounds}")).is_none(), "no + for the rounds");
+    assert!(scenario::rect_of(&format!("dialog:refused_add:{holes}")).is_some(), "the holes have theirs");
+    let fold = scenario::handle_at(&format!("dialog:list:{rounds}:0")).expect("the rounds' Fillet's row");
+    assert!(list.contains(fold), "the setup: the row is in the list's view ({fold:?} in {list:?})");
+    h.call("ui.click", json!({"x": fold.x, "y": fold.y}));
+    h.frames(2);
+    assert!(kept_undrafted(&h).is_empty(), "opening the Fillet's row keeps nothing");
+    assert!(scenario::rect_of(&format!("dialog:report:{rounds}:1")).is_some(), "its faces show");
+    assert!(scenario::handle_at(&format!("dialog:pick:{rounds}:1")).is_none(), "and take no click");
+    h.app.dialog = None;
+    h.frame();
+    open_and_scroll_the_refused_list(&mut h, draft);
+    assert!(scenario::rect_of(&format!("dialog:report:{rounds}:1")).is_none(), "the dialog opened again, the row is closed");
+}
+
+/// Opening a feature's row in the list changes nothing, so Undo after it still takes back the face put
+/// into Keep undrafted before it.
+#[test]
+fn undo_takes_back_a_listed_face_after_a_feature_s_row_is_opened() {
+    use solidcraft_engine::doc::RefusedWhy;
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = bores_and_two_rounds_refused(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    let depth = h.app.session.undo.len();
+    let holes = h.app.preview.refused.as_ref().and_then(|r| r.groups.iter().position(|g| g.why == RefusedWhy::HoleAcross)).expect("the holes");
+    let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+    let bore = scenario::handles(&format!("dialog:pick:{holes}:")).into_iter().find(|(_, at)| list.shrink(4.0).contains(*at));
+    let (_, bore) = bore.expect("a bore's row in view");
+    h.call("ui.click", json!({"x": bore.x, "y": bore.y}));
+    h.frames(2);
+    assert_eq!(kept_undrafted(&h).len(), 1, "the setup: the bore's wall is kept undrafted");
+    // the draft is refused again, for the other bores and the rounds
+    let (list, _) = scroll_the_refused_list(&mut h);
+    let height = || scenario::count_of("scroll:refused_faces:content_height").unwrap_or_default();
+    let closed = height();
+    let (_, row) = scenario::handles("dialog:list:").into_iter().find(|(_, at)| list.shrink(4.0).contains(*at)).expect("the Fillet's row in view");
+    h.call("ui.click", json!({"x": row.x, "y": row.y}));
+    h.frames(4);
+    assert!(height() > closed + 1.0, "the setup: the row opens");
+    assert_eq!(kept_undrafted(&h).len(), 1, "opening it leaves the bore's wall in");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "Undo takes the bore's wall back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+}
+
+/// Dragging the list's scroll handle, double-clicking in the list and using a row with the Space key
+/// change nothing else, so Undo after them still takes back the face put into Keep undrafted before, and
+/// not the design's last step.
+#[test]
+fn undo_takes_back_a_listed_face_after_the_list_is_scrolled_double_clicked_or_used_by_key() {
+    use solidcraft_engine::doc::RefusedWhy;
+    crate::i18n::install();
+    for gesture in ["the scroll handle", "a face's row", "a feature's row", "Space on a feature's row"] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+        let draft = bores_and_two_rounds_refused(&mut h);
+        h.app.edit_feature(draft);
+        first_heading_shown(&mut h, 6);
+        let depth = h.app.session.undo.len();
+        let holes = h.app.preview.refused.as_ref().and_then(|r| r.groups.iter().position(|g| g.why == RefusedWhy::HoleAcross)).expect("the holes");
+        let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+        let bore = scenario::handles(&format!("dialog:pick:{holes}:")).into_iter().find(|(_, at)| list.shrink(4.0).contains(*at));
+        let (_, bore) = bore.expect("a bore's row in view");
+        h.call("ui.click", json!({"x": bore.x, "y": bore.y, "double": gesture == "a face's row"}));
+        h.frames(2);
+        assert_eq!(kept_undrafted(&h).len(), 1, "{gesture}: the setup: the bore's wall is kept undrafted");
+        // the draft is refused again, for the other bores and the rounds
+        first_heading_shown(&mut h, 6);
+        if gesture == "the scroll handle" {
+            let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+            let (x, y) = (list.right() + 5.0, list.top() + 20.0);
+            h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y + 40.0, "steps": 4}));
+            h.frames(4);
+            let offset = scenario::count_of("scroll:refused_faces:offset").unwrap_or_default();
+            assert!(offset > 10.0, "the setup: the handle scrolls the list (offset {offset})");
+        } else if gesture != "a face's row" {
+            let (list, _) = scroll_the_refused_list(&mut h);
+            let height = || scenario::count_of("scroll:refused_faces:content_height").unwrap_or_default();
+            let closed = height();
+            let row = scenario::handles("dialog:list:").into_iter().find(|(_, at)| list.shrink(4.0).contains(*at));
+            let (_, row) = row.expect("the Fillet's row in view");
+            if gesture == "a feature's row" {
+                h.call("ui.click", json!({"x": row.x, "y": row.y, "double": true}));
+                h.frames(4);
+            } else {
+                let id = h.ctx.viewport(|v| {
+                    let mut widgets = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets.iter());
+                    widgets.find(|w| w.sense.senses_click() && w.rect.center().distance(row) < 0.5).map(|w| w.id)
+                });
+                let id = id.expect("the row takes the keyboard");
+                h.ctx.memory_mut(|m| m.request_focus(id));
+                h.frames(2);
+                // a keyboard sends the key and its text
+                let modifiers = egui::Modifiers::NONE;
+                let space = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers };
+                h.frame_with(vec![space(true), egui::Event::Text(" ".to_owned())]);
+                h.frame_with(vec![space(false)]);
+                h.frames(4);
+                h.ctx.memory_mut(|m| m.surrender_focus(id));
+                h.frame();
+            }
+            assert!(height() > closed + 1.0, "{gesture}: the setup: the row opens, and doesn't close again");
+        }
+        assert_eq!(kept_undrafted(&h).len(), 1, "{gesture} leaves the bore's wall in");
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "{gesture}: Undo takes the bore's wall back");
+        assert_eq!(h.app.session.undo.len(), depth, "{gesture}: and leaves the design as it was");
+    }
+}
+
+/// A click in four frames or so. (`ui.click` would wait for the preview, longer than a double-click lasts.)
+fn click_without_waiting(h: &mut Harness, at: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Primary;
+        h.frame_with(vec![egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    h.frames(3);
+}
+
+/// Without its list the dialog is shorter, and its OK comes up under the first +. The second click of a
+/// double-click on that + does not press it: the dialog stays open, with the faces in.
+#[test]
+fn a_double_click_on_the_first_plus_does_not_press_ok() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = twelve_bores_refused(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    let depth = h.app.session.undo.len();
+    let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
+    let at = egui::pos2(plus.center().x, plus.top() + 2.0);
+    click_without_waiting(&mut h, at);
+    assert_eq!(kept_undrafted(&h).len(), 12, "the setup: every bore's wall is kept undrafted");
+    let ok = scenario::handle_at("dialog:ok").expect("the dialog's OK");
+    assert!((ok.y - at.y).abs() < 14.0 && (ok.x - at.x).abs() < 35.0, "the setup: OK ({ok:?}) is under the pointer ({at:?})");
+    click_without_waiting(&mut h, at);
+    assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "the second click doesn't press OK");
+    h.app.preview.wait_for_worker();
+    h.frames(4);
+    assert_eq!(kept_undrafted(&h).len(), 12, "and the faces are in");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "one Undo takes them back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+}
+
+/// The list goes away while the preview runs for a face clicked in it, and for good where the draft then
+/// builds. The second click of a double-click lands on what was behind it: the part, here, whose top face
+/// it must not pick, in one view or two side by side. One Undo takes the double-click back.
+#[test]
+fn a_double_click_on_a_refused_face_picks_nothing_behind_the_list() {
+    crate::i18n::install();
+    for side_by_side in [false, true] {
+        double_click_over_the_part(side_by_side);
+    }
+}
+
+fn double_click_over_the_part(side_by_side: bool) {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let s = &mut h.app.session;
+    s.execute("solid.box", &json!({"length": 400, "width": 300, "height": 20, "corner": [-200, -150, -10], "body_name": "Part"})).unwrap();
+    let bore = json!({"radius": 0.6, "height": 500, "base": [-250, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "Bore"});
+    s.execute("solid.cylinder", &bore).unwrap();
+    let draft = failed_parting_draft(&mut h);
+    h.call("ui.view", json!({"view": "top"}));
+    h.frames(60);
+    h.call("ui.camera", json!({"target": [20, 20, 10], "distance": 60}));
+    if side_by_side {
+        // (the second view is a copy of the first)
+        assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+        h.frames(4);
+    }
+    h.app.edit_feature(draft);
+    h.app.dialog.as_mut().expect("the dialog").active = 2;
+    first_heading_shown(&mut h, 6);
+    let depth = h.app.session.undo.len();
+    let click = click_without_waiting;
+    let row = scenario::handle_at("dialog:pick:0:0").expect("the bore's row");
+    click(&mut h, row);
+    assert_eq!(kept_undrafted(&h).len(), 1, "the setup: the bore's wall is kept undrafted");
+    assert!(scenario::handle_at("dialog:pick:0:0").is_none(), "the setup: the list is gone before the second click");
+    click(&mut h, row);
+    assert_eq!(kept_undrafted(&h).len(), 1, "the second click of the double-click picks nothing");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    first_heading_shown(&mut h, 6);
+    assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "one Undo takes the double-click back");
+    assert_eq!(h.app.session.undo.len(), depth, "and leaves the design as it was");
+    // A second click that comes later is a click of its own, on the part.
+    h.frames(40);
+    let row = scenario::handle_at("dialog:pick:0:0").expect("the bore's row again");
+    click(&mut h, row);
+    h.frames(40);
+    click(&mut h, row);
+    assert_eq!(kept_undrafted(&h).len(), 2, "the setup: the part is behind the list");
+}
+
+/// A listed face the kernel gives no point inside is picked at the point `model.faces` lists for it,
+/// and the others keep their own: for one such face, and for all of them where the kernel's answer
+/// failed as a whole. So a click or a + always has a face to keep undrafted.
+#[test]
+fn a_listed_face_without_a_point_inside_is_kept_at_the_point_model_faces_lists() {
+    let mut h = Harness::new();
+    block_with_twelve_bores(&mut h);
+    let reply = h.app.run("model.faces", json!({"body": "Part"})).unwrap();
+    let listed: Vec<Vec3> = reply["faces"].as_array().unwrap().iter().map(|f| serde_json::from_value(f["point"].clone()).unwrap()).collect();
+    let state = h.app.session.model.state();
+    let part = state.body("Part").unwrap();
+    let faces: Vec<usize> = (0..listed.len()).rev().collect();
+    assert_eq!(faces.len(), 18, "six sides and twelve bores");
+    let inside = part.body.points_inside_faces(&faces).unwrap();
+    assert!(inside.iter().all(Option::is_some));
+
+    let points = |inside: &[Option<(Vec3, Vec3)>]| crate::dialogs::points_on_faces(part, &faces, inside);
+    let found: Vec<Option<Vec3>> = inside.iter().map(|at| at.map(|(point, _)| point)).collect();
+    assert_eq!(points(&inside), found, "the kernel's points where it gives them");
+    for (gone, &face) in faces.iter().enumerate() {
+        let mut without = inside.clone();
+        without[gone] = None;
+        let mut expected = found.clone();
+        expected[gone] = Some(listed[face]);
+        assert_eq!(points(&without), expected, "face {face}");
+    }
+    let all_listed: Vec<Option<Vec3>> = faces.iter().map(|&face| Some(listed[face])).collect();
+    assert_eq!(points(&[]), all_listed, "no answer at all");
+    for (face, point) in listed.iter().enumerate() {
+        assert_eq!(part.body.face_at(*point, 1e-6), Some(face), "{point:?} picks its own face");
+    }
+
+    // the list itself, with the kernel stopped at its first check, so that it answers for no face
+    let named: Vec<(usize, String)> = solidcraft_engine::doc::naming::face_names(part).iter().cloned().enumerate().collect();
+    let (picks, stopped) = solidcraft_kernel::within_polls(1, || crate::dialogs::listed_face_picks(&h.app, "Part", None, &named));
+    assert!(stopped, "the setup: the kernel was stopped");
+    let picked: Vec<usize> = picks.iter().filter_map(|pick| if let Sel::Face { index, .. } = pick { Some(*index) } else { None }).collect();
+    assert_eq!(picked, (0..18).collect::<Vec<_>>(), "every face is picked all the same");
+}
+
+/// What the list does to Keep undrafted: a click puts its face in, or takes it out where it is in; a +
+/// puts in the faces that aren't there yet, and takes none out. Only a Parting Draft's dialog takes
+/// them, and only for the reasons that keeping a face undrafted answers.
+#[test]
+fn the_refused_list_s_clicks_toggle_a_face_and_its_plus_only_adds() {
+    use crate::dialogs::{keep_picks, refused_adds_all, refused_takes_click};
+    use solidcraft_engine::doc::RefusedWhy as W;
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    assert_eq!(d.inputs[2].label, "Keep undrafted");
+    let face = |index: usize| Sel::Face { body: "Part".into(), index, point: Vec3::new(index as f64, 0.0, 0.0) };
+    assert!(keep_picks(&mut d, vec![face(1)], vec![]));
+    assert_eq!(d.inputs[2].items, [face(1)]);
+    assert!(keep_picks(&mut d, vec![], vec![face(1), face(2)]), "the + adds the one not kept");
+    assert_eq!(d.inputs[2].items, [face(1), face(2)], "and leaves the kept one in");
+    assert!(!keep_picks(&mut d, vec![], vec![face(1), face(2)]), "all kept: the + changes nothing");
+    assert!(keep_picks(&mut d, vec![face(1)], vec![]), "a click on a kept face");
+    assert_eq!(d.inputs[2].items, [face(2)], "takes it out");
+    // a face whose surface has another piece, 4: a click picks both, the face clicked first
+    assert!(keep_picks(&mut d, vec![face(3), face(4)], vec![]));
+    assert_eq!(d.inputs[2].items, [face(2), face(3), face(4)]);
+    assert!(keep_picks(&mut d, vec![face(4), face(3)], vec![]));
+    assert_eq!(d.inputs[2].items, [face(2)], "both go out together");
+    assert!(keep_picks(&mut d, vec![], vec![face(3)]), "a + put only one in");
+    assert!(keep_picks(&mut d, vec![face(3), face(4)], vec![]));
+    assert_eq!(d.inputs[2].items, [face(2)], "a click on the one that is in takes it out, and doesn't put the other in");
+    let mut other = Dialog::for_command(&h.app, "solid.shell").unwrap();
+    assert!(!keep_picks(&mut other, vec![face(1)], vec![]), "another tool's dialog");
+    for why in [W::Undercut, W::HoleAcross, W::DraftedLess, W::NearlySquare, W::FreeformLess, W::Unproved] {
+        assert!(refused_takes_click(why) && refused_adds_all(why), "{why:?}");
+    }
+    assert!(refused_takes_click(W::KeptTangent) && !refused_adds_all(W::KeptTangent), "a click takes a kept face out");
+    for why in [W::TooLittle, W::GrowsInto, W::GrowsIntoOnFloor, W::GrowsIntoUnlisted, W::Closes, W::FailsCheck, W::Other] {
+        assert!(!refused_takes_click(why) && !refused_adds_all(why), "{why:?}");
+    }
 }

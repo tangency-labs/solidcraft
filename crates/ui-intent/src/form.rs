@@ -665,6 +665,17 @@ pub enum Content<'a> {
     Error(&'a str),
     Divider,
     Heading(&'a str),
+    /// A section heading with one small icon button at its end, such as a refusal's reason with the +
+    /// that adds all its faces to Keep undrafted. `action` names the button for automation;
+    /// `pressed` says it was pressed this frame.
+    ActionHeading {
+        label: &'a str,
+        action: &'a str,
+        icon: &'static str,
+        tooltip: &'a str,
+        enabled: bool,
+        pressed: &'a mut bool,
+    },
     ReadOnly(&'a str),
     Link {
         label: &'a str,
@@ -717,6 +728,9 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// A click anywhere on the row chooses it, and it is drawn as the others are (a refused face a
+    /// click puts into the tool's input), where a [`Readout::selected`] row is drawn as a pick button.
+    pub pickable: bool,
     /// Where the row stands in a tree of rows (a refusal's features and, under one that is open,
     /// its faces); `None` in a plain list.
     pub tree: Option<ReadoutTree>,

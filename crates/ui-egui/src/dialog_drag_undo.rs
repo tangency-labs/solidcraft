@@ -108,6 +108,14 @@ pub(crate) struct DragUndo {
     clicked: Option<Values>,
     /// Something was picked into the dialog since the last press ([`DragUndo::picked`]).
     picked: bool,
+    /// The steps that typing forgot, and the pass it did so in ([`on_list`] gives them back).
+    typed_over: Option<(u64, Vec<Values>, Vec<Values>)>,
+    /// The refused-faces list was pressed in this frame ([`on_list`]).
+    list_pressed: bool,
+    /// The last press was on that list, or ended a double-click begun on it.
+    on_list: bool,
+    /// The press before the last one was.
+    after_list: bool,
     undo: Vec<Values>,
     redo: Vec<Values>,
 }
@@ -175,6 +183,22 @@ impl DragUndo {
         self.picked = true;
     }
 
+    /// This frame ends a double-click begun on the refused-faces list, which goes away while the
+    /// preview runs for what the first click picked: the second click picks and presses nothing of
+    /// what it lands on.
+    pub(crate) fn ends_list_double_click(&self, ctx: &egui::Context) -> bool {
+        let primary = egui::PointerButton::Primary;
+        (self.on_list || self.after_list) && ctx.input(|i| i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary))
+    }
+
+    /// The press or click under way is no plain click: it forgets nothing.
+    fn not_plain(&mut self) {
+        self.pressed = None;
+        self.dragged = false;
+        self.clicked = None;
+        self.picked = false;
+    }
+
     fn keep(&mut self, before: Values) {
         if self.undo.len() == KEPT {
             self.undo.remove(0);
@@ -235,12 +259,20 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
     if typed && !keeps_matches(d) {
         let track = &mut d.drag_undo;
         let (pressed, pull) = (track.pressed.take(), track.pull);
+        // (the first of several views has them)
+        let pass = ctx.cumulative_pass_nr();
+        if track.typed_over.as_ref().is_none_or(|(at, ..)| *at != pass) {
+            track.typed_over = Some((pass, std::mem::take(&mut track.undo), std::mem::take(&mut track.redo)));
+        }
         track.forget();
         // A size arrow still held goes back to where it was pressed, whatever is typed meanwhile
         // (#41195).
         if pull != Pull::None {
             (track.pressed, track.pull) = (pressed, pull);
         }
+    }
+    if d.drag_undo.ends_list_double_click(ctx) {
+        d.drag_undo.clicked = None;
     }
     settle(d);
     if pressed {
@@ -278,20 +310,49 @@ pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json:
     keep_now(d, values);
 }
 
-/// One of the dialog's own buttons is about to change it at once (Align's Keep match, Flip match,
-/// Undo last match, Clear matches, #37728): that goes back with Undo as a pick does.
+/// One of the dialog's own buttons or rows is about to change it at once (Align's Keep match, Flip
+/// match, Undo last match, Clear matches, #37728; a refused-faces list's faces put into Keep
+/// undrafted): that goes back with Undo as a pick does.
 pub(crate) fn before_change(d: &mut Dialog) {
     let values = Values::of(d);
     keep_now(d, values);
 }
 
-fn keep_now(d: &mut Dialog, before: Values) {
+/// The refused-faces list is `pressed` in this frame, anywhere in it or on its scroll handle, or one
+/// of its rows or buttons is used. That is no plain click, and the Space that uses a row is no typing,
+/// so the steps before it stay. What it picks is a step of its own ([`before_change`]). The dialog is
+/// drawn after the views, so [`track`] has seen this frame's press, click or text already.
+pub(crate) fn on_list(d: &mut Dialog, ctx: &egui::Context, pressed: bool) {
     let track = &mut d.drag_undo;
-    track.pressed = None;
-    track.dragged = false;
-    track.clicked = None;
-    track.picked = false;
-    track.keep(before);
+    track.not_plain();
+    track.list_pressed |= pressed;
+    if let Some((pass, undo, redo)) = track.typed_over.take()
+        && pass == ctx.cumulative_pass_nr()
+    {
+        (track.undo, track.redo) = (undo, redo);
+    }
+}
+
+/// Once a frame, after the dialog is drawn: which presses were on its refused-faces list, for
+/// [`DragUndo::ends_list_double_click`]. The click that ends such a double-click is no plain click.
+/// The steps that this frame's typing forgot can't come back any more.
+pub(crate) fn after_dialog(d: &mut Dialog, ctx: &egui::Context) {
+    let again = d.drag_undo.ends_list_double_click(ctx);
+    let track = &mut d.drag_undo;
+    track.typed_over = None;
+    if again {
+        track.not_plain();
+    }
+    let listed = std::mem::take(&mut track.list_pressed);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        track.after_list = std::mem::replace(&mut track.on_list, listed);
+    }
+    track.on_list |= again;
+}
+
+fn keep_now(d: &mut Dialog, before: Values) {
+    d.drag_undo.not_plain();
+    d.drag_undo.keep(before);
 }
 
 /// Esc while a size arrow is pulled: the dialog's values from before the press come back, with no

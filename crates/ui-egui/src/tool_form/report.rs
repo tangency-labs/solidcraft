@@ -50,6 +50,12 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
         Content::Heading(label) => {
             ui_kit::section_heading(ui, label);
         }
+        Content::ActionHeading { label, action, icon, tooltip, enabled, pressed } => {
+            let response = ui_kit::action_heading(ui, label, action, icon, tooltip, enabled);
+            // The second click of a double-click may be on the next heading's, moved up meanwhile.
+            *pressed = enabled && response.clicked() && !response.double_clicked() && !response.triple_clicked();
+            *control_rect = Some(response.rect);
+        }
         Content::ReadOnly(text) => {
             ui_kit::read_only_text(ui, text);
         }

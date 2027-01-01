@@ -306,7 +306,9 @@ impl Panel {
             | E::Status(s, _)
             | E::Accessory(A::Notice { message: s, .. } | A::InactiveGroup(s))
             | E::Content(C::Note(s) | C::Error(s) | C::ReadOnly(s) | C::Caption(s)) => NodeKind::Text { role: TextRole::Note, text: text(s) },
-            E::Content(C::Heading(s)) | E::Accessory(A::GroupHeading(s)) => NodeKind::Text { role: TextRole::Heading, text: text(s) },
+            E::Content(C::Heading(s) | C::ActionHeading { label: s, .. }) | E::Accessory(A::GroupHeading(s)) => {
+                NodeKind::Text { role: TextRole::Heading, text: text(s) }
+            }
             E::Content(C::Divider) | E::Accessory(A::WeldReferenceLine { .. }) => NodeKind::Separator,
             E::Value(label, s)
             | E::Accessory(

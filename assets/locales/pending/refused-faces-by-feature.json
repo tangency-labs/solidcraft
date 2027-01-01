@@ -1,5 +1,6 @@
 {
   "en": {
+    "refused_faces.add_all": "Add all to Keep undrafted",
     "refused_faces.closes_advice_one": "Use a smaller angle, or leave it out.",
     "refused_faces.drafted_less_advice_one": "Give it at least {angle} where it's made: its sketch or an earlier draft.",
     "refused_faces.feature_faces": "{feature} · {count} faces",
@@ -15,6 +16,7 @@
     "refused_faces.unproved_advice_one": "Draft this face by hand."
   },
   "ar": {
+    "refused_faces.add_all": "إضافة الكل إلى «الإبقاء دون ميل»",
     "refused_faces.closes_advice_one": "استخدم زاوية أصغر، أو استبعده.",
     "refused_faces.drafted_less_advice_one": "امنحه {angle} على الأقل حيث يُنشأ: في رسمه أو في ميل سابق.",
     "refused_faces.feature_faces": "{feature} · {count} أوجه",
@@ -30,6 +32,7 @@
     "refused_faces.unproved_advice_one": "أضف الميل إلى هذا الوجه يدويًا."
   },
   "de": {
+    "refused_faces.add_all": "Alle zu „Ohne Formschräge lassen“ hinzufügen",
     "refused_faces.closes_advice_one": "Verwenden Sie einen kleineren Winkel oder lassen Sie sie weg.",
     "refused_faces.drafted_less_advice_one": "Geben Sie ihr dort, wo sie entsteht, mindestens {angle}: in ihrer Skizze oder einer früheren Formschräge.",
     "refused_faces.feature_faces": "{feature} · {count} Flächen",
@@ -48,6 +51,7 @@
     "refused_faces.freeform_less_advice_one": "This is a freeform face, which Parting Draft can't tilt. Keep undrafted if it draws from the mould; otherwise build draft into {feature}."
   },
   "he": {
+    "refused_faces.add_all": "הוסף את כולן ל„השאר ללא שיפוע”",
     "refused_faces.closes_advice_one": "השתמשו בזווית קטנה יותר, או השמיטו אותה.",
     "refused_faces.drafted_less_advice_one": "תנו לה לפחות {angle} במקום שבו היא נוצרת: בסקיצה שלה או בשיפוע קודם.",
     "refused_faces.feature_faces": "{feature} · {count} פאות",
@@ -63,6 +67,7 @@
     "refused_faces.unproved_advice_one": "הוסיפו שיפוע לפאה הזו ידנית."
   },
   "ja": {
+    "refused_faces.add_all": "すべて「抜き勾配を付けない」に追加",
     "refused_faces.closes_advice_one": "角度を小さくするか、この面を除外してください。",
     "refused_faces.drafted_less_advice_one": "この面の作成元（スケッチまたは前の抜き勾配）で少なくとも{angle}の傾きを付けてください。",
     "refused_faces.feature_faces": "{feature} · 面 {count} 個",
@@ -78,6 +83,7 @@
     "refused_faces.unproved_advice_one": "この面には手動で抜き勾配を付けてください。"
   },
   "ko": {
+    "refused_faces.add_all": "모두 '구배 없이 유지'에 추가",
     "refused_faces.closes_advice_one": "더 작은 각도를 사용하거나 이 면을 제외하세요.",
     "refused_faces.drafted_less_advice_one": "이 면이 만들어지는 곳(스케치나 이전 구배)에서 최소 {angle}를 주세요.",
     "refused_faces.feature_faces": "{feature} · 면 {count}개",
@@ -93,6 +99,7 @@
     "refused_faces.unproved_advice_one": "이 면은 직접 구배를 주세요."
   },
   "vi": {
+    "refused_faces.add_all": "Thêm tất cả vào Giữ không vát góc thoát",
     "refused_faces.closes_advice_one": "Dùng góc nhỏ hơn, hoặc bỏ mặt này ra.",
     "refused_faces.drafted_less_advice_one": "Cho mặt này ít nhất {angle} ở nơi nó được tạo: bản phác thảo hoặc lần vát trước.",
     "refused_faces.feature_faces": "{feature} · {count} mặt",
@@ -108,6 +115,7 @@
     "refused_faces.unproved_advice_one": "Vát góc thoát cho mặt này bằng tay."
   },
   "zh": {
+    "refused_faces.add_all": "全部加入“保持不拔模”",
     "refused_faces.closes_advice_one": "请使用更小的角度，或排除此面。",
     "refused_faces.drafted_less_advice_one": "在创建此面的位置（草图或之前的拔模）给它至少{angle}的拔模角。",
     "refused_faces.feature_faces": "{feature} · {count} 个面",

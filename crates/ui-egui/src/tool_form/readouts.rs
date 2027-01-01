@@ -65,8 +65,9 @@ const TREE_INDENT: f32 = 14.0;
 /// drawn as the History's folders are. Every row has one fold column, the fold arrow in it where the
 /// row opens (`open`) and empty where it doesn't, so the text of every row at one level starts at one
 /// place. The row is one tree row high (`ui_kit::TREE_ROW_HEIGHT`), or as high as its text where that
-/// wraps. A row that opens is clicked anywhere on it and tells a screen reader whether it is open;
-/// every row tells it `name` in full, a face's with its feature's name.
+/// wraps. A row that opens, or that can be picked (`pickable`), is clicked anywhere on it. One that
+/// opens tells a screen reader whether it is open; every row tells it `name` in full, a face's with
+/// its feature's name.
 fn tree_row(
     ui: &mut egui::Ui,
     key: &str,
@@ -74,6 +75,7 @@ fn tree_row(
     tree: &solidcraft_ui_intent::form::ReadoutTree,
     open: Option<bool>,
     flagged: bool,
+    pickable: bool,
 ) -> egui::Response {
     let t = solidcraft_theme::Tokens::get();
     let size = t.form_section_icon_size;
@@ -105,9 +107,10 @@ fn tree_row(
     let bottom = ui.min_rect().bottom().max(top + ui_kit::TREE_ROW_HEIGHT);
     let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
     let id = ui.make_persistent_id(("readout_tree", key));
-    let response = match open {
-        Some(_) => ui.interact(row, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand),
-        None => ui.interact(row, id, egui::Sense::hover()),
+    let response = if open.is_some() || pickable {
+        ui.interact(row, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        ui.interact(row, id, egui::Sense::hover())
     };
     if response.hovered() {
         ui.painter().set(behind, egui::Shape::rect_filled(row, t.radius_sm, t.hover));
@@ -121,8 +124,12 @@ fn tree_row(
             crate::scenario::publish_target(&format!("dialog:list:{key}"), row);
         }
         None => {
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+            let role = if pickable { egui::Role::Button } else { egui::Role::Label };
+            response.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), name));
             crate::scenario::publish_rect(&format!("dialog:report:{key}"), row);
+            if pickable {
+                crate::scenario::publish_target(&format!("dialog:pick:{key}"), row);
+            }
         }
     }
     response
@@ -145,14 +152,14 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
 fn stacked_rows(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], events: &mut Events<'_>) {
     let size = solidcraft_theme::Tokens::get().form_close_size;
     for (i, entry) in rows.iter().enumerate() {
-        let Readout { key, name, value, secondary, selected, flagged, tree, .. } = entry;
+        let Readout { key, name, value, secondary, selected, flagged, tree, pickable, .. } = entry;
         let key = key.as_str();
         let name_alone = wrapped && value.is_empty();
         let top = ui.cursor().top();
         let mut head = |ui: &mut egui::Ui| match (tree, selected) {
             (Some(tree), _) => {
-                let response = tree_row(ui, key, name, tree, *selected, *flagged);
-                if response.clicked() && selected.is_some() && !response.double_clicked() && !response.triple_clicked() {
+                let response = tree_row(ui, key, name, tree, *selected, *flagged, *pickable);
+                if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
                     *events.chosen = Some(i);
                 }
             }
@@ -168,6 +175,16 @@ fn stacked_rows(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
                 let shown = ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
                 if name_alone {
                     crate::scenario::publish_rect(&format!("dialog:report:{key}"), shown.rect);
+                }
+                if *pickable {
+                    let at = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), shown.rect.y_range());
+                    let id = ui.make_persistent_id(("readout_pick", key));
+                    let response = ui.interact(at, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+                    crate::scenario::publish_target(&format!("dialog:pick:{key}"), at);
+                    if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
+                        *events.chosen = Some(i);
+                    }
                 }
             }
         };
