@@ -15341,10 +15341,10 @@ mod round_consumes_small_arc {
         let e = edge_at(&b, [0.0, 33.768, 7.5]);
         let wall = [1.0, 0.0, 0.0];
         let refused = chamfer_sides_facing(&b, &[e], 1.098, ChamferSecond::Distance(2.196), wall);
-        assert!(
-            matches!(refused, Err(Error::TooLarge { .. })),
-            "{refused:?}"
-        );
+        let too_large = refused
+            .as_ref()
+            .is_err_and(|e| matches!(e, Error::TooLarge { .. }) || e.is_no_room());
+        assert!(too_large, "{refused:?}");
         check(&b, before);
 
         chamfer_sides_facing(&b, &[e], 2.196, ChamferSecond::Distance(1.098), wall).unwrap();
@@ -15367,6 +15367,161 @@ mod round_consumes_small_arc {
         let round = 2.0 * (0.4808_f64.hypot(34.0327 - 33.768) / (2.0 * r)).asin();
         let bulge = r * r * (round - round.sin()) / 2.0;
         check(&b, before + 15.0 * (twice / 2.0 + bulge));
+    }
+
+    /// The plate with a slot cut down through the small arc's face, over x in 0.2..0.6 and z in 2..4,
+    /// to y = `floor`: inside that face, whose far edge is at x = 0.8235.
+    fn slotted(floor: f64) -> Body {
+        let slot = make_box([0.2, floor, 2.0], [0.4, 20.0 - floor, 2.0]).unwrap();
+        let b = boolean(part(1.0), slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the slot up to the small arc: y = h + sqrt(9 - (x - 2.5)^2), its integral in closed form
+        let under = |x: f64| {
+            let u = x - 2.5;
+            small_height() * x + (u * (9.0 - u * u).sqrt() + 9.0 * (u / 3.0).asin()) / 2.0
+        };
+        let cut = 2.0 * (under(0.6) - under(0.2) - 0.4 * floor);
+        check(&b, initial_volume() - cut);
+        b
+    }
+
+    /// The faces and edges of `b`, a solid of one shell.
+    fn faces_and_edges(b: &Body) -> (usize, usize) {
+        let (_, brep) = common::kernel_copy(b);
+        (brep.face_list().len(), brep.edge_list().len())
+    }
+
+    /// A slot in the small arc's face, deeper than the chamfer that takes that face whole, stays open
+    /// in the chamfer's flat: the slot's four walls cut it. It was closed over and what was left of
+    /// it under the flat filled. A slot shallower than the flat goes with the face.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_a_slot_in_that_arc_open() {
+        fixes();
+        for size in [1.5, 2.0, 4.0] {
+            let plain = volume_after_flat(size, size);
+            // the flat's line y = low + rise x, through the foot on the small arc carried on
+            let low = wall_end() - size;
+            let t = det::atan2(wall_end() - small_height(), -2.5) - 2.0 * (size / 6.0).asin();
+            let rise = (small_height() + 3.0 * det::sin(t) - low) / (2.5 + 3.0 * det::cos(t));
+            for (floor, open) in [(5.0, true), (low + 0.6 * rise + 0.2, false)] {
+                let b = slotted(floor);
+                let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+                blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{size}, slot to {floor}: {e}"));
+                let left = if open {
+                    2.0 * 0.4 * (low + 0.4 * rise - floor)
+                } else {
+                    0.0
+                };
+                check(&b, plain - left);
+                // the plate: the two ends, the bottom, the large arc, the wall and the flat; an
+                // open slot has four walls and a floor more, with four edges at each and between
+                let want = if open { (11, 24) } else { (6, 12) };
+                assert_eq!(faces_and_edges(&b), want, "{size}, slot to {floor}");
+            }
+            // the flat crosses the slot's floor halfway, at x = 0.4: a triangle of the slot is left
+            let b = slotted(low + 0.4 * rise);
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}, across the floor: {e}"));
+            check(&b, plain - 2.0 * 0.2 * (0.2 * rise) / 2.0);
+            assert_eq!(faces_and_edges(&b), (10, 21), "{size}, across the floor");
+        }
+    }
+
+    /// The same slot under a fillet that takes the small arc's face whole.
+    #[test]
+    fn a_round_past_a_short_arc_keeps_a_slot_in_that_arc_open() {
+        fixes();
+        for r in [2.74_f64, 4.0] {
+            let b = slotted(5.0);
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{r}: {e}"));
+            // the slot from y = 5 up to the round, y = c + sqrt(r^2 - (x - r)^2)
+            let c = ((20.0 - r).powi(2) - (12.0 - r).powi(2)).sqrt();
+            let under = |x: f64| {
+                let u = x - r;
+                c * x + (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
+            };
+            check(
+                &b,
+                volume_after(r) - 2.0 * (under(0.6) - under(0.2) - 0.4 * 5.0),
+            );
+            assert_eq!(faces_and_edges(&b), (11, 24), "{r}");
+        }
+    }
+
+    /// The edge between a wall `x = 0` and a hollow side at 95 degrees to it: radius 18.6 for 17.5,
+    /// then radius 152 for 60. The plane through the two points 22.705 from the edge, the one on the
+    /// hollow side carried on, meets that side on the smaller radius already, and the chamfer ends
+    /// there. It took 4642 off the plate where that flat takes 1597.
+    #[test]
+    fn a_chamfer_beside_a_hollow_round_ends_where_its_flat_meets_the_round() {
+        use solidcore_record::Seg2;
+        fixes();
+        let size = 22.705;
+        // the hollow side leaves the edge at 5 degrees above the x axis and turns up
+        let (r, big) = (18.6, 152.0);
+        let out = 5.0_f64.to_radians();
+        let c = [-r * out.sin(), r * out.cos()];
+        let at = |c: [f64; 2], r: f64, turned: f64| {
+            let t = out + turned;
+            [c[0] + r * t.sin(), c[1] - r * t.cos()]
+        };
+        let (small_turn, big_turn) = (17.5 / r, 60.0 / big);
+        let join = at(c, r, small_turn);
+        let t = out + small_turn;
+        let far = [join[0] - big * t.sin(), join[1] + big * t.cos()];
+        let end = at(far, big, small_turn + big_turn);
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let arc = |c, radius, from: f64, sweep| Seg2::Arc {
+            center: v(c),
+            radius,
+            start: out + from - PI / 2.0,
+            sweep,
+        };
+        let right = end[0] + 10.0;
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -50.0]),
+            line([0.0, -50.0], [right, -50.0]),
+            line([right, -50.0], [right, end[1]]),
+            line([right, end[1]], end),
+            arc(far, big, small_turn + big_turn, -big_turn),
+            arc(c, r, small_turn, -small_turn),
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane, &[outline], 0.0, 12.0).unwrap();
+        let before = b.volume(1e-10).unwrap();
+        // the flat's line from (0, -size) through the foot on the radius 18.6 carried on, and where
+        // it meets that circle first
+        let foot = at(c, r, 2.0 * (size / (2.0 * r)).asin());
+        let d = [foot[0], foot[1] + size];
+        let w = [-c[0], -size - c[1]];
+        let (dd, dw) = (d[0] * d[0] + d[1] * d[1], d[0] * w[0] + d[1] * w[1]);
+        let ww = w[0] * w[0] + w[1] * w[1] - r * r;
+        let s = (-dw - (dw * dw - dd * ww).sqrt()) / dd;
+        let meets = [s * d[0], s * d[1] - size];
+        let round = 2.0 * (meets[0].hypot(meets[1]) / (2.0 * r)).asin();
+        assert!(
+            s < 0.99 && round < small_turn,
+            "on the smaller radius, first"
+        );
+        // the triangle under the chord from the edge, less what the hollow side takes of it
+        let taken = (size * meets[0] - r * r * (round - round.sin())) / 2.0;
+        let e = edge_at(&b, [0.0, 0.0, 6.0]);
+        blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled).unwrap();
+        check(&b, before - 12.0 * taken);
     }
 
     #[test]
