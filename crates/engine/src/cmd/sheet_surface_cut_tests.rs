@@ -3769,6 +3769,22 @@ fn a_hole_along_the_sheet_starts_at_ends_in_and_crosses_a_slot_across_a_bend() {
     bored_beside_slots(&[(15.0, 25.0, -12.0), SLOT[0]], &[([80.0, 1.25, 10.0], [-1, 0, 0], None, 60.0)]);
 }
 
+/// A slot out through the flange's top leaves the flange in two parts: a hole along it goes from the
+/// one into the other, as the bore of a hinge's pin does, and ends in the slot or in either part.
+#[test]
+fn a_hole_along_a_flange_goes_through_both_parts_a_slot_leaves_of_it() {
+    bored_beside_slots(
+        &[(35.0, 45.0, -40.0)],
+        &[
+            ([80.0, 1.25, 10.0], [-1, 0, 0], None, 70.0),
+            ([0.0, 1.25, 18.0], [1, 0, 0], None, 70.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(50.0), 40.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(40.0), 35.0),
+            ([35.0, 1.25, 10.0], [-1, 0, 0], Some(5.0), 5.0),
+        ],
+    );
+}
+
 /// A hole whose axis runs along the slot's side is open to the slot beside it: it takes half its
 /// disc there.
 #[test]

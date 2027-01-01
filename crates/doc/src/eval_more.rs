@@ -5769,10 +5769,20 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                     false
                 };
                 if meets {
-                    if found.is_some() {
-                        return Ok(Vec::new());
+                    match &mut found {
+                        None => found = Some((*p, across, b, a, span, past)),
+                        // Another part of the same panel, which a cut divides (#46329): the bore
+                        // goes on from the one into the other, as it crosses a notch.
+                        Some((q, false, _, _, at, on)) if *q == *p && !across => {
+                            if span.0 < at.0 {
+                                (at.0, on.0) = (span.0, past.0);
+                            }
+                            if span.1 > at.1 {
+                                (at.1, on.1) = (span.1, past.1);
+                            }
+                        }
+                        Some(_) => return Ok(Vec::new()),
                     }
-                    found = Some((*p, across, b, a, span, past));
                 }
             }
             let Some((p, across, b, a, (u0, u1), (p0, p1))) = found else { return Ok(Vec::new()) };
