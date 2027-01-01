@@ -12,9 +12,11 @@ use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::Vec3;
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::EdgeOverflow::{KeepEdges, RollPast};
 use solidcore_ops::PointClass::{Inside, Outside};
 use solidcore_ops::*;
+use solidcore_record::brep::Surface;
 
 /// A plane: its origin, x and y directions.
 type Plane = [[f64; 3]; 3];
@@ -86,6 +88,31 @@ fn plate_with_outline(boxes: &[Box3], outline: &[(f64, f64)]) -> Body {
 /// foot runs on under it.
 fn bracket(x: f64, w: f64) -> [Box3; 2] {
     [([x, 2., 5.], [w, 2., 7.]), ([x, 3., 10.5], [w, 8., 1.5])]
+}
+
+/// `b` with its face at `at` split in two where `plane` meets it.
+fn split_at(b: &Body, at: [f64; 3], [origin, u_axis, v_axis]: Plane) -> Body {
+    let (_, order) = b.to_record().unwrap();
+    let on = |&f: &usize| b.point_on_face(&order, f, at, 1e-6).unwrap().is_some();
+    let face = (0..order.faces.len()).find(on).unwrap();
+    let surface = Surface::Plane {
+        origin,
+        u_axis,
+        v_axis,
+    };
+    let domain = [[-100., 100.]; 2];
+    let split = split_faces(b, &order, &[face], &[Tool { surface, domain }]);
+    let (split, more) = split.unwrap().unwrap();
+    assert_eq!(more, [1]);
+    split
+}
+
+/// `b` with its edge at `at` rounded `r`.
+fn rounded(b: &Body, at: [f64; 3], r: f64) -> Body {
+    let b = b.copy().unwrap();
+    let edge = edge_at(&b, at);
+    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+    b
 }
 
 /// `b` with its edge at `pick` chamfered `d`: the body, and the volume taken off.
@@ -600,5 +627,146 @@ fn a_chamfer_that_cannot_keep_a_foot_beside_a_bracket_is_refused() {
             ),
             "{what}, {overflow:?}: {refused:?}"
         );
+    }
+}
+
+const X: [f64; 3] = [1., 0., 0.];
+const Y: [f64; 3] = [0., 1., 0.];
+const Z: [f64; 3] = [0., 0., 1.];
+
+/// A chamfer wider than a flat face that goes on with no corner cuts past nothing, and no note is made.
+/// A line that splits the plate's top or its side, straight or askew to the edge (from 1 to
+/// 1 + 40 * 25 / 312 in from it), leaves it the `d^2 / 2` it takes without the line. Of a slot past the
+/// line it takes as much less as lies within the slot, `10 (4 - 3)^2 / 2`.
+///
+/// Where the plate's side runs into a round of 7 under 3 of flat, the ball of radius 4 under the top
+/// touches the round: its centre is 7 - 4 from the round's axis, 1 over it and so `sqrt(8)` beside it.
+/// Where a step's side runs into a cove of 0.5 at its foot, the centre is 4 + 0.5 from the cove's axis,
+/// 1.5 under it. Either way the arc from the flat side to the contact turns by `asin(1 / 3)`.
+#[test]
+fn a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing() {
+    all_fixes();
+    let plate = || make_box([0.; 3], PLATE).unwrap();
+    let top = [20., 20., 10.];
+    let line = |y: f64| [[0., y, 0.], X, Z];
+    let level = |z: f64| [[0., 0., z], X, Y];
+    let askew = [[0., 1., 0.], [312. / 313., 25. / 313., 0.], Z];
+    let slotted = less(plate(), ([15., 3., 8.], [10., 4., 4.]));
+    let high = plate_with(PLATE, &[([0., 10., 5.], [40., 10., 11.])]);
+    // the area within the corners `pts`, in turn, and that between an arc of `r` and its chord
+    let within = |pts: &[(f64, f64)]| {
+        let next = pts.iter().cycle().skip(1);
+        let sum: f64 = pts
+            .iter()
+            .zip(next)
+            .map(|(p, q)| p.0 * q.1 - q.0 * p.1)
+            .sum();
+        sum.abs() / 2.
+    };
+    let beside_arc = |r: f64| r * r / 2. * (det::asin(1. / 3.) - 1. / 3.);
+    let (c, g) = (8_f64.sqrt(), 18_f64.sqrt());
+    let on_round = [
+        (0., 10.),
+        (7. - c, 10.),
+        (7. - 7. * c / 3., 14. / 3.),
+        (0., 7.),
+    ];
+    let on_cove = [
+        (10., 13.),
+        (9.5 + g, 13.),
+        (9.5 + g / 9., 31. / 3.),
+        (10., 10.5),
+    ];
+    let (edge, step) = ([20., 0., 10.], [20., 10., 13.]);
+    for (what, b, pick, d, taken) in vec![
+        (
+            "a line on the top",
+            split_at(&plate(), top, line(2.)),
+            edge,
+            4.,
+            320.,
+        ),
+        (
+            "two lines on the top",
+            split_at(&split_at(&plate(), top, line(2.)), [20., 1., 10.], line(1.)),
+            edge,
+            4.,
+            320.,
+        ),
+        (
+            "a line on the side",
+            split_at(&plate(), [20., 0., 5.], level(8.)),
+            edge,
+            4.,
+            320.,
+        ),
+        (
+            "a line askew",
+            split_at(&plate(), top, askew),
+            edge,
+            4.5,
+            405.,
+        ),
+        (
+            "a slot past the line",
+            split_at(&slotted, top, line(2.)),
+            edge,
+            4.,
+            315.,
+        ),
+        (
+            "a line on a step's side",
+            split_at(&high, [20., 10., 12.], level(13.)),
+            [20., 10., 16.],
+            4.,
+            320.,
+        ),
+        (
+            "a round under the side",
+            rounded(&plate(), [20., 0., 0.], 7.),
+            edge,
+            4.,
+            40. * (within(&on_round) + beside_arc(7.)),
+        ),
+        (
+            "a cove at a step's foot",
+            rounded(&plate_with(PLATE, &[STEP]), [20., 10., 10.], 0.5),
+            step,
+            4.,
+            40. * (within(&on_cove) - beside_arc(0.5)),
+        ),
+    ] {
+        holds(what, &b, (pick, d), taken, &[]);
+    }
+}
+
+/// A corner behind the line or the round is cut past, and the note is still made: the foot of a pad or a
+/// step whose side a line splits halfway down, where the chamfer takes `4 * 4 / 2` of the section; the
+/// sharp end of a round cut off before the chamfer ends on it; and the foot of a wall on the top, 4.1
+/// from the edge, where the ball touches the top `7 - sqrt(8)` = 4.17 in.
+#[test]
+fn a_chamfer_past_a_line_or_onto_a_round_still_notes_a_corner_behind_it() {
+    all_fixes();
+    let halfway = |foot: Box3| {
+        let half = [[0., 0., 11.5], X, Y];
+        split_at(&plate_with(PLATE, &[foot]), [20., 10., 11.], half)
+    };
+    let round = |b: Body| rounded(&b, [20., 0., 0.], 7.);
+    let below = ([-1., -1., -1.], [42., 32., 6.]);
+    let cut_off = less(round(make_box([0.; 3], PLATE).unwrap()), below);
+    let walled = round(plate_with(PLATE, &[([0., 4.1, 5.], [40., 25.9, 10.])]));
+    for (what, b, pick, taken) in vec![
+        ("a pad", halfway(PAD), [20., 10., 13.], Some(160.)),
+        ("a step", halfway(STEP), [20., 10., 13.], Some(320.)),
+        ("a round cut off", cut_off, [20., 0., 10.], None),
+        ("a wall on the top", walled, [20., 0., 10.], None),
+    ] {
+        let cut_past = chamfers_cut_past();
+        let (_, got) =
+            chamfered(&b, pick, 4., KeepEdges).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        if let Some(taken) = taken {
+            assert!((got - taken).abs() < 2e-5, "{what}: {got} vs {taken}");
+        }
+        assert_eq!(chamfers_cut_past(), cut_past + 1, "{what}");
     }
 }

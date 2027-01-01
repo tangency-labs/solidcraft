@@ -19394,6 +19394,56 @@ fn a_chamfer_that_keeps_a_step_s_foot_stops_at_a_bracket_in_front_of_it() {
     assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "rolled past: {}", volume(&mut s));
 }
 
+/// A chamfer with Keep edges wider than one flat face beside its edge, where that face goes on with no
+/// corner to keep, is the plain one and says nothing: the front top edge (40 long) of a plate 40 x 30 x
+/// 10 (12000) whose top or side a line splits, `d^2 / 2` of the section, or whose bottom edge is
+/// rounded 7 (12000 - (1 - pi / 4) 49 x 40), where the chamfer ends on the round and takes 475.36148.
+/// Where the line splits the side of a pad 20 x 10 x 3 (600) halfway down, the chamfer cuts past the
+/// pad's foot behind it, 8 x 20, and says so.
+#[test]
+fn a_chamfer_past_a_line_that_splits_a_face_says_only_what_it_cuts_past() {
+    let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
+    let split = |face: [f64; 3], origin: [f64; 3], normal: [f64; 3]| {
+        ("solid.split_face", json!({"faces": [face], "plane": {"origin": origin, "normal": normal}}))
+    };
+    let top = [20.0, 20.0, 10.0];
+    let pad = json!({"corner": [10, 10, 10], "length": 20, "width": 10, "height": 3, "operation": "join"});
+    let edge = [20.0, 0.0, 10.0];
+    let round = 12_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 49.0 * 40.0;
+    for (what, steps, edge, distance, want, warns) in [
+        ("a line on the top", vec![split(top, [0.0, 2.0, 0.0], [0.0, 1.0, 0.0])], edge, 4.0, 12_000.0 - 320.0, false),
+        ("a line askew", vec![split(top, [0.0, 1.0, 0.0], [-0.08, 1.0, 0.0])], edge, 4.5, 12_000.0 - 405.0, false),
+        ("a line on the side", vec![split([20.0, 0.0, 5.0], [0.0, 0.0, 8.0], [0.0, 0.0, 1.0])], edge, 4.0, 12_000.0 - 320.0, false),
+        (
+            "a round under the side",
+            vec![("solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 7}))],
+            edge,
+            4.0,
+            round - 475.361_480_494_312_56,
+            false,
+        ),
+        (
+            "a line on a pad's side",
+            vec![("solid.box", pad), split([20.0, 10.0, 11.0], [0.0, 0.0, 11.5], [0.0, 0.0, 1.0])],
+            [20.0, 10.0, 13.0],
+            4.0,
+            12_600.0 - 160.0,
+            true,
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": distance, "overflow": "keep_edges"}));
+        assert!(rel(volume(&mut s), want) < 1e-9, "{what}: {} vs {want}", volume(&mut s));
+        let bevel = s.doc.features.last().unwrap().id;
+        let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning, if warns { past } else { "" }, "{what}");
+    }
+}
+
 /// #36645: the second long edge of a step 20 wide and 1 high on a 60 x 60 x 19 block, after the
 /// first: the first chamfer 10.5 keeps the step's foot (10.5 x 1 / 2 x 60 = 315 of 69600) and
 /// leaves the top 9.5 wide, so the second, of the same size, cuts past and says so. Across the
