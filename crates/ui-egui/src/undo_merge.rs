@@ -41,9 +41,15 @@ impl GestureStart {
         self.0.is_at(undo)
     }
 
-    /// Keep only the first of the steps made since: it goes back to before the gesture.
+    /// Keep only the first of the steps made since: it goes back to before the gesture, the welds'
+    /// beads too, as they were hidden before the first step that hid or showed any.
     pub(crate) fn fold(&self, undo: &mut Vec<Snapshot>) {
-        undo.truncate(self.first(undo) + 1);
+        let first = self.first(undo);
+        let weld_beads = undo.get(first..).and_then(|made| made.iter().find_map(|s| s.hidden_weld_beads.clone()));
+        undo.truncate(first + 1);
+        if let Some(step) = undo.get_mut(first) {
+            step.hidden_weld_beads = step.hidden_weld_beads.take().or(weld_beads);
+        }
     }
 
     /// Drop the steps made since: what they did belongs to the step on top at the start.
@@ -107,11 +113,14 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
     let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
+    // And the welds' beads as they were hidden before the first step that hid or showed any.
+    let weld_beads = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.hidden_weld_beads.clone()));
     undo.truncate(first + 1);
     if let Some(s) = undo.get_mut(first) {
         s.label = label.to_string();
         s.steps = grouped.max(1);
         s.section = s.section.take().or(section);
+        s.hidden_weld_beads = s.hidden_weld_beads.take().or(weld_beads);
     }
     steps
 }
