@@ -17629,6 +17629,41 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
     }
 }
 
+/// A plate whose corners lie up to 0.004 mm off its faces, one short edge written as a spline: the
+/// boundary of the face beside it crosses itself however finely it is sampled, so its display is
+/// filled leniently (#44268). The faces on both sides of it put a node each on its edges, and with
+/// those its crossings asked for more, which took two edges to 7205 and 5204 nodes and the import
+/// to 94 s, and the face was then left out. It keeps its fill, on its edges' nodes as they are at
+/// the end. The volume is the file's own, as 0.60 to 0.69 read it.
+#[test]
+fn a_face_that_crosses_itself_is_displayed_without_thousands_of_nodes() {
+    let imp = step_import(include_str!("../../tests/fixtures/plate-spline-edge-crosses-its-faces.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let part = &imp.bodies[0].body;
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    assert_eq!(part.face_count(), 9);
+    let volume = measure(part).unwrap().volume;
+    assert!(rel(volume, 6.117_569_845_851_798) < 1e-9, "volume {volume}");
+    let t = crate::display_tolerance(part.size());
+    // Shown, and still named as a face filled over its own crossing.
+    let (_, stats) = solidcore_tess::plan(part.record(), &t, part.size()).unwrap();
+    let named: Vec<usize> = stats.lenient.iter().map(|f| f.face).collect();
+    assert_eq!(named, [4], "{stats:?}");
+    assert!(stats.unmeshed.is_empty(), "{stats:?}");
+    let plan = part.mesh_plan_shared(&t).unwrap();
+    let shown = solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&*plan, 9);
+    assert!(shown.iter().all(|s| *s), "faces with triangles: {shown:?}");
+    let mesh = part.mesh(&t).unwrap();
+    assert!(mesh.positions.len() < 500, "{} nodes for nine small faces", mesh.positions.len());
+    // The crossing face has every node of its edges, as the faces beside it do.
+    for (e, (points, faces)) in plan.edges.iter().zip(&plan.edge_faces).enumerate() {
+        for &f in faces {
+            let fixed = &plan.faces[f as usize].fixed;
+            assert!(points.iter().all(|p| fixed.contains(p)), "face {f} misses a node of edge {e}");
+        }
+    }
+}
+
 /// #38224, `issue_38224.step`: a 45 x 58.504805 x 41.5471 mm block whose twelve edges bow
 /// 0.0363 mm off one of their faces, in a file of 0.0001 mm accuracy, and a box of
 /// 35.603 x 39.547 x 38.625 mm with a corner at (29.204, 19.425, 20.171), which holds one corner of
