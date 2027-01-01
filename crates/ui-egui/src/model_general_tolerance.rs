@@ -264,15 +264,14 @@ fn head_fields<'a>(k: &'a mut Form, component: &'a str, standards: &'a [&'a str]
     ]
 }
 
-/// A row of the table: its place, its field's id and the names of its two boxes.
-type RowNames = (usize, String, [String; 2]);
+/// A row of the table: its field's id and the names of its two boxes.
+type RowNames = (String, [String; 2]);
 
 fn row_names(at: usize) -> RowNames {
-    (at, format!("general_range_{at}"), [format!("dialog:general:up_to:{at}"), format!("dialog:general:deviation:{at}")])
+    (format!("general_range_{at}"), [format!("dialog:general:up_to:{at}"), format!("dialog:general:deviation:{at}")])
 }
 
-fn row_field<'a>(row: &'a mut Row, (at, id, names): &'a RowNames, captions: &'a [String; 2]) -> Field<'a> {
-    let label = if *at == 0 { "ui.general_tolerance.ranges" } else { "" };
+fn row_field<'a>(row: &'a mut Row, (id, names): &'a RowNames, label: &'a str, captions: &'a [String; 2]) -> Field<'a> {
     let values = [&mut row.up_to, &mut row.deviation];
     let hints = [tr!("ui.general_tolerance.above"), "0.1"];
     Field::control(id, Control::TextPair { label, captions: [&captions[0], &captions[1]], values, names: [&names[0], &names[1]], hints })
@@ -338,8 +337,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Form, inputs: 
 
 fn table_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Form) {
     let captions = [format!("≤ {}", k.unit), format!("± {}", k.unit)];
+    let heading = tr!(app, "ui.general_tolerance.ranges", unit = &k.unit);
     for (i, row) in k.rows.iter_mut().enumerate() {
-        host.show([row_field(row, &row_names(i), &captions)]);
+        host.show([row_field(row, &row_names(i), if i == 0 { &heading } else { "" }, &captions)]);
     }
     let (mut add, mut remove, mut load) = (false, false, false);
     let more = k.rows.len() < solidcraft_engine::doc::tolerance::MAX_ROWS;
@@ -385,7 +385,7 @@ pub(crate) fn registration() -> Result<Registration, String> {
     };
     let visit = Visit::new(tool.clone())
         .batch(&head_fields(&mut k, "", &standards))?
-        .batch(&[row_field(&mut Row::default(), &names, &captions)])?
+        .batch(&[row_field(&mut Row::default(), &names, "", &captions)])?
         .batch(&applies_fields(&mut k, &mut off))?
         .batch(&[surface_field(&mut k.surface)])?
         .batch(&zone_fields(&mut k.tolerance, &mut k.datums))?

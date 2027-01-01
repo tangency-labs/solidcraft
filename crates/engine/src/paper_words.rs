@@ -383,8 +383,9 @@ mod tests {
         }
         // And nothing here that nothing names.
         let mut ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
-        // And the words no record holds: a callout's, press-in hardware's, a bend's and First Issue.
-        let read = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
+        // And the words no record holds: a callout's, press-in hardware's, a bend's, a general tolerance's
+        // and First Issue.
+        let read = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.general.", "drawing.paper.hardware.", "revision."];
         ids.extend(MESSAGES.iter().map(|(id, _)| *id).filter(|id| read.iter().any(|start| id.starts_with(start))));
         assert!(ids.contains(crate::drawing_hardware_callout::THROUGH));
         assert_eq!(ids.len(), MESSAGES.len());

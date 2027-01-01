@@ -61,7 +61,7 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.general.distances", "Distances"),
     ("drawing.paper.general.left_out", "faces left out"),
     ("drawing.paper.general.sizes", "Sizes"),
-    ("drawing.paper.general.surface", "Surfaces"),
+    ("drawing.paper.general.surface", "Surface profile"),
     ("drawing.paper.hardware.flush_nut", "Flush nut"),
     ("drawing.paper.hardware.nut", "Self-clinching nut"),
     ("drawing.paper.hardware.standoff", "Standoff"),

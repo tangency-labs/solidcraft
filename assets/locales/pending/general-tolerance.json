@@ -7,30 +7,30 @@
     "drawing.paper.general.distances": "المسافات",
     "drawing.paper.general.left_out": "أوجه مستثناة",
     "drawing.paper.general.sizes": "المقاسات",
-    "drawing.paper.general.surface": "الأسطح",
+    "drawing.paper.general.surface": "مقطع السطح",
     "ui.general_tolerance.above": "فوق ذلك",
     "ui.general_tolerance.add_range": "إضافة نطاق",
     "ui.general_tolerance.and_more": "{dimensions} و{count} غيرها",
-    "ui.general_tolerance.angle": "الزاوية ±°",
+    "ui.general_tolerance.angle": "الزاوية، ± (°)",
     "ui.general_tolerance.angles": "الزوايا",
     "ui.general_tolerance.ask": "أي تفاوت يسري",
     "ui.general_tolerance.ask_tip": "بُعد على مستوى تعليق أو وجه: يوضّح السطر أسفله أي تفاوت يسري عليه ومن أين يأتي.",
     "ui.general_tolerance.auxiliary": "لا شيء: البُعد المساعد لا يأخذ تفاوتًا",
     "ui.general_tolerance.component": "المكوّن",
     "ui.general_tolerance.covers": "الأبعاد ذات التفاوت العام: {general}، ذات تفاوت خاص: {own}، بلا تفاوت: {none}",
-    "ui.general_tolerance.covers_faces": "الأوجه ذات شكل السطح العام: {faces}",
+    "ui.general_tolerance.covers_faces": "الأوجه ذات مقطع السطح العام: {faces}",
     "ui.general_tolerance.datums": "المراجع",
     "ui.general_tolerance.distances": "المسافات",
     "ui.general_tolerance.distances_out": "المعيار المختار لا يشمل المسافات، مثل المسافة من حافة إلى مركز ثقب.",
     "ui.general_tolerance.distances_tip": "كل طول ليس مقاس معلم واحد: درجة، أو من حافة إلى مركز ثقب.",
     "ui.general_tolerance.exact": "لا شيء: البُعد الدقيق نظريًا لا يأخذ تفاوتًا",
     "ui.general_tolerance.except": "الأوجه المستثناة",
-    "ui.general_tolerance.except_tip": "الأوجه التي لا يسري عليها شكل السطح العام.",
-    "ui.general_tolerance.face_general": "شكل السطح {value}، من التفاوت العام لـ {component}",
-    "ui.general_tolerance.face_left_out": "لا شكل سطح عام: هذا الوجه مستثنى",
-    "ui.general_tolerance.face_none": "لا شكل سطح عام: لا يوجد في {component}",
-    "ui.general_tolerance.face_on_edge": "غير واضح: شكل سطح موضوع على حافة لهذا الوجه",
-    "ui.general_tolerance.face_own": "شكل سطح خاص به",
+    "ui.general_tolerance.except_tip": "الأوجه التي لا يسري عليها مقطع السطح العام.",
+    "ui.general_tolerance.face_general": "مقطع السطح {value}، من التفاوت العام لـ {component}",
+    "ui.general_tolerance.face_left_out": "لا مقطع سطح عام: هذا الوجه مستثنى",
+    "ui.general_tolerance.face_none": "لا مقطع سطح عام: لا يوجد في {component}",
+    "ui.general_tolerance.face_on_edge": "غير واضح: مقطع سطح موضوع على حافة لهذا الوجه",
+    "ui.general_tolerance.face_own": "مقطع سطح خاص به",
     "ui.general_tolerance.files": "جداول التفاوت",
     "ui.general_tolerance.from_general": "{value}، من التفاوت العام لـ {component}",
     "ui.general_tolerance.from_own": "{value}، تفاوت خاص به",
@@ -51,54 +51,54 @@
     "ui.general_tolerance.none_unclear": "من غير الواضح أهو مقاس أم مسافة: أعطه تفاوتًا خاصًا به",
     "ui.general_tolerance.nothing": "فعّل الأطوال والزوايا أو الأسطح، أو اكتب نصًا",
     "ui.general_tolerance.open": "التفاوت العام…",
-    "ui.general_tolerance.ranges": "النطاقات",
+    "ui.general_tolerance.ranges": "حتى، ± ({unit})",
     "ui.general_tolerance.remove_range": "إزالة الأخير",
     "ui.general_tolerance.sizes": "المقاسات",
     "ui.general_tolerance.sizes_tip": "قطر ثقب، أو العرض بين وجهين متقابلين.",
     "ui.general_tolerance.standard": "المعيار",
     "ui.general_tolerance.standard_tip": "يسمّي المعيار ويلتزم بنطاقه. لا يملأ أي قيم: اكتبها أو حمّل جدولًا.",
     "ui.general_tolerance.surface": "الأسطح",
-    "ui.general_tolerance.surface_tip": "شكل سطح لكل وجه ليس له شكل سطح خاص به.",
+    "ui.general_tolerance.surface_tip": "مقطع سطح لكل وجه ليس له مقطع سطح خاص به.",
     "ui.general_tolerance.table": "الأطوال والزوايا",
     "ui.general_tolerance.text": "النص",
     "ui.general_tolerance.text_tip": "سطر للقراءة، مثل معيار الشركة. لا تُقرأ منه أي قيم.",
     "ui.general_tolerance.title": "التفاوت العام",
-    "ui.general_tolerance.zone": "شكل السطح، mm"
+    "ui.general_tolerance.zone": "مقطع السطح (mm)"
   },
   "bg": {
     "drawing.paper.general.angles": "Ъгли",
     "drawing.paper.general.distances": "Разстояния",
     "drawing.paper.general.left_out": "изключени повърхности",
     "drawing.paper.general.sizes": "Размери",
-    "drawing.paper.general.surface": "Повърхности"
+    "drawing.paper.general.surface": "Профил на повърхнина"
   },
   "bs": {
     "drawing.paper.general.angles": "Uglovi",
     "drawing.paper.general.distances": "Udaljenosti",
     "drawing.paper.general.left_out": "izuzeta lica",
     "drawing.paper.general.sizes": "Veličine",
-    "drawing.paper.general.surface": "Površi"
+    "drawing.paper.general.surface": "Profil površi"
   },
   "ca": {
     "drawing.paper.general.angles": "Angles",
     "drawing.paper.general.distances": "Distàncies",
     "drawing.paper.general.left_out": "cares excloses",
     "drawing.paper.general.sizes": "Mides",
-    "drawing.paper.general.surface": "Superfícies"
+    "drawing.paper.general.surface": "Perfil d'una superfície"
   },
   "cs": {
     "drawing.paper.general.angles": "Úhly",
     "drawing.paper.general.distances": "Vzdálenosti",
     "drawing.paper.general.left_out": "vyjmuté plochy",
     "drawing.paper.general.sizes": "Rozměry",
-    "drawing.paper.general.surface": "Povrchy"
+    "drawing.paper.general.surface": "Tvar plochy"
   },
   "da": {
     "drawing.paper.general.angles": "Vinkler",
     "drawing.paper.general.distances": "Afstande",
     "drawing.paper.general.left_out": "undtagne flader",
     "drawing.paper.general.sizes": "Størrelser",
-    "drawing.paper.general.surface": "Overflader"
+    "drawing.paper.general.surface": "Fladeprofil"
   },
   "de": {
     "cmd.annotation.general.clear": "Allgemeintoleranz entfernen",
@@ -108,30 +108,30 @@
     "drawing.paper.general.distances": "Abstände",
     "drawing.paper.general.left_out": "Flächen ausgenommen",
     "drawing.paper.general.sizes": "Größenmaße",
-    "drawing.paper.general.surface": "Flächen",
+    "drawing.paper.general.surface": "Flächenform",
     "ui.general_tolerance.above": "darüber",
     "ui.general_tolerance.add_range": "Bereich hinzufügen",
     "ui.general_tolerance.and_more": "{dimensions} und {count} weitere",
-    "ui.general_tolerance.angle": "Winkel ±°",
+    "ui.general_tolerance.angle": "Winkel, ± (°)",
     "ui.general_tolerance.angles": "Winkel",
     "ui.general_tolerance.ask": "Welche Toleranz gilt",
     "ui.general_tolerance.ask_tip": "Ein Maß auf einer Anmerkungsebene oder eine Fläche: Die Zeile darunter sagt, welche Toleranz dafür gilt und woher sie kommt.",
     "ui.general_tolerance.auxiliary": "Keine: ein Hilfsmaß bekommt keine Toleranz",
     "ui.general_tolerance.component": "Komponente",
     "ui.general_tolerance.covers": "Maße mit Allgemeintoleranz: {general}, mit eigener: {own}, ohne: {none}",
-    "ui.general_tolerance.covers_faces": "Flächen mit dem allgemeinen Flächenprofil: {faces}",
+    "ui.general_tolerance.covers_faces": "Flächen mit der allgemeinen Flächenform: {faces}",
     "ui.general_tolerance.datums": "Bezüge",
     "ui.general_tolerance.distances": "Abstände",
     "ui.general_tolerance.distances_out": "Die gewählte Norm gilt nicht für Abstände, etwa von einer Kante zur Bohrungsmitte.",
     "ui.general_tolerance.distances_tip": "Jede Länge, die nicht die Größe eines Elements ist: eine Stufe oder der Weg von einer Kante zur Bohrungsmitte.",
     "ui.general_tolerance.exact": "Keine: ein theoretisch genaues Maß bekommt keine Toleranz",
     "ui.general_tolerance.except": "Ausgenommene Flächen",
-    "ui.general_tolerance.except_tip": "Die Flächen, für die das allgemeine Flächenprofil nicht gilt.",
-    "ui.general_tolerance.face_general": "Flächenprofil {value}, aus der Allgemeintoleranz von {component}",
-    "ui.general_tolerance.face_left_out": "Kein allgemeines Flächenprofil: diese Fläche ist ausgenommen",
-    "ui.general_tolerance.face_none": "Kein allgemeines Flächenprofil: {component} hat keines",
-    "ui.general_tolerance.face_on_edge": "Unklar: ein Flächenprofil liegt an einer Kante dieser Fläche",
-    "ui.general_tolerance.face_own": "Eigenes Flächenprofil",
+    "ui.general_tolerance.except_tip": "Die Flächen, für die die allgemeine Flächenform nicht gilt.",
+    "ui.general_tolerance.face_general": "Flächenform {value}, aus der Allgemeintoleranz von {component}",
+    "ui.general_tolerance.face_left_out": "Keine allgemeine Flächenform: diese Fläche ist ausgenommen",
+    "ui.general_tolerance.face_none": "Keine allgemeine Flächenform: {component} hat keine",
+    "ui.general_tolerance.face_on_edge": "Unklar: eine Flächenform liegt an einer Kante dieser Fläche",
+    "ui.general_tolerance.face_own": "Eigene Flächenform",
     "ui.general_tolerance.files": "Toleranztabellen",
     "ui.general_tolerance.from_general": "{value}, aus der Allgemeintoleranz von {component}",
     "ui.general_tolerance.from_own": "{value}, eigene Toleranz",
@@ -152,26 +152,26 @@
     "ui.general_tolerance.none_unclear": "Unklar, ob das ein Größenmaß oder ein Abstand ist: geben Sie ihm eine eigene Toleranz",
     "ui.general_tolerance.nothing": "Schalten Sie Längen und Winkel oder Flächen ein, oder geben Sie einen Text ein",
     "ui.general_tolerance.open": "Allgemeintoleranz…",
-    "ui.general_tolerance.ranges": "Bereiche",
+    "ui.general_tolerance.ranges": "Bis, ± ({unit})",
     "ui.general_tolerance.remove_range": "Letzten entfernen",
     "ui.general_tolerance.sizes": "Größenmaße",
     "ui.general_tolerance.sizes_tip": "Der Durchmesser einer Bohrung oder die Breite zwischen zwei gegenüberliegenden Flächen.",
     "ui.general_tolerance.standard": "Norm",
     "ui.general_tolerance.standard_tip": "Nennt die Norm und hält ihren Geltungsbereich ein. Sie trägt keine Werte ein: geben Sie sie ein oder laden Sie eine Tabelle.",
     "ui.general_tolerance.surface": "Flächen",
-    "ui.general_tolerance.surface_tip": "Ein Flächenprofil für jede Fläche ohne eigenes.",
+    "ui.general_tolerance.surface_tip": "Eine Flächenform für jede Fläche ohne eigene.",
     "ui.general_tolerance.table": "Längen und Winkel",
     "ui.general_tolerance.text": "Text",
     "ui.general_tolerance.text_tip": "Eine Zeile zum Lesen, etwa eine Werknorm. Es werden keine Werte daraus gelesen.",
     "ui.general_tolerance.title": "Allgemeintoleranz",
-    "ui.general_tolerance.zone": "Flächenprofil, mm"
+    "ui.general_tolerance.zone": "Flächenform (mm)"
   },
   "el": {
     "drawing.paper.general.angles": "Γωνίες",
     "drawing.paper.general.distances": "Αποστάσεις",
     "drawing.paper.general.left_out": "έδρες που εξαιρούνται",
     "drawing.paper.general.sizes": "Μεγέθη",
-    "drawing.paper.general.surface": "Επιφάνειες"
+    "drawing.paper.general.surface": "Κατατομή επιφάνειας"
   },
   "en": {
     "cmd.annotation.general.clear": "Clear General Tolerance",
@@ -181,11 +181,11 @@
     "drawing.paper.general.distances": "Distances",
     "drawing.paper.general.left_out": "faces left out",
     "drawing.paper.general.sizes": "Sizes",
-    "drawing.paper.general.surface": "Surfaces",
+    "drawing.paper.general.surface": "Surface profile",
     "ui.general_tolerance.above": "above",
     "ui.general_tolerance.add_range": "Add Range",
     "ui.general_tolerance.and_more": "{dimensions}; and {count} more",
-    "ui.general_tolerance.angle": "Angle ±°",
+    "ui.general_tolerance.angle": "Angle, ± (°)",
     "ui.general_tolerance.angles": "Angles",
     "ui.general_tolerance.ask": "Which tolerance holds",
     "ui.general_tolerance.ask_tip": "A dimension on an annotation plane or a face: the line under it says which tolerance holds for it and where that is from.",
@@ -225,7 +225,7 @@
     "ui.general_tolerance.none_unclear": "Not clear whether this is a size or a distance: give it a tolerance of its own",
     "ui.general_tolerance.nothing": "Turn on Lengths and Angles or Surfaces, or type a text",
     "ui.general_tolerance.open": "General Tolerance…",
-    "ui.general_tolerance.ranges": "Ranges",
+    "ui.general_tolerance.ranges": "Up to, ± ({unit})",
     "ui.general_tolerance.remove_range": "Remove Last",
     "ui.general_tolerance.sizes": "Sizes of features",
     "ui.general_tolerance.sizes_tip": "A hole's diameter, or the width between two opposite faces.",
@@ -237,7 +237,7 @@
     "ui.general_tolerance.text": "Text",
     "ui.general_tolerance.text_tip": "A line for people to read, such as a company standard. No values are read from it.",
     "ui.general_tolerance.title": "General Tolerance",
-    "ui.general_tolerance.zone": "Surface profile, mm"
+    "ui.general_tolerance.zone": "Surface profile (mm)"
   },
   "en-GB": {
     "ui.general_tolerance.distances_out": "The standard chosen is not for distances, such as the one from an edge to a hole's centre.",
@@ -248,42 +248,42 @@
     "drawing.paper.general.distances": "Distancias",
     "drawing.paper.general.left_out": "caras excluidas",
     "drawing.paper.general.sizes": "Tamaños",
-    "drawing.paper.general.surface": "Superficies"
+    "drawing.paper.general.surface": "Forma de una superficie"
   },
   "eu": {
     "drawing.paper.general.angles": "Angeluak",
     "drawing.paper.general.distances": "Distantziak",
     "drawing.paper.general.left_out": "kanpo utzitako aurpegiak",
     "drawing.paper.general.sizes": "Tamainak",
-    "drawing.paper.general.surface": "Gainazalak"
+    "drawing.paper.general.surface": "Gainazal baten profila"
   },
   "fa": {
     "drawing.paper.general.angles": "زاویه‌ها",
     "drawing.paper.general.distances": "فاصله‌ها",
     "drawing.paper.general.left_out": "وجه‌های مستثنا",
     "drawing.paper.general.sizes": "اندازه‌ها",
-    "drawing.paper.general.surface": "سطح‌ها"
+    "drawing.paper.general.surface": "پروفیل سطح"
   },
   "fi": {
     "drawing.paper.general.angles": "Kulmat",
     "drawing.paper.general.distances": "Etäisyydet",
     "drawing.paper.general.left_out": "pois jätetyt pinnat",
     "drawing.paper.general.sizes": "Koot",
-    "drawing.paper.general.surface": "Pinnat"
+    "drawing.paper.general.surface": "Pinnan muoto"
   },
   "fr": {
     "drawing.paper.general.angles": "Angles",
     "drawing.paper.general.distances": "Distances",
     "drawing.paper.general.left_out": "faces exclues",
     "drawing.paper.general.sizes": "Tailles",
-    "drawing.paper.general.surface": "Surfaces"
+    "drawing.paper.general.surface": "Profil d’une surface"
   },
   "gl": {
     "drawing.paper.general.angles": "Ángulos",
     "drawing.paper.general.distances": "Distancias",
     "drawing.paper.general.left_out": "caras excluídas",
     "drawing.paper.general.sizes": "Tamaños",
-    "drawing.paper.general.surface": "Superficies"
+    "drawing.paper.general.surface": "Forma dunha superficie"
   },
   "he": {
     "cmd.annotation.general.clear": "ניקוי הסובלנות הכללית",
@@ -293,11 +293,11 @@
     "drawing.paper.general.distances": "מרחקים",
     "drawing.paper.general.left_out": "פאות שהוחרגו",
     "drawing.paper.general.sizes": "מידות",
-    "drawing.paper.general.surface": "משטחים",
+    "drawing.paper.general.surface": "פרופיל משטח",
     "ui.general_tolerance.above": "מעל",
     "ui.general_tolerance.add_range": "הוספת טווח",
     "ui.general_tolerance.and_more": "{dimensions} ועוד {count}",
-    "ui.general_tolerance.angle": "זווית ±°",
+    "ui.general_tolerance.angle": "זווית, ± (°)",
     "ui.general_tolerance.angles": "זוויות",
     "ui.general_tolerance.ask": "איזו סובלנות חלה",
     "ui.general_tolerance.ask_tip": "מידה על מישור ביאור או פאה: השורה שמתחתיה אומרת איזו סובלנות חלה עליה ומהיכן היא.",
@@ -337,7 +337,7 @@
     "ui.general_tolerance.none_unclear": "לא ברור אם זו מידת גודל או מרחק: תנו לה סובלנות משלה",
     "ui.general_tolerance.nothing": "הפעילו אורכים וזוויות או משטחים, או הקלידו טקסט",
     "ui.general_tolerance.open": "סובלנות כללית…",
-    "ui.general_tolerance.ranges": "טווחים",
+    "ui.general_tolerance.ranges": "עד, ± ({unit})",
     "ui.general_tolerance.remove_range": "הסרת האחרון",
     "ui.general_tolerance.sizes": "מידות גודל",
     "ui.general_tolerance.sizes_tip": "קוטר של קדח, או הרוחב בין שתי פאות מנוגדות.",
@@ -349,42 +349,42 @@
     "ui.general_tolerance.text": "טקסט",
     "ui.general_tolerance.text_tip": "שורה לקריאה, כגון תקן חברה. לא נקראים ממנה ערכים.",
     "ui.general_tolerance.title": "סובלנות כללית",
-    "ui.general_tolerance.zone": "פרופיל משטח, mm"
+    "ui.general_tolerance.zone": "פרופיל משטח (mm)"
   },
   "hi": {
     "drawing.paper.general.angles": "कोण",
     "drawing.paper.general.distances": "दूरियाँ",
     "drawing.paper.general.left_out": "छोड़े गए फलक",
     "drawing.paper.general.sizes": "आकार",
-    "drawing.paper.general.surface": "सतहें"
+    "drawing.paper.general.surface": "सतह प्रोफ़ाइल"
   },
   "hr": {
     "drawing.paper.general.angles": "Kutovi",
     "drawing.paper.general.distances": "Udaljenosti",
     "drawing.paper.general.left_out": "izuzeta lica",
     "drawing.paper.general.sizes": "Veličine",
-    "drawing.paper.general.surface": "Plohe"
+    "drawing.paper.general.surface": "Profil plohe"
   },
   "hu": {
     "drawing.paper.general.angles": "Szögek",
     "drawing.paper.general.distances": "Távolságok",
     "drawing.paper.general.left_out": "kihagyott lapok",
     "drawing.paper.general.sizes": "Méretek",
-    "drawing.paper.general.surface": "Felületek"
+    "drawing.paper.general.surface": "Felületprofil"
   },
   "id": {
     "drawing.paper.general.angles": "Sudut",
     "drawing.paper.general.distances": "Jarak",
     "drawing.paper.general.left_out": "muka yang dikecualikan",
     "drawing.paper.general.sizes": "Ukuran",
-    "drawing.paper.general.surface": "Permukaan"
+    "drawing.paper.general.surface": "Profil permukaan"
   },
   "it": {
     "drawing.paper.general.angles": "Angoli",
     "drawing.paper.general.distances": "Distanze",
     "drawing.paper.general.left_out": "facce escluse",
     "drawing.paper.general.sizes": "Dimensioni",
-    "drawing.paper.general.surface": "Superfici"
+    "drawing.paper.general.surface": "Profilo di una superficie"
   },
   "ja": {
     "cmd.annotation.general.clear": "普通公差を消去",
@@ -394,11 +394,11 @@
     "drawing.paper.general.distances": "距離",
     "drawing.paper.general.left_out": "除外する面",
     "drawing.paper.general.sizes": "サイズ",
-    "drawing.paper.general.surface": "表面",
+    "drawing.paper.general.surface": "面の輪郭度",
     "ui.general_tolerance.above": "それ以上",
     "ui.general_tolerance.add_range": "範囲を追加",
     "ui.general_tolerance.and_more": "{dimensions}、ほか {count} 件",
-    "ui.general_tolerance.angle": "角度 ±°",
+    "ui.general_tolerance.angle": "角度、± (°)",
     "ui.general_tolerance.angles": "角度",
     "ui.general_tolerance.ask": "適用される公差",
     "ui.general_tolerance.ask_tip": "注記平面上の寸法または面。下の行に、適用される公差とその出どころを表示します。",
@@ -438,7 +438,7 @@
     "ui.general_tolerance.none_unclear": "サイズか距離か判断できません：個別の公差を付けてください",
     "ui.general_tolerance.nothing": "「長さと角度」または「表面」をオンにするか、テキストを入力してください",
     "ui.general_tolerance.open": "普通公差…",
-    "ui.general_tolerance.ranges": "範囲",
+    "ui.general_tolerance.ranges": "以下、± ({unit})",
     "ui.general_tolerance.remove_range": "最後を削除",
     "ui.general_tolerance.sizes": "サイズ",
     "ui.general_tolerance.sizes_tip": "穴の直径、または向かい合う 2 つの面の間の幅。",
@@ -450,14 +450,14 @@
     "ui.general_tolerance.text": "テキスト",
     "ui.general_tolerance.text_tip": "社内規格など、読むための 1 行。値は読み取られません。",
     "ui.general_tolerance.title": "普通公差",
-    "ui.general_tolerance.zone": "面の輪郭度、mm"
+    "ui.general_tolerance.zone": "面の輪郭度 (mm)"
   },
   "ka": {
     "drawing.paper.general.angles": "კუთხეები",
     "drawing.paper.general.distances": "მანძილები",
     "drawing.paper.general.left_out": "გამორიცხული წახნაგები",
     "drawing.paper.general.sizes": "ზომები",
-    "drawing.paper.general.surface": "ზედაპირები"
+    "drawing.paper.general.surface": "ზედაპირის პროფილი"
   },
   "ko": {
     "cmd.annotation.general.clear": "일반 공차 지우기",
@@ -467,11 +467,11 @@
     "drawing.paper.general.distances": "거리",
     "drawing.paper.general.left_out": "제외된 면",
     "drawing.paper.general.sizes": "크기",
-    "drawing.paper.general.surface": "표면",
+    "drawing.paper.general.surface": "면의 윤곽도",
     "ui.general_tolerance.above": "초과",
     "ui.general_tolerance.add_range": "범위 추가",
     "ui.general_tolerance.and_more": "{dimensions} 외 {count}개",
-    "ui.general_tolerance.angle": "각도 ±°",
+    "ui.general_tolerance.angle": "각도, ± (°)",
     "ui.general_tolerance.angles": "각도",
     "ui.general_tolerance.ask": "적용되는 공차",
     "ui.general_tolerance.ask_tip": "주석 평면의 치수 또는 면: 아래 줄에 어떤 공차가 적용되고 어디서 온 것인지 표시합니다.",
@@ -511,7 +511,7 @@
     "ui.general_tolerance.none_unclear": "크기인지 거리인지 불분명합니다: 개별 공차를 지정하세요",
     "ui.general_tolerance.nothing": "길이와 각도 또는 표면을 켜거나 텍스트를 입력하세요",
     "ui.general_tolerance.open": "일반 공차…",
-    "ui.general_tolerance.ranges": "범위",
+    "ui.general_tolerance.ranges": "이하, ± ({unit})",
     "ui.general_tolerance.remove_range": "마지막 제거",
     "ui.general_tolerance.sizes": "크기",
     "ui.general_tolerance.sizes_tip": "구멍의 지름 또는 마주 보는 두 면 사이의 폭.",
@@ -523,112 +523,112 @@
     "ui.general_tolerance.text": "텍스트",
     "ui.general_tolerance.text_tip": "회사 표준처럼 사람이 읽는 한 줄입니다. 여기서 값을 읽지 않습니다.",
     "ui.general_tolerance.title": "일반 공차",
-    "ui.general_tolerance.zone": "면의 윤곽도, mm"
+    "ui.general_tolerance.zone": "면의 윤곽도 (mm)"
   },
   "lo": {
     "drawing.paper.general.angles": "ມຸມ",
     "drawing.paper.general.distances": "ໄລຍະຫ່າງ",
     "drawing.paper.general.left_out": "ໜ້າທີ່ຍົກເວັ້ນ",
     "drawing.paper.general.sizes": "ຂະໜາດ",
-    "drawing.paper.general.surface": "ພື້ນຜິວ"
+    "drawing.paper.general.surface": "ໂປຣໄຟລ໌ພື້ນຜິວ"
   },
   "lv": {
     "drawing.paper.general.angles": "Leņķi",
     "drawing.paper.general.distances": "Attālumi",
     "drawing.paper.general.left_out": "izslēgtās skaldnes",
     "drawing.paper.general.sizes": "Izmēri",
-    "drawing.paper.general.surface": "Virsmas"
+    "drawing.paper.general.surface": "Virsmas profils"
   },
   "ms": {
     "drawing.paper.general.angles": "Sudut",
     "drawing.paper.general.distances": "Jarak",
     "drawing.paper.general.left_out": "muka yang dikecualikan",
     "drawing.paper.general.sizes": "Saiz",
-    "drawing.paper.general.surface": "Permukaan"
+    "drawing.paper.general.surface": "Profil permukaan"
   },
   "nb": {
     "drawing.paper.general.angles": "Vinkler",
     "drawing.paper.general.distances": "Avstander",
     "drawing.paper.general.left_out": "unntatte flater",
     "drawing.paper.general.sizes": "Størrelser",
-    "drawing.paper.general.surface": "Overflater"
+    "drawing.paper.general.surface": "Flateprofil"
   },
   "nl": {
     "drawing.paper.general.angles": "Hoeken",
     "drawing.paper.general.distances": "Afstanden",
     "drawing.paper.general.left_out": "uitgezonderde vlakken",
     "drawing.paper.general.sizes": "Maten",
-    "drawing.paper.general.surface": "Oppervlakken"
+    "drawing.paper.general.surface": "Profiel van een oppervlak"
   },
   "pl": {
     "drawing.paper.general.angles": "Kąty",
     "drawing.paper.general.distances": "Odległości",
     "drawing.paper.general.left_out": "wyłączone ściany",
     "drawing.paper.general.sizes": "Wymiary",
-    "drawing.paper.general.surface": "Powierzchnie"
+    "drawing.paper.general.surface": "Zarys powierzchni"
   },
   "pt-BR": {
     "drawing.paper.general.angles": "Ângulos",
     "drawing.paper.general.distances": "Distâncias",
     "drawing.paper.general.left_out": "faces excluídas",
     "drawing.paper.general.sizes": "Tamanhos",
-    "drawing.paper.general.surface": "Superfícies"
+    "drawing.paper.general.surface": "Perfil de superfície"
   },
   "pt-PT": {
     "drawing.paper.general.angles": "Ângulos",
     "drawing.paper.general.distances": "Distâncias",
     "drawing.paper.general.left_out": "faces excluídas",
     "drawing.paper.general.sizes": "Tamanhos",
-    "drawing.paper.general.surface": "Superfícies"
+    "drawing.paper.general.surface": "Perfil de superfície"
   },
   "ro": {
     "drawing.paper.general.angles": "Unghiuri",
     "drawing.paper.general.distances": "Distanțe",
     "drawing.paper.general.left_out": "fețe excluse",
     "drawing.paper.general.sizes": "Dimensiuni",
-    "drawing.paper.general.surface": "Suprafețe"
+    "drawing.paper.general.surface": "Profilul suprafeței"
   },
   "ru": {
     "drawing.paper.general.angles": "Углы",
     "drawing.paper.general.distances": "Расстояния",
     "drawing.paper.general.left_out": "исключённые грани",
     "drawing.paper.general.sizes": "Размеры",
-    "drawing.paper.general.surface": "Поверхности"
+    "drawing.paper.general.surface": "Форма поверхности"
   },
   "sk": {
     "drawing.paper.general.angles": "Uhly",
     "drawing.paper.general.distances": "Vzdialenosti",
     "drawing.paper.general.left_out": "vyňaté steny",
     "drawing.paper.general.sizes": "Rozmery",
-    "drawing.paper.general.surface": "Povrchy"
+    "drawing.paper.general.surface": "Profil plochy"
   },
   "sr": {
     "drawing.paper.general.angles": "Углови",
     "drawing.paper.general.distances": "Растојања",
     "drawing.paper.general.left_out": "изузета лица",
     "drawing.paper.general.sizes": "Мере",
-    "drawing.paper.general.surface": "Површи"
+    "drawing.paper.general.surface": "Профил површи"
   },
   "sv": {
     "drawing.paper.general.angles": "Vinklar",
     "drawing.paper.general.distances": "Avstånd",
     "drawing.paper.general.left_out": "undantagna ytor",
     "drawing.paper.general.sizes": "Storlekar",
-    "drawing.paper.general.surface": "Ytor"
+    "drawing.paper.general.surface": "Ytprofil"
   },
   "tr": {
     "drawing.paper.general.angles": "Açılar",
     "drawing.paper.general.distances": "Mesafeler",
     "drawing.paper.general.left_out": "hariç tutulan yüzler",
     "drawing.paper.general.sizes": "Ölçüler",
-    "drawing.paper.general.surface": "Yüzeyler"
+    "drawing.paper.general.surface": "Yüzey profili"
   },
   "uk": {
     "drawing.paper.general.angles": "Кути",
     "drawing.paper.general.distances": "Відстані",
     "drawing.paper.general.left_out": "виключені грані",
     "drawing.paper.general.sizes": "Розміри",
-    "drawing.paper.general.surface": "Поверхні"
+    "drawing.paper.general.surface": "Профіль поверхні"
   },
   "vi": {
     "cmd.annotation.general.clear": "Xóa dung sai chung",
@@ -638,30 +638,30 @@
     "drawing.paper.general.distances": "Khoảng cách",
     "drawing.paper.general.left_out": "mặt được loại trừ",
     "drawing.paper.general.sizes": "Kích thước",
-    "drawing.paper.general.surface": "Bề mặt",
+    "drawing.paper.general.surface": "Biên dạng mặt",
     "ui.general_tolerance.above": "lớn hơn",
     "ui.general_tolerance.add_range": "Thêm khoảng",
     "ui.general_tolerance.and_more": "{dimensions}; và {count} kích thước khác",
-    "ui.general_tolerance.angle": "Góc ±°",
+    "ui.general_tolerance.angle": "Góc, ± (°)",
     "ui.general_tolerance.angles": "Góc",
     "ui.general_tolerance.ask": "Dung sai nào áp dụng",
     "ui.general_tolerance.ask_tip": "Một kích thước trên mặt phẳng chú thích hoặc một mặt: dòng bên dưới cho biết dung sai nào áp dụng và lấy từ đâu.",
     "ui.general_tolerance.auxiliary": "Không có: kích thước phụ không nhận dung sai",
     "ui.general_tolerance.component": "Cụm chi tiết",
     "ui.general_tolerance.covers": "Kích thước theo dung sai chung: {general}, có dung sai riêng: {own}, không có: {none}",
-    "ui.general_tolerance.covers_faces": "Mặt theo biên dạng bề mặt chung: {faces}",
+    "ui.general_tolerance.covers_faces": "Mặt theo biên dạng mặt chung: {faces}",
     "ui.general_tolerance.datums": "Chuẩn",
     "ui.general_tolerance.distances": "Khoảng cách",
     "ui.general_tolerance.distances_out": "Tiêu chuẩn đã chọn không áp dụng cho khoảng cách, chẳng hạn từ cạnh đến tâm lỗ.",
     "ui.general_tolerance.distances_tip": "Mọi chiều dài không phải là kích thước của một đối tượng: một bậc, hoặc từ cạnh đến tâm lỗ.",
     "ui.general_tolerance.exact": "Không có: kích thước chính xác lý thuyết không nhận dung sai",
     "ui.general_tolerance.except": "Các mặt được loại trừ",
-    "ui.general_tolerance.except_tip": "Các mặt mà biên dạng bề mặt chung không áp dụng.",
-    "ui.general_tolerance.face_general": "Biên dạng bề mặt {value}, từ dung sai chung của {component}",
-    "ui.general_tolerance.face_left_out": "Không có biên dạng bề mặt chung: mặt này được loại trừ",
-    "ui.general_tolerance.face_none": "Không có biên dạng bề mặt chung: {component} không có",
-    "ui.general_tolerance.face_on_edge": "Không rõ: một biên dạng bề mặt nằm trên cạnh của mặt này",
-    "ui.general_tolerance.face_own": "Biên dạng bề mặt riêng",
+    "ui.general_tolerance.except_tip": "Các mặt mà biên dạng mặt chung không áp dụng.",
+    "ui.general_tolerance.face_general": "Biên dạng mặt {value}, từ dung sai chung của {component}",
+    "ui.general_tolerance.face_left_out": "Không có biên dạng mặt chung: mặt này được loại trừ",
+    "ui.general_tolerance.face_none": "Không có biên dạng mặt chung: {component} không có",
+    "ui.general_tolerance.face_on_edge": "Không rõ: một biên dạng mặt nằm trên cạnh của mặt này",
+    "ui.general_tolerance.face_own": "Biên dạng mặt riêng",
     "ui.general_tolerance.files": "Bảng dung sai",
     "ui.general_tolerance.from_general": "{value}, từ dung sai chung của {component}",
     "ui.general_tolerance.from_own": "{value}, dung sai riêng",
@@ -682,19 +682,19 @@
     "ui.general_tolerance.none_unclear": "Không rõ đây là kích thước của đối tượng hay khoảng cách: hãy cho nó dung sai riêng",
     "ui.general_tolerance.nothing": "Bật Chiều dài và góc hoặc Bề mặt, hoặc nhập văn bản",
     "ui.general_tolerance.open": "Dung sai chung…",
-    "ui.general_tolerance.ranges": "Khoảng",
+    "ui.general_tolerance.ranges": "Đến, ± ({unit})",
     "ui.general_tolerance.remove_range": "Xóa khoảng cuối",
     "ui.general_tolerance.sizes": "Kích thước đối tượng",
     "ui.general_tolerance.sizes_tip": "Đường kính lỗ, hoặc bề rộng giữa hai mặt đối diện.",
     "ui.general_tolerance.standard": "Tiêu chuẩn",
     "ui.general_tolerance.standard_tip": "Nêu tiêu chuẩn và giữ đúng phạm vi của nó. Không điền giá trị nào: hãy nhập hoặc tải một bảng.",
     "ui.general_tolerance.surface": "Bề mặt",
-    "ui.general_tolerance.surface_tip": "Biên dạng bề mặt cho mọi mặt không có biên dạng riêng.",
+    "ui.general_tolerance.surface_tip": "Biên dạng mặt cho mọi mặt không có biên dạng riêng.",
     "ui.general_tolerance.table": "Chiều dài và góc",
     "ui.general_tolerance.text": "Văn bản",
     "ui.general_tolerance.text_tip": "Một dòng để đọc, chẳng hạn tiêu chuẩn công ty. Không giá trị nào được đọc từ đó.",
     "ui.general_tolerance.title": "Dung sai chung",
-    "ui.general_tolerance.zone": "Biên dạng bề mặt, mm"
+    "ui.general_tolerance.zone": "Biên dạng mặt (mm)"
   },
   "zh": {
     "cmd.annotation.general.clear": "清除一般公差",
@@ -704,11 +704,11 @@
     "drawing.paper.general.distances": "距离",
     "drawing.paper.general.left_out": "个面除外",
     "drawing.paper.general.sizes": "尺寸",
-    "drawing.paper.general.surface": "表面",
+    "drawing.paper.general.surface": "面轮廓度",
     "ui.general_tolerance.above": "以上",
     "ui.general_tolerance.add_range": "添加范围",
     "ui.general_tolerance.and_more": "{dimensions}；另有 {count} 个",
-    "ui.general_tolerance.angle": "角度 ±°",
+    "ui.general_tolerance.angle": "角度、± (°)",
     "ui.general_tolerance.angles": "角度",
     "ui.general_tolerance.ask": "适用哪个公差",
     "ui.general_tolerance.ask_tip": "标注平面上的尺寸或一个面：下面一行说明适用哪个公差以及它的来源。",
@@ -748,7 +748,7 @@
     "ui.general_tolerance.none_unclear": "无法判断这是尺寸还是距离：请为其指定单独的公差",
     "ui.general_tolerance.nothing": "请打开“长度和角度”或“表面”，或输入文字",
     "ui.general_tolerance.open": "一般公差…",
-    "ui.general_tolerance.ranges": "范围",
+    "ui.general_tolerance.ranges": "至、± ({unit})",
     "ui.general_tolerance.remove_range": "删除最后一个",
     "ui.general_tolerance.sizes": "尺寸要素的尺寸",
     "ui.general_tolerance.sizes_tip": "孔的直径，或两个相对面之间的宽度。",
@@ -760,13 +760,13 @@
     "ui.general_tolerance.text": "文字",
     "ui.general_tolerance.text_tip": "供人阅读的一行，例如企业标准。不会从中读取数值。",
     "ui.general_tolerance.title": "一般公差",
-    "ui.general_tolerance.zone": "面轮廓度，mm"
+    "ui.general_tolerance.zone": "面轮廓度 (mm)"
   },
   "zh-TW": {
     "drawing.paper.general.angles": "角度",
     "drawing.paper.general.distances": "距離",
     "drawing.paper.general.left_out": "個面除外",
     "drawing.paper.general.sizes": "尺寸",
-    "drawing.paper.general.surface": "表面"
+    "drawing.paper.general.surface": "面輪廓度"
   }
 }
