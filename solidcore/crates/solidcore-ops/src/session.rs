@@ -1252,9 +1252,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
+/// The last of all, on the same terms, is for such a strip that lacked an edge on one of the two
+/// faces: it is given that edge, and the two are one patch ([`ContactReadings::with_strip_edges`],
+/// tangency-labs/solidcraft#43110). What any try before builds stays as it is.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
-/// touched so or a wall's own curve was taken.
+/// touched so, a strip lacked an edge or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1280,6 +1284,7 @@ pub fn settling_splits_held<T>(
     let in_part = Cell::new(false);
     let past = Cell::new(false);
     let strip = Cell::new(false);
+    let bare_strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
@@ -1292,6 +1297,7 @@ pub fn settling_splits_held<T>(
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
+                bare_strip.set(bare_strip.get() || readings.lacked_strip_edges());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
@@ -1307,6 +1313,7 @@ pub fn settling_splits_held<T>(
         &in_part,
         &past,
         &strip,
+        &bare_strip,
         &own_curve,
     ];
     if !doubts.into_iter().any(Cell::get) {
@@ -1370,6 +1377,12 @@ pub fn settling_splits_held<T>(
         let (patched, stands) = again(ContactReadings::one_patch);
         if stands {
             return patched;
+        }
+    }
+    if bare_strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (edged, stands) = again(ContactReadings::with_strip_edges);
+        if stands {
+            return edged;
         }
     }
     DETAIL.with(|d| d.replace(words));

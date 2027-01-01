@@ -51,11 +51,24 @@ fn glass_film_polarization(cosine: f32, ni: f32, nt: f32, nf: f32, thickness: f3
         let qsin=glass_cmul(qf,glass_cmul(phase,sinc));
         let b=vec2<f32>(-qsin.y,qsin.x)+glass_cmul(cosine_phase,qt);
         numerator=glass_cmul(q0,a)-b;denominator=glass_cmul(q0,a)+b;
+    } else if phase.y>0.0 {
+        // The film admittance is purely imaginary and the substrate
+        // propagates. Expand the Airy quotient into real power terms so
+        // the exponentially decaying wave retains frustrated transmission.
+        // Equal exterior indices share the same cosine even at grazing.
+        let a=q0.x;
+        let b=select(qt.x,a,ni==nt);
+        let h=qf.y;
+        let decay=exp(-2.0*phase.y);
+        let x=h*(1.0+decay);
+        let y=1.0-decay;
+        let top=vec2<f32>(x*(a-b),y*(a*b+h*h));
+        let bottom=vec2<f32>(x*(a+b),y*(a*b-h*h));
+        return clamp(dot(top,top)/dot(bottom,bottom),0.0,1.0);
     } else {
         let r01=glass_cdiv(q0-qf,q0+qf);
         let r12=glass_cdiv(qf-qt,qf+qt);
-        // This decaying form stays finite for thick evanescent films.
-        let wave=exp(-2.0*phase.y)*vec2<f32>(cos(2.0*phase.x),sin(2.0*phase.x));
+        let wave=vec2<f32>(cos(2.0*phase.x),sin(2.0*phase.x));
         let delayed=glass_cmul(r12,wave);
         numerator=r01+delayed;denominator=vec2<f32>(1.0,0.0)+glass_cmul(r01,delayed);
     }

@@ -4,6 +4,7 @@
 
 use super::edge_picks::{Doubts, Held, Redefined, followed, kept_at};
 use super::*;
+use crate::persistent_name::by_number;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
 
@@ -349,10 +350,20 @@ pub(super) fn eval(
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
-                let name = new_name(st, f, k);
-                let tangent_corners = tangent_corners.get(k).copied().unwrap_or(0);
+            // Each fill has the name slot of its pick (#42077), and takes its tangent corners along.
+            tangent_corners.resize(made.len(), 0);
+            let made: Vec<_> = made.into_iter().zip(tangent_corners).collect();
+            let picked = crate::pick_slots::of_profiles(st, f, made.len());
+            let (made, slots) = match &picked {
+                Some(picked) => picked.sorted(made),
+                None => (made, Vec::new()),
+            };
+            for (k, ((b, rim_anchor), tangent_corners)) in made.into_iter().enumerate() {
+                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
                 st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             Ok(())
         }
@@ -1574,8 +1585,14 @@ pub(super) fn eval(
                 }
             };
             let count = pieces.len();
+            // Each face has the name slot of its pick (#42077).
+            let picked = crate::pick_slots::of_faces(&mb.body, f, count);
+            let (pieces, slots) = match &picked {
+                Some(picked) => picked.sorted(pieces),
+                None => (pieces, Vec::new()),
+            };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, k);
+                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -1583,6 +1600,9 @@ pub(super) fn eval(
                 out.transferred = mb.transferred || mb.component != f.component;
                 out.source_transform = mb.source_transform.clone();
                 st.bodies.push(out);
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             // Keep the unstitched pieces at the source body's slot so re-stitching them
             // preserves the body's rank in `st.bodies`.
@@ -5849,7 +5869,8 @@ fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3>
     piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
 }
 
-/// Least non-fallback face name carried by `piece` from its source body `source_names`.
+/// First non-fallback face name carried by `piece` from its source body `source_names`, in the order
+/// the names were made in (`persistent_name::by_number`).
 fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
     piece
         .history()?
@@ -5861,7 +5882,7 @@ fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Opt
             _ => None,
         })
         .filter(|name| !name.contains(":face:"))
-        .min()
+        .min_by(|a, b| by_number(a).cmp(&by_number(b)))
         .cloned()
 }
 
@@ -5885,7 +5906,10 @@ fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::B
                 ((name.is_none(), name, UnstitchGeomKey::of(b, origin)), p)
             })
             .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.sort_by(|((a_none, a_name, a_place), _), ((b_none, b_name, b_place), _)| {
+            let by_name = || a_name.as_deref().map(by_number).cmp(&b_name.as_deref().map(by_number));
+            a_none.cmp(b_none).then_with(by_name).then_with(|| a_place.cmp(b_place))
+        });
         keyed.into_iter().map(|(_, p)| p).collect()
     };
     match rest.take() {

@@ -280,6 +280,11 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Repairs a mesh as Convert Mesh would, to report what that comes to: seconds on a large scan.
+    // After a design change in a batch it is no answer of the batch's start ([`reads_ahead`]): it
+    // runs ahead with the changes ([`AHEAD_AREAS`]), and the window's run finds its report kept
+    // (`Session::mesh_checks`).
+    "mesh.check",
     // Builds the design up to the pick as a checkpoint has it.
     INSPECT_PICK,
     // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
@@ -805,10 +810,49 @@ const CLOSING: &str = "SolidCraft is closing: it takes no more changes";
 
 /// The reply to a request whose design left the window while it computed.
 pub(crate) fn design_replaced(label: &str) -> Value {
+    design_replaced_for(label, false)
+}
+
+fn design_replaced_for(label: &str, writes_file: bool) -> Value {
+    let error = if writes_file {
+        format!(
+            "the design was replaced (another tab, or a file opened) while `{label}` computed; nothing was applied, but its file may still be written"
+        )
+    } else {
+        format!("the design was replaced (another tab, or a file opened) while `{label}` computed; nothing was applied")
+    };
+    json!({"ok": false, "error": error})
+}
+
+/// Reply when the built-in Assistant's turn is stopped after a file-writing job has already
+/// started computing off the window thread (unlike a still-queued request, its file may already be
+/// written or in progress).
+fn cancelled_started_chat_reply(label: &str) -> Value {
     json!({
         "ok": false,
-        "error": format!("the design was replaced (another tab, or a file opened) while `{label}` computed; nothing was applied"),
+        "stopped": true,
+        "error": format!("stopped: `{label}` was interrupted because the agent chat turn ended or its document tab was left; the design is unchanged, but its file may still be written"),
     })
+}
+
+/// Whether `work` targets a document that has left `session`.
+fn work_left(session: &solidcraft_engine::Session, work: &Work) -> bool {
+    match work {
+        Work::Ahead { doc, .. } | Work::Whole { doc, .. } | Work::BackgroundSketchBatch { doc, .. } => !shows_design(session, doc),
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::ExtractComponent { doc, .. } => !shows_design(session, doc),
+        _ => false,
+    }
+}
+
+/// Whether stopping `work` may still leave a file written by its worker thread.
+fn work_writes_file(work: &Work) -> bool {
+    match work {
+        Work::Plugin { .. } | Work::Answer { writes_file: true, .. } => true,
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::ExtractComponent { .. } => true,
+        _ => false,
+    }
 }
 
 /// What a request computes off the window thread.
@@ -834,6 +878,18 @@ enum Work {
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
+    /// `component.extract` computed on a scratch copy off the window thread. Never re-run after
+    /// launch because the worker writes the extracted design file on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    ExtractComponent {
+        prepared: Receiver<Result<(solidcraft_engine::Session, Value), String>>,
+        params: Value,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        param_warnings: Vec<String>,
+        progress: Arc<Progress>,
+    },
     /// A command ([`runs_whole`]) executes whole on a worker with the design's `path` and folder
     /// scope, then lands via `accept_commands` once checked against the live session (#35347).
     Whole {
@@ -968,19 +1024,31 @@ impl ControlJob {
         }
     }
 
-    /// Return this job's request to a held queue if it was not cancelled meanwhile.
-    pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
+    fn cancel_progress(&self) {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::Whole { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &self.work {
-            progress.cancel();
+        match &self.work {
+            Work::Plugin { progress, .. } | Work::Whole { progress, .. } | Work::BackgroundSketchBatch { progress, .. } => progress.cancel(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::ExtractComponent { progress, .. } => progress.cancel(),
+            _ => {}
+        }
+    }
+
+    /// Return this job's request to a held queue if it was not cancelled meanwhile.
+    pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
+        self.cancel_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&self.work, Work::ExtractComponent { .. }) {
+            let _ = self.req.reply.send(stopped_reply(&self.label, true));
+            return None;
         }
         if self.req.ticket.wait_again() {
             self.req.started.store(false, Ordering::Relaxed);
             Some(self.req)
         } else {
-            let writes_file = matches!(self.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
+            let writes_file = work_writes_file(&self.work);
             let _ = self.req.reply.send(stopped_reply(&self.label, writes_file));
             None
         }
@@ -993,14 +1061,12 @@ impl ControlJob {
 
     pub(crate) fn cancel_for_close(self) {
         self.req.ticket.stop();
-        if let Some(steps) = &self.steps {
-            steps.progress.cancel();
-        }
-        if let Work::Plugin { progress, .. } | Work::Whole { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &self.work {
-            progress.cancel();
-        }
+        self.cancel_progress();
+        let writes_file = cfg!(not(target_arch = "wasm32")) && work_writes_file(&self.work);
         let reply = if self.req.chat_turn.is_some() {
-            crate::control::cancelled_chat_response()
+            if writes_file { cancelled_started_chat_reply(&self.label) } else { crate::control::cancelled_chat_response() }
+        } else if writes_file {
+            json!({"ok": false, "error": "the design tab was closed; its file may still be written"})
         } else {
             json!({"ok": false, "error": "the design tab was closed"})
         };
@@ -1017,6 +1083,10 @@ impl ControlJob {
                 if let Some(answers) = answers {
                     let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::ExtractComponent { revision, .. } if *revision == before => {
+                *revision = after;
             }
             Work::Whole { revision, .. } | Work::BackgroundSketchBatch { revision, .. } if *revision == before => {
                 *revision = after;
@@ -2085,7 +2155,7 @@ impl SolveApp {
         let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
                 job.req.ticket.stop();
-                let writes_file = matches!(job.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
+                let writes_file = work_writes_file(&job.work);
                 Some((job.req.reply, job.label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
@@ -2223,6 +2293,33 @@ impl SolveApp {
         }
         if self.apply_off_thread.is_none() || self.file_load_holds() || self.file_picker.is_some() {
             return Some(req);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some((command, _)) = executed(&req.params)
+            && spec_id(command) == Some("component.extract")
+        {
+            if job_busy {
+                let held = match target {
+                    JobTarget::App => &mut self.control_held,
+                    JobTarget::Chat => &mut self.chat_jobs.held,
+                };
+                requeue_held(held, req);
+                return None;
+            }
+            if let Some(job) = start_extract_component_worker(
+                &self.session,
+                &self.preferences,
+                req,
+                #[cfg(test)]
+                &self.apply_gate,
+            ) {
+                match target {
+                    JobTarget::App => self.control_job = Some(job),
+                    JobTarget::Chat => self.chat_jobs.job = Some(job),
+                }
+            }
+            return None;
         }
         // Reading the design (a measure, an inspection that measures, an automatic drawing scene):
         // on a copy, answered from there, preference or not. On a large assembly it took a minute
@@ -2563,7 +2660,22 @@ impl SolveApp {
             JobTarget::Chat => self.chat_jobs.job.as_ref(),
         };
         let Some(job) = job_ref else { return };
-        if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
+        if crate::control::chat_turn_cancelled(job.req.chat_turn.as_deref()) {
+            let taken = match target {
+                JobTarget::App => self.control_job.take(),
+                JobTarget::Chat => self.chat_jobs.job.take(),
+            };
+            if let Some(job) = taken {
+                job.cancel_progress();
+                if work_writes_file(&job.work) {
+                    let _ = job.req.reply.send(cancelled_started_chat_reply(&job.label));
+                } else {
+                    let _ = job.req.refuse_cancelled_chat();
+                }
+            }
+            return;
+        }
+        if crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
             match target {
                 JobTarget::App => self.control_job = None,
                 JobTarget::Chat => self.chat_jobs.job = None,
@@ -2573,20 +2685,15 @@ impl SolveApp {
         // The design it computes for has left the window (closed, another tab, a file opened):
         // refused now, however long its computation has left, so the requests behind it, which
         // are for the design shown, don't wait for it.
-        let left = matches!(
-            &job.work,
-            Work::Ahead { doc, .. } | Work::Whole { doc, .. } | Work::BackgroundSketchBatch { doc, .. } if !shows_design(&self.session, doc)
-        );
+        let left = work_left(&self.session, &job.work);
         if left {
             let taken = match target {
                 JobTarget::App => self.control_job.take(),
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
-                if let Work::Whole { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &job.work {
-                    progress.cancel();
-                }
-                let _ = job.req.reply.send(design_replaced(&job.label));
+                job.cancel_progress();
+                let _ = job.req.reply.send(design_replaced_for(&job.label, work_writes_file(&job.work)));
             }
             return;
         }
@@ -2638,6 +2745,7 @@ impl SolveApp {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
                         let redo = std::mem::take(&mut self.session.redo);
+                        let undoes = prepared.undoes_own_step();
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
@@ -2647,6 +2755,9 @@ impl SolveApp {
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
                             if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
                                 self.home.open = false;
+                            }
+                            if undoes {
+                                self.session.put_back_redo(redo);
                             }
                         } else {
                             self.session.redo = redo;
@@ -2717,6 +2828,12 @@ impl SolveApp {
             ctx.request_repaint();
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&job.work, Work::ExtractComponent { .. }) {
+            self.finish_foreground_extract_component(job);
+            ctx.request_repaint();
+            return;
+        }
         // A file opening meanwhile: the request waits for it as any design change does.
         if (self.file_load_holds() || self.file_picker.is_some()) && job.req.ticket.wait_again() {
             self.hold_for_its_design(job, target);
@@ -2754,6 +2871,101 @@ impl SolveApp {
         self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_foreground_extract_component(&mut self, job: ControlJob) {
+        let writes_file = work_writes_file(&job.work);
+        if !job.req.ticket.back() {
+            let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
+            return;
+        }
+        let Work::ExtractComponent { prepared, params, doc, revision, level, param_warnings, .. } = job.work else {
+            return;
+        };
+        let file_note = extracted_file_note(&params);
+        if self.file_load_holds() || self.file_picker.is_some() {
+            let _ = job.req.reply.send(extract_component_reply(
+                Err(format!(
+                    "a file operation opened while `{}` computed; {file_note} may already have been written, and the current design is unchanged",
+                    job.label
+                )),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        if self.session.provisional {
+            let _ = job.req.reply.send(extract_component_reply(
+                Err(format!(
+                    "the design is still rebuilding after `{}` computed; {file_note} may already have been written, and the current design is unchanged",
+                    job.label
+                )),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        let scope = match crate::control::request_scope_for_control(&self.session, &job.req) {
+            Ok(scope) => scope,
+            Err(error) => {
+                let _ = job.req.reply.send(extract_component_reply(
+                    Err(format!("{error}; {file_note} may already have been written, and the current design is unchanged")),
+                    level,
+                    param_warnings,
+                ));
+                return;
+            }
+        };
+        let same = Arc::ptr_eq(&self.session.doc, &doc);
+        if !same || self.session.revision != revision {
+            // Never re-run `component.extract`: its worker may already have written the file.
+            let _ = job.req.reply.send(extract_component_reply(
+                Err(format!(
+                    "the design changed while `{}` computed; {file_note} may already have been written, and the current design is unchanged",
+                    job.label
+                )),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        let revision_before = self.session.revision;
+        let design_before = self.session.design_revision();
+        let result: Result<Value, String> = match prepared.try_recv() {
+            Ok(Ok((made_session, out))) => {
+                let before = self.session.doc.clone();
+                let accepted = crate::agent_chat::with_tool_request(self, job.req.chat_turn.as_ref(), |app| {
+                    app.session
+                        .accept_computed(made_session)
+                        .map_err(|e| format!("{e}; {file_note} may already have been written, and the current design is unchanged"))
+                });
+                accepted.map(|()| {
+                    self.drop_stale_undo(revision_before);
+                    if job.req.app_only
+                        && let Some(scope) = scope.as_ref()
+                    {
+                        crate::linked_source::remember_links_brought_in(&before.links, &self.session.doc.links, scope);
+                    }
+                    self.big_operation = true;
+                    self.home.open = false;
+                    crate::open_meshing::resume_if_cold(self, true);
+                    out
+                })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(format!("the extract operation failed; {file_note} may already have been written, and the current design is unchanged")),
+        };
+        let result = self.command_completed("component.extract", result);
+        crate::issue_report::ticket::log_command("component.extract", &result, "");
+        let locale = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+        match &result {
+            Ok(_) => self.session.echo(tr!(locale, "ui.command_done", command = job.label.as_str())),
+            Err(error) => self.session.echo(crate::friendly_error("component.extract", error)),
+        }
+        let mut reply = extract_component_reply(result, level, param_warnings);
+        crate::control::say_revisions(&mut reply, design_before, self.session.design_revision());
+        let _ = job.req.reply.send(reply);
     }
 
     /// `job`, computed for the design in the window, waits for a file: it still goes to that design
@@ -3020,22 +3232,29 @@ impl SolveApp {
                     }
                 }
                 let Some(job) = &slot.jobs.chat_jobs.job else { continue };
-                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
+                if crate::control::chat_turn_cancelled(job.req.chat_turn.as_deref()) {
+                    if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        job.cancel_progress();
+                        if work_writes_file(&job.work) {
+                            let _ = job.req.reply.send(cancelled_started_chat_reply(&job.label));
+                        } else {
+                            let _ = job.req.refuse_cancelled_chat();
+                        }
+                        check_idle_release = true;
+                    }
+                    continue;
+                }
+                if crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     slot.jobs.chat_jobs.job = None;
                     check_idle_release = true;
                     continue;
                 }
-                let left = matches!(
-                    &job.work,
-                    Work::Ahead { doc, .. } | Work::Whole { doc, .. } | Work::BackgroundSketchBatch { doc, .. } if !shows_design(&slot.session, doc)
-                );
+                let left = work_left(&slot.session, &job.work);
                 let lost = quitting && lost_by_a_quit(&job.req);
                 if left || lost {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
-                        if let Work::Whole { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &job.work {
-                            progress.cancel();
-                        }
-                        let _ = job.req.reply.send(if lost { closing() } else { design_replaced(&job.label) });
+                        job.cancel_progress();
+                        let _ = job.req.reply.send(if lost { closing() } else { design_replaced_for(&job.label, work_writes_file(&job.work)) });
                         check_idle_release = true;
                     }
                     continue;
@@ -3102,6 +3321,7 @@ impl SolveApp {
                             .and_then(|prepared| {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
+                                let undoes = prepared.undoes_own_step();
                                 let chat_turn = job.req.chat_turn.as_ref();
                                 let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
@@ -3109,6 +3329,8 @@ impl SolveApp {
                                 });
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
+                                } else if undoes {
+                                    slot.session.put_back_redo(redo);
                                 }
                                 replies.map_err(|error| {
                                     plugin_refusal = plugin_error_value(&error);
@@ -3156,6 +3378,12 @@ impl SolveApp {
                     }
                     crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
+                    continue;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(&job.work, Work::ExtractComponent { .. }) {
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
+                    finish_background_extract_component(slot, bg.preferences, bg.view_fov, req_shared, job);
                     continue;
                 }
                 if !job.req.ticket.back() {
@@ -3952,6 +4180,24 @@ fn offload_background_chat_control(
         });
         return None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some((command, _)) = executed(&req.params)
+        && spec_id(command) == Some("component.extract")
+    {
+        if slot.jobs.chat_jobs.job.is_some() {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        slot.jobs.chat_jobs.job = start_extract_component_worker(
+            &slot.session,
+            bg.preferences,
+            req,
+            #[cfg(test)]
+            apply_gate,
+        );
+        return None;
+    }
     if apply_off_thread.is_none() {
         return Some(req);
     }
@@ -4137,6 +4383,249 @@ fn offload_background_chat_control(
     job.req.ticket.computing(false);
     slot.jobs.chat_jobs.job = Some(job);
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_component_reply(
+    result: Result<Value, String>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    param_warnings: Vec<String>,
+) -> Value {
+    let mut reply = match result {
+        Ok(value) => json!({"ok": true, "result": value}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    crate::control::add_param_warnings(&mut reply, param_warnings);
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extracted_file_note(params: &Value) -> String {
+    params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map_or_else(|| "the extracted file".to_string(), |path| format!("the extracted file `{path}`"))
+}
+
+/// Validate and spawn `component.extract` on a worker thread. Always returns `None` when refused
+/// or failed to spawn (after replying on `req.reply`).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_extract_component_worker(
+    session: &solidcraft_engine::Session,
+    preferences: &crate::prefs::Prefs,
+    req: ControlRequest,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlJob> {
+    if session.provisional {
+        let _ = req.reply.send(json!({"ok": false, "error": "the design is still rebuilding; try again once it finishes"}));
+        return None;
+    }
+    let q = match crate::control_params::parse::<crate::control_params::Execute>(&req.params) {
+        Ok(q) => q,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    let params = q.params();
+    let level = match crate::control::request_param_check(&req.method, &req.params) {
+        Ok(level) => level,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    let param_warnings = match level.map(|level| crate::control::contract_check_before_run("component.extract", &params, level)).transpose() {
+        Ok(warnings) => warnings.unwrap_or_default(),
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e, "param_check": level.map(|l| l.name())}));
+            return None;
+        }
+    };
+    let scope = match crate::control::request_scope_for_control(session, &req) {
+        Ok(scope) => scope,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    let mut scratch = session.scratch();
+    scratch.path.clone_from(&session.path);
+    scratch.set_command_check(session.command_check());
+    scratch.set_validation(preferences.validation);
+    scratch.plugin_state.user.import_prompt = None;
+    scratch.plugin_state.user.dialog_folders = None;
+    scratch.plugin_state.defer_user_settings();
+    scratch.disabled_plugins = session.disabled_plugins.clone();
+    scratch.plugin_limits = session.plugin_limits;
+    scratch.libraries = Arc::clone(&session.libraries);
+    crate::print_face_ui::sync(&mut scratch, preferences);
+    crate::dialogs_library::sync(&mut scratch, preferences);
+    scratch.selection = session.selection.clone();
+    if level.is_some() {
+        scratch.param_check = solidcraft_engine::schema::ParamCheck::Off;
+    }
+    let (tx, prepared) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let gate = apply_gate.clone();
+    let progress = progress_of(&req.ticket);
+    let worker_progress = progress.clone();
+    let worker_params = params.clone();
+    let worker_scope = scope;
+    let language = preferences.language.clone();
+    let file_note = extracted_file_note(&params);
+    let Some(done) = spawn(worker_scope, worker_progress.clone(), move || {
+        let _language = solidcraft_ui_text::scope(&language);
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok().and_then(|g| g.recv().ok());
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if worker_progress.is_cancelled() {
+                return Err("file operation cancelled".into());
+            }
+            scratch
+                .run_copy_command("component.extract", &worker_params, |session| {
+                    let out = session.execute("component.extract", &worker_params).map_err(|e| e.to_string())?;
+                    if worker_progress.is_cancelled() {
+                        return Err(format!("file operation cancelled; {file_note} may already have been written"));
+                    }
+                    let world = crate::open_meshing::session_world(session);
+                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                        let _ = b.outline_bounds();
+                    });
+                    drop(world);
+                    Ok(out)
+                })
+                .map(|out| (scratch.finish_background_work(), out))
+        }))
+        .unwrap_or_else(|_| {
+            Err(format!("the extract operation failed; {file_note} may already have been written, and the current design is unchanged"))
+        });
+        let _ = tx.send(result);
+        None
+    }) else {
+        let _ = req.reply.send(extract_component_reply(Err("could not start file operation".into()), level, param_warnings));
+        return None;
+    };
+    req.ticket.computing(true);
+    Some(ControlJob {
+        label: label_for(&preferences.language, "component.extract"),
+        req,
+        work: Work::ExtractComponent { prepared, params, doc: session.doc.clone(), revision: session.revision, level, param_warnings, progress },
+        done,
+        started: crate::now_ms(),
+        steps: None,
+    })
+}
+
+/// Adopt (or refuse without re-running) a finished `Work::ExtractComponent` on its background tab.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_background_extract_component(
+    slot: &mut crate::documents::DocSlot,
+    preferences: &crate::prefs::Prefs,
+    view_fov: f64,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    job: ControlJob,
+) {
+    let writes_file = work_writes_file(&job.work);
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
+        return;
+    }
+    let Work::ExtractComponent { prepared, params, doc, revision, level, param_warnings, .. } = job.work else {
+        return;
+    };
+    let crate::documents::DocSlot { session, agent_chat, cam, big_operation, .. } = slot;
+    if !shows_design(session, &doc) {
+        let _ = job.req.reply.send(design_replaced_for(&job.label, writes_file));
+        return;
+    }
+    let file_note = extracted_file_note(&params);
+    if session.provisional {
+        let _ = job.req.reply.send(extract_component_reply(
+            Err(format!(
+                "the design is still rebuilding after `{}` computed; {file_note} may already have been written, and the current design is unchanged",
+                job.label
+            )),
+            level,
+            param_warnings,
+        ));
+        return;
+    }
+    let scope = match crate::control::request_scope_for_control(session, &job.req) {
+        Ok(scope) => scope,
+        Err(error) => {
+            let _ = job.req.reply.send(extract_component_reply(
+                Err(format!("{error}; {file_note} may already have been written, and the current design is unchanged")),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+    };
+    let same = Arc::ptr_eq(&session.doc, &doc);
+    if !same || session.revision != revision {
+        // Never re-run `component.extract`: its worker may already have written the file.
+        let _ = job.req.reply.send(extract_component_reply(
+            Err(format!(
+                "the design changed while `{}` computed; {file_note} may already have been written, and the current design is unchanged",
+                job.label
+            )),
+            level,
+            param_warnings,
+        ));
+        return;
+    }
+    let design_before = session.design_revision();
+    let locale = solidcraft_ui_text::Locale::for_language(&preferences.language);
+    let label = label_for(&preferences.language, "component.extract");
+    let result: Result<Value, String> = match prepared.try_recv() {
+        Ok(Ok((made_session, out))) => {
+            let was_empty = session.undo.len() <= 2 && crate::open_meshing::session_world(session).bodies.is_empty();
+            let before = session.doc.clone();
+            let chat_turn = job.req.chat_turn.as_ref();
+            let chat = shared_chat.unwrap_or(agent_chat);
+            let accepted = crate::agent_chat::with_tool_request_on(chat, session, chat_turn, |session| {
+                session
+                    .accept_computed(made_session)
+                    .map_err(|e| format!("{e}; {file_note} may already have been written, and the current design is unchanged"))
+            });
+            if chat_turn.is_some() {
+                chat.clear_model_changes();
+            }
+            accepted.map(|()| {
+                if job.req.app_only
+                    && let Some(scope) = scope.as_ref()
+                {
+                    crate::linked_source::remember_links_brought_in(&before.links, &session.doc.links, scope);
+                }
+                if was_empty
+                    && session.active_sketch.is_none()
+                    && session.undo.len() <= 2
+                    && crate::open_meshing::session_world(session).bodies.len() == 1
+                {
+                    crate::control::fit_background_camera(session, cam, view_fov);
+                }
+                *big_operation = true;
+                out
+            })
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!("the extract operation failed; {file_note} may already have been written, and the current design is unchanged")),
+    };
+    crate::issue_report::ticket::log_command("component.extract", &result, " on a background tab");
+    match &result {
+        Ok(_) => session.echo(tr!(locale, "ui.command_done", command = label.as_str())),
+        Err(error) => session.echo(crate::friendly_error("component.extract", error)),
+    }
+    let mut reply = extract_component_reply(result, level, param_warnings);
+    crate::control::say_revisions(&mut reply, design_before, session.design_revision());
+    let _ = job.req.reply.send(reply);
 }
 
 /// Apply a completed background-tab `Work::Whole` job via `accept_commands`, or retry / fall
@@ -5446,6 +5935,144 @@ impl SolveApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn plugin_own_undo_uses_live_worker_history_and_refuses_a_user_step() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own-undo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |command: &str| {
+            let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+            let source = include_str!("plugin_menu_fixture.wat")
+                .replace("PLUGIN_PACKAGE", package)
+                .replace("PLUGIN_VERSION", version)
+                .replace("i32.const 9", &format!("i32.const {}", command.len()))
+                .replace("solid.box", command);
+            std::fs::write(dir.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            std::fs::write(
+                dir.join("plugin.json"),
+                json!({
+                    "id":"own-undo", "name":"Own Undo", "version":"1",
+                    "capabilities":["commands@0.1", "undo-own@0.1"],
+                    "runtime":{"module":"plugin.wasm", "commands":["solid.box", "plugin.undo_own"],
+                        "entries":[{"name":"run", "effect":"edit", "input_schema":{"type":"object"}}]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let invoke = |h: &mut crate::scenario::Harness, params: Value| {
+            let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+            let (req, reply) = ControlRequest::new(
+                "engine.execute",
+                json!({"command":"plugin.run", "params":{
+                    "path":dir, "approval":inspected["approval"], "entry":"run", "params":params
+                }}),
+            );
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().unwrap()
+        };
+        let dims = json!({"length":10,"width":10,"height":10});
+        h.app.run("solid.box", dims.clone()).unwrap();
+        let user_doc = h.app.session.doc.clone();
+        write("solid.box");
+        assert_eq!(invoke(&mut h, dims.clone())["ok"], true);
+        let plugin_doc = h.app.session.doc.clone();
+        // A step of the user's, undone before: Redo brings back both, the plugin's first.
+        h.app.run("solid.box", dims.clone()).unwrap();
+        let later_doc = h.app.session.doc.clone();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, plugin_doc);
+        write("plugin.undo_own");
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.doc, user_doc);
+        assert_eq!(h.app.session.undo.len(), 1);
+        assert_eq!(h.app.session.redo.len(), 2);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, plugin_doc);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, later_doc);
+        let before = h.app.session.doc.clone();
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].to_string().contains("the latest step does not belong to this plugin"), "{reply}");
+        assert_eq!(h.app.session.doc, before);
+        assert_eq!(h.app.session.undo.len(), 3);
+    }
+
+    /// An entry that undoes its step and writes into its panel in the same run: the panel shows it
+    /// with the undo, and keeps what it had when the undo is refused.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn plugin_own_undo_takes_the_panel_data_of_its_run() {
+        use solidcraft_engine::plugin::ui::UiValue;
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own-undo");
+        std::fs::create_dir_all(&dir).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let write = |command: &str, args: &str, state: &str| {
+            let manifest = json!({"id":"own-undo","name":"Own Undo","version":"1","capabilities":["commands@0.2","ui@0.1","undo-own@0.1"],"runtime":{
+                "module":"plugin.wasm","commands":["solid.box","plugin.undo_own"],
+                "limits":{"fuel":1000000,"memory_mib":2,"deadline_ms":5000},
+                "entries":[{"name":"make","effect":"edit","input_schema":{"type":"object","properties":{
+                    "panel":{"type":"string"},"event":{"type":"string"},"path":{"type":"string"},"row":{"type":["string","null"]},"value":{"type":["object","string","null"]}
+                }}}],
+                "ui":{"ui_version":1,"panels":[{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
+                    "bind":"/jobs","row_id":"id","columns":[{"key":"state","label":"state","unit":null}],"select":"single","on_select":"make","on_edit":"make"
+                }}}]}}],"workspaces":[]}
+            }});
+            let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+            let source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", command)
+                .replace("__COMMAND_LEN__", &command.len().to_string())
+                .replace("__ARGS__", &args.replace('"', "\\\""))
+                .replace("__ARGS_LEN__", &args.len().to_string())
+                .replace("\"ready\"", &format!("\"{state}\""));
+            std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+            std::fs::write(dir.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        };
+        let invoke = |h: &mut crate::scenario::Harness| {
+            let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+            let params = json!({"path":dir, "approval":inspected["approval"], "entry":"make", "params":{}});
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"plugin.run", "params":params}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().unwrap()
+        };
+        let state = |h: &crate::scenario::Harness| {
+            let panels = h.app.session.plugin_panels();
+            let mut data = panels.iter().find(|p| p.plugin == "own-undo")?.data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
+        };
+        let dims = json!({"length":10,"width":10,"height":10});
+        let empty = h.app.session.doc.clone();
+        write("solid.box", &dims.to_string(), "built");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(state(&h), Some(UiValue::Text("built".into())));
+        write("plugin.undo_own", "{}", "again");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.doc, empty);
+        assert_eq!(state(&h), Some(UiValue::Text("again".into())));
+        // The newest step is the user's now: nothing of the run is kept.
+        h.app.run("solid.box", dims).unwrap();
+        write("plugin.undo_own", "{}", "never");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_ne!(state(&h), Some(UiValue::Text("never".into())));
+    }
 
     /// A background tab's dry run follows the preferences changed since the tab's last command.
     #[test]
@@ -7397,6 +8024,384 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_plate_component(session: &mut solidcraft_engine::Session) -> u64 {
+        session.execute("component.create", &json!({"name": "Plate"})).unwrap();
+        session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+        session.execute("component.activate", &json!({"component": "root"})).unwrap();
+        session.doc.components.iter().find(|c| c.name == "Plate").unwrap().id
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn foreground_extract_component_runs_off_thread_writes_file_and_links() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        let plate = add_plate_component(&mut h.app.session);
+        h.app.cam.distance = 250.0;
+        let camera = h.app.cam;
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let file = h.dir.join("plate.solidcraft");
+        let before = h.app.session.doc.clone();
+        let undo_before = h.app.session.undo.len();
+        let (req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": file}}));
+        assert!(!req.app_only);
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.control_job.is_some(), "component.extract must leave the window thread even when agent_off_thread is false");
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc), "nothing applied before worker completes");
+
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(file.exists(), "extracted design file must exist on disk");
+        assert_eq!(h.app.cam, camera, "foreground component.extract must preserve the viewport camera");
+        assert!(h.app.pending_fit.is_none(), "foreground component.extract must not schedule a refit");
+        let link = h.app.session.doc.links.get(&plate).expect("component must become a link");
+        assert!(solidcraft_engine::plugin::link_read_scope(&link.path).is_none(), "non-app_only request must not record a process-wide link scope");
+        assert_eq!(h.app.session.undo.len(), undo_before + 1, "extract must preserve undo step");
+
+        let (undo_req, undo_reply) = ControlRequest::new("engine.execute", json!({"command": "edit.undo", "params": {}}));
+        tx.send(undo_req).unwrap();
+        let undone = frames_until(&mut h, &undo_reply);
+        assert_eq!(undone["ok"], true, "{undone}");
+        assert!(!h.app.session.doc.links.contains_key(&plate), "undo must remove the extracted link");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_extract_component_runs_off_thread_without_switching_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        h.app.preferences.agent_off_thread = false;
+        let plate = add_plate_component(&mut h.app.session);
+        let bg_doc = h.app.session.document_id.clone();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let file = h.dir.join("bg-plate.solidcraft");
+        let bg_before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        let bg_undo_before = h.app.docs.slot(0).unwrap().session.undo.len();
+        let active_before = h.app.session.doc.clone();
+        let (req, reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": bg_doc, "command": "component.extract", "params": {"component": "Plate", "path": file}}),
+        );
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(slot.jobs.chat_jobs.job.is_some(), "background component.extract must run off-thread");
+        assert!(Arc::ptr_eq(&bg_before, &slot.session.doc), "nothing applied before worker completes");
+        assert_eq!(h.app.docs.active, 1, "active tab must remain active");
+
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(file.exists(), "extracted design file must exist on disk");
+        assert_eq!(h.app.docs.active, 1, "active tab must not switch");
+        assert!(Arc::ptr_eq(&active_before, &h.app.session.doc), "active tab design must stay untouched");
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(slot.session.doc.links.contains_key(&plate), "background tab component must become a link");
+        assert_eq!(slot.session.undo.len(), bg_undo_before + 1, "extract must preserve undo step");
+
+        let (undo_req, undo_reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": "edit.undo", "params": {}}));
+        tx.send(undo_req).unwrap();
+        let undone = frames_until(&mut h, &undo_reply);
+        assert_eq!(undone["ok"], true, "{undone}");
+        assert!(!h.app.docs.slot(0).unwrap().session.doc.links.contains_key(&plate), "undo must remove the extracted link");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn extract_component_does_not_rerun_when_design_changes_while_running() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        let _plate = add_plate_component(&mut h.app.session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let file = h.dir.join("stale-plate.solidcraft");
+        let before = h.app.session.doc.clone();
+        let (req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": file}}));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.control_job.is_some(), "component.extract must wait on worker");
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert!(!file.exists(), "file must not exist before worker runs");
+
+        h.app.run("solid.box", json!({"corner": [40, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"})).unwrap();
+        let edited = h.app.session.doc.clone();
+        let edited_bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        drop(gate_tx);
+
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], false, "{got}");
+        assert!(
+            got["error"].as_str().is_some_and(|e| e.contains("may already have been written")),
+            "stale error must note file may already have been written: {got}"
+        );
+        assert!(h.app.control_job.is_none(), "must not re-run component.extract after design changed");
+        assert!(file.exists(), "worker ran once and wrote the extracted file");
+        assert!(Arc::ptr_eq(&edited, &h.app.session.doc), "owning design must keep the newer edit");
+        assert!(h.app.session.doc.links.is_empty(), "stale extract must not link the edited design");
+        assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), edited_bodies);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn extract_component_honors_allow_paths_and_cancel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        let _plate = add_plate_component(&mut h.app.session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let allowed = h.dir.join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let outside = h.dir.join("outside.solidcraft");
+        let before = h.app.session.doc.clone();
+        let (req, reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"command": "component.extract", "params": {"component": "Plate", "path": outside}, "allow_paths": [allowed]}),
+        );
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], false, "{got}");
+        assert!(got["error"].as_str().is_some_and(|e| e.contains("outside the folders this agent may use")), "{got}");
+        assert!(!outside.exists(), "refused extract must not write outside allow_paths");
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert!(h.app.session.doc.links.is_empty());
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let cancelled = h.dir.join("cancelled.solidcraft");
+        let (cancel_req, cancel_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": cancelled}}));
+        let ticket = Arc::clone(&cancel_req.ticket);
+        tx.send(cancel_req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.control_job.is_some(), "component.extract must run on a worker");
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+
+        ticket.cancel();
+        h.app.poll_control_jobs(&h.ctx);
+        let cancelled_got = cancel_reply.try_recv().expect("cancelled request must reply promptly");
+        assert_eq!(cancelled_got["ok"], false, "{cancelled_got}");
+        assert_eq!(cancelled_got["stopped"], true, "{cancelled_got}");
+        assert!(
+            cancelled_got["error"].as_str().is_some_and(|e| e.contains("its file may still be written")),
+            "cancel wording must note writes_file = true: {cancelled_got}"
+        );
+        assert!(h.app.control_job.is_none());
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert!(h.app.session.doc.links.is_empty());
+        drop(gate_tx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn extract_component_drops_earlier_notices_undo_and_preserves_view_turn() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        let _plate = add_plate_component(&mut h.app.session);
+        h.app.set_status("an earlier move", false);
+        h.app.status_undo = true;
+        let mut turn_to = h.app.cam;
+        turn_to.yaw += 0.75;
+        h.app.cam_anim = Some(solidcraft_viewport::CameraAnim::new(h.app.cam, turn_to, h.app.now));
+        let file = h.dir.join("turn-plate.solidcraft");
+        let (req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": file}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+        assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::ExtractComponent { .. })));
+
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("extract answered");
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(!h.app.status_undo, "earlier Undo notice must be dropped once extract lands: {:?}", h.app.status);
+        assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{:?}", h.app.status);
+        assert!(h.app.cam_anim.is_some(), "in-progress view turn must not be cancelled when extract lands");
+        assert!(h.app.pending_fit.is_none(), "extract must not schedule a refit");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stopping_chat_turn_during_extract_cancels_worker_and_warns_about_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Foreground chat turn stopped while extract is in flight.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let _plate = add_plate_component(&mut h.app.session);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let turn = Arc::new(AtomicBool::new(true));
+        let file = h.dir.join("chat-fg-stop.solidcraft");
+        let (mut req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": file}}));
+        req.chat_turn = Some(Arc::clone(&turn));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::Chat).is_none());
+        let progress = match h.app.chat_jobs.job.as_ref().map(|j| &j.work) {
+            Some(Work::ExtractComponent { progress, .. }) => Arc::clone(progress),
+            _ => panic!("expected foreground ExtractComponent chat job"),
+        };
+        turn.store(false, Ordering::Relaxed);
+        h.app.poll_control_jobs(&h.ctx);
+        assert!(h.app.chat_jobs.job.is_none());
+        assert!(progress.is_cancelled(), "stopping chat turn must cancel extract worker progress");
+        let got = reply.try_recv().expect("stopped chat extract must reply");
+        assert_eq!(got["ok"], false, "{got}");
+        assert_eq!(got["stopped"], true, "{got}");
+        let err = got["error"].as_str().unwrap_or_default();
+        assert!(!err.starts_with("not run:"), "started extract must not claim not run: {got}");
+        assert!(err.contains("its file may still be written"), "{got}");
+        drop(gate_tx);
+
+        // 2. Background tab chat turn stopped while extract is in flight.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        let _plate = add_plate_component(&mut h.app.session);
+        let bg_doc = h.app.session.document_id.clone();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let turn = Arc::new(AtomicBool::new(true));
+        let file = h.dir.join("chat-bg-stop.solidcraft");
+        let (mut req, reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": bg_doc, "command": "component.extract", "params": {"component": "Plate", "path": file}}),
+        );
+        req.chat_turn = Some(Arc::clone(&turn));
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let progress = match h.app.docs.slot(0).and_then(|s| s.jobs.chat_jobs.job.as_ref()).map(|j| &j.work) {
+            Some(Work::ExtractComponent { progress, .. }) => Arc::clone(progress),
+            _ => panic!("expected background ExtractComponent chat job"),
+        };
+        turn.store(false, Ordering::Relaxed);
+        h.app.poll_control_jobs(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_none());
+        assert!(progress.is_cancelled(), "stopping background chat turn must cancel extract worker progress");
+        let got = reply.try_recv().expect("stopped background chat extract must reply");
+        assert_eq!(got["ok"], false, "{got}");
+        assert_eq!(got["stopped"], true, "{got}");
+        let err = got["error"].as_str().unwrap_or_default();
+        assert!(!err.starts_with("not run:"), "started background extract must not claim not run: {got}");
+        assert!(err.contains("its file may still be written"), "{got}");
+        drop(gate_tx);
+
+        // 3. Closing the tab for a started chat extract cancels progress and warns about the file.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let _plate = add_plate_component(&mut h.app.session);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let turn = Arc::new(AtomicBool::new(true));
+        let file = h.dir.join("chat-close-stop.solidcraft");
+        let (mut req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "component.extract", "params": {"component": "Plate", "path": file}}));
+        req.chat_turn = Some(Arc::clone(&turn));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::Chat).is_none());
+        let job = h.app.chat_jobs.job.take().expect("started extract job");
+        let progress = match &job.work {
+            Work::ExtractComponent { progress, .. } => Arc::clone(progress),
+            _ => panic!("expected ExtractComponent"),
+        };
+        job.cancel_for_close();
+        assert!(progress.is_cancelled());
+        let got = reply.try_recv().expect("cancel_for_close must reply");
+        let err = got["error"].as_str().unwrap_or_default();
+        assert!(!err.starts_with("not run:"), "{got}");
+        assert!(err.contains("its file may still be written"), "{got}");
+        drop(gate_tx);
+    }
+
+    /// A 10 x 20 x 30 mm box scanned without its top, imported as the mesh body Scan.
+    fn open_scan() -> crate::scenario::Harness {
+        use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+        let corners = [[0., 0., 0.], [10., 0., 0.], [10., 20., 0.], [0., 20., 0.], [0., 0., 30.], [10., 0., 30.], [10., 20., 30.], [0., 20., 30.]];
+        let triangles = vec![0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
+        let mesh = MeshData {
+            name: "Scan".into(),
+            positions: corners.as_flattened().to_vec().into(),
+            triangles: triangles.into(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h
+    }
+
+    /// An agent's `mesh.check` repairs the mesh to say what that comes to, seconds on a large scan.
+    /// It ran ahead on a copy, then again on the window thread, which held the window and its Stop.
+    /// Sent alone or first in a batch it is answered from the copy; after a design change it runs
+    /// ahead with the change, and the window finds the report kept.
+    #[test]
+    fn a_mesh_check_is_repaired_beside_the_window() {
+        let here = open_scan().app.run("mesh.check", json!({"body": "Scan"})).unwrap();
+        assert_eq!((&here["repair"]["holes_filled"], &here["repair"]["closed"]), (&json!(1), &json!(true)), "{here}");
+        let check = json!({"command": "mesh.check", "params": {"body": "Scan"}});
+
+        let mut h = open_scan();
+        let (req, reply) = ControlRequest::new("engine.execute", check.clone());
+        assert!(copy_read_for(&h.app.session, &req).is_some(), "read on a copy");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it leaves the window thread");
+        let mut alone = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            alone = reply.try_recv().ok();
+            if alone.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(alone.expect("answered")["result"], here);
+
+        let change = json!({"command": "solid.box", "params": {"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}});
+        for (steps, at) in [([check.clone(), change.clone()], 0), ([change, check], 1)] {
+            let mut h = open_scan();
+            let request = json!({"commands": steps});
+            assert_eq!(reads_ahead("engine.batch", &request).len(), 1 - at, "answered from the copy when it comes first");
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "step {at}: the batch leaves the window thread");
+            worker_done(&mut h.app);
+            assert!(h.app.session.has_mesh_check("Scan"), "step {at}: repaired before the window runs the batch");
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its evaluation is in");
+            assert_eq!(beside["result"]["completed"], 2, "{beside}");
+            assert_eq!(untimed(&beside["result"]["results"][at]), here, "step {at}");
+        }
     }
 
     /// Build a saved assembly under `dir/asm/main.sc` that links `dir/parts/block.sc` via a
