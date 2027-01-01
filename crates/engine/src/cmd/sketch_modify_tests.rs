@@ -4554,6 +4554,33 @@ fn a_patterns_extent_scales_once_and_only_with_every_copy() {
     assert!(same(&centres(&s), &grid(15.0, 30.0, 18.0)), "{:?}", centres(&s));
 }
 
+/// An extent that reads a scaled dimension through another parameter: `w` is the dimension and is
+/// scaled with it, and `w5` is 5 mm longer, so it takes only a part of the factor.
+#[test]
+fn a_patterns_extent_through_a_parameter_scales_once() {
+    for (extent, before, after) in [("w", 20.0, 40.0), ("w / 2", 10.0, 20.0), ("w5", 25.0, 50.0), ("w5 + 5 mm", 30.0, 60.0), ("own", 30.0, 60.0)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, -10], [20, -10]], "ids": ["g"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["g"], "value": "20"}));
+        let width = sketch(&s).constraints.iter().find_map(|c| c.param.clone()).unwrap();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "w5", "expression": "w + 5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "own", "expression": "30 mm"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let pattern = json!({"entities": ["c1"], "count": 3, "distance1": "count_extent", "extent1": extent});
+        let made = run(&mut s, "sketch.pattern.rectangular", pattern);
+        let last = |s: &Session| {
+            let sk = sketch(s);
+            (0..sk.curves.len()).filter_map(|i| sk.center(i)).map(|c| c.x).fold(f64::MIN, f64::max)
+        };
+        assert!(close(last(&s), 5.0 + before), "{extent}: {}", last(&s));
+        let all: Vec<String> = ["g".to_string(), "c1".to_string()].into_iter().chain(ids(&made["curves"])).collect();
+        run(&mut s, "sketch.scale", json!({"entities": all, "base": [0, 0], "factor": 2}));
+        assert!(close(last(&s), 10.0 + after), "{extent}: {} in {:?}", last(&s), sketch(&s).patterns[0].kind);
+        assert!(close(s.doc.eval("own", solidcraft_doc::expr::Kind::Length).unwrap(), 30.0), "a parameter of the user's own stays");
+    }
+}
+
 /// #16611: a filleted rectangle scaled about a base point other than the origin keeps its
 /// shape: the fillet's virtual corner left on the curves' extensions at the sketch origin is
 /// let go when the scale moves away from it, instead of the solver bending the profile back.

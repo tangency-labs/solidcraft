@@ -9000,6 +9000,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
             expressions.insert(name.clone(), expression);
         }
     }
+    let before = doc.param_values().0;
     for (name, mut expression) in expressions.clone() {
         for reference in solidcraft_doc::expr::references(&expression) {
             if expressions.contains_key(&reference) {
@@ -9008,21 +9009,22 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
         }
         doc.set_param(&name, &expression, None, None)?;
     }
-    scale_pattern_lengths(sk, doc, (curves, points), factor, &expressions)
+    scale_pattern_lengths(sk, doc, (curves, points), factor, (&expressions, &before))
 }
 
 /// The lengths of a rectangular pattern that no spacing dimension holds scale with it when its
 /// originals and all its copies are in the selection: an extent, a list of spacings, and the
-/// spacing that goes with an extent. `dimensions` are the parameters [`scale_dimensions`] scaled,
-/// so a length that reads one does not get the factor twice. A closed group scales the patterns
-/// it carries itself.
+/// spacing that goes with an extent. `dimensions` are the parameters [`scale_dimensions`] scaled and
+/// `before` the values all had until then, so a length that reads one, through other parameters
+/// too, does not get the factor twice. A closed group scales the patterns it carries itself.
 fn scale_pattern_lengths(
     sk: &mut Sketch,
     doc: &solidcraft_doc::Document,
     (curves, points): (&[usize], &[usize]),
     factor: f64,
-    dimensions: &std::collections::BTreeMap<String, String>,
+    (dimensions, before): (&std::collections::BTreeMap<String, String>, &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>),
 ) -> Result<()> {
+    let after = doc.param_values().0;
     let whole: Vec<usize> = sk
         .patterns
         .iter()
@@ -9030,14 +9032,29 @@ fn scale_pattern_lengths(
         .filter(|(_, p)| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p) && whole_pattern_in(sk, p, curves, points))
         .map(|(i, _)| i)
         .collect();
+    let value = |values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>, expression: &str| {
+        let text = solidcraft_doc::expr::without_formula_marker(expression);
+        let known = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        solidcraft_doc::expr::eval_with(text, &known).ok().map(|v| v.v)
+    };
     let length = |expression: &str| {
+        let want = value(before, expression).map(|v| v * factor);
+        let holds = |text: &str| want.zip(value(&after, text)).is_some_and(|(want, now)| (now - want).abs() <= 1e-9 * want.abs());
+        // It reads only what has been scaled: it gives the scaled length as it is.
+        if !solidcraft_doc::expr::references(expression).is_empty() && holds(expression) {
+            return expression.to_string();
+        }
         let mut scaled = scaled_length(expression, factor);
         for name in solidcraft_doc::expr::references(&scaled) {
             if dimensions.contains_key(&name) {
                 scaled = solidcraft_doc::expr::rename_reference(&scaled, &name, &format!("({name} / {factor})"));
             }
         }
-        scaled
+        // A parameter between (`w = d1 + 5 mm`) took a part of the factor: what is missing is added.
+        match want.zip(value(&after, &scaled)) {
+            Some((want, now)) if !holds(&scaled) && (want / now).is_finite() => format!("({scaled}) * {}", want / now),
+            _ => scaled,
+        }
     };
     for index in whole {
         let Some(pattern) = sk.patterns.get(index) else { continue };
