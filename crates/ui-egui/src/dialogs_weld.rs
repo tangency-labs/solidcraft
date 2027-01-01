@@ -3397,6 +3397,8 @@ fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
     if let Kind::Weld(state) = &mut opened.kind {
         state.made = made;
     }
+    // Still the same window: it stays where it was scrolled to.
+    opened.reset_scroll = d.reset_scroll;
     *d = opened;
 }
 

@@ -1139,7 +1139,8 @@ pub struct Dialog {
     confirm_again: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
-    reset_scroll: bool,
+    /// The form starts at its top in the next frame, not where the last window's was scrolled to.
+    pub(crate) reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
     /// Which snap markers to offer for successive point picks in this dialog.
@@ -1696,7 +1697,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
         // An annotation plane's dimension, never a constraint of the open sketch.
         Sel::SketchConstraint { .. } => a & selection::DIMENSIONS != 0 && crate::model_gdt::plane_dimension(s).is_some(),
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchPattern { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -6870,6 +6871,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             Some(plane) => format!("{} · {}", tr!("ui.model_gdt.dimension_title"), plane.name),
             None => tr!("dialog.selection_constraint", id = id),
         },
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(s, id),
         Sel::Profile { sketch, index } => {
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
@@ -9912,14 +9914,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // room it was given, so History does not shorten it.
     let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
     let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
-    let reset_scroll = d.reset_scroll;
-    let panel = panel.reset_scroll(
-        reset_scroll
-            && matches!(
-                d.kind,
-                Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_) | Kind::Weld(_)
-            ),
-    );
+    let panel = panel.reset_scroll(std::mem::take(&mut d.reset_scroll));
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
         solidcraft_engine::find_command("solid.press_pull")
@@ -10040,7 +10035,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             {
                 resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
             }
-            d.reset_scroll = false;
             d.collapsed = collapsed;
             cancel |= closed;
             if app.issue_report.draft.is_none() {

@@ -3276,6 +3276,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         *half_turn_flanks = *was;
         *drilled_then_sized = *drilled;
     }
+    // How a conversion ends its bends beside a rip stays as the design saved it: no edit sets it.
+    if let (
+        FeatureKind::SheetConvert { panel_clearance: was, .. } | FeatureKind::SheetSurfaceConvert { panel_clearance: was, .. },
+        FeatureKind::SheetConvert { panel_clearance, .. } | FeatureKind::SheetSurfaceConvert { panel_clearance, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *panel_clearance = *was;
+    }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
     // series it is built in, that of the words its designation comes to now (or the series the edit
@@ -4435,9 +4443,11 @@ fn sel_hash(x: &Sel) -> u64 {
         Sel::Occurrence { path } => path.hash(&mut h),
         Sel::JointOrigin { name } => name.hash(&mut h),
         Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
-        Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
-            name.hash(&mut h)
-        }
+        Sel::Body { name }
+        | Sel::SketchPoint { id: name }
+        | Sel::SketchMidpoint { id: name }
+        | Sel::SketchConstraint { id: name }
+        | Sel::SketchPattern { id: name } => name.hash(&mut h),
         Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
             (body, index).hash(&mut h);
             point(p, &mut h);
@@ -7793,6 +7803,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         ) = (&old.kind, &mut new.kind)
     {
         *edge_path_stays = false;
+    }
+    // A conversion keeps how its bends end through an edit: a design saved before they ended by
+    // their panels is not reshaped by changing something else.
+    if let FeatureKind::SheetConvert { panel_clearance: was, .. } | FeatureKind::SheetSurfaceConvert { panel_clearance: was, .. } = &old.kind
+        && let FeatureKind::SheetConvert { panel_clearance, .. } | FeatureKind::SheetSurfaceConvert { panel_clearance, .. } = &mut new.kind
+    {
+        *panel_clearance = *was;
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.

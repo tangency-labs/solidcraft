@@ -198,7 +198,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
-        .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
+        .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box). Copies of the body that still have the shape it had follow"),
     CommandSpec::new("body.mass", "Include in Mass", crate::checked!("body.mass", properties::body_mass))
         .icon("mass_properties")
         .contract(&properties::BODY_MASS_CONTRACT)
@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("mass_properties")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::PhysicalOverrideResult>)
-        .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies"),
+        .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies. An opposite-hand part that follows it and still has the mirror image of its values takes the new ones'"),
     CommandSpec::new("occurrence.properties", "Occurrence Physical Properties", crate::checked!("occurrence.properties", properties::occurrence))
         .icon("mass_properties").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "components: [component or occurrence names]; plane: XY|XZ|YZ|construction plane|{origin, normal}; as?: instance (default: the \
              same part, for a part symmetric about one of its own mid-planes) | opposite_hand (a new `<name> (mirror)` part, the exact \
-             mirror image); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
+             mirror image, with its mass override and collision shapes); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
              plane). Joints are not copied. An instance of a part a Combine used up a body of, tools not kept, is a copy of its own \
              (`independent`), as occurrence.copy places it",
         ),
@@ -2347,7 +2347,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             }
             captured_joints.push(CapturedJoint { joint: j.joint, values: j.values, exprs: j.exprs });
         }
-        let (vals, _) = s.doc.param_values();
+        let vals = s.doc.evaluation_values();
         let updates = s.doc.compute_capture_position_step(&vals, &captured_moves).map_err(|e| bad(cmd, e.to_string()))?;
         let resolved_joints: Vec<CapturedJoint> = captured_joints
             .iter()
@@ -2423,9 +2423,14 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
-    let (vals, _) = s.doc.param_values();
+    // As the timeline reads the steps: a move it would still read differently is kept as numbers, so
+    // the part stays where it stands but no longer follows a parameter (#42919).
+    let vals = s.doc.evaluation_values();
     let mut captured_moves: Vec<CapturedOccurrenceMove> =
         s.pending_move_records.iter().filter(|r| uncaptured.contains_key(&r.occurrence)).map(|r| r.step.clone()).collect();
+    for step in &mut captured_moves {
+        write_added_numbers_in_mm(&s.doc, &vals, step);
+    }
     let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
     let fast_ok = s.doc.compute_capture_position_step(&vals, &captured_moves).ok().is_some_and(|updates| {
         let step_ok: BTreeMap<u64, Mat> = updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect();
@@ -2579,6 +2584,21 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), reverted, warning, param_warnings: Vec::new() })
 }
 
+/// A move reads a bare number in a formula as a millimetre, the timeline in the design's unit
+/// (`vals`: [`Document::evaluation_values`]). `Gap + 1` is written as `Gap + 1 mm`, so the step
+/// means what the move did and still follows `Gap`. What can't be written that way stays as it is.
+fn write_added_numbers_in_mm(doc: &Document, vals: &BTreeMap<String, solidcraft_doc::expr::Value>, step: &mut CapturedOccurrenceMove) {
+    if solidcraft_doc::expr::unit_info(doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0) {
+        return;
+    }
+    let look = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
+    for e in step.translate.iter_mut().chain(step.origin.iter_mut().flatten()) {
+        if let Some(written) = solidcraft_doc::expr::with_unit_on_added_numbers(e.as_str(), "mm", 1.0, &look) {
+            *e = written.into();
+        }
+    }
+}
+
 /// Capture Position for the uncaptured moves of `ids` alone, at the timeline's insertion point.
 /// Every other uncaptured move stays as it is. A step belongs to the component that holds the
 /// occurrence, so it is copied and deleted with it, and moves in that component's frame, so what
@@ -2588,11 +2608,8 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
     let cmd = "component.capture_position";
     let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
-    // As the timeline reads the step: a bare number in a formula is in the design's unit there, where
-    // the move read millimetres.
+    // As the timeline reads the step.
     let vals = s.doc.evaluation_values();
-    let look = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
-    let in_mm = solidcraft_doc::expr::unit_info(s.doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
     let mut steps: Vec<(u64, Vec<(CapturedOccurrenceMove, Mat)>)> = Vec::new();
     for &id in ids {
         let Some(next) = s.uncaptured_moves().get(&id).copied() else { continue };
@@ -2612,15 +2629,8 @@ pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
                 step.space = MoveSpace::Local;
             }
             step.path = None;
-            // `Gap + 1` is kept as `Gap + 1 mm`, so it still follows `Gap`. A move that can't be
-            // written that way is read differently below, and is kept as numbers.
-            if !in_mm {
-                for e in step.translate.iter_mut().chain(step.origin.iter_mut().flatten()) {
-                    if let Some(written) = solidcraft_doc::expr::with_unit_on_added_numbers(e.as_str(), "mm", 1.0, &look) {
-                        *e = written.into();
-                    }
-                }
-            }
+            // A move that can't be written so is read differently below, and is kept as numbers.
+            write_added_numbers_in_mm(&s.doc, &vals, &mut step);
             let to = s.doc.compute_capture_position_step(&vals, std::slice::from_ref(&step)).ok()?;
             to.iter().any(|(_, m)| close(m, &next)).then_some(step)
         });
@@ -2698,7 +2708,7 @@ pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64],
         return Ok(None);
     }
     let active_component = s.active_component;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let doc = s.doc_mut();
     for (id, before) in moved {
         if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
