@@ -481,7 +481,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "WELDMENTS",
         panel: "CREATE",
         promoted: 4,
-        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.end_plate", "frame.gusset"],
+        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "weld.part.place", "frame.end_plate", "frame.gusset"],
     },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },

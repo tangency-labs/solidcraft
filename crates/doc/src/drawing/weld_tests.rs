@@ -53,6 +53,7 @@ fn fillet() -> Weld {
             contour: None,
             gap_mm: None,
             angle_deg: None,
+            fillet: None,
         }),
         other_side: None,
         all_round: false,

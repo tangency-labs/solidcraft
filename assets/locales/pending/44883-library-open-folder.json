@@ -1,0 +1,26 @@
+{
+  "en": {
+    "parts_library.open_folder": "Open this folder in the file manager"
+  },
+  "ar": {
+    "parts_library.open_folder": "فتح هذا المجلد في مدير الملفات"
+  },
+  "de": {
+    "parts_library.open_folder": "Diesen Ordner im Dateimanager öffnen"
+  },
+  "he": {
+    "parts_library.open_folder": "פתיחת התיקייה הזו במנהל הקבצים"
+  },
+  "ja": {
+    "parts_library.open_folder": "このフォルダーをファイルマネージャーで開く"
+  },
+  "ko": {
+    "parts_library.open_folder": "이 폴더를 파일 관리자에서 열기"
+  },
+  "vi": {
+    "parts_library.open_folder": "Mở thư mục này trong trình quản lý tệp"
+  },
+  "zh": {
+    "parts_library.open_folder": "在文件管理器中打开此文件夹"
+  }
+}
