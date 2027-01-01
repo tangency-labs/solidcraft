@@ -36,6 +36,8 @@ pub(super) fn title(id: &str) -> String {
         "hole" => tr!("rebuild_timeline.step_hole", n = n),
         "fillet" => tr!("rebuild_timeline.step_fillet", n = n),
         "chamfer" => tr!("rebuild_timeline.step_chamfer", n = n),
+        "pattern" => tr!("rebuild_timeline.step_pattern", n = n),
+        "mirror" => tr!("rebuild_timeline.step_mirror", n = n),
         _ => id.to_owned(),
     }
 }
