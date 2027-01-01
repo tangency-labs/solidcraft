@@ -121,6 +121,7 @@ pub use own_sections::{chains_by_own_sections, without_own_sections};
 mod piecewise;
 mod planar_bands;
 mod planned_end;
+mod sheet_ends;
 pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;

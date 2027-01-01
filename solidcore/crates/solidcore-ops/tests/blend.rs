@@ -31078,6 +31078,72 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
     }
 }
 
+/// Four flat sheets sewn into one in every order (#41728): two floors 50 by 50 on either side of
+/// the seam x = 0, a wall 20 high on the first floor's back edge, and one on the seam. Three
+/// sheets meet at the seam, so the sewing joins two of them there and leaves the third's edge
+/// open. A round of 2 at the foot of the seam's wall takes a strip off the two sheets it touches
+/// and adds its own quarter turn, or it is refused, or the check finds that it has left the third
+/// sheet hanging on nothing. It never drops the sheets behind the wall.
+///
+/// Where the seam's wall is joined to the first floor, the round lies on that floor's side and ends
+/// against the wall on the floor's back edge, square to it. It cuts that wall's corner off along its
+/// own quarter circle, which takes (1 - pi/4) r^2 more. On the other floor's side nothing stands at
+/// the round's end.
+#[test]
+fn a_round_on_a_sewn_sheet_keeps_the_sheets_it_does_not_touch() {
+    let (r, long, high) = (2.0, 50.0, 20.0);
+    let strip = |from: [f64; 2], to: [f64; 2], along: [f64; 3], length: f64| {
+        let profile = [tube_line(from, to)];
+        extrude(&profile, along, length, 0.0, DraftCorner::default(), false).unwrap()
+    };
+    let back = [0.0, -1.0, 0.0];
+    let sheets = [
+        strip([0.0, 0.0], [-long, 0.0], back, long),
+        strip([long, 0.0], [0.0, 0.0], back, long),
+        strip([-long, 0.0], [0.0, 0.0], TUBE_Z, high),
+        strip([0.0, -long], [0.0, 0.0], TUBE_Z, high),
+    ];
+    let total = 2.0 * long * long + 2.0 * long * high;
+    // both sheets give up a strip as wide as the radius for the quarter turn
+    let want = total - 2.0 * r * long + PI / 2.0 * r * long;
+    let mut built = 0;
+    for code in 0..256_usize {
+        let order = [code & 3, code >> 2 & 3, code >> 4 & 3, code >> 6 & 3];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let bodies: Vec<&Body> = order.iter().map(|&i| &sheets[i]).collect();
+        let sewn = solidcore_ops::stitch::sew(&bodies, 1e-6).unwrap().body;
+        let (k, brep) = kernel_copy(&sewn);
+        // the edge through a point, with the sheets it is on
+        let edge_at = |p: Vec3, sheets: usize| {
+            brep.edge_list().iter().position(|&e| {
+                let near = edge_closest_point(&k, &brep, e, p).unwrap().closest;
+                near.distance < 1e-9 && edge::faces(&brep, e, None).unwrap().len() == sheets
+            })
+        };
+        let faces_of = |e: usize| edge::faces(&brep, brep.edge_list()[e], None).unwrap();
+        let joined = edge_at(Vec3::new(0.0, -0.5 * long, 0.0), 2)
+            .unwrap_or_else(|| panic!("{order:?}: nothing is joined at the seam"));
+        let front = edge_at(Vec3::new(-0.5 * long, -long, 0.0), 1).unwrap();
+        let on_first_floor = faces_of(joined).contains(&faces_of(front)[0]);
+        let corner = if on_first_floor {
+            (1.0 - PI / 4.0) * r * r
+        } else {
+            0.0
+        };
+        if blend(&sewn, Blend::Round, &[joined], &[r], &[], Corners::Filled).is_err() {
+            continue;
+        }
+        assert_eq!(tube_faces(&sewn), 5, "{order:?}");
+        let area = sewn.area(1e-8).unwrap();
+        let want = want - corner;
+        assert!(rel(area, want) < 1e-9, "{order:?}: {area}, not {want}");
+        built += usize::from(sewn.check(CheckLevel::All).unwrap().is_valid());
+    }
+    assert!(built >= 2, "{built} orders built");
+}
+
 /// The faces through `points` of a `width` x 10 x 10 block drilled along z at (`x`, 5) with
 /// radius `r`, as a sheet.
 fn drilled_block_sheet(width: f64, x: f64, r: f64, points: &[[f64; 3]]) -> Body {

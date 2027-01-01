@@ -1,0 +1,1 @@
+offset: a face moved or offset on a sewn sheet no longer drops the sheets behind a round's end; it keeps them or is refused (#41728)

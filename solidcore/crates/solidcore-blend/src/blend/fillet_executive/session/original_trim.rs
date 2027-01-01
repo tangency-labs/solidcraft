@@ -1,8 +1,9 @@
 //! Original-face selection using the session's actual topology marks.
 
+use super::sheet_ends::sheet_end_edges;
 use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_executive::p3::{
-    FilletExecutive, OriginalSurfaceDeletionAccess, OriginalSurfaceTrimAccess,
+    ErrorInfo, FilletExecutive, OriginalSurfaceDeletionAccess, OriginalSurfaceTrimAccess,
 };
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletSolverId};
 use crate::blend::fillet_geom::p6::{
@@ -42,6 +43,20 @@ pub struct OriginalSurfaceDeletion {
     /// Target faces first, then unkept intermediate faces in owning traversal order.
     /// Deleted handles remain diagnostic identities and must not be dereferenced.
     pub deleted: Vec<FilletObject>,
+    /// Whether the selection stopped at the end of a strip of a surface body, where a sheet
+    /// behind the blend is joined to it (#41728).
+    pub stopped_at_sheet_end: bool,
+}
+
+/// Notes in `error` that the faces to take off reach past the blend's rails, and gives the refusal.
+fn note_trim_leak(error: &mut ErrorInfo<FilletObject>) -> SolidError {
+    error.note_error(
+        FilletErrorType::BadMerge,
+        Some(
+            "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
+        ),
+    );
+    SolidError::blend(OP_TRIM_LEAK, BlendFailure::TrimLoopDoesNotSeparate)
 }
 
 struct BossFit {
@@ -251,16 +266,7 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
         // 'leaked' outside the fillet's boundaries are an error. The trim used to be
         // dropped then, and the fillet's faces merged into the body left whole.
         if leaked {
-            executive.error.note_error(
-                FilletErrorType::BadMerge,
-                Some(
-                    "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
-                ),
-            );
-            return Err(SolidError::blend(
-                OP_TRIM_LEAK,
-                BlendFailure::TrimLoopDoesNotSeparate,
-            ));
+            return Err(note_trim_leak(&mut executive.error));
         }
         Ok(())
     }
@@ -301,16 +307,7 @@ impl FilletSession<'_> {
                 &mut selection.deleted,
             )?;
             if session.leaks_past_sheet_rail(&matched_faces, &kept_side, &selection.deleted)? {
-                session.executive.error.note_error(
-                    FilletErrorType::BadMerge,
-                    Some(
-                        "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
-                    ),
-                );
-                return Err(SolidError::blend(
-                    OP_TRIM_LEAK,
-                    BlendFailure::TrimLoopDoesNotSeparate,
-                ));
+                return Err(session.trim_leak());
             }
             Ok(())
         });
@@ -349,6 +346,7 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
         self.mark_foot_trim_edges(k, locks, serial)?;
+        output.stopped_at_sheet_end = self.mark_sheet_end_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
         let mut matched_faces = Vec::new();
         let mut kept_side = Vec::new();
@@ -381,16 +379,7 @@ impl FilletSession<'_> {
             .collect();
         selected?;
         if self.leaks_past_sheet_rail(&matched_faces, &kept_side, &selected_deleted)? {
-            self.executive.error.note_error(
-                FilletErrorType::BadMerge,
-                Some(
-                    "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
-                ),
-            );
-            return Err(SolidError::blend(
-                OP_TRIM_LEAK,
-                BlendFailure::TrimLoopDoesNotSeparate,
-            ));
+            return Err(self.trim_leak());
         }
         if let Some(boss_faces) =
             self.deleted_faces_detach_boss(k, &selected_deleted, &kept_by, &deleted_by)?
@@ -487,6 +476,11 @@ impl FilletSession<'_> {
             &output.kept,
             &mut output.deleted,
         )
+    }
+
+    /// The refusal of a trim that reaches past the blend's rails ([`note_trim_leak`]).
+    pub(super) fn trim_leak(&mut self) -> SolidError {
+        note_trim_leak(&mut self.executive.error)
     }
 
     /// Whether a sheet-edge blend's flood deleted the kept side (`adj_orig_face`) of some rail
@@ -1054,16 +1048,7 @@ impl FilletSession<'_> {
                 &mut deleted,
             )?;
             if session.leaks_past_sheet_rail(&matched_faces, &kept_side, &deleted)? {
-                session.executive.error.note_error(
-                    FilletErrorType::BadMerge,
-                    Some(
-                        "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
-                    ),
-                );
-                return Err(SolidError::blend(
-                    OP_TRIM_LEAK,
-                    BlendFailure::TrimLoopDoesNotSeparate,
-                ));
+                return Err(session.trim_leak());
             }
             let deleted: Vec<_> = deleted
                 .into_iter()
@@ -1188,6 +1173,58 @@ impl FilletSession<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream (#41728): on a surface body, the edges a blend ends beside that part what it
+    /// takes off from a face behind it ([`sheet_end_edges`]) are marked with the common edges.
+    /// Unmarked, the trim went across them and from there round the rail's end into the sheets the
+    /// blend does not touch. Gives whether it marked any.
+    fn mark_sheet_end_edges(
+        &mut self,
+        k: &Kernel,
+        locks: &[MarkLock],
+        serial: u64,
+    ) -> Result<bool> {
+        let mark = locks
+            .first()
+            .ok_or_else(|| invalid("no mark lock for the trim"))?
+            .mark_type();
+        let mut marks = TrimMarks {
+            records: &mut self.objects.notification_records,
+            fillet_serial: serial,
+            target_serial: self.objects.target_serial,
+        };
+        let target: &mut crate::topology::Brep = self.objects.target;
+        let mut picked = Vec::new();
+        for &solver in &self.executive.solvers {
+            let FilletObject::Solver(id) = solver else {
+                return Err(invalid("trim solver is not an actual solver"));
+            };
+            let solver = self
+                .objects
+                .solvers
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| invalid("trim solver is not live"))?;
+            let Some(used) = solver.base().edgeuse(0)? else {
+                continue;
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(target, used)? else {
+                continue;
+            };
+            if edge_bounds_material(target, edge)? {
+                return Ok(false);
+            }
+            picked.push(edge);
+        }
+        let stops = sheet_end_edges(k, target, &picked, |edge| {
+            marks.is_marked(k, TrimOriginalBody::Target, Entity::Edge(edge), mark)
+        })?;
+        let stopped = !stops.is_empty();
+        for edge in stops {
+            marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
+        }
+        Ok(stopped)
     }
 
     fn mark_common_trim_topology(&mut self, k: &Kernel, serial: u64, mark: MarkType) -> Result<()> {
