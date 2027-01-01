@@ -400,9 +400,26 @@ pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool
         && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
+/// Whether the picks give some body just one edge, so that Keep Edges has an effect: each body is
+/// blended on its own, and keeps the edge of a lone blend only. Two placements of one body are
+/// that body twice, and a picked face stands for its several edges. `between` takes the two picked
+/// faces' one shared edge.
 fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
     if !between {
-        return items.len() <= 1;
+        if items.len() <= 1 {
+            return true;
+        }
+        let world = crate::open_meshing::session_world(s);
+        let mut picked = std::collections::HashMap::<&str, usize>::new();
+        for item in items {
+            let (body, edges) = match item {
+                Sel::Edge { body, .. } => (body, 1),
+                Sel::Face { body, .. } => (body, 2),
+                _ => continue,
+            };
+            *picked.entry(world.body(body).map_or(body.as_str(), |b| b.definition_name())).or_default() += edges;
+        }
+        return picked.values().any(|&edges| edges == 1);
     }
     let [Sel::Face { body, index: a, .. }, Sel::Face { body: other, index: b, .. }] = items else { return false };
     body == other && a != b && crate::open_meshing::session_world(s).body(body).is_some_and(|bdy| bdy.shared_edges(*a, *b).len() == 1)
@@ -1619,12 +1636,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer {
                 chamfer_corner_row(host, &app.session, &mut d.extra, &d.inputs, *ctype == 0);
             }
-            // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
-            // default for a new fillet; off, it rolls past it, as a fillet saved before the
-            // option does. A chamfer cuts past it unless asked to keep it (#7272). Kept in `extra`
-            // as the command's `overflow`.
+            // A round or a chamfer bigger than a face beside its edge keeps that face's far edge
+            // (#30466, #36390), the default for a new one; off, it goes past it, as one saved
+            // before the option does. Kept in `extra` as the command's `overflow`, which editing a
+            // saved one fills in.
             let overflow = d.extra.get("overflow").and_then(Value::as_str);
-            let kept_edges = if *chamfer { overflow == Some("keep_edges") } else { overflow != Some("roll_past") };
+            let kept_edges = overflow != Some("roll_past");
             let mut keep_edges = kept_edges;
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
@@ -1638,7 +1655,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if !full_round {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
-                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
+                // radius asked, or several edges picked on every body, rolls past (#30612, #30568). It
                 // still saves `keep_edges`, so the fillet keeps the edge once those land. A
                 // chamfer keeps the edge for equal distances only (#7272).
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
@@ -5383,13 +5400,13 @@ mod tests {
         }
     }
 
-    /// #7272: the Chamfer window offers Keep Edges, off for a new chamfer as the command is, and
-    /// sends it once it is turned on or off. A step 10 x 10 and 5 high on a longer block, chamfered
-    /// 7 along its top edge, is cut into the block below when off (7 x 7 / 2 x 10 = 245 goes), and
-    /// ends on the step's foot when on: 7 x 5 / 2 x 10 = 175. It is greyed for two distances and
-    /// for several edges.
+    /// #7272: the Chamfer window offers Keep Edges, on for a new chamfer as the command is (#36390),
+    /// and sends it once it is turned on or off. A step 10 x 10 and 5 high on a longer block,
+    /// chamfered 7 along its top edge, is cut into the block below when off (7 x 7 / 2 x 10 = 245
+    /// goes), and ends on the step's foot when on: 7 x 5 / 2 x 10 = 175. It is greyed for two
+    /// distances and for several edges of one body. Opened again to edit, each shows its own choice.
     #[test]
-    fn a_chamfer_keeps_the_far_edge_when_asked_in_its_window() {
+    fn a_chamfer_keeps_the_far_edge_unless_turned_off_in_its_window() {
         const TOGGLE: &str = "dialog:checkbox:Keep edges";
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
@@ -5413,8 +5430,8 @@ mod tests {
             h.frames(3);
         };
         set(&mut h, 0, "7 mm");
-        assert!(sent(&h).get("overflow").is_none(), "off, as the command is");
-        for overflow in ["keep_edges", "roll_past", "keep_edges"] {
+        assert!(sent(&h).get("overflow").is_none(), "on, as the command is");
+        for overflow in ["roll_past", "keep_edges"] {
             h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
             h.frames(3);
             assert_eq!(sent(&h)["overflow"], json!(overflow));
@@ -5436,6 +5453,125 @@ mod tests {
         h.frames(4);
         let taken = whole - volume(&h);
         assert!((taken - 175.0).abs() < 1e-6, "took {taken}");
+        // turned off in the window, and off again when it is opened to edit: a click turns it on
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        for (overflow, goes) in [("roll_past", 245.0), ("keep_edges", 175.0)] {
+            h.app.edit_feature(saved);
+            h.frames(4);
+            h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+            h.frames(3);
+            assert_eq!(sent(&h)["params"]["overflow"], json!(overflow));
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(4);
+            let taken = whole - volume(&h);
+            assert!((taken - goes).abs() < 1e-6, "{overflow}: took {taken}");
+        }
+    }
+
+    /// #36390: one edge picked on each of two bodies. Each body is blended on its own and keeps its
+    /// edge, so Keep Edges is offered in both windows. Two 60 x 60 x 19 blocks, each with a step
+    /// 20 wide and 1 high, blended 5 along the step's top edge. Off each comes, over 60 mm:
+    /// - chamfer on: 5 x 1 / 2 = 2.5 (150); off: 5 x 5 / 2 = 12.5 (750);
+    /// - round on, from the step's foot, 4 above the ball's centre and so 3 beside it:
+    ///   3 x 5 - (3 x 4 + 25 asin 0.6) / 2, asin 0.6 = 0.6435011; off, the centre is 5 in from the step's side, so a
+    ///   piece 2 wide and 1 high goes as well.
+    ///
+    /// Both edges of one step are two on one body, and stay greyed. With one edge on A as well it is
+    /// offered: A's chamfer takes 150 or 750, and B's two cut past whatever it says (2 x 750). A
+    /// round of 5 is refused on both edges of a step, so that case builds chamfers only.
+    #[test]
+    fn keep_edges_is_offered_while_some_body_has_one_edge_picked() {
+        const TOGGLE: &str = "dialog:checkbox:Keep edges";
+        let round = 15.0 - (12.0 + 25.0 * 0.643_501_108_793_284_4) / 2.0;
+        for (command, on, off) in [("solid.chamfer", 2.5, 12.5), ("solid.fillet", round, round + 2.0)] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            for (body, x) in [("A", 0), ("B", 100)] {
+                h.app.run("solid.box", json!({"corner":[x,0,0],"length":60,"width":60,"height":19,"operation":"new","body_name":body})).unwrap();
+                h.app.run("solid.box", json!({"corner":[x,20,19],"length":60,"width":20,"height":1,"operation":"join","targets":[body]})).unwrap();
+            }
+            let pick = |h: &Harness, x: f64, y: f64| edge_sel(&h.app.session, Vec3::new(x, y, 20.0)).unwrap();
+            let two_bodies = vec![pick(&h, 25.0, 40.0), pick(&h, 125.0, 40.0)];
+            let one_body = vec![pick(&h, 125.0, 40.0), pick(&h, 125.0, 20.0)];
+            let one_and_two: Vec<_> = two_bodies.iter().cloned().chain([pick(&h, 125.0, 20.0)]).collect();
+            h.app.session.selection = two_bodies.clone();
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(4);
+            if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
+                *radius = "5 mm".into();
+            }
+            h.frames(3);
+            let choice = |h: &Harness| h.app.dialog.as_ref().unwrap().extra.get("overflow").cloned();
+            let as_opened = choice(&h);
+            h.app.dialog.as_mut().unwrap().inputs[0].items = one_body;
+            h.frames(3);
+            h.step(&json!({"click":{"handle": TOGGLE}})).ok();
+            h.frames(3);
+            assert_eq!(choice(&h), as_opened, "{command}: greyed for two edges of one body");
+            h.app.dialog.as_mut().unwrap().inputs[0].items = two_bodies;
+            h.frames(3);
+            h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+            h.frames(3);
+            assert_eq!(choice(&h), Some(json!("roll_past")), "{command}: offered for one edge on each body");
+            let taken = |h: &Harness, what: &str, areas: [f64; 2]| {
+                let world = crate::open_meshing::session_world(&h.app.session);
+                for (body, area) in ["A", "B"].into_iter().zip(areas) {
+                    let taken = 69_600.0 - world.body(body).unwrap().measure().unwrap().volume;
+                    assert!((taken - area * 60.0).abs() < 1e-3, "{command} {what}, {body}: took {taken}");
+                }
+            };
+            let ok = |h: &mut Harness| {
+                h.step(&json!({"widget":"OK"})).unwrap();
+                for _ in 0..200 {
+                    if h.app.dialog.is_none() {
+                        break;
+                    }
+                    h.frames(1);
+                }
+                assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            };
+            // OK makes one feature for each body, A's first
+            let boxes = h.app.session.doc.features.len();
+            let turn_on_and_ok = |h: &mut Harness, at: usize| {
+                let saved = h.app.session.doc.features[at].id;
+                h.app.edit_feature(saved);
+                h.frames(4);
+                h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+                h.frames(3);
+                assert_eq!(choice(h), Some(json!("keep_edges")), "{command}: offered on edit");
+                ok(h);
+            };
+            ok(&mut h);
+            taken(&h, "off", [off, off]);
+            turn_on_and_ok(&mut h, boxes);
+            turn_on_and_ok(&mut h, boxes + 1);
+            taken(&h, "on", [on, on]);
+
+            // one edge on A, two on B
+            while h.app.session.doc.features.len() > boxes {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            taken(&h, "undone", [0.0, 0.0]);
+            h.app.session.selection = one_and_two;
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(4);
+            if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
+                *radius = "5 mm".into();
+            }
+            h.frames(3);
+            // a new fillet opens with the last one's choice, so only the change is told
+            let before = choice(&h);
+            h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+            h.frames(3);
+            assert_ne!(choice(&h), before, "{command}: offered for one edge on A and two on B");
+            if command == "solid.chamfer" {
+                assert_eq!(choice(&h), Some(json!("roll_past")));
+                ok(&mut h);
+                taken(&h, "one and two, off", [off, 2.0 * off]);
+                turn_on_and_ok(&mut h, boxes);
+                taken(&h, "one and two, on", [on, 2.0 * off]);
+            }
+        }
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until

@@ -283,6 +283,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
+            "overflow?: keep_edges|roll_past (a chamfer of one edge of a body by equal distances that is bigger than a face beside it; keep_edges, the default: it ends on that face's far edge; roll_past: it cuts on past that edge at the same angle); ",
             after_doc!(),
             feature_common_doc!(),
         )),
@@ -5570,7 +5571,8 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
         Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
     };
-    // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
+    // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390): a
+    // new one keeps the edge unless asked, as a new fillet does.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));

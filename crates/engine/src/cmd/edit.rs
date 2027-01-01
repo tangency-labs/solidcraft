@@ -4216,7 +4216,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
-                    // As a new chamfer: past the far edge, which is also what `roll_past` asks.
+                    // As a new chamfer: it keeps the far edge.
                     overflow: FilletOverflow::NEW_CHAMFER,
                 },
                 warnings,

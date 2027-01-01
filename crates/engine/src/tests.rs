@@ -19162,15 +19162,16 @@ fn a_chamfers_corner_is_mitred_or_chamfered() {
     assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
 }
 
-/// #36390: a 5 mm chamfer along the 60 mm top edge of a 1 mm step on a wider block. Cut past the
-/// step's foot, as every chamfer was before `overflow` and as one without it is, it takes the
-/// whole triangle, 5 x 5 / 2 x 60 = 750, partly from the floor beside the step; keeping the foot
-/// it runs from 5 in on the step's top to the foot, 5 x 1 / 2 x 60 = 150, and the floor stays. A
-/// mirror's copy of it is cut the same. Only `keep_edges` is saved.
+/// #36390: a 5 mm chamfer along the 60 mm top edge of a 1 mm step on a wider block. Keeping the
+/// step's foot, as a new chamfer does unless asked, it runs from 5 in on the step's top to the
+/// foot, 5 x 1 / 2 x 60 = 150, and the floor stays. Cut past the foot, as every chamfer was before
+/// `overflow` and as one saved without it is, it takes the whole triangle, 5 x 5 / 2 x 60 = 750,
+/// partly from the floor beside the step. A mirror's copy of it is cut the same. Only
+/// `keep_edges` is saved.
 #[test]
-fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
+fn a_chamfer_wider_than_its_step_keeps_the_foot_unless_asked_to_cut_past() {
     let block = 60.0 * 60.0 * 19.0 + 60.0 * 20.0;
-    for (overflow, taken) in [(None, 750.0), (Some("roll_past"), 750.0), (Some("keep_edges"), 150.0), (Some("Keep_Edges"), 150.0)] {
+    for (overflow, taken) in [(None, 150.0), (Some("roll_past"), 750.0), (Some("keep_edges"), 150.0), (Some("Keep_Edges"), 150.0)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 19}));
         run(&mut s, "solid.box", json!({"corner": [0, 20, 19], "length": 60, "width": 20, "height": 1, "operation": "join"}));
@@ -19201,6 +19202,26 @@ fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
         let e = s.execute("solid.chamfer", &json!({"edges": [[0, 0, 5]], "distance": 1, "overflow": "keep"})).expect_err("built").to_string();
         assert!(e.contains("unknown overflow `keep`"), "{e}");
     }
+}
+
+/// #36390: `chamfer-past-a-step-0.79.0.sc`, saved by SolidCraft 0.79.0, is the block and step of
+/// [`a_chamfer_wider_than_its_step_keeps_the_foot_unless_asked_to_cut_past`] with a 5 mm chamfer
+/// that says nothing about the step's foot, and so cuts past it: 750 of the 69600 is gone. It opens
+/// so and is built again so, without a word. Edited to 4 mm it still cuts past, 4 x 4 / 2 x 60 = 480
+/// (keeping the foot would take 4 x 1 / 2 x 60 = 120), and nothing about the foot is saved with it.
+#[test]
+fn a_chamfer_saved_by_0_79_0_still_cuts_past_its_step_and_an_edit_leaves_it_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-a-step-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 69_600.0 - 750.0) < 1e-9, "as saved: {}", volume(&mut s));
+    assert_eq!(s.settle_recheck(true).join(" "), "");
+    assert!(rel(volume(&mut s), 69_600.0 - 750.0) < 1e-9, "built again: {}", volume(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance": 4}}));
+    assert!(rel(volume(&mut s), 69_600.0 - 480.0) < 1e-9, "edited: {}", volume(&mut s));
+    let bevel = s.doc.features.last().unwrap();
+    assert!(s.model.result(bevel.id).is_some_and(|r| r.warning.is_none()));
+    assert_eq!(serde_json::to_value(bevel).unwrap().get("overflow"), None);
 }
 
 /// #36645: a chamfer asked to keep edges that cuts past one all the same is built as `roll_past`

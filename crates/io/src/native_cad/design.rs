@@ -1008,7 +1008,8 @@ impl Builder {
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
-                    overflow: solidcraft_doc::FilletOverflow::NEW_CHAMFER,
+                    // Cut past a face it is bigger than, as imported chamfers have been so far.
+                    overflow: solidcraft_doc::FilletOverflow::RollPast,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };
