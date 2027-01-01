@@ -1491,6 +1491,26 @@ mod tests {
                 assert_eq!(off(&h), [want; 2], "{handle}: {entry}");
             }
         }
+
+        // Computed off the window thread, its features count as suppressed for themselves too.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        for (entry, want) in [("Suppress Features", true), ("Unsuppress Features", false)] {
+            h.frames(30);
+            h.step(&json!({"click": {"handle": "group_pill:Pair"}, "button": "right"})).unwrap();
+            h.step(&json!({"widget": entry})).unwrap();
+            for _ in 0..500 {
+                if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                    break;
+                }
+                h.frames(1);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(3);
+            assert_eq!(off(&h), [want; 2], "off the window thread: {entry}");
+            let state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
+            let noted = [f1, f2].map(|id| state.separately_suppressed_features.contains(&id));
+            assert_eq!(noted, [want; 2], "off the window thread: {entry}");
+        }
     }
 
     #[test]

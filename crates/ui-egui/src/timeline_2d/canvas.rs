@@ -887,14 +887,18 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // Group Context Menu
             let gid = *group_id;
             let g_name = grp_name.clone();
-            let items = vec![
-                crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
-                crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                crate::timeline_left::suppress_folders_item(app, &[gid], false),
-                crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
-                crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
-            ];
-            if let Some(picked) = Menu::context_items(&resp, &items) {
+            // Made only while the menu is open: the suppress entry looks through the whole design.
+            let picked = Menu::context_active(&resp).then(|| {
+                let items = vec![
+                    crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
+                    crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
+                    crate::timeline_left::suppress_folders_item(app, &[gid], false),
+                    crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
+                    crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
+                ];
+                Menu::context_items(&resp, &items)
+            });
+            if let Some(picked) = picked.flatten() {
                 match picked.id.as_str() {
                     "fold" => {
                         state.set_group_folded(gid, false);
@@ -1522,14 +1526,18 @@ fn paint_two_tier_header(
 
                 let gid = grp_id;
                 let g_name = grp_name.clone();
-                let items = vec![
-                    crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
-                    crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                    crate::timeline_left::suppress_folders_item(app, &[gid], false),
-                    crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
-                    crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
-                ];
-                if let Some(picked) = Menu::context_items(&resp, &items) {
+                // Made only while the menu is open: the suppress entry looks through the whole design.
+                let picked = Menu::context_active(&resp).then(|| {
+                    let items = vec![
+                        crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
+                        crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
+                        crate::timeline_left::suppress_folders_item(app, &[gid], false),
+                        crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
+                        crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
+                    ];
+                    Menu::context_items(&resp, &items)
+                });
+                if let Some(picked) = picked.flatten() {
                     match picked.id.as_str() {
                         "fold" => {
                             state.set_group_folded(gid, true);
@@ -2209,9 +2217,10 @@ pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Fe
 /// Suppress or unsuppress a whole group from its menu. Its features then count as suppressed for
 /// themselves, as with the menu of one feature.
 fn suppress_group(app: &mut SolveApp, state: &mut Timeline2DState, group: ObjectId, item: &crate::ui_kit::Item) {
+    // Noted before the command has run: off the window thread it is done only later. Those that
+    // are not suppressed then are dropped again, see `paint_timeline_2d`.
+    state.separately_suppressed_features.extend(crate::timeline_left::folder_features(app, &[group]));
     crate::timeline_left::run_selection_item(app, item);
-    let suppressed = |id: &u64| app.session.doc.feature(*id).is_some_and(|f| f.suppressed);
-    state.separately_suppressed_features.extend(crate::timeline_left::folder_features(app, &[group]).into_iter().filter(suppressed));
 }
 
 #[cfg(test)]
