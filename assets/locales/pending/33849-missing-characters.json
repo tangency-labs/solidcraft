@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "sketch_text.missing_characters": "لا يحتوي هذا الخط على {characters}",
+    "sketch_text.missing_characters_fonts": "لا يحتوي هذا الخط على {characters}. موجود في: {fonts}",
+    "sketch_text.missing_characters_no_font": "لا يحتوي هذا الخط على {characters} ولم يُعثر على خط مثبَّت يحتوي عليها؛ اختر ملف خط"
+  },
+  "de": {
+    "sketch_text.missing_characters": "Dieser Schriftart fehlt: {characters}",
+    "sketch_text.missing_characters_fonts": "Dieser Schriftart fehlt: {characters}. Vorhanden in: {fonts}",
+    "sketch_text.missing_characters_no_font": "Dieser Schriftart fehlt: {characters}. Es wurde keine installierte Schriftart damit gefunden; wählen Sie eine Schriftdatei"
+  },
+  "en": {
+    "sketch_text.missing_characters": "This font lacks {characters}",
+    "sketch_text.missing_characters_fonts": "This font lacks {characters}. Found in: {fonts}",
+    "sketch_text.missing_characters_no_font": "This font lacks {characters}. No installed font was found with it; choose a font file"
+  },
+  "he": {
+    "sketch_text.missing_characters": "בגופן זה חסר: {characters}",
+    "sketch_text.missing_characters_fonts": "בגופן זה חסר: {characters}. נמצא ב: {fonts}",
+    "sketch_text.missing_characters_no_font": "בגופן זה חסר: {characters}, ולא נמצא גופן מותקן שמכיל זאת; בחר קובץ גופן"
+  },
+  "ja": {
+    "sketch_text.missing_characters": "このフォントにない文字: {characters}",
+    "sketch_text.missing_characters_fonts": "このフォントにない文字: {characters}。含まれるフォント: {fonts}",
+    "sketch_text.missing_characters_no_font": "このフォントにない文字: {characters}。含まれるフォントはインストールされていません。フォントファイルを選択してください"
+  },
+  "ko": {
+    "sketch_text.missing_characters": "이 글꼴에 없는 문자: {characters}",
+    "sketch_text.missing_characters_fonts": "이 글꼴에 없는 문자: {characters}. 있는 글꼴: {fonts}",
+    "sketch_text.missing_characters_no_font": "이 글꼴에 없는 문자: {characters}. 이 문자가 있는 설치된 글꼴을 찾을 수 없습니다. 글꼴 파일을 선택하세요"
+  },
+  "vi": {
+    "sketch_text.missing_characters": "Phông chữ này thiếu {characters}",
+    "sketch_text.missing_characters_fonts": "Phông chữ này thiếu {characters}. Có trong: {fonts}",
+    "sketch_text.missing_characters_no_font": "Phông chữ này thiếu {characters} và không tìm thấy phông đã cài nào có; hãy chọn một tệp phông chữ"
+  },
+  "zh": {
+    "sketch_text.missing_characters": "此字体缺少 {characters}",
+    "sketch_text.missing_characters_fonts": "此字体缺少 {characters}。以下字体包含：{fonts}",
+    "sketch_text.missing_characters_no_font": "此字体缺少 {characters}，且未找到包含它们的已安装字体；请选择字体文件"
+  }
+}

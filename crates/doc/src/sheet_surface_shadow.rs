@@ -642,24 +642,48 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// How wall `f` leans along `edge` past its corner at `t`, away from the end of the edge the
+    /// corner is nearer to: halfway to the wall's next of `corners` there, or to the other end.
+    fn beyond(&self, edge: &Edge, corners: &[(f64, usize)], t: f64, f: usize) -> Option<f64> {
+        let [a, b] = edge.span;
+        let others = corners.iter().filter(|c| c.1 == f).map(|c| c.0);
+        let next =
+            if (t - a).abs() <= (b - t).abs() { others.filter(|u| *u > t).fold(b, f64::min) } else { others.filter(|u| *u < t).fold(a, f64::max) };
+        self.lean(f, edge.curve.point(0.5 * (t + next))?)
+    }
+
     /// Takes out, in pairs, the corners of one wall that the outline would join into one point:
     /// there a fold only touches the wall's edge, its leaning dipping past edge-on and back. The
     /// two may lie on one edge, at the two ends of a closed edge, or on the two edges that meet at
     /// a vertex where the fold touches.
+    ///
+    /// Two edges that meet where the leaning changes for good can both show that one corner: the
+    /// wall is edge-on at their vertex, and each reads its leaning there to a rounding (a hole's
+    /// rim that runs from a bend onto the flat). Their wall then leans one way along the one edge
+    /// and the other way along the other, and the corner stays, once (#41632).
     fn touches(&self, edges: &mut [Edge]) {
-        let mut kept: Vec<(usize, Vec3, usize, f64)> = Vec::new();
+        // Each corner's wall, point, edge and parameter, and how the wall leans past it.
+        let mut kept: Vec<(usize, Vec3, usize, f64, Option<f64>)> = Vec::new();
         for (i, edge) in edges.iter_mut().enumerate() {
-            for (t, f) in std::mem::take(&mut edge.corners) {
+            let corners = std::mem::take(&mut edge.corners);
+            for &(t, f) in &corners {
                 let Some(p) = edge.curve.point(t) else { continue };
-                match kept.iter().rposition(|k| k.0 == f && k.1.dist(p) <= self.join()) {
-                    Some(k) => {
-                        kept.remove(k);
-                    }
-                    None => kept.push((f, p, i, t)),
+                let here = (f, p, i, t, self.beyond(edge, &corners, t, f));
+                let Some(k) = kept.iter().rposition(|k| k.0 == f && k.1.dist(p) <= self.join()) else {
+                    kept.push(here);
+                    continue;
+                };
+                let there = kept.remove(k);
+                if there.2 != i
+                    && let (Some(a), Some(b)) = (there.4, here.4)
+                    && (a > 0.0) != (b > 0.0)
+                {
+                    // The one on the edge that leaves the vertex leaning more clearly.
+                    kept.push(if b.abs() > a.abs() { here } else { there });
                 }
             }
         }
-        for (f, _, i, t) in kept {
+        for (f, _, i, t, _) in kept {
             if let Some(edge) = edges.get_mut(i) {
                 edge.corners.push((t, f));
             }

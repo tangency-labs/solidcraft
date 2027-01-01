@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool; to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, unchecked (if any: the features after the marker, not checked), would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -126,7 +126,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     if s.sheet_sketching()
         && !items.is_empty()
-        && items.iter().all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. }))
+        && items
+            .iter()
+            .all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. }))
     {
         let sketch = s.active_sheet_sketch.as_ref().map(|entry| entry.sketch);
         let mut entities = items
@@ -135,7 +137,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
                 // A point named in another sketch (`<sketch id>:<point id>`) is refused as a curve is.
                 Sel::SketchPoint { id } if Sel::point_sketch(id).is_none_or(|(named, _)| Some(named) == sketch) => Ok(id.clone()),
-                Sel::SketchConstraint { id } => Ok(id.clone()),
+                Sel::SketchConstraint { id } | Sel::SketchPattern { id } => Ok(id.clone()),
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -153,6 +155,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             deleted_joint_origins: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
+            unchecked: Vec::new(),
             would_fail_joints: Vec::new(),
             lost_canvases: Vec::new(),
             skipped: Vec::new(),
@@ -315,6 +318,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         deleted_joint_origins: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
+        unchecked: Vec::new(),
         would_fail_joints: Vec::new(),
         lost_canvases: Vec::new(),
         skipped: Vec::new(),
@@ -511,8 +515,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch_only = s.active_sketch.is_some()
         && !items.is_empty()
         && items.iter().all(|item| {
-            matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
-                || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
+            matches!(
+                item,
+                Sel::SketchCurve { .. }
+                    | Sel::SketchPoint { .. }
+                    | Sel::SketchMidpoint { .. }
+                    | Sel::SketchConstraint { .. }
+                    | Sel::SketchPattern { .. }
+            ) || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
     // The canvases and point clouds asked for, found before anything goes: a canvas of a component
@@ -594,7 +604,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             Sel::Occurrence { path } => {
                 selected_occurrences.push(s.occurrence_placement(path)?.occurrence.to_string());
             }
-            Sel::SketchCurve { id, .. } | Sel::SketchPoint { id } | Sel::SketchConstraint { id } => entities.push(id.clone()),
+            Sel::SketchCurve { id, .. } | Sel::SketchPoint { id } | Sel::SketchConstraint { id } | Sel::SketchPattern { id } => {
+                entities.push(id.clone())
+            }
             Sel::Feature { id } => {
                 if s.doc.feature(*id).is_none() {
                     return Err(bad(cmd, format!("no feature {id}")));
@@ -773,7 +785,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         done = true;
     }
     if !features.is_empty() {
-        sub(s, "timeline.delete", json!({ "features": features }))?;
+        sub(s, "timeline.delete", json!({ "features": features, "to_marker": p.get("to_marker") }))?;
         // The sketch itself went, and with it the copies its pattern released.
         if s.active_sketch.is_none() {
             released.clear();
@@ -788,6 +800,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
         done = true;
     }
+    // The feet of a deleted placement leave the weld of its weld-on part, once all are gone.
+    let welded = if placements.is_empty() && keys(p, "components").is_empty() { Vec::new() } else { super::weld_on::keep::welded(s) };
     // An occurrence goes alone while its component has others; the last one takes the component.
     let mut components: Vec<u64> = Vec::new();
     for (id, component) in placements {
@@ -834,6 +848,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
+    super::weld_on::keep::refit(s, welded)?;
     for (k, id) in images {
         let canvas = id.and_then(|id| s.doc.canvases.iter().find(|c| c.id == id));
         if id.is_some() && canvas.is_none() {
@@ -868,16 +883,33 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // their hide, lock and see-through with them, so a body that later has the name starts as any
     // new one does.
     let removed: BTreeSet<String> = bodies.iter().cloned().collect();
-    let goes = |source: &String, path: &[u64]| removed.contains(source) || path.iter().any(|o| !left.contains(o));
-    let mut taken: BTreeSet<String> = placed_before.into_iter().filter(|((source, path), _)| goes(source, path)).map(|(_, name)| name).collect();
-    taken.extend(removed);
-    s.forget_removed_bodies(taken);
+    let placed_after = if placed_before.is_empty() { Default::default() } else { s.placed_body_names() };
+    let mut taken = removed.clone();
+    let mut unplaced: BTreeSet<String> = BTreeSet::new();
+    let mut moved: BTreeMap<String, String> = BTreeMap::new();
+    for ((source, path), name) in placed_before {
+        if path.iter().any(|o| !left.contains(o)) {
+            taken.insert(name.clone());
+            unplaced.insert(name);
+        } else if removed.contains(&source) {
+            taken.insert(name);
+        } else if let Some(new) = placed_after.get(&(source, path)).filter(|new| **new != name) {
+            moved.insert(name, new.clone());
+        }
+    }
+    s.forget_removed_bodies(taken, &moved);
+    // Saved contacts, clash reviews and selections use the same names. A body a Remove took out may come
+    // back with its history, so only those of a deleted placement are marked gone.
+    let saved = !s.doc.assembly.intended_contacts.is_empty() || !s.doc.assembly.clash_review.is_empty() || !s.doc.named_selections.is_empty();
+    if saved && !(unplaced.is_empty() && moved.is_empty()) {
+        s.doc_mut().follow_placed_bodies(&unplaced, &moved);
+    }
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
-    let broken = if sketch_only {
-        super::edit::newly_broken(&before, &s.model, &|_| false)
+    let (broken, unchecked) = if sketch_only {
+        (super::edit::newly_broken(&before, &s.model, &|_| false), Vec::new())
     } else {
-        super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
+        super::edit::newly_broken_as_asked(p, &before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
     let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
@@ -895,6 +927,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         deleted_joint_origins,
         bodies,
         would_fail,
+        unchecked,
         would_fail_joints,
         lost_canvases: before_doc.canvases_losing_sketch(&s.doc),
         skipped,
@@ -1106,6 +1139,64 @@ mod tests {
         assert_eq!(done["would_fail"], json!(["Hole"]), "{done}");
     }
 
+    /// #6958: with `to_marker` a delete in a rolled-back history, its dry run and
+    /// `timeline.dependents` build nothing after the marker: they name what they left unchecked, and
+    /// still say what fails before it. Rolling on shows the failure left for later.
+    #[test]
+    fn a_delete_checked_to_the_marker_builds_nothing_after_it() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "name": "Spare"}));
+        for (name, x) in [("First", 10), ("Second", 20), ("Third", 30), ("Idle", 35)] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": name}));
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": "Idle", "suppressed": true}));
+        let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+        let (plate, spare) = (id(&s, "Plate"), id(&s, "Spare"));
+        let items = json!([{"type": "feature", "id": plate}, {"type": "feature", "id": spare}]);
+        // First is before the marker, Second and Third after it.
+        run(&mut s, "timeline.roll_to", json!({"position": 4}));
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::default();
+        let cached = |s: &Session| s.model.cache.lock().map(|c| c.len()).unwrap_or(0);
+        let doc = s.doc.clone();
+        let deps = run(&mut s, "timeline.dependents", json!({"features": [plate, spare], "to_marker": true}));
+        assert_eq!((&deps["would_fail"], &deps["unchecked"]), (&json!(["First"]), &json!(["Second", "Third"])), "{deps}");
+        assert_eq!(deps["deleted_with_it"], json!([]), "the two asked about are not named: {deps}");
+        let dry = run(&mut s, "selection.delete", json!({"items": items, "dry_run": true, "to_marker": true}));
+        assert_eq!((&dry["would_fail"], &dry["unchecked"]), (&json!(["First"]), &json!(["Second", "Third"])), "{dry}");
+        assert_eq!(*s.doc, *doc, "the checks change nothing");
+        let to_marker = cached(&s);
+        // Without it the whole history is checked, as before, and nothing is left unchecked.
+        let whole = run(&mut s, "timeline.dependents", json!({"features": [plate, spare]}));
+        assert_eq!(whole["would_fail"], json!(["First", "Second", "Third"]), "{whole}");
+        assert!(whole.get("unchecked").is_none(), "{whole}");
+        assert!(cached(&s) > to_marker, "the later features were built only now");
+        for (command, params, fails) in [
+            ("timeline.delete", json!({"features": [plate, spare], "to_marker": true}), "failing"),
+            ("selection.delete", json!({"items": items, "to_marker": true}), "would_fail"),
+        ] {
+            let done = run(&mut s, command, params);
+            assert_eq!(done["unchecked"], json!(["Second", "Third"]), "{command}: {done}");
+            assert_eq!(done[fails].as_array().map(Vec::len), Some(1), "{command}: {done}");
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert!(s.model.result(id(&s, "Third")).is_some_and(|r| r.error.is_some()), "{command}: shown once the marker moves on");
+            run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            run(&mut s, "edit.undo", json!({}));
+            while s.doc.feature(plate).is_none() {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "timeline.roll_to", json!({"position": 4}));
+        }
+        // At the end of the history there is nothing to leave out.
+        run(&mut s, "timeline.roll_to", json!({}));
+        let end = run(&mut s, "timeline.dependents", json!({"features": [plate, spare], "to_marker": true}));
+        assert_eq!(end["would_fail"], json!(["First", "Second", "Third"]), "{end}");
+        assert!(end.get("unchecked").is_none(), "{end}");
+    }
+
     /// Deleting a dimension of a sketch with a rolled-back history after it (#7253): the sketch
     /// keeps its geometry, so the check before the delete does not build the features after the
     /// marker again (that took minutes on a long history). A deleted line still breaks them, and
@@ -1306,6 +1397,83 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.visibility, before, "undo gives the placement its state back");
+    }
+
+    /// Three placements of a part, 10 mm cubes at x = 0, 30 and 60, with the design active.
+    fn three_blocks() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [30, 60] {
+            run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [x, 0, 0]}));
+        }
+        s
+    }
+
+    /// A new placement takes the number of a deleted one (`Part:3`), but not what the design had
+    /// saved for it: an intended contact would hide a real clash of the new part, and a named
+    /// selection would select it.
+    #[test]
+    fn a_new_placement_does_not_take_a_deleted_ones_contacts_and_named_selections() {
+        let mut s = three_blocks();
+        run(&mut s, "assembly.intended_contact.add", json!({"a": "Block (Part:3)", "b": "Block (Part:2)", "reason": "glued"}));
+        let items = json!([{"type": "body", "name": "Block (Part:3)"}, {"type": "face", "body": "Block (Part:3)", "index": 0}]);
+        run(&mut s, "named_selection.save", json!({"name": "Third", "items": items}));
+        let before = s.doc.clone();
+        run(&mut s, "selection.delete", json!({"occurrences": ["Part:3"]}));
+        // 5 mm into Part:2: a clash of 5 x 10 x 10 mm.
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [35, 0, 0]}));
+        assert_eq!(s.doc.occurrences.last().unwrap().name, "Part:3", "the number is used again");
+
+        let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+        assert_eq!(
+            (&listed["contacts"][0]["a"]["body"], &listed["contacts"][0]["a"]["found"]),
+            (&json!("Block (Part:3)"), &json!(false)),
+            "{listed}"
+        );
+        let found = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(found["count"], 1, "{found}");
+        assert!((found["interferences"][0]["volume_mm3"].as_f64().unwrap() - 500.0).abs() < 1e-6, "{found}");
+        assert!(!found["interferences"][0]["intent"].as_str().unwrap_or_default().contains("declared"), "a clash of the new part: {found}");
+        let applied = run(&mut s, "named_selection.apply", json!({"selection": "Third"}));
+        assert_eq!((&applied["selected"], &applied["skipped"]), (&json!(0), &json!(2)), "{applied}");
+
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.assembly.intended_contacts, before.assembly.intended_contacts, "undo gives the placement its contact back");
+        assert_eq!(s.doc.named_selections, before.named_selections);
+    }
+
+    /// A component's first placement shows its bodies under their own names, so when it is deleted
+    /// the next placement takes those names over (`Block (Part:2)` becomes `Block`). What was
+    /// saved, hidden, locked or see-through stays with the placement it was set on.
+    #[test]
+    fn what_is_kept_by_name_stays_with_its_placement_when_the_first_one_is_deleted() {
+        let mut s = three_blocks();
+        for (a, reason) in [("Block", "first"), ("Block (Part:2)", "second")] {
+            run(&mut s, "assembly.intended_contact.add", json!({"a": a, "b": "Block (Part:3)", "reason": reason}));
+        }
+        run(&mut s, "named_selection.save", json!({"name": "First", "items": [{"type": "body", "name": "Block"}]}));
+        run(&mut s, "named_selection.save", json!({"name": "Second", "items": [{"type": "body", "name": "Block (Part:2)"}]}));
+        run(&mut s, "browser.visibility", json!({"items": ["Block"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Block (Part:2)"]}));
+        s.visibility.locked_bodies.push("Block (Part:2)".into());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"occurrences": ["Part:1"]}));
+
+        let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+        let sides: Vec<_> = listed["contacts"].as_array().unwrap().iter().map(|c| (c["a"]["found"].clone(), c["reason"].clone())).collect();
+        assert_eq!(sides, [(json!(false), json!("first")), (json!(true), json!("second"))], "{listed}");
+        assert_eq!(listed["contacts"][1]["a"]["body"], "Block", "{listed}");
+        assert_eq!(run(&mut s, "named_selection.apply", json!({"selection": "First"}))["selected"], 0);
+        assert_eq!(run(&mut s, "named_selection.apply", json!({"selection": "Second"}))["selected"], 1);
+        assert!(s.body_visible("Block"), "the hidden one went: {:?}", s.visibility);
+        assert_eq!(s.visibility.locked_bodies, ["Block"], "the lock followed Part:2");
+        assert_eq!(s.visibility.opacity.body("Block"), 30, "{:?}", s.visibility);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives each placement its state back");
     }
 
     /// A body picked on any placement of its part, solid or mesh, is removed from the part, once
@@ -2740,6 +2908,49 @@ mod tests {
         assert_clean_delete(&mut raw, "Session::new legacy");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #12081: a sketch pattern picked as a whole goes with Delete, also with a count of 1 (no
+    /// copies). A pattern with copies takes its copies and their relations; the sources stay.
+    #[test]
+    fn a_sketch_pattern_deletes_with_or_without_copies_and_keeps_its_sources() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[10, 5], [15, 5]], "ids": ["source"]}));
+        let single = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 1, "spacing": 20}))["pattern"].clone();
+        let triple = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 3, "spacing": 20}))["pattern"].clone();
+        let patterns = |s: &Session| s.doc.sketch(sk).unwrap().patterns.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let constraints = |s: &Session| s.doc.sketch(sk).unwrap().constraints.len();
+        assert_eq!(curves(&s, sk).len(), 3, "the source and two copies");
+        let sketch = |s: &Session| serde_json::to_value(s.doc.sketch(sk).unwrap()).unwrap();
+        let (before, relations) = (sketch(&s), constraints(&s));
+
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": single}]}));
+        assert_eq!(patterns(&s), vec![triple.as_str().unwrap().to_string()], "only the pattern with no copies goes");
+        assert_eq!((curves(&s, sk).len(), constraints(&s)), (3, relations), "nothing else changes");
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}]}));
+        assert!(patterns(&s).is_empty());
+        assert_eq!(curves(&s, sk), vec!["source".to_string()], "the copies go, the source stays");
+        assert!(constraints(&s) < relations, "the copies' relations go too");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sketch(&s), before, "undo brings both patterns back");
+
+        // A line drawn from a copy's end point uses that point: it stays, with the point.
+        let end = format!("{}.end", curves(&s, sk).last().unwrap());
+        run(&mut s, "sketch.line", json!({"points": [end, [35, 15]]}));
+        let mine = curves(&s, sk).last().unwrap().clone();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string(), mine.clone()]);
+        run(&mut s, "edit.undo", json!({}));
+        // Deleted along with the pattern, it leaves no point of the copy behind.
+        let points = |s: &Session| s.doc.sketch(sk).unwrap().points.len();
+        let all = points(&s);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}, {"type": "sketch_curve", "id": mine}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string()]);
+        assert!(points(&s) + 5 <= all, "the line's two points and the copies' points go: {} of {all}", points(&s));
+        let err = s.execute("sketch.delete", &json!({"entities": ["pat404"]})).unwrap_err().to_string();
+        assert!(err.contains("unknown sketch entity"), "{err}");
     }
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {
