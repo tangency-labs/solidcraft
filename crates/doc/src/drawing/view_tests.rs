@@ -80,6 +80,23 @@ fn three() -> (Drawing, IdSource, [u64; 3]) {
     (d, id_source, [front, right, top])
 }
 
+#[test]
+fn a_view_read_follows_the_requested_view_and_ends_before_an_edit() {
+    let (mut d, _, [front, right, top]) = three();
+    let mut views = ReadViews::new(&d);
+    for id in [front, front, right, right, top, front] {
+        assert_eq!(views.get(id).unwrap(), &d.resolve_view(id).unwrap());
+    }
+    assert_eq!(views.views.len(), 3);
+    assert!(views.get(0).is_err());
+    assert_eq!(views.get(front).unwrap(), &d.resolve_view(front).unwrap());
+    let before = views.get(right).unwrap().scale;
+    view_mut(&mut d, front).settings = scaled("1:4");
+    let mut edited = ReadViews::new(&d);
+    assert_ne!(edited.get(right).unwrap().scale, before);
+    assert_eq!(edited.get(right).unwrap(), &d.resolve_view(right).unwrap());
+}
+
 fn file(d: &Drawing) -> Value {
     serde_json::from_str(&d.to_json().unwrap()).unwrap()
 }
