@@ -90,3 +90,42 @@ fn a_part_another_build_saved_is_linked_as_saved_when_its_rebuild_here_fails() {
     let err = crate::session().execute("component.insert_design", &json!({"path": &path, "name": "Part"})).unwrap_err().to_string();
     assert!(err.contains(&format!("the design has a feature that fails ({feature_err}); fix it before linking it")), "{err}");
 }
+
+/// A stale sheet result cannot be used for editing or DXF export. An assembly still
+/// needs the saved solids when a later feature in the linked file fails to rebuild.
+#[test]
+fn linked_design_keeps_older_sheet_bodies_after_a_failed_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut part = crate::session();
+    for (name, p0, p1) in [("First", [100, 0], [200, 60]), ("Pad", [110, 10], [120, 20]), ("Other", [250, 0], [350, 60])] {
+        run(&mut part, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut part, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut part, "sketch.finish", json!({}));
+        if name == "Pad" {
+            run(&mut part, "solid.extrude", json!({"sketch": name, "distance": 10, "operation": "join", "targets": ["Body1"]}));
+        } else {
+            run(&mut part, "sheet.flange", json!({"sketch": name}));
+        }
+    }
+    let second = part.doc.features.len() - 1;
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"}));
+    run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"}));
+    run(&mut part, "solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"}));
+    let expected = volumes(&part);
+    let mut saved = part.model.saved(&part.doc).unwrap();
+    saved.records["features"][second]["fingerprint"] = json!("0000000000000000");
+    assert!(solidcraft_doc::Model::adopt_from_another_build(&part.doc, &saved).is_err());
+    run(&mut part, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    let failure = part.model.results.iter().find_map(|r| r.error.clone()).expect("Round fails here");
+
+    let path = dir.path().join("sheets.sc");
+    std::fs::write(&path, with_another_builds_model(&part.doc, &saved)).unwrap();
+    let mut top = crate::session();
+    let inserted = run(&mut top, "component.insert_design", json!({"path": &path, "name": "Part", "structure": false}));
+    let warnings = inserted["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    assert!(warnings.contains(&failure) && warnings.contains("linked as the version that saved it built them"), "{inserted}");
+    let linked = volumes(&top);
+    assert_eq!(linked.len(), 3);
+    assert!(linked.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert!(top.model.state().surface_sheets.is_empty());
+}

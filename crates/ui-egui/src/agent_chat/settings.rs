@@ -637,7 +637,7 @@ fn instructions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Extra folders the built-in Assistant's MCP server may reach (`agent_allowed_paths`, #20326).
+/// Extra folders a model behind an API may reach through the app (`agent_allowed_paths`, #20326).
 fn allowed_folders_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = solidcraft_theme::Tokens::get();
     ui_kit::settings_section(ui, "allowed_folders", tr!("ai.prefs.allowed_folders"), |ui| {
@@ -1094,6 +1094,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         for option in options {
                                             crate::ui_kit::settings_search::follow(ui, option, response.rect);
                                         }
+                                        response.backing_on_hover_text(tr!("ai.prefs.permission_override_tip", global = tr!("ui.ai_mode_global")));
                                         match pick {
                                             Some(Some(mode)) => {
                                                 app.preferences.agent_permissions.insert(entry.id.clone(), mode);

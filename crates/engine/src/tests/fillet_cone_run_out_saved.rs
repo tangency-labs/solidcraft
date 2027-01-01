@@ -20,7 +20,8 @@ fn other_faces(s: &mut Session) -> (u64, u64) {
 /// height. The top round takes 100.5388152642 and the foot's adds 258.6663748266, so without the
 /// bore, `pi 12.19997² 32`, the part holds 63119.6655760984.
 ///
-/// The design opens as saved, the note says Boss came out differently, and Undo shows the round.
+/// The design opens as saved, then shows the round, the note naming the step that builds now, and Undo
+/// shows it as saved.
 #[test]
 fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
     let rebuilt = 63_119.665_576_098_4 - PI * 12.19997 * 12.19997 * 32.0;
@@ -30,9 +31,9 @@ fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Boss came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Boss");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }

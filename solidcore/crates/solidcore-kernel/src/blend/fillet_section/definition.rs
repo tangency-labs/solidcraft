@@ -48,9 +48,9 @@ use super::section::gn_equal_area_w;
 use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
 use super::shared_profile::StationRule;
 use super::station::{
-    feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, GnStation,
-    StationOptions,
+    feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, StationOptions,
 };
+use super::station_memo::{self, Feet};
 use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, Ring, Tay, TAY};
 use crate::error::blend::{BlendFailure, SectionDegeneracy};
 use crate::error::{Result, SolidError};
@@ -477,9 +477,9 @@ struct MemoSlot {
     /// `bSided`: and they differ from the side after it (s is one of the definition's
     /// stations).
     sided: bool,
-    /// `sStation`, shared with the evaluations that take it (not copied: a station is
-    /// kilobytes).
-    station: Option<Arc<GnStation>>,
+    /// `sStation`, as far as an evaluation reads it, shared with the evaluations that take it (not
+    /// copied: it is kilobytes).
+    station: Option<Arc<Feet>>,
     /// `bW`, `sW`: the station's equal area thumbweight series, once resolved, kept as the
     /// section's form at it (the fork keeps the series and builds the form again at every
     /// point of a row; the form is a pure function of the order and the series, so a kept
@@ -497,6 +497,37 @@ pub struct StationMemo {
     /// match: they hold no identity). On the heap: a station is kilobytes.
     slots: Vec<MemoSlot>,
     next: usize,
+}
+
+/// Keeps `station` among the kernel's last ones, in place of the oldest: the slot it is in.
+fn remember(
+    k: &Kernel,
+    identity: &Arc<DefinitionIdentity>,
+    s: f64,
+    (ts, te): (usize, usize),
+    before: bool,
+    sided: bool,
+    station: &Arc<Feet>,
+) -> usize {
+    let mut memo = k.blend_station_memo.borrow_mut();
+    let m = memo.next;
+    memo.next = (memo.next + 1) % STATION_MEMO;
+    let entry = MemoSlot {
+        identity: Some(Arc::clone(identity)),
+        s,
+        ts,
+        te,
+        before,
+        sided,
+        station: Some(Arc::clone(station)),
+        form: None,
+    };
+    if let Some(e) = memo.slots.get_mut(m) {
+        *e = entry;
+    } else {
+        memo.slots.push(entry);
+    }
+    m
 }
 
 /// `SmProceduralBlend::EvaluateDefinition`: the blend's definition at `(s, t)` and its
@@ -605,7 +636,7 @@ pub fn evaluate_definition(
     // the memo: a station solved at this s, to this truncation, for this definition
     let identity = &def.identity;
     let mut slot: Option<usize> = None;
-    let mut at: Option<Arc<GnStation>> = None;
+    let mut at: Option<Arc<Feet>> = None;
     let mut memo_form: Option<Arc<GnSectionFormT<Tay<f64>>>> = None;
     {
         let memo = k.blend_station_memo.borrow();
@@ -622,7 +653,19 @@ pub fn evaluate_definition(
             }
         }
     }
+    // (kept by content too: a copy of the definition, which has another identity, comes to the
+    // same stations)
+    let content = if at.is_none() {
+        station_memo::key(k, def, s, (ts, te), before)
+    } else {
+        None
+    };
     let at = if let Some(st) = at {
+        st
+    } else if let Some((st, sided)) = content.and_then(|key| station_memo::lookup(k, key, (ts, te)))
+    {
+        let st = Arc::new(st);
+        slot = Some(remember(k, identity, s, (ts, te), before, sided, &st));
         st
     } else {
         let l = def.leader.evaluate_point(s)?;
@@ -773,26 +816,11 @@ pub fn evaluate_definition(
                 m += 1;
             }
         }
-        let st = Arc::new(st);
-        let mut memo = k.blend_station_memo.borrow_mut();
-        let m = memo.next;
-        memo.next = (memo.next + 1) % STATION_MEMO;
-        let entry = MemoSlot {
-            identity: Some(Arc::clone(identity)),
-            s,
-            ts,
-            te,
-            before,
-            sided,
-            station: Some(Arc::clone(&st)),
-            form: None,
-        };
-        if let Some(e) = memo.slots.get_mut(m) {
-            *e = entry;
-        } else {
-            memo.slots.push(entry);
+        let st = Arc::new(Feet::of(&st));
+        if let Some(key) = content {
+            station_memo::insert(k, key, &st, (ts, te), sided);
         }
-        slot = Some(m);
+        slot = Some(remember(k, identity, s, (ts, te), before, sided, &st));
         st
     };
 

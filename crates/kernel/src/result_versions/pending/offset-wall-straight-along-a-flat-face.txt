@@ -1,1 +1,0 @@
-offset: the side wall of a thickened flat sheet is the edge moved straight along the normal, with no kink where the edge's spans meet (#38786)

@@ -205,6 +205,149 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
+/// A plane's bilinear net over the box `[u, v]`, `at` the plane's point at a parameter: the knots
+/// each way and the control points `[[at(u0, v0), at(u0, v1)], [at(u1, v0), at(u1, v1)]]` at the
+/// box's corners. Bilinear interpolation of an affine map is that map, so the net is the plane on
+/// its own parameters. The one builder of a plane's spline: the record's form ([`plane`], on the
+/// box its face's trims reach) and the kernel's skew plane (`surface::from_parameters`, on the
+/// face's box grown by an eighth each way, having no trims to go by). `None` for a box that is not
+/// finite with positive width each way, or a corner `at` has no point for.
+pub fn bilinear<P>(
+    u: [f64; 2],
+    v: [f64; 2],
+    mut at: impl FnMut(f64, f64) -> Option<P>,
+) -> Option<([f64; 4], [f64; 4], [[P; 2]; 2])> {
+    if !(valid_interval(u) && valid_interval(v)) {
+        return None;
+    }
+    let rows = [
+        [at(u[0], v[0])?, at(u[0], v[1])?],
+        [at(u[1], v[0])?, at(u[1], v[1])?],
+    ];
+    Some(([u[0], u[0], u[1], u[1]], [v[0], v[0], v[1], v[1]], rows))
+}
+
+/// The box a face's trims reach in its surface's parameters: `domain` grown to hold every one of
+/// `controls`, its pcurves' control points as homogeneous `[u·w, v·w, w]` (a polynomial pcurve's
+/// with `w = 1`). A B-spline lies in the convex hull of its control points, and a rational one
+/// with positive weights in that of its dehomogenised points `(u, v)`, so every point of those
+/// pcurves is in the box; a face whose pcurves stay in its box reaches its box. The box [`plane`]
+/// takes. `None` for a weight not positive or a coordinate not finite.
+pub fn reach(
+    domain: [[f64; 2]; 2],
+    controls: impl IntoIterator<Item = [f64; 3]>,
+) -> Option<[[f64; 2]; 2]> {
+    let [mut u, mut v] = domain;
+    for [x, y, w] in controls {
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let p = [x / w, y / w];
+        if !(p[0].is_finite() && p[1].is_finite()) {
+            return None;
+        }
+        u = [u[0].min(p[0]), u[1].max(p[0])];
+        v = [v[0].min(p[1]), v[1].max(p[1])];
+    }
+    Some([u, v])
+}
+
+/// The NURBS form of a plane over `reach` (in the plane's own parameters: the box the face's
+/// trims reach, its own box and every pcurve within it): the degree-1 B-spline whose four control
+/// points are the plane's own points ([`SurfaceEval::point`]) at the corners of `reach`
+/// ([`bilinear`]). A plane is affine in (u, v), and bilinear interpolation of an affine map is that
+/// map, so the form has the plane's own parameters: the face's box and pcurves stay as they are
+/// on it, and a pcurve running a hair past the face's box is still on the net, not clamped to its
+/// edge. A face whose trims stay within its box has `reach` its box, so its net is the face's
+/// own, untrimmed (as the net edits take it). Its points differ from the plane's only by the
+/// rounding of evaluating the four corners and blending them (a few units in the last place of
+/// the coordinates). `None` for another surface, or a box that is not finite with positive width
+/// each way. The other analytic surfaces' forms are [`surface`]'s.
+pub fn plane(s: &Surface, reach: [[f64; 2]; 2]) -> Option<Surface> {
+    if !matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        return None;
+    }
+    let eval = SurfaceEval::new(s).ok()?;
+    let at = |u: f64, v: f64| {
+        let p = eval.point([u, v])?;
+        [p.x, p.y, p.z]
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some([p.x, p.y, p.z])
+    };
+    let (u_knots, v_knots, [[a, b], [c, d]]) = bilinear(reach[0], reach[1], at)?;
+    Some(Surface::Spline {
+        u_knots: u_knots.to_vec(),
+        v_knots: v_knots.to_vec(),
+        points: vec![vec![a, b], vec![c, d]],
+    })
+}
+
+/// The B-spline `net` put on the plane `s`: each control point moved square onto the plane, its
+/// weight, the knots and the point's place in the net kept. The move is an affine map, and a
+/// B-spline of points an affine map moved is the B-spline moved by it, so every point of the result
+/// is the plane's, at the parameters it had: exact up to the rounding of the coordinates; a
+/// point whose computed distance from the plane is 0 stays as it is. For a net made of curves that lie on
+/// the plane only within a tolerance (a face's edges, `topology::brep::sheet::face_spline_sheet`),
+/// whose own surface is off the plane by as much. `None` for a surface that is not a B-spline, one
+/// that is not a plane, a plane whose axes give no normal, or a coordinate not finite.
+pub fn on_plane(net: &Surface, s: &Surface) -> Option<Surface> {
+    let (origin, du, dv) = match s {
+        Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let o = v3(*origin);
+            (o, v3(*u_point) - o, v3(*v_point) - o)
+        }
+        _ => return None,
+    };
+    let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
+    // homogeneous, as the net holds it: `X W` moved by the distance of `X` from the plane times `W`
+    let put = |[x, y, z, w]: [f64; 4]| {
+        let p = Vec3::new(x, y, z);
+        let p = p - normal * (p - origin * w).dot(normal);
+        (p.is_finite() && w.is_finite()).then_some([p.x, p.y, p.z, w])
+    };
+    match net {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => Some(Surface::Spline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            points: points
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&[x, y, z]| put([x, y, z, 1.0]).map(|[x, y, z, _]| [x, y, z]))
+                        .collect()
+                })
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => Some(Surface::RationalSpline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            homogeneous: homogeneous
+                .iter()
+                .map(|row| row.iter().copied().map(put).collect())
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        _ => None,
+    }
+}
+
 /// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
 /// aside); `None` for another surface.
 fn round(s: &Surface) -> Option<forms::Round> {
@@ -726,6 +869,51 @@ pub fn on_tube(
     ))
 }
 
+/// A circle edge along a sphere's meridian (a great circle through its poles, its centre and
+/// radius the sphere's within `tol`): the same circle, its angle measured from the sphere's
+/// equator towards the pole on its frame's axis, and its interval shifted to match, so its form
+/// lies on the sphere's quarter grid from pole to pole. An arc measured from a start of its own
+/// has its form's quarters elsewhere, and no straight pcurve on the sphere's form. `None` for
+/// another circle or surface.
+pub fn on_meridian(
+    c: &Curve,
+    [t0, t1]: [f64; 2],
+    sphere: &Surface,
+    tol: f64,
+) -> Option<(Curve, [f64; 2])> {
+    let (
+        Curve::Circle { frame: own, radius },
+        Surface::Sphere {
+            frame,
+            radius: of_sphere,
+        },
+    ) = (c, sphere)
+    else {
+        return None;
+    };
+    let (o, x, _, z) = axes(own)?;
+    let (fo, _, _, fz) = axes(frame)?;
+    if !((o - fo).len() <= tol && (radius - of_sphere).abs() <= tol && z.dot(fz).abs() <= 1e-9) {
+        return None;
+    }
+    // On the equator, where the circle's own direction runs on towards the pole.
+    let nx = fz.cross(z).normalized()?;
+    let ny = z.cross(nx);
+    let shift = det::atan2(x.dot(ny), x.dot(nx));
+    let relabel = Frame {
+        origin: [o.x, o.y, o.z],
+        x_axis: [nx.x, nx.y, nx.z],
+        y_axis: [ny.x, ny.y, ny.z],
+    };
+    Some((
+        Curve::Circle {
+            frame: relabel,
+            radius: *radius,
+        },
+        [t0 + shift, t1 + shift],
+    ))
+}
+
 /// Whether a circle round a torus's tube that is about `frame`'s axis (within `tol`) has one
 /// quarter grid on both: its angle from `frame` ([`on_frame`]) and from the tube start
 /// ([`on_tube`]) differ by whole quarters to rounding, so its form and both faces' lie on one
@@ -841,20 +1029,22 @@ pub fn edge<'a>(
     edge_on(c, interval, frames, &[], tol)
 }
 
-/// [`edge`], with the torus faces the edge bounds: a circle round one of their tubes that is
-/// about none of `frames`' axes is labelled from that torus's tube start ([`on_tube`]), so its
-/// form lies on the face's quarter grid along the tube.
+/// [`edge`], with the torus and sphere faces the edge bounds (`rounds`): a circle about none of
+/// `frames`' axes that runs round one of the tubes is labelled from that torus's tube start
+/// ([`on_tube`]), and one along a sphere's meridian from its equator ([`on_meridian`]), so its
+/// form lies on the face's quarter grid along the tube or the meridian.
 pub fn edge_on<'a>(
     c: &Curve,
     interval: [f64; 2],
     frames: impl IntoIterator<Item = &'a Frame>,
-    tori: &[Surface],
+    rounds: &[Surface],
     tol: f64,
 ) -> Option<(Curve, [f64; 2], Option<(Curve, [f64; 2])>)> {
     let (label, iv) = frames
         .into_iter()
         .find_map(|f| on_frame(c, interval, f, tol))
-        .or_else(|| tori.iter().find_map(|t| on_tube(c, interval, t, tol)))
+        .or_else(|| rounds.iter().find_map(|t| on_tube(c, interval, t, tol)))
+        .or_else(|| rounds.iter().find_map(|s| on_meridian(c, interval, s, tol)))
         .unwrap_or_else(|| (c.clone(), interval));
     let form = match label {
         Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve(&label, iv)?),

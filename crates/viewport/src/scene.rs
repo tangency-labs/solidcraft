@@ -7,6 +7,8 @@ use std::sync::Arc;
 use cad_mesh::Mesh;
 use cad_values::Vec3;
 
+pub use cad_geom::edge_sides::EdgeSides;
+
 use crate::SceneAnalysis;
 use crate::hatch::{HATCH_COLOURS, Hatch};
 use crate::surface::OpaqueSurface;
@@ -32,6 +34,9 @@ pub struct SceneMesh {
     /// The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
     /// shades the body with it, as the modelling viewport does.
     pub finish: Option<OpaqueSurface>,
+    /// The axes brushed faces are turned about, by B-rep face index: their grooves run around
+    /// them. A brushed face without one takes a world axis.
+    pub turns: Vec<(u32, Turn)>,
     /// How opaque the body is (an appearance's opacity): 1 is solid, below [`SEE_THROUGH`] it is
     /// drawn see-through, so what lies inside it shows, as the viewport draws glass. A body
     /// without an appearance of its own is solid.
@@ -51,6 +56,16 @@ pub struct SceneMesh {
     pub motion_slot: u32,
 }
 
+/// The axis a brushed face is turned about, as a lathe leaves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    /// A point on the axis, in the scene's frame.
+    pub at: Vec3,
+    pub along: Vec3,
+    /// The face is a sphere about `at`: its grooves are rings of latitude about the axis.
+    pub sphere: bool,
+}
+
 impl SceneMesh {
     /// A solid body in `color`, with no face of its own look.
     pub fn solid(mesh: Arc<Mesh>, color: Rgb) -> SceneMesh {
@@ -59,6 +74,7 @@ impl SceneMesh {
             color,
             face_colors: Vec::new(),
             finish: None,
+            turns: Vec::new(),
             opacity: 1.0,
             shown: 1.0,
             closed: true,
@@ -112,6 +128,9 @@ pub struct SceneLine {
     pub on_top: bool,
     /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
     pub motion_slot: u32,
+    /// An edge of a closed body drawn opaque, 1.2 pixels wide: the faces beside it, which tell
+    /// where the body hides it. `None` for any other line and where they can't tell.
+    pub sides: Option<EdgeSides>,
 }
 
 #[derive(Default)]

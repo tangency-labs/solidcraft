@@ -1,0 +1,62 @@
+{
+  "en": {
+    "timeline.already_in_folder": "Already in this folder",
+    "timeline.move_out_of_folder": "Move out of Folder",
+    "timeline.move_to_folder_none": "Select features or folders in the History first, then choose Move to Folder.",
+    "timeline.no_other_folder": "The History has no other folder to move to. Make one with New Folder."
+  },
+  "ar": {
+    "timeline.already_in_folder": "موجود بالفعل في هذا المجلد",
+    "timeline.move_out_of_folder": "نقل خارج المجلد",
+    "timeline.move_to_folder_none": "حدد ميزات أو مجلدات في السجل أولًا، ثم اختر «نقل إلى مجلد».",
+    "timeline.no_other_folder": "لا يوجد في السجل مجلد آخر للنقل إليه. أنشئ مجلدًا من «مجلد جديد»."
+  },
+  "he": {
+    "timeline.already_in_folder": "כבר נמצא בתיקייה הזו",
+    "timeline.move_out_of_folder": "הוצאה מהתיקייה",
+    "timeline.move_to_folder_none": "יש לבחור תחילה פיצ'רים או תיקיות בהיסטוריה, ואז לבחור בהעברה לתיקייה.",
+    "timeline.no_other_folder": "אין בהיסטוריה תיקייה אחרת להעברה. יש ליצור תחילה תיקייה חדשה."
+  },
+  "ja": {
+    "timeline.already_in_folder": "すでにこのフォルダーにあります",
+    "timeline.move_out_of_folder": "フォルダーの外へ移動",
+    "timeline.move_to_folder_none": "先に履歴でフィーチャーまたはフォルダーを選択してから、フォルダーへの移動を選んでください。",
+    "timeline.no_other_folder": "履歴に移動先となる別のフォルダーがありません。先に新しいフォルダーを作成してください。"
+  },
+  "vi": {
+    "timeline.already_in_folder": "Đã nằm trong thư mục này",
+    "timeline.move_out_of_folder": "Chuyển ra khỏi thư mục",
+    "timeline.move_to_folder_none": "Hãy chọn tính năng hoặc thư mục trong lịch sử trước, rồi chọn chuyển vào thư mục.",
+    "timeline.no_other_folder": "Lịch sử không có thư mục nào khác để chuyển đến. Hãy tạo thư mục mới trước."
+  },
+  "zh": {
+    "timeline.already_in_folder": "已在此文件夹中",
+    "timeline.move_out_of_folder": "移出文件夹",
+    "timeline.move_to_folder_none": "请先在历史记录中选择特征或文件夹，然后选择移至文件夹。",
+    "timeline.no_other_folder": "历史记录中没有其他可移入的文件夹。请先新建文件夹。"
+  },
+  "de": {
+    "timeline.already_in_folder": "Bereits in diesem Ordner",
+    "timeline.move_out_of_folder": "Aus Ordner herausnehmen",
+    "timeline.move_to_folder_none": "Zuerst Merkmale oder Ordner in der Historie auswählen, dann in einen Ordner verschieben.",
+    "timeline.no_other_folder": "Die Historie hat keinen anderen Ordner als Ziel. Zuerst einen neuen Ordner anlegen."
+  },
+  "ko": {
+    "timeline.already_in_folder": "이미 이 폴더에 있습니다",
+    "timeline.move_out_of_folder": "폴더 밖으로 이동",
+    "timeline.move_to_folder_none": "먼저 히스토리에서 피처나 폴더를 선택한 다음 폴더로 이동을 선택하세요.",
+    "timeline.no_other_folder": "히스토리에 이동할 다른 폴더가 없습니다. 먼저 새 폴더를 만드세요."
+  },
+  "es": {
+    "timeline.already_in_folder": "Ya está en esta carpeta",
+    "timeline.move_out_of_folder": "Sacar de la carpeta",
+    "timeline.move_to_folder_none": "Seleccione primero operaciones o carpetas en el historial y luego muévalas a una carpeta.",
+    "timeline.no_other_folder": "El historial no tiene otra carpeta de destino. Cree primero una carpeta nueva."
+  },
+  "fr": {
+    "timeline.already_in_folder": "Déjà dans ce dossier",
+    "timeline.move_out_of_folder": "Sortir du dossier",
+    "timeline.move_to_folder_none": "Sélectionnez d'abord des fonctions ou des dossiers dans l'historique, puis déplacez-les vers un dossier.",
+    "timeline.no_other_folder": "L'historique n'a pas d'autre dossier de destination. Créez d'abord un nouveau dossier."
+  }
+}

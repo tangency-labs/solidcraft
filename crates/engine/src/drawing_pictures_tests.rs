@@ -241,10 +241,11 @@ fn the_providers_scene_follows_the_placements() {
     assert_eq!(kinds(&undone.scene), [ObjectKind::DrawingBorder, ObjectKind::TitleBlock]);
 }
 
-/// A drawing of two views, on the sheet it returns, with the built-in title block.
+/// A drawing of two views, on the sheet it returns, with the built-in ISO 7200 title block, whose cells' places the
+/// tests below know.
 fn with_a_block() -> (Session, u64) {
     let (mut s, sheet, _) = front_and_top();
-    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    let block = serde_json::to_value(solidcraft_geom::title_block::iso_7200_block()).unwrap();
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
     (s, sheet)
 }

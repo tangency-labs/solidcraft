@@ -1,0 +1,47 @@
+{
+  "en": {
+    "prefs.fine_step_key": "Key for fine steps",
+    "prefs.fine_step_key_tip": "Hold it for steps ten times smaller. {shift} makes them ten times larger.",
+    "prefs.fine_step_key_tip_alt": "Hold it for steps ten times smaller. {alt} makes them ten times larger."
+  },
+  "ar": {
+    "prefs.fine_step_key": "مفتاح الخطوات الدقيقة",
+    "prefs.fine_step_key_tip": "اضغطه باستمرار لخطوات أصغر بعشر مرات. {shift} يجعلها أكبر بعشر مرات.",
+    "prefs.fine_step_key_tip_alt": "اضغطه باستمرار لخطوات أصغر بعشر مرات. {alt} يجعلها أكبر بعشر مرات."
+  },
+  "de": {
+    "prefs.fine_step_key": "Taste für feine Schritte",
+    "prefs.fine_step_key_tip": "Gedrückt halten für zehnmal kleinere Schritte. {shift} macht sie zehnmal größer.",
+    "prefs.fine_step_key_tip_alt": "Gedrückt halten für zehnmal kleinere Schritte. {alt} macht sie zehnmal größer."
+  },
+  "he": {
+    "prefs.fine_step_key": "מקש לצעדים עדינים",
+    "prefs.fine_step_key_tip": "החזיקו אותו לצעדים קטנים פי עשרה. {shift} מגדיל אותם פי עשרה.",
+    "prefs.fine_step_key_tip_alt": "החזיקו אותו לצעדים קטנים פי עשרה. {alt} מגדיל אותם פי עשרה."
+  },
+  "ja": {
+    "prefs.fine_step_key": "細かいステップのキー",
+    "prefs.fine_step_key_tip": "押している間、ステップが10分の1になります。{shift} を押すと10倍になります。",
+    "prefs.fine_step_key_tip_alt": "押している間、ステップが10分の1になります。{alt} を押すと10倍になります。"
+  },
+  "ko": {
+    "prefs.fine_step_key": "미세 단계 키",
+    "prefs.fine_step_key_tip": "누르고 있으면 단계가 10분의 1로 작아집니다. {shift} 키는 10배로 키웁니다.",
+    "prefs.fine_step_key_tip_alt": "누르고 있으면 단계가 10분의 1로 작아집니다. {alt} 키는 10배로 키웁니다."
+  },
+  "vi": {
+    "prefs.fine_step_key": "Phím cho bước nhỏ",
+    "prefs.fine_step_key_tip": "Giữ phím này để bước nhỏ hơn mười lần. {shift} làm bước lớn hơn mười lần.",
+    "prefs.fine_step_key_tip_alt": "Giữ phím này để bước nhỏ hơn mười lần. {alt} làm bước lớn hơn mười lần."
+  },
+  "zh": {
+    "prefs.fine_step_key": "精细步进键",
+    "prefs.fine_step_key_tip": "按住它时步长缩小为十分之一。{shift} 使步长增大十倍。",
+    "prefs.fine_step_key_tip_alt": "按住它时步长缩小为十分之一。{alt} 使步长增大十倍。"
+  },
+  "fr": {
+    "prefs.fine_step_key": "Touche des pas fins",
+    "prefs.fine_step_key_tip": "Maintenez-la pour des pas dix fois plus petits. {shift} les rend dix fois plus grands.",
+    "prefs.fine_step_key_tip_alt": "Maintenez-la pour des pas dix fois plus petits. {alt} les rend dix fois plus grands."
+  }
+}

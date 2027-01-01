@@ -953,7 +953,7 @@ mod tests {
         );
         let mut displaced = actual;
         displaced.faces[wall].surface = shifted;
-        if let Some(nurbs) = &mut displaced.faces[wall].nurbs {
+        if let Some(nurbs) = displaced.faces[wall].nurbs.as_deref_mut() {
             match nurbs {
                 Surface::Spline { points, .. } => points.iter_mut().flatten().for_each(|p| p[2] += 1000.),
                 Surface::RationalSpline { homogeneous, .. } => homogeneous.iter_mut().flatten().for_each(|p| p[2] += 1000. * p[3]),
