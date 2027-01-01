@@ -27,7 +27,7 @@ fn block_boss_hole() -> Harness {
 }
 
 /// Frames until nothing computes or waits (a few seconds at most).
-fn until_settled(h: &mut Harness) {
+pub(super) fn until_settled(h: &mut Harness) {
     for _ in 0..500 {
         // Finishing a sketch for the next edit computes off the window thread too: the edit waits
         // for that sketch refresh (`start_after_roll`), as the control channel's `pending` does.
@@ -4909,7 +4909,7 @@ fn volume_at_len(h: &mut Harness, mm: f64) -> f64 {
 /// Hold the work of the heavy commands started from here on until the sender is dropped. A key
 /// press or a click takes several frames, and this design computes in a moment: on a busy
 /// machine the work was in before the test looked, where it expects the app to be computing.
-fn hold_work(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
+pub(super) fn hold_work(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
     let (release, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
     release

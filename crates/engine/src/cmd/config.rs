@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
-use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
+use solidcraft_doc::config::{Column, ConfigRow, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{DEFAULT_MATERIAL, Document};
 
@@ -735,7 +735,7 @@ fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<us
 
 #[cfg(test)]
 thread_local! {
-    /// Rows [`validate_rows`] built on this thread, for the tests of which rows a rule edit checks.
+    /// Rows [`validate_rows`] sent for checking, including those built on a helper thread.
     static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -759,14 +759,51 @@ fn validate_rows(s: &Session, before: Option<&solidcraft_doc::Document>, cmd: &s
     if !s.doc.configs.rules.is_empty() && s.doc.configs.rows.is_empty() {
         return Err(bad(cmd, "rules require at least one configuration row"));
     }
-    for row in &s.doc.configs.rows {
-        if before.is_some_and(|before| row_as_before(&s.doc, before, row.id)) {
-            continue;
-        }
-        #[cfg(test)]
-        ROWS_BUILT.with(|n| n.set(n.get() + 1));
+    let check = |row: &ConfigRow| {
         let mut trial = s.scratch();
-        activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
+        activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map(|_| ()).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))
+    };
+    // Stop before comparing the next two documents, even when no row needs rebuilding.
+    // Session::execute discards the cancelled command.
+    let rows = s.doc.configs.rows.iter().take_while(|_| !solidcraft_doc::progress::cancelled()).map(Arc::as_ref);
+    let rows = rows.filter(|row| !before.is_some_and(|old| row_as_before(&s.doc, old, row.id)));
+    #[cfg(test)]
+    let rows = rows.inspect(|_| ROWS_BUILT.with(|n| n.set(n.get() + 1)));
+    let mut rows = rows;
+
+    // A rule often drives every affected row to the same value. Build one first so the
+    // others can take its results from the shared model cache instead of racing to build it.
+    let Some(first) = rows.next() else { return Ok(()) };
+    check(first)?;
+    if before.is_none()
+        || cfg!(target_arch = "wasm32")
+        || rows.size_hint().1.is_some_and(|remaining| remaining < 2)
+        // A plugin reports a denied path anywhere in a failed command as a permission
+        // error. A later row must never change how the first failure reaches the plugin.
+        || solidcraft_io::vfs::current_scope().is_some()
+        || !solidcraft_kernel::available_memory_bytes().is_some_and(|free| free >= 2 << 30 && s.model.state().retained_bytes() as u64 <= free / 8)
+    {
+        return rows.try_for_each(check);
+    }
+
+    // Only one extra scratch build at a time. Read each pair in table order so the user
+    // gets the same first failing row, even when the later row finishes first.
+    let caller = std::thread::current().id();
+    let progress = solidcraft_doc::progress::current();
+    let files = solidcraft_io::vfs::ThreadContext::current();
+    while let Some(left) = rows.next() {
+        let Some(right) = rows.next() else { return check(left) };
+        let pair = [left, right];
+        let checked = solidcraft_kernel::map_on_threads(&pair, 2, |row| {
+            if std::thread::current().id() == caller {
+                check(row)
+            } else {
+                files.run(|| solidcraft_doc::progress::watch_nested(progress.clone(), || check(row)))
+            }
+        });
+        for (row, result) in pair.into_iter().zip(checked) {
+            result.unwrap_or_else(|| check(row))?;
+        }
     }
     Ok(())
 }
@@ -3222,6 +3259,71 @@ mod tests {
         let (result, rows) = built(&mut s, json!({"id":"off","delete":true}));
         result.unwrap();
         assert_eq!(rows, 2);
+    }
+
+    /// #31847: the first row builds. Both rows of the next pair fail, in reverse name order.
+    /// A later valid edit must still give each row its own dimensions and keep both bodies in order.
+    #[cfg(all(feature = "solidcore", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_rule_checked_in_pairs_gives_the_same_first_error_and_sizes_as_serial_checks() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"50 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"size","expression":"40 mm"}));
+        run(&mut s, "solid.box", json!({"length":"W","width":2,"height":3,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"corner":[0,10,0],"length":4,"width":2,"height":3,"body_name":"Foot","operation":"new"}));
+        run(&mut s, "config.configure", json!({"params":["W","size"]}));
+        for (name, size) in [("Z", 0), ("A", 0), ("Last", 25)] {
+            run(&mut s, "config.row", json!({"name":name,"values":{"param:size":format!("{size} mm")}}));
+        }
+        let save = |s: &mut Session, gib: u64, expression: &str| {
+            let rule = json!({"id":"width","name":"Width","enabled":true,"condition":{"type":"always"},
+                "effect":{"type":"drive_parameter","parameter":"W","expression":expression}});
+            super::ROWS_BUILT.with(|n| n.set(0));
+            solidcraft_kernel::with_available_memory_for_test(Some(gib << 30), || s.execute("config.rule", &json!({"rule":rule})))
+        };
+
+        let before = s.doc.clone();
+        let mut serial = s.scratch();
+        serial.model.no_cache = true;
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let cancelled = solidcraft_doc::progress::watch(progress, || save(&mut s, 16, "size"));
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled(_))));
+        assert_eq!(super::ROWS_BUILT.with(|n| n.get()), 0);
+        assert_eq!(s.doc, before);
+        let refused = save(&mut serial, 1, "size").unwrap_err().to_string();
+        assert!(refused.contains("row `Z`"), "{refused}");
+        assert_eq!(super::ROWS_BUILT.with(|n| n.get()), 2);
+        let scoped = solidcraft_io::vfs::scoped(Some(Default::default()), || save(&mut serial, 16, "size"));
+        assert_eq!(scoped.unwrap_err().to_string(), refused);
+        assert_eq!(super::ROWS_BUILT.with(|n| n.get()), 2, "a scoped command must stop at the first refusal");
+        assert_eq!(save(&mut s, 16, "size").unwrap_err().to_string(), refused);
+        assert_eq!(super::ROWS_BUILT.with(|n| n.get()), 3, "the failed pair stops the check before Last");
+        assert_eq!(s.doc, before);
+        assert!((block_volume(&s) - 300.0).abs() < 1e-6);
+
+        // Once the first row of the pair builds, the second failure must still be reported.
+        for trial in [&mut serial, &mut s] {
+            run(trial, "config.row", json!({"name":"Z","values":{"param:size":"5 mm"}}));
+        }
+        let refused = save(&mut serial, 1, "size").unwrap_err().to_string();
+        assert!(refused.contains("row `A`"), "{refused}");
+        assert_eq!(save(&mut s, 16, "size").unwrap_err().to_string(), refused);
+
+        let expected = save(&mut serial, 1, "size + 20 mm").unwrap();
+        assert_eq!(save(&mut s, 16, "size + 20 mm").unwrap(), expected);
+        assert_eq!(s.doc, serial.doc);
+        let bodies = |trial: &Session| trial.model.state().bodies.iter().map(|b| (b.name.clone(), b.measure().unwrap().volume)).collect::<Vec<_>>();
+        for (name, width) in [("Default", 60.0), ("Z", 25.0), ("A", 20.0), ("Last", 45.0)] {
+            run(&mut serial, "config.activate", json!({"row":name}));
+            run(&mut s, "config.activate", json!({"row":name}));
+            let actual = bodies(&s);
+            assert_eq!(actual, bodies(&serial), "{name}");
+            assert_eq!(actual.len(), 2);
+            assert_eq!((actual[0].0.as_str(), actual[1].0.as_str()), ("Plate", "Foot"));
+            assert!((actual[0].1 - 6.0 * width).abs() < 1e-6);
+            assert!((actual[1].1 - 24.0).abs() < 1e-6);
+        }
     }
 
     /// What saving one rule costs on a table of ten rows, each a plate with 400 patterned holes

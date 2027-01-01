@@ -22,7 +22,8 @@
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
 //! components or features does the same: its checks of the copy would run here again
-//! ([`crate::paste_job`]).
+//! ([`crate::paste_job`]). A configuration rule checks every row, work that replaying the
+//! command on the window thread would do a second time (#31847).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -33,6 +34,7 @@
 use serde_json::Value;
 
 use crate::SolveApp;
+use crate::dialogs_motion::configuration_rules_ui;
 
 /// Sets a parameter or a feature's value.
 const CHANGE: &str = "parameters.change";
@@ -285,6 +287,7 @@ pub struct DocJobs {
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
     breaking_links: Vec<crate::break_links::BreakLinks>,
+    changing_rule: Option<configuration_rules_ui::Change>,
     pastes: Vec<crate::paste_job::Paste>,
     released: Option<crate::joint_drag::Released>,
     pub(crate) chat_jobs: ChatJobs,
@@ -423,7 +426,7 @@ pub(crate) fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+    id == crate::break_links::COMMAND || id == "config.rule" || crate::paste_job::runs(id) || auto_constrains(id)
 }
 
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again
@@ -468,6 +471,7 @@ impl SolveApp {
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
+            changing_rule: std::mem::replace(&mut self.changing_rule, incoming.changing_rule),
             pastes: std::mem::replace(&mut self.pastes, incoming.pastes),
             released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
@@ -580,7 +584,13 @@ impl SolveApp {
 
     /// Start a command whose turn it is: left computing (`Ok(Null)`), or run at once.
     fn start_heavy(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
-        let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
+        let start = if self.changing_rule.as_mut().is_some_and(|change| change.serial == serial && !change.start(&self.session)) {
+            Start::Whole(Box::new(Err(tr!(self, "ui.plugin_edit_changed").to_string())))
+        } else if computes_whole(id) {
+            self.begin_whole(id, &params, serial)?
+        } else {
+            self.begin_deferred(id, &params, serial)
+        };
         match start {
             Start::Later(job) => {
                 self.deferred = Some(job);
@@ -813,6 +823,7 @@ impl SolveApp {
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
+        configuration_rules_ui::finished(self, serial, result);
         crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
         self.finish_plane_change(serial, result);
@@ -924,6 +935,7 @@ impl SolveApp {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
+        configuration_rules_ui::forget_dropped(self);
         crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
@@ -1170,7 +1182,10 @@ impl SolveApp {
                         counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // Its meshes only spare the window making them: without them it still lands.
-                    let _ = prepared.warm_display(quality, || !watching.is_cancelled());
+                    // A rule checks the rows but leaves the displayed model as it was.
+                    if id != "config.rule" {
+                        let _ = prepared.warm_display(quality, || !watching.is_cancelled());
+                    }
                     Ok(prepared)
                 })
             });
