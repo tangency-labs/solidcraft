@@ -11450,6 +11450,18 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn merged_side_candidates_keep_only_synonymous_sides_in_face_order() {
+    use crate::history_names::{FaceInfo, Names};
+    let alias = FaceInfo { synonyms: vec!["other".into()], ..Default::default() };
+    let names = Names::new(
+        ["F1:top", "F1:side:a", "F1:side:b", "F1:side:c"].into_iter().map(String::from).collect(),
+        vec![alias.clone(), alias.clone(), FaceInfo::default(), alias],
+    );
+    assert_eq!(names.merged_sides(), &[1, 3]);
+    assert!(std::ptr::eq(names.merged_sides(), names.merged_sides()));
+}
+
+#[test]
 fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
     let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
     let source = post(500.0);
@@ -12949,6 +12961,249 @@ fn joint_test_frame(occurrence: u64) -> crate::joints::JointOrigin {
 fn joint_test_capture(doc: &mut Document, joints: &[u64]) {
     let joints = joints.iter().map(|&joint| CapturedJoint { joint, values: vec![15.0], exprs: Vec::new() }).collect();
     doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints }, Some("Capture")).unwrap();
+}
+
+/// How many blocks are added to the jointed parts of [`DraggedBesideLoop`], each solving the joints.
+const LOOPED_BLOCKS: usize = 12;
+
+/// Two parts joined by two rigid joints, which close a loop, a part 15 mm along a slider, and a
+/// loose part that a Capture Position at the end of the timeline moves, as a drag in Assemble mode
+/// does (#43617).
+struct DraggedBesideLoop {
+    doc: Document,
+    model: Model,
+    /// The part the two joints place.
+    joined: u64,
+    /// The part on the slider.
+    slid: u64,
+    loose: u64,
+}
+
+impl DraggedBesideLoop {
+    fn new() -> Self {
+        use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+        let mut doc = Document::new("a part dragged beside a loop of joints");
+        let comps = ["Base", "Joined", "Slid", "Loose"].map(|n| doc.add_component(Some(n), 0).unwrap());
+        let occs = comps.map(|comp| doc.occurrences.iter().find(|o| o.component == comp).unwrap().id);
+        for o in &mut doc.occurrences {
+            o.grounded = o.id == occs[0];
+            // A captured drag keeps where its part started.
+            o.base_transform = (o.id == occs[3]).then_some(IDENTITY);
+        }
+        let small = ["10 mm", "10 mm", "10 mm"];
+        for comp in comps {
+            joint_test_block(&mut doc, comp, Vec3::ZERO, small, Operation::NewBody, None);
+        }
+        let top = |occ| JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, 5.0, 10.0), face: None, x: None, mesh_centre: false });
+        for id in [1, 2] {
+            let rigid = Joint { kind: JointKind::Rigid, values: Vec::new(), limits: Vec::new(), ..joint_test_slider(id, top(occs[0]), top(occs[1])) };
+            doc.assembly.joints.push(rigid);
+        }
+        doc.assembly.joints.push(joint_test_slider(3, joint_test_frame(occs[0]), joint_test_frame(occs[2])));
+        for j in &mut doc.assembly.joints {
+            (j.captured, j.base_values) = (None, None);
+        }
+        for k in 0..LOOPED_BLOCKS {
+            let corner = Vec3::new(20.0 * (k + 1) as f64, 0.0, -50.0);
+            joint_test_block(&mut doc, comps[k % 2], corner, small, Operation::NewBody, None);
+        }
+        let moved = CapturedOccurrenceMove {
+            occurrence: occs[3],
+            space: MoveSpace::Local,
+            translate: ["1 mm".into(), "0".into(), "0".into()],
+            origin: None,
+            rotate_axis: None,
+            angle: None,
+            rotation: None,
+            path: None,
+        };
+        doc.add_feature(FeatureKind::CapturePosition { moves: vec![moved], joints: Vec::new() }, Some("Drag")).unwrap();
+        DraggedBesideLoop { doc, model: Model::new(), joined: occs[1], slid: occs[2], loose: occs[3] }
+    }
+
+    /// The next step of the drag puts the loose part at `x`.
+    fn drag_to(&mut self, x: usize) {
+        let marker = self.doc.features.last_mut().unwrap();
+        let FeatureKind::CapturePosition { moves, .. } = &mut marker.kind else { panic!("the marker is last") };
+        moves[0].translate[0] = format!("{x} mm").into();
+    }
+
+    /// Evaluates the design and returns how often the joints were solved. The parts must stand to
+    /// the bit where an evaluation from nothing puts them.
+    fn solves(&mut self, what: &str) -> usize {
+        let solves = counted(|| self.model.evaluate(&self.doc)).step_joint_solves;
+        let mut fresh = Model::new();
+        fresh.evaluate(&self.doc);
+        let errors = |m: &Model| m.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(errors(&self.model).is_empty() && errors(&fresh).is_empty(), "{what}: {:?}", errors(&self.model));
+        // Written out, -0.0 is not 0.0.
+        assert_eq!(format!("{:?}", self.model.resolved_occurrences()), format!("{:?}", fresh.resolved_occurrences()), "{what}");
+        solves
+    }
+
+    fn at(&self, occ: u64) -> Vec3 {
+        apply_point(&self.model.resolved_occurrences()[&occ], Vec3::ZERO)
+    }
+}
+
+#[test]
+fn dragging_a_loose_part_solves_the_joints_before_its_marker_once() {
+    let mut s = DraggedBesideLoop::new();
+    assert!(s.solves("first") >= LOOPED_BLOCKS, "the joints are solved along the timeline");
+    let joined = s.at(s.joined);
+    assert!(joined.dist(Vec3::ZERO) > 1.0, "the joints place the part: {joined:?}");
+    for x in 2..6 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves <= 2, "step to {x} mm: {solves} solves");
+        assert!(s.at(s.loose).dist(Vec3::new(x as f64, 0.0, 0.0)) < 1e-9, "the loose part is at {:?}", s.at(s.loose));
+        assert!(s.at(s.joined).dist(joined) < 1e-9);
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Every change of what the solves along the timeline read has them made again, and setting it
+/// back does too.
+#[test]
+fn a_change_the_joints_read_solves_along_the_timeline_again() {
+    type Edit = fn(&mut DraggedBesideLoop);
+    let first_block_of = |doc: &Document, occ: u64| {
+        let comp = doc.occurrences.iter().find(|o| o.id == occ).unwrap().component;
+        doc.features.iter().find(|f| f.component == comp).unwrap().id
+    };
+    let edits: [(&str, Edit); 5] = [
+        ("a joint value", |s| s.doc.assembly.joints[2].values = vec![20.0]),
+        ("a joint suppressed", |s| s.doc.assembly.joints[2].suppressed = true),
+        ("the fixed part moved", |s| s.doc.occurrences.iter_mut().find(|o| o.grounded).unwrap().transform[3][1] = 7.0),
+        ("a part's shape", |s| {
+            if let FeatureKind::Box { height, .. } = &mut s.doc.features[0].kind {
+                *height = "14 mm".into();
+            }
+        }),
+        ("a linked design", |s| {
+            let link = s.doc.links.values_mut().next().unwrap();
+            link.file_sha256 = Some("content-v1:after".into());
+            let feature = link.feature;
+            if let FeatureKind::Box { length, .. } = &mut s.doc.feature_mut(feature).unwrap().kind {
+                *length = "12 mm".into();
+            }
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut s = DraggedBesideLoop::new();
+        let feature = first_block_of(&s.doc, s.joined);
+        let comp = s.doc.feature(feature).unwrap().component;
+        let link = DesignLink { path: "joined.sc".into(), feature, file_sha256: Some("content-v1:before".into()), ..Default::default() };
+        s.doc.links.insert(comp, link);
+        s.solves(what);
+        s.drag_to(2);
+        assert!(s.solves(what) <= 2, "{what}: the drag before it");
+        let (before, places) = (s.doc.clone(), s.model.resolved_occurrences().clone());
+
+        edit(&mut s);
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after the change");
+        assert_ne!(*s.model.resolved_occurrences(), places, "{what}: the change moves a part");
+
+        s.doc = before;
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after it was undone");
+        assert_eq!(*s.model.resolved_occurrences(), places, "{what}: undone");
+        s.drag_to(3);
+        assert!(s.solves(what) <= 2, "{what}: the drag after it");
+    }
+}
+
+/// A zero that only changes its sign is a change too: a solve can carry the sign on.
+#[test]
+fn a_zero_of_the_other_sign_solves_along_the_timeline_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    for zero in [-0.0, 0.0] {
+        let crate::joints::Snap::Frame { origin, .. } = &mut s.doc.assembly.joints[2].a.snap else { panic!("the slider is on a frame") };
+        origin.x = zero;
+        let solves = s.solves("the sign changed");
+        assert!(solves >= LOOPED_BLOCKS, "{zero:?}: {solves} solves");
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Joints solved while the kernel was told to stop may lack a face that was not found for that
+/// reason only, so none of those solves is kept.
+#[test]
+fn joints_solved_while_the_kernel_was_stopped_are_solved_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    s.doc.assembly.joints[2].values = vec![20.0];
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let stopped = counted(|| stop.within(|| s.model.evaluate(&s.doc))).step_joint_solves;
+    assert!(stopped >= LOOPED_BLOCKS, "{stopped} solves under the stop");
+    let solves = s.solves("after the stop");
+    assert!(solves >= LOOPED_BLOCKS, "{solves} solves after the stop");
+    assert_eq!(s.solves("the same design again"), 0);
+}
+
+/// A joint that holds from the drag's marker on is left out of the solves before it, as a suppressed
+/// one is of all of them. Suppressing it, or switching it on, is a change all the same.
+#[test]
+fn a_joint_held_from_the_marker_is_told_from_a_suppressed_one() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.assembly.joints[2].starts_at = Some(s.doc.features.last().unwrap().id);
+    s.solves("first");
+    s.drag_to(2);
+    assert!(s.solves("drag") <= 2);
+    for (suppressed, up) in [(false, 15.0), (true, 0.0), (false, 15.0)] {
+        s.doc.assembly.joints[2].suppressed = suppressed;
+        let what = format!("suppressed: {suppressed}");
+        s.solves(&what);
+        assert!((s.at(s.slid).dist(Vec3::ZERO) - up).abs() < 1e-9, "{what}: the slider's part is at {:?}", s.at(s.slid));
+    }
+}
+
+/// A joint on a plane that stands off by the drag's own distance follows the drag, though its
+/// solves are before the marker.
+#[test]
+fn a_joint_that_reads_the_dragged_distance_is_solved_at_every_step() {
+    use crate::joints::{JointOrigin, Snap};
+    let mut s = DraggedBesideLoop::new();
+    let distance = s.doc.features.last().unwrap().param_names[0].clone();
+    assert!(!distance.is_empty(), "the marker's moves are parameters");
+    let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: distance.as_str().into() };
+    s.doc.assembly.joints[2].a = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    s.solves("first");
+    for x in 2..5 {
+        let before = s.at(s.slid);
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+        assert!((s.at(s.slid).dist(before) - 1.0).abs() < 1e-9, "the slider's part follows by 1 mm, from {before:?} to {:?}", s.at(s.slid));
+    }
+}
+
+/// The parts a weld ties come from a table filled in beside the design, so nothing tells that they
+/// are the same: a design with welds is solved every time.
+#[test]
+fn a_design_with_welds_is_solved_at_every_step_of_a_drag() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.welds.push(crate::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings: crate::weld::WeldSettings::default(),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+        tests: Vec::new(),
+    });
+    s.solves("first");
+    for x in 2..4 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+    }
 }
 
 /// A joint side on a plane or axis made every change of any body, also in parts no joint touches,
@@ -16100,6 +16355,76 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
     }
 }
 
+/// #44468. Only a contour flange with two lines can have a bend, and so a line too short for one:
+/// only those are checked again. The L's lines (20 and 15) have room, and so has the line
+/// beside a tangent arc, which has no bend at all.
+#[test]
+fn only_contour_flanges_with_two_lines_recheck_saved_line_lengths() {
+    for (corner, side, recheck) in [(true, None, true), (true, Some("side2"), true), (false, None, false), (false, Some("side2"), false)] {
+        let mut doc = Document::new("saved bend");
+        let mut sk = Sketch::new();
+        let [a, b] = [Vec2::ZERO, Vec2::new(20.0, 0.0)].map(|p| sk.add_point(p, None).unwrap());
+        sk.add_line_pts(a, b, Some("l1")).unwrap();
+        if corner {
+            let c = sk.add_point(Vec2::new(20.0, 15.0), None).unwrap();
+            sk.add_line_pts(b, c, Some("c2")).unwrap();
+        } else {
+            // A quarter turn of radius 15 about (20, 15), on from the line to (35, 15).
+            sk.add_arc(Vec2::new(20.0, 15.0), Vec2::new(20.0, 0.0), Vec2::new(35.0, 15.0), [None, Some(b), None], Some("c2")).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let flange = FeatureKind::SheetContour {
+            sketch: SketchId(sketch),
+            curves: vec!["l1".into(), "c2".into()],
+            distance: "30".into(),
+            radius: None,
+            rule: None,
+            orientation: side.map(str::to_owned),
+            symmetric: false,
+            flip: false,
+            reverse: false,
+        };
+        let id = doc.add_feature(flange, None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().surface_sheets.len(), 1);
+        let mut saved = model.saved(&doc).unwrap().up_to_first_changed(&doc).unwrap();
+        assert_eq!(Model::adopt(&doc, &saved).unwrap().last_recomputed, 0);
+
+        // The fingerprint before #44468, as the test above reproduces the one before #42981.
+        let f = doc.feature(id).unwrap();
+        let before = model.result(sketch).unwrap();
+        assert!(param_names(f).is_empty() && doc.sheet.is_empty());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        before.fingerprint.hash(&mut h);
+        false.hash(&mut h); // not rolled back
+        doc.evaluation_values().get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+        hash_feature_json(f, &ImportDigests::default(), &mut h);
+        "sheet-equal-halves-31750".hash(&mut h);
+        "sheet-cut-on-face-34075".hash(&mut h);
+        "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
+        "sheet-bend-relief-local-footprint".hash(&mut h);
+        "sheet-contour-chain-as-drawn".hash(&mut h);
+        if side.is_none() {
+            "sheet-contour-side1-arc-radius-42981".hash(&mut h);
+        }
+        "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-flat-lies-over-itself".hash(&mut h);
+        "sheet-pieces-apart".hash(&mut h);
+        "det-maths-28481".hash(&mut h);
+        let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
+        let mut chain = std::collections::hash_map::DefaultHasher::new();
+        (h.finish() ^ placed).hash(&mut chain);
+        serde_json::to_string(&doc.sheet).unwrap().hash(&mut chain);
+        let old = chain.finish();
+        assert_eq!(model.result(id).unwrap().fingerprint != old, recheck, "{corner} {side:?}");
+        let record = &mut saved.records["features"][1];
+        assert_eq!(record["id"], id);
+        record["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), recheck, "{corner} {side:?}");
+    }
+}
+
 /// Only fixed unfolds whose plane has connected coplanar panels need a new cache key. The C
 /// below has lips 18 and 12 wide at y = 0, and its back at y = 24. Picking the back or omitting
 /// the fixed point retains the old key. A changed unfold key reaches the following refold through
@@ -18732,6 +19057,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         tab_slot: None,
         living_hinge: None,
         mating: None,
+        joint_plate_checks: None,
         plane_trim_pieces: None,
         name_kept_by: None,
         pattern_left_out: None,

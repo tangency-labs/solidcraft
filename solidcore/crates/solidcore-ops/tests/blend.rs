@@ -5574,6 +5574,150 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// A sealed pocket, a cavity, built two ways (solidcore#3715): one cut inside a 100 x 60 x 60
+/// block, or the cut open at the top of a 100 x 60 x 50 block closed by joining a 10 mm slab on
+/// it. The pocket's cavity is x 20..80, y 15..45, z 10..50 in both. On its ceiling's edge at
+/// y = 45 the wall (vertical, lean 0) faces up more than the ceiling (facing down into the
+/// cavity, lean -1), however the body was built, so a Distance and Angle chamfer facing up
+/// runs its 5 down the wall and 5 tan 20° along the ceiling, and a round of the edge is the
+/// same on both. The faces of a cavity bound no infinite region; their outward normals are
+/// read by which side is void.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_cavity_chamfers_by_sides_alike_however_it_was_built() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let pocket = || make_box([20.0, 15.0, 10.0], [60.0, 30.0, 40.0]).unwrap();
+    let one_cut = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 60.0]).unwrap();
+        boolean(block, pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let joined = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 50.0]).unwrap();
+        let cut = boolean(block, pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let slab = make_box([0.0, 0.0, 50.0], [100.0, 60.0, 10.0]).unwrap();
+        boolean(cut, slab, BooleanOp::Union).unwrap().unwrap()
+    };
+    let (d, angle) = (5.0, 20.0_f64.to_radians());
+    let leg = d * det::tan(angle);
+    // the block less the cavity, and the chamfer's triangle filled along the edge's 60
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + d * leg / 2.0 * 60.0;
+    for (name, make) in [
+        ("one cut", &one_cut as &dyn Fn() -> Body),
+        ("joined", &joined),
+    ] {
+        let b = make();
+        let e = edge_at(&b, [50.0, 45.0, 50.0]);
+        let mut leans = edge_faces_along(&b, e, [0.0, 0.0, 1.0])
+            .unwrap()
+            .map(|(_, l)| l);
+        leans.sort_by(f64::total_cmp);
+        assert!(
+            (leans[0] + 1.0).abs() < 1e-12 && leans[1].abs() < 1e-12,
+            "{name}: leans {leans:?}"
+        );
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Angle(angle), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{name}: {} vs {want}",
+            volume(&b)
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name}: valid"
+        );
+        // the chamfer's corners: 5 down the wall, 5 tan 20° along the ceiling
+        let (_, made) = kernel_copy(&b);
+        let near = |p: [f64; 3]| {
+            made.vertex_list().iter().any(|&v| {
+                let q = solidcore::query::api_queries::vertex_get_point(&made, v).unwrap();
+                (q.x - p[0]).abs() + (q.y - p[1]).abs() + (q.z - p[2]).abs() < 1e-6
+            })
+        };
+        for x in [20.0, 80.0] {
+            assert!(near([x, 45.0, 50.0 - d]), "{name}: x {x} on the wall");
+            assert!(near([x, 45.0 - leg, 50.0]), "{name}: x {x} on the ceiling");
+        }
+        // a 3 mm round of the same concave edge fills r^2 (1 - pi / 4) along its 60 either way
+        let r = 3.0;
+        let b = make();
+        let e = edge_at(&b, [50.0, 45.0, 50.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: round: {e:?}"));
+        let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + r * r * (1.0 - PI / 4.0) * 60.0;
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{name}: round: {} vs {want}",
+            volume(&b)
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name}: round valid"
+        );
+    }
+}
+
+/// The one-cut cavity of [`a_cavity_chamfers_by_sides_alike_however_it_was_built`] with its
+/// region marked as one the kernel is unsure of: its faces' outward normals then come from the
+/// side each face was built with, as before solidcore#3715, so the chamfer and the round build
+/// as they do with the region known, to the same closed-form volumes, instead of being refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_cavity_whose_region_is_unsure_still_chamfers_and_rounds() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let unsure_cut = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 60.0]).unwrap();
+        let pocket = make_box([20.0, 15.0, 10.0], [60.0, 30.0, 40.0]).unwrap();
+        let b = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        {
+            let mut brep = b.kernel();
+            let infinite = brep.infinite_region();
+            let regions = solidcore::topology::brep::p1::regions(&brep, None).unwrap();
+            let void = regions
+                .into_iter()
+                .find(|&r| Some(r) != infinite && brep.region(r).unwrap().is_void() == 1)
+                .expect("the cavity's region");
+            brep.region_mut(void).unwrap().set_is_void(2);
+        }
+        b
+    };
+    let (d, angle) = (5.0, 20.0_f64.to_radians());
+    let leg = d * det::tan(angle);
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    chamfer_sides_facing(&b, &[e], d, ChamferSecond::Angle(angle), [0.0, 0.0, 1.0])
+        .unwrap_or_else(|e| panic!("chamfer: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + d * leg / 2.0 * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "chamfer: {} vs {want}",
+        volume(&b)
+    );
+    let r = 3.0;
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("round: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + r * r * (1.0 - PI / 4.0) * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "round: {} vs {want}",
+        volume(&b)
+    );
+}
+
 /// The slot bar with a post on its rounded end of the kernel case
 /// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
 /// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle
@@ -51570,6 +51714,65 @@ fn a_round_reaching_into_a_void_opens_into_it() {
             "{centre:?}: {got} vs {want} (lens {lens})"
         );
     }
+}
+
+/// tangency-labs/solidcraft#4126: a lamp shade 125 mm wide, its wall turned from a spline and 2 mm
+/// thick, closed at the bottom, so its hollow is a void. A round of 8 mm on the bottom rim reaches
+/// through the wall into the hollow and parts the wall from the bottom: what is left is the solid
+/// shade with its rim rounded, less the hollow. The hollow's wall is 64 strips that run smoothly into
+/// each other. The hollow is not filled by joining a solid of it to the shade: each wall of that
+/// solid lies on a wall of the shade, and the search for where they meet was most of three minutes
+/// in the issue's design. So all the round does beside rounding a solid shade and cutting the hollow
+/// is less work than such a join alone.
+#[test]
+fn a_round_through_a_thin_turned_wall_fills_its_hollow_without_a_join() {
+    use solidcore_ops::{boolean::boolean, fuel, sweep::revolve, BooleanOp};
+    rig_fixes();
+    // a solid of revolution between the axis, a level bottom at `low` and a parabola from the top,
+    // in `strips` pieces
+    let turned = |low: f64, high: f64, shoulder: f64, foot: f64, strips: u32| {
+        let p = |x: f64, z: f64| [x, 0.0, z];
+        let line = |start, end| Curve::Line { start, end };
+        // the parabola's blossom: its point at `s` where `t` is `s`
+        let blossom = |s: f64, t: f64| {
+            let (a, b, c) = ((1.0 - s) * (1.0 - t), s * (1.0 - t) + t * (1.0 - s), s * t);
+            [a * foot + b * shoulder, 0.0, a * low + (b + c) * high, 1.0]
+        };
+        let mut section = vec![
+            line(p(0.0, high), p(0.0, low)),
+            line(p(0.0, low), p(foot, low)),
+        ];
+        section.extend((0..strips).map(|i| {
+            let at = |i: u32| f64::from(i) / f64::from(strips);
+            let (s, t) = (at(i), at(i + 1));
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![blossom(s, s), blossom(s, t), blossom(t, t)],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        }));
+        revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    let solid = || turned(0.0, 45.0, 56.2, 62.5, 1);
+    let hollow = || turned(2.0, 43.0, 54.4, 60.2, 64);
+    let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let round = |b: &Body| {
+        let rim = circle_edges(b, 62.5, 2, |_| true);
+        blend(b, Blend::Round, &rim, &[8.0], &[], Corners::Filled).unwrap()
+    };
+    let shade = cut(solid(), hollow());
+    let (made, work) = fuel::counting(|| round(&shade));
+    assert!(made.dropped.iter().all(|d| !d));
+    assert!(shade.check(CheckLevel::All).unwrap().is_valid());
+    let want = solid();
+    let (_, rounding) = fuel::counting(|| round(&want));
+    let (want, cutting) = fuel::counting(|| cut(want, hollow()));
+    let (got, want) = (shade.volume(1e-10).unwrap(), want.volume(1e-10).unwrap());
+    assert!((got - want).abs() < 1e-8 * want, "{got} vs {want}");
+    let whole = cut(solid(), hollow());
+    let (_, joining) = fuel::counting(|| boolean(whole, hollow(), BooleanOp::Union).unwrap());
+    let filling = work - rounding - cutting;
+    assert!(filling < joining, "{filling} vs {joining}");
 }
 
 /// A round that runs out onto a cone it is tangent to leaves the cone a cone (SolidCraft ticket

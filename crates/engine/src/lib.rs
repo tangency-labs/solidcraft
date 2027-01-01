@@ -7090,7 +7090,7 @@ impl Session {
             return false;
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
-        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let mut keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
@@ -7139,6 +7139,12 @@ impl Session {
                 if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
+                }
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
+                    changed = true;
+                    // The rules are in the fingerprints of the plastic features, though none stands on the copy.
+                    keep = 0;
                 }
                 if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
                     self.doc_mut().massless_bodies.insert(copy.clone());
@@ -7612,10 +7618,10 @@ impl Session {
         // A command refused or cancelled applies nothing: not what it found in rows either.
         let found = (self.row_checks.clone(), self.row_failures.clone());
         let replacements = self.replacements;
-        // Selected edges are followed through whatever this command does to the model. Not on a
+        // Selected faces and edges are followed through whatever this command does to the model. Not on a
         // copy: a plugin's own commands run on one, and the live session follows its whole run.
-        let edges_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Edge { .. }));
-        let picked_on = edges_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::edge_picks(self)));
+        let shapes_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. }));
+        let picked_on = shapes_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::shape_picks(self)));
         let mut out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
         let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
@@ -7632,7 +7638,7 @@ impl Session {
             (self.row_checks, self.row_failures) = found;
         }
         if let Some((before, picked)) = picked_on.filter(|_| out.is_ok()) {
-            cmd::follow_edge_picks(self, &before, &picked);
+            cmd::follow_picks(self, &before, &picked);
         }
         out
     }
