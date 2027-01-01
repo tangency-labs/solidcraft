@@ -312,7 +312,7 @@ pub(super) fn outcome(host: &mut impl ToolBody, app: &SolveApp, edit: &TriedEdit
     }
     // One value where the edit leaves it.
     let to = |before: String, after: String| {
-        if before == after { after } else { tr!("rebuild_timeline.try_change", before = &before, after = &after).into() }
+        if before == after { after } else { tr!("rebuild_timeline.try_change", before = &before, after = &after) }
     };
     if let Some(e) = &edit.envelope {
         let size = |[a, b]: [[f64; 3]; 2]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]].map(|v| length(app, v)).join(" × ");
