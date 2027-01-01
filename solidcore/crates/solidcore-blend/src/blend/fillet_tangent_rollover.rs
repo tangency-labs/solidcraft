@@ -517,9 +517,10 @@ fn flat_on_feet(
 /// Proved in the section, which is the same all along the edge: on each side the flat ends where the
 /// outline, followed from the edge, first meets its line. On a hollow face that can be before the
 /// foot asked for, which lies on the far side of its bend. Past a face's smooth far edge it is on
-/// the face beyond, with the band from that edge to there within that face's outer boundary
-/// ([`band_within_plane_face`], [`band_within_cylinder_face`]); what is cut into the faces or
-/// stands on them is kept as in any other blend. The face rolled off lies wholly past the chamfer.
+/// the face beyond, with the band from that edge to there within that face
+/// ([`band_within_plane_face`], [`band_within_cylinder_face`]); on a convex edge within what bounds
+/// the face ([`bounding_edges`]), as what is cut into the faces or stands on them is kept as in any other
+/// blend. The face rolled off lies wholly past the chamfer.
 ///
 /// # Errors
 ///
@@ -622,6 +623,21 @@ fn held_on_the_flat(
     for ((((face, own), offset), rollover), ((towards, foot), slots)) in
         sides.zip(into.into_iter().zip(feet).zip(&mut centres))
     {
+        let Some(reach) = own.travel(towards, foot, tol) else {
+            return Ok(false);
+        };
+        let far = nearest_far_edge(k, target, section, face, own, towards)?;
+        let on_face = far.map_or(reach, |far| reach.min(far.along + tol));
+        let through = own.crossings(f0, line).into_iter().flatten().any(|t| {
+            t * length > tol
+                && (1.0 - t) * length > tol
+                && own
+                    .travel(towards, on(t), tol)
+                    .is_none_or(|s| s < on_face || s >= own.round_length() - tol)
+        });
+        if through {
+            return Ok(false);
+        }
         let (support, offset, points) = if let Some(rollover) = rollover {
             let Some(curve) = edge::curve(target, rollover.edge)? else {
                 return Ok(false);
@@ -644,19 +660,6 @@ fn held_on_the_flat(
             let points = beyond.crossings(f0, line).map(|t| t.map(on));
             (beyond, signed, points)
         } else {
-            let Some(reach) = own.travel(towards, foot, tol) else {
-                return Ok(false);
-            };
-            let far = nearest_far_edge(k, target, section, face, own, towards)?;
-            let on_face = far.map_or(reach, |far| reach.min(far.along + tol));
-            let through = own.crossings(f0, line).into_iter().flatten().any(|t| {
-                t * length > tol
-                    && (1.0 - t) * length > tol
-                    && own.travel(towards, on(t), tol).is_some_and(|s| s < on_face)
-            });
-            if through {
-                return Ok(false);
-            }
             (own, offset, [Some(foot), None])
         };
         for (slot, point) in slots.iter_mut().zip(points) {
@@ -671,7 +674,8 @@ fn held_on_the_flat(
         second.into_iter().flatten().any(|(e, o)| {
             let sine = (n.0 * o.1 - n.1 * o.0).abs();
             let apart = ((c.0 - e.0) * (c.0 - e.0) + (c.1 - e.1) * (c.1 - e.1)).sqrt();
-            sine > DIR_TOL && apart <= tol + section.drift(sine)
+            // (the skew counts for no more than the tolerance again, however flat they cross)
+            sine > DIR_TOL && apart <= tol + section.drift(sine).min(tol)
         })
     }))
 }
@@ -740,6 +744,8 @@ fn run_on_past_far_edges(
     if !profiles.iter().zip(feet).all(|(p, f)| p.holds(f, tol)) {
         return Ok(None);
     }
+    // (what lies within a chamfer that adds material is its caller's to keep)
+    let concave = is_concave_edge(k, target, section.filleted)?;
     let mut rollovers = [None, None];
     let mut elsewhere = false;
     let (mut supports, mut was, mut ends) = (profiles, offsets, feet);
@@ -833,6 +839,11 @@ fn run_on_past_far_edges(
         if sine.is_nan() || sine <= DIR_TOL {
             return Ok(None);
         }
+        let bounds = if concave {
+            face_p4::edges(target, beyond, None, false, None)?
+        } else {
+            bounding_edges(k, target, beyond, far.edge)?
+        };
         let past = dot(from_far(contact), run);
         let band = RolledBand {
             far_edge: far.edge,
@@ -843,12 +854,11 @@ fn run_on_past_far_edges(
         };
         let within = match profile {
             Profile::Line { .. } => {
-                let outer = outer_edges(target, beyond)?;
-                past > band.margin && band_within_plane_face(k, target, section, &outer, &band)?
+                past > band.margin && band_within_plane_face(k, target, section, &bounds, &band)?
             }
             Profile::Circle { .. } => {
-                let outer = (beyond, outer_edges(target, beyond)?);
-                band_within_cylinder_face(k, target, section, &outer, profile, contact, &band)?
+                let bounded = (beyond, bounds);
+                band_within_cylinder_face(k, target, section, &bounded, profile, contact, &band)?
             }
         };
         if !within {
@@ -2134,23 +2144,32 @@ struct RolledBand {
     margin: f64,
 }
 
-/// The edges of `face`'s outer loop.
+/// The edges that bound `face` from its edge `from` on: those of its outer loop and of the loop `from`
+/// is in. Any other inner loop is the rim of a hole in the face or the foot of what stands on it,
+/// which a convex edge's blend keeps. All of them where no loop is the outer one (a closed face).
 ///
 /// # Errors
 ///
-/// Those of the topology queries.
-fn outer_edges(target: &Brep, face: FaceId) -> Result<Vec<EdgeId>> {
-    let mut edges = Vec::new();
+/// Those of the topology queries, and a cancellation.
+fn bounding_edges(k: &Kernel, target: &Brep, face: FaceId, from: EdgeId) -> Result<Vec<EdgeId>> {
+    let (mut edges, mut outer) = (Vec::new(), false);
     for l in crate::topology::face::p2::loops(target, face, false, None)? {
-        if crate::topology::loopuse::is_outer_loop(target, l)? {
-            edges.extend(
-                crate::topology::loopuse::loop_edges(target, l)?
-                    .into_iter()
-                    .flatten(),
-            );
+        k.check_cancelled(OP)?;
+        let own: Vec<EdgeId> = crate::topology::loopuse::loop_edges(target, l)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let is_outer = crate::topology::loopuse::is_outer_loop(target, l)?;
+        outer |= is_outer;
+        if is_outer || own.contains(&from) {
+            edges.extend(own);
         }
     }
-    Ok(edges)
+    if outer {
+        Ok(edges)
+    } else {
+        face_p4::edges(target, face, None, false, None)
+    }
 }
 
 /// Whether the band of a plane face between its edge `band.far_edge` and the ball's
@@ -2749,8 +2768,8 @@ fn offset_folds(
 #[cfg(test)]
 mod tests {
     use super::{
-        band_within_cylinder_face, full_span_line, offset_meet, prismatic_profile, seam_side_hint,
-        section_seeds, FarEdgeSection, Profile, RolledBand, SectionSeed,
+        band_within_cylinder_face, face_p4, full_span_line, offset_meet, prismatic_profile,
+        seam_side_hint, section_seeds, FarEdgeSection, Profile, RolledBand, SectionSeed,
     };
     use crate::blend::fillet_solver::p1::FilletSolver;
     use crate::curve::curve::Curve;
