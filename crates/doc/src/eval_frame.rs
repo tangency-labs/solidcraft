@@ -1302,18 +1302,25 @@ type BroughtBack = (Vec<(String, Vec3, Vec3)>, Vec<(usize, usize)>);
 /// back and make a corner; where only the one laid first does, its end comes back to the other's side line, a T-joint.
 /// (The one laid later is cut there and its piece inside dropped, as at any crossing.) An override of the two
 /// (`records`) at a T-joint says which runs through, so it stays a crossing, whichever it names first left whole.
-fn ends_brought_back(corner: CornerType, (segments, _, planes, drawn, _): Lines, boxes: &[Vec<Vec3>], records: &[CornerOverride]) -> BroughtBack {
+fn ends_brought_back(
+    corner: CornerType,
+    (segments, _, planes, drawn, _): Lines,
+    (regions, sections, boxes): (&[Region2], &[Plane], &[Vec<Vec3>]),
+    records: &[CornerOverride],
+) -> BroughtBack {
     let (mut out, mut tees) = (segments.to_vec(), Vec::new());
-    if corner.is_none() {
+    // A design file is hostile input: past the cap the build says so ([`plans`]).
+    if corner.is_none() || records.len() > MAX_MEMBERS {
         return (out, tees);
     }
+    let outline: Vec<Seg2> = regions.iter().flat_map(|r| &r.outer.segs).copied().collect();
     // Which of line m's ends, out from the point, lie inside x's tube: start, end. `None`: not known.
     let inside = |m: usize, x: usize, at: Vec3, near: [bool; 2]| -> Option<[bool; 2]> {
         let ((_, a, b), (_, c, d)) = (segments.get(m)?, segments.get(x)?);
-        let (own, other) = (boxes.get(m).filter(|b| !b.is_empty())?, boxes.get(x).filter(|b| !b.is_empty())?);
+        let (own, other) = (sections.get(m)?, sections.get(x)?);
         let ends_in = |end: Vec3, dir: Vec3| {
-            let section: Vec<Vec3> = own.iter().map(|q| *q + (end - *a)).collect();
-            !cad_geom::passing::comes_out((dir, &section), (*d - *c, other), at, frame_corners::CORNER_TOL)
+            let section = Plane { origin: own.origin + (end - *a), ..*own };
+            !cad_geom::passing::comes_out((dir, &section), (*d - *c, other), &outline, at, frame_corners::CORNER_TOL)
         };
         Some([near[0] && ends_in(*a, *a - *b), near[1] && ends_in(*b, *b - *a)])
     };
@@ -2691,8 +2698,14 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     };
     let lines: Lines = (&drawn_lines, &drawn_lines, &planes, &drawn, sketch_x);
     // Lines whose sections can't be placed are the build's to report.
-    let boxes = section_boxes(*corner, lines, &regions, ((at, turn), &placing, &turns, centre), *up).unwrap_or_default();
-    let (segments, tees) = if f.ends_inside_join { ends_brought_back(*corner, lines, &boxes, corners) } else { (drawn_lines.clone(), Vec::new()) };
+    let sections = section_planes(*corner, lines, ((at, turn), &placing, &turns, centre), *up).unwrap_or_default();
+    let round = frame_multi_trim::box_corners(&regions);
+    let boxes: Vec<Vec<Vec3>> = sections.iter().map(|plane| round.iter().map(|q| plane.to_world(*q)).collect()).collect();
+    let (segments, tees) = if f.ends_inside_join {
+        ends_brought_back(*corner, lines, (&regions, &sections, &boxes), corners)
+    } else {
+        (drawn_lines.clone(), Vec::new())
+    };
     Ok(Layout {
         segments,
         drawn_lines,
@@ -2713,25 +2726,19 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     })
 }
 
-/// [`Layout::boxes`]: each whole line's section placed as [`section_axes`] and [`member_placing`] place its members.
-fn section_boxes(
+/// The plane of each whole line's section at its start, which [`Layout::boxes`] are drawn on: placed as [`section_axes`] and [`member_placing`] place its members.
+fn section_planes(
     corner: CornerType,
     (segments, _, planes, drawn, _): Lines,
-    regions: &[Region2],
     (own, placing, turns, centre): ((Vec2, f64), &BTreeMap<String, (Vec2, f64)>, &Turns, Vec2),
     up: frame::UpAxis,
-) -> Result<Vec<Vec<Vec3>>> {
+) -> Result<Vec<Plane>> {
     // Only a sketch plane's lines cross as a plan's, and Auto lays those by their ranks alone.
     let plan = (corner == CornerType::Auto).then(|| Plan { ranks: frame_layout::ranks(segments, planes, drawn), ..Plan::default() });
     let (ats, group_turns, own_turns) = member_placing(&member_lines_of(segments, None), placing, own, turns, centre);
     let (axes, _) = section_axes(segments, planes, plan.as_ref(), &group_turns, &own_turns, up)?;
     let placed = placer(&axes, &ats);
-    let corners = frame_multi_trim::box_corners(regions);
-    let of = |(m, (_, a, _)): (usize, &(String, Vec3, Vec3))| {
-        let plane = placed(m, *a);
-        corners.iter().map(|q| plane.to_world(*q)).collect()
-    };
-    Ok(segments.iter().enumerate().map(of).collect())
+    Ok(segments.iter().enumerate().map(|(m, (_, a, _))| placed(m, *a)).collect())
 }
 
 /// The section as the feature places it, whatever path its members follow (a continuous member's too).

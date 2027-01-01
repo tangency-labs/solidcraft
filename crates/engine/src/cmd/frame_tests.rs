@@ -2932,6 +2932,29 @@ fn an_end_inside_another_tube_that_a_third_starts_at_stays() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// #43691: a round tube is as wide however it is turned, so where another comes out of it doesn't change.
+#[test]
+fn a_tube_comes_out_of_a_round_one_at_the_same_place_however_that_is_turned() {
+    for corner in ["auto", "butt", "mitre"] {
+        for (past, tubes) in [(15.0_f64, 2), (25.0, 3)] {
+            let built = |turn: f64| {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+                run(&mut s, "sketch.line", json!({"points": [[0.0, -400.0], [0.0, past]], "ids": ["long"]}));
+                run(&mut s, "sketch.line", json!({"points": [[-120.0, 0.0], [120.0, 0.0]], "ids": ["short"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let profile = json!({"kind": "round_tube", "diameter": 40, "wall": 3});
+                run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": corner, "fit_ends": true, "turns": {"short": turn}}));
+                let long = boxes(&mut s).values().map(|b| b.1[1]).fold(f64::MIN, f64::max);
+                (boxes(&mut s).len(), long)
+            };
+            let (plain, turned) = (built(0.0), built(45.0));
+            assert_eq!((plain.0, turned.0), (tubes, tubes), "{corner} {past}");
+            assert!((plain.1 - past.max(20.0)).abs() < 1e-3 && (turned.1 - plain.1).abs() < 1e-3, "{corner} {past}: {plain:?} {turned:?}");
+        }
+    }
+}
+
 /// #43691: a frame saved before is edited by the rule it is built with: a corner given with no Flip leaves the tube
 /// whole that was whole.
 #[test]

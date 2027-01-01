@@ -1,8 +1,10 @@
 //! How two straight members pass each other: whether they meet or pass beside one another, and
 //! whether they do so where their lines cross.
 
-use crate::vec_geom::Vec3Geom;
-use cad_values::Vec3;
+use crate::profile::Seg2Geom;
+use crate::rigid::Rigid2;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 /// Whether a member running along `a` meets one along `b`, both without end: `None` where they
 /// pass beside each other (or share less than `tol`) or run parallel, else whether `b`'s covers the
@@ -41,12 +43,13 @@ pub fn within_width((p, d): (Vec3, Vec3), section: &[Vec3], other: Vec3, tol: f6
 
 /// Whether a member along `a` that ends at `end` comes wholly out of the far side of the one along `b`,
 /// having crossed it at `at`: level with that side, or with part of its end still inside, it does not.
-/// Each section is given by its corners, `a`'s at its end, `b`'s anywhere along it. True for parallel
-/// directions.
+/// Both have the section `outline`, drawn on a plane square to the member: `a`'s at its end, `b`'s
+/// anywhere along it. True for parallel directions and for no outline.
 #[must_use]
 pub fn comes_out(
-    (a, end): (Vec3, &[Vec3]),
-    (b, b_section): (Vec3, &[Vec3]),
+    (a, end): (Vec3, &Plane),
+    (b, b_plane): (Vec3, &Plane),
+    outline: &[Seg2],
     at: Vec3,
     tol: f64,
 ) -> bool {
@@ -54,9 +57,26 @@ pub fn comes_out(
     let Some(w) = b.cross(a).cross(b).normalized() else {
         return true;
     };
-    let far = |q: &Vec3| (*q - at).dot(w);
-    let side = b_section.iter().map(far).fold(f64::NEG_INFINITY, f64::max);
-    end.iter().map(far).fold(f64::INFINITY, f64::min) > side + tol
+    let reach = |plane: &Plane| outline_reach(plane, outline, at, w);
+    let (Some((near, _)), Some((_, side))) = (reach(end), reach(b_plane)) else {
+        return true;
+    };
+    near > side + tol
+}
+
+/// The least and the most the outline drawn on `plane` reaches from `from` along the unit direction
+/// `d`, measured on its own pieces ([`Seg2Geom::bounds`]): an arc by its centre and radius, so a
+/// round one reaches as far however it is turned. `None` for no outline.
+fn outline_reach(plane: &Plane, outline: &[Seg2], from: Vec3, d: Vec3) -> Option<(f64, f64)> {
+    let toward = Vec2::new(plane.x.dot(d), plane.y.dot(d));
+    // Turned so that `toward` is the x axis; where `d` is square to the plane any turn does.
+    let turned = Rigid2::along_unit(toward.normalized().unwrap_or(Vec2::X), Vec2::ZERO).inverse();
+    let bounds = outline
+        .iter()
+        .map(|s| turned.seg(s).bounds())
+        .reduce(|a, b| a.union(&b))?;
+    let (off, scale) = ((plane.origin - from).dot(d), toward.len());
+    Some((off + bounds.min.x * scale, off + bounds.max.x * scale))
 }
 
 /// How far a member's section, given by its corners, reaches from the line it runs along, from `p`
@@ -73,6 +93,11 @@ pub fn stands_off((p, d): (Vec3, Vec3), section: &[Vec3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Loop2;
+
+    fn plane(origin: Vec3, x: Vec3, y: Vec3) -> Plane {
+        Plane { origin, x, y }
+    }
 
     /// A 40 mm square section at `at`, square to the axis that isn't `u` or `v`.
     fn square(at: Vec3, u: Vec3, v: Vec3) -> [Vec3; 4] {
@@ -114,15 +139,12 @@ mod tests {
 
     #[test]
     fn a_member_comes_out_only_past_the_whole_far_side() {
-        let b = square(Vec3::new(300.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+        let corners = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
+        let outline = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y))).segs;
+        let b = plane(Vec3::new(300.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
         let out = |a: Vec3, past: f64| {
-            let u = a.cross(Vec3::Z);
-            comes_out(
-                (a, &square(a * past, u, Vec3::Z)),
-                (Vec3::X, &b),
-                Vec3::ZERO,
-                1e-6,
-            )
+            let end = plane(a * past, a.cross(Vec3::Z), Vec3::Z);
+            comes_out((a, &end), (Vec3::X, &b), &outline, Vec3::ZERO, 1e-6)
         };
         for (past, want) in [(10.0, false), (20.0, false), (20.1, true)] {
             assert_eq!(out(Vec3::Y, past), want, "{past}");
@@ -133,6 +155,23 @@ mod tests {
         let level = 20.0 * 2.0_f64.sqrt() + 20.0;
         assert!(!out(slant, level - 0.1) && out(slant, level + 0.1));
         assert!(out(Vec3::X, 1.0), "parallel");
+        let none = comes_out((Vec3::Y, &b), (Vec3::X, &b), &[], Vec3::ZERO, 1e-6);
+        assert!(none, "no outline");
+    }
+
+    #[test]
+    fn a_round_member_comes_out_at_the_same_place_however_it_is_turned() {
+        let outline = Loop2::circle(Vec2::ZERO, 20.0).segs;
+        for turn in [0.0, 0.3, std::f64::consts::FRAC_PI_4, 1.0, 2.0] {
+            let (c, s) = (crate::det::cos(turn), crate::det::sin(turn));
+            let (u, v) = (Vec3::Y * c + Vec3::Z * s, Vec3::Z * c - Vec3::Y * s);
+            let b = plane(Vec3::ZERO, u, v);
+            for (past, want) in [(19.9, false), (20.1, true), (25.0, true)] {
+                let end = plane(Vec3::Y * past, Vec3::X, Vec3::Z);
+                let out = comes_out((Vec3::Y, &end), (Vec3::X, &b), &outline, Vec3::ZERO, 1e-6);
+                assert_eq!(out, want, "{turn}, {past}");
+            }
+        }
     }
 
     #[test]
