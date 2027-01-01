@@ -181,6 +181,12 @@ fn with_reaches<R>(ctx: &Context, f: impl FnOnce(&mut Reaches) -> R) -> R {
     })
 }
 
+/// Whether the press under way is on a handle made with [`handle`], moved yet or not.
+pub(crate) fn handle_pressed(ctx: &Context) -> bool {
+    let Some(pressed) = ctx.dragged_id() else { return false };
+    with_reaches(ctx, |r| r.last.iter().chain(&r.now).any(|known| known.id == pressed))
+}
+
 /// How much larger than `usual` the handle `id` is to be taken now, when its handles are drawn at
 /// `scale` (#38924): `scale`, but 1 where the larger reach would take a press from the handle that
 /// is under the pointer. That is one whose usual reach holds the pointer, or one nearer to it whose

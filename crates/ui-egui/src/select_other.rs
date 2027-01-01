@@ -1342,7 +1342,9 @@ pub fn track_hold(
     let mut opened = false;
     if let Some((p0, t0, held, by)) = app.viewport.select_other.hold {
         let slop = if by == By::Mouse { ctx.options(|o| o.input_options.max_click_dist) } else { TOUCH_HOLD_SLOP };
-        if !down || navigating || !free(app, by) || hover.is_some_and(|p| p.distance(p0) > slop) {
+        // A tool's arrow is known only once it has taken the press, a frame after it (#45946).
+        let on_handle = crate::motion::handle_pressed(ctx);
+        if !down || navigating || on_handle || !free(app, by) || hover.is_some_and(|p| p.distance(p0) > slop) {
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
