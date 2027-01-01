@@ -6,6 +6,8 @@
     "appearance.features_faces": "Faces that will show the appearance: {count}",
     "appearance.features_no_faces": "No face of the model will show the appearance.",
     "appearance.features_unsure": "Faces left out because another feature may have made them too: {count}",
+    "appearance.features_wait": "Looking for the faces that will show the appearance…",
+    "appearance.no_override": "Nothing was removed: there is no appearance of its own here.",
     "appearance.pick_features": "Click a feature in the History or the Browser, or a face to pick the feature that made it. A face picks nothing when several features may have made it."
   },
   "ar": {
@@ -15,6 +17,8 @@
     "appearance.features_faces": "الأوجه التي سيظهر عليها المظهر: {count}",
     "appearance.features_no_faces": "لن يظهر المظهر على أي وجه في النموذج.",
     "appearance.features_unsure": "أوجه مستبعدة لأن ميزة أخرى ربما أنشأتها أيضًا: {count}",
+    "appearance.features_wait": "جارٍ البحث عن الأوجه التي سيظهر عليها المظهر…",
+    "appearance.no_override": "لم تتم إزالة أي شيء: لا يوجد هنا مظهر خاص.",
     "appearance.pick_features": "انقر ميزة في السجل أو المستعرض، أو انقر وجهًا لاختيار الميزة التي أنشأته. لا يختار الوجه شيئًا إذا أمكن أن تكون عدة ميزات قد أنشأته."
   },
   "bg": {
@@ -24,6 +28,8 @@
     "appearance.features_faces": "Повърхности, които ще показват вида: {count}",
     "appearance.features_no_faces": "Нито една повърхност на модела няма да показва вида.",
     "appearance.features_unsure": "Пропуснати повърхности, защото може да са създадени и от друга операция: {count}",
+    "appearance.features_wait": "Търсене на повърхностите, които ще показват вида…",
+    "appearance.no_override": "Нищо не е премахнато: тук няма собствен вид.",
     "appearance.pick_features": "Щракнете върху операция в историята или браузъра, или върху повърхност, за да изберете операцията, която я е създала. Повърхност не избира нищо, ако може да е създадена от няколко операции."
   },
   "bs": {
@@ -33,6 +39,8 @@
     "appearance.features_faces": "Lica koja će pokazati izgled: {count}",
     "appearance.features_no_faces": "Nijedno lice modela neće pokazati izgled.",
     "appearance.features_unsure": "Izostavljena lica jer ih je možda napravila i druga operacija: {count}",
+    "appearance.features_wait": "Traženje lica koja će pokazati izgled…",
+    "appearance.no_override": "Ništa nije uklonjeno: ovdje nema vlastitog izgleda.",
     "appearance.pick_features": "Kliknite operaciju u historiji ili stablu modela, ili lice da izaberete operaciju koja ga je napravila. Lice ne bira ništa ako ga je moglo napraviti više operacija."
   },
   "ca": {
@@ -42,6 +50,8 @@
     "appearance.features_faces": "Cares que mostraran l'aparença: {count}",
     "appearance.features_no_faces": "Cap cara del model no mostrarà l'aparença.",
     "appearance.features_unsure": "Cares excloses perquè també les pot haver fet una altra operació: {count}",
+    "appearance.features_wait": "S'estan cercant les cares que mostraran l'aparença…",
+    "appearance.no_override": "No s'ha eliminat res: aquí no hi ha cap aparença pròpia.",
     "appearance.pick_features": "Feu clic en una operació de l'historial o de l'explorador, o en una cara per triar l'operació que l'ha fet. Una cara no tria res si la poden haver fet diverses operacions."
   },
   "cs": {
@@ -51,6 +61,8 @@
     "appearance.features_faces": "Plochy, které vzhled ukážou: {count}",
     "appearance.features_no_faces": "Vzhled neukáže žádná plocha modelu.",
     "appearance.features_unsure": "Vynechané plochy, protože je mohl vytvořit i jiný prvek: {count}",
+    "appearance.features_wait": "Hledají se plochy, které vzhled ukážou…",
+    "appearance.no_override": "Nic nebylo odebráno: není zde žádný vlastní vzhled.",
     "appearance.pick_features": "Klikněte na prvek v historii nebo v prohlížeči, nebo na plochu, a vyberete prvek, který ji vytvořil. Plocha nevybere nic, pokud ji mohlo vytvořit více prvků."
   },
   "da": {
@@ -60,6 +72,8 @@
     "appearance.features_faces": "Flader, der får udseendet: {count}",
     "appearance.features_no_faces": "Ingen flade på modellen får udseendet.",
     "appearance.features_unsure": "Udeladte flader, fordi en anden feature også kan have lavet dem: {count}",
+    "appearance.features_wait": "Finder de flader, der får udseendet…",
+    "appearance.no_override": "Intet blev fjernet: der er intet eget udseende her.",
     "appearance.pick_features": "Klik på en feature i historikken eller modeltræet, eller på en flade for at vælge den feature, der har lavet den. En flade vælger intet, hvis flere features kan have lavet den."
   },
   "de": {
@@ -69,6 +83,8 @@
     "appearance.features_faces": "Flächen, die das Erscheinungsbild zeigen werden: {count}",
     "appearance.features_no_faces": "Keine Fläche des Modells wird das Erscheinungsbild zeigen.",
     "appearance.features_unsure": "Ausgelassene Flächen, weil auch ein anderes Merkmal sie erzeugt haben kann: {count}",
+    "appearance.features_wait": "Flächen, die das Erscheinungsbild zeigen werden, werden gesucht…",
+    "appearance.no_override": "Nichts wurde entfernt: Hier gibt es kein eigenes Erscheinungsbild.",
     "appearance.pick_features": "Klicken Sie auf ein Merkmal im Verlauf oder im Browser, oder auf eine Fläche, um das Merkmal zu wählen, das sie erzeugt hat. Eine Fläche wählt nichts, wenn mehrere Merkmale sie erzeugt haben können."
   },
   "el": {
@@ -78,6 +94,8 @@
     "appearance.features_faces": "Έδρες που θα δείξουν το οπτικό στυλ: {count}",
     "appearance.features_no_faces": "Καμία έδρα του μοντέλου δεν θα δείξει το οπτικό στυλ.",
     "appearance.features_unsure": "Έδρες που παραλείπονται, επειδή ίσως τις δημιούργησε και άλλο χαρακτηριστικό: {count}",
+    "appearance.features_wait": "Αναζήτηση των εδρών που θα δείξουν το οπτικό στυλ…",
+    "appearance.no_override": "Δεν αφαιρέθηκε τίποτα: δεν υπάρχει εδώ δικό του οπτικό στυλ.",
     "appearance.pick_features": "Κάντε κλικ σε ένα χαρακτηριστικό στο ιστορικό ή στο δέντρο μοντέλου, ή σε μια έδρα για να επιλέξετε το χαρακτηριστικό που τη δημιούργησε. Μια έδρα δεν επιλέγει τίποτα όταν ίσως τη δημιούργησαν περισσότερα χαρακτηριστικά."
   },
   "es": {
@@ -87,6 +105,8 @@
     "appearance.features_faces": "Caras que mostrarán la apariencia: {count}",
     "appearance.features_no_faces": "Ninguna cara del modelo mostrará la apariencia.",
     "appearance.features_unsure": "Caras excluidas porque también puede haberlas creado otra operación: {count}",
+    "appearance.features_wait": "Buscando las caras que mostrarán la apariencia…",
+    "appearance.no_override": "No se ha quitado nada: aquí no hay ninguna apariencia propia.",
     "appearance.pick_features": "Haga clic en una operación del historial o del explorador, o en una cara para elegir la operación que la creó. Una cara no elige nada si pueden haberla creado varias operaciones."
   },
   "eu": {
@@ -96,6 +116,8 @@
     "appearance.features_faces": "Itxura erakutsiko duten aurpegiak: {count}",
     "appearance.features_no_faces": "Ereduaren aurpegi batek ere ez du itxura erakutsiko.",
     "appearance.features_unsure": "Kanpoan utzitako aurpegiak, beste eragiketa batek ere sortu izan ditzakeelako: {count}",
+    "appearance.features_wait": "Itxura erakutsiko duten aurpegiak bilatzen…",
+    "appearance.no_override": "Ez da ezer kendu: hemen ez dago berezko itxurarik.",
     "appearance.pick_features": "Egin klik historiako edo nabigatzaileko eragiketa batean, edo aurpegi batean hura sortu duen eragiketa hautatzeko. Aurpegi batek ez du ezer hautatzen hainbat eragiketak sortu izan badezakete."
   },
   "fa": {
@@ -105,6 +127,8 @@
     "appearance.features_faces": "وجه‌هایی که این ظاهر را نشان خواهند داد: {count}",
     "appearance.features_no_faces": "هیچ وجهی از مدل این ظاهر را نشان نخواهد داد.",
     "appearance.features_unsure": "وجه‌های کنار گذاشته‌شده، چون شاید عملیات دیگری هم آن‌ها را ساخته باشد: {count}",
+    "appearance.features_wait": "در حال یافتن وجه‌هایی که این ظاهر را نشان خواهند داد…",
+    "appearance.no_override": "چیزی حذف نشد: اینجا ظاهر اختصاصی وجود ندارد.",
     "appearance.pick_features": "روی عملیاتی در تاریخچه یا درخت مدل کلیک کنید، یا روی وجهی تا عملیات سازندهٔ آن انتخاب شود. اگر شاید چند عملیات وجه را ساخته باشند، چیزی انتخاب نمی‌شود."
   },
   "fi": {
@@ -114,6 +138,8 @@
     "appearance.features_faces": "Pinnat, joissa ulkoasu näkyy: {count}",
     "appearance.features_no_faces": "Ulkoasu ei näy millään mallin pinnalla.",
     "appearance.features_unsure": "Pois jätetyt pinnat, koska myös toinen piirre on voinut tehdä ne: {count}",
+    "appearance.features_wait": "Etsitään pintoja, joissa ulkoasu näkyy…",
+    "appearance.no_override": "Mitään ei poistettu: tässä ei ole omaa ulkoasua.",
     "appearance.pick_features": "Napsauta piirrettä historiassa tai selaimessa, tai pintaa, niin valitset sen tehneen piirteen. Pinta ei valitse mitään, jos useampi piirre on voinut tehdä sen."
   },
   "fr": {
@@ -123,6 +149,8 @@
     "appearance.features_faces": "Faces qui montreront l’apparence : {count}",
     "appearance.features_no_faces": "Aucune face du modèle ne montrera l’apparence.",
     "appearance.features_unsure": "Faces exclues, car une autre fonction a pu les créer aussi : {count}",
+    "appearance.features_wait": "Recherche des faces qui montreront l’apparence…",
+    "appearance.no_override": "Rien n’a été supprimé : il n’y a pas d’apparence propre ici.",
     "appearance.pick_features": "Cliquez sur une fonction dans l’historique ou le navigateur, ou sur une face pour choisir la fonction qui l’a créée. Une face ne choisit rien si plusieurs fonctions ont pu la créer."
   },
   "gl": {
@@ -132,6 +160,8 @@
     "appearance.features_faces": "Caras que amosarán a aparencia: {count}",
     "appearance.features_no_faces": "Ningunha cara do modelo amosará a aparencia.",
     "appearance.features_unsure": "Caras excluídas porque tamén as puido crear outra operación: {count}",
+    "appearance.features_wait": "Buscando as caras que amosarán a aparencia…",
+    "appearance.no_override": "Non se retirou nada: aquí non hai ningunha aparencia propia.",
     "appearance.pick_features": "Prema nunha operación do historial ou do navegador, ou nunha cara para escoller a operación que a creou. Unha cara non escolle nada se a puideron crear varias operacións."
   },
   "he": {
@@ -141,6 +171,8 @@
     "appearance.features_faces": "פאות שיציגו את המראה: {count}",
     "appearance.features_no_faces": "אף פאה במודל לא תציג את המראה.",
     "appearance.features_unsure": "פאות שהושמטו כי ייתכן שגם פיצ'ר אחר יצר אותן: {count}",
+    "appearance.features_wait": "מתבצע חיפוש של הפאות שיציגו את המראה…",
+    "appearance.no_override": "לא הוסר דבר: אין כאן מראה משלו.",
     "appearance.pick_features": "יש ללחוץ על פיצ'ר בציר הזמן או בעץ התכן, או על פאה כדי לבחור את הפיצ'ר שיצר אותה. פאה לא בוחרת דבר אם ייתכן שכמה פיצ'רים יצרו אותה."
   },
   "hi": {
@@ -150,6 +182,8 @@
     "appearance.features_faces": "यह रूप दिखाने वाले फलक: {count}",
     "appearance.features_no_faces": "मॉडल का कोई फलक यह रूप नहीं दिखाएगा।",
     "appearance.features_unsure": "छोड़े गए फलक, क्योंकि इन्हें किसी दूसरे फ़ीचर ने भी बनाया हो सकता है: {count}",
+    "appearance.features_wait": "यह रूप दिखाने वाले फलक खोजे जा रहे हैं…",
+    "appearance.no_override": "कुछ नहीं हटाया गया: यहाँ अपना कोई रूप नहीं है।",
     "appearance.pick_features": "इतिहास या ब्राउज़र में किसी फ़ीचर पर क्लिक करें, या किसी फलक पर, ताकि उसे बनाने वाला फ़ीचर चुना जाए। यदि फलक को कई फ़ीचर ने बनाया हो सकता है, तो कुछ नहीं चुना जाता।"
   },
   "hr": {
@@ -159,6 +193,8 @@
     "appearance.features_faces": "Lica koja će pokazati izgled: {count}",
     "appearance.features_no_faces": "Nijedno lice modela neće pokazati izgled.",
     "appearance.features_unsure": "Izostavljena lica jer ih je možda stvorila i druga operacija: {count}",
+    "appearance.features_wait": "Traženje lica koja će pokazati izgled…",
+    "appearance.no_override": "Ništa nije uklonjeno: ovdje nema vlastitog izgleda.",
     "appearance.pick_features": "Kliknite operaciju u povijesti ili stablu modela, ili lice da odaberete operaciju koja ga je stvorila. Lice ne odabire ništa ako ga je moglo stvoriti više operacija."
   },
   "hu": {
@@ -168,6 +204,8 @@
     "appearance.features_faces": "A megjelenést mutató lapok: {count}",
     "appearance.features_no_faces": "A modell egyetlen lapja sem mutatja majd a megjelenést.",
     "appearance.features_unsure": "Kihagyott lapok, mert más művelet is létrehozhatta őket: {count}",
+    "appearance.features_wait": "A megjelenést mutató lapok keresése…",
+    "appearance.no_override": "Semmi sem lett eltávolítva: itt nincs saját megjelenés.",
     "appearance.pick_features": "Kattintson egy műveletre az előzményekben vagy a böngészőben, vagy egy lapra az azt létrehozó művelet kijelöléséhez. A lap semmit sem jelöl ki, ha több művelet is létrehozhatta."
   },
   "id": {
@@ -177,6 +215,8 @@
     "appearance.features_faces": "Muka yang akan menunjukkan tampilan: {count}",
     "appearance.features_no_faces": "Tidak ada muka model yang akan menunjukkan tampilan.",
     "appearance.features_unsure": "Muka yang dilewati karena mungkin juga dibuat fitur lain: {count}",
+    "appearance.features_wait": "Mencari muka yang akan menunjukkan tampilan…",
+    "appearance.no_override": "Tidak ada yang dihapus: tidak ada tampilan sendiri di sini.",
     "appearance.pick_features": "Klik fitur di Riwayat atau Penjelajah, atau klik muka untuk memilih fitur yang membuatnya. Muka tidak memilih apa pun jika mungkin dibuat oleh beberapa fitur."
   },
   "it": {
@@ -186,6 +226,8 @@
     "appearance.features_faces": "Facce che mostreranno l'aspetto: {count}",
     "appearance.features_no_faces": "Nessuna faccia del modello mostrerà l'aspetto.",
     "appearance.features_unsure": "Facce escluse perché potrebbe averle create anche un'altra lavorazione: {count}",
+    "appearance.features_wait": "Ricerca delle facce che mostreranno l'aspetto…",
+    "appearance.no_override": "Non è stato rimosso nulla: qui non c'è un aspetto proprio.",
     "appearance.pick_features": "Fai clic su una lavorazione nella cronologia o nella struttura, o su una faccia per scegliere la lavorazione che l'ha creata. Una faccia non sceglie nulla se potrebbero averla creata più lavorazioni."
   },
   "ja": {
@@ -195,6 +237,8 @@
     "appearance.features_faces": "外観が表示される面: {count}",
     "appearance.features_no_faces": "外観が表示される面はモデルにありません。",
     "appearance.features_unsure": "別のフィーチャーが作成した可能性もあるため除外した面: {count}",
+    "appearance.features_wait": "外観が表示される面を調べています…",
+    "appearance.no_override": "何も削除されませんでした。ここには独自の外観がありません。",
     "appearance.pick_features": "履歴またはブラウザでフィーチャーをクリックするか、面をクリックしてその面を作成したフィーチャーを選択します。複数のフィーチャーが作成した可能性がある面では何も選択されません。"
   },
   "ka": {
@@ -204,6 +248,8 @@
     "appearance.features_faces": "წახნაგები, რომლებიც იერსახეს აჩვენებენ: {count}",
     "appearance.features_no_faces": "მოდელის არც ერთი წახნაგი არ აჩვენებს იერსახეს.",
     "appearance.features_unsure": "გამოტოვებული წახნაგები, რადგან შესაძლოა სხვა ოპერაციამაც შექმნა: {count}",
+    "appearance.features_wait": "იძებნება წახნაგები, რომლებიც იერსახეს აჩვენებენ…",
+    "appearance.no_override": "არაფერი წაშლილა: აქ საკუთარი იერსახე არ არის.",
     "appearance.pick_features": "დააწკაპუნეთ ოპერაციაზე ქრონოლოგიაში ან მოდელის ხეში, ან წახნაგზე, რომ აირჩეს მისი შემქმნელი ოპერაცია. წახნაგი არაფერს ირჩევს, თუ შესაძლოა რამდენიმე ოპერაციამ შექმნა."
   },
   "ko": {
@@ -213,6 +259,8 @@
     "appearance.features_faces": "외관이 표시될 면: {count}",
     "appearance.features_no_faces": "모델에서 외관이 표시될 면이 없습니다.",
     "appearance.features_unsure": "다른 피처가 만들었을 수도 있어 제외한 면: {count}",
+    "appearance.features_wait": "외관이 표시될 면을 찾는 중…",
+    "appearance.no_override": "제거된 것이 없습니다. 여기에는 자체 외관이 없습니다.",
     "appearance.pick_features": "기록 또는 브라우저에서 피처를 클릭하거나, 면을 클릭하여 그 면을 만든 피처를 선택하세요. 여러 피처가 만들었을 수 있는 면은 아무것도 선택하지 않습니다."
   },
   "lo": {
@@ -222,6 +270,8 @@
     "appearance.features_faces": "ໜ້າທີ່ຈະສະແດງລັກສະນະ: {count}",
     "appearance.features_no_faces": "ບໍ່ມີໜ້າໃດຂອງແບບຈຳລອງທີ່ຈະສະແດງລັກສະນະ.",
     "appearance.features_unsure": "ໜ້າທີ່ຖືກຂ້າມ ເພາະຄຳສັ່ງອື່ນອາດສ້າງມັນເຊັ່ນກັນ: {count}",
+    "appearance.features_wait": "ກຳລັງຊອກຫາໜ້າທີ່ຈະສະແດງລັກສະນະ…",
+    "appearance.no_override": "ບໍ່ໄດ້ລຶບຫຍັງອອກ: ບໍ່ມີລັກສະນະຂອງຕົນເອງຢູ່ນີ້.",
     "appearance.pick_features": "ຄລິກຄຳສັ່ງສ້າງໃນປະຫວັດ ຫຼື ຕົວທ່ອງ, ຫຼື ຄລິກໜ້າເພື່ອເລືອກຄຳສັ່ງທີ່ສ້າງມັນ. ໜ້າຈະບໍ່ເລືອກຫຍັງ ຖ້າຫຼາຍຄຳສັ່ງອາດສ້າງມັນ."
   },
   "lv": {
@@ -231,6 +281,8 @@
     "appearance.features_faces": "Skaldnes, kas rādīs izskatu: {count}",
     "appearance.features_no_faces": "Neviena modeļa skaldne nerādīs izskatu.",
     "appearance.features_unsure": "Izlaistās skaldnes, jo tās, iespējams, izveidojusi arī cita operācija: {count}",
+    "appearance.features_wait": "Meklē skaldnes, kas rādīs izskatu…",
+    "appearance.no_override": "Nekas netika noņemts: šeit nav sava izskata.",
     "appearance.pick_features": "Noklikšķiniet uz operācijas vēsturē vai struktūras kokā vai uz skaldnes, lai atlasītu operāciju, kas to izveidojusi. Skaldne neatlasa neko, ja to varēja izveidot vairākas operācijas."
   },
   "ms": {
@@ -240,6 +292,8 @@
     "appearance.features_faces": "Muka yang akan menunjukkan penampilan: {count}",
     "appearance.features_no_faces": "Tiada muka model yang akan menunjukkan penampilan.",
     "appearance.features_unsure": "Muka yang ditinggalkan kerana mungkin turut dibuat oleh ciri lain: {count}",
+    "appearance.features_wait": "Mencari muka yang akan menunjukkan penampilan…",
+    "appearance.no_override": "Tiada apa-apa dibuang: tiada penampilan sendiri di sini.",
     "appearance.pick_features": "Klik ciri dalam Sejarah atau Pelayar, atau klik muka untuk memilih ciri yang membuatnya. Muka tidak memilih apa-apa jika mungkin dibuat oleh beberapa ciri."
   },
   "nb": {
@@ -249,6 +303,8 @@
     "appearance.features_faces": "Flater som får utseendet: {count}",
     "appearance.features_no_faces": "Ingen flate på modellen får utseendet.",
     "appearance.features_unsure": "Utelatte flater fordi en annen operasjon også kan ha laget dem: {count}",
+    "appearance.features_wait": "Finner flatene som får utseendet…",
+    "appearance.no_override": "Ingenting ble fjernet: det er ikke noe eget utseende her.",
     "appearance.pick_features": "Klikk på en operasjon i historikken eller modelltreet, eller på en flate for å velge operasjonen som laget den. En flate velger ingenting når flere operasjoner kan ha laget den."
   },
   "nl": {
@@ -258,6 +314,8 @@
     "appearance.features_faces": "Vlakken die het uiterlijk tonen: {count}",
     "appearance.features_no_faces": "Geen enkel vlak van het model toont het uiterlijk.",
     "appearance.features_unsure": "Weggelaten vlakken omdat een andere feature ze ook kan hebben gemaakt: {count}",
+    "appearance.features_wait": "Vlakken zoeken die het uiterlijk tonen…",
+    "appearance.no_override": "Er is niets verwijderd: hier is geen eigen uiterlijk.",
     "appearance.pick_features": "Klik op een feature in de geschiedenis of de browser, of op een vlak om de feature te kiezen die het heeft gemaakt. Een vlak kiest niets als meerdere features het kunnen hebben gemaakt."
   },
   "pl": {
@@ -267,6 +325,8 @@
     "appearance.features_faces": "Ściany, które pokażą wygląd: {count}",
     "appearance.features_no_faces": "Żadna ściana modelu nie pokaże wyglądu.",
     "appearance.features_unsure": "Pominięte ściany, bo mogła je utworzyć także inna operacja: {count}",
+    "appearance.features_wait": "Wyszukiwanie ścian, które pokażą wygląd…",
+    "appearance.no_override": "Niczego nie usunięto: nie ma tu własnego wyglądu.",
     "appearance.pick_features": "Kliknij operację w historii lub przeglądarce albo ścianę, aby wybrać operację, która ją utworzyła. Ściana niczego nie wybiera, jeśli mogło ją utworzyć kilka operacji."
   },
   "pt-BR": {
@@ -276,6 +336,8 @@
     "appearance.features_faces": "Faces que mostrarão a aparência: {count}",
     "appearance.features_no_faces": "Nenhuma face do modelo mostrará a aparência.",
     "appearance.features_unsure": "Faces deixadas de fora porque outro recurso também pode tê-las criado: {count}",
+    "appearance.features_wait": "Procurando as faces que mostrarão a aparência…",
+    "appearance.no_override": "Nada foi removido: não há aparência própria aqui.",
     "appearance.pick_features": "Clique em um recurso no histórico ou no navegador, ou em uma face para escolher o recurso que a criou. Uma face não escolhe nada quando vários recursos podem tê-la criado."
   },
   "pt-PT": {
@@ -285,6 +347,8 @@
     "appearance.features_faces": "Faces que vão mostrar a aparência: {count}",
     "appearance.features_no_faces": "Nenhuma face do modelo vai mostrar a aparência.",
     "appearance.features_unsure": "Faces excluídas porque outra operação também as pode ter criado: {count}",
+    "appearance.features_wait": "A procurar as faces que vão mostrar a aparência…",
+    "appearance.no_override": "Nada foi removido: não há aqui nenhuma aparência própria.",
     "appearance.pick_features": "Clique numa operação no histórico ou no navegador, ou numa face para escolher a operação que a criou. Uma face não escolhe nada quando várias operações a podem ter criado."
   },
   "ro": {
@@ -294,6 +358,8 @@
     "appearance.features_faces": "Fețe care vor arăta aspectul: {count}",
     "appearance.features_no_faces": "Nicio față a modelului nu va arăta aspectul.",
     "appearance.features_unsure": "Fețe omise, deoarece le poate fi creat și altă operație: {count}",
+    "appearance.features_wait": "Se caută fețele care vor arăta aspectul…",
+    "appearance.no_override": "Nu s-a eliminat nimic: aici nu există un aspect propriu.",
     "appearance.pick_features": "Faceți clic pe o operație din istoric sau din navigator, ori pe o față pentru a alege operația care a creat-o. O față nu alege nimic dacă este posibil să o fi creat mai multe operații."
   },
   "ru": {
@@ -303,6 +369,8 @@
     "appearance.features_faces": "Грани, на которых будет показан внешний вид: {count}",
     "appearance.features_no_faces": "Ни одна грань модели не покажет внешний вид.",
     "appearance.features_unsure": "Пропущенные грани, которые могла создать и другая операция: {count}",
+    "appearance.features_wait": "Поиск граней, на которых будет показан внешний вид…",
+    "appearance.no_override": "Ничего не удалено: собственного внешнего вида здесь нет.",
     "appearance.pick_features": "Щёлкните операцию в истории или браузере либо грань, чтобы выбрать создавшую её операцию. Грань ничего не выбирает, если её могли создать несколько операций."
   },
   "sk": {
@@ -312,6 +380,8 @@
     "appearance.features_faces": "Steny, ktoré vzhľad ukážu: {count}",
     "appearance.features_no_faces": "Vzhľad neukáže žiadna stena modelu.",
     "appearance.features_unsure": "Vynechané steny, pretože ich mohol vytvoriť aj iný prvok: {count}",
+    "appearance.features_wait": "Hľadajú sa steny, ktoré vzhľad ukážu…",
+    "appearance.no_override": "Nič sa neodstránilo: nie je tu žiadny vlastný vzhľad.",
     "appearance.pick_features": "Kliknite na prvok v histórii alebo v prehliadači modelu, alebo na stenu, a vyberiete prvok, ktorý ju vytvoril. Stena nevyberie nič, ak ju mohlo vytvoriť viac prvkov."
   },
   "sr": {
@@ -321,6 +391,8 @@
     "appearance.features_faces": "Лица која ће приказати изглед: {count}",
     "appearance.features_no_faces": "Ниједно лице модела неће приказати изглед.",
     "appearance.features_unsure": "Изостављена лица јер их је можда направила и друга операција: {count}",
+    "appearance.features_wait": "Траже се лица која ће приказати изглед…",
+    "appearance.no_override": "Ништа није уклоњено: овде нема сопственог изгледа.",
     "appearance.pick_features": "Кликните на операцију у историји или стаблу модела, или на лице да изаберете операцију која га је направила. Лице не бира ништа ако га је могло направити више операција."
   },
   "sv": {
@@ -330,6 +402,8 @@
     "appearance.features_faces": "Ytor som får utseendet: {count}",
     "appearance.features_no_faces": "Ingen yta på modellen får utseendet.",
     "appearance.features_unsure": "Utelämnade ytor eftersom en annan funktion också kan ha skapat dem: {count}",
+    "appearance.features_wait": "Söker ytorna som får utseendet…",
+    "appearance.no_override": "Inget togs bort: det finns inget eget utseende här.",
     "appearance.pick_features": "Klicka på en funktion i historiken eller modellträdet, eller på en yta för att välja funktionen som skapade den. En yta väljer inget när flera funktioner kan ha skapat den."
   },
   "tr": {
@@ -339,6 +413,8 @@
     "appearance.features_faces": "Görünümü gösterecek yüzler: {count}",
     "appearance.features_no_faces": "Modelin hiçbir yüzü görünümü göstermeyecek.",
     "appearance.features_unsure": "Başka bir özellik de oluşturmuş olabileceği için dışarıda bırakılan yüzler: {count}",
+    "appearance.features_wait": "Görünümü gösterecek yüzler aranıyor…",
+    "appearance.no_override": "Hiçbir şey kaldırılmadı: burada kendine ait bir görünüm yok.",
     "appearance.pick_features": "Geçmişte veya tarayıcıda bir özelliğe ya da bir yüzü oluşturan özelliği seçmek için o yüze tıklayın. Bir yüzü birkaç özellik oluşturmuş olabilirse hiçbir şey seçilmez."
   },
   "uk": {
@@ -348,6 +424,8 @@
     "appearance.features_faces": "Грані, на яких буде показано вигляд: {count}",
     "appearance.features_no_faces": "Жодна грань моделі не покаже вигляд.",
     "appearance.features_unsure": "Пропущені грані, які могла створити й інша операція: {count}",
+    "appearance.features_wait": "Пошук граней, на яких буде показано вигляд…",
+    "appearance.no_override": "Нічого не вилучено: власного вигляду тут немає.",
     "appearance.pick_features": "Клацніть операцію в історії або браузері чи грань, щоб вибрати операцію, яка її створила. Грань нічого не вибирає, якщо її могли створити кілька операцій."
   },
   "vi": {
@@ -357,6 +435,8 @@
     "appearance.features_faces": "Số bề mặt sẽ hiện vẻ ngoài: {count}",
     "appearance.features_no_faces": "Không có bề mặt nào của mô hình sẽ hiện vẻ ngoài.",
     "appearance.features_unsure": "Số bề mặt bị bỏ qua vì có thể một tính năng khác cũng tạo ra chúng: {count}",
+    "appearance.features_wait": "Đang tìm các bề mặt sẽ hiện vẻ ngoài…",
+    "appearance.no_override": "Không có gì bị gỡ: ở đây không có vẻ ngoài riêng.",
     "appearance.pick_features": "Nhấp vào một tính năng trong lịch sử hoặc cây đối tượng, hoặc nhấp vào một bề mặt để chọn tính năng đã tạo ra nó. Bề mặt không chọn gì khi có thể nhiều tính năng đã tạo ra nó."
   },
   "zh": {
@@ -366,6 +446,8 @@
     "appearance.features_faces": "将显示该外观的面：{count}",
     "appearance.features_no_faces": "模型中没有面会显示该外观。",
     "appearance.features_unsure": "因可能也由其他特征创建而略过的面：{count}",
+    "appearance.features_wait": "正在查找将显示该外观的面…",
+    "appearance.no_override": "未移除任何内容：此处没有自身的外观。",
     "appearance.pick_features": "在历史或浏览器中点击特征，或点击面以选择创建该面的特征。如果面可能由多个特征创建，则不会选择任何内容。"
   },
   "zh-TW": {
@@ -375,6 +457,8 @@
     "appearance.features_faces": "將顯示該外觀的面：{count}",
     "appearance.features_no_faces": "模型中沒有面會顯示該外觀。",
     "appearance.features_unsure": "因可能也由其他特徵建立而略過的面：{count}",
+    "appearance.features_wait": "正在尋找將顯示該外觀的面…",
+    "appearance.no_override": "未移除任何內容：此處沒有自身的外觀。",
     "appearance.pick_features": "在歷史或瀏覽器中點擊特徵，或點擊面以選擇建立該面的特徵。若面可能由多個特徵建立，則不會選擇任何項目。"
   }
 }

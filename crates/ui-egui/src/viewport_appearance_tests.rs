@@ -570,6 +570,41 @@ fn a_features_finish_and_its_identification_colour_stay_apart_in_the_view() {
     assert_eq!(app.session.doc.identification, marks, "a finish changes no mark");
 }
 
+/// #45714: the copies two patterns made of one body are drawn from the same triangles, but each
+/// pattern's show its own appearance. The copies of one pattern still share their colours.
+#[test]
+fn copies_of_one_body_show_the_appearance_of_their_own_pattern() {
+    use solidcraft_engine::geom::MeshGeom as _;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"name": "Seed", "body_name": "Seed", "length": 4, "width": 4, "height": 4})).unwrap();
+    let mut pattern = |name: &str, dir: [i32; 3]| {
+        let params = json!({"bodies": ["Seed"], "dir1": dir, "count1": 3, "spacing1": 6, "name": name});
+        app.run("solid.pattern.rectangular", params).unwrap()["feature"].clone()
+    };
+    let (row, column) = (pattern("Row", [1, 0, 0]), pattern("Column", [0, 1, 0]));
+    app.run("appearance.assign", json!({"features": [row], "color": "#2040c0"})).unwrap();
+    app.run("appearance.assign", json!({"features": [column], "color": "#20a040"})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    let scene = build_scene(&app);
+    let world = app.session.world_state().unwrap();
+    // (the colour slot and colour of every copy along X, and along Y)
+    let mut along = [Vec::new(), Vec::new()];
+    for body in &world.bodies {
+        let low = body.mesh().bounds().min;
+        let slot = app.viewport.palette.lock().unwrap().slots(&body.name).unwrap().face(0);
+        let of = match (low.x > 1.0, low.y > 1.0) {
+            (true, false) => &mut along[0],
+            (false, true) => &mut along[1],
+            _ => continue,
+        };
+        of.push((slot, scene.palette.get(slot).unwrap()));
+    }
+    let [x, y] = along;
+    assert_eq!(x.iter().map(|(_, colour)| *colour).collect::<Vec<_>>(), [[32, 64, 192, 255]; 2]);
+    assert_eq!(y.iter().map(|(_, colour)| *colour).collect::<Vec<_>>(), [[32, 160, 64, 255]; 2]);
+    assert!(x[0].0 == x[1].0 && y[0].0 == y[1].0, "copies that look the same share their colours");
+}
+
 #[test]
 fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
     let mut app = SolveApp::new(Session::default(), Services::default());

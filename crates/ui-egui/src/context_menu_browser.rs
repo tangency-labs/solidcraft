@@ -371,8 +371,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.appearance" => {
-            // The dialog opens on what is selected: a component as its first placement. One that is
-            // placed nowhere is handed over by name.
+            // The dialog opens on what is selected, and from a component's menu on the component: on
+            // its first placement, or by its name when it is placed nowhere.
             let component = id_of(p, "component").filter(|id| *id != 0);
             let placed = component
                 .map(|id| (id, app.session.doc.first_path(id)))
@@ -389,21 +389,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("select.set", json!({ "items": items }));
             }
             app.start("appearance.assign");
-            if placed.is_none()
-                && let Some(name) = component.and_then(|id| app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()))
-                && let Some(d) = app.dialog.as_mut()
-                && let crate::dialogs::Kind::Appearance(k) = &mut d.kind
-            {
-                if let Some(id) = id_of(p, "component")
-                    && let Some(look) = app.session.doc.appearances.components.get(&id)
-                {
-                    k.color = look.color;
-                    k.opacity = look.opacity;
-                    k.pbr = look.pbr;
-                    k.emissive = look.emissive;
-                    k.look = Some(look.name.clone());
-                }
-                k.component = Some(name);
+            if let Some(id) = component {
+                crate::dialogs_appearance::open_on_component(app, id, placed);
             }
         }
         "ui.material" => {

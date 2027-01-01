@@ -340,7 +340,8 @@ pub(crate) fn finish_naming() {
 /// the window does not wait for a body's history to be walked (seconds on a large assembly).
 /// Meanwhile the timeline lights the feature that made the body, and the face's own creator at the
 /// first frame after. In the Features selection mode the face under the pointer lights all the
-/// faces of its feature, on any body, so there every visible body is named.
+/// faces of its feature, on any body, so there every visible body is named. While the
+/// Appearance dialog applies to features it tells of every face they made, so there every body is.
 ///
 /// `true` while names are being worked out: the window keeps drawing until they are, so the light
 /// moves without waiting for the pointer to.
@@ -359,15 +360,17 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(body.clone()),
         _ => None,
     });
-    let whole_feature = matches!(app.viewport.hover, Some(crate::viewport::Hit::Face { .. }))
-        && (crate::selection_mode::lights_features(app) || crate::appearance_targets::takes_features(app));
+    let whole_feature = matches!(app.viewport.hover, Some(crate::viewport::Hit::Face { .. })) && crate::selection_mode::lights_features(app);
     let world = if whole_feature { crate::open_meshing::shown_world(app) } else { crate::open_meshing::still_world(app) };
     let missing = |name: &String| world.body(name).is_some_and(|b| names_missing(app, b));
     let mut cold: Vec<String> = [picked, crate::feature_dims::waiting_body(), hovered].into_iter().flatten().filter(missing).collect();
     if whole_feature {
         cold.extend(world.bodies.iter().filter(|b| names_missing(app, b) && app.body_visible(&b.name)).map(|b| b.name.clone()));
     }
-    !cold.is_empty() && name_in_background(world, cold)
+    if !cold.is_empty() {
+        return name_in_background(world, cold);
+    }
+    crate::appearance_targets::unnamed(app).is_some_and(|(model, bodies)| name_in_background(model, bodies))
 }
 
 /// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;

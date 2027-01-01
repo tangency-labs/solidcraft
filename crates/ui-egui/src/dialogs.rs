@@ -2414,6 +2414,11 @@ impl Dialog {
                 })
                 .flatten();
             let sel = as_construction.as_ref().unwrap_or(sel);
+            // A sketch has no faces to show an appearance on, as a click on it says ([`Dialog::pick`]):
+            // assigning to it with the others would be refused for them all.
+            if matches!(d.kind, Kind::Appearance(_)) && matches!(sel, Sel::Feature { id } if !crate::appearance_targets::makes_faces(&s.doc, *id)) {
+                continue;
+            }
             if matches!(d.kind, Kind::Section { .. }) {
                 if d.inputs.first().is_some_and(|i| fits(i.accept, sel)) && sels(&d, 0).len() < 3 {
                     section::pick(s, &mut d, sel.clone());
