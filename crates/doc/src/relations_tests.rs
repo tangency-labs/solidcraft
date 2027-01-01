@@ -148,7 +148,7 @@ fn an_attached_plane_names_its_support_and_what_it_is_snapped_to() {
     let sketch =
         doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::default() }, Some("S1")).unwrap();
     let point = add(&mut doc, json!({"type": "construction_point", "def": {"type": "at", "point": {"type": "point", "p": [5, 5, 10]}}}), "Pt");
-    let support: PlaneRef = serde_json::from_value(json!({"type": "face", "plane": {}, "at": [5, 5, 10], "name": format!("F{base}:top")})).unwrap();
+    let support: PlaneRef = serde_json::from_value(json!({"type": "face", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "at": [5, 5, 10], "name": format!("F{base}:top")})).unwrap();
     let origin = GeoRef::Snap {
         of: Box::new(GeoRef::SketchCurve { sketch, curve: "c1".into() }),
         kind: SnapAt::Centre,
