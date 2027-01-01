@@ -325,6 +325,8 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_control: false,
+            control_tab: None,
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
