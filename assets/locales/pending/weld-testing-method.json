@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.weld.testing.method": "طريقة الاختبار",
+    "ui.weld.testing.share": "النطاق، %",
+    "ui.weld.testing.share.wrong": "نطاق الاختبار أكبر من 0 ولا يزيد على 100 %."
+  },
+  "de": {
+    "ui.weld.testing.method": "Prüfverfahren",
+    "ui.weld.testing.share": "Umfang, %",
+    "ui.weld.testing.share.wrong": "Der Umfang einer Prüfung ist größer als 0 und höchstens 100 %."
+  },
+  "en": {
+    "ui.weld.testing.method": "Test method",
+    "ui.weld.testing.share": "Extent, %",
+    "ui.weld.testing.share.wrong": "The extent of a test is above 0 and at most 100 %."
+  },
+  "he": {
+    "ui.weld.testing.method": "שיטת בדיקה",
+    "ui.weld.testing.share": "היקף, %",
+    "ui.weld.testing.share.wrong": "היקף הבדיקה גדול מ-0 ולכל היותר 100 %."
+  },
+  "ja": {
+    "ui.weld.testing.method": "試験方法",
+    "ui.weld.testing.share": "範囲（%）",
+    "ui.weld.testing.share.wrong": "試験の範囲は 0 より大きく 100 % 以下です。"
+  },
+  "ko": {
+    "ui.weld.testing.method": "시험 방법",
+    "ui.weld.testing.share": "범위, %",
+    "ui.weld.testing.share.wrong": "시험 범위는 0보다 크고 100 % 이하여야 합니다."
+  },
+  "vi": {
+    "ui.weld.testing.method": "Phương pháp kiểm tra",
+    "ui.weld.testing.share": "Phạm vi, %",
+    "ui.weld.testing.share.wrong": "Phạm vi kiểm tra phải lớn hơn 0 và không quá 100 %."
+  },
+  "zh": {
+    "ui.weld.testing.method": "检测方法",
+    "ui.weld.testing.share": "范围（%）",
+    "ui.weld.testing.share.wrong": "检测范围必须大于 0 且不超过 100 %。"
+  }
+}

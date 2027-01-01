@@ -25,8 +25,8 @@ use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use cad_values::Vec3;
 use serde_json::Value;
@@ -248,6 +248,8 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// Each body an Align moves, with its move in the world (`dialogs_align::shown_moves`).
+    pub align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     /// The box of each body the ground shadow lies under in place of the `replaced` ones
     /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
     /// (a tool shown alone), and the design's bodies keep their shadows.
@@ -268,6 +270,24 @@ pub struct Evaluation {
     pub revision: u64,
     pub model: solidcraft_engine::Evaluated,
     trim_pieces: Vec<TrimPiece>,
+    /// The whole computation of `cmds`, checked, for OK to take over ([`PreviewState::ready_for`]).
+    ready: Ready,
+}
+
+/// A computation OK takes over, once.
+#[derive(Clone, Default)]
+struct Ready(Arc<Mutex<Option<solidcraft_engine::ComputedCommands>>>);
+
+impl std::fmt::Debug for Ready {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ready")
+    }
+}
+
+/// Whether the preview of `cmds` runs what OK runs, checks and all, so that OK has nothing left to compute: a weld-on part with its joints and
+/// its weld costs far more than the check of its small solid.
+fn ready_for_ok(cmds: &[(String, Value)]) -> bool {
+    !cmds.is_empty() && cmds.iter().all(|(id, _)| matches!(id.as_str(), "weld.part.place" | "weld.part.edit"))
 }
 
 /// An exact trim choice, with display meshes for each placed copy of the piece.
@@ -386,6 +406,8 @@ struct AlignEase {
     start: f64,
     from: solidcraft_engine::doc::Mat,
     to: solidcraft_engine::doc::Mat,
+    /// The Match frames picks `built` was computed for: the shown ones from its first step on.
+    picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     built: Built,
 }
 
@@ -396,9 +418,12 @@ const ALIGN_EASE_MS: f64 = 200.0;
 pub struct PreviewState {
     #[cfg(target_arch = "wasm32")]
     browser_gear: browser_gear::State,
-    /// Align's eased move in progress, and the move its bodies are shown at now.
+    /// Align or Joint's eased move in progress, and the move its bodies are shown at now.
+    ease_placement: bool,
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
+    /// The move of each body the shown Align moves, for one that is not eased.
+    align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
     frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
@@ -586,6 +611,13 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    /// The computation the shown preview made for exactly `cmds`, where the design is still as it was then. It is taken out: a second OK
+    /// computes anew.
+    pub(crate) fn ready_for(&self, cmds: &[(String, Value)], session: &Session) -> Option<solidcraft_engine::ComputedCommands> {
+        let evaluation = self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == session.revision)?;
+        evaluation.ready.0.lock().ok()?.take().filter(|ready| ready.is_current(session))
+    }
+
     pub(crate) fn trim_pieces_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&[TrimPiece]> {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
     }
@@ -754,6 +786,7 @@ impl PreviewState {
         self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
+        self.align_moves.clear();
         self.retain_joint_pose = false;
         self.frame_picks = None;
         self.shown_frame_picks = None;
@@ -862,7 +895,28 @@ impl PreviewState {
         Some(JointPose { source, generation: self.generation, joints })
     }
 
+    /// The move in the world the preview draws an Align's `body` at now, part of the way while it
+    /// eases. `None` while no preview shows, or where the move is not known.
+    pub(crate) fn align_body_at(&self, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+        let known = || self.align_moves.iter().find(|(name, _)| name == body).map(|(_, m)| *m);
+        self.align_pose.or_else(known).filter(|_| self.active && !self.rolled_back)
+    }
+
+    /// [`PreviewState::align_body_at`] of all the bodies an Align moves, when they move as one.
+    pub(crate) fn align_all_at(&self) -> Option<solidcraft_engine::doc::Mat> {
+        let mut at = self.effective_replaced().iter().map(|body| self.align_body_at(body));
+        let first = at.next()??;
+        at.all(|m| m.is_some_and(|m| crate::dialogs_align::near_pose(&m, &first))).then_some(first)
+    }
+
+    /// The Match frames picks the shown Align was computed for.
+    pub(crate) fn shown_align_picks(&self) -> Option<&crate::dialogs_align::frames::Picks> {
+        self.shown_frame_picks.as_deref()
+    }
+
     fn apply(&mut self, key: u64, job: Job) {
+        // The picks of the result on screen.
+        let before = self.shown_frame_picks.clone();
         self.note_fit(self.stream_now, &job);
         // An Align result is accepted only for its own command key. Its
         // animation can still paint after the user picks a different frame.
@@ -870,8 +924,9 @@ impl PreviewState {
         if job.is_ok() {
             self.shown_frame_picks = self.frame_picks.clone();
         }
-        // An Align's result is eased to from where its bodies are shown (`step_align`).
-        if let Ok(b) = &job
+        // An enabled placement preview eases from where its bodies are shown (`step_align`).
+        if self.ease_placement
+            && let Ok(b) = &job
             && b.error.is_none()
             && let Some(to) = b.align_motion
             && let Ok(built) = job
@@ -880,13 +935,27 @@ impl PreviewState {
             let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
             let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
             self.shown_key = Some(key);
-            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            // This frame still shows the result before it: the new picks go with the ease.
+            let picks = std::mem::replace(&mut self.shown_frame_picks, before);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, picks, built });
             return;
         }
-        // Anything else ends an eased move, and the part is shown where it stands again.
+        // Anything else ends an eased move, and the part is shown where it stands again, unless
+        // it stays up where it is for a refused change.
         self.align_ease = None;
-        self.align_pose = None;
+        if job.is_ok() || !self.keep_pose() {
+            self.align_pose = None;
+        }
         self.show(key, job);
+    }
+
+    /// Schedule another frame for either an active placement animation or a pending worker.
+    fn request_frame(&self, ctx: &egui::Context) {
+        if self.align_ease.is_some() {
+            ctx.request_repaint();
+        } else if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
@@ -908,6 +977,7 @@ impl PreviewState {
             Ok(b) => {
                 self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
+                self.align_moves = b.align_moves;
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
@@ -1242,6 +1312,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
+            // A component moved until contact: a drag shows each stop found while the next is
+            // looked for, and a distance typed over stops the search for the one before.
+            "occurrence.move" => &["translate"],
             // Each size change can show its result while the next computes. A side
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
@@ -1268,6 +1341,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sweep" => &["twist", "scale"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
+            // The sheet metal sizes dragged (#37089), a flange's own also for each edge, segment,
+            // further bend and corner ([`FLANGE_LISTS`]). The edges or bend line picked, the choices
+            // (Bend Position, Height From, the relief shapes), the side and the rule are the setup.
+            "sheet.flange" => FLANGE_SIZES,
+            "sheet.hem" => &["length", "gap"],
+            "sheet.jog" => &["offset", "angle", "radius"],
+            "sheet.fold" => &["angle", "radius"],
+            "sheet.path_flange" => &["radius"],
+            "sheet.corner_join" => &["overlap", "gap"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1301,8 +1383,60 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                 *value = Value::Null;
             }
         }
+        if command == "sheet.flange" {
+            for list in FLANGE_LISTS {
+                if let Some(rows) = params.get_mut(list) {
+                    blank_sizes(rows, fields);
+                }
+            }
+        }
     }
     Some(job_key(&setup, revision, colors))
+}
+
+/// The sizes of a flange that stream ([`stream_key`]), under the names they have on the flange
+/// itself and in the rows of its [`FLANGE_LISTS`].
+const FLANGE_SIZES: &[&str] = &[
+    "distance",
+    "height",
+    "angle",
+    "radius",
+    "offset",
+    "start_setback",
+    "end_setback",
+    "start_extension",
+    "end_extension",
+    "corner_relief",
+    // A segment's ends along its edge, and its relief's size.
+    "from",
+    "to",
+    "width",
+    "depth",
+    // A corner's.
+    "overlap",
+    "gap",
+];
+
+/// A flange's lists whose rows have sizes of their own: its edges (with their segments), its
+/// further bends and its corners.
+const FLANGE_LISTS: [&str; 3] = ["edges", "then", "corners"];
+
+/// Blanks the values named in `sizes` in `value` and everything it holds. The names stay: a row
+/// that gains or loses a size of its own is another setup.
+fn blank_sizes(value: &mut Value, sizes: &[&str]) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(|row| blank_sizes(row, sizes)),
+        Value::Object(row) => {
+            for (name, value) in row.iter_mut() {
+                if sizes.contains(&name.as_str()) {
+                    *value = Value::Null;
+                } else {
+                    blank_sizes(value, sizes);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The colours the open dialog's preview is drawn in.
@@ -1358,6 +1492,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::Align { .. })
+            || matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))
+                if f.animate_placement && f.editing.is_none() && !f.as_built)
+    });
     step_align(app, ctx);
     #[cfg(target_arch = "wasm32")]
     if browser_gear::update(app, ctx) {
@@ -1534,6 +1673,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(job) = job {
             app.preview.apply(key, job);
             app.preview.busy = false;
+            app.preview.request_frame(ctx);
             return;
         }
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
@@ -1569,9 +1709,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         let view = app.preview.plugin_view.take();
         crate::plugin_menu::preview_drawn(app, *id, view);
     }
-    if app.preview.busy {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    }
+    // The web's synchronous spawn may have begun easing without a pending worker.
+    app.preview.request_frame(ctx);
     crate::dialogs_frame::settle_pick(app);
 }
 
@@ -1580,12 +1719,13 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
 /// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
 /// kept.
 fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
-    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+    if !app.preview.ease_placement {
         app.preview.align_ease = None;
         app.preview.align_pose = None;
         return;
     }
     let Some(ease) = app.preview.align_ease.take() else { return };
+    app.preview.shown_frame_picks = ease.picks.clone();
     let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
     let bodies = ease.built.replaced.clone();
     let centre = {
@@ -1732,7 +1872,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     let (progress, revision, certify) = (work.progress.clone(), work.revision, work.certify);
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
-    let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("preview").spawn(move || {
         let outcome = scratch
             .stop_token()
             .within(|| solidcraft_engine::doc::progress::watch(work.progress.clone(), || compute_candidate(&scratch, &cmds, colors, tool, &work)));
@@ -1754,6 +1894,11 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let (revision, certify) = (work.revision, work.certify);
     let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
+    finish_synchronous_preview(pv, key, outcome, certify);
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerResult, certify: bool) {
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -1940,9 +2085,13 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let all_copies = crate::dialogs::pattern_edit_all_copies(cmds);
     let (p, mut evaluated) = match match &all_copies {
         Some(all) => s.preview_world(all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
+        None if ready_for_ok(cmds) => s.preview_world_ready(cmds).map(|(p, model, ready)| {
+            let ready = Ready(Arc::new(Mutex::new(Some(ready))));
+            (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready }))
+        }),
         None => s
             .preview_world_evaluated(cmds)
-            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
+            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready: Ready::default() }))),
     } {
         Ok(pair) => pair,
         // A refusal that names its faces keeps them, for the dialog to list: the model is shown
@@ -1976,7 +2125,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // A Join's result keeps its target's own colour: only the material it adds is tinted
     // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
     let _ = lit;
-    let looks = HashMap::new();
+    let looks = if ready_for_ok(cmds) { weld_part_looks(&p, cmds) } else { HashMap::new() };
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -2031,6 +2180,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     b.centrelines = crate::dialogs_frame::centrelines(&p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
+    b.align_moves = crate::dialogs_align::shown_moves(s, &p, cmds, &b.replaced);
     if let Some((command, params)) = cmds.first() {
         let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
@@ -2107,7 +2257,15 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
+const REPORTS: &[&str] = &[
+    "solid.tab_slot",
+    "frame.end_plate.inspect",
+    "solid.living_hinge",
+    "surface.tspline.fill",
+    "surface.tspline.replace",
+    "weld.part.place",
+    "weld.part.edit",
+];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
@@ -2233,7 +2391,8 @@ pub(crate) fn finish_placed_mirror(s: &Session, cmds: &[(String, Value)], previe
     let mirror = mirror_preview(s, p);
     built.mirror_meets = mirror.meets;
     if mirror.crossing_join {
-        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model: preview.into_evaluated(), trim_pieces: Vec::new() });
+        let model = preview.into_evaluated();
+        built.evaluated = Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready: Ready::default() });
     }
 }
 
@@ -2362,6 +2521,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: None,
         centrelines: Vec::new(),
         routes: None,
@@ -2649,6 +2809,12 @@ pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Bui
     build_as(&p.before, &p.after, c, None, &new_body_looks(p))
 }
 
+/// [`build`], with the body `lit` in the selected colour: the part of a moved component that
+/// limits the move, beside the body that stops it, which the view lights where it stands.
+pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit: &str) -> Built {
+    build_as(before, after, c, None, &HashMap::from([(lit.to_string(), c.selected)]))
+}
+
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
 /// intersect splits off its target), never tinted, and nothing drawn through the bodies. A join
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
@@ -2672,6 +2838,20 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
             Some((b.name.clone(), [r, g, blue, crate::viewport::glass_alpha(look.opacity, 1.0)]))
         })
         .collect()
+}
+
+/// The colours a weld-on part's preview is drawn in, those of its metal: of a new part, and of one that is changed, also where only its
+/// metal is.
+fn weld_part_looks(p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> HashMap<String, [u8; 4]> {
+    let mut looks = new_body_looks(p);
+    let edited: Vec<u64> = cmds.iter().filter_map(|(_, p)| p.get("component")?.as_u64()).collect();
+    for b in p.after.bodies.iter().filter(|b| edited.contains(&p.doc.model_body_component(b))) {
+        if let Some(look) = p.doc.model_display_look(b) {
+            let [r, g, blue] = look.color;
+            looks.insert(b.name.clone(), [r, g, blue, crate::viewport::glass_alpha(look.opacity, 1.0)]);
+        }
+    }
+    looks
 }
 
 /// What of a body [`build_scene`] draws: its faces, its edges, and its edges behind the model.
@@ -2768,7 +2948,9 @@ fn build_scene(
         // The same solid where it stood has the same mesh, which is not made to see that: this
         // asks about every body of the design, and a placed copy's is its part's every triangle
         // moved.
-        if place == Some(IDENTITY) {
+        // (one with a look of its own here is drawn in it, though its shape is the same)
+        let looked = looks.contains_key(&a.name);
+        if place == Some(IDENTITY) && !looked {
             continue;
         }
         let moved = place.is_some();
@@ -2777,7 +2959,7 @@ fn build_scene(
             Err(e) => return failed_mesh(a, &e),
         };
         let old = old_body.map(|b| b.mesh());
-        if old.as_ref().is_some_and(|bm| same(bm, &am)) {
+        if !looked && old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
         }
         // Material removed from a body (a hole, a pocket, a round on an outside edge): its new
@@ -3008,6 +3190,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        align_moves: Vec::new(),
         casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
@@ -3136,12 +3319,14 @@ pub(crate) fn sketch_changes(
             if unchanged { None } else { Some(index) }
         })
         .collect::<Vec<_>>();
+    // A lead-in round's helper points are not shown in the sketch either.
+    let helpers = sketch.sketch.lead_in_own_points();
     let points = sketch
         .sketch
         .points
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
+        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) || helpers.contains(&i) { None } else { Some(i) })
         .collect::<Vec<_>>();
     // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
     // Curve added or changed, #22414): a link that stays as it was follows the model, which a
@@ -3503,6 +3688,34 @@ mod tests {
 
     /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
     /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    /// Three studs from x = -20, each 30 on, stand at -20, 10 and 40: the plate ends at 40, so the third is left out and told.
+    #[test]
+    fn a_weld_on_part_preview_tells_what_is_left_out_w913() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let params = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[-20, 0, 0]], "layout": {"row": {"count": 3, "pitch": 30, "along": [1, 0, 0]}}});
+        let built = compute(&s, &[("weld.part.place".to_string(), params)], colors()).unwrap();
+        let left: Vec<u64> = built.report.iter().filter_map(|r| r["left_out"].as_array()).flatten().filter_map(|l| l["place"].as_u64()).collect();
+        assert_eq!(left, [3], "{:?}", built.report);
+    }
+
+    /// A weld-on part is shown in the colour of the metal picked, before OK: a new one, and one that stands already and has only its metal
+    /// changed.
+    #[test]
+    fn a_weld_on_part_preview_has_the_colour_of_its_metal() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let shows = |s: &Session, id: &str, p: Value, metal: &str| {
+            let [r, g, b] = s.doc.material_look(metal).unwrap().color;
+            let built = compute(s, &[(id.to_string(), p)], colors()).unwrap();
+            count(&built.scene, &built.scene.tris, crate::gpu::TRI_SIZE, [r, g, b, 255]) > 0
+        };
+        let stud = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[0, 0, 0]], "material": "Brass"});
+        assert!(shows(&s, "weld.part.place", stud.clone(), "Brass"));
+        let id = s.execute("weld.part.place", &stud).unwrap()["component"].clone();
+        assert!(shows(&s, "weld.part.edit", json!({"component": id, "material": "Aluminum"}), "Aluminum"));
+    }
+
     #[test]
     fn a_living_hinge_preview_keeps_its_report() {
         let mut s = Session::default();
@@ -3578,6 +3791,30 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_placement_preview_requests_first_animation_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        let mut pv = PreviewState { ease_placement: true, ..Default::default() };
+        let mut result = pose();
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[3][0] = 10.0;
+        result.align_motion = Some(motion);
+        // The web's synchronous spawn applies its result without starting a worker.
+        finish_synchronous_preview(&mut pv, 1, WorkerResult::settled(Ok(result)), false);
+        assert!(pv.align_ease.is_some());
+        assert!(!pv.busy && pv.running.is_none());
+        // This is the same final scheduler reached after synchronous spawn in update().
+        pv.request_frame(&ctx);
+        assert!(ctx.has_requested_repaint());
+    }
+
+    #[test]
     fn align_frame_match_does_not_relabel_an_old_animation_when_picks_change() {
         use crate::dialogs_align::frames::preview_picks;
         let mut h = crate::scenario::Harness::new();
@@ -3589,6 +3826,12 @@ mod tests {
         let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
         pv.apply(1, Ok(pose()));
         assert!(pv.keep_pose());
+        // A refused change leaves the part up where it is shown, and what is lit on it there.
+        let shown = solidcraft_engine::doc::rigid(cad_values::Vec3::X, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        pv.align_pose = Some(shown);
+        pv.apply(1, Err("invalid alignment".into()));
+        assert!(pv.active && pv.align_body_at("Lid") == Some(shown));
+        pv.error = None;
         h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
         pv.frame_picks = preview_picks(&h.app);
         pv.show(1, Ok(pose()));
@@ -3780,6 +4023,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: None,
             centrelines: Vec::new(),
             routes: None,
@@ -5444,15 +5688,18 @@ mod tests {
     }
 
     /// #29568 with a refusal that names its faces: with "Certify geometry" off, a Draft the fast
-    /// preview refuses (a post's four walls at 20°, the -X wall's edge closing) is shown with its
+    /// preview refuses (a post's four walls at 20°, one wall's edge closing) is shown with its
     /// list and marked unretried, so the preview waits and retries certified; the certified pass
-    /// refuses it again, settled, with the same list.
+    /// refuses it again, settled, with the same list. No kernel can build it: the walls meet
+    /// 5 / tan 20° = 13.737 above the base, and the boss on the post's top at 50 would hang in the air.
     #[test]
     fn a_fast_preview_refusal_with_faces_is_retried_certified_and_keeps_its_list() {
         solidcraft_kernel::rigor::following_designs(|| {
             let mut s = Session::default();
             assert!(!s.doc.certify_geometry);
             s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+            let boss = json!({"radius": 2, "height": 5, "base": [5, 5, 50], "axis": [0, 0, 1], "operation": "join", "targets": ["Post"]});
+            s.execute("solid.cylinder", &boss).unwrap();
             let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
             let cmds = vec![("solid.draft".to_string(), draft)];
             let fast = compute_outcome(&s, &cmds, colors());

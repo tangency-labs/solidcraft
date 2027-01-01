@@ -1,1 +1,0 @@
-blend: a fillet or chamfer that stops where its straight edge bends by 2 to 10 degrees is cut square to the edge again, as before (#43530)
