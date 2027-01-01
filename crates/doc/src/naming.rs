@@ -2442,6 +2442,11 @@ pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
 /// A face no point picks (a solid's face that lies on another's with all of its area) has a place on it
 /// all the same. A mesh body's one face has a point on its largest triangle.
 pub fn face_spots_of(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
+    b.kept_face_spots(faces, |faces| find_face_spots(b, faces))
+}
+
+/// [`face_spots_of`], worked out.
+fn find_face_spots(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
     let surfaces: Vec<_> = faces.iter().map(|&face| solidcraft_kernel::face_surface(&b.body, face)).collect();
     let points: HashMap<usize, Vec3> =
         if b.body.is_mesh() { points_inside(b, faces).into_iter().collect() } else { picking_points(b, faces, &surfaces) };

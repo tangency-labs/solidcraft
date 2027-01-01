@@ -48,6 +48,8 @@ pub(crate) struct Counts {
     pub faces_at: usize,
     /// Measurements [`ModelBody::edge_measures`] made of a body's edges (`model.edges`).
     pub edge_measures: usize,
+    /// Faces [`ModelBody::kept_face_spots`] looked for a point of.
+    pub face_spots: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
     /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
@@ -151,6 +153,7 @@ thread_local! {
             joint_faces: 0,
             faces_at: 0,
             edge_measures: 0,
+            face_spots: 0,
             smooth_edges: 0,
             edge_lookups: 0,
             measures: 0,
@@ -389,6 +392,7 @@ pub(crate) fn add(delta: Counts) {
         joint_faces,
         faces_at,
         edge_measures,
+        face_spots,
         smooth_edges,
         edge_lookups,
         measures,
@@ -452,6 +456,7 @@ pub(crate) fn add(delta: Counts) {
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
         c.edge_measures += edge_measures;
+        c.face_spots += face_spots;
         c.smooth_edges += smooth_edges;
         c.edge_lookups += edge_lookups;
         c.measures += measures;
@@ -939,6 +944,34 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// `model.faces` looks for a point of each face once per geometry (#45508): a second call and a snapshot
+/// share it, one face asked for alone too, and a replaced body is asked anew.
+#[test]
+fn face_points_are_looked_for_once_per_body() {
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
+    let snapshot = state.clone();
+    let listed = |b: &ModelBody| -> Vec<Vec3> { crate::naming::face_spots(b).into_iter().map(|spot| spot.unwrap().point).collect() };
+    let mut first = Vec::new();
+    let work = counted(|| {
+        first = listed(&state.bodies[0]);
+        for (face, point) in first.iter().enumerate() {
+            assert_eq!(crate::naming::face_spot(&snapshot.bodies[0], face).unwrap().point, *point);
+        }
+        assert_eq!(listed(&snapshot.bodies[0]), first);
+    });
+    assert_eq!(work.face_spots, 3, "the wall and the two ends, once each: {work:?}");
+
+    // Body is public: the old points must never stand in for those of a replacement.
+    state.bodies[0].body = kernel::cylinder(Vec3::new(50.0, 0.0, 0.0), Vec3::Z, 2.0, 10.0).unwrap();
+    let work = counted(|| {
+        for point in listed(&state.bodies[0]) {
+            assert!(point.x > 40.0, "{point} is on the body before");
+        }
+    });
+    assert_eq!(work.face_spots, 3, "{work:?}");
 }
 
 /// `model.edges` measures a body's edges once per geometry and tolerance (#29328): every call
