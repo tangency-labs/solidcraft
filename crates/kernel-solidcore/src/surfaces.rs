@@ -11313,7 +11313,7 @@ mod tests {
         let arc = Seg2::Arc { center: Vec2::new(0.0, -36.0), radius: 40.0, start, sweep };
         let [p0, p1, p2, p3] = [(20.0, 0.0), (7.0, 8.0), (-7.0, 8.0), (-20.0, 0.0)].map(|(x, y)| Vec2::new(x, y));
         for (what, curve) in [("an arc", arc), ("a cubic", Seg2::Cubic { p0, p1, p2, p3 })] {
-            let wall = extrude_sheet(&z(2.0), &[vec![curve.clone()]], 0.0, 20.0).unwrap();
+            let wall = extrude_sheet(&z(2.0), &[vec![curve]], 0.0, 20.0).unwrap();
             for (t0, t1) in [(0.0, 1.0), (0.375, 0.625), (0.0, 0.25), (0.75, 1.0)] {
                 let side = curve.part(t0, t1);
                 let (a, b) = (side.start(), side.end());
