@@ -1071,13 +1071,13 @@ struct Followed {
 
 /// The least volume (mm³) that counts as two bodies sharing volume, for bodies of the sizes of
 /// `a` and `b`: below it a face the slide runs along is contact, not overlap.
-fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
+pub(super) fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
     1e-9 * a.size().max(b.size()).max(1.0).det_powi(3)
 }
 
 /// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
 /// be told, with why.
-fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+pub(super) fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
     parts_share_volume(std::slice::from_ref(a), b)
 }
 
@@ -1096,7 +1096,7 @@ fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::
 }
 
 /// The volume (mm³) `a` and `b` share; one the kernel could not check counts only above `floor`.
-fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
+pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
     match super::interference::measure_overlap(
         a,
         b,

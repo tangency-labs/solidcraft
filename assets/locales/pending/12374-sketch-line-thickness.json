@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.sketch_line_thickness": "Sketch line thickness",
+    "prefs.sketch_line_thickness_note": "How thick the curves of a sketch are drawn. 100% is the usual thickness; raise it when sketch lines are hard to see on your screen."
+  },
+  "ar": {
+    "prefs.sketch_line_thickness": "سُمك خطوط الرسم",
+    "prefs.sketch_line_thickness_note": "سُمك رسم منحنيات الرسم. 100% هو السُمك المعتاد؛ زِده إذا كانت خطوط الرسم صعبة الرؤية على شاشتك."
+  },
+  "de": {
+    "prefs.sketch_line_thickness": "Linienstärke der Skizze",
+    "prefs.sketch_line_thickness_note": "Legt fest, wie dick die Kurven einer Skizze gezeichnet werden. 100 % entspricht der üblichen Stärke. Erhöhen Sie den Wert, wenn Skizzenlinien auf Ihrem Bildschirm schwer zu erkennen sind."
+  },
+  "he": {
+    "prefs.sketch_line_thickness": "עובי קווי השרטוט",
+    "prefs.sketch_line_thickness_note": "העובי שבו מצוירות עקומות השרטוט. 100% הוא העובי הרגיל; הגדילו אותו כשקשה לראות את קווי השרטוט במסך שלכם."
+  },
+  "ja": {
+    "prefs.sketch_line_thickness": "スケッチ線の太さ",
+    "prefs.sketch_line_thickness_note": "スケッチの曲線を描く太さ。100% が通常の太さです。画面でスケッチの線が見にくいときは大きくしてください。"
+  },
+  "ko": {
+    "prefs.sketch_line_thickness": "스케치 선 두께",
+    "prefs.sketch_line_thickness_note": "스케치의 곡선을 그리는 두께입니다. 100%가 기본 두께이며, 화면에서 스케치 선이 잘 보이지 않으면 값을 높이세요."
+  },
+  "vi": {
+    "prefs.sketch_line_thickness": "Độ dày đường phác",
+    "prefs.sketch_line_thickness_note": "Độ dày khi vẽ các đường cong của bản phác. 100% là độ dày thông thường; hãy tăng lên khi khó nhìn thấy đường phác trên màn hình của bạn."
+  },
+  "zh": {
+    "prefs.sketch_line_thickness": "草图线条粗细",
+    "prefs.sketch_line_thickness_note": "草图曲线的绘制粗细。100% 为常规粗细；如果在您的屏幕上难以看清草图线条，请调大该值。"
+  }
+}

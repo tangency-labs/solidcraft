@@ -145,7 +145,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context) {
     let tolerance = f64::from_bits(key.tolerance);
     let (tx, done) = std::sync::mpsc::channel();
     let wake = ctx.clone();
-    match std::thread::Builder::new().name("form-source-curves".into()).spawn(move || {
+    match solidcraft_engine::kernel::kernel_thread("form-source-curves").spawn(move || {
         let _ = tx.send(compute(&session, tolerance));
         wake.request_repaint();
     }) {
