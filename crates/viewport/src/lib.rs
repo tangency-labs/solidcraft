@@ -31,7 +31,11 @@ pub mod vec;
 mod view_spec;
 
 pub use analysis::AnalysisMode;
+pub use analysis::DEVIATION_STEPS;
+pub use analysis::NOT_MEASURED;
+pub use analysis::NOT_SAMPLED;
 pub use analysis::SceneAnalysis;
+pub use analysis::deviation_place;
 pub use camera::Camera;
 pub use camera::CameraAnim;
 pub use camera::Captured;

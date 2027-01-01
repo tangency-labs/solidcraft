@@ -628,9 +628,10 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.timers.clone_from(&computed.plugin_state.timers);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
+    let scan = computed.scan_ask().cloned();
     if changed_by(live, &computed) {
         live.accept_computed(computed)?;
-        adopt_analysis(live, analysis, limits);
+        adopt_analysis(live, analysis, limits, scan);
         return Ok(());
     }
     if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
@@ -638,7 +639,7 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
-    adopt_analysis(live, analysis, limits);
+    adopt_analysis(live, analysis, limits, scan);
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
@@ -650,12 +651,20 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
 /// A surface analysis the run turned on stays on, as after the same command called directly: the
 /// activation counts even when the settings match the live ones, which decides what a later
 /// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
-fn adopt_analysis(live: &mut Session, analysis: Option<crate::SurfaceAnalysis>, limits: [Option<String>; 3]) {
+fn adopt_analysis(
+    live: &mut Session,
+    analysis: Option<crate::SurfaceAnalysis>,
+    limits: [Option<String>; 3],
+    scan: Option<crate::cmd::scan_deviation::ScanAsk>,
+) {
     let Some(analysis) = analysis else { return };
     live.analysis = Some(analysis);
     if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
         // The limits' expressions go with their values, so they follow the parameters.
         live.thickness_limits = limits;
+    }
+    if scan.is_some() {
+        live.scan_map.show(scan);
     }
     live.analyses_off(Some(analysis.command()));
     live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));

@@ -1739,6 +1739,12 @@ fn view_keys(
     if thickness.is_some() {
         app.session.thickness_generation().hash(&mut h);
     }
+    // A Scan Deviation draws the scan from the triangles it measured, with a value at each corner,
+    // and the body it measured to see-through ([`crate::scan_deviation`]).
+    if let Some(asked) = app.session.scan_deviation_asked() {
+        (&asked.mesh, &asked.body, app.session.scan_deviation_generation()).hash(&mut h);
+        app.session.scan_deviation_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+    }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -2806,10 +2812,10 @@ fn shown_mesh(
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
 ) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
-    // A body a Thickness analysis colours is drawn from the mesh it measured ([`thickness_of`]):
+    // A body an analysis colours by values is drawn from the mesh it measured ([`values_of`]):
     // its face fills and outlines follow the same triangles.
-    if let Some(map) = thickness_of(app, b) {
-        return map.mesh.clone();
+    if let Some((mesh, _)) = values_of(app, b) {
+        return mesh;
     }
     // A bead, with its process's texture or drawn as one skin, is drawn from its triangles too,
     // not from a plan.
@@ -2838,9 +2844,9 @@ fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::syn
     if crate::render_workspace::active(app) {
         return b.mesh();
     }
-    // A body a Thickness analysis colours: the mesh it measured, which the model draws.
-    if let Some(map) = thickness_of(app, b) {
-        return map.mesh.clone();
+    // A body an analysis colours by values: the mesh it measured, which the model draws.
+    if let Some((mesh, _)) = values_of(app, b) {
+        return mesh;
     }
     let mesh = match (refined(app, b), crate::prefs::drawn_quality(app)) {
         (Some((_, mesh)), _) => mesh,
@@ -2899,6 +2905,18 @@ fn thickness_of(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Option
     // Measured beside the window ([`crate::thickness_job`]): only what is done is shown.
     // A body stopped before any point of it was measured draws as it is (from its plan).
     app.session.thickness_map(b).filter(|m| m.skipped.is_none() && m.values.iter().any(|v| v.is_finite()))
+}
+
+/// The mesh body `b` is drawn from while an analysis colours it by values, and the value at each of
+/// its positions: a Thickness analysis's ([`thickness_of`]), or the scan's of a Scan Deviation.
+fn values_of(
+    app: &SolveApp,
+    b: &solidcraft_engine::doc::ModelBody,
+) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<f32>>)> {
+    if let Some(map) = thickness_of(app, b) {
+        return Some((map.mesh.clone(), map.values.clone()));
+    }
+    crate::scan_deviation::map_of(app, &b.name).map(|map| (map.mesh.clone(), map.values.clone()))
 }
 
 /// The move a Move dialog's earlier types made to body `name`, if it is one they moved
@@ -5549,13 +5567,13 @@ fn body_scene(
         let copy_key = copy.map(|(definition, look)| (definition, look, faded, fallback, slots.faces));
         // A weld bead with its process's texture (W73): its look, its mesh and how that lies along
         // the run. Only with a slot per face (each face's width scales its texture), and not while
-        // a Thickness analysis colours it.
+        // an analysis colours it by values.
         let bead = bead_looks
             .get(&b.name)
             .copied()
             .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures))
             .filter(|_| body_shaded && !faded && !wire && !ghosted)
-            .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
+            .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && values_of(app, b).is_none())
             .map(|look| {
                 let mesh = drawn_mesh(app, b);
                 (look, app.viewport.bead_strips.of(app, &b.name, &mesh, look.0.puddles.is_some()), mesh)
@@ -5648,12 +5666,12 @@ fn body_scene(
             && face_classes.iter().all(|c| matches!(c, crate::gpu::TriClass::Opaque | crate::gpu::TriClass::Pbr));
         std::sync::Arc::make_mut(&mut sc.palette).set_solid(slots.edge, solid);
         let class = plan_class(app, &face_classes);
-        // A Thickness analysis colours the faces by a value at each position of the mesh it
+        // An analysis colours the faces by a value at each position of the mesh it
         // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
         // which carry no values.
-        let thickness = if wire { None } else { thickness_of(app, b) };
+        let valued = if wire { None } else { values_of(app, b) };
         // The plan is built only for a body with a class.
-        let planned = class.filter(|_| !wire && thickness.is_none() && bead.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
+        let planned = class.filter(|_| !wire && valued.is_none() && bead.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
         let on_gpu = planned.is_some();
         if let Some((plan, class)) = planned {
             sc.planned.push(crate::gpu::PlannedBody { plan, face_colors: face_colors.to_vec(), class, closed });
@@ -5699,7 +5717,7 @@ fn body_scene(
             || (style.is_some() && instances.edges.is_some())
             || no_edges
             || shaded_bead
-            || thickness.is_some()
+            || valued.is_some()
             || bead.is_some();
         // A part held in Assemble mode is one of these: it is drawn as glass, not faded.
         let see_through = matches!(look, crate::gpu::InstanceLook::Faded | crate::gpu::InstanceLook::Glass);
@@ -5786,7 +5804,7 @@ fn body_scene(
                 shaded_bead,
                 shaded_edges,
                 running_on,
-                values: thickness.map(|m| m.values.clone()),
+                values: valued.map(|(_, values)| values),
                 triangle_edge,
             },
         };
@@ -8286,6 +8304,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
     app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins()).hash(&mut h);
     picking_member_ends(app).hash(&mut h);
+    crate::scan_deviation::picking_mesh(app).hash(&mut h);
     let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
     coplanar_profiles.is_some().hash(&mut h);
     if let Some(input) = coplanar_profiles {
@@ -9196,6 +9215,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
+    // A scan lies on the body it is measured to, or just inside it: the one not asked for lets the
+    // ray through.
+    let meshes = crate::scan_deviation::picking_mesh(app);
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
@@ -9210,6 +9232,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // A ghosted frame member's faces don't stop a click: it goes through to what is behind.
         // Nor do the faces of what an Isolate hid shown as wireframe: only its edges are drawn.
         if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) {
+            continue;
+        }
+        if meshes.is_some_and(|mesh| mesh != b.body.is_mesh()) {
             continue;
         }
         let end_faces = match &ends {
@@ -10591,6 +10616,9 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
     };
     let dir = |v: Vec3| format!("({:.2}, {:.2}, {:.2})", v.x, v.y, v.z);
     let a = &t.analysis;
+    if let Some(legend) = crate::scan_deviation::legend(app) {
+        return Some(legend);
+    }
     // Thickness is read from the engine's analysis: its view mode carries the thickness negated
     // (`SurfaceAnalysis::mode`), the thinnest at the curvature ramp's tight end, the thickest at
     // its flat end.
@@ -12207,6 +12235,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
+    app.session.scan_deviation_kept().is_some().hash(&mut h);
     crate::render_workspace::assign::preview_key(app).hash(&mut h);
     crate::selection_mode::picks(app).hash(&mut h);
     crate::render_workspace::active(app).hash(&mut h);
@@ -13841,7 +13870,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let bead = whole && (app.session.weld_of_body(&b.name).is_some() || dragged.contains(&b.name));
         let hover_col = if bead { c4(t.weld_lit) } else { lift(base) };
         let selected_body = selected_whole.contains(b.name.as_str());
-        if !selected_body && !use_outlines {
+        // Scan Deviation's colours stay to read where the pointer rests: its edges alone light.
+        if !selected_body && !use_outlines && crate::scan_deviation::map_of(app, &b.name).is_none() {
             // A whole body the model draws from a plan is lit by redrawing the plan's own
             // evaluated triangles, not by building every triangle again (see `highlight_plan`).
             let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
@@ -13949,6 +13979,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             if !crate::selection_mode::lights_whole(app)
                 && body_hover.as_ref() != Some(body)
                 && !replaced(body)
+                && crate::scan_deviation::map_of(app, body).is_none()
                 && app.session.weld_of_body(body).is_none() =>
         {
             if let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0) {
@@ -15073,6 +15104,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::present::viewport_overlay::note(&window_painter, overlay_rect, &node);
         }
         crate::frame_rate::paint(app, ui, &window_painter, overlay_rect);
+    }
+
+    // Scan Deviation: the distance at the scan's vertex under a resting pointer.
+    if let Some(at) = hover.filter(|_| inside && !navigating && !held) {
+        crate::scan_deviation::show_probe(app, &resp, &painter, &proj, at);
     }
 
     // The model above is painted where the parts stand now, and the pointer may move a dragged part

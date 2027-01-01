@@ -455,6 +455,7 @@ mod pulleys;
 mod pulleys_tests;
 pub mod scale_size;
 pub(crate) mod scan_align;
+pub(crate) mod scan_deviation;
 mod script;
 mod section;
 mod section_curves;
@@ -594,6 +595,11 @@ pub(crate) mod split_picks;
 pub mod state;
 mod surface;
 mod surface_analysis;
+pub use scan_deviation::ScanAsked;
+pub use scan_deviation::ScanDeviationJob;
+pub use scan_deviation::ScanMap;
+pub use scan_deviation::ScanStanding;
+pub use scan_deviation::ScanVertex;
 pub use surface_analysis::ThicknessJob;
 pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
@@ -1119,6 +1125,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
     v.extend(scan_align::COMMANDS.iter());
+    v.extend(scan_deviation::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());

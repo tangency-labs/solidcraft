@@ -10,7 +10,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::point_cloud::{On, VIEW_FILTERS};
-use solidcraft_kernel::{Members, PointClass};
+use solidcraft_kernel::{Body, Members, PointClass};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -34,21 +34,24 @@ pub static COMMANDS: &[CommandSpec] =
              a face set is always unsigned); tolerance?: mm (0.0001 to 1000, default 0.1); max_samples? (1 to 2000000, default 100000: a larger \
              scan is sampled at every n-th point); signed?: bool (positive outside the material, negative inside, zero on the boundary; default \
              true for a body that encloses a volume measured on all its faces, refused for any other); worst? (0 to 1000, default 10); \
-             per_point?: bool → cloud and cloud_points or mesh and mesh_vertices, body, faces, signed, sign_convention, tolerance_mm, \
+             reverse?: bool (mesh only: also measure from the body to the scan, kept apart from the scan's own distances); per_point?: bool → cloud and cloud_points or mesh and mesh_vertices, body, faces, signed, sign_convention, tolerance_mm, \
              sample_step, sampled, measured, failed, left_out?, left_out_by?, sample_indices?, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, \
              outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], distances (with per_point), \
+             reverse (with reverse: spacing_mm, points, measured, failed, not_scanned, area_mm2, scanned_area_mm2, not_scanned_area_mm2, unsampled_faces, \
+             mean_abs_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, farthest: a part of the body with no scan near it counts in \
+             not_scanned alone, never as a distance), \
              body_tolerance_mm, point_precision_mm (cloud only), warnings. Each sample measures one cloud point or shared mesh vertex in index \
              order against the exact faces, edges and vertices of the body. Both inputs keep their current placements. Statistics count each \
              measured point once and are null when no point was measured. The sampled maximum says nothing about unscanned areas",
         )];
 
 /// The default tolerance (mm).
-const TOLERANCE: f64 = 0.1;
+pub(super) const TOLERANCE: f64 = 0.1;
 /// The default and largest number of points measured.
 const MAX_SAMPLES: usize = 100_000;
-const MAX_SAMPLES_LIMIT: usize = 2_000_000;
+pub(super) const MAX_SAMPLES_LIMIT: usize = 2_000_000;
 /// The default number of farthest points listed.
-const WORST: usize = 10;
+pub(super) const WORST: usize = 10;
 /// The most failures listed.
 const MAX_FAILURES: usize = 100;
 /// The most threads the closest-point solves run on.
@@ -58,7 +61,7 @@ const THREADS: usize = 16;
 const SIGN_CONVENTION: &str = "positive outside the body's material, negative inside it, zero on its boundary (within the body's tolerance)";
 
 /// A number parameter in `range`, `default` when absent.
-fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
+pub(super) fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -69,7 +72,7 @@ fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeI
 }
 
 /// A boolean parameter, `None` when absent.
-fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
+pub(super) fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -81,7 +84,7 @@ fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
 /// address the placed mesh directly. No display tessellation or temporary cloud is involved.
 enum Samples<'a> {
     Cloud(&'a solidcraft_doc::point_cloud::PointCloud),
-    Mesh { name: &'a str, vertices: &'a [Vec3] },
+    Mesh { scan: &'a solidcraft_doc::ModelBody, vertices: &'a [Vec3] },
 }
 
 impl Samples<'_> {
@@ -110,13 +113,13 @@ impl Samples<'_> {
                     cloud.points.bounds().map(|(lo, hi)| lo.iter().chain(hi.iter()).fold(0.0_f64, |m, v| m.max(f64::from(*v).abs()))).unwrap_or(0.0);
                 DeviationSource::Cloud { cloud: cloud.id, cloud_points: cloud.len(), point_precision_mm: f32_precision(magnitude) }
             }
-            Self::Mesh { name, vertices } => DeviationSource::Mesh { mesh: (*name).to_owned(), mesh_vertices: vertices.len() },
+            Self::Mesh { scan, vertices } => DeviationSource::Mesh { mesh: scan.name.clone(), mesh_vertices: vertices.len() },
         }
     }
 }
 
 /// `faces`: the face indices, each below `count`, without repeats, in the order given.
-fn face_list(cmd: &str, p: &Value, count: usize) -> Result<Option<Vec<usize>>> {
+pub(super) fn face_list(cmd: &str, p: &Value, count: usize) -> Result<Option<Vec<usize>>> {
     let list = match p.get("faces") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(a)) if a.len() <= MAX_FACES => a,
@@ -149,7 +152,7 @@ fn face_list(cmd: &str, p: &Value, count: usize) -> Result<Option<Vec<usize>>> {
 
 /// The step that keeps `n` points within `max`: the smallest whole number `k` with
 /// ceil(n / k) <= max.
-fn sample_step(n: usize, max: usize) -> usize {
+pub(super) fn sample_step(n: usize, max: usize) -> usize {
     if n <= max || max == 0 { 1 } else { n.div_ceil(max) }
 }
 
@@ -161,14 +164,166 @@ fn f32_precision(m: f64) -> f64 {
 }
 
 /// One sampled point's outcome.
-enum Outcome {
-    /// The unsigned distance, the point and the closest point.
-    Measured {
-        distance: f64,
-        point: Vec3,
-        closest: Vec3,
-    },
+pub(super) enum Outcome {
+    Measured(Found),
     Failed(String),
+}
+
+/// A measured point.
+pub(super) struct Found {
+    /// Its distance to the faces, with the side's sign when the sides were asked for.
+    pub(super) value: f64,
+    pub(super) point: Vec3,
+    pub(super) closest: Vec3,
+}
+
+/// The exact faces points are measured against.
+pub(super) struct Target<'a> {
+    pub(super) name: &'a str,
+    pub(super) body: &'a Body,
+    pub(super) members: &'a [usize],
+    pub(super) signed: bool,
+}
+
+/// Points solved between two looks at how far the work is.
+const CHUNK: usize = 4096;
+
+impl Target<'_> {
+    /// Measure the points `indices` name, in order: `point` gives each one's place, and `done` is
+    /// told how many are solved so far. Stops with the work over this thread.
+    pub(super) fn measure(
+        &self,
+        cmd: &str,
+        indices: &[usize],
+        point: &(dyn Fn(usize) -> Option<Vec3> + Sync),
+        done: &dyn Fn(usize),
+    ) -> Result<Vec<Outcome>> {
+        let stopped = || EngineError::Cancelled(cmd.into());
+        let mut outcomes: Vec<Outcome> = Vec::with_capacity(indices.len());
+        for chunk in indices.chunks(CHUNK) {
+            if super::caller_cancelled() {
+                return Err(stopped());
+            }
+            let solved = solidcraft_kernel::map_on_threads(chunk, THREADS, |&i| match point(i) {
+                Some(point) => self.closest(point),
+                None => Outcome::Failed("the point is missing from the scan".to_string()),
+            });
+            outcomes.extend(solved.into_iter().map(|o| o.unwrap_or_else(|| Outcome::Failed("the closest-point solve stopped".to_string()))));
+            done(outcomes.len());
+        }
+        if super::caller_cancelled() {
+            return Err(stopped());
+        }
+        self.sign(cmd, &mut outcomes)?;
+        if super::caller_cancelled() {
+            return Err(stopped());
+        }
+        Ok(outcomes)
+    }
+
+    /// The distance of `point` without its side.
+    fn closest(&self, point: Vec3) -> Outcome {
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            return Outcome::Failed("the point's coordinates are not finite".to_string());
+        }
+        match solidcraft_kernel::point_closest(point, self.body, Members::Faces(self.members)) {
+            Ok(Some(d)) if d.distance.is_finite() && d.to.is_finite() => Outcome::Measured(Found { value: d.distance, point, closest: d.to }),
+            Ok(Some(_)) => Outcome::Failed("the kernel gave a distance that is not finite".to_string()),
+            Ok(None) => Outcome::Failed("the body has no exact faces to measure against".to_string()),
+            Err(e) => Outcome::Failed(e.to_string()),
+        }
+    }
+
+    /// Give each measured point its side, from one exact classification of the body: a point on
+    /// the boundary is at zero.
+    fn sign(&self, cmd: &str, outcomes: &mut [Outcome]) -> Result<()> {
+        let mut measured: Vec<&mut Found> =
+            outcomes.iter_mut().filter_map(|o| if let Outcome::Measured(found) = o { Some(found) } else { None }).collect();
+        if !self.signed || measured.is_empty() {
+            return Ok(());
+        }
+        let points: Vec<Vec3> = measured.iter().map(|found| found.point).collect();
+        let classes = match self.body.classify_points(&points) {
+            Ok(c) if c.len() == points.len() => c,
+            Ok(_) => return Err(EngineError::Other(format!("{cmd}: the point classification gave the wrong number of answers"))),
+            Err(_) if super::caller_cancelled() => return Err(EngineError::Cancelled(cmd.into())),
+            Err(e) => {
+                return Err(bad(
+                    cmd,
+                    format!("the points could not be classified inside or outside `{}` ({e}); measure with signed: false", self.name),
+                ));
+            }
+        };
+        for (found, class) in measured.iter_mut().zip(classes) {
+            found.value = match class {
+                PointClass::Outside => found.value,
+                PointClass::Inside => -found.value,
+                PointClass::OnBoundary => 0.0,
+            };
+        }
+        Ok(())
+    }
+}
+
+/// The statistics of measured distances, each counted with a weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Tally {
+    /// How many distances were added, and how many of them lie within the tolerance.
+    pub(super) measured: usize,
+    pub(super) within: usize,
+    /// How many are above zero, below it and at it.
+    pub(super) outside: usize,
+    pub(super) inside: usize,
+    pub(super) on_boundary: usize,
+    pub(super) max_abs: Option<f64>,
+    weight: f64,
+    within_weight: f64,
+    sum_abs: f64,
+    sum_signed: f64,
+    sum_sq: f64,
+}
+
+impl Tally {
+    /// Add the distance `value`, which counts `weight` times.
+    pub(super) fn add(&mut self, value: f64, weight: f64, tolerance: f64) {
+        let a = value.abs();
+        self.measured += 1;
+        self.weight += weight;
+        self.sum_abs += weight * a;
+        self.sum_signed += weight * value;
+        self.sum_sq += weight * a * a;
+        if a <= tolerance {
+            self.within += 1;
+            self.within_weight += weight;
+        }
+        match value.partial_cmp(&0.0) {
+            Some(std::cmp::Ordering::Greater) => self.outside += 1,
+            Some(std::cmp::Ordering::Less) => self.inside += 1,
+            _ => self.on_boundary += 1,
+        }
+        self.max_abs = Some(self.max_abs.map_or(a, |m| m.max(a)));
+    }
+
+    fn mean(&self, sum: f64) -> Option<f64> {
+        (self.weight > 0.0).then(|| sum / self.weight)
+    }
+
+    pub(super) fn mean_abs(&self) -> Option<f64> {
+        self.mean(self.sum_abs)
+    }
+
+    pub(super) fn mean_signed(&self) -> Option<f64> {
+        self.mean(self.sum_signed)
+    }
+
+    pub(super) fn rms(&self) -> Option<f64> {
+        self.mean(self.sum_sq).map(f64::sqrt)
+    }
+
+    /// The share of the weight within the tolerance.
+    pub(super) fn within_fraction(&self) -> Option<f64> {
+        self.mean(self.within_weight)
+    }
 }
 
 /// How many rows qualify, their bit mask if filtered, and what filters were applied.
@@ -221,6 +376,18 @@ fn shown_points(s: &Session, samples: &Samples<'_>, count: usize, shown_only: bo
     Ok((eligible, selected, left_out_by))
 }
 
+/// The body `name` of `st` as points are measured against it: one with exact faces.
+pub(super) fn nominal<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, name: &str) -> Result<&'a Body> {
+    let body = &st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?.body;
+    if body.is_mesh() {
+        return Err(bad(cmd, format!("`{name}` is a mesh body: its triangles are not exact faces to measure against")));
+    }
+    if body.face_count() == 0 {
+        return Err(bad(cmd, format!("`{name}` has no faces")));
+    }
+    Ok(body)
+}
+
 fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "pointcloud.deviation";
     let tolerance = number(cmd, p, "tolerance", TOLERANCE, 0.0001..=1000.0)?;
@@ -229,6 +396,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let want_signed = flag(cmd, p, "signed")?;
     let per_point = flag(cmd, p, "per_point")?.unwrap_or(false);
     let shown_only = flag(cmd, p, "shown_only")?.unwrap_or(false);
+    let reverse = flag(cmd, p, "reverse")?.unwrap_or(false);
     let body_name = match p.get("body") {
         Some(Value::String(n)) => n.clone(),
         _ => return Err(bad(cmd, "`body` must be a body name")),
@@ -239,20 +407,16 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(Value::String(name))) => {
             let scan = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
             let (vertices, _) = scan.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{name}` is not a mesh body")))?;
-            Samples::Mesh { name, vertices }
+            Samples::Mesh { scan, vertices }
         }
         (None, Some(_)) => return Err(bad(cmd, "`mesh` must be a mesh body name")),
         _ => return Err(bad(cmd, "give exactly one of `cloud` and `mesh`")),
     };
-    let model = st.body(&body_name).ok_or_else(|| bad(cmd, format!("no body `{body_name}`")))?;
-    let body = &model.body;
-    if body.is_mesh() {
-        return Err(bad(cmd, format!("`{body_name}` is a mesh body: its triangles are not exact faces to measure against")));
+    if reverse && !matches!(samples, Samples::Mesh { .. }) {
+        return Err(bad(cmd, "`reverse` needs a scan `mesh`: a point cloud has no surface to measure to"));
     }
+    let body = nominal(cmd, &st, &body_name)?;
     let face_count = body.face_count();
-    if face_count == 0 {
-        return Err(bad(cmd, format!("`{body_name}` has no faces")));
-    }
     let faces = face_list(cmd, p, face_count)?;
     let closed = super::inspect::encloses_volume(body) && faces.is_none();
     let signed = match want_signed {
@@ -318,129 +482,99 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source = samples.describe(s, shown_only, &mut warnings);
 
-    let outcomes: Vec<Outcome> = solidcraft_kernel::map_on_threads(&indices, THREADS, |&i| {
-        let Some(point) = samples.point(i) else { return Outcome::Failed(format!("the point is missing from the {kind}")) };
-        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
-            return Outcome::Failed("the point's coordinates are not finite".to_string());
+    let target = Target { name: &body_name, body, members, signed };
+    let outcomes = target.measure(cmd, &indices, &|i| samples.point(i), &|_| {})?;
+    let reverse = match (reverse, &samples) {
+        (true, Samples::Mesh { scan, .. }) => {
+            Some(super::scan_deviation::measure_reverse(cmd, scan, body, faces.as_deref(), &|_| {})?.report(tolerance))
         }
-        match solidcraft_kernel::point_closest(point, body, Members::Faces(members)) {
-            Ok(Some(d)) if d.distance.is_finite() && d.to.is_finite() => Outcome::Measured { distance: d.distance, point, closest: d.to },
-            Ok(Some(_)) => Outcome::Failed("the kernel gave a distance that is not finite".to_string()),
-            Ok(None) => Outcome::Failed("the body has no exact faces to measure against".to_string()),
-            Err(e) => Outcome::Failed(e.to_string()),
-        }
-    })
-    .into_iter()
-    .map(|o| o.unwrap_or_else(|| Outcome::Failed("the closest-point solve stopped".to_string())))
-    .collect();
-
-    // The sign of each measured point, from one exact classification of the body.
-    let measured_points: Vec<Vec3> =
-        outcomes.iter().filter_map(|o| if let Outcome::Measured { point, .. } = o { Some(*point) } else { None }).collect();
-    let classes: Option<Vec<PointClass>> = if signed && !measured_points.is_empty() {
-        match body.classify_points(&measured_points) {
-            Ok(c) if c.len() == measured_points.len() => Some(c),
-            Ok(_) => return Err(EngineError::Other(format!("{cmd}: the point classification gave the wrong number of answers"))),
-            Err(e) => {
-                return Err(bad(
-                    cmd,
-                    format!("the points could not be classified inside or outside `{body_name}` ({e}); measure with signed: false"),
-                ));
-            }
-        }
-    } else {
-        None
+        _ => None,
     };
-
-    let mut distances: Vec<Option<f64>> = Vec::with_capacity(outcomes.len());
-    let mut listed: Vec<DeviationPoint> = Vec::new();
-    let mut failures: Vec<DeviationFailure> = Vec::new();
-    let (mut failed, mut within, mut sum_abs, mut sum_signed, mut sum_sq) = (0usize, 0usize, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut outside, mut inside, mut on_boundary) = (0usize, 0usize, 0usize);
-    let mut max_abs: Option<f64> = None;
-    let mut k = 0usize;
-    for (&index, outcome) in indices.iter().zip(&outcomes) {
-        match outcome {
-            Outcome::Failed(reason) => {
-                failed += 1;
-                distances.push(None);
-                if failures.len() < MAX_FAILURES {
-                    failures.push(DeviationFailure { index, reason: reason.clone() });
-                }
-            }
-            Outcome::Measured { distance, point, closest } => {
-                let class = classes.as_ref().and_then(|c| c.get(k).copied());
-                k += 1;
-                let value = match class {
-                    Some(PointClass::Outside) => {
-                        outside += 1;
-                        *distance
-                    }
-                    Some(PointClass::Inside) => {
-                        inside += 1;
-                        -*distance
-                    }
-                    Some(PointClass::OnBoundary) => {
-                        on_boundary += 1;
-                        0.0
-                    }
-                    None => *distance,
-                };
-                let a = value.abs();
-                sum_abs += a;
-                sum_signed += value;
-                sum_sq += a * a;
-                if a <= tolerance {
-                    within += 1;
-                }
-                max_abs = Some(max_abs.map_or(a, |m: f64| m.max(a)));
-                distances.push(Some(value));
-                listed.push(DeviationPoint { index, point: (*point).into(), closest: (*closest).into(), distance_mm: value });
-            }
-        }
-    }
-    let measured = indices.len() - failed;
-    // The farthest first; equal distances by index, so the list is the same each time.
-    listed.sort_by(|x, y| y.distance_mm.abs().total_cmp(&x.distance_mm.abs()).then(x.index.cmp(&y.index)));
-    listed.truncate(worst_count);
-    if failed > 0 {
-        warnings.push(format!("{failed} of {} sampled points could not be measured and are left out of the statistics", indices.len()));
-    }
-    if measured > 0 && signed && on_boundary > 0 {
-        warnings.push(format!("{on_boundary} points lie on the body's boundary within its tolerance: their distance counts as 0"));
-    }
-    let mean = |sum: f64| (measured > 0).then(|| sum / measured as f64);
-    let out = PointCloudDeviationResult {
-        source,
-        body: body_name,
-        faces: faces.map(|f| f.into_iter().map(|i| i as u64).collect()),
-        signed,
-        sign_convention: signed.then(|| SIGN_CONVENTION.to_string()),
-        tolerance_mm: tolerance,
-        sample_step: step,
-        sampled: indices.len(),
-        left_out: shown_only.then_some(count - eligible),
-        left_out_by: shown_only.then_some(left_out_by),
-        sample_indices: (shown_only && per_point).then_some(indices),
-        measured,
-        failed,
-        mean_abs_mm: mean(sum_abs),
-        mean_signed_mm: if signed { mean(sum_signed) } else { None },
-        rms_mm: mean(sum_sq).map(f64::sqrt),
-        max_abs_mm: max_abs,
-        within_tolerance: within,
-        within_tolerance_fraction: mean(within as f64),
-        outside: signed.then_some(outside),
-        inside: signed.then_some(inside),
-        on_boundary: signed.then_some(on_boundary),
-        worst: listed,
-        failures,
-        distances: per_point.then_some(distances),
-        body_tolerance_mm: body.tolerance(),
-        warnings,
-        param_warnings: Vec::new(),
-    };
+    let sampled = Sampled { source, body: body_name.clone(), faces: faces.clone(), tolerance, step, worst: worst_count, warnings };
+    let mut out = sampled.report(&target, &indices, &outcomes);
+    out.reverse = reverse;
+    out.left_out = shown_only.then_some(count - eligible);
+    out.left_out_by = shown_only.then_some(left_out_by);
+    out.distances = per_point.then(|| outcomes.iter().map(|o| if let Outcome::Measured(found) = o { Some(found.value) } else { None }).collect());
+    out.sample_indices = (shown_only && per_point).then_some(indices);
     serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What a reply says of a measurement besides its distances.
+pub(super) struct Sampled {
+    pub(super) source: DeviationSource,
+    pub(super) body: String,
+    pub(super) faces: Option<Vec<usize>>,
+    pub(super) tolerance: f64,
+    pub(super) step: usize,
+    /// How many of the farthest points to list.
+    pub(super) worst: usize,
+    pub(super) warnings: Vec<String>,
+}
+
+impl Sampled {
+    /// The reply on the `outcomes` of the points `indices` name, measured against `target`.
+    pub(super) fn report(self, target: &Target<'_>, indices: &[usize], outcomes: &[Outcome]) -> PointCloudDeviationResult {
+        let Sampled { source, body, faces, tolerance, step, worst, mut warnings } = self;
+        let signed = target.signed;
+        let mut listed: Vec<DeviationPoint> = Vec::new();
+        let mut failures: Vec<DeviationFailure> = Vec::new();
+        let (mut failed, mut tally) = (0usize, Tally::default());
+        for (&index, outcome) in indices.iter().zip(outcomes) {
+            match outcome {
+                Outcome::Failed(reason) => {
+                    failed += 1;
+                    if failures.len() < MAX_FAILURES {
+                        failures.push(DeviationFailure { index, reason: reason.clone() });
+                    }
+                }
+                Outcome::Measured(Found { value, point, closest }) => {
+                    tally.add(*value, 1.0, tolerance);
+                    listed.push(DeviationPoint { index, point: (*point).into(), closest: (*closest).into(), distance_mm: *value });
+                }
+            }
+        }
+        // The farthest first; equal distances by index, so the list is the same each time.
+        listed.sort_by(|x, y| y.distance_mm.abs().total_cmp(&x.distance_mm.abs()).then(x.index.cmp(&y.index)));
+        listed.truncate(worst);
+        if failed > 0 {
+            warnings.push(format!("{failed} of {} sampled points could not be measured and are left out of the statistics", indices.len()));
+        }
+        if signed && tally.on_boundary > 0 {
+            warnings.push(format!("{} points lie on the body's boundary within its tolerance: their distance counts as 0", tally.on_boundary));
+        }
+        PointCloudDeviationResult {
+            source,
+            body,
+            faces: faces.map(|f| f.into_iter().map(|i| i as u64).collect()),
+            signed,
+            sign_convention: signed.then(|| SIGN_CONVENTION.to_string()),
+            tolerance_mm: tolerance,
+            sample_step: step,
+            sampled: indices.len(),
+            left_out: None,
+            left_out_by: None,
+            sample_indices: None,
+            measured: tally.measured,
+            failed,
+            mean_abs_mm: tally.mean_abs(),
+            mean_signed_mm: if signed { tally.mean_signed() } else { None },
+            rms_mm: tally.rms(),
+            max_abs_mm: tally.max_abs,
+            within_tolerance: tally.within,
+            within_tolerance_fraction: tally.within_fraction(),
+            outside: signed.then_some(tally.outside),
+            inside: signed.then_some(tally.inside),
+            on_boundary: signed.then_some(tally.on_boundary),
+            worst: listed,
+            failures,
+            distances: None,
+            reverse: None,
+            body_tolerance_mm: target.body.tolerance(),
+            warnings,
+            param_warnings: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]

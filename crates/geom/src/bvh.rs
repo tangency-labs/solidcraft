@@ -761,6 +761,16 @@ impl MeshIndex {
             .map(|(t, i)| (t, i as usize))
     }
 
+    /// The corner nearest where a ray meets the mesh, of the triangle it meets: its place in the
+    /// mesh's positions. A corner `preferred` takes wins over the others, however near they are.
+    pub fn corner_hit(&self, mesh: &Mesh, origin: Vec3, direction: Vec3, preferred: impl Fn(u32) -> bool) -> Option<u32> {
+        let (depth, triangle) = self.first_triangle(mesh, origin, direction)?;
+        let nearest = |wanted: &dyn Fn(u32) -> bool| {
+            cad_geom::simplify::nearest_corner(origin + direction * depth, &mesh.positions, mesh.triangle_indices(), triangle, wanted)
+        };
+        nearest(&preferred).or_else(|| nearest(&|_| true))
+    }
+
     /// Depth and optional source face under a viewport ray.
     pub fn face_hit(&self, mesh: &Mesh, origin: Vec3, direction: Vec3) -> Option<(f64, Option<u32>)> {
         let (depth, triangle) = self.first_triangle(mesh, origin, direction)?;

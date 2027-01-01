@@ -81,6 +81,12 @@ pub enum StatusSetting {
         #[serde(default)]
         edge_margin_mm: f64,
     },
+    /// Scan Deviation: half the width of the middle colour's band, and where the colours end, if
+    /// not at the largest distance measured.
+    Deviation {
+        tolerance_mm: f64,
+        end_mm: Option<f64>,
+    },
     Continuity {
         /// Number of persistent seam records currently shaded.
         edge_count: usize,
@@ -253,6 +259,9 @@ impl Session {
                 SurfaceAnalysis::Curvature { radius } => ("inspect.curvature_map", StatusSetting::Curvature { radius_mm: radius }, true),
                 SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => {
                     ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max, method, focus, edge_margin_mm: edge_margin }, true)
+                }
+                SurfaceAnalysis::Deviation { tolerance, end } => {
+                    ("inspect.scan_deviation", StatusSetting::Deviation { tolerance_mm: tolerance, end_mm: end }, true)
                 }
             })
             .or_else(|| {

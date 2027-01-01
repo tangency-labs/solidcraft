@@ -56,6 +56,10 @@ pub struct PointCloudDeviationKeys {
     /// `true` adds `distances`: one entry per sampled point in order, null for a failure. Default: false.
     #[serde(default)]
     pub per_point: Option<bool>,
+    /// For a mesh, `true` adds `reverse`: how far the body lies from the scan, measured from points
+    /// on its exact faces and kept apart from the scan's own distances. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
     /// For a point cloud, apply visibility and up to four point filters before sampling. Default false.
     #[serde(default)]
     pub shown_only: Option<bool>,
@@ -78,6 +82,9 @@ impl<'de> Deserialize<'de> for PointCloudDeviationParams {
         if keys.mesh.is_some() && keys.shown_only == Some(true) {
             return Err(D::Error::custom(whole("`shown_only` needs a point cloud")));
         }
+        if keys.cloud.is_some() && keys.reverse == Some(true) {
+            return Err(D::Error::custom(whole("`reverse` needs a scan mesh")));
+        }
         Ok(PointCloudDeviationParams(keys))
     }
 }
@@ -94,7 +101,10 @@ impl JsonSchema for PointCloudDeviationParams {
 fn one_source(schema: &mut Schema) {
     schema.insert(
         "anyOf".into(),
-        serde_json::json!([{"required": ["cloud"]}, {"required": ["mesh"], "properties": {"shown_only": {"enum": [false, null]}}}]),
+        serde_json::json!([
+            {"required": ["cloud"], "properties": {"reverse": {"enum": [false, null]}}},
+            {"required": ["mesh"], "properties": {"shown_only": {"enum": [false, null]}}}
+        ]),
     );
     schema.insert("not".into(), serde_json::json!({"required": ["cloud", "mesh"]}));
 }
@@ -102,7 +112,7 @@ fn one_source(schema: &mut Schema) {
 /// A number in `lo..=hi` with the handler's message, `null` none, for each ranged key.
 macro_rules! ranged {
     ($read:ident, $schema:ident, $lo:literal, $hi:literal) => {
-        fn $read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        pub(super) fn $read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
             match Value::deserialize(d)? {
                 Value::Null => Ok(None),
                 v => v
@@ -113,7 +123,7 @@ macro_rules! ranged {
             }
         }
 
-        fn $schema(_: &mut SchemaGenerator) -> Schema {
+        pub(super) fn $schema(_: &mut SchemaGenerator) -> Schema {
             json_schema!({"type": ["number", "null"], "minimum": $lo, "maximum": $hi})
         }
     };
@@ -127,7 +137,7 @@ ranged!(worst, worst_schema, 0.0, 1000.0);
 pub const MAX_FACES: usize = 100_000;
 
 /// A list of face indices, with the handler's message for anything else; `null` is none.
-fn faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
+pub(super) fn faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
     let fail = || D::Error::custom(format!("must be a list of face indices (whole numbers from 0), at most {MAX_FACES}"));
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
@@ -136,7 +146,7 @@ fn faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> 
     }
 }
 
-fn faces_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn faces_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["array", "null"], "items": {"type": "integer", "minimum": 0}, "maxItems": MAX_FACES})
 }
 
@@ -165,7 +175,7 @@ pub struct DeviationFailure {
 
 /// Source-specific fields. Cloud calls retain their original reply, including the precision
 /// bound for the cloud's 32-bit coordinates. A mesh has no such bound.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DeviationSource {
     Cloud {
@@ -185,9 +195,57 @@ pub enum DeviationSource {
     },
 }
 
+/// The farthest point of the body from the scan.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct ReversePoint {
+    /// The body face it lies on.
+    pub face: usize,
+    /// The point on that face (mm).
+    pub point: [f64; 3],
+    /// The closest point of the scan (mm).
+    pub closest: [f64; 3],
+    pub distance_mm: f64,
+}
+
+/// How far a body lies from a scan mesh, measured from points on its exact faces to the scan's
+/// triangles, without a sign. A point the scan has nothing opposite counts as not scanned, never as
+/// a distance. A point is scanned when the scan's nearest point to it lies about as far from the
+/// body's surface, to within a tenth: past the scan's rim it does not. The statistics cover the scanned points,
+/// each weighted by the area it stands for, and are `null` when there is none.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct ReverseDeviation {
+    /// How far apart the points on the faces are (mm).
+    pub spacing_mm: f64,
+    /// How many points were taken: `measured` + `failed` + `not_scanned`.
+    pub points: usize,
+    /// How many of them have the scan opposite, and so a distance.
+    pub measured: usize,
+    /// How many of them could not be measured.
+    pub failed: usize,
+    /// How many of them have no scan opposite.
+    pub not_scanned: usize,
+    /// The area the points stand for (mm²), the part of it with a distance and the part without a
+    /// scan opposite, as the points estimate them.
+    pub area_mm2: f64,
+    pub scanned_area_mm2: f64,
+    pub not_scanned_area_mm2: f64,
+    /// The faces no point could be taken on.
+    pub unsampled_faces: Vec<usize>,
+    pub mean_abs_mm: Option<f64>,
+    pub rms_mm: Option<f64>,
+    /// The largest distance among the scanned points (mm).
+    pub max_abs_mm: Option<f64>,
+    /// How many scanned points lie within the tolerance of the scan.
+    pub within_tolerance: usize,
+    /// The share of `scanned_area_mm2` within the tolerance of the scan.
+    pub within_tolerance_fraction: Option<f64>,
+    /// The scanned point farthest from the scan.
+    pub farthest: Option<ReversePoint>,
+}
+
 /// What `pointcloud.deviation` returns. The statistics cover the measured points only, each
 /// point counted once (not weighted by area). Each is `null` when no point was measured, never 0.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PointCloudDeviationResult {
     #[serde(flatten)]
     pub source: DeviationSource,
@@ -244,6 +302,9 @@ pub struct PointCloudDeviationResult {
     /// `null` for a point that could not be measured. Otherwise absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distances: Option<Vec<Option<f64>>>,
+    /// With `reverse`: how far the body lies from the scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse: Option<ReverseDeviation>,
     /// The body's own tolerance (mm): the kernel solves each distance on the exact geometry,
     /// and a point within this distance of a face counts as on it.
     pub body_tolerance_mm: f64,

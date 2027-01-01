@@ -658,3 +658,48 @@ fn a_point_on_a_level_face_is_given_back_exactly() {
         "a wall standing on the face does not take the pick"
     );
 }
+
+/// A triangle by its place in a mesh's lists: (0, 0), (4, 0), (0, 3) in the plane z = 1, and the
+/// point (1, 1, 5) stands over its inside, 4 away.
+#[test]
+fn a_triangle_named_by_its_place_gives_its_nearest_point_and_corner() {
+    let v = Vec3::new;
+    let positions = [
+        v(9.0, 9.0, 9.0),
+        v(0.0, 0.0, 1.0),
+        v(4.0, 0.0, 1.0),
+        v(0.0, 3.0, 1.0),
+    ];
+    let triangles = [[0, 1, 2], [1, 2, 3], [1, 2, 7]];
+    let p = v(1.0, 1.0, 5.0);
+    let on = closest_on_indexed(p, &positions, &triangles, 1).unwrap();
+    assert!(on.dist(v(1.0, 1.0, 1.0)) < 1e-12, "{on:?}");
+    assert_eq!(
+        closest_on_indexed(p, &positions, &triangles, 2),
+        None,
+        "a corner out of range"
+    );
+    assert_eq!(
+        closest_on_indexed(p, &positions, &triangles, 3),
+        None,
+        "no such triangle"
+    );
+
+    // In the plane the corners lie √2, √10 and √5 away.
+    assert_eq!(
+        nearest_corner(p, &positions, &triangles, 1, |_| true),
+        Some(1)
+    );
+    assert_eq!(
+        nearest_corner(p, &positions, &triangles, 1, |i| i != 1),
+        Some(3)
+    );
+    assert_eq!(
+        nearest_corner(p, &positions, &triangles, 1, |_| false),
+        None
+    );
+    assert_eq!(
+        nearest_corner(p, &positions, &triangles, 2, |i| i == 7),
+        None
+    );
+}

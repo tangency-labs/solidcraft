@@ -168,6 +168,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
             ),
         ],
+        Kind::ScanDeviation { tolerance, reverse } => crate::scan_deviation::fields(tolerance, reverse),
         Kind::MeshReduce { mode, count, percentage, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")

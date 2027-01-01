@@ -163,6 +163,13 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
+- **The way back.** `reverse: true` (a scan mesh only) also measures from the body to the scan:
+  points spread over the body's exact faces, about 20,000 of them, each to the nearest point of the
+  scan's triangles, without a sign and weighted by the area it stands for. The result is apart, in
+  `reverse`, and changes none of the scan's own numbers. A point of the body with no scan opposite
+  counts in `not_scanned` and `not_scanned_area_mm2` alone, never as a distance: a gap in the scan
+  is not missing material. A point has the scan opposite when the scan's nearest point to it lies
+  as far from the body's surface, to within a tenth; past the scan's rim it does not.
 - **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
   to apply visibility and up to four point filters before sampling. This uses the placed
   points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
@@ -173,6 +180,32 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
   the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
   maps the distances back to the original cloud.
+
+### Scan Deviation: the scan in color
+
+**Inspect › Check › Scan Deviation** (`inspect.scan_deviation`) colors a mesh body by the same
+distances. Pick the scan, then the body, or faces of one body to measure to those alone. In the
+app it measures beside the window: Esc, or the X of its row in the operations list, stops it.
+
+- **Colors.** Distances within the tolerance have the one middle color. Past it, four even steps
+  lead to one end color for plus (outside the body) and to another for minus (inside). They end at
+  the largest distance measured, or at an `end` you set. Distances to a face set or an open body
+  have no side and use the plus steps only.
+- **What has no distance.** Triangles with a vertex that could not be measured are hatched black
+  and white, and those with a vertex left out by the sampling are hatched in the body's color; the
+  key names both. The body is drawn see-through, so that a scan under its surface shows, and it has
+  no colors of its own: a part of it without scan never looks like agreement.
+- **Under the pointer.** Resting on the scan shows the distance at its nearest vertex, that vertex
+  and the closest point of the body, with a line between them.
+- **Details.** The status row's card edits the tolerance and the end of the colors, turns the way
+  back on, and lists the share within tolerance, the mean, RMS and largest distance, the vertices
+  sampled and those not measured. The way back and the share of the body's area without scan have
+  rows of their own.
+
+The map is a view: it is no part of the design and no undo step. It belongs to the two bodies as
+they stand. When either changes or moves, the old colors go at once and the scan is measured again. The command
+answers at once in the app, with `measuring: true`; ask for the same map again to read the numbers
+once they are there.
 
 What the numbers do and do not say:
 
@@ -273,7 +306,9 @@ squares), to sketch on a scanned face. It is a command only for now, without a b
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
 - `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
-  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `reverse?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+- `inspect.scan_deviation` — `mesh`, `body`; `faces?`, `tolerance?` and `end?` (lengths),
+  `max_samples?`, `reverse?`; or `clear` (see [the scan in color](#scan-deviation-the-scan-in-color)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud

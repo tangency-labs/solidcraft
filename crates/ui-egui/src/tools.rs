@@ -255,6 +255,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it holds the snap of the sketch tool that is already out",
         })
     },
+    crate::scan_deviation::definition,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

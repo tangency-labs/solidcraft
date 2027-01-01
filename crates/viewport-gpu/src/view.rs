@@ -2003,6 +2003,9 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Thickness { low, high, clip_low, focus }) => {
             [8.0, low as f32, high as f32, 0.0, if clip_low { 1.0 } else { 0.0 }, if focus { 1.0 } else { 0.0 }, 1.0, 0.0]
         }
+        Some(A::Deviation { tolerance, end }) => {
+            [9.0, tolerance as f32, end as f32, f32::from(solidcraft_viewport::DEVIATION_STEPS), 0.0, 0.0, 1.0, 0.0]
+        }
         Some(A::Access { dir }) => {
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]

@@ -327,6 +327,12 @@ pub enum Analysis {
         focus: bool,
         edge_margin: f64,
     },
+    /// Scan Deviation: half the width of the middle colour's band, and where the colours end (mm;
+    /// `null`: at the largest distance measured).
+    Deviation {
+        tolerance: f64,
+        end: Option<f64>,
+    },
 }
 #[derive(Serialize, JsonSchema)]
 pub struct AnalysisResult {

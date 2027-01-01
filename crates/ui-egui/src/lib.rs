@@ -463,6 +463,7 @@ mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
 mod scale_bar;
+pub(crate) mod scan_deviation;
 pub mod scenario;
 pub(crate) mod scene_palette;
 pub(crate) mod section_look_at;
@@ -1167,6 +1168,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// A Scan Deviation measuring beside the window ([`scan_deviation`]).
+    pub(crate) scan_measuring: Option<scan_deviation::Measuring>,
     /// The kept measurements as the Measure window lists them ([`kept_measurements`]).
     kept_measurements: kept_measurements::Kept,
     /// The drawing views being drawn on workers (see [`drawing_jobs`]).
@@ -1827,6 +1830,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            scan_measuring: None,
             kept_measurements: Default::default(),
             drawing_jobs: Vec::new(),
             drawing_check: None,
@@ -5673,7 +5677,7 @@ impl SolveApp {
         if crate::dialogs_weld::is_preview(self, name) {
             return crate::dialogs_weld::PREVIEW_OPACITY;
         }
-        if self.session.visibility.opacity.is_empty() || render_workspace::active(self) {
+        if render_workspace::active(self) || (self.session.visibility.opacity.is_empty() && !self.session.scan_deviation_behind(name)) {
             return 1.0;
         }
         match self.session.display_opacity(name) {
@@ -6972,6 +6976,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        scan_deviation::tick(self, ctx);
         kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
         step_pmi_preview::tick(self, ctx);

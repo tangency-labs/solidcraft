@@ -419,3 +419,58 @@ fn thickness_clips_out_of_range_with_hatch_and_focus_mode() {
     let focus_thick = sample_patch(&focus_img, -12.0);
     assert!(focus_thick.iter().map(|&p| luma(p)).max().unwrap() > 190, "focus mode keeps > max clipped white");
 }
+
+/// #36509: Scan Deviation draws the tolerance band in the one middle colour, whatever the side, and
+/// past it even steps toward the ramp's ends, flat within each; a corner that was not measured or
+/// not sampled hatches its triangles instead, and a mesh without values keeps its own colour.
+#[test]
+fn a_deviation_has_a_neutral_band_and_even_steps() {
+    let Some(c) = capturer() else { return };
+    // The value at the left edge and at the right edge of a flat square facing the view.
+    let square = |left: f32, right: f32| {
+        let mesh = Mesh {
+            positions: vec![Vec3::new(-15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, 15.0), Vec3::new(-15.0, 0.0, 15.0)],
+            normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            tri_face: vec![0, 0],
+            ..Default::default()
+        };
+        picture(c, mesh, Some(vec![left, right, right, left]), AnalysisMode::Deviation { tolerance: 0.1, end: 0.5 })
+    };
+    let at = |img: &[u8], x: f64| {
+        let (px, py) = screen(Vec3::new(x, 0.0, 3.0));
+        pixel(img, px.round() as u32, py.round() as u32)
+    };
+    let flat = |v: f32| at(&square(v, v), 0.0);
+    let middle = flat(0.0);
+    let grey = |p: [u8; 4]| p[0].abs_diff(p[2]) < 12;
+    // The square faces the view, so the light leaves the ramp's own middle colour as it is.
+    let neutral = AnalysisColors::DEFAULT.curvature[1].map(|v| (v * 255.0).round() as u8);
+    assert!((0..3).all(|k| middle[k].abs_diff(neutral[k]) < 4), "{middle:?}, {neutral:?}");
+    assert_eq!((flat(0.099), flat(-0.099), flat(0.1)), (middle, middle, middle), "one colour within the tolerance");
+    // Four even steps of 0.1 to 0.5: each a colour of its own, the same all through it.
+    let plus: Vec<_> = [0.15, 0.25, 0.35, 0.45].into_iter().map(flat).collect();
+    let minus: Vec<_> = [-0.15, -0.25, -0.35, -0.45].into_iter().map(flat).collect();
+    for steps in [&plus, &minus] {
+        let mut seen = vec![middle];
+        seen.extend(steps.iter());
+        assert!(seen.windows(2).all(|w| w[0] != w[1]), "{seen:?}");
+    }
+    assert_eq!((flat(0.11), flat(0.19)), (plus[0], plus[0]));
+    assert_eq!((flat(0.49), flat(7.0)), (plus[3], plus[3]), "past the end the last colour goes on");
+    assert!(plus[3][0] > plus[3][2] && minus[3][2] > minus[3][0], "yellow for plus, blue for minus: {plus:?} {minus:?}");
+    // Across a square from -0.5 to 0.5 the band lies in the middle fifth: 3 mm to either side.
+    let across = square(-0.5, 0.5);
+    assert_eq!([-2.5, 0.0, 2.5].map(|x| at(&across, x)), [middle; 3]);
+    assert!(![-3.5, 3.5].map(|x| at(&across, x)).contains(&middle));
+
+    let row = |img: &[u8]| (-60..=60).map(|k| at(img, f64::from(k) * 0.1)).collect::<std::collections::HashSet<_>>();
+    let failed = row(&square(solidcraft_viewport::NOT_MEASURED, 0.0));
+    assert!(failed.iter().any(|p| p[0] < 40) && failed.iter().any(|p| p[0] > 90) && failed.iter().all(|p| grey(*p)), "{failed:?}");
+    let skipped = row(&square(solidcraft_viewport::NOT_SAMPLED, 0.3));
+    assert!(skipped.len() > 1 && !skipped.contains(&middle) && skipped != failed, "{skipped:?}");
+    let plain = picture(c, sphere(), None, AnalysisMode::Deviation { tolerance: 0.1, end: 0.5 });
+    let (cx, cy, _) = disc();
+    let p = pixel(&plain, cx.round() as u32, cy.round() as u32);
+    assert!(p[2] > p[0], "a body without values keeps its own colour: {p:?}");
+}

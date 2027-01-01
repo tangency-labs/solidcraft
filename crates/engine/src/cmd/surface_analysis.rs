@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "off?: true turns the view analysis on now off. → active: the command id of the view analysis on (inspect.zebra, \
              inspect.draft, inspect.overhang, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.thickness, \
-             inspect.continuity, inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
+             inspect.scan_deviation, inspect.continuity, inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
              off. Read-only without `off`",
         ),
     CommandSpec::new("inspect.continuity", "Continuity Analysis", crate::checked!("inspect.continuity", continuity))
@@ -202,6 +202,7 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Environment => "inspect.environment_map",
             SurfaceAnalysis::Access { .. } => "inspect.accessibility",
             SurfaceAnalysis::Thickness { .. } => "inspect.thickness",
+            SurfaceAnalysis::Deviation { .. } => super::scan_deviation::COMMAND,
         }
     }
 }
@@ -253,6 +254,7 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
         SurfaceAnalysis::Environment => contract::Analysis::Environment,
         SurfaceAnalysis::Access { dir } => contract::Analysis::Access { dir: vector(dir) },
         SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => contract::Analysis::Thickness { min, max, method, focus, edge_margin },
+        SurfaceAnalysis::Deviation { tolerance, end } => contract::Analysis::Deviation { tolerance, end },
     })
 }
 
@@ -739,7 +741,7 @@ pub(super) fn edge_margin_mm(s: &Session, p: &Value, cmd: &str, default: f64) ->
 }
 
 /// Length parameter `key` in mm: a number in the design's length unit or an expression.
-fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
+pub(super) fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
     let e = crate::params::req_expr(cmd, p, key)?;
     expr_mm(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))
 }
@@ -2087,9 +2089,17 @@ mod tests {
         use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, SURFACE_TYPES, StateOverlay, command_state, ribbon_pressed};
         let mut s = Session::default();
         boxed(&mut s, 10.0);
+        let folder = crate::tests::Folder::new("command-state-scan");
+        let path = folder.path("scan.obj");
+        std::fs::write(&path, "v 1 1 10\nv 9 1 10\nv 1 9 10\nf 1 2 3\n").unwrap();
+        s.execute("file.insert_mesh", &json!({"path": path, "units": "mm"})).unwrap();
+        let state = s.world_state().unwrap();
+        let named = |mesh: bool| state.bodies.iter().find(|b| b.body.is_mesh() == mesh).unwrap().name.clone();
+        let (scan, body) = (named(true), named(false));
         let overlay = StateOverlay::default();
         for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS, &SURFACE_TYPES]) {
             let (on, off) = match id {
+                "inspect.scan_deviation" => (json!({"mesh": scan, "body": body}), json!({"clear": true})),
                 "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
                 "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
                 COMPONENT_COLORS | SURFACE_TYPES => (json!({"enabled": true}), json!({"enabled": false})),

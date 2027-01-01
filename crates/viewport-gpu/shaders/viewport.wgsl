@@ -863,6 +863,8 @@ fn overhanging(i: TOut) -> bool {
 /// and in `focus` mode (`u.pull.y > 0.5`) only clipped out-of-range regions are coloured.
 fn thickness_shaded(i: TOut) -> bool {
     if (i.hv == 0u) { return false; }
+    // Scan Deviation (mode 9) colours every triangle with values.
+    if (u.ana.x > 8.5) { return true; }
     if (u.pull.y <= 0.5) { return true; }
     let eps_min = 1e-5 * max(abs(u.ana.z), 1e-3);
     if (i.v > u.ana.z + eps_min) { return true; }
@@ -905,6 +907,23 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         }
         let c = select(0.08, 0.95, white);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x > 8.5) {
+        // Scan Deviation: the middle colour up to `ana.y` to either side of 0, then `ana.w` even
+        // steps to `ana.z`. A corner that was not measured or not sampled has a value no distance
+        // reaches, which carries over its triangles.
+        if (i.v > 1e20) {
+            return out_color(vec4<f32>(clip_hatch(i, u.ana_c[8].rgb, u.ana_c[9].rgb, 1.0), 1.0));
+        }
+        if (i.v < -1e20) {
+            return out_color(vec4<f32>(clip_hatch(i, i.c.rgb, u.ana_c[8].rgb, -1.0) * lit, 1.0));
+        }
+        var place = 0.0;
+        if (abs(i.v) > u.ana.y * (1.0 + 1e-5)) {
+            let past = (abs(i.v) - u.ana.y) / max(u.ana.z - u.ana.y, 1e-12) * u.ana.w;
+            place = sign(i.v) * clamp(floor(past) + 1.0, 1.0, u.ana.w) / u.ana.w;
+        }
+        return out_color(vec4<f32>(ramp(0.5 + 0.5 * place) * lit, 1.0));
     }
     if (u.ana.x > 7.5) {
         // Thickness Analysis: negated thickness on the curvature ramp from `ana.y` (-thick_end)

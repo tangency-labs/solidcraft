@@ -4384,8 +4384,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::escape(app);
-                } else if crate::thickness_job::cancel(app) {
-                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                } else if crate::thickness_job::cancel(app) || crate::scan_deviation::cancel(app) {
+                    // A Thickness analysis or a Scan Deviation measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
                 } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
@@ -11503,7 +11503,8 @@ mod persistent_ribbon_tests {
         let mut h = harness();
         h.app.session.execute("inspect.section", &json!({"plane":"YZ","at":3})).unwrap();
         let cut = h.app.session.section.clone();
-        for id in PERSISTENT_COMMANDS.iter().copied().filter(|id| *id != "inspect.section") {
+        // A Scan Deviation needs its two bodies (`scan_deviation_tests`).
+        for id in PERSISTENT_COMMANDS.iter().copied().filter(|id| !matches!(*id, "inspect.section" | "inspect.scan_deviation")) {
             h.app.session.execute(id, &json!({})).unwrap();
             let before = h.app.session.status_items();
             h.app.session.execute("view.status_items", &json!({})).unwrap();
@@ -11595,11 +11596,23 @@ mod persistent_ribbon_tests {
     }
 
     #[test]
-    fn persistent_commands_derive_all_seven_programmatic_effects_and_clear_without_residue() {
+    fn persistent_commands_derive_every_programmatic_effect_and_clear_without_residue() {
         let mut h = harness();
+        let path = h.dir.join("Scan.obj");
+        std::fs::write(&path, "v 1 1 1\nv 2 1 1\nv 1 2 1\nf 1 2 3\n").unwrap();
+        h.app.session.execute("file.insert_mesh", &json!({"path":path,"units":"mm"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let named = |mesh: bool| state.bodies.iter().find(|b| b.body.is_mesh() == mesh).unwrap().name.clone();
+        let (scan, body) = (named(true), named(false));
         for id in PERSISTENT_COMMANDS {
             assert!(!persistent_pressed(&h.app, id));
-            h.app.session.execute(id, &if *id == "inspect.section" { json!({"plane":"XY"}) } else { json!({}) }).unwrap();
+            let on = match *id {
+                "inspect.section" => json!({"plane":"XY"}),
+                "inspect.scan_deviation" => json!({"mesh":scan,"body":body}),
+                "inspect.continuity" => json!({"body":body}),
+                _ => json!({}),
+            };
+            h.app.session.execute(id, &on).unwrap();
             h.frame(); // Exactly the first output following the engine mutation.
             assert_eq!(h.app.session.status_items().iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), [*id]);
             for c in PERSISTENT_COMMANDS {
