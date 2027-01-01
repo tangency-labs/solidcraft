@@ -330,7 +330,8 @@ pub(super) fn pending_current(app: &SolveApp, pending: &PendingFinal) -> bool {
         && pending.uid == app.session.uid
         && pending.exploded == app.session.exploded
         && pending.lights == app.render_workspace.view.lights.visibility
-        && !app.session.model.is_stale()
+        // Regrade reads the retained master, not the current geometry.
+        && (pending.action == "render.result.regrade" || !app.session.model.is_stale())
         && pending.revision == app.session.revision
         && std::sync::Weak::ptr_eq(&pending.model, &std::sync::Arc::downgrade(&app.session.model.state()))
         && pending.moves == app.session.pending_moves

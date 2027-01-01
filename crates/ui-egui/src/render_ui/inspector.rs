@@ -101,10 +101,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
                 && (view.method != rollback.method || view.penumbra != rollback.penumbra || view.draft.backend != rollback.draft.backend);
             let numerical_editor =
                 matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear);
-            let persisted = if scene_producer_changed {
-                before.and_then(|before| setups::persist_editor(app, &before))
-            } else if numerical_editor {
-                // Preserve existing numerical editor policy for an invalid old draft.
+            let persisted = if scene_producer_changed || numerical_editor {
+                // A missing HDR resource must not trap a user in the old method.
+                // Keep recovery local when the old draft cannot supply a valid baseline.
                 before.ok().map_or(Ok(()), |before| setups::persist_editor(app, &before))
             } else {
                 Ok(())

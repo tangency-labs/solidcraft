@@ -6187,6 +6187,123 @@ mod linear_format_choices {
     }
 
     #[test]
+    fn retained_regrade_runs_while_model_results_are_stale() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+        let host = job::ImageHost::with_executor(Arc::new(Executor(Arc::new(AtomicBool::new(true))))).unwrap();
+        h.app.session.register_render_job_host(host).unwrap();
+        let request = json!({"progressive":true,"samples":2,"linear_exr":true,"settings":{"width":2,"height":2}});
+        let reply = h.app.session.execute("render.start", &request).unwrap();
+        let source = serde_json::from_value(reply["job"].clone()).unwrap();
+        let handle = h.app.session.render_job_handle(source).unwrap();
+        assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+        assert!(handle.frame().unwrap().unwrap().linear_exr().is_some());
+        h.app.render_workspace.view.completed = Some(source);
+        h.app.session.model.results[0].stale = true;
+        assert!(h.app.session.model.is_stale());
+        ribbon::action_ready(&h.app, "render.result.regrade").unwrap();
+        ribbon::perform_job(&mut h.app, "render.result.regrade").unwrap();
+        let regraded = h.app.render_workspace.view.job.unwrap();
+        assert_ne!(source, regraded);
+        let result = h.app.session.render_job_handle(regraded).unwrap();
+        assert_eq!(result.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+        assert!(h.app.session.model.is_stale());
+    }
+
+    #[test]
+    fn retained_regrade_waits_for_live_release_and_keeps_or_rejects_the_exact_master() {
+        for case in ["unchanged", "other selected", "master discarded", "presentation changed"] {
+            let Some(mut h) = live_cpu_fixture() else { return };
+            let host = job::ImageHost::with_executor(Arc::new(Executor(Arc::new(AtomicBool::new(true))))).unwrap();
+            h.app.session.register_render_job_host(host).unwrap();
+            let request = json!({"progressive":true,"samples":2,"linear_exr":true,"settings":{"width":2,"height":2}});
+            let mut retained = Vec::new();
+            for _ in 0..2 {
+                let reply = h.app.session.execute("render.start", &request).unwrap();
+                let id = serde_json::from_value(reply["job"].clone()).unwrap();
+                let handle = h.app.session.render_job_handle(id).unwrap();
+                assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+                let frame = handle.frame().unwrap().unwrap();
+                assert!(frame.linear_exr().is_some());
+                retained.push((id, frame));
+            }
+            let source = retained[0].0;
+            let other = retained[1].0;
+            assert_ne!(source, other);
+            assert_eq!(h.app.session.render_retained_results().unwrap().len(), 2);
+            assert!(!Arc::ptr_eq(&retained[0].1, &retained[1].1));
+            h.app.render_workspace.view.completed = Some(source);
+            h.app.render_workspace.view.result = false;
+            assert!(h.app.render_workspace.view.job.is_none());
+            live::advance(&mut h.app, &h.ctx, 1.0);
+            live::advance(&mut h.app, &h.ctx, 1.3);
+            // Capture is recorded until the next live tick, even if its worker
+            // has already returned. No timing race with the cancellation below.
+            assert_eq!(live::inspect(&h.app)["pending"], true, "{case}");
+            h.app.session.model.results[0].stale = true;
+            assert!(h.app.session.model.is_stale());
+            let presentation = ribbon::presentation(&h.app);
+            ribbon::perform_job(&mut h.app, "render.result.regrade").unwrap();
+            assert!(live::final_pending(&h.app), "{case}");
+            assert!(h.app.render_workspace.view.job.is_none(), "must not submit before releasing Live");
+            assert!(ribbon::perform_job(&mut h.app, "render.result.regrade").is_err(), "must not duplicate a deferred click");
+            match case {
+                "other selected" => {
+                    let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == other).unwrap();
+                    h.app.session.execute("render.result.select", &json!({"index":index})).unwrap();
+                    h.app.render_workspace.view.completed = Some(other);
+                }
+                "master discarded" => {
+                    let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == source).unwrap();
+                    h.app.session.execute("render.result.discard", &json!({"index":index})).unwrap();
+                    h.app.render_workspace.view.completed = Some(other);
+                    assert!(h.app.session.render_job_handle(source).is_err());
+                }
+                "presentation changed" => h.app.render_workspace.view.draft.exposure_ev += 1.0,
+                _ => {}
+            }
+            h.app.status = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                live::advance(&mut h.app, &h.ctx, 1.4);
+                let state = live::inspect(&h.app);
+                if state["pending"] == false && state["draining"] == 0 && !live::final_pending(&h.app) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{case}: deferred action did not drain: {state}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(h.app.session.model.is_stale());
+            match case {
+                "unchanged" | "other selected" => {
+                    let regraded = h.app.render_workspace.view.job.expect("unchanged source must submit once");
+                    assert_ne!(regraded, source);
+                    assert_ne!(regraded, other);
+                    let handle = h.app.session.render_job_handle(regraded).unwrap();
+                    assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+                    let frame = handle.frame().unwrap().unwrap();
+                    let info = frame.presentation().unwrap();
+                    assert_eq!(info.source_job, source);
+                    assert_eq!(info.master_job, source);
+                    assert_eq!(info.presentation, presentation);
+                    assert!(Arc::ptr_eq(&frame.master_source().unwrap(), &retained[0].1));
+                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), 3);
+                }
+                "master discarded" | "presentation changed" => {
+                    assert!(h.app.render_workspace.view.job.is_none(), "must not replace changed intent");
+                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), if case == "master discarded" { 1 } else { 2 });
+                    let status = h.app.status.as_ref().expect("deferred refusal must be visible");
+                    assert!(status.2);
+                    if case == "presentation changed" {
+                        assert_eq!(status.0, h.app.tr_by_id("render.live.final_changed"));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn exr_choices_use_the_actual_retained_final_master_and_keep_selection_during_previews() {
         let mut h = Harness::new();
         h.app.render_workspace.view.studio.linear_exr = true;
@@ -18031,4 +18148,23 @@ fn render_workspace_decal_gpu_images_include_face_decals_only() {
     assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
     h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
     assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+}
+
+#[test]
+fn scene_method_recovers_from_an_incomplete_hdr_draft() {
+    let mut h = render_quality_controls_fixture(ImageMethod::GpuRaytrace, 37);
+    inspector::select_editor(&mut h.app, inspector::Editor::Scene);
+    h.frames(3);
+    let doc = h.app.session.doc.to_json();
+    let history = h.app.session.undo.len();
+    h.app.render_workspace.view.studio.environment = studio::Environment::Hdr;
+    h.app.render_workspace.view.studio.hdr = hdr::Input::Empty;
+    assert!(setups::draft(&h.app).is_err());
+    h.step(&json!({"click":{"handle":"render:method"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:method-raster"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.render_workspace.view.method, ImageMethod::Raster);
+    assert!(setups::draft(&h.app).is_ok());
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
 }

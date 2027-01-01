@@ -1,0 +1,1 @@
+| assets/locales/pending/penumbra-quality-route.json | SolidCraft contributors (selun3) | Penumbra Render startup and quality control messages and translations contributed for the desktop Render action | MIT OR Apache-2.0 |
