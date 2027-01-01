@@ -191,14 +191,12 @@ pub fn pasting_features(app: &SolveApp) -> bool {
         && (!app.session.clipboard.is_empty() || foreign(app).is_some_and(|c| !c.features.is_empty()))
 }
 
-/// The same engine paste serves the keyboard and the Sketches folder/group menus.
-fn paste_features(app: &mut SolveApp, component: u64, path: Vec<u64>) -> Result<Value, String> {
+/// The same engine paste serves the keyboard and the Sketches folder/group menus. The pasted
+/// sketches go into `group`, as `browser.move` takes it.
+fn paste_features(app: &mut SolveApp, component: u64, path: Vec<u64>, group: Option<Value>) -> bool {
     let copy = foreign(app).filter(|c| !c.features.is_empty()).cloned();
-    let from_design = copy.is_some();
-    if let Some(copy) = copy {
-        app.session.foreign_copy = Some(copy);
-    }
-    app.run("timeline.paste", json!({ "component": component, "component_path": path, "from_design": from_design }))
+    let params = json!({ "component": component, "component_path": path, "from_design": copy.is_some() });
+    crate::paste_job::features(app, copy, params, group)
 }
 
 /// Whether copied or cut bodies are what Paste pastes now (a Bodies folder's menu offers them).
@@ -221,20 +219,7 @@ pub fn paste_into_group(
 ) -> bool {
     let (Some(group), Some((component, path))) = (group, into.clone()) else { return paste_into(app, at, false, into) };
     if folder == "sketches" && pasting_features(app) {
-        let Ok(out) = paste_features(app, component, path) else { return false };
-        let items: Vec<String> = out
-            .get("pasted")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("id").and_then(Value::as_u64))
-            .filter(|id| app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })))
-            .map(|id| id.to_string())
-            .collect();
-        if !items.is_empty() {
-            let _ = app.run("browser.move", json!({ "component": component, "folder": "sketches", "items": items, "group": group }));
-        }
-        return true;
+        return paste_features(app, component, path, Some(json!({ "component": component, "folder": "sketches", "group": group })));
     }
     let before = crate::paste_job::latest(app);
     if !paste_into(app, at, false, into) {
@@ -682,7 +667,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
     }
     // Into that component (that placement), each where its original is in the world.
     let (component, path) = into;
-    app.run("timeline.paste", json!({ "component": component, "component_path": path })).is_ok()
+    crate::paste_job::features(app, None, json!({ "component": component, "component_path": path }), None)
 }
 
 /// Place the copied design's origin on the pointed solid surface, otherwise its parent's
@@ -724,7 +709,7 @@ fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
 /// origin; they are selected.
 fn paste_from_design(app: &mut SolveApp, copy: std::sync::Arc<solidcraft_engine::ForeignCopy>, (component, path): (u64, Vec<u64>)) -> bool {
     if !copy.features.is_empty() {
-        return paste_features(app, component, path).is_ok();
+        return paste_features(app, component, path, None);
     }
     // Components go to the target's origin, or where they were in the world (#17621).
     let placement = if app.preferences.paste_components_at_origin { "origin" } else { "world" };
@@ -802,7 +787,7 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     for path in app.copied_placements.clone() {
         let Some(placement) = app.session.occurrence_placement(&path).ok() else { continue };
         // Placed by that placement: a component placed more than once gets it in each.
-        let source = json!({ "occurrence": placement.occurrence, "path": path, "parent": active, "parent_path": base, "in_place": true });
+        let source = json!({ "occurrence": placement.occurrence, "path": path.clone(), "parent": active, "parent_path": base, "in_place": true });
         if new_copy {
             let mut p = source;
             p["component"] = json!(placement.component);
@@ -813,9 +798,11 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         // A paste that can't be done (into itself) has said why.
         let Ok(out) = app.run("occurrence.copy", source) else { return false };
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
+            let from = path;
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
             // Pasted components arrive folded.
             crate::browser::close_placement(app, &path);
+            copies.push(json!({ "from": from, "to": path.clone() }));
             made.push(Sel::Occurrence { path });
         }
         names.push(placement.name);
@@ -826,6 +813,11 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     }
     if new_copy {
         return crate::paste_job::components(app, copies, names, base);
+    }
+
+    // The welds between parts pasted together (#24180 W59); each paste took those inside its own.
+    if copies.len() > 1 && !app.session.doc.welds.is_empty() {
+        let _ = app.run("weld.along", json!({ "copies": copies }));
     }
     let _ = app.run("select.set", json!({ "items": made }));
     app.set_status(format!("Pasted a new instance of {}", names.join(", ")), false);

@@ -282,7 +282,8 @@ impl TightCornerDefinition {
     /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
     /// re-derives their exact offset geometry and rational patch, verifies agreement
     /// with the stored frame, and proves `net` matches the construction within
-    /// `self.tol` (between two planes the ball's surface, or an older body's biquadratic).
+    /// `self.tol` (between two square planes the ball's surface, or an older body's biquadratic;
+    /// between drafted ones the oblique patch). A patch and its net are compared at one degree.
     /// As an exact corner kind, returns `Ok(0.0)`.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
         let geometry = TightCornerSpec::derive_support_geometry(
@@ -325,13 +326,37 @@ impl TightCornerDefinition {
                 // the ball's own surface; a body saved before it (#42251), or a corner between
                 // walls too close to parallel for it, holds the biquadratic patch
                 let ball = spec.ball_patch_from_points(false, sharp_corner, apex)?;
-                if ball.as_ref().is_some_and(is_net)
-                    || is_net(&spec.patch_from_points(false, sharp_corner, apex)?)
-                {
+                if ball.as_ref().is_some_and(is_net) {
+                    return Ok(0.0);
+                }
+                let mut patch = spec.patch_from_points(false, sharp_corner, apex)?;
+                let mut form = form.clone();
+                // Old records have a biquadratic net. After a rigid move, roundoff can make
+                // their square walls minutely oblique; compare the exact forms at one degree,
+                // including swapped U/V, rather than refusing solely on their representation.
+                let degree = patch
+                    .degree(SurfParamType::U)
+                    .max(patch.degree(SurfParamType::V))
+                    .max(form.degree(SurfParamType::U))
+                    .max(form.degree(SurfParamType::V));
+                if degree > 5 {
+                    return Err(refuse(
+                        "a tight corner's net exceeds its exact patch degree",
+                    ));
+                }
+                for param in [SurfParamType::U, SurfParamType::V] {
+                    if patch.degree(param) < degree {
+                        patch.degree_elevate(param, degree)?;
+                    }
+                    if form.degree(param) < degree {
+                        form.degree_elevate(param, degree)?;
+                    }
+                }
+                if net_distance(&patch, &form).is_some_and(|d| d <= self.tol) {
                     return Ok(0.0);
                 }
                 Err(refuse(
-                    "a tight corner's net is neither the ball's surface nor its biquadratic patch",
+                    "a tight corner's net is neither the ball's surface nor its exact rational patch",
                 ))
             }
             TightCornerSupports::Cylindrical(offsets) => {

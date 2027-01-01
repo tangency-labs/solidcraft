@@ -4,11 +4,11 @@ use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
-    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsResult, ColoredComponentsParams, ColoredComponentsResult, CommandEntry,
-    CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
-    DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
-    MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
-    ValueAtParams, ValueAtResult,
+    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsReply, ClassifyPointsResult, ColoredComponentsParams,
+    ColoredComponentsResult, CommandEntry, CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult,
+    DocumentInspectParams, DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    MaterialListResult, MeasureParams, MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult,
+    SketchInspectParams, SketchInspected, ValueAtParams, ValueAtResult,
 };
 use crate::Session;
 use crate::schema::check_body::{CheckBodyParams, CheckBodyResult};
@@ -19,9 +19,12 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
     assert_keys(input_schema_for::<BodyListParams>(), &["at", "body"]);
-    assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
+    assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "classes_only", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
-    assert_keys(input_schema_for::<ValueAtParams>(), &["at", "body", "pull", "values"]);
+    assert_keys(
+        input_schema_for::<ValueAtParams>(),
+        &["angle", "angle_tolerance_deg", "at", "body", "direction", "edge_margin", "method", "pull", "values"],
+    );
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
     assert_keys(input_schema_for::<BodyFeaturesParams>(), &["body"]);
     assert_keys(input_schema_for::<ColoredComponentsParams>(), &["enabled"]);
@@ -1691,6 +1694,64 @@ fn classify_points_handles_hollow_tube_boundary_grid_and_tolerance_band() {
     assert!(s.execute(id, &json!({"body": "Tube", "points": [[1002.5, 372.5, 119.0]], "face": [1000.0, 372.5, 119.0]})).is_err());
 }
 
+/// Below a blind hole (#44841). Plate 40 x 40 x 20 with a pocket 20 x 20 x 4 from below; a drill of
+/// 10 mm goes 12 mm deep from the top at the centre. Its cylinder ends at z = 20 - 12 = 8, and a
+/// 118 degree point goes 5 / tan(59 degrees) further, to a tip with no single normal. The classes alone
+/// name it as on the boundary, whatever is asked with it and in which order. A flat bottom has a
+/// normal, straight up out of the material, and its full reply stays as it was.
+#[cfg(feature = "solidcore")]
+#[test]
+fn classify_points_names_a_drill_tip_without_a_normal() {
+    let id = "inspect.classify_points";
+    let tip = 8.0 - 5.0 / 59f64.to_radians().det_tan();
+    for (hole, z) in [(json!({"type":"drilled", "tip_angle":"118 deg"}), tip), (json!({}), 8.0)] {
+        let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":40, "width":40, "height":20, "body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"corner":[10,10,0], "length":20, "width":20, "height":4, "operation":"cut", "targets":["Plate"]}));
+        let mut hole = hole;
+        for (key, value) in [("position", json!([20, 20, 20])), ("diameter", json!(10)), ("depth", json!(12))] {
+            hole[key] = value;
+        }
+        run(&mut s, "solid.hole", hole);
+        let before = s.design_token();
+        let mut classes = |points: &[f64]| {
+            let points: Vec<_> = points.iter().map(|z| json!([20, 20, z])).collect();
+            let r = run(&mut s, id, json!({"body":"Plate", "points":points, "classes_only":true}));
+            matches::<ClassifyPointsReply>(id, &r, false);
+            assert_eq!(r["classes_only"], true);
+            r["results"].clone()
+        };
+        let (inside, on, outside) = (json!({"class":"inside"}), json!({"class":"on"}), json!({"class":"outside"}));
+        assert_eq!(classes(&[z - 1e-3, z, z + 1e-3]), json!([inside, on, outside]));
+        assert_eq!(classes(&[z + 1e-3, z, z - 1e-3]), json!([outside, on, inside]));
+        for (z, class) in [(z - 1e-3, &inside), (z, &on), (z + 1e-3, &outside)] {
+            assert_eq!(classes(&[z]), json!([class]));
+        }
+        let full = s.execute(id, &json!({"body":"Plate", "points":[[20, 20, z]]}));
+        if z < 8.0 {
+            let refused = full.unwrap_err().to_string();
+            assert!(refused.contains("no single outward normal"), "{refused}");
+        } else {
+            let r = full.unwrap();
+            matches::<ClassifyPointsReply>(id, &r, false);
+            assert_eq!(r["results"][0]["class"], "on");
+            assert!(r["results"][0]["face"].is_string() && r.get("classes_only").is_none(), "{r}");
+            let normal = crate::params::vec3(&r["results"][0]["normal"]).unwrap();
+            assert!((normal - cad_values::Vec3::Z).len() < 1e-12, "{r}");
+        }
+        assert_eq!(s.design_token(), before);
+    }
+}
+
+/// A class that cannot be decided is a word of its own, never "outside".
+#[test]
+fn an_undecided_point_class_has_its_own_name() {
+    use solidcraft_kernel::points::PointLocation;
+    let name = |location| serde_json::to_value(super::PointClassName::from(location)).unwrap();
+    let all = [PointLocation::Inside, PointLocation::Outside, PointLocation::On, PointLocation::Undecided];
+    assert_eq!(all.map(name), ["inside", "outside", "on", "undecided"]);
+}
+
 #[test]
 fn classify_points_refuses_hostile_inputs_in_every_check_mode() {
     let schema = input_schema_for::<ClassifyPointsParams>();
@@ -1707,6 +1768,9 @@ fn classify_points_refuses_hostile_inputs_in_every_check_mode() {
         json!({"body":"Block", "points":[[0,0,0]], "face":null}),
         json!({"body":"Block", "points":[[0,0,0]], "face":{}}),
         json!({"body":"Block", "points":[[0,0,0]], "face":"missing"}),
+        json!({"body":"Block", "points":[[0,0,0]], "classes_only":"yes"}),
+        json!({"body":"Block", "points":[[0,0,0]], "classes_only":null}),
+        json!({"body":"Block", "points":[[0,2,5]], "classes_only":true, "face":[0,2,5]}),
     ];
     for mode in ParamCheck::ALL {
         let mut s = Session { param_check: mode, ..Session::default() };
@@ -1819,7 +1883,7 @@ fn distance_to_body_refuses_mesh_and_open_surface_bodies() {
     assert!(matches!(s.execute(id, &json!({"body":"Sheet", "points":[[1,1,1]]})), Err(crate::EngineError::BadParams { .. })));
 }
 
-/// `inspect.value_at` of both values, checked against its output schema.
+/// Read draft and curvature together and check the output schema.
 fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -> Value {
     let id = "inspect.value_at";
     let r = run(s, id, json!({"body": body, "at": at.into(), "values": ["draft", "curvature"], "pull": pull}));
@@ -1832,6 +1896,88 @@ fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -
 fn curvature(r: &Value) -> [f64; 3] {
     let c = &r["curvature"];
     [num(&c["max_per_mm"]), num(&c["min_per_mm"]), num(&c["min_radius_mm"])]
+}
+
+#[test]
+fn value_at_measures_a_wall_and_uses_the_visible_build_plate() {
+    let mut s = Session::default();
+    let id = "inspect.value_at";
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Plate"}));
+    let params = json!({"body":"Plate","at":[5,5,-0.1],"values":["draft","curvature","thickness","overhang"]});
+    let schema = input_schema_for::<ValueAtParams>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &params));
+    let before = s.design_token();
+    let r = run(&mut s, id, params.clone());
+    matches::<ValueAtResult>(id, &r, false);
+    assert!((num(&r["thickness_mm"]) - 2.0).abs() < 1e-6);
+    assert_eq!(r["overhang_deg"], 90.0);
+    assert_eq!(r["on_build_plate"], true);
+    assert_eq!(r["overhang"], false);
+    assert_eq!(r["draft_deg"], -90.0);
+    assert_eq!(r["curvature"]["max_per_mm"], 0.0);
+    assert!(r.get("note").is_none());
+    let old = value_at(&mut s, "Plate", [5.0, 5.0, -0.1], json!("Z"));
+    let mut original = r;
+    for key in ["thickness_mm", "overhang_deg", "overhang", "on_build_plate"] {
+        original.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(old, original);
+    assert_eq!(s.design_token(), before);
+
+    // A lower, separate part moves the plate. The same underside now counts as overhanging.
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":1,"corner":[20,0,-5],"operation":"new","body_name":"Foot"}));
+    let r = run(&mut s, id, params.clone());
+    assert_eq!(r["on_build_plate"], false);
+    assert_eq!(r["overhang"], true);
+    run(&mut s, "inspect.overhang", json!({"direction":[0,0,-1],"angle":89,"angle_tolerance_deg":1}));
+    let active = s.analysis;
+    let r = run(&mut s, id, params.clone());
+    assert_eq!(r["overhang_deg"], -90.0);
+    assert_eq!(r["draft_deg"], -90.0);
+    let mut query = params;
+    query["direction"] = json!("Z");
+    assert_eq!(run(&mut s, id, query.clone())["overhang"], false);
+    query["angle_tolerance_deg"] = json!(0);
+    assert_eq!(run(&mut s, id, query)["overhang"], true);
+    assert_eq!(s.analysis, active);
+}
+
+#[test]
+fn value_at_distinguishes_a_zero_from_an_excluded_or_open_wall() {
+    let mut s = Session::default();
+    let id = "inspect.value_at";
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Plate"}));
+    let side = run(&mut s, id, json!({"body":"Plate","at":[0,5,1],"values":["overhang"]}));
+    assert_eq!(side["overhang_deg"], 0.0);
+    assert!(side.get("thickness_mm").is_none());
+
+    run(&mut s, "inspect.thickness", json!({"method":"ball","edge_margin":"0.2 mm"}));
+    let active = s.analysis;
+    let mut p = json!({"body":"Plate","at":[0,5,2],"values":["thickness"]});
+    let r = run(&mut s, id, p.clone());
+    matches::<ValueAtResult>(id, &r, false);
+    assert!(r.get("thickness_mm").is_none());
+    assert!(r["note"].as_str().unwrap().contains("edge_margin"));
+    p["edge_margin"] = json!(0);
+    let r = run(&mut s, id, p.clone());
+    assert_eq!(r["thickness_mm"], 0.0);
+    assert!(r.get("note").is_none());
+    p["at"] = json!([5, 5, 2]);
+    assert!((num(&run(&mut s, id, p.clone())["thickness_mm"]) - 2.0).abs() < 1e-6);
+    p["method"] = json!("ray");
+    p["edge_margin"] = json!("0.1 mm");
+    assert!((num(&run(&mut s, id, p)["thickness_mm"]) - 2.0).abs() < 1e-6);
+    assert_eq!(s.analysis, active);
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch":"S","body_name":"Sheet"}));
+    let r = run(&mut s, id, json!({"body":"Sheet","at":[5,5,0],"values":["thickness","overhang"]}));
+    assert!(r.get("thickness_mm").is_none());
+    assert!(r["note"].as_str().unwrap().contains("not closed"));
+    assert!(r["overhang_deg"].is_number());
 }
 
 /// A cylinder of diameter 20 is bent by 1/10 round its axis and by 0 along it: R 10 at every
@@ -1966,7 +2112,10 @@ fn value_at_refuses_what_it_cannot_read_with_a_reason_in_every_mode() {
         (json!({"body":"Block", "at":[0,0,-9e8], "values":both}), "at least 900000000 mm"),
         (json!({"body":"missing", "at":[5,5,10], "values":both}), "no body `missing`"),
         (json!({"body":"", "at":[5,5,10], "values":both}), "`body`"),
-        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"]}), "thickness"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thicknes"]}), "thicknes"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"], "edge_margin":-1}), "edge_margin"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["overhang"], "angle":91}), "angle"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["overhang"], "angle_tolerance_deg":-1}), "angle_tolerance_deg"),
         (json!({"body":"Block", "at":[5,5,10], "values":[]}), "`values`"),
         (json!({"body":"Block", "at":[5,5,10]}), "`values`"),
         (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[0,0,0]}), "`pull` must be"),

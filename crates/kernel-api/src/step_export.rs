@@ -7,6 +7,7 @@
 //! annotation becomes which record is decided above it.
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
+pub use solidcore_record::step::length_unit::LengthUnit;
 pub use solidcore_record::step::protocol::Ap242Edition;
 pub use solidcore_record::step::tables::TableSource;
 use std::collections::BTreeSet;
@@ -76,6 +77,8 @@ pub struct StepHeader {
     pub description: String,
     /// The AP242 edition a STEP file declares (IGES has none).
     pub edition: Ap242Edition,
+    /// The unit a STEP file states its lengths in (an IGES file is in millimetres).
+    pub length_unit: LengthUnit,
 }
 
 /// STEP text and the exact written identity of each input body's faces.

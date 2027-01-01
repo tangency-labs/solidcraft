@@ -95,7 +95,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::solution_array::Solution;
+use crate::geom::solution_array::{Solution, SolutionType};
 use crate::geom::tol::{zone_tol3d, ZONE_TOL_3D};
 use crate::geom::tree::NodeGeomType;
 use crate::heal::gap::{EdgeEdgeGap, VertexEdgeGap};
@@ -2390,8 +2390,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
 /// a non-wire edge in the surface of one of the edge's faces, and (not upstream)
 /// [`QueryFailure::VertexSectorsDisagree`] when it is on a vertex whose edges and faces vote
-/// for different regions ([`local_curve_sector`]; [`ray_fire_kept`] returns that hit with no
-/// region instead), so the caller fires another ray;
+/// for different regions ([`local_curve_sector`]), so the caller fires another ray
+/// ([`ray_fire_kept`] returns these three hits with no region instead);
 /// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
@@ -2438,14 +2438,17 @@ pub fn ray_fire(
 /// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
 /// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
 /// without each face's trimmed cache made again for each ray. (Not upstream) It answers the
-/// ray's hit: at a vertex hit whose votes name more than one region the hit is returned
-/// with no region (`region` `None`) instead of [`QueryFailure::VertexSectorsDisagree`]. Its
+/// ray's hit: a hit that does not tell the start's region (a vertex whose votes name more than
+/// one region, an edge the ray grazes or reaches along one of the edge's faces) is returned
+/// with no region (`region` `None`) instead of the refusal [`leaves_region_unknown`] names. Its
 /// caller, the body's ray fire, reads the hit alone; the point classification and region
-/// nesting, which read the region, fire their next ray on the refusal.
+/// nesting, which read the region, fire their next ray on the refusal. A ray that runs along a
+/// face it starts on is answered with what it meets after its start, not refused for that face
+/// ([`TopologyFailure::HitAtRayStart`]); one that leaves the start's faces at an angle is refused.
 ///
 /// # Errors
 ///
-/// As [`ray_fire`], except [`QueryFailure::VertexSectorsDisagree`].
+/// As [`ray_fire`], except the refusals [`leaves_region_unknown`] names.
 #[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn ray_fire_kept<'e>(
     k: &Kernel,
@@ -2481,14 +2484,27 @@ pub fn ray_fire_kept<'e>(
     )
 }
 
-/// What a ray fire does at a vertex hit whose votes name more than one region
-/// ([`QueryFailure::VertexSectorsDisagree`] from [`local_curve_sector`]).
+/// What a ray fire does at a hit that does not tell the region of the ray's start
+/// ([`leaves_region_unknown`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SplitVertexVote {
     /// The fire fails, so a caller that reads the region fires its next ray.
     Refuse,
     /// The hit is returned with no region, for a caller that reads the hit alone.
     KeepHit,
+}
+
+/// Whether `e` refuses only the region of a ray's start, and not the ray's hit: the hit is
+/// found, and the edges and faces round it do not tell which side the ray comes from.
+fn leaves_region_unknown(e: &SolidError) -> bool {
+    matches!(
+        e.query_failure(),
+        Some(
+            QueryFailure::RayAlongFace
+                | QueryFailure::TangentAlongEdge
+                | QueryFailure::VertexSectorsDisagree
+        )
+    )
 }
 
 /// Shared numeric ray selection and sector classification; the caller supplies the
@@ -2603,8 +2619,33 @@ fn ray_fire_split_vote<'e>(
 
     let mut intersection = PointClassification::new(ray_zone_tol_3d);
 
+    // Not upstream (#44192): a ray that runs along the face it starts on meets that face at its
+    // start, which is refused below. A caller that reads the hit alone asks what the ray meets
+    // next. The solve keeps the nearest hits, and none is nearer than the start, so what comes
+    // after is asked for on its own.
+    let start_tol = EFF_ZERO * (1.0 + start.max_dimension());
+    let candidates: Vec<Solution<CacheObject>> = if split_vote == SplitVertexVote::KeepHit
+        && runs_along_start(
+            k,
+            &mut b,
+            &solutions,
+            start,
+            ray,
+            start_tol,
+            ray_zone_tol_3d,
+        )? {
+        let past = ray_zone_tol_3d.max(b.tolerance());
+        next_face_hit(k, &mut b, start, ray, past)?
+            .into_iter()
+            .collect()
+    } else {
+        (0..solutions.len())
+            .filter_map(|ii| solutions.get(ii).copied())
+            .collect()
+    };
+
     // when no intersections are found - set region = infiniteRegion
-    let Some(first) = solutions.get(0) else {
+    let Some(first) = candidates.first() else {
         // But sometimes callers will set the infinite region to Null... [B111]
         let region = match b.infinite_region() {
             Some(r) => Some(r),
@@ -2621,8 +2662,7 @@ fn ray_fire_split_vote<'e>(
     let mut best = *first;
     let scaled_zero = EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
     let mut min_distance = best.start.solution_value;
-    for ii in 1..solutions.len() {
-        let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;
+    for &this in candidates.iter().skip(1) {
         let distance = this.start.solution_value;
         if distance < min_distance - scaled_zero {
             best = this;
@@ -2648,13 +2688,12 @@ fn ray_fire_split_vote<'e>(
     }
 
     // check solution tolerance for an error
-    let tol = EFF_ZERO * (1.0 + start.max_dimension());
-    if best.start.solution_value < tol {
+    if best.start.solution_value < start_tol {
         return Err(SolidError::topology(
             OP,
             TopologyFailure::HitAtRayStart {
                 distance: best.start.solution_value,
-                tolerance: tol,
+                tolerance: start_tol,
             },
         ));
     }
@@ -2730,65 +2769,15 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
-    // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
-    // sectors, and the next ray is fired instead.
-    if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
-        (intersection.point_class(), intersection.object())
-    {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
-            return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
-        }
-    }
-
     // make temporary [StartPoint,IntersectionPoint] line segement
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
     let ivl = line.natural_interval();
 
-    // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
-    // edge's faces says nothing about the edge's sectors either. Stepping back from the hit runs
-    // in that surface, on the boundary between two sectors, where `local_curve_sector`'s forced
-    // sectoring takes whichever side rounding gives; the sectoring without the force finds the
-    // face coincident, and the next ray is fired instead. A wire edge classifies by its region
-    // alone (`local_curve_sector`).
-    let sectored_edge = match (intersection.point_class(), intersection.object()) {
-        (PointClassType::Edge, Some(EntityRef::Edge(e))) if !edge::is_wire(&b, e)? => Some(e),
-        _ => None,
-    };
-    if let Some(e) = sectored_edge {
-        let sector = edge::find_radial_sector_of_curve(
-            k,
-            b.edit()?,
-            e,
-            intersection.t_param(),
-            &line,
-            &ivl,
-            OrientType::Opposite,
-            false,
-        )?;
-        if sector.coincident_faceuse.is_some() {
-            return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
-        }
-    }
-
-    // Classify from the end of the ray -- the point on the Edge -- back towards
-    // the ray point: Orientation is Opposite.
-    // (Not upstream) A vertex whose votes name more than one region leaves the start's region
-    // unknown, not the hit: a caller that reads the hit alone keeps it.
-    let region = match local_curve_sector(
-        k,
-        b.reborrow(),
-        &line,
-        &ivl,
-        OrientType::Opposite,
-        &intersection,
-    ) {
-        Err(e)
-            if split_vote == SplitVertexVote::KeepHit
-                && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
-        {
-            None
-        }
+    // (Not upstream) A hit that does not tell the start's region leaves the region unknown, not
+    // the hit: a caller that reads the hit alone keeps it.
+    let region = match ray_start_region(k, b.reborrow(), &line, &ivl, &intersection, ray, hit_tol) {
+        Err(e) if split_vote == SplitVertexVote::KeepHit && leaves_region_unknown(&e) => None,
         sectored => sectored?,
     };
 
@@ -2867,6 +2856,144 @@ fn ray_fire_split_vote<'e>(
         region,
         intersection,
     })
+}
+
+/// Whether a ray from `start` along the unit `ray` runs along a face it starts on: one of the
+/// faces at the `solutions` within `start_tol` of the start has `ray` square to its normal there.
+/// So the ray leaves the start in that face's tangent plane, neither into the material behind it
+/// nor away from it. `on_face` is how far `start` may lie from a face it is on. Not upstream.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the normal.
+fn runs_along_start(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    solutions: &crate::geom::solution_array::SolutionArray<CacheObject>,
+    start: Point3,
+    ray: Vec3,
+    start_tol: f64,
+    on_face: f64,
+) -> Result<bool> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    for solution in (0..solutions.len()).filter_map(|ii| solutions.get(ii)) {
+        if solution.start.solution_value >= start_tol {
+            continue;
+        }
+        let object = cache_entity(solution.objects[0].ok_or(null_deref("null solution object"))?)?;
+        faces.extend(match object {
+            EntityRef::Face(f) => vec![f],
+            EntityRef::Edge(e) => edge::faces(b, e, None)?,
+            EntityRef::Vertex(v) => vertex::faces(b, v)?,
+            _ => Vec::new(),
+        });
+    }
+    faces.sort_unstable();
+    faces.dedup();
+    let within = on_face.max(b.tolerance());
+    for f in faces {
+        let normal = native_failure(crate::query::api_queries::face_normal_line_at_point(
+            k,
+            b.edit()?,
+            f,
+            start,
+            within,
+        ))?
+        .flatten();
+        if normal.is_some_and(|n| n.dot(ray).abs() <= EFF_ZERO_SQRT) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The first face the ray from `start` along the unit `ray` goes into or out of farther than `past`
+/// from its start, or the first one along it that ends there, as the ray solve gives a hit; `None`
+/// when there is none. A stretch along a face is no hit, its end at an edge or a vertex is
+/// ([`qbrep::face_hits_and_ends`]). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`qbrep::face_hits_and_ends`]; [`SolidError::InvalidInput`] for a hit face without a surface.
+fn next_face_hit(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    start: Point3,
+    ray: Vec3,
+    past: f64,
+) -> Result<Option<Solution<CacheObject>>> {
+    let ray = qbrep::Ray::new(start, ray)?;
+    let hits = qbrep::face_hits_and_ends(k, b, ray)?;
+    let Some(hit) = hits.into_iter().find(|hit| hit.distance > past) else {
+        return Ok(None);
+    };
+    let surface = face2::surface(b, hit.face)?.ok_or(null_deref("face without a surface"))?;
+    let nearest = crate::query::api_queries::surface_closest_point(k, surface, hit.point)?;
+    let uv = *nearest
+        .uvs
+        .first()
+        .ok_or(null_deref("no surface point at the hit"))?;
+    let mut found = Solution::new();
+    found.solution_type = SolutionType::SingleValue;
+    found.num_objects = 1;
+    found.objects[0] = Some(CacheObject::Face(hit.face));
+    found.num_variables = 2;
+    found.start.solution_value = hit.distance;
+    *found.start.param_mut(0)? = uv.x;
+    *found.start.param_mut(1)? = uv.y;
+    Ok(Some(found))
+}
+
+/// The region a ray's start lies in, read at its hit `hit` by stepping back from the end of
+/// `line`, the ray's stretch from the start to the hit over `ivl` ([`local_curve_sector`]).
+/// `ray` is the unit direction and `hit_tol` the tolerance the hit was found to.
+///
+/// # Errors
+///
+/// (Not upstream) Those [`leaves_region_unknown`] names, for a hit that does not tell the
+/// region; those of [`ray_grazes_edge`], the edge's radial sectoring and
+/// [`local_curve_sector`].
+fn ray_start_region(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    line: &Curve,
+    ivl: &Extent1d,
+    hit: &PointClassification<EntityRef>,
+    ray: Vec3,
+    hit_tol: f64,
+) -> Result<Option<RegionId>> {
+    if let (PointClassType::Edge, Some(EntityRef::Edge(e))) = (hit.point_class(), hit.object()) {
+        // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
+        // sectors, and the next ray is fired instead.
+        if ray_grazes_edge(k, &b, e, hit.t_param(), ray, hit_tol)? {
+            return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
+        }
+        // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
+        // edge's faces says nothing about the edge's sectors either. Stepping back from the hit
+        // runs in that surface, on the boundary between two sectors, where
+        // `local_curve_sector`'s forced sectoring takes whichever side rounding gives; the
+        // sectoring without the force finds the face coincident, and the next ray is fired
+        // instead. A wire edge classifies by its region alone (`local_curve_sector`).
+        if !edge::is_wire(&b, e)? {
+            let sector = edge::find_radial_sector_of_curve(
+                k,
+                b.edit()?,
+                e,
+                hit.t_param(),
+                line,
+                ivl,
+                OrientType::Opposite,
+                false,
+            )?;
+            if sector.coincident_faceuse.is_some() {
+                return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
+            }
+        }
+    }
+
+    // Classify from the end of the ray -- the point on the Edge -- back towards
+    // the ray point: Orientation is Opposite.
+    local_curve_sector(k, b, line, ivl, OrientType::Opposite, hit)
 }
 
 /// The regions of material at the face, the edge or the vertex `object`: those its faces bound.

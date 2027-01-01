@@ -342,7 +342,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
 
 struct ComponentStep<'a> {
     feature: &'a Feature,
-    reserved: BTreeSet<String>,
+    reserved: crate::ReservedBodyNames,
 }
 
 struct ComponentChain<'a> {
@@ -709,6 +709,7 @@ fn eval_component_chain(
         let cached = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning,
             import_report,
             repair,
@@ -811,6 +812,7 @@ mod tests {
                 copy_of: None,
                 mesh: None,
                 unchecked_faces: Vec::new(),
+                own_form: None,
             }],
             vec![kernel::StepNode {
                 name: name.into(),

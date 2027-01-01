@@ -19,6 +19,7 @@ use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
 use super::interference::{BothOrders, CheckedOrder};
+use super::motion::{CableJunctions, Elsewhere};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
     Clearance as ClearanceReply, ClearanceParams, IntendedPair, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds,
@@ -423,6 +424,9 @@ pub(super) struct Checked {
     pub found: Vec<(String, String, Found)>,
     /// For each pair asked for, what the check says of it.
     pub answers: Vec<PairAnswer>,
+    /// For each two cables whose split is listed as intended, what the check says of them away from
+    /// that split, and the gap it found there. `found` and `answers` are about the split itself.
+    pub elsewhere: Vec<(String, String, PairAnswer, Option<Found>)>,
 }
 
 /// What a check says of one pair of bodies.
@@ -1086,14 +1090,53 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     } else {
         Vec::new()
     };
-    // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
+    // Pairs declared intended, for the session or saved in the design (#32248), or cable bodies
+    // meeting right at their shared branch split anchor (#32650), are listed apart.
     // A review names the contact that is the pair's decision.
     let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
+    let cable_junctions = CableJunctions::new(s, &st);
     let mut intended = Vec::new();
+    // A split says nothing about the rest of the two cables (#44956): where they come near each
+    // other again is measured away from it.
+    let (mut near_elsewhere, mut unread_elsewhere) = (Vec::new(), Vec::new());
+    let mut elsewhere = Vec::new();
+    let mut check_elsewhere = |a: &str, b: &str| {
+        let (Some(&i), Some(&j)) = (solid_by_name.get(a), solid_by_name.get(b)) else { return };
+        let (Some(x), Some(y)) = (solid.get(i), solid.get(j)) else { return };
+        let mut say = |answer: PairAnswer, value: Option<Found>| {
+            if reviewed {
+                elsewhere.push((a.to_string(), b.to_string(), answer, value));
+            }
+        };
+        if gap <= 0.0 {
+            say(PairAnswer::Clear, None);
+            return;
+        }
+        match cable_junctions.elsewhere((a, &x.body), (b, &y.body), gap) {
+            Elsewhere::Clear => say(PairAnswer::Clear, None),
+            Elsewhere::Near(d) => {
+                let distance_mm = if d.distance < tolerance { 0.0 } else { d.distance };
+                say(PairAnswer::Found, Some(Found::Gap(distance_mm)));
+                near_elsewhere.push(NearPair {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    distance_mm,
+                    from: d.from.into(),
+                    to: d.to.into(),
+                    overlap_mm3: None,
+                    exact: (!d.exact).then_some(false),
+                });
+            }
+            Elsewhere::Unknown(reason) => {
+                say(PairAnswer::Unmeasured(reason.clone()), None);
+                unread_elsewhere.push(Unchecked { a: a.to_string(), b: Some(b.to_string()), reason, distance_mm: None, exact: None });
+            }
+        }
+    };
     let overlaps: Vec<_> = overlaps
         .into_iter()
-        .filter(|o| match declared.declaration(&o.a, &o.b, reviewed) {
-            Some(d) => {
+        .filter(|o| {
+            if let Some(d) = declared.declaration(&o.a, &o.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: o.a.clone(),
@@ -1104,15 +1147,30 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&o.a, &o.b)
+                && let Some(reason) = cable_junctions.why_overlap(&o.a, &o.b, o.bbox.min, o.bbox.max)
+            {
+                check_elsewhere(&o.a, &o.b);
+                intended.push(IntendedPair {
+                    a: o.a.clone(),
+                    b: o.b.clone(),
+                    reason,
+                    volume_mm3: Some(o.volume_mm3),
+                    distance_mm: None,
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
-    let near: Vec<_> = near
+    let mut near: Vec<_> = near
         .into_iter()
-        .filter(|n| match declared.declaration(&n.a, &n.b, reviewed) {
-            Some(d) => {
+        .filter(|n| {
+            if let Some(d) = declared.declaration(&n.a, &n.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: n.a.clone(),
@@ -1123,11 +1181,31 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&n.a, &n.b)
+                && let Some(reason) = cable_junctions.why_near(&n.a, &n.b, n.from, n.to, n.distance_mm)
+            {
+                check_elsewhere(&n.a, &n.b);
+                intended.push(IntendedPair {
+                    a: n.a.clone(),
+                    b: n.b.clone(),
+                    reason,
+                    volume_mm3: None,
+                    distance_mm: Some(n.distance_mm),
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
+    if !near_elsewhere.is_empty() {
+        near.append(&mut near_elsewhere);
+        near.sort_by(|x, y| x.distance_mm.total_cmp(&y.distance_mm));
+    }
+    unchecked.append(&mut unread_elsewhere);
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -1165,7 +1243,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         review: None,
         param_warnings: Vec::new(),
     };
-    Ok(Checked { reply, found, answers })
+    Ok(Checked { reply, found, answers, elsewhere })
 }
 
 struct PairContext<'a> {

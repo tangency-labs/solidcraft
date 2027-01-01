@@ -13,11 +13,13 @@ Drag a sketched profile along a path to make a solid of the same section all the
 | --- | --- | --- |
 | Profile | The closed sketch shape to sweep, or a planar face of an existing body. | A 0.5 in × 0.25 in rectangle for flat bar. |
 | Path | The curves or edges the profile follows. | A line, an arc and a line for a bend. |
-| Orientation | Turn with Path: the profile turns to stay square to the path, as bent bar does. Keep as Drawn: the profile keeps the direction it was drawn in. Follow Direction: the profile stays square to the path, and the Direction you pick fixes how it turns about the path. | Turn with Path for almost everything. |
+| Orientation | Turn with Path: the profile turns to stay square to the path, as bent bar does. Keep as Drawn: the profile keeps the direction it was drawn in. Follow Direction: the profile stays square to the path, and the Direction you pick fixes how it turns about the path. Square to Faces: the profile stays square to the path and keeps its angle to the faces the path lies on. | Turn with Path for almost everything. |
 | Direction | An axis, sketch line or straight edge, used only with Follow Direction. | The Z axis, to keep a profile upright on a path that climbs. |
-| Rail, Second Rail | Guide curves the profile's edge follows. With a rail, the profile turns and changes size to stay on it. Rails replace Orientation, Twist and End Scale; Rail Fit sets how they reshape the profile. | A curve that widens a handle toward one end. |
+| Faces | The faces of one body the path lies on, used only with Square to Faces. The path may be at most 0.01 mm off them. | The outside of a drum, for a lip that stands straight out along a helix. |
+| Angle to Faces | Only with Square to Faces: turns the profile at the start of the path from how it is drawn. It keeps that angle to the faces. It starts at 0 deg. | 30 deg for a leaning lip. |
+| Rail, Second Rail | Guide curves the profile's edge follows: curves of a sketch, or edges of a body. With a rail, the profile turns and changes size to stay on it. Rails replace Orientation, Twist and End Scale; Rail Fit sets how they reshape the profile. | A curve that widens a handle toward one end. |
 | Operation | New Body when the design has no body yet; otherwise it starts at Join. Cut takes the swept shape out of the part. | Cut for a groove. |
-| Twist (Advanced) | Turns the profile by this angle from the start of the path to the end. It starts at 0 deg. | 90 deg for a twisted bar. |
+| Twist (Advanced) | Turns the profile by this angle from the start of the path to the end. It starts at 0 deg and can go to 50 turns (18000 deg) either way. | 90 deg for a twisted bar, 3600 deg for ten turns of a thread. |
 | End Scale (Advanced) | The profile's size at the end of the path, as a factor of its size at the start. It starts at 1. | 0.5 for a section that tapers to half. |
 | Rail Fit (Advanced) | With a rail: Scale grows the whole profile evenly to meet the rail; Stretch stretches it only toward the rail. | Scale to keep the section's proportions. |
 

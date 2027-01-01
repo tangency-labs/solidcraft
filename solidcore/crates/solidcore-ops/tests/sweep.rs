@@ -827,23 +827,6 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
-/// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
-/// the other way where the check refuses the result.
-fn settled(
-    a: &Body,
-    b: &Body,
-    op: solidcore_ops::boolean::BooleanOp,
-) -> solidcore_ops::Result<Option<Body>> {
-    solidcore_ops::session::settling_contacts(
-        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
-        |made| match made {
-            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
-            Ok(None) => true,
-            Err(_) => false,
-        },
-    )
-}
-
 /// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
 /// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
 /// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
@@ -883,7 +866,7 @@ fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
             let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
             let case =
                 format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
-            let made = settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let made = common::settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
             let Some(made) = made else {
                 assert_eq!(want, 0.0, "{case}: nothing left");
                 continue;
@@ -939,7 +922,9 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
         let section = [circle([0.0, middle, 1.0], Z, [1.0, 0.0, 0.0], wire)];
         let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
         let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
-        let made = settled(&rod, &coil, BooleanOp::Subtract).unwrap().unwrap();
+        let made = common::settled(&rod, &coil, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let report = made.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{turns} turns: {}", report.text);
         let want = PI * (radius * radius * height - wire * wire * pitch * turns);
@@ -1109,7 +1094,7 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
                     made.map(|b| b.map_or(0.0, |b| b.volume(1e-9).unwrap()))
                 };
                 let general = volume(boolean(rod.copy().unwrap(), coil.copy().unwrap(), op));
-                let got = volume(settled(&rod, &coil, op));
+                let got = volume(common::settled(&rod, &coil, op));
                 assert_eq!(
                     got.as_ref().ok(),
                     general.as_ref().ok(),
@@ -3996,6 +3981,135 @@ fn lofted(sections: &[Vec<Curve>], ends: [LoftEnd; 2]) -> Body {
     b
 }
 
+/// With the small end tangent, r = 20 + 10u² and z = a u + (40-a)u²,
+/// a = w sqrt(1700). The second root of z=40 is u=40/(a-40), strictly
+/// inside the wall exactly when a>80; its radius is inside the cap of radius 30.
+/// V = pi int(r² z') du = pi (76000/3 - 80a), or 60934.52 at w=1.8.
+#[test]
+fn a_strengthened_loft_is_refused_when_its_wall_passes_through_its_cap() {
+    rig_fixes();
+    let ring = |z, r| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    for last in [false, true] {
+        let mut sections = vec![ring(0.0, 20.0), ring(40.0, 30.0)];
+        if last {
+            sections.reverse();
+        }
+        let ends = |weight| {
+            if last {
+                [LoftEnd::Free, square_end(weight)]
+            } else {
+                [square_end(weight), LoftEnd::Free]
+            }
+        };
+        let body = loft_with_ends(&sections, true, ends(1.8), false).unwrap();
+        let want = PI * (76000.0 / 3.0 - 80.0 * 1.8 * 1700.0_f64.sqrt());
+        assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
+        // At 1.95 the wall/cap crossing is less than two degrees: still a crossing.
+        for weight in [1.95, 2.0, 2.2, 2.95] {
+            let error = loft_with_ends(&sections, true, ends(weight), false).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::Refused {
+                        operation: "loft",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(if last {
+                    "last section"
+                } else {
+                    "first section"
+                }),
+                "{message}"
+            );
+            assert!(
+                message.contains("lower the strength") && message.contains("farther apart"),
+                "{message}"
+            );
+        }
+    }
+}
+
+/// Moving the upper centre to (25,0,40) gives squared point chords
+/// 2325 + 500 cos(theta). For quarters starting on +x, `end_speeds` takes
+/// A=sqrt(2325+250sqrt(2)) and B=sqrt(2325-250sqrt(2)) at their midpoints,
+/// and averages adjacent values at the joints. The positive rational basis bounds
+/// the resulting speed field by A, attained at theta=0. Thus the wall first passes
+/// through the upper cap at w>80/A, about 1.546, not 1.8. On that meridian
+/// x=20+35u² and z=w A u+(40-w A)u²; the interior root is inside the cap.
+#[test]
+fn a_strengthened_offset_loft_is_checked_against_the_cap_interior() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([25.0, 0.0, 40.0], Z, [1.0, 0.0, 0.0], 30.0)],
+    ];
+    let valid = loft_with_ends(&sections, true, [square_end(1.4), LoftEnd::Free], false).unwrap();
+    assert!(valid.is_manifold_solid().unwrap());
+    assert!(valid.volume(1e-8).unwrap() > 0.0);
+    for weight in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
+        let error = loft_with_ends(&sections, true, [square_end(weight), LoftEnd::Free], false)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Refused {
+                    operation: "loft",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// With the LARGE end tangent, measured from that end, r=30-10u² and
+/// z=40-a u-(40-a)u². At a>80 the wall passes z=0 at u=40/(a-40)<1,
+/// where r>20: outside the small cap. This is a valid flare, not a crossing.
+/// Its signed integral, also its volume, is pi (76000/3 + 260a/3).
+#[test]
+fn a_strengthened_loft_can_flare_past_the_cap_plane_outside_the_cap() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([0.0, 0.0, 40.0], Z, [1.0, 0.0, 0.0], 30.0)],
+    ];
+    let weight = 2.2;
+    let body = loft_with_ends(&sections, true, [LoftEnd::Free, square_end(weight)], false).unwrap();
+    let want = PI * (76000.0 / 3.0 + 260.0 / 3.0 * weight * 1700.0_f64.sqrt());
+    assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
+}
+
+#[test]
+fn strengthened_lofts_keep_holes_tilted_sections_and_intermediate_sections() {
+    rig_fixes();
+    let ring = |z, r| {
+        vec![
+            circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r),
+            circle([0.0, 0.0, z], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], r / 2.0),
+        ]
+    };
+    let ends = [square_end(0.5), square_end(0.5)];
+    let holes = loft_with_ends(&[ring(0.0, 20.0), ring(40.0, 30.0)], true, ends, false).unwrap();
+    assert!(holes.is_manifold_solid().unwrap());
+    let tilted = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([0.0, 0.0, 20.0], Z, [1.0, 0.0, 0.0], 25.0)],
+        vec![circle(
+            [0.0, 0.0, 40.0],
+            [0.0, 0.6, 0.8],
+            [1.0, 0.0, 0.0],
+            30.0,
+        )],
+    ];
+    let valid = loft_with_ends(&tilted, true, ends, false).unwrap();
+    assert!(valid.is_manifold_solid().unwrap());
+}
+
 /// A circle-to-slot loft has exact, mixed-degree rims. The match splits the circle
 /// over the four original slot segments; it must close with independent planar caps.
 #[test]
@@ -4408,6 +4522,64 @@ fn a_loft_with_square_ends_between_coaxial_circles_is_round() {
     assert!((before - 107.528_526).abs() < 1e-5, "{before}");
 }
 
+/// Circles of radius 8, 3 and 4 about one axis, 10 and then 2 apart, the last end G3
+/// (tangency-labs/solidcraft#38677). The straight ways are 5 √5 and √5 long, so the middle
+/// section lies at t = 5/6, and the wall arrives at the last one at the speed √5 / (1/6) = 13.4,
+/// square to its plane, with no bend: over the last sixth that is 2.2 of height where the
+/// sections are 2 apart. The one quartic through the middle section that does so (its knot at
+/// (5/6 + 3)/4 = 23/24) turns far back before it: solving its six conditions, its radius falls
+/// through 0 after the first section, is -32.1 at t = 1/4 and comes back through 0 at t = 0.74.
+/// The wall passes through its own axis twice, so the loft is refused and says why, upright and
+/// leaning. Free at both ends the radius is the parabola through (0, 8), (5/6, 3) and (1, 4),
+/// 8 - 16 t + 12 t², least 8/3 at t = 2/3, and with the sections spaced evenly, 8, 6 and 5 at 0,
+/// 10 and 20, the G3 end keeps the radius between 5 and 8: both build.
+#[test]
+fn a_loft_whose_wall_passes_through_its_axis_is_refused() {
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    for (axis, reference) in [(Z, [1.0, 0.0, 0.0]), ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6])] {
+        let rings = |sections: [(f64, f64); 3]| {
+            sections.map(|(z, r)| vec![circle(axis.map(|a| a * z), axis, reference, r)])
+        };
+        let near = rings([(0.0, 8.0), (10.0, 3.0), (12.0, 4.0)]);
+        let message = loft_with_ends(&near, true, [LoftEnd::Free, end], false)
+            .expect_err("the wall passes through the axis")
+            .to_string();
+        assert!(message.contains("through one point"), "{axis:?}: {message}");
+        let free = loft(&near, 2, true).unwrap();
+        assert!(free.check(CheckLevel::All).unwrap().is_valid());
+        let even = rings([(0.0, 8.0), (10.0, 6.0), (20.0, 5.0)]);
+        lofted(&even, [LoftEnd::Free, end]);
+    }
+}
+
+/// Three circles about the z axis at 0, 10 and 13.5 with a G3 end, their radii 5 less and then 1
+/// more. The straight ways are √125 and √13.25 long, which with the six conditions of the test
+/// above gives one quartic up to its knot, whatever number is added to all three radii: from 8 it
+/// falls to -7.3415, at 0.266 of the way. From 15.325 it falls to -0.0165 there and is below zero
+/// over a fiftieth of the way, between two of 32 even steps, at which it is 0.015 or more: the wall
+/// passes through its axis all the same. From 16.34 it keeps a neck of radius 1 and builds.
+#[test]
+fn a_loft_whose_wall_dips_through_its_axis_for_a_short_way_is_refused() {
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    let rings = |r: f64| {
+        [(0.0, r), (10.0, r - 5.0), (13.5, r - 4.0)]
+            .map(|(z, r)| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)])
+    };
+    let message = loft_with_ends(&rings(15.325), true, [LoftEnd::Free, end], false)
+        .expect_err("the wall passes through the axis")
+        .to_string();
+    assert!(message.contains("through one point"), "{message}");
+    lofted(&rings(16.34), [LoftEnd::Free, end]);
+}
+
 /// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
 /// each point to the next section is square to the planes, it leaves at the straight way's speed
 /// with no bend and no change of bend, so it meets every condition, and the interpolant of each
@@ -4450,6 +4622,43 @@ fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
         volumes.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
         "{volumes:?}"
     );
+}
+
+/// Two squares of side 20, the second turned 0.6 about the line through (0, 0, 2) along y. Its
+/// plane meets the first one's at x = -2 / tan(0.6) = -2.9, inside both, so on the flat walls at
+/// y = -10 and y = 10 the edges of the two sections cross. Square ends leave along the planes'
+/// normals, which have no y, so those walls stay flat with them, and the loft is refused in the
+/// words of the plain one (tangency-labs/solidcraft#38677). 20 further up the planes meet at
+/// x = -32, outside, and the loft builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's sections
+fn a_loft_with_square_ends_whose_walls_fold_says_so_as_a_plain_one_does() {
+    let square = |turn: f64, up: f64| -> Vec<Curve> {
+        let (s, c) = turn.sin_cos();
+        let at = |[x, y]: [f64; 2]| [x * c, y, up + x * s];
+        let corners = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        (0..4)
+            .map(|i| line(at(corners[i]), at(corners[(i + 1) % 4])))
+            .collect()
+    };
+    let folded = Some(Error::Refused {
+        operation: "loft",
+        reason: "the loft's walls fold",
+    });
+    let near = [square(0.0, 0.0), square(0.6, 2.0)];
+    assert_eq!(loft(&near, 1, true).err(), folded, "plain");
+    for ends in [
+        [square_end(1.0), LoftEnd::Free],
+        [LoftEnd::Free, square_end(1.0)],
+        [square_end(1.0); 2],
+    ] {
+        assert_eq!(
+            loft_with_ends(&near, true, ends, false).err(),
+            folded,
+            "{ends:?}"
+        );
+    }
+    lofted(&[square(0.0, 0.0), square(0.6, 22.0)], [square_end(1.0); 2]);
 }
 
 /// `loft_sheet_with_ends` is `loft_with_ends`'s skin without its caps (#20545): between two

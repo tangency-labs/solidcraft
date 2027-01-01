@@ -1702,6 +1702,11 @@ fn bevelled_foot(tolerance: f64) -> Body {
     let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]);
     let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
     let b = cut(&b, [7.0, 7.0, 4.612], [1.0, 1.0, 1.0], [1.0, -1.0, 0.0]);
+    held_at(&b, tolerance)
+}
+
+/// `b` with its edges and vertices held no finer than `tolerance`, as an imported part's are.
+fn held_at(b: &Body, tolerance: f64) -> Body {
     let (mut record, _) = b.to_record().unwrap();
     record.tolerance = tolerance;
     for e in &mut record.edges {
@@ -3119,22 +3124,85 @@ fn stepped_cylinder() -> Body {
     })
 }
 
+/// What the concave line and the convex upright of a step on a cylinder (#42911) gain together,
+/// chamfered `c` and `s`, where the edge left sharp is the arc of the low top. In the frame of
+/// the stepped cylinder (radius `r` about the z axis, the riser on x = 0 with the high part, 10
+/// high, at x > 0 and the low top on z = 0 at x < 0, the upright at y = r):
+/// - the concave chamfer's rails are z = c on the riser and x = -c on the low top, the convex
+///   one's y = r - s on the riser and the upright line through P, at the chord s from the
+///   corner V = (0, r, 0) on the cylinder; the rails cross on the riser at X = (0, r - s, c);
+/// - the corner's face is the cone from X over the arc from P through V to R = (-c, sqrt(r^2 -
+///   c^2)), where the concave chamfer's rail on the low top meets it: above the plan point a
+///   fraction t of the way from X's foot to the circle its height is c (1 - t). In polar
+///   coordinates about X's foot, out to the circle at the distance rho, the material it holds
+///   above z = 0 is the integral of c rho^2 / 6 over the angle from P's direction to R's;
+/// - the high part's 10 above the same sector at x > 0 (from P's direction to the riser's) is
+///   gone: 10 times the integral of rho^2 / 2;
+/// - beside the sector the concave chamfer's wedge, of the height c + x, runs from the line X R
+///   to `y_far` (none: to the cylinder).
+fn step_corner_gains(r: f64, c: f64, s: f64, y_far: Option<f64>) -> f64 {
+    let xh = r - s;
+    let half = det::asin(s / (2.0 * r));
+    let p = [r * det::sin(2.0 * half), r * det::cos(2.0 * half)];
+    let rp = [-c, det::sqrt(r * r - c * c)];
+    let towards = |q: [f64; 2]| det::atan2(q[1] - xh, q[0]);
+    let rho = |f: f64| {
+        let b = xh * det::sin(f);
+        -b + det::sqrt(b * b - (xh * xh - r * r))
+    };
+    let cone = simpson(|f| c * rho(f) * rho(f) / 6.0, towards(p), towards(rp));
+    let high = 10.0
+        * simpson(
+            |f| rho(f) * rho(f) / 2.0,
+            towards(p),
+            std::f64::consts::FRAC_PI_2,
+        );
+    let line = |x: f64| xh + x / -c * (rp[1] - xh);
+    let far = |x: f64| y_far.unwrap_or_else(|| -det::sqrt(r * r - x * x));
+    let wedge = simpson(|x| (c + x) * (line(x) - far(x)), -c, 0.0);
+    wedge + cone - high
+}
+
 /// The stepped cylinder's concave line and its upright, a convex line of the cylinder: the
-/// edge left sharp is then the arc, which no plane through the corner's points holds, and
-/// the corner is refused as before, the body left as it was.
+/// edge left sharp is then the arc, which no plane through the corner's points holds (#42911).
+/// The corner's face is the cone from the rails' crossing over the arc, and the arc keeps its
+/// place on the cylinder.
 #[test]
-fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_still_refused() {
+fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_closed_by_a_cone() {
     all_fixes();
     let b = stepped_cylinder();
-    let (counts, before) = (b.counts().unwrap(), b.volume(1e-10).unwrap());
-    let e = [[0.0, 0.0, 0.0], [0.0, 28.0, 5.0]].map(|p| edge_at(&b, p));
-    let r = blend(&b, Blend::Chamfer, &e, &[0.5], &[], Corners::Filled);
-    assert!(r.is_err(), "{r:?}");
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    assert_eq!(
-        (b.counts().unwrap(), b.volume(1e-10).unwrap()),
-        (counts, before)
-    );
+    for (c, s) in [
+        (0.2, 0.2),
+        (0.5, 0.5),
+        (1.0, 1.0),
+        (2.0, 2.0),
+        (1.5, 0.5),
+        (0.5, 1.5),
+    ] {
+        let want = step_corner_gains(28.0, c, s, None);
+        chamfer_arc_and_line(&b, [0.0, 0.0, 0.0], [0.0, 28.0, 5.0], c, s, 1, want);
+    }
+}
+
+/// #42911's part: the 40 x 40 x 10 plate with the 20 x 40 x 10 block on its half x < 20, cut by
+/// the cylinder of radius 60 about the upright through (20, 60), whose front touches y = 0 at x
+/// = 20 only. Its step's concave line and the convex upright at the front, chamfered together:
+/// the stepped cylinder's corner, turned about the upright through (10, 30) and raised 10, with
+/// the radius 60 and the concave chamfer running to the back face y = 40 (y = 20 there).
+#[test]
+fn the_step_of_an_l_block_cut_by_a_cylinder_is_chamfered_at_its_front() {
+    all_fixes();
+    let b = built(|k| {
+        let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 10.0)?;
+        let block = create_box(k, Point3::new(0.0, 0.0, 10.0), 20.0, 40.0, 10.0)?;
+        let l = boolean_union(k, plate, block)?;
+        let round = create_cylinder(k, Point3::new(20.0, 60.0, 0.0), 60.0, 20.0)?;
+        boolean_intersection(k, l, round)
+    });
+    for (c, s) in [(0.5, 0.5), (1.0, 1.0), (2.0, 2.0), (1.5, 0.5)] {
+        let want = step_corner_gains(60.0, c, s, Some(20.0));
+        chamfer_arc_and_line(&b, [20.0, 20.0, 10.0], [20.0, 0.0, 15.0], c, s, 1, want);
+    }
 }
 
 /// What the chamfers `c` of a pocket's floor add, where the pocket (radius 10, its axis 24 from
@@ -4023,6 +4091,126 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
                 );
             }
         }
+    }
+}
+
+/// The 36 x 26 x 9 block with its bottom edge y = 26 chamfered `old`, then its upright edge
+/// (36, 26) rounded `r`.
+fn chamfered_then_rounded(old: f64, r: f64) -> Body {
+    let b = make_box([0.0; 3], [36.0, 26.0, 9.0]).unwrap();
+    let side = edge_at(&b, [18.0, 26.0, 0.0]);
+    blend(&b, Blend::Chamfer, &[side], &[old], &[], Corners::Filled).unwrap();
+    let upright = edge_at(&b, [36.0, 26.0, 5.0]);
+    blend(&b, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The bottom edge x = 36 of [`chamfered_then_rounded`] and the round's rim after it, chamfered
+/// `d`; `side` is -1 on the block's mirror image in x = 0. The rim's edge is picked at the angle
+/// whose cosine and sine are 0.96 and 0.28, short of the old chamfer.
+fn rim_chamfered(b: &Body, r: f64, d: f64, side: f64) -> Result<(), Error> {
+    let picks = [
+        [side * 36.0, 10.0, 0.0],
+        [side * (36.0 - 0.04 * r), 26.0 - 0.72 * r, 0.0],
+    ]
+    .map(|p| edge_at(b, p));
+    blend(b, Blend::Chamfer, &picks, &[d], &[], Corners::Filled).map(|_| ())
+}
+
+/// The volume of [`chamfered_then_rounded`] with its rim chamfered `d`, the old chamfer `d + e`,
+/// and how far off it the size's difference `e` may leave it.
+///
+/// `e = 0`: at the height `z < d` both strips stand `a = d - z` inside the block, and the round's
+/// strip is a circle of radius `r - a` about the round's own axis, so the section is
+/// `(36 - a)(26 - a) - q (r - a)^2`, `q = 1 - pi / 4`. Over `z` from 0 to `d` that is
+/// `936 d - 31 d^2 + d^3 / 3 - q (r^3 - (r - d)^3) / 3`; above it, `(936 - q r^2)(9 - d)`.
+///
+/// `e` moves the old chamfer's plane by `e` in y, over `x` from 0 to the round's axis at `36 - r`
+/// and heights 0 to `d`: `-(36 - r) d e`. What is left out: the strip's own width there, which
+/// grows with the height (`36 e^2`), and the stretch past the axis up to where the cone and the
+/// plane cross, at most `sqrt(2 |e| r)` wide and so at most `2 d |e| sqrt(2 |e| r)`.
+fn rim_chamfered_volume(r: f64, d: f64, e: f64) -> (f64, f64) {
+    let q = 1.0 - std::f64::consts::FRAC_PI_4;
+    let inner = r - d;
+    let below =
+        936.0 * d - 31.0 * d * d + d * d * d / 3.0 - q * (r * r * r - inner * inner * inner) / 3.0;
+    let above = (936.0 - q * r * r) * (9.0 - d);
+    let past_axis = 2.0 * d * e.abs() * (2.0 * e.abs() * r).sqrt();
+    (below + above - (36.0 - r) * d * e, past_axis + 36.0 * e * e)
+}
+
+/// A chamfer of 1 along a rim (the block's bottom edge and the round after it) that ends on an
+/// older chamfer of `1 + e`. The strip on the round is the cone of radius `r - 1 + z` at the height
+/// `z`; the older chamfer is the plane `r - 1 + z - e` from the round's axis. They cross at
+/// `cos(t) = 1 - e / (r - 1 + z)`, `t` the angle from the cone's line nearest the plane:
+/// `sqrt(2 e (r - 1 + z))` along the rim. For `e = 0` they touch along that line, and for `e < 0`
+/// they come no nearer than `|e|` in the section. A difference that small is within what the body's
+/// edges are held to (1e-5), and the size asked is built; before, `1 - 1e-6` was refused and 1 was
+/// not.
+#[test]
+fn a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size() {
+    all_fixes();
+    let mirror = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let steps = [1e-9, 1e-7, 1e-6, 1e-5];
+    let sizes = steps.iter().flat_map(|&e| [e, -e]).chain([0.0, 1e-4, 1e-3]);
+    for e in sizes {
+        for r in [4.0, 6.0] {
+            for side in [1.0, -1.0] {
+                let what = format!("older chamfer 1 + {e}, round {r}, side {side}");
+                let b = chamfered_then_rounded(1.0 + e, r);
+                if side < 0.0 {
+                    b.transform(&mirror).unwrap();
+                }
+                let made = rim_chamfered(&b, r, 1.0, side);
+                assert!(made.is_ok(), "{what}: {made:?}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let v = b.volume(1e-12).unwrap();
+                let (want, off) = rim_chamfered_volume(r, 1.0, e);
+                // 2e-5: what the edges' tolerance leaves beside the line, a sliver
+                // `sqrt(2 r 5e-5)` wide and 5e-5 deep, and the measurement
+                assert!((v - want).abs() <= off + 2e-5, "{what}: {v} vs {want}");
+                assert_eq!(b.counts().unwrap()[0], 10, "{what}");
+            }
+        }
+    }
+}
+
+/// The same block held at 1e-3, as a STEP file of that accuracy is read: the older chamfer
+/// may then be off by as much, and the new one of 1 builds either way.
+#[test]
+fn a_rim_chamfer_ends_on_an_equal_chamfer_of_a_body_held_at_a_coarse_tolerance() {
+    all_fixes();
+    for old in [1.0 + 1e-3, 1.0, 1.0 - 1e-3] {
+        let b = held_at(&chamfered_then_rounded(old, 4.0), 1e-3);
+        let made = rim_chamfered(&b, 4.0, 1.0, 1.0);
+        assert!(made.is_ok(), "older chamfer {old}: {made:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{old}");
+        let v = b.volume(1e-10).unwrap();
+        let (want, off) = rim_chamfered_volume(4.0, 1.0, old - 1.0);
+        // the sliver of the test above at this tolerance: `sqrt(2 x 4 x 5e-3) = 0.2` wide, at
+        // most 5e-3 deep, over the strip's length of `sqrt 2`
+        assert!((v - want).abs() <= off + 1.5e-3, "{old}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], 10, "{old}");
+    }
+}
+
+/// Past the tolerance the strip has no end on a smaller old chamfer: its lower rail, the circle of
+/// radius `r - 1` about the round's axis, stays `1 - old` short of that chamfer's edge, which is
+/// `r - old` from the axis. It is refused, and the block is as it was.
+#[test]
+fn a_rim_chamfer_that_runs_past_a_smaller_older_chamfer_is_refused() {
+    all_fixes();
+    for old in [1.0 - 1e-3, 0.9, 0.5] {
+        let b = chamfered_then_rounded(old, 4.0);
+        let (before, _) = b.to_record().unwrap();
+        let made = rim_chamfered(&b, 4.0, 1.0, 1.0);
+        assert!(made.is_err(), "older chamfer {old}: {made:?}");
+        assert!(b.to_record().unwrap().0 == before, "{old}: changed");
     }
 }
 

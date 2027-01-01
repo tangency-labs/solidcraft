@@ -22,6 +22,9 @@ use crate::frame_multi_trim;
 use crate::lineage::Traced;
 use crate::{DocError, Document, Feature, FeatureId, FeatureKind, ProfileSel, Result};
 
+#[path = "eval_frame_cut.rs"]
+mod cut;
+pub use cut::{CutFrames, Followed, copy_body_columns};
 #[path = "frame_earlier.rs"]
 mod earlier;
 #[path = "frame_paths.rs"]
