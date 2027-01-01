@@ -79,7 +79,8 @@ pub(crate) fn fold_marker_drag(app: &mut SolveApp) {
     let Some(drag) = app.marker_drag.as_ref().filter(|drag| drag.session == app.session.uid) else { return };
     // Anything else done since keeps its own step.
     let rolls = |step: &solidcraft_engine::Snapshot| step.label == "Roll History Marker";
-    let only_rolls = drag.start.first_step(&app.session.undo).is_some_and(|first| app.session.undo.iter().skip_while(|s| s.id != first.id).all(rolls));
+    let only_rolls =
+        drag.start.first_step(&app.session.undo).is_some_and(|first| app.session.undo.iter().skip_while(|s| s.id != first.id).all(rolls));
     if only_rolls {
         drag.start.fold(&mut app.session.undo);
     }
