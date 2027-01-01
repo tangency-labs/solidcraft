@@ -10,7 +10,8 @@ use std::rc::Rc;
 
 use egui::RichText;
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::bom::View;
+use solidcraft_engine::doc::bom::{self, Amount, View};
+use solidcraft_engine::doc::display_units::{MAX_DECIMALS, NumberFormat, format_number};
 use solidcraft_engine::doc::metadata::{self, BOM_KEYS, FINISH, MATERIAL};
 
 use crate::SolveApp;
@@ -142,8 +143,43 @@ fn text(row: &Value, k: &str) -> String {
     }
 }
 
+fn amount_label(amount: Amount, units: &str) -> String {
+    match amount {
+        Amount::Length(mm) => crate::prefs::format_length(mm, units, 2),
+        Amount::Pieces(n) => {
+            let format = NumberFormat { trailing_zeros: false, ..Default::default() };
+            // Keep a positive fraction visible even below the formatter's smallest decimal place.
+            let value =
+                format_number(n, MAX_DECIMALS, &format).ok().filter(|shown| shown.value > 0.0).map_or_else(|| n.to_string(), |shown| shown.text);
+            tr!("bom.amount.pieces", value = &value)
+        }
+    }
+}
+
+/// Preview the definition's expression, never the sum for a grouped row.
+pub(crate) fn quantity_preview(doc: &solidcraft_engine::doc::Document, expression: &str) -> Result<String, String> {
+    if expression.is_empty() {
+        return Ok(tr!("bom.amount.default").into());
+    }
+    metadata::check_text(metadata::BOM_QUANTITY, expression)
+        .and_then(|()| bom::amount(doc, expression))
+        .map(|amount| amount_label(amount, &doc.units))
+        .map_err(|e| crate::i18n::tr_quantity_error(&e.to_string()))
+}
+
+/// As in the CSV, a count alone needs no additional quantity. An explicit null is different.
+fn row_quantity(row: &Value, units: &str) -> String {
+    let Some(quantity) = row.get("quantity") else { return String::new() };
+    match (quantity.as_f64(), row["quantity_unit"].as_str()) {
+        (Some(n), Some("pieces")) => amount_label(Amount::Pieces(n), units),
+        (Some(mm), Some("mm")) => amount_label(Amount::Length(mm), units),
+        _ if row["quantity_unknown"] == "mixed" => tr!("bom.amount.mixed").into(),
+        _ => tr!("bom.amount.invalid").into(),
+    }
+}
+
 /// The value columns after the item picker.
-const COLUMN_KEYS: [&str; 7] = ["part_number", "description", "count", "revision", "definition", MATERIAL, FINISH];
+const COLUMN_KEYS: [&str; 8] = ["part_number", "description", "count", "quantity", "revision", "definition", MATERIAL, FINISH];
 
 /// The keys a picked row edits, in the order of [`BomPanel::fields`]: [`BOM_KEYS`], then the static
 /// material and the finish.
@@ -353,7 +389,7 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     for (index, warning) in bom["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
         ui_kit::text(ui, &crate::i18n::tr_diagnostic(warning), ui_kit::Text::Note(&format!("bom-warning:{index}")));
     }
-    table(ui, d, rows);
+    table(ui, d, rows, &app.session.doc.units);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
     d.picked.and_then(|i| rows.get(i)).cloned()
@@ -381,9 +417,10 @@ fn flattened_children<'a>(row: &'a Value, prefix: &str) -> Vec<(String, &'a Valu
     out
 }
 
-fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
+fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value], units: &str) {
     let t = Tokens::get();
     let available = ui.available_width();
+    let mut count_width = 0.0_f32;
     let (mut item_width, mut part_width, mut qty_width) = (0.0_f32, 0.0_f32, 0.0_f32);
     let (mut rev_width, mut def_width, mut mat_width, mut finish_width) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     let children_of: Vec<Vec<(String, &Value)>> = rows.iter().enumerate().map(|(i, row)| flattened_children(row, &i.to_string())).collect();
@@ -391,7 +428,8 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         item_width =
             item_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "item")) + if picker { ui.spacing().button_padding.x * 2.0 } else { 0.0 });
         part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
-        qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
+        count_width = count_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
+        qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &row_quantity(row, units)));
         rev_width = rev_width.max(ui_kit::ContentWidth::label(ui, &text(row, "revision")));
         def_width = def_width.max(ui_kit::ContentWidth::label(ui, &text(row, "definition")));
         mat_width = mat_width.max(ui_kit::ContentWidth::label(ui, &text(row, MATERIAL)));
@@ -399,41 +437,66 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     }
     let cap = (available * 0.18).max(t.control_height * 2.0);
     let width_key = ui.make_persistent_id("bom_column_widths");
-    let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(width_key).unwrap_or_default());
+    let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| {
+        let mut widths: Vec<Option<f32>> = m.get_persisted(width_key).unwrap_or_default();
+        if widths.len() == 8 {
+            // The old Qty column held placements. Keep the widths of Revision through Finish.
+            widths.insert(4, None);
+            m.insert_persisted(width_key, widths.clone());
+        }
+        widths
+    });
     let m = |idx: usize| manual.get(idx).copied().flatten();
-    let columns = vec![
+    let description_min = ui_kit::ContentWidth::label(ui, "Description") + t.space_4;
+    let placements = tr!("bom.column.placements");
+    let short = tr!("bom.column.quantity");
+    let mut columns = vec![
         ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)).manual_width(m(0)),
         ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)).manual_width(m(1)),
-        ui_kit::Column::new("Description", 1.0)
-            .flex()
-            .min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4)
-            .manual_width(m(2)),
-        ui_kit::Column::new(tr!("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)).manual_width(m(3)),
-        ui_kit::Column::new(tr!("bom.column.revision"), 0.0).min_content_width(rev_width.min(cap)).manual_width(m(4)),
-        ui_kit::Column::new(tr!("bom.column.definition"), 0.0).min_content_width(def_width.min(cap)).manual_width(m(5)),
-        ui_kit::Column::new("Material", 0.0).min_content_width(mat_width.min(cap)).manual_width(m(6)),
-        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0).min_content_width(finish_width.min(cap)).manual_width(m(7)),
+        ui_kit::Column::new("Description", 1.0).flex().min_content_width(description_min).manual_width(m(2)),
+        ui_kit::Column::new(placements, 0.0).min_content_width(count_width.min(t.control_height * 2.0)).manual_width(m(3)),
     ];
+    // Keep Description readable. If the first four columns would scroll the count out
+    // of view, use the previous Qty width and explain what it counts on hover.
+    let table_width = available.min((ui.clip_rect().right() - ui.cursor().left() - t.space_12 * 2.0).max(0.0));
+    let compact = ui_kit::table_min_width(ui, &columns) > table_width;
+    if compact && let Some(count) = columns.last_mut() {
+        *count = ui_kit::Column::new(short, 0.0).min_content_width(count_width.min(t.control_height * 2.0)).manual_width(m(3));
+    }
+    columns.extend([
+        ui_kit::Column::new(tr!("ui.quantity"), 0.0).min_content_width(qty_width).manual_width(m(4)),
+        ui_kit::Column::new(tr!("bom.column.revision"), 0.0).min_content_width(rev_width.min(cap)).manual_width(m(5)),
+        ui_kit::Column::new(tr!("bom.column.definition"), 0.0).min_content_width(def_width.min(cap)).manual_width(m(6)),
+        ui_kit::Column::new("Material", 0.0).min_content_width(mat_width.min(cap)).manual_width(m(7)),
+        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0).min_content_width(finish_width.min(cap)).manual_width(m(8)),
+    ]);
     let keys = COLUMN_KEYS.to_vec();
     // Every column stays reachable: a narrow panel scrolls the table sideways.
     // Inline labels retain native text selection and copying; only parent items pick a part.
     let rest = |cells: &mut ui_kit::TableRow<'_>, row: &Value| {
         for key in &keys {
             cells.cell(|ui| {
-                let mut value = text(row, key);
+                let numeric = matches!(*key, "count" | "quantity");
+                let mut value = if *key == "quantity" { row_quantity(row, units) } else { text(row, key) };
                 if *key == "description" && value.is_empty() && !keys.contains(&"definition") {
                     value = text(row, "definition");
                 }
                 let layout =
-                    if *key == "count" { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
-                ui.with_layout(layout, |ui| ui_kit::text(ui, &value, if *key == "count" { ui_kit::Text::MonoInline } else { ui_kit::Text::Inline }));
+                    if numeric { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                ui.with_layout(layout, |ui| ui_kit::text(ui, &value, if numeric { ui_kit::Text::MonoInline } else { ui_kit::Text::Inline }));
             });
         }
     };
     ui.scope(|ui| {
-        ui.set_max_width(available.min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
+        ui.set_max_width(table_width);
         ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
-            table.headers_resizable(ui, width_key, |_, _| false);
+            table.headers_resizable(ui, width_key, |ui, column| {
+                if compact && column == 3 {
+                    ui_kit::text(ui, short, ui_kit::Text::Inline).backing_on_hover_text(placements);
+                    return true;
+                }
+                false
+            });
             for (i, row) in rows.iter().enumerate() {
                 let editable = row["components"].as_array().is_some_and(|c| !c.is_empty());
                 let picked = editable && d.picked == Some(i);
@@ -524,6 +587,147 @@ mod tests {
             )
             .unwrap();
         h.frames(4);
+    }
+
+    #[test]
+    fn virtual_item_rounds_the_total_of_three_placements() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Cord","virtual":true,"bom_quantity":"0.7 mm"})).unwrap();
+        for z in [10, 20] {
+            h.app.run("occurrence.copy", json!({"component":"Cord","translate":[0,0,z]})).unwrap();
+        }
+        open_report(&mut h);
+        let row = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2["rows"][0];
+        assert_eq!(row["count"], 3);
+        assert_eq!(super::quantity_preview(&h.app.session.doc, "0.7 mm").unwrap(), "0.70 mm");
+        assert_eq!(super::row_quantity(row, &h.app.session.doc.units), "2.10 mm");
+        assert!(solidcraft_ui_registry::rect_of("dialog:inline:2.10 mm").is_some());
+    }
+
+    #[test]
+    fn virtual_item_shows_inches_in_the_preview_and_report_but_keeps_mm() {
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("component.create", json!({"name":"Cord","virtual":true,"bom_quantity":"25.4 mm"})).unwrap();
+        open_report(&mut h);
+        let row = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2["rows"][0];
+        assert_eq!(row["quantity_unit"], "mm");
+        assert_eq!(row["quantity"].as_f64(), Some(25.4));
+        assert_eq!(super::quantity_preview(&h.app.session.doc, "25.4 mm").unwrap(), "1.000 in");
+        assert!(solidcraft_ui_registry::rect_of("dialog:inline:1.000 in").is_some());
+    }
+
+    #[test]
+    fn virtual_item_shows_fractional_pieces_without_roundoff_noise() {
+        let mut h = Harness::new();
+        for (expression, expected) in [("0.1 + 0.2", "0.3 pcs"), ("1 / 8", "0.125 pcs"), ("1e-9", "0.000000001 pcs")] {
+            assert_eq!(super::quantity_preview(&h.app.session.doc, expression).unwrap(), expected);
+        }
+        h.app.run("component.create", json!({"name":"Clips","virtual":true,"bom_quantity":"0.1 + 0.2"})).unwrap();
+        open_report(&mut h);
+        assert!(solidcraft_ui_registry::rect_of("dialog:inline:0.3 pcs").is_some());
+    }
+
+    /// The preview and the open report round alike and follow the design's units; the report's
+    /// numbers, both exports and the saved expression keep the exact amount.
+    #[test]
+    fn virtual_item_rounds_only_what_it_shows_in_mm_and_inches() {
+        let mut h = Harness::new();
+        for (name, quantity) in [("Cord", "10 mm / 3"), ("Clips", "1 / 3")] {
+            h.app.run("component.create", json!({"name":name,"virtual":true,"bom_quantity":quantity})).unwrap();
+        }
+        open_report(&mut h);
+        for (units, length) in [("mm", "3.33 mm"), ("in", "0.1312 in")] {
+            h.app.run("document.units", json!({"units":units})).unwrap();
+            h.frames(4);
+            for (expression, shown) in [("10 mm / 3", length), ("1 / 3", "0.33333333 pcs")] {
+                assert_eq!(super::quantity_preview(&h.app.session.doc, expression).unwrap(), shown);
+                assert!(solidcraft_ui_registry::rect_of(&format!("dialog:inline:{shown}")).is_some(), "the report shows {shown}");
+            }
+            let (csv, file) = (h.dir.join("exact.csv"), h.dir.join("exact.json"));
+            h.app.run("assembly.bom", json!({"path":csv,"format":"csv"})).unwrap();
+            h.app.run("assembly.bom", json!({"path":file,"format":"json"})).unwrap();
+            let csv = std::fs::read_to_string(csv).unwrap();
+            let report: super::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let open = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2;
+            for (definition, exact, unit, written) in [("Cord", 10.0 / 3.0, "mm", " mm"), ("Clips", 1.0 / 3.0, "pieces", "")] {
+                for rows in [&open["rows"], &report["rows"]] {
+                    let row = rows.as_array().unwrap().iter().find(|r| super::text(r, "definition") == definition).unwrap();
+                    assert_eq!((row["quantity"].as_f64(), row["quantity_unit"].as_str()), (Some(exact), Some(unit)), "{definition} in {units}");
+                }
+                assert!(csv.contains(&format!("\"{exact}{written}\"")), "{csv}");
+            }
+        }
+        let file = h.dir.join("Exact.solidcraft");
+        h.app.run("file.save_as", json!({"path":file,"format":"container"})).unwrap();
+        let mut back = solidcraft_engine_app::session();
+        back.execute("doc.open", &json!({"path":file})).unwrap();
+        for (name, quantity) in [("Cord", "10 mm / 3"), ("Clips", "1 / 3")] {
+            assert_eq!(back.execute("component.metadata", &json!({"component":name})).unwrap()["bom_quantity"], quantity);
+        }
+    }
+
+    #[test]
+    fn virtual_item_tracks_span_in_the_open_report_csv_and_reopened_design() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"span","unit":"mm","expression":"75"})).unwrap();
+        h.app.run("component.create", json!({"name":"Cord","virtual":true,"bom_quantity":"2 * span"})).unwrap();
+        open_report(&mut h);
+        for (span, expected) in [(75, "150.00 mm"), (100, "200.00 mm")] {
+            if span != 75 {
+                h.app.run("parameters.change", json!({"name":"span","expression":span.to_string()})).unwrap();
+                h.frames(4);
+            }
+            let cached = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2;
+            assert_eq!(cached["rows"][0]["count"], 1);
+            assert_eq!(super::row_quantity(&cached["rows"][0], &h.app.session.doc.units), expected);
+            assert!(solidcraft_ui_registry::rect_of(&format!("dialog:inline:{expected}")).is_some());
+        }
+        let file = h.dir.join("Cord.solidcraft");
+        h.app.run("file.save_as", json!({"path":file,"format":"container"})).unwrap();
+        let mut back = solidcraft_engine_app::session();
+        back.execute("doc.open", &json!({"path":file})).unwrap();
+        let part = back.execute("component.metadata", &json!({"component":"Cord"})).unwrap();
+        assert_eq!(part["bom_quantity"], "2 * span");
+        assert_eq!(part["virtual"], true);
+        let csv = h.dir.join("Cord.csv");
+        let report = back.execute("assembly.bom", &json!({"path":csv,"mass":true})).unwrap();
+        let row = &report["rows"][0];
+        assert_eq!(row["count"], 1);
+        assert_eq!(super::row_quantity(row, &back.doc.units), "200.00 mm");
+        assert!(row["mass_g"].is_null());
+        let text = std::fs::read_to_string(csv).unwrap();
+        let mut lines = text.lines();
+        // This fixture contains no embedded commas or quotes.
+        let header: Vec<_> = lines.next().unwrap().split(',').collect();
+        let cord: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!((header[4], header[7], header[9]), ("\"count\"", "\"quantity\"", "\"mass_g\""));
+        assert_eq!((cord[4], cord[7], cord[9]), ("\"1\"", "\"200 mm\"", "\"\""));
+    }
+
+    #[test]
+    fn virtual_item_totals_pieces_and_keeps_unknown_quantities_distinct() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Clips","virtual":true,"bom_quantity":"4"})).unwrap();
+        h.app.run("occurrence.copy", json!({"component":"Clips","translate":[0,0,10]})).unwrap();
+        let csv = h.dir.join("Clips.csv");
+        let bom = h.app.session.execute("assembly.bom", &json!({"path":csv})).unwrap();
+        assert_eq!(bom["rows"][0]["count"], 2);
+        assert_eq!(super::row_quantity(&bom["rows"][0], &h.app.session.doc.units), "8 pcs");
+        let file = std::fs::read_to_string(&csv).unwrap();
+        let fields: Vec<_> = file.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!((fields[4], fields[7]), ("\"2\"", "\"8\""));
+        h.app.run("component.create", json!({"name":"Cord","virtual":true,"bom_quantity":"150 mm"})).unwrap();
+        for part in ["Clips", "Cord"] {
+            h.app.run("component.metadata.set", json!({"component":part,"part_number":"Bundle"})).unwrap();
+        }
+        let mixed = h.app.session.execute("assembly.bom", &json!({"path":csv})).unwrap();
+        assert_eq!(mixed["rows"][0]["count"], 3);
+        assert_eq!(super::row_quantity(&mixed["rows"][0], &h.app.session.doc.units), "Mixed units");
+        let file = std::fs::read_to_string(csv).unwrap();
+        assert_eq!(file.lines().nth(1).unwrap().split(',').nth(7), Some("\"\""));
+        assert_eq!(super::row_quantity(&json!({"count":2}), "mm"), "");
+        assert_eq!(super::row_quantity(&json!({"count":2,"quantity":null,"quantity_unknown":"invalid"}), "mm"), "Invalid");
     }
 
     /// #39156: Escape closes Review and then Bill of Materials, one a press.
@@ -624,7 +828,7 @@ mod tests {
         h.app.run("component.create", json!({"name": "Bracket"})).unwrap();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.run("component.activate", json!({"component": 0})).unwrap();
-        // Select item buttons by their handles because quantity cells can show the same numbers.
+        // Select item buttons by their handles because placement counts can show the same numbers.
         h.app.run("occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]})).unwrap();
         h.app.run("occurrence.copy", json!({"component": "Plate", "translate": [100, 0, 0]})).unwrap();
         open_report(&mut h);
@@ -675,7 +879,7 @@ mod tests {
         h.app.run("component.create", json!({"name": "Plate"})).unwrap();
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
         h.app.run("component.activate", json!({"component": 0})).unwrap();
-        // Two placed, so the Qty cell ("2") isn't mistaken for the row's item number ("1").
+        // Two placed, so the Placements cell ("2") isn't mistaken for the row's item number ("1").
         h.app.run("occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]})).unwrap();
         h.app.run("component.metadata.set", json!({"component": "Plate", "part_number": "PL-100", "revision": "A"})).unwrap();
         open_report(&mut h);
@@ -732,7 +936,7 @@ mod tests {
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
         open_report(&mut h);
         h.frames(2);
-        // The Qty cell reads "1" too, so the row is picked as a click on its item would: no widget name tells them apart.
+        // The Placements cell reads "1" too, so the row is picked as a click on its item would: no widget name tells them apart.
         let row = h.app.session.execute("assembly.bom", &json!({})).unwrap()["rows"][0].clone();
         assert_eq!(row["components"], json!([0]), "the design is the part: {row}");
         let d = h.app.bom.as_mut().unwrap();
@@ -833,7 +1037,7 @@ mod tests {
                 solidcraft_ui_registry::clear_handles();
                 painted = test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
                     ui.set_width(width);
-                    super::table(ui, &mut super::BomPanel::default(), &rows);
+                    super::table(ui, &mut super::BomPanel::default(), &rows, "mm");
                 })
                 .shapes;
             }
@@ -841,23 +1045,24 @@ mod tests {
             let content = solidcraft_ui_registry::count_of("dialog:table:bom:content_width").unwrap() as f32;
             assert!(viewport.width() <= width, "the card stays inside the panel: {viewport:?}");
             assert!(content + 1.0 >= viewport.width(), "the table is never narrower than its card: {width}, {content}, {viewport:?}");
-            for column in ["Rev", "Definition"] {
+            let count_heading = if width <= 280.0 { "Qty" } else { "Placements" };
+            for column in [count_heading, "Quantity", "Rev", "Definition"] {
                 assert!(solidcraft_ui_registry::rect_of(&format!("dialog:column:bom:{column}")).is_some(), "{column} stays reachable at {width}");
             }
             let item = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Item").unwrap();
             let picker = solidcraft_ui_registry::rect_of("dialog:list:0").unwrap();
             assert!(item.contains_rect(picker), "the item picker fits its cell");
             assert!((item.right() - picker.right()).abs() < 1.0, "item numbers align to the right");
-            let qty = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Qty").unwrap();
+            let placements = solidcraft_ui_registry::rect_of(&format!("dialog:table:bom:0:cell:{count_heading}")).unwrap();
             let value = solidcraft_ui_registry::rect_of("dialog:inline:12").unwrap();
-            assert!((qty.right() - value.right()).abs() < 1.0, "quantity is right aligned: {qty:?}, {value:?}");
+            assert!((placements.right() - value.right()).abs() < 1.0, "count is right aligned: {placements:?}, {value:?}");
             let other = solidcraft_ui_registry::rect_of("dialog:inline:34").unwrap();
-            assert!((value.right() - other.right()).abs() < 1.0 && (value.width() - other.width()).abs() < 1.0, "quantities use tabular alignment");
+            assert!((value.right() - other.right()).abs() < 1.0 && (value.width() - other.width()).abs() < 1.0, "counts use tabular alignment");
             let mut numbers = 0;
             let mut truncated_description = false;
             for shape in &painted {
                 if let egui::Shape::Text(text) = &shape.shape {
-                    if text.galley.text() == "Description" && width >= 420.0 {
+                    if text.galley.text() == "Description" {
                         assert!(!text.galley.elided, "the Description header keeps its full label");
                     }
                     if text.galley.text().starts_with("Socket head cap screw") {
@@ -955,8 +1160,11 @@ mod tests {
                 let [x, y] = h.widget(label).unwrap();
                 assert!(panel.contains(egui::pos2(x as f32, y as f32)), "{label} stays inside the whole panel at {width}");
             }
-            let quantity = solidcraft_ui_registry::rect_of("dialog:column:bom:Qty").unwrap();
-            assert!(viewport.expand(1.0).contains_rect(quantity), "quantity is visible at panel width {width}");
+            let count_heading = if width == 280 { "Qty" } else { "Placements" };
+            let placements = solidcraft_ui_registry::rect_of(&format!("dialog:column:bom:{count_heading}")).unwrap();
+            assert!(viewport.expand(1.0).contains_rect(placements), "the placement count is visible at panel width {width}");
+            let count = solidcraft_ui_registry::rect_of("dialog:inline:3").unwrap();
+            assert!(count.left() >= placements.left() - 1.0 && count.right() <= placements.right() + 1.0, "three plate placements fit at {width}");
             let part = solidcraft_ui_registry::rect_of("dialog:column:bom:Part number").unwrap();
             assert!(viewport.expand(1.0).contains_rect(part), "part numbers are visible at panel width {width}");
             if width == 900 {
