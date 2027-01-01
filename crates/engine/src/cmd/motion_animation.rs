@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::Mat;
+use solidcraft_doc::appearance::{FaceLook, Look};
+use solidcraft_doc::config::Column;
 
 use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, unmoved_joints, view_index};
 use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
@@ -21,6 +23,26 @@ use crate::schema::motion_play::UnmovedJoint;
 use crate::view::TrackedOccurrence;
 use crate::{Result, Session};
 use solidcraft_viewport::Camera;
+
+/// Only the finish layer is sampled here. It never writes into the solver's
+/// previous pose or the source design, even in the palette pass.
+fn with_finish(s: &Session, study: &solidcraft_doc::motion::MotionStudy, step: f64, preview: bool, cmd: &str) -> Result<Session> {
+    let mut copy = s.scratch();
+    copy.pending_moves.clone_from(&s.pending_moves);
+    copy.pending_poses.clone_from(&s.pending_poses);
+    if let Some(t) = &study.finish {
+        let state = s.model.state();
+        t.apply(copy.doc_mut(), &state, study.steps, step, preview).map_err(|why| bad(cmd, why))?;
+    }
+    Ok(copy)
+}
+
+fn keyed_study<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<Option<&'a solidcraft_doc::motion::MotionStudy>> {
+    if p.get("study").is_none() {
+        return Ok(None);
+    }
+    Ok(s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).filter(|m| m.finish.is_some()))
+}
 
 /// What the frames show.
 enum Motion {
@@ -58,7 +80,11 @@ fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Resu
                     return Err(bad(cmd, "`back` goes with an exploded `view`"));
                 }
                 let (default, given, plan) = motion_plan(s, p, cmd)?;
-                (default, Motion::Drive(given, plan))
+                if keyed_study(s, p, cmd)?.is_some_and(|study| study.keys.is_empty() && !study.has_model_keys()) {
+                    (default, Motion::None)
+                } else {
+                    (default, Motion::Drive(given, plan))
+                }
             }
         }
     };
@@ -103,7 +129,7 @@ impl Session {
         let keys: &[&str] = if params.contains_key("view") {
             &["view", "back"]
         } else if params.contains_key("study") {
-            &["study"]
+            &["study", "fps"]
         } else if params.contains_key("joint") {
             &["joint", "index", "from", "to"]
         } else {
@@ -117,13 +143,21 @@ impl Session {
         staging.clear_pending_moves();
         let mut stop = None;
         let mut unmoved = Vec::new();
-        for index in 0..output.end {
+        let study = keyed_study(self, selector, cmd)?;
+        let fps =
+            selector.get("fps").map(|v| v.as_f64().filter(|n| (1.0..=50.).contains(n)).ok_or_else(|| bad(cmd, "Invalid frame rate."))).transpose()?;
+        let first = if matches!(motion, Motion::None) { output.start } else { 0 };
+        for index in first..output.end {
             if cancelled() {
                 return Err(crate::EngineError::Cancelled(cmd.into()));
             }
             advance_frame(&mut staging, &mut motion, index, frames, &mut stop, &mut unmoved)?;
             if index >= output.start {
-                visit(index, &staging)?;
+                if let Some(m) = study {
+                    visit(index, &with_finish(&staging, m, m.output_step(index, frames, fps), false, cmd)?)?;
+                } else {
+                    visit(index, &staging)?;
+                }
             }
         }
         Ok(stop.map(|(index, by_loop, by_contact)| {
@@ -174,8 +208,10 @@ pub(super) fn export_with_budget(
             .ok_or_else(|| bad(cmd, format!("`{key}` must be 16…{MAX_SIDE} pixels"))),
     };
     let (width, height) = (side("width", 800)?, side("height", 500)?);
+    let study = keyed_study(s, p, cmd)?;
+    let timeline = study.and_then(|m| m.finish.as_ref());
     let fps = match p.get("fps") {
-        None => 20.0,
+        None => timeline.map_or(20., |t| t.fps),
         Some(v) => v.as_f64().filter(|n| n.is_finite() && (1.0..=50.0).contains(n)).ok_or_else(|| bad(cmd, "`fps` must be 1…50"))?,
     };
     let flag = |key: &str, default: bool| match p.get(key) {
@@ -222,8 +258,16 @@ pub(super) fn export_with_budget(
     let frame_px = width as usize * height as usize;
     let max = MAX_FRAMES.min(if format == OutputFormat::Gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
     let default_max = MAX_FRAMES.min(if format == OutputFormat::Gif { DEFAULT_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
+    let default = if let Some(t) = timeline {
+        t.check(default.saturating_sub(1) as u32).map_err(|e| bad(cmd, e))?;
+        ((default as f64 * fps / t.fps).round() as usize).max(2)
+    } else {
+        default
+    };
     let n = sample_count(p, default.min(default_max), max, cmd)
         .map_err(|_| bad(cmd, format!("`samples` must be 2…{max} for {width} × {height} frames")))?;
+    let range = p.get("png_range").map(|v| crate::schema::motion_animation::parse_png_range(v, format, n).map_err(|e| bad(cmd, e))).transpose()?;
+    let [first, last] = range.unwrap_or([0, n - 1]);
     let camera_moving = camera_keys.is_some();
     let camera_zooming = camera_keys.as_deref().is_some_and(|keys| {
         let Some(first) = keys.first() else { return false };
@@ -260,7 +304,13 @@ pub(super) fn export_with_budget(
             return Err(bad(cmd, "motion exceeds the camera framing range"));
         }
     }
+    let frame_camera = |k| {
+        let u = study.map_or_else(|| k as f64 / (n - 1) as f64, |m| m.output_step(k, n, Some(fps)) / f64::from(m.steps.max(1)));
+        camera_at(&cam, camera_keys.as_deref(), u)
+    };
     let mut ctx = RenderCtx {
+        study,
+        fps,
         section: &cuts,
         guides,
         palette: &palette,
@@ -274,6 +324,10 @@ pub(super) fn export_with_budget(
         active_seq: None,
         seq_disabled: false,
         seq_model: None,
+        // Only a study can reapply a row that was already active before playback.
+        track_looks: s.doc.configs.active.is_some()
+            && p.get("study").is_some()
+            && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|study| !study.configs.is_empty()),
     };
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
@@ -296,8 +350,8 @@ pub(super) fn export_with_budget(
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
                         advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop, &mut unmoved)?;
                         if sample {
-                            let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
-                            let pic = ctx.render_frame(&t1, &frame_cam)?;
+                            let frame_cam = frame_camera(k);
+                            let pic = ctx.render_frame(&t1, &frame_cam, k, n)?;
                             drawn_by = pic.renderer;
                             builder.add_rgba_strided(&pic.rgba, pixel_stride);
                         }
@@ -310,8 +364,8 @@ pub(super) fn export_with_budget(
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
                     advance_frame(&mut t2, &mut motion, k, n, &mut stop, &mut unmoved)?;
-                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
-                    let pic = ctx.render_frame(&t2, &frame_cam)?;
+                    let frame_cam = frame_camera(k);
+                    let pic = ctx.render_frame(&t2, &frame_cam, k, n)?;
                     drawn_by = pic.renderer;
                     encoder.push_frame(&pic.rgba, delay).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
                 }
@@ -322,8 +376,8 @@ pub(super) fn export_with_budget(
                 t.clear_pending_moves();
                 for k in 0..n {
                     advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
-                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
-                    let pic = ctx.render_frame(&t, &frame_cam)?;
+                    let frame_cam = frame_camera(k);
+                    let pic = ctx.render_frame(&t, &frame_cam, k, n)?;
                     drawn_by = pic.renderer;
                     frames.push(pic.rgba);
                 }
@@ -343,8 +397,8 @@ pub(super) fn export_with_budget(
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
-                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
-                let pic = ctx.render_frame(&t, &frame_cam)?;
+                let frame_cam = frame_camera(k);
+                let pic = ctx.render_frame(&t, &frame_cam, k, n)?;
                 drawn_by = pic.renderer;
                 encoder.push_frame(&pic.rgba, delay, 100).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
             }
@@ -357,13 +411,19 @@ pub(super) fn export_with_budget(
         OutputFormat::PngDir => {
             let mut t = frame_session(s);
             t.clear_pending_moves();
-            for k in 0..n {
+            let start = if matches!(motion, Motion::Drive(..)) { 0 } else { first };
+            for k in start..=last {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
-                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
-                let pic = ctx.render_frame(&t, &frame_cam)?;
+                if k < first {
+                    continue;
+                }
+                let frame_cam = frame_camera(k);
+                let pic = ctx.render_frame(&t, &frame_cam, k, n)?;
                 drawn_by = pic.renderer;
-                if k == 0 {
+                if k == first {
                     solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
+                }
+                if k == 0 && range.is_none() {
                     // Remove prior frames only once frame 0 renders so a failed start leaves existing PNGs intact.
                     for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
                         solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
@@ -391,13 +451,19 @@ pub(super) fn export_with_budget(
                 OutputFormat::Apng => "apng",
                 OutputFormat::PngDir => "png",
             },
-            frames: n,
+            frames: last - first + 1,
             width,
             height,
             fps,
             bytes,
             renderer: drawn_by,
-            warning: capture::warning(drawn_by),
+            warning: if timeline.is_some() && drawn_by == "cpu" {
+                Some("CPU snapshots show color and approximate glow. Face images are unlit. Roughness and light transport are not evaluated.")
+            } else if timeline.is_some() {
+                Some("Viewport snapshots approximate glow with color. They do not light other parts.")
+            } else {
+                capture::warning(drawn_by)
+            },
             stop: StudyStop { stopped_at, stopped_by_loop },
             stopped_by_contact,
             unmoved,
@@ -435,9 +501,8 @@ fn apply_camera_fields(base: Camera, fields: &Map<String, Value>, cmd: &str) -> 
     Ok(cam)
 }
 
-fn camera_at(base: &Camera, keys: Option<&[ResolvedCameraKey]>, k: usize, n: usize) -> Camera {
+fn camera_at(base: &Camera, keys: Option<&[ResolvedCameraKey]>, u: f64) -> Camera {
     let Some(keys) = keys else { return *base };
-    let u = k as f64 / (n - 1).max(1) as f64;
     let Some(first) = keys.first() else { return *base };
     let Some(last) = keys.last() else { return *base };
     if u <= first.at {
@@ -496,10 +561,38 @@ fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotM
     out
 }
 
-type ModelStateKey = (Option<String>, Vec<(String, String)>);
+struct ModelStateKey {
+    config: Option<String>,
+    params: Vec<(String, String)>,
+    bodies: Vec<(String, Option<Look>)>,
+    components: Vec<(u64, Option<Look>)>,
+    faces: Option<Vec<FaceLook>>,
+}
 
-fn model_state_key(t: &Session) -> ModelStateKey {
-    (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+fn model_state_key(t: &Session, track_looks: bool) -> ModelStateKey {
+    let mut key = ModelStateKey {
+        config: t.doc.configs.active.clone(),
+        params: t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect(),
+        bodies: Vec::new(),
+        components: Vec::new(),
+        faces: None,
+    };
+    if !track_looks {
+        return key;
+    }
+    // Reapplying the active row can restore a look edited after activation. Rigid
+    // motion slots cannot update colours already uploaded with the scene.
+    let looks = &t.doc.appearances;
+    for column in &t.doc.configs.columns {
+        match column {
+            Column::Appearance(body) => key.bodies.push((body.clone(), looks.bodies.get(body).cloned())),
+            Column::ComponentAppearance(id) => key.components.push((*id, looks.components.get(id).cloned())),
+            // Applying a face column removes and appends overrides in draw order.
+            Column::FaceAppearance(_) if key.faces.is_none() => key.faces = Some(looks.faces.clone()),
+            _ => {}
+        }
+    }
+    key
 }
 
 /// `grid_base_mm` and `grid_factor`, or the default millimetre ladder when they are left out.
@@ -516,9 +609,13 @@ fn animation_ladder(p: &Value) -> std::result::Result<crate::view::GridLadder, S
 }
 
 fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
-    t.doc.configs.active == key.0
-        && t.doc.params.len() == key.1.len()
-        && t.doc.params.iter().zip(&key.1).all(|(p, (n, e))| p.name == *n && p.expr == *e)
+    let looks = &t.doc.appearances;
+    t.doc.configs.active == key.config
+        && t.doc.params.len() == key.params.len()
+        && t.doc.params.iter().zip(&key.params).all(|(p, (n, e))| p.name == *n && p.expr == *e)
+        && key.bodies.iter().all(|(body, look)| looks.bodies.get(body) == look.as_ref())
+        && key.components.iter().all(|(id, look)| looks.components.get(id) == look.as_ref())
+        && key.faces.as_ref().is_none_or(|faces| *faces == looks.faces)
 }
 
 struct RenderCtx<'a> {
@@ -535,6 +632,9 @@ struct RenderCtx<'a> {
     active_seq: Option<(Box<dyn Sequence>, Vec<TrackedOccurrence>)>,
     seq_disabled: bool,
     seq_model: Option<ModelStateKey>,
+    track_looks: bool,
+    study: Option<&'a solidcraft_doc::motion::MotionStudy>,
+    fps: f64,
 }
 
 impl RenderCtx<'_> {
@@ -548,7 +648,18 @@ impl RenderCtx<'_> {
         }
     }
 
-    fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+    fn render_frame(&mut self, t: &Session, cam: &Camera, k: usize, n: usize) -> Result<capture::Picture> {
+        if let Some(study) = self.study {
+            let frame = with_finish(t, study, study.output_step(k, n, Some(self.fps)), true, self.cmd)?;
+            // A pose slot cannot replace already uploaded materials or images.
+            let mut scene =
+                crate::view::scene_with_palette_and_guides(&frame, cam, self.section, crate::view::world_curve_parts, self.palette, self.guides)?;
+            if study.finish.as_ref().is_some_and(|timeline| timeline.tracks.iter().any(|track| track.input.decal())) {
+                scene.transparent = self.transparent;
+                return crate::render_decals::animation_picture(&frame, scene, cam, self.width, self.height, self.cmd);
+            }
+            return self.capture_scene(&mut scene, cam);
+        }
         if self.active_seq.is_some() && !self.seq_model.as_ref().is_some_and(|k| model_state_matches(t, k)) {
             self.active_seq = None;
             self.seq_model = None;
@@ -568,7 +679,7 @@ impl RenderCtx<'_> {
                                 unpremultiply_rgba(&mut pic.rgba);
                             }
                             self.active_seq = Some((seq, tracked));
-                            self.seq_model = Some(model_state_key(t));
+                            self.seq_model = Some(model_state_key(t, self.track_looks));
                             return Ok(pic);
                         }
                         Err(_) if self.renderer.is_some() => {

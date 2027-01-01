@@ -401,6 +401,36 @@ fn decode_decal(c: &Canvas) -> Option<DecodedDecal> {
     Some(DecodedDecal { width, height, rgba: Arc::new(raw), has_alpha })
 }
 
+/// The capture API uploads only solid colours. Reuse the product renderer’s
+/// clipped, placed sheets and encoded images in the depth-tested CPU snapshot.
+pub(crate) fn animation_picture(
+    s: &Session,
+    mut scene: solidcraft_viewport::Scene,
+    cam: &solidcraft_viewport::Camera,
+    width: u32,
+    height: u32,
+    cmd: &str,
+) -> Result<crate::capture::Picture> {
+    let mut product = crate::product_scene::extract(s)?;
+    let textures = apply(s, &mut product, None, true, cmd)?;
+    let first = scene.meshes.len();
+    let mut sheets = Vec::new();
+    if let Some(textures) = textures {
+        for b in textures.bindings() {
+            let sheet = product.meshes.get(b.body_index).ok_or_else(|| bad(cmd, "Missing display sheet."))?;
+            sheets.push(decode_host_map(b).ok_or_else(|| bad(cmd, format!("Check the image for {}.", b.body_name)))?);
+            scene.meshes.push(solidcraft_viewport::SceneMesh::sheet(sheet.mesh.clone(), solidcraft_viewport::Rgb(255, 255, 255)));
+        }
+    }
+    let picture = solidcraft_viewport::render_with_sheets(&scene, cam, width as usize, height as usize, &|index, point| {
+        let image = sheets.get(index.checked_sub(first)?)?;
+        let [u, v] = image.binding.uv(point).ok()?;
+        let [r, g, b, _] = sample_rgba_bilinear(&image.rgba, image.width, image.height, u, v, false);
+        Some([r / 255., g / 255., b / 255.])
+    });
+    Ok(crate::capture::Picture { rgba: picture.rgba, renderer: "cpu" })
+}
+
 fn decode_host_map(binding: &TextureBinding) -> Option<DecodedHostMap> {
     let map = binding.base_color.as_ref()?;
     let decoded = map.decode_encoded(&CancelToken::default()).ok()?;

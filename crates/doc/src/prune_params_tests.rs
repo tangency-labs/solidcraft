@@ -184,6 +184,7 @@ fn every_source() -> Document {
     let joints = vec![crate::CapturedJoint { joint: 77, values: vec![0.0], exprs: vec![Some("capture_joint".into())] }];
     doc.add_feature(crate::FeatureKind::CapturePosition { moves: Vec::new(), joints }, None).unwrap();
     doc.assembly.studies.push(MotionStudy {
+        finish: None,
         id: 1,
         name: "S".into(),
         steps: 10,

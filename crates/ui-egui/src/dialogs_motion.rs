@@ -599,6 +599,12 @@ pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
     shown_study_frame(app).map(|frame| frame.doc.clone())
 }
 
+pub(crate) fn preview_images(app: &SolveApp) -> Option<&Document> {
+    let Kind::Motion(Mo::MotionStudy { study, .. }) = &app.dialog.as_ref()?.kind else { return None };
+    finish_timeline(&app.session, study.as_deref())?;
+    Some(&shown_study_frame(app)?.doc)
+}
+
 /// The routes of this same frame, including an empty set when an anchor cannot resolve.
 pub(crate) fn preview_routes(app: &SolveApp) -> Option<&[(String, Vec<Vec3>)]> {
     shown_study_frame(app).map(|frame| frame.routes.as_slice())
@@ -868,6 +874,27 @@ pub fn ready(app: &SolveApp, k: &Mo) -> bool {
     }
 }
 
+fn finish_timeline<'a>(s: &'a Session, study: Option<&str>) -> Option<&'a solidcraft_engine::doc::motion_finish::Timeline> {
+    let id = study?.parse::<u64>().ok()?;
+    s.doc.assembly.studies.iter().find(|m| m.id == id)?.finish.as_ref()
+}
+
+pub(crate) fn input_label(app: &SolveApp, input: solidcraft_engine::doc::motion_finish::Input) -> &str {
+    use solidcraft_engine::doc::motion_finish::Input;
+    app.tr_by_id(match input {
+        Input::BaseColor => "render.base_color",
+        Input::Roughness => "appearance.roughness",
+        Input::EmissionColor => "motion.finish_glow",
+        Input::Strength => "motion.finish_strength",
+        Input::Mask => "motion.finish_mask",
+        Input::OffsetX => "motion.finish_x",
+        Input::OffsetY => "motion.finish_y",
+        Input::Scale => "ui.morph_scale",
+        Input::Angle => "ui.angle",
+        Input::Image => "motion.finish_images",
+    })
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -898,7 +925,7 @@ pub fn study_params(
             Ok(obj)
         })
         .collect::<Result<_, String>>()?;
-    if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
+    if keys.is_empty() && configs.is_empty() && model_params.is_empty() && finish_timeline(s, study).is_none() {
         // Add Key needs a joint that moves: with none, making one comes first (#36349).
         if s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
             return Err(tr!("motion.no_moving_joint").to_owned());
@@ -1181,6 +1208,7 @@ fn study_model_preview(
     let mut sorted_params = model_params.to_vec();
     sorted_params.sort_by_key(|p| p.step);
     let probe = solidcraft_engine::doc::motion::MotionStudy {
+        finish: None,
         id: 0,
         name: String::new(),
         steps: 0,
@@ -1235,7 +1263,16 @@ fn study_model_preview(
         sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
     }
     let world = sc.world_state().map_err(|e| e.to_string())?;
-    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes() })
+    let id = params.get("study").and_then(Value::as_u64);
+    let doc = if let Some(timeline) = app.session.doc.assembly.studies.iter().find(|m| Some(m.id) == id).and_then(|m| m.finish.as_ref()) {
+        let mut frame = sc.placed_document().into_owned();
+        let last = params["steps"].as_u64().unwrap_or_default() as u32;
+        timeline.apply(&mut frame, &sc.model.state(), last, f64::from(step), true)?;
+        Arc::new(frame)
+    } else {
+        sc.doc.clone()
+    };
+    Ok(StudyFrame { doc, world, routes: sc.shown_routes() })
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
@@ -1305,6 +1342,9 @@ fn save_animation(app: &mut SolveApp, params: Value, mut look: Value, path: Stri
     sc.set_section_state(app.session.section_state());
     let mut work = move || {
         look["study"] = scratch_study(&mut sc, &params)?;
+        if let Some(t) = sc.doc.assembly.studies.iter().find(|m| Some(m.id) == look["study"].as_u64()).and_then(|m| m.finish.as_ref()) {
+            look["fps"] = json!(t.fps);
+        }
         sc.execute("motion.export_animation", &look).map_err(|e| e.to_string())
     };
     if beside {
@@ -1596,7 +1636,8 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     enter |= host.show([Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
-    if moving.is_empty() {
+    let timeline = finish_timeline(&app.session, study.as_deref()).cloned();
+    if moving.is_empty() && timeline.is_none() {
         host.show([Field::hint("ms_no_moving_joints", tr!("motion.no_moving_joint"))]);
         if tracks.is_empty() {
             return enter;
@@ -1643,7 +1684,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
     if *playing {
         let dt = host.frame_delta_seconds().min(0.1);
-        let fps = STEPS_PER_S * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
+        let fps = timeline.as_ref().map_or(STEPS_PER_S, |t| t.fps) * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
         (*step, *playing) = advance(*step, dt * fps, total, *looping);
         host.request_frame_after(std::time::Duration::ZERO);
     }
@@ -1652,6 +1693,28 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     plot::rows(app, host, analysis, (&study_now, generation), step, playing, total, inputs);
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
+    if let Some(timeline) = &timeline {
+        for (index, track) in timeline.tracks.iter().enumerate() {
+            let owners = track.owners.iter().map(|o| o.body.as_str()).collect::<Vec<_>>().join(", ");
+            let label = format!("{} · {owners}", input_label(app, track.input));
+            let (keys, value) = if let Some(seq) = &track.sequence {
+                let image = seq.index(f64::from(now), timeline.fps).map_or_else(|| "–".into(), |i| i.to_string());
+                (vec![seq.start], format!("{image} · {} fps", seq.fps))
+            } else {
+                use solidcraft_engine::doc::motion_finish::Value;
+                let value = match track.sample(f64::from(now)) {
+                    Some(Value::Number(n)) => format!("{n:.3}"),
+                    Some(Value::Color([r, g, b])) => format!("#{r:02X}{g:02X}{b:02X}"),
+                    None => "–".to_owned(),
+                };
+                (track.keys.iter().map(|key| key.step).collect(), value)
+            };
+            host.show([
+                Field::control(&format!("finish_keys_{index}"), Control::Keyframes { label: &label, keys, last: total, now }),
+                Field::value(&format!("finish_value_{index}"), input_label(app, track.input), &value),
+            ]);
+        }
+    }
     let mut remove: Option<usize> = None;
     let mut joint_names: Vec<_> = moving.iter().map(|(_, name, _)| *name).collect();
     joint_names.push(tr!("motion.missing_track_joint"));
@@ -1739,7 +1802,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             Err(e) => *error = Some(e.clone()),
         }
     }
-    let joints_only = configs.is_empty() && model_params.is_empty();
+    let joints_only = configs.is_empty() && model_params.is_empty() && timeline.is_none();
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3354,6 +3417,40 @@ mod tests {
         assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into())]);
         tr.remove_point(10);
         assert!(tr.easings.is_empty() && tr.curves.is_empty());
+    }
+
+    #[test]
+    fn a_finish_only_study_scrubs_without_changing_the_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"body_name":"Lamp","length":10,"width":10,"height":10})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Lamp"],"appearance":"ABS - Blue"})).unwrap();
+        let feature = h.app.session.model.state().body("Lamp").unwrap().feature;
+        h.app
+            .run(
+                "motion.study",
+                json!({"name":"Light","steps":47,"finish":{"fps":24,"tracks":[
+                    {"owners":[{"feature":feature,"body":"Lamp"}],"input":"strength",
+                     "keys":[{"step":0,"value":0,"curve":"linear"},{"step":24,"value":4,"curve":"linear"}]}
+                ]}}),
+            )
+            .unwrap();
+        let saved = h.app.session.doc.clone();
+        h.app.start("motion.study");
+        let Kind::Motion(mo) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("no study") };
+        preset(&h.app.session, mo, &json!({"study":"Light"})).unwrap();
+        for (frame, strength) in [(24., 4.), (0., 0.), (12., 2.)] {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("no study") };
+            *step = frame;
+            h.frame();
+            let shown = preview_doc(&h.app).unwrap();
+            let lamp = &shown.appearances.bodies["Lamp"];
+            assert_eq!(lamp.emissive.map_or(0., |e| e.strength()), strength);
+            assert_eq!(lamp.color != saved.appearances.bodies["Lamp"].color, strength > 0.);
+            assert_eq!(saved, h.app.session.doc);
+        }
+        crate::dialogs::cancel(&mut h.app);
+        assert!(preview_doc(&h.app).is_none());
+        assert_eq!(saved, h.app.session.doc);
     }
 
     #[test]

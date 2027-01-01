@@ -4785,6 +4785,84 @@ fn motion_trace_refreshes_when_intermediate_config_row_changes() {
 }
 
 #[test]
+fn export_animation_refreshes_the_scene_when_the_active_row_restores_a_look() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut s = Session::default();
+    for (body, x) in [("Lamp", 0), ("Other", 24)] {
+        run(&mut s, "solid.box", json!({"body_name": body, "corner": [x, 0, 0], "length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "config.configure", json!({"appearances": ["Lamp"]}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"appearance:Lamp": "ABS - Red"}}));
+    run(&mut s, "config.activate", json!({"row": "On"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Lamp", "Other"], "appearance": "ABS - Blue"}));
+    run(&mut s, "motion.study", json!({"name": "Switch", "steps": 47, "keys": [], "configs": [{"step": 12, "config": "On"}]}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("On"));
+    assert!(!s.doc.configuration_matches());
+    let (doc, undo, redo) = (s.doc.clone(), s.undo.len(), s.redo.len());
+    let cam = crate::view::home_camera(&s).unwrap();
+    s.camera = Some(cam);
+
+    // Nothing moves. Draw each uploaded scene once, so reusing a stale scene
+    // also reuses its pixels, just as a sequence with no slot motions would.
+    struct Still(Vec<u8>);
+    impl crate::capture::Sequence for Still {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            assert!(motions.is_empty());
+            Ok(crate::capture::Picture { rgba: self.0.clone(), renderer: "cpu" })
+        }
+    }
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let uploads = uploads.clone();
+        move |scene, w, h| {
+            uploads.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Box::new(Still(cpu(scene, &cam, w, h)?.rgba))))
+        }
+    });
+    let dir = out_dir("restore-look");
+    let mut request = json!({"study": "Switch", "path": dir, "samples": 48, "fps": 24, "width": 96, "height": 64, "grid": false, "axes": false});
+    super::animation::export_with_sequence(&s, &request, None, Some(&*sr)).unwrap();
+    let png = |k: usize| std::fs::read(dir.join(format!("frame-{:04}.png", k + 1))).unwrap();
+    assert!(png(11) != png(12), "the lamp must change at step 12");
+    assert_eq!(uploads.load(Ordering::Relaxed), 2);
+
+    // Request individual poses out of order and draw each from scratch.
+    for k in [24, 0, 12, 11, 47] {
+        s.visit_animation_poses(
+            &json!({"study": "Switch"}),
+            48,
+            k..k + 1,
+            || false,
+            |i, frame| {
+                assert_eq!(i, k);
+                assert_eq!(frame.doc.configs.active.as_deref(), Some("On"));
+                assert_eq!(frame.doc.appearances.bodies["Lamp"].name, if k < 12 { "ABS - Blue" } else { "ABS - Red" });
+                assert_eq!(frame.doc.appearances.bodies["Other"], doc.appearances.bodies["Other"]);
+                let guides = crate::view::Guides { grid: false, axes: false, ..Default::default() };
+                let scene = crate::view::scene_with_guides(frame, &cam, &[], guides)?;
+                let fresh = cpu(&scene, &cam, 96, 64).unwrap();
+                assert!(png(k) == solidcraft_viewport::png(96, 64, fresh.rgba).unwrap(), "frame {k}");
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    // Palette sampling skips the switch (0, 23, 47). Encoding starts again at blue.
+    uploads.store(0, Ordering::Relaxed);
+    request["path"] = json!(dir.join("cached.gif"));
+    super::animation::export_with_budget(&s, &request, None, Some(&*sr), 96 * 64 * 3).unwrap();
+    assert_eq!(uploads.load(Ordering::Relaxed), 4);
+    request["path"] = json!(dir.join("fresh.gif"));
+    super::animation::export_with_budget(&s, &request, Some(&cpu), None, 96 * 64 * 3).unwrap();
+    assert!(std::fs::read(dir.join("cached.gif")).unwrap() == std::fs::read(dir.join("fresh.gif")).unwrap());
+    assert_eq!((&*s.doc, s.undo.len(), s.redo.len()), (&*doc, undo, redo));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_animation_recreates_gpu_sequence_on_model_key_change_and_two_pass_gif() {
     use std::sync::{Arc, Mutex};
     let mut s = slider_and_hinge_with_params();
@@ -9806,4 +9884,128 @@ fn a_guide_on_a_sharp_corner_is_virtual_not_a_clearance_check() {
         let part = &checked["solved_interference"]["samples"][0]["parts"][0];
         assert_eq!(part["result"], if rounded { "no_overlap" } else { "overlap" }, "{checked}");
     }
+}
+
+#[test]
+fn keyed_display_scrubs_reopens_and_resumes_at_the_same_image() {
+    use solidcraft_doc::{ids::ObjectId, motion_finish::Missing};
+    let mut s = Session::default();
+    let dir = out_dir("display-frames");
+    for (name, x) in [("Lamp", 0), ("Other", 24)] {
+        run(&mut s, "solid.box", json!({"body_name":name,"corner":[x,0,0],"length":10,"width":10,"height":10}));
+    }
+    run(&mut s, "appearance.assign", json!({"bodies":["Lamp","Other"],"appearance":"ABS - Blue"}));
+    let path = dir.join("display.png");
+    let red = solidcraft_viewport::png(4, 2, [255, 0, 0, 255].repeat(8)).unwrap();
+    let green = solidcraft_viewport::png(4, 2, [0, 255, 0, 255].repeat(8)).unwrap();
+    std::fs::write(&path, &red).unwrap();
+    run(&mut s, "canvas.decal", json!({"path":path,"face":[5,5,10],"width":8,"name":"Screen","opacity":1.0}));
+    let second = dir.join("green.png");
+    std::fs::write(&second, &green).unwrap();
+    run(&mut s, "canvas.insert", json!({"path":second,"width":8,"name":"Six"}));
+    run(&mut s, "canvas.edit", json!({"canvas":"Six","visible":false}));
+    let feature = s.model.state().body("Lamp").unwrap().feature;
+    let (screen, six) = (s.doc.canvases[0].id, s.doc.canvases[1].id);
+    let decal = serde_json::json!({"feature":feature,"body":"Lamp","decal":screen});
+    let finish = serde_json::json!({"fps":24,"tracks":[
+        {"owners":[{"feature":feature,"body":"Lamp"}],"input":"strength","keys":[
+            {"step":0,"value":0,"curve":"linear"},{"step":24,"value":4,"curve":"linear"}]},
+        {"owners":[decal],"input":"image","sequence":{"start":0,"fps":12,"repeat":false,"missing":"error",
+            "images":[screen,screen,screen,screen,screen,screen,six]}},
+        {"owners":[decal],"input":"offset_x","keys":[{"step":0,"value":0,"curve":"linear"},{"step":24,"value":2,"curve":"linear"}]},
+        {"owners":[decal],"input":"angle","keys":[{"step":0,"value":0,"curve":"hold"},{"step":12,"value":30,"curve":"linear"}]}
+    ]});
+    run(&mut s, "motion.study", json!({"name":"Display","steps":47,"finish":finish}));
+    let list = run(&mut s, "motion.list", json!({}));
+    assert_eq!(list["studies"][0]["finish"]["tracks"][1]["sequence"]["images"][6], serde_json::json!(six));
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let s = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert_eq!(s.doc.assembly.studies[0].finish.as_ref().unwrap().tracks.len(), 4);
+    let mut renamed = s.doc.as_ref().clone();
+    renamed.rename_body_keys("Lamp", "New lamp");
+    for track in &renamed.assembly.studies[0].finish.as_ref().unwrap().tracks {
+        assert_eq!(track.owners[0].body, "New lamp");
+        assert_eq!(track.owners[0].feature, feature);
+    }
+    let base = s.doc.clone();
+    for (k, frames, fps, step) in [(24, 48, 24, 24), (0, 48, 24, 0), (12, 48, 24, 12), (11, 48, 24, 11), (47, 48, 24, 47), (15, 60, 30, 12)] {
+        let mut calls = 0;
+        s.visit_animation_poses(
+            &json!({"study":"Display","fps":fps}),
+            frames,
+            k..k + 1,
+            || false,
+            |i, frame| {
+                calls += 1;
+                assert_eq!(i, k);
+                let d = &frame.doc;
+                let strength = d.appearances.bodies["Lamp"].emissive.map_or(0., |e| e.strength());
+                assert!((strength - f64::from(step.min(24)) / 6.).abs() < 1e-10);
+                assert_eq!(d.appearances.bodies["Other"], base.appearances.bodies["Other"]);
+                assert!(d.appearances.bodies["Other"].emissive.is_none());
+                let c = &d.canvases[0];
+                assert_eq!(c.bytes(), if step >= 12 { green.as_slice() } else { red.as_slice() });
+                assert!((c.center.x - base.canvases[0].center.x - f64::from(step.min(24)) / 12.).abs() < 1e-10);
+                assert!((c.angle - base.canvases[0].angle - if step >= 12 { 30_f64.to_radians() } else { 0. }).abs() < 1e-10);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+    let full = dir.join("full");
+    let single = dir.join("single");
+    let resumed = dir.join("resumed");
+    let mut params = json!({"path":full,"study":"Display","samples":48,"fps":24,"width":128,"height":96,"grid":false,"axes":false});
+    // A cut on the switch must not restart the display or advance its clock twice.
+    params["camera_keys"] = serde_json::json!([
+        {"at":0., "easing":"step", "yaw":0.},
+        {"at":12. / 47., "yaw":0.7}
+    ]);
+    let export = |p: &Value| super::animation::export_with(&s, p, Some(&cpu)).unwrap();
+    export(&params);
+    params["path"] = json!(single);
+    params["png_range"] = json!([12, 12]);
+    export(&params);
+    assert_eq!(std::fs::read_dir(&single).unwrap().count(), 1);
+    let png = |dir: &std::path::Path, k: usize| std::fs::read(dir.join(format!("frame-{:04}.png", k + 1))).unwrap();
+    assert!(png(&full, 12) == png(&single, 12));
+    let mut retimed = params.clone();
+    retimed["fps"] = json!(30);
+    retimed["samples"] = json!(60);
+    retimed["png_range"] = json!([15, 15]);
+    export(&retimed);
+    assert!(png(&full, 12) == png(&single, 15));
+    params["path"] = json!(resumed);
+    for range in [[0, 11], [12, 47]] {
+        params["png_range"] = json!(range);
+        export(&params);
+    }
+    for k in 0..48 {
+        assert!(png(&full, k) == png(&resumed, k), "frame {k}");
+    }
+    // Same camera, emission and transform. Only the image differs.
+    let mut other = s.scratch();
+    other.doc_mut().assembly.studies[0].finish.as_mut().unwrap().tracks[1].sequence.as_mut().unwrap().images[6] = screen;
+    params["path"] = json!(single);
+    params["png_range"] = json!([12, 12]);
+    super::animation::export_with(&other, &params, Some(&cpu)).unwrap();
+    assert!(png(&full, 12) != png(&single, 12));
+    let mut timeline = base.assembly.studies[0].finish.clone().unwrap();
+    for policy in [Missing::Error, Missing::Hold, Missing::Hide] {
+        let seq = timeline.tracks[1].sequence.as_mut().unwrap();
+        seq.images[6] = ObjectId::numbered(9981);
+        seq.missing = policy;
+        let mut doc = base.as_ref().clone();
+        let result = timeline.apply(&mut doc, &s.model.state(), 47, 12., false);
+        if policy == Missing::Error {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(doc.canvases[0].visible, policy == Missing::Hold);
+            assert_eq!(doc.canvases[0].bytes(), red.as_slice());
+        }
+    }
+    assert_eq!(s.doc, base);
+    std::fs::remove_dir_all(dir).unwrap();
 }

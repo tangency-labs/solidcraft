@@ -273,13 +273,14 @@ fn placed_canvases_filtered(app: &SolveApp, decals_only: bool) -> Vec<(&Canvas, 
     use solidcraft_engine::doc::{WorldNames, apply_point, is_identity};
     use solidcraft_engine::schema::view_navigation::IsolateShow;
 
-    let doc = &app.session.doc;
+    let preview = crate::dialogs_motion::preview_images(app);
+    let doc = preview.unwrap_or(&app.session.doc);
     if doc.canvases.is_empty() || app.session.folder_hidden(crate::browser::CANVASES) {
         return Vec::new();
     }
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
-    let placed = app.session.placed_document();
+    let placed = preview.map_or_else(|| app.session.placed_document(), std::borrow::Cow::Borrowed);
     let placements = placed.placements();
     let isolated = !decals_only && parts_isolated(app) && app.preferences.isolate_others == IsolateShow::Hidden;
     let world_names = std::cell::OnceCell::new();

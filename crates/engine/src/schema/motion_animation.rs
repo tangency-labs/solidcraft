@@ -191,6 +191,7 @@ pub(crate) fn parse_background(v: &Value) -> Result<AnimationBackground, String>
 /// an APNG, or a folder of PNG frames. The design is not changed, nor its placements.
 #[derive(Debug)]
 pub struct ExportAnimationParams {
+    pub png_range: Option<[usize; 2]>,
     /// The `.gif` file, `.apng` file, or the folder for the PNG frames.
     pub path: String,
     /// The frame size, in pixels.
@@ -211,6 +212,14 @@ pub struct ExportAnimationParams {
     pub camera_keys: Option<Vec<CameraKeySpec>>,
     /// The frames asked for, if any.
     pub samples: Option<usize>,
+}
+
+pub(crate) fn parse_png_range(v: &Value, format: OutputFormat, n: usize) -> Result<[usize; 2], String> {
+    let range = serde_json::from_value::<[usize; 2]>(v.clone()).map_err(|_| "Give two zero-based PNG frame numbers.".to_string())?;
+    if format != OutputFormat::PngDir || range[0] > range[1] || range[1] >= n {
+        return Err("Use an inclusive range within a PNG sequence.".into());
+    }
+    Ok(range)
 }
 
 impl ExportAnimationParams {
@@ -246,7 +255,21 @@ impl ExportAnimationParams {
                     .ok_or_else(|| format!("`samples` must be 2…{max} for {width} × {height} frames"))?,
             ),
         };
-        Ok(ExportAnimationParams { path: path.to_string(), width, height, fps, grid, axes, background, motion, camera, camera_keys, samples })
+        let png_range = o.get("png_range").map(|v| parse_png_range(v, format, samples.unwrap_or(max))).transpose()?;
+        Ok(ExportAnimationParams {
+            png_range,
+            path: path.to_string(),
+            width,
+            height,
+            fps,
+            grid,
+            axes,
+            background,
+            motion,
+            camera,
+            camera_keys,
+            samples,
+        })
     }
 }
 
@@ -596,6 +619,7 @@ impl JsonSchema for ExportAnimationParams {
                         "additionalProperties": false
                     }
                 },
+                "png_range": {"description":"First and last PNG frame, zero-based and inclusive. Other files are kept.","type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},
                 "samples": {
                     "description": format!(
                         "How many frames, 2…{MAX_FRAMES}, with at most 2^30 pixels in all for explicit GIF `samples` and PNG frames \
