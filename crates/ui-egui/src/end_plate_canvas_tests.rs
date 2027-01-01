@@ -707,7 +707,7 @@ fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f6
 /// changes nothing, whatever the design's unit.
 #[test]
 fn accepting_an_end_plate_value_unchanged_keeps_the_plate() {
-    for (unit, shown) in [("mm", "80"), ("in", "80 mm")] {
+    for unit in ["in", "mm"] {
         let mut h = editor();
         std::sync::Arc::make_mut(&mut h.app.session.doc).units = unit.into();
         if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -721,7 +721,7 @@ fn accepting_an_end_plate_value_unchanged_keeps_the_plate() {
         let at = label_rect(&w, &view).center();
         h.step(&json!({"click": [at.x, at.y]})).unwrap();
         h.frames(3);
-        assert_eq!(canvas(&h, unit).1.big.edit.map(|e| e.2).as_deref(), Some(shown), "{unit}");
+        assert_eq!(canvas(&h, unit).1.big.edit.map(|e| e.2).as_deref(), Some("80"), "{unit}");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.frames_after_preview(5);
         let (after, c, _) = canvas(&h, unit);

@@ -710,11 +710,9 @@ fn fmt(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0 + 0.0)
 }
 
-/// The text dimension `d`'s value box opens with. The sketch is in millimetres and a bare number is
-/// read in the design's unit, so a design in another unit has the unit written out.
-fn box_text(unit: &str, d: Option<&Dim>) -> String {
-    let number = fmt(d.map_or(0.0, |d| d.value.abs()));
-    if unit == "mm" { number } else { format!("{number} mm") }
+/// The text dimension `d`'s value box opens with: its size in the sketch's millimetres, rounded.
+fn box_text(d: Option<&Dim>) -> String {
+    fmt(d.map_or(0.0, |d| d.value.abs()))
 }
 
 /// `pts` with its first point again at the end: the outline drawn round.
@@ -992,7 +990,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let d = before.iter().find(|d| d.key == key);
-                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), box_text(crate::length_input::unit(&app.session.doc), d), false));
+                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), box_text(d), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
             _ if k.canvas.hole_tool => {
@@ -1070,7 +1068,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
             // The box shows the value rounded, so its own text back would change the value.
-            if !escape && text.trim() != box_text(crate::length_input::unit(&app.session.doc), Some(d)) {
+            if !escape && text.trim() != box_text(Some(d)) {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
