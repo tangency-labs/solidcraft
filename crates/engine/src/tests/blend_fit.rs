@@ -3320,6 +3320,31 @@ fn rounds_wider_than_a_low_step_keep_a_leaning_boss_along_its_own_lean() {
     }
 }
 
+/// A ball of radius 9.13 cut flat, its rim rounded 1.71, and a pin on the flat that stands 0.0073 over
+/// the round's edge. There the round lies no more than 2e-5 under the flat, too little to count as a
+/// gap (#40639). By the edge, a line down from the pin's end misses the round and meets the far side of
+/// the ball: the round was refused for a gap there. The part is the rounded ball and the whole pin.
+#[test]
+fn a_pin_a_hair_over_the_edge_of_a_round_on_a_cut_ball_leaves_no_gap() {
+    let flat = 2.459906435739332;
+    let rounded = |pin: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 9.129913615696168, "operation": "new", "body_name": "P"}));
+        let above = json!({"corner": [-20, -20, flat], "length": 40, "width": 40, "height": 30, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", above);
+        if pin {
+            let pin = json!({"base": [-5.8228602, 0.0, 2.4599064], "radius": 1.5665477, "height": 3.4237176, "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", pin);
+        }
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[8.792279736079971, 0.0, flat]], "radius": 1.7098417}));
+        assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1);
+        volume(&mut s)
+    };
+    let want = rounded(false) + PI * 1.5665477 * 1.5665477 * 3.4237176;
+    let got = rounded(true);
+    assert!((got - want).abs() < 1e-5, "{got}, not {want}");
+}
+
 /// #40639: both edges of a wall 2.944 mm high rounded 3.324 mm, with a boss on it that leans 8.8
 /// degrees. The outside round took the wall under the boss, and the inside round's fill ran through
 /// it. The boss stands on the rounds: the same part as with the boss joined to the rounded step. By

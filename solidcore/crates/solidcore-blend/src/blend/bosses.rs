@@ -376,6 +376,19 @@ impl Gaps {
         under.map(|p| [p.x, p.y, p.z]).collect()
     }
 
+    /// The gaps only under the cells `open` tells to have no material at their [`Self::points`]. By
+    /// the edge of an end a cell can lie over the material beside it, or a line can miss the round
+    /// that starts there, and the next face is then the far side of the body.
+    #[must_use]
+    pub fn only_where(mut self, open: &[bool]) -> Self {
+        for (depth, open) in self.depths.iter_mut().zip(open) {
+            if !open {
+                *depth = 0.0;
+            }
+        }
+        self
+    }
+
     /// The gaps only where `before`, the body before, had its material, `had` at each of
     /// [`Self::points`], and no deeper than it went there.
     ///

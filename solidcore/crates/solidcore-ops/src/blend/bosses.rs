@@ -343,13 +343,17 @@ impl Hanging {
         if !gaps.count(part) {
             return Ok(true);
         }
+        let under = gaps.points();
+        let are = |body: &Body, class: PointClass| -> Result<Vec<bool>> {
+            let classes = body.classify_points(&under)?.into_iter();
+            classes.map(|is| Ok(is? == class)).collect()
+        };
+        let gaps = gaps.only_where(&are(made, PointClass::Outside)?);
+        if !gaps.count(part) {
+            return Ok(true);
+        }
         // where the part had nothing before, nothing is missing
-        let had: Vec<bool> = self
-            .before
-            .classify_points(&gaps.points())?
-            .into_iter()
-            .map(|class| Ok(class? == PointClass::Inside))
-            .collect::<Result<_>>()?;
+        let had = are(&self.before, PointClass::Inside)?;
         let gaps = with_body(CALL, &self.before, |k, b| gaps.where_there_was(k, b, &had))?;
         Ok(!gaps.count(part))
     }
