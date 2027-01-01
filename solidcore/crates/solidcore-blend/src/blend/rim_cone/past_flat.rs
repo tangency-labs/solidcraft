@@ -185,7 +185,7 @@ impl Outline {
             let run = self.curve.evaluate_point(k, hi)? - start;
             let long = run.dot(run);
             if long > 0.0 {
-                let along = ((rim.centre - start).dot(run) / long).max(0.0).min(1.0);
+                let along = ((rim.centre - start).dot(run) / long).clamp(0.0, 1.0);
                 at.push(lo + along * (hi - lo));
             }
         } else if let Some(from) = from {
