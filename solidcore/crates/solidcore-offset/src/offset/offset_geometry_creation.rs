@@ -10218,6 +10218,10 @@ impl OffsetGeometryCreation {
     /// nearest point of `after`) runs along the moved face's normal, and the edge goes to the
     /// side of the kept face's binormal that `w` leans to.
     ///
+    /// The kept face is a plane by its shape, not by its kind: a `Plane`, or any surface that lies
+    /// in one plane to the scaled zero of its box (`Surface::is_planar`), as the flat end of a
+    /// turned part is (a line turned about the axis).
+    ///
     /// `None` where neither or both faces move, for any other pair of surfaces, where `w` is no
     /// step along the normal at the edge (the face moved another way, or another part of it is
     /// nearer) or is square to the plane, all to `sine`, and where a step fails, but for a
@@ -10247,8 +10251,22 @@ impl OffsetGeometryCreation {
                 (true, false) => (second, first, second_after, first_after),
                 _ => return Ok(None),
             };
-            let flat = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
-            if !flat(surface_of(brep, plane)?) || flat(surface_of(brep, surface)?) {
+            // the kept face is flat whatever holds it: the flat end of a turned part is a line
+            // turned about the axis, a surface of revolution and no `Plane`, and the rule read
+            // past it
+            let flat = |s: &Surface| -> Result<bool> {
+                if matches!(s.kind(), SurfaceKind::Plane(_)) {
+                    return Ok(true);
+                }
+                match s.is_planar(k, EFF_ZERO) {
+                    Ok(planar) => Ok(planar.is_planar),
+                    Err(e) if e.is_cancelled() => Err(e),
+                    Err(_) => Ok(false),
+                }
+            };
+            if !flat(surface_of(brep, plane)?)?
+                || matches!(surface_of(brep, surface)?.kind(), SurfaceKind::Plane(_))
+            {
                 return Ok(None);
             }
             let at = edgeuse_normalized_evaluate(k, brep, kept, 0.5, false, false, true)?;
