@@ -116,6 +116,17 @@ pub(crate) struct BodyChanges {
     pub removed: Vec<String>,
 }
 
+impl BodyChanges {
+    /// Leave out of the changed bodies those that `after` passes on from `step`, the model the
+    /// feature itself started from: the very same record, so a mesh body counts too.
+    pub(crate) fn keep_changed_since(&mut self, step: &ModelState, after: &ModelState) {
+        self.changed.retain(|name| match (step.body(name), after.body(name)) {
+            (Some(was), Some(now)) => !was.body.same(&now.body),
+            _ => true,
+        });
+    }
+}
+
 /// `list` with the features of what was consumed and the feature `id` added, once each, in
 /// timeline order.
 fn touched(mut list: Vec<u64>, consumed: &[u64], id: u64, order: &HashMap<u64, usize>) -> Vec<u64> {
