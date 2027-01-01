@@ -314,9 +314,9 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
         let right = match (&stopped, &under) {
             (_, Err(e)) if cut_short(e) => return Ok(under),
             (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Some(WallFoot::Stop),
-            (Ok(stopped), Ok(under)) => walls::right_of(body.brep(), asks, asked, stopped, under),
+            (Ok(stopped), Ok(under)) => walls::right_of(body.brep(), asks, asked, stopped, under)?,
             (Ok(stopped), Err(_)) => walls::takes_the_floor(body.brep(), asks, asked, stopped).then_some(WallFoot::Stop),
-            (Err(_), Ok(under)) => (!walls::undersides(body.brep(), asks, under).others).then_some(WallFoot::CutUnder),
+            (Err(_), Ok(under)) => (!walls::undersides(body.brep(), asks, under)?.others).then_some(WallFoot::CutUnder),
             (Err(_), Err(_)) => return Ok(stopped),
         };
         match right {
@@ -344,7 +344,7 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     if let Some(e) = refusal::at_another_size(body, &blended.done.report.warnings) {
         return Err(e);
     }
-    if walls::undersides(body.brep(), asks, &blended).others {
+    if walls::undersides(body.brep(), asks, &blended)?.others {
         let name = if what == FILLET { "round" } else { what };
         let why = format!("the {name} reaches under something that stands on the face beside its edge, and wouldn't keep the material there");
         return Err(not_asked(what, why));

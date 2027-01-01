@@ -10,11 +10,12 @@ use std::collections::BTreeSet;
 
 use scx_blend::{BlendAsk, Blended, WallFoot};
 use scx_bodyq::{Convexity, convex_mid, edge_distance, edge_middle, face_uv, outward_normal_near};
-use scx_brep::op::{NotHonoured, Warning, WarningKind};
+use scx_brep::op::{Cx, NotHonoured, Warning, WarningKind};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape, Entity, Face, FaceId, Origin, UvSide, VertexId};
 use scx_curve::Curve;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Surface, same_surface};
+use solidcraft_kernel_api::BackendError;
 
 use crate::call::with_cx;
 use crate::history::ALONG;
@@ -37,18 +38,18 @@ pub(super) struct Asked {
 /// - Otherwise it cuts on under a straight wall that stands along the whole floor, and keeps the material
 ///   under anything else. scx does one or the other for the whole chamfer, so where it reaches both, neither
 ///   is right.
-pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &Blended, under: &Blended) -> Option<WallFoot> {
+pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &Blended, under: &Blended) -> Result<Option<WallFoot>, BackendError> {
     let picks = picks(asks);
     let gone_past = feet(under);
     let ends_at: Vec<EdgeId> = feet(stopped).difference(&gone_past).filter(|(at, _)| picks.contains(at)).map(|&(_, foot)| foot).collect();
     if asked.keeps && !asked.two_sizes && picks.len() == 1 && ends_at.iter().any(|&foot| straight_or_closed(body, foot)) {
-        return Some(WallFoot::Stop);
+        return Ok(Some(WallFoot::Stop));
     }
-    match undersides(body, asks, under) {
+    Ok(match undersides(body, asks, under)? {
         Undersides { others: false, .. } => Some(WallFoot::CutUnder),
         Undersides { whole_walls: true, .. } => None,
-        _ => (ends_at.is_empty() && !undersides(body, asks, stopped).others).then_some(WallFoot::Stop),
-    }
+        _ => (ends_at.is_empty() && !undersides(body, asks, stopped)?.others).then_some(WallFoot::Stop),
+    })
 }
 
 /// Whether `stopped`, a chamfer of one edge that scx can't build cutting on under the wall, ends at the foot
@@ -88,7 +89,15 @@ pub(super) struct Undersides {
 
 /// What `made`, a round or a chamfer of the edges of `asks` on `body`, reached under. Where it cut an old face, a
 /// new one on the same surface that looks the other way is the underside of what stood there.
-pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Undersides {
+///
+/// # Errors
+/// That the work it is for was cancelled.
+pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Result<Undersides, BackendError> {
+    with_cx("blend", &Document::default(), |cx| Ok(bared(body, asks, made, cx)))
+}
+
+/// [`undersides`]. What it finds after a cancel is not used, so it ends early then.
+fn bared(body: &Brep, asks: &[BlendAsk], made: &Blended, cx: &Cx<'_>) -> Undersides {
     let picks = picks(asks);
     let (after, changes) = (&made.done.body, &made.done.changes.faces);
     let mut found = Undersides { whole_walls: false, others: false };
@@ -101,19 +110,22 @@ pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Unde
     // Whether a face of either body isn't in the other as it is.
     let changed = |f: Face<'_>| after.face(f.id()).is_none() || changes.origins(f.id()).is_some() || changes.touch(f.id()).is_some();
     for new in after.faces().filter(|&f| changed(f)) {
+        if cx.stop.is_set() {
+            return found;
+        }
         let there: Vec<Face<'_>> = body.faces().filter(|old| same_surface(old.surface(), new.surface(), &region, body.resolution())).collect();
         let outline = edges(after, new);
         let at = new.uses().find_map(|u| edge_middle(after, u.edge().id()));
         // Whether an old face looks the same way as the new one. Where that can't be told it may not.
         let alike = |old: Face<'_>| {
-            let looks = |of: &Brep, f: Face<'_>| at.and_then(|at| looks(of, f, at));
+            let looks = |of: &Brep, f: Face<'_>| at.and_then(|at| looks(of, f, at, cx));
             matches!((looks(body, old), looks(after, new)), (Some(a), Some(b)) if a.dot(b) > 0.0)
         };
         // A piece of an old face that looked the same way isn't bared. One that grew is, as of a boss that stands
         // out over the floor's side.
         let a_piece = || {
             let before: Vec<Face<'_>> = there.iter().copied().filter(|&old| alike(old)).collect();
-            outline.0.iter().flatten().all(|&p| before.iter().any(|old| reaches(body, *old, p)))
+            outline.0.iter().flatten().all(|&p| before.iter().any(|old| reaches(body, *old, p, cx)))
         };
         // Away from the picked edges a wall that grew down to the cut can be in one plane with a face that looks
         // the other way. So there a new face counts only where no old one looked its way.
@@ -136,24 +148,15 @@ pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Unde
 }
 
 /// Which way out of its material face `f` looks at `p`.
-fn looks(body: &Brep, f: Face<'_>, p: Point3) -> Option<Vec3> {
-    let normal = with_cx("blend", &Document::default(), |cx| {
-        let mut budget = cx.budget();
-        Ok(outward_normal_near(body, f.id(), p, &mut budget, cx.stop).ok().flatten())
-    });
-    normal.ok().flatten()
+fn looks(body: &Brep, f: Face<'_>, p: Point3, cx: &Cx<'_>) -> Option<Vec3> {
+    outward_normal_near(body, f.id(), p, &mut cx.budget(), cx.stop).ok().flatten()
 }
 
 /// Whether `p`, on the surface of `f`, is in the face or on an edge of it. Where that can't be told it isn't.
-fn reaches(body: &Brep, f: Face<'_>, p: Point3) -> bool {
-    let reached = with_cx("blend", &Document::default(), |cx| {
-        let mut budget = cx.budget();
-        if face_uv(body, f.id(), p, &mut budget, cx.stop).is_ok_and(|at| matches!(at.side, Some(UvSide::Inside | UvSide::Near))) {
-            return Ok(true);
-        }
-        Ok(f.uses().any(|u| edge_distance(body, u.edge().id(), p, &mut budget, cx.stop).is_ok_and(|away| away.mm() <= ALONG)))
-    });
-    reached.unwrap_or(false)
+fn reaches(body: &Brep, f: Face<'_>, p: Point3, cx: &Cx<'_>) -> bool {
+    let mut budget = cx.budget();
+    face_uv(body, f.id(), p, &mut budget, cx.stop).is_ok_and(|at| matches!(at.side, Some(UvSide::Inside | UvSide::Near)))
+        || f.uses().any(|u| edge_distance(body, u.edge().id(), p, &mut budget, cx.stop).is_ok_and(|away| away.mm() <= ALONG))
 }
 
 /// Whether a cone stands on `floor` along `e`, or may.

@@ -489,16 +489,23 @@ fn a_blend_that_would_leave_something_hanging_from_a_wall_is_refused() {
 
 /// A pin or a block that stands out of a shaft's side, its foot partly inside a chamfer of 7 on the shaft's end,
 /// and a boss on a lower floor behind the edge: both kernels refuse them, and scx doesn't leave their undersides
-/// bare. A chamfer that ends short of the pin is built.
+/// bare. A boss on the lower floor would be bare on the upper floor's plane, so one of them stands out over the
+/// floor's side, and another is on a part with a face looking down on that plane already. A chamfer that ends short of the pin is built.
 #[test]
 fn a_chamfer_bares_no_underside_on_a_round_or_a_lower_face() {
     let on_shaft = |what: solidcraft_kernel::Result<Body>| boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0)?, &what?, BoolOp::Union);
     let parts = WorkKernel::solidcore().run(|| {
         let lower = less(box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0)), box_solid(v(2.0, -1.0, 9.0), v(21.0, 21.0, 11.0))).unwrap();
+        let add = |a: &Body, b: solidcraft_kernel::Result<Body>| boolean(a, &b?, BoolOp::Union);
+        let post = add(&lower, box_solid(v(14.0, 5.0, 8.0), v(18.0, 15.0, 16.0))).unwrap().unwrap();
+        let arm = add(&post, box_solid(v(17.0, 5.0, 10.0), v(25.0, 15.0, 12.0))).unwrap().unwrap();
+        let edge = v(0.0, 10.0, 10.0);
         [
             (on_shaft(cylinder(v(5.0, 0.0, 13.0), Vec3::X, 1.5, 11.0)), v(-10.0, 0.0, 20.0)),
             (on_shaft(box_solid(v(5.0, -1.5, 11.5), v(16.0, 1.5, 14.5))), v(-10.0, 0.0, 20.0)),
-            (boolean(&lower, &cylinder(v(6.0, 10.0, 8.0), Vec3::Z, 2.0, 10.0).unwrap(), BoolOp::Union), v(0.0, 10.0, 10.0)),
+            (add(&lower, cylinder(v(6.0, 10.0, 8.0), Vec3::Z, 2.0, 10.0)), edge),
+            (add(&lower, cylinder(v(6.0, 20.0, 9.0), Vec3::Z, 2.0, 9.0)), edge),
+            (add(&arm, cylinder(v(6.0, 10.0, 9.0), Vec3::Z, 2.0, 9.0)), edge),
         ]
         .map(|(part, edge)| (part.unwrap().expect("one body"), edge))
     });
