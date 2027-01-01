@@ -195,7 +195,11 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
 pub(crate) fn drawn(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let convention = convention(state)?;
     let by_hand = state.by_hand.in_corners(convention, || corners(state), state.unit.1);
-    as_built(state).map(|built| by_hand.on_in(&built, convention).0)
+    as_built(state).map(|built| {
+        let mut shown = by_hand.on_in(&built, convention).0;
+        shown.keep_groove_depths(state.groove_depths);
+        shown
+    })
 }
 
 /// Whether the spots that are there lie evenly in a row, which one symbol can say (`WeldSettings::spot_row`).

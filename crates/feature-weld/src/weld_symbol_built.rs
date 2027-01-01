@@ -809,6 +809,9 @@ impl WeldSettings {
                 side.intermittent = (count > 1).then_some(row);
             }
         }
+        if let Some(saved) = saved {
+            symbol.keep_groove_depths(saved.groove_depths());
+        }
         Some(symbol)
     }
 
@@ -894,7 +897,7 @@ impl WeldSettings {
         let plain = |w: &Weld| {
             let mut w = w.map_lengths(|v| (v * 1e6).round() / 1e6);
             for side in [&mut w.arrow_side, &mut w.other_side].into_iter().flatten() {
-                (side.gap_mm, side.angle_deg, side.fillet) = (None, None, None);
+                (side.gap_mm, side.angle_deg, side.fillet, side.groove_depth_mm) = (None, None, None, None);
             }
             w
         };

@@ -320,7 +320,7 @@ fn built_with_depths(cmd: &str, settings: &WeldSettings, old: &Symbol) -> Result
 }
 
 /// Whether `symbol` is the one `settings` make, a groove depth given with it aside: it follows them.
-fn is_built(settings: &WeldSettings, symbol: Option<&Symbol>) -> bool {
+pub(super) fn is_built(settings: &WeldSettings, symbol: Option<&Symbol>) -> bool {
     symbol.is_some() && symbol == built_again(settings, symbol).ok().as_ref()
 }
 
@@ -987,7 +987,7 @@ pub(super) fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Opt
 }
 
 /// `given`: a whole `symbol` was given with the weld, not built from its settings.
-fn create_parsed_with(
+pub(super) fn create_parsed_with(
     s: &mut Session,
     mut settings: WeldSettings,
     mut symbol: Option<Symbol>,
