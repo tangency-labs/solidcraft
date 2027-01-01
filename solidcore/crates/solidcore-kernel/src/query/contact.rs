@@ -36,6 +36,9 @@
 //! can prove separation (a pin in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
 //! still straddling there, the answer is [`Verdict::Undecided`] with the bracket.
 //!
+//! [`meets`] first looks on the faces near the other body alone ([`met_near_the_other`]): a
+//! witness found there is one of the whole bodies.
+//!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -979,6 +982,28 @@ impl Prepared {
             size,
             faces,
         })
+    }
+
+    /// Keep only the faces `keep` names, by their place; the others, with their places, are
+    /// returned for [`Self::put_back`].
+    fn set_aside(&mut self, keep: &[bool]) -> Vec<(usize, FacePieces)> {
+        let (kept, aside): (Vec<_>, Vec<_>) = std::mem::take(&mut self.faces)
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| keep.get(*i).copied().unwrap_or(true));
+        self.faces = kept.into_iter().map(|(_, f)| f).collect();
+        aside
+    }
+
+    /// Put the faces [`Self::set_aside`] returned back in their places.
+    fn put_back(&mut self, aside: Vec<(usize, FacePieces)>) {
+        let mut kept = std::mem::take(&mut self.faces).into_iter();
+        for (place, face) in aside {
+            let before = place.saturating_sub(self.faces.len());
+            self.faces.extend(kept.by_ref().take(before));
+            self.faces.push(face);
+        }
+        self.faces.extend(kept);
     }
 
     /// Body `b`'s faces' pieces about the centre of its own box: the preparation of one
@@ -2025,9 +2050,90 @@ pub fn faces_clear_of(
 ///
 /// Those of [`meets_prepared`].
 pub fn meets(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<Contact> {
-    let origin = common_origin(k, a, b)?;
-    let pa = Prepared::new(k, a, origin)?;
+    let boxes = (body_box(k, a)?, body_box(k, b)?);
+    let origin = box_pair_origin(boxes.0, boxes.1);
+    let mut pa = Prepared::new(k, a, origin)?;
+    if let Some(contact) = met_near_the_other(k, (&mut *a, &mut pa), b, boxes, tol)? {
+        return Ok(contact);
+    }
     meets_prepared(k, a, &pa, b, tol)
+}
+
+/// How much of the tolerance a witness of [`met_near_the_other`] may take. One nearer the
+/// tolerance is left to the whole search, whose rounding then decides as it always did.
+const WELL_WITHIN: f64 = 0.5;
+
+/// Pairs [`met_near_the_other`] makes past the first ones, at most: bodies that touch there mostly
+/// show it before any pair is split, and for the others this work is extra.
+const NEAR_PAIRS: usize = 1 << 6;
+
+/// A contact of `a` and `b` found on the faces whose boxes come within `tol` of the other body's
+/// box: a wire touched at one end is not searched along its other faces (#46066). Only a witness
+/// well within the tolerance answers, and it is a pair of points of the two bodies whatever was
+/// left out, so a box too small costs time and no answer. Its `lower` is 0: the search saw
+/// not all of the boundaries.
+///
+/// `None` where the whole search has to decide: no such witness within [`NEAR_PAIRS`] more pairs,
+/// nothing to leave out, or more pairs of pieces than that search takes ([`MAX_CONTACT_PAIRS`]),
+/// which it leaves undecided, and callers choose by that (#35653).
+/// `pa` has all its faces again on every return but an error.
+fn met_near_the_other(
+    k: &Kernel,
+    (a, pa): (&mut Brep, &mut Prepared),
+    b: &mut Brep,
+    (box_a, box_b): ((Point3, Point3), (Point3, Point3)),
+    tol: f64,
+) -> Result<Option<Contact>> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(None);
+    }
+    let near_a = faces_near(k, a, box_b, tol)?;
+    let near_b = faces_near(k, b, box_a, tol)?;
+    let some = |near: &[bool]| near.contains(&true);
+    if !(some(&near_a) && some(&near_b)) || !(near_a.contains(&false) || near_b.contains(&false)) {
+        return Ok(None);
+    }
+    let mut pb = Prepared::new(k, b, pa.origin)?;
+    let pairs = |pa: &Prepared, pb: &Prepared| {
+        let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
+        pieces(pa).saturating_mul(pieces(pb))
+    };
+    if pairs(pa, &pb) >= MAX_CONTACT_PAIRS {
+        return Ok(None);
+    }
+    let far = pa.set_aside(&near_a);
+    pb.set_aside(&near_b);
+    let limit = pairs(pa, &pb).saturating_add(NEAR_PAIRS);
+    let (_, upper, witness, _) = bracket(
+        k,
+        &mut Side::still(k, a, pa)?,
+        &mut Side::still(k, b, &pb)?,
+        tol,
+        limit,
+        Projection::AtTrim,
+        None,
+        &|lower, upper| upper <= tol || lower > tol,
+    )?;
+    pa.put_back(far);
+    Ok((upper <= WELL_WITHIN * tol).then_some(Contact {
+        verdict: Verdict::Yes,
+        lower: 0.0,
+        upper,
+        witness,
+    }))
+}
+
+/// Which faces of `b`, in its face list's order, have a box that comes within `tol` of the box
+/// `other`.
+fn faces_near(k: &Kernel, b: &Brep, (lo, hi): (Point3, Point3), tol: f64) -> Result<Vec<bool>> {
+    let other = (lo.to_array(), hi.to_array());
+    b.face_list()
+        .iter()
+        .map(|&f| {
+            let e = face_bounding_box(k, b, f, false)?;
+            Ok(boxes_apart((e.min().to_array(), e.max().to_array()), other) <= tol)
+        })
+        .collect()
 }
 
 /// The bracket of the distance between `a`'s and `b`'s boundaries, refined until it is at
@@ -5605,5 +5711,196 @@ mod tests {
                 Verdict::Yes
             );
         }
+    }
+
+    /// A bar along x whose far end, from x = 20, is a stack of `n` discs of two radii.
+    fn bar_with_discs(k: &mut Kernel, n: usize) -> Brep {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut bar = create_box(k, Point3::new(0.0, -1.0, -1.0), 30.0, 2.0, 2.0).unwrap();
+        for i in 0..n {
+            let z = 1.0 + i as f64;
+            let radius = if i % 2 == 0 { 3.0 } else { 2.0 };
+            let disc = create_cylinder(k, Point3::new(25.0, 0.0, z - 0.25), radius, 1.25).unwrap();
+            bar = boolean_union(k, bar, disc).unwrap();
+        }
+        bar
+    }
+
+    /// The whole search, as `meets` was before it looked near the other body first.
+    fn whole_search(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Contact {
+        let pa = Prepared::new(k, a, common_origin(k, a, b).unwrap()).unwrap();
+        meets_prepared(k, a, &pa, b, tol).unwrap()
+    }
+
+    #[test]
+    fn a_contact_at_one_end_is_found_on_the_faces_there() {
+        let mut k = Kernel::default();
+        let mut bar = bar_with_discs(&mut k, 6);
+        let mut block = create_box(&mut k, Point3::new(-4.0, -5.0, -5.0), 5.0, 10.0, 10.0).unwrap();
+        let polls = |k: &mut Kernel, f: &mut dyn FnMut(&Kernel) -> Contact| {
+            let count = crate::kernel::CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(count.clone());
+            let contact = f(k);
+            assert_eq!(contact.verdict, Verdict::Yes, "{contact:?}");
+            count.polls().unwrap()
+        };
+        let whole = polls(&mut k, &mut |k| whole_search(k, &mut bar, &mut block, 1e-3));
+        let near = polls(&mut k, &mut |k| {
+            meets(k, &mut bar, &mut block, 1e-3).unwrap()
+        });
+        assert!(
+            2 * near < whole,
+            "{near} checks for a stop near the block, {whole} in all"
+        );
+        let contact = meets(&k, &mut bar, &mut block, 1e-3).unwrap();
+        assert_eq!(contact.lower, 0.0, "the faces left out may be anywhere");
+        let [p, q] = contact.witness.unwrap();
+        assert!(
+            distance_up(p, q) <= 1e-3 && p.x <= 1.0 + 1e-3,
+            "{p:?} {q:?}"
+        );
+    }
+
+    #[test]
+    fn a_body_just_out_of_reach_and_one_inside_are_decided_as_before() {
+        let mut k = Kernel::default();
+        let mut bar = bar_with_discs(&mut k, 2);
+        // The bar starts at x = 0: blocks that end 0.0011 and 0.0009 before it.
+        for (gap, verdict) in [(0.0011, Verdict::No), (0.0009, Verdict::Yes)] {
+            let corner = Point3::new(-5.0 - gap, -5.0, -5.0);
+            let mut block = create_box(&mut k, corner, 5.0, 10.0, 10.0).unwrap();
+            assert_eq!(
+                meets(&k, &mut bar, &mut block, 1e-3).unwrap().verdict,
+                verdict
+            );
+            assert_eq!(
+                meets(&k, &mut block, &mut bar, 1e-3).unwrap().verdict,
+                verdict
+            );
+        }
+        // The side of the disc of radius 3 about x = 25, whose box alone reaches these blocks.
+        for (gap, verdict) in [(0.0011, Verdict::No), (0.0009, Verdict::Yes)] {
+            let corner = Point3::new(28.0 + gap, -0.5, 1.2);
+            let mut block = create_box(&mut k, corner, 1.0, 1.0, 0.5).unwrap();
+            assert_eq!(
+                meets(&k, &mut bar, &mut block, 1e-3).unwrap().verdict,
+                verdict
+            );
+            assert_eq!(
+                meets(&k, &mut block, &mut bar, 1e-3).unwrap().verdict,
+                verdict
+            );
+        }
+        // Wholly inside the bar, near none of its faces but the sides: no boundaries touch.
+        let mut inside = create_box(&mut k, Point3::new(5.0, -0.5, -0.5), 1.0, 1.0, 1.0).unwrap();
+        assert_eq!(
+            meets(&k, &mut bar, &mut inside, 1e-3).unwrap().verdict,
+            Verdict::Yes
+        );
+        assert_eq!(
+            meets(&k, &mut inside, &mut bar, 1e-3).unwrap().verdict,
+            Verdict::Yes
+        );
+        // The box of the bar with its discs reaches this block, and no face of the bar does.
+        let mut beside = create_box(&mut k, Point3::new(5.0, -0.5, 2.0), 1.0, 1.0, 0.5).unwrap();
+        assert_eq!(
+            meets(&k, &mut bar, &mut beside, 1e-3).unwrap().verdict,
+            Verdict::No
+        );
+    }
+
+    /// A gap that equals the tolerance to rounding is undecided, and looking near the other body
+    /// first must not turn that into an answer: Join passes such a body over (#35653).
+    #[test]
+    fn a_gap_at_the_tolerance_itself_stays_undecided() {
+        let mut k = Kernel::default();
+        let mut bar = bar_with_discs(&mut k, 2);
+        let gap = 0.0014;
+        let corner = Point3::new(-5.0 - gap, -5.0, -5.0);
+        let mut block = create_box(&mut k, corner, 5.0, 10.0, 10.0).unwrap();
+        let mut undecided = 0;
+        for ulps in -8..=8 {
+            let tol = gap + f64::from(ulps) * 1e-16;
+            let before = whole_search(&k, &mut bar, &mut block, tol);
+            let now = meets(&k, &mut bar, &mut block, tol).unwrap();
+            assert_eq!(now.verdict, before.verdict, "{tol}");
+            assert_eq!(
+                (now.lower, now.upper),
+                (before.lower, before.upper),
+                "{tol}"
+            );
+            undecided += usize::from(before.verdict == Verdict::Undecided);
+        }
+        assert!(undecided > 0, "no tolerance here is left undecided");
+    }
+
+    #[test]
+    fn faces_set_aside_go_back_to_their_places() {
+        let mut k = Kernel::default();
+        let b = bar_with_discs(&mut k, 2);
+        let mut prep = Prepared::new(&k, &b, Point3::ZERO).unwrap();
+        let places = |p: &Prepared| p.faces.iter().map(|f| f.face).collect::<Vec<_>>();
+        let all = places(&prep);
+        for pattern in [0b1011_0110_u32, 0, u32::MAX, 1, 0b10, 0b0111_0001] {
+            let keep: Vec<bool> = (0..all.len())
+                .map(|i| pattern >> (i % 32) & 1 == 1)
+                .collect();
+            let aside = prep.set_aside(&keep);
+            assert_eq!(aside.len(), keep.iter().filter(|k| !**k).count());
+            prep.put_back(aside);
+            assert_eq!(places(&prep), all, "{pattern:b}");
+        }
+    }
+
+    /// Pairs of bodies placed at random about the tolerance: looking near the other body first
+    /// answers as the whole search does.
+    #[test]
+    fn random_pairs_about_the_reach_are_answered_as_by_the_whole_search() {
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        let mut seed = 46066_u64;
+        let mut random = || {
+            // splitmix64
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut k = Kernel::default();
+        let mut bar = bar_with_discs(&mut k, 3);
+        let mut bored = bored_block(&mut k, 6.0);
+        let mut seen = [0_usize; 3];
+        for turn in 0..1000 {
+            let size = 0.5 + 4.0 * random();
+            let at = Point3::new(
+                40.0 * random() - 8.0,
+                14.0 * random() - 7.0,
+                14.0 * random() - 7.0,
+            );
+            let mut other = match turn % 4 {
+                0 => create_box(&mut k, at, size, 0.5 * size, 2.0 * size),
+                1 => create_sphere(&mut k, at, size),
+                2 => create_cylinder(&mut k, at, size, 3.0),
+                _ => create_cone(&mut k, at, size, 0.5 * size, 2.0),
+            }
+            .unwrap();
+            let body = if turn % 3 == 0 { &mut bored } else { &mut bar };
+            let apart = boundary_distance(&k, body, &mut other, 1e-4).unwrap().upper;
+            let share = [0.3, 0.6, 0.999, 1.0, 1.001, 1.9, 2.1, 4.0][turn % 8];
+            let tol = (apart * share).clamp(1e-6, 1.0);
+            let before = whole_search(&k, body, &mut other, tol).verdict;
+            let now = meets(&k, body, &mut other, tol).unwrap().verdict;
+            assert_eq!(now, before, "pair {turn}: {apart} apart, tolerance {tol}");
+            seen[match before {
+                Verdict::Yes => 0,
+                Verdict::No => 1,
+                Verdict::Undecided => 2,
+            }] += 1;
+        }
+        assert!(
+            seen[0] > 100 && seen[1] > 100,
+            "yes, no, undecided: {seen:?}"
+        );
     }
 }
