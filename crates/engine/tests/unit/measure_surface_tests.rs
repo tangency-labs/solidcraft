@@ -438,8 +438,8 @@ fn cut_at(z: f64, above: bool) -> Value {
 #[test]
 fn every_slice_of_a_sphere_is_its_exact_zone() {
     let want = TAU * 50.0 * 12.5;
-    let mut sum = 0.0;
-    for k in 0..8 {
+    let areas = crate::run_parallel(8, |idx| {
+        let k = idx as i32;
         let (low, high) = (-50.0 + 12.5 * f64::from(k), -37.5 + 12.5 * f64::from(k));
         let mut cuts = Vec::new();
         if k > 0 {
@@ -450,8 +450,9 @@ fn every_slice_of_a_sphere_is_its_exact_zone() {
         }
         let area = sphere_piece_area(&cuts);
         assert!((area - want).abs() <= want * 1e-6, "slice {k} from {low} to {high} is 2πR·Δh = {want}: {area}");
-        sum += area;
-    }
+        area
+    });
+    let sum: f64 = areas.into_iter().sum();
     let whole = 2.0 * TAU * 2500.0;
     assert!((sum - whole).abs() <= whole * 1e-6, "the slices add up to 4πR² = {whole}: {sum}");
 }
@@ -477,12 +478,15 @@ fn a_piece_of_a_sphere_with_corners_is_its_exact_area() {
         json!({"corner": [0, -100, -100], "length": 100, "width": 100, "height": 200, "operation": "cut"}),
         cut_at(25.0, true),
     ];
-    let below = sphere_piece_area(&quarter);
-    let want = TAU * 50.0 * 75.0 / 4.0;
-    assert!((below - want).abs() <= want * 1e-6, "the quarter below z = 25 is ¼·2πR·75 = {want}: {below}");
     let mut zone = quarter.to_vec();
     zone.push(cut_at(0.0, false));
-    let band = sphere_piece_area(&zone);
+    let (below, band) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| sphere_piece_area(&zone));
+        let below = sphere_piece_area(&quarter);
+        (below, h.join().unwrap())
+    });
+    let want = TAU * 50.0 * 75.0 / 4.0;
+    assert!((below - want).abs() <= want * 1e-6, "the quarter below z = 25 is ¼·2πR·75 = {want}: {below}");
     let want = TAU * 50.0 * 25.0 / 4.0;
     assert!((band - want).abs() <= want * 1e-6, "the quarter zone from z = 0 to 25 is ¼·2πR·25 = {want}: {band}");
 }

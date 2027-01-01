@@ -837,10 +837,14 @@ fn check(case: &Case) -> Result<(), String> {
 #[test]
 fn hole_matrix() {
     let known: Vec<&str> = KNOWN_FAILURES.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    let all_cases = cases();
+    let outcomes = crate::run_parallel(all_cases.len(), |i| {
+        let case = &all_cases[i];
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(case))).unwrap_or_else(|_| Err("panicked".into()))
+    });
     let mut failing = Vec::new();
     let mut report = Vec::new();
-    for case in cases() {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&case))).unwrap_or_else(|_| Err("panicked".into()));
+    for (case, r) in all_cases.iter().zip(outcomes) {
         if let Err(e) = &r {
             failing.push(case.name);
             report.push(format!("{}: {e}", case.name));
@@ -857,7 +861,7 @@ fn hole_matrix() {
         eprintln!("{}", report.join("\n"));
         return;
     }
-    let names: Vec<&str> = cases().iter().map(|c| c.name).collect();
+    let names: Vec<&str> = all_cases.iter().map(|c| c.name).collect();
     let stale: Vec<&&str> = known.iter().filter(|k| !names.contains(k)).collect();
     let fixed: Vec<&&str> = known.iter().filter(|k| names.contains(k) && !failing.contains(k)).collect();
     let broken: Vec<String> = report.iter().filter(|r| !known.iter().any(|k| r.starts_with(&format!("{k}: ")))).cloned().collect();
@@ -928,22 +932,25 @@ fn recessed_drill_point_geometry_roundtrip_preview_and_undo() {
 
 #[test]
 fn recessed_drill_point_through_and_exact_shoulder_keep_the_existing_exit() {
-    for kind in ["counterbore", "countersink"] {
-        for exact in [false, true] {
-            let mut s = crate::session();
-            run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
-            let mut p = json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":6,"type":kind,"cb_diameter":12,"cb_depth":3,"cs_diameter":12,"cs_angle":"90 deg"});
-            if exact {
-                p["depth"] = json!(20);
-            }
-            let hole = run(&mut s, "solid.hole", p.clone()).unwrap()["feature"].as_u64().unwrap();
-            let flat = measure(&mut s).unwrap().0;
-            p["tip_angle"] = json!("118 deg");
-            run(&mut s, "timeline.redefine", json!({"feature":hole,"command":"solid.hole","params":p})).unwrap();
-            assert!((measure(&mut s).unwrap().0 - flat).abs() < 1e-6, "point beyond the exit must not change the part");
-            assert!(!solid_at(&s, Vec3::new(20.0, 15.0, 0.01)));
+    let mut base = crate::session();
+    run(&mut base, "solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let flat = measure(&mut base).unwrap().0;
+    let combos = [("counterbore", false), ("counterbore", true), ("countersink", false), ("countersink", true)];
+    crate::run_parallel(combos.len(), |i| {
+        let (kind, exact) = combos[i];
+        let mut s = base.scratch();
+        let mut p = json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":6,"type":kind,"cb_diameter":12,"cb_depth":3,"cs_diameter":12,"cs_angle":"90 deg"});
+        if exact {
+            p["depth"] = json!(20);
         }
-    }
+        let hole = run(&mut s, "solid.hole", p.clone()).unwrap()["feature"].as_u64().unwrap();
+        let flat = measure(&mut s).unwrap().0;
+        p["tip_angle"] = json!("118 deg");
+        run(&mut s, "timeline.redefine", json!({"feature":hole,"command":"solid.hole","params":p})).unwrap();
+        assert!((measure(&mut s).unwrap().0 - flat).abs() < 1e-6, "point beyond the exit must not change the part");
+        assert!(!solid_at(&s, Vec3::new(20.0, 15.0, 0.01)));
+    });
+    let _ = flat;
 }
 
 /// A hole on the side of a cone, given no direction, drills along the cone's normal there, not
@@ -1039,12 +1046,13 @@ fn bridged_counterbore_layers_along_x_save_and_refuse_bad_values() {
 /// diameter too large is not a missing one.
 #[test]
 fn a_refused_hole_names_the_value_at_fault() {
+    let mut base = crate::session();
+    run(&mut base, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
+    let before = measure(&mut base).unwrap();
     let refused = |extra: Value| {
-        let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
+        let mut s = base.scratch();
         let mut p = json!({"position": [0, 0, 10]});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let before = measure(&mut s).unwrap();
         let e = s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} was accepted"));
         assert_eq!(measure(&mut s).unwrap(), before, "{p} changed the part");
         e
@@ -1282,13 +1290,15 @@ fn a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut() {
         run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 2, "operation": "new", "body_name": "Base"})).unwrap();
         s
     };
+    let mut base = outline();
+    let (start, _) = measure(&mut base).unwrap();
     let r = 0.145;
     let bore = cyl(r, 1.0);
-    let mut last = f64::INFINITY;
-    for wall in [4e-5, 3e-5, 2e-5, 1e-5, 0.0] {
+    let walls = [4e-5, 3e-5, 2e-5, 1e-5, 0.0];
+    let removed_all = crate::run_parallel(walls.len(), |i| {
+        let wall = walls[i];
         let x = 2.0 - wall - r;
-        let mut s = outline();
-        let (start, _) = measure(&mut s).unwrap();
+        let mut s = base.scratch();
         run(&mut s, "solid.hole", json!({"position": [x, 0, 2], "diameter": 0.29, "depth": 1, "targets": ["Base"]}))
             .unwrap_or_else(|e| panic!("wall {wall}: {e}"));
         let bodies = &s.model.state().bodies;
@@ -1302,6 +1312,10 @@ fn a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut() {
         let (after, _) = measure(&mut s).unwrap();
         let removed = start - after;
         assert!(removed <= bore && removed > bore - 1e-4, "wall {wall}: removed {removed}, the bore is {bore}");
+        removed
+    });
+    let mut last = f64::INFINITY;
+    for (wall, removed) in walls.into_iter().zip(removed_all) {
         assert!(removed < last, "wall {wall}: moved out, the hole takes less ({removed} after {last})");
         last = removed;
     }
@@ -1357,29 +1371,38 @@ fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
 #[test]
 fn a_hole_to_a_slanted_exit_face_leaves_no_wedge_across_it() {
     // The exit face is y = 15 + slope * (x - 20); the hole drills +Y at x = 20.
-    for slope in [0.25, 1.0] {
-        for extent in [json!({"to": [20, 15, 15]}), json!({"depth": 15}), json!({"depth": 15, "tip_angle": "118 deg"})] {
-            let mut s = crate::session();
-            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
-            let outline = json!([[10, 0], [30, 0], [30, 15.0 + 10.0 * slope], [10, 15.0 - 10.0 * slope]]);
-            run(&mut s, "sketch.line", json!({"points": outline, "closed": true})).unwrap();
-            run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
-            // A block the axis reaches 1 mm past the whole bore's exit.
-            let near = 15.0 + 3.0 * slope + 1.0;
-            run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [15, near, 10], "operation": "new"})).unwrap();
-            let (before, _) = measure(&mut s).unwrap();
-            let mut p = json!({"position": [20, 0, 15], "diameter": 6});
-            for (key, value) in extent.as_object().unwrap() {
-                p[key.as_str()] = value.clone();
-            }
-            run(&mut s, "solid.hole", p).unwrap();
-            let (after, _) = measure(&mut s).unwrap();
-            // A cylinder cut off by a slanted plane holds its axis's length times its section.
-            let want = cyl(3.0, 15.0);
-            assert!((before - after - want).abs() < 1e-3, "slope {slope}, {extent}: {} taken, want {want}", before - after);
-            assert!(!solid_at(&s, Vec3::new(22.5, 15.0 + 2.0 * slope, 15.0)), "slope {slope}, {extent}: a wedge across the exit");
+    let extents = [json!({"to": [20, 15, 15]}), json!({"depth": 15}), json!({"depth": 15, "tip_angle": "118 deg"})];
+    let slopes = [0.25_f64, 1.0];
+    let bases: Vec<(f64, Session, f64)> = crate::run_parallel(slopes.len(), |si| {
+        let slope = slopes[si];
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+        let outline = json!([[10, 0], [30, 0], [30, 15.0 + 10.0 * slope], [10, 15.0 - 10.0 * slope]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true})).unwrap();
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+        // A block the axis reaches 1 mm past the whole bore's exit.
+        let near = 15.0 + 3.0 * slope + 1.0;
+        run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [15, near, 10], "operation": "new"})).unwrap();
+        let (before, _) = measure(&mut s).unwrap();
+        (slope, s, before)
+    });
+    let combos: Vec<(usize, usize)> = (0..bases.len()).flat_map(|si| (0..extents.len()).map(move |ei| (si, ei))).collect();
+    crate::run_parallel(combos.len(), |ci| {
+        let (si, ei) = combos[ci];
+        let (slope, ref base, before) = bases[si];
+        let extent = &extents[ei];
+        let mut s = base.scratch();
+        let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+        for (key, value) in extent.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
         }
-    }
+        run(&mut s, "solid.hole", p).unwrap();
+        let (after, _) = measure(&mut s).unwrap();
+        // A cylinder cut off by a slanted plane holds its axis's length times its section.
+        let want = cyl(3.0, 15.0);
+        assert!((before - after - want).abs() < 1e-3, "slope {slope}, {extent}: {} taken, want {want}", before - after);
+        assert!(!solid_at(&s, Vec3::new(22.5, 15.0 + 2.0 * slope, 15.0)), "slope {slope}, {extent}: a wedge across the exit");
+    });
 }
 
 /// A flange just past a slanted exit face, nearer than the face rises across the bore, is not the

@@ -39,65 +39,73 @@ fn check_wall(s: &Session, count: usize) {
 
 #[test]
 fn face_join_and_press_pull_leave_the_edge_touching_cap_in_either_body_order() {
-    for cap_first in [true, false] {
-        for operation in ["join", "auto", "press_pull"] {
-            let mut s = assembly(cap_first);
-            let before = s.model.state();
-            let params = json!({"face":[40,15,10],"distance":10,"operation":operation});
-            let command = if operation == "press_pull" { "solid.press_pull" } else { "solid.extrude" };
-            let result = run(&mut s, command, params);
-            assert_eq!(result["changed_bodies"], json!(["Wall"]));
-            assert_eq!(result["removed_bodies"], json!([]));
-            assert!(s.model.state().body("Cap").unwrap().body.same(&before.body("Cap").unwrap().body));
-            check_wall(&s, 2);
-            let saved = s.doc.to_json();
-            run(&mut s, "edit.undo", json!({}));
-            assert!(s.model.state().body("Wall").unwrap().body.same(&before.body("Wall").unwrap().body));
-            run(&mut s, "edit.redo", json!({}));
-            assert_eq!(s.doc.to_json(), saved);
-            check_wall(&crate::session_new(Document::from_json(&saved).unwrap()), 2);
-        }
-    }
+    let bases = [assembly(true), assembly(false)];
+    let combos = [(0, "join"), (0, "auto"), (0, "press_pull"), (1, "join"), (1, "auto"), (1, "press_pull")];
+    crate::run_parallel(combos.len(), |i| {
+        let (bi, operation) = combos[i];
+        let mut s = bases[bi].scratch();
+        let before = s.model.state();
+        let params = json!({"face":[40,15,10],"distance":10,"operation":operation});
+        let command = if operation == "press_pull" { "solid.press_pull" } else { "solid.extrude" };
+        let result = run(&mut s, command, params);
+        assert_eq!(result["changed_bodies"], json!(["Wall"]));
+        assert_eq!(result["removed_bodies"], json!([]));
+        assert!(s.model.state().body("Cap").unwrap().body.same(&before.body("Cap").unwrap().body));
+        check_wall(&s, 2);
+        let saved = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body("Wall").unwrap().body.same(&before.body("Wall").unwrap().body));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), saved);
+        check_wall(&crate::session_new(Document::from_json(&saved).unwrap()), 2);
+    });
 }
 
 #[test]
 fn press_pull_selects_either_body_at_a_shared_flat_face() {
+    let mut base = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
+    run(&mut base, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0]}));
+    run(&mut base, "solid.split_body", json!({"body":"Body1","plane":{"origin":[0,0,10],"normal":[0,0,1]}}));
+    let mut combos = Vec::new();
     for (key, both) in [("body", false), ("face_body", false), ("body", true)] {
         for selected in ["Body1", "Body1 (1)"] {
             for distance in [-5, 5] {
-                let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
-                run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0]}));
-                run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[0,0,10],"normal":[0,0,1]}}));
-                let before = s.model.state();
-                let mut params = json!({"face":[10,10,10],"distance":distance});
-                params[key] = json!(selected);
-                if both {
-                    params["face_body"] = json!(if selected == "Body1" { "Body1 (1)" } else { "Body1" });
-                }
-                let result = run(&mut s, "solid.press_pull", params);
-                assert_eq!(result["changed_bodies"], json!([selected]));
-                let check = |s: &Session| {
-                    let state = s.model.state();
-                    assert_eq!(state.bodies.len(), 2);
-                    for body in &state.bodies {
-                        let expected = if body.name == selected { 4000.0 + 400.0 * f64::from(distance) } else { 4000.0 };
-                        let measure = solidcraft_kernel::measure(&body.body).unwrap();
-                        assert!((measure.volume - expected).abs() < 1e-6, "{key} {selected} {distance}: {measure:?}");
-                    }
-                };
-                check(&s);
-                let other = before.bodies.iter().find(|body| body.name != selected).unwrap();
-                assert!(s.model.state().body(&other.name).unwrap().body.same(&other.body));
-                let saved = s.doc.to_json();
-                run(&mut s, "edit.undo", json!({}));
-                assert!(s.model.state().body(selected).unwrap().body.same(&before.body(selected).unwrap().body));
-                run(&mut s, "edit.redo", json!({}));
-                assert_eq!(s.doc.to_json(), saved);
-                check(&s);
-                check(&crate::session_new(Document::from_json(&saved).unwrap()));
+                combos.push((key, both, selected, distance));
             }
         }
     }
+    crate::run_parallel(combos.len(), |i| {
+        let (key, both, selected, distance) = combos[i];
+        let mut s = base.scratch();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        let before = s.model.state();
+        let mut params = json!({"face":[10,10,10],"distance":distance});
+        params[key] = json!(selected);
+        if both {
+            params["face_body"] = json!(if selected == "Body1" { "Body1 (1)" } else { "Body1" });
+        }
+        let result = run(&mut s, "solid.press_pull", params);
+        assert_eq!(result["changed_bodies"], json!([selected]));
+        let check = |s: &Session| {
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 2);
+            for body in &state.bodies {
+                let expected = if body.name == selected { 4000.0 + 400.0 * f64::from(distance) } else { 4000.0 };
+                let measure = solidcraft_kernel::measure(&body.body).unwrap();
+                assert!((measure.volume - expected).abs() < 1e-6, "{key} {selected} {distance}: {measure:?}");
+            }
+        };
+        check(&s);
+        let other = before.bodies.iter().find(|body| body.name != selected).unwrap();
+        assert!(s.model.state().body(&other.name).unwrap().body.same(&other.body));
+        let saved = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body(selected).unwrap().body.same(&before.body(selected).unwrap().body));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), saved);
+        check(&s);
+        check(&crate::session_new(Document::from_json(&saved).unwrap()));
+    });
 }
 
 #[test]
@@ -582,67 +590,77 @@ fn to_body_apart_needs_a_join_to_an_object() {
 /// base for the second side.
 #[test]
 fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
-    let start = || {
-        let mut s = crate::session();
-        let sketch = base_and_target(&mut s);
-        run(&mut s, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
-        (s, sketch)
-    };
+    let mut base = crate::session();
+    let sketch = base_and_target(&mut base);
+    run(&mut base, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
     let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
     let targets = |s: &Session| {
         let FeatureKind::Extrude { targets, .. } = &s.doc.features.last().unwrap().kind else { panic!("an extrude") };
         targets.iter().map(|t| t.0.clone()).collect::<Vec<_>>()
     };
-    // Up 5 mm, and down to the top of the body under the base: 20 x 20 x 25 joined to the base.
-    for to_body_apart in [None, Some(true)] {
-        let (mut s, sketch) = start();
-        let mut p = json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"]});
-        if let Some(apart) = to_body_apart {
-            p["to_body_apart"] = json!(apart);
+    crate::run_parallel(6, |case| {
+        let mut s = base.scratch();
+        match case {
+            0 | 1 => {
+                // Up 5 mm, and down to the top of the body under the base: 20 x 20 x 25 joined to the base.
+                let to_body_apart = if case == 0 { None } else { Some(true) };
+                let mut p = json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"]});
+                if let Some(apart) = to_body_apart {
+                    p["to_body_apart"] = json!(apart);
+                }
+                run(&mut s, "solid.extrude", p);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{to_body_apart:?}: {:?}", s.model.results);
+                assert_eq!(s.model.state().bodies.len(), 3, "{to_body_apart:?}: the body under the base stays its own body");
+                assert!((volume(&s, "Base") - 26_000.0).abs() < 1e-6, "{to_body_apart:?}: the base took the tool: {}", volume(&s, "Base"));
+                assert!((volume(&s, "Under") - 16_000.0).abs() < 1e-6, "{to_body_apart:?}: the body under it is untouched");
+            }
+            2 => {
+                // No targets named: the body the sketch is on and the body the second side runs to, stored
+                // as the targets, and both join: 16 000 + 16 000 + 20 x 20 x 25.
+                run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join"}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+                assert_eq!(targets(&s), ["Base", "Under"]);
+                assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
+                assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
+            }
+            3 => {
+                // Both sides to an object, the targets named: up to the target and down to the body under
+                // the base, both kept.
+                run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join","targets":["Base"]}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+                assert_eq!(s.model.state().bodies.len(), 3, "both bodies it runs to stay their own");
+                assert!((volume(&s, "Base") - 36_000.0).abs() < 1e-6, "the base took the tool: {}", volume(&s, "Base"));
+            }
+            4 => {
+                // Both sides, no targets named: both bodies it runs to are among the stored targets.
+                run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join"}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+                assert_eq!(targets(&s), ["Base", "Target", "Under"]);
+                assert_eq!(s.model.state().bodies.len(), 1, "all three join");
+            }
+            _ => {
+                // `false` takes the body under the base too, whatever the targets say.
+                run(
+                    &mut s,
+                    "solid.extrude",
+                    json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"],"to_body_apart":false}),
+                );
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+                assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
+                assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
+                // An edit that leaves the choice out keeps the extrude's own, as for the first side: a design
+                // whose second side joined that body keeps it joined.
+                let extrude = s.doc.features.last().map(|f| f.id).unwrap();
+                run(
+                    &mut s,
+                    "timeline.redefine",
+                    json!({"feature":extrude,"command":"solid.extrude","params":{"sketch":sketch,"distance":6,"to2":[20,20,-20],"operation":"join","targets":["Base"]}}),
+                );
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+                assert_eq!(s.model.state().bodies.len(), 2, "the edit keeps the body under the base joined");
+            }
         }
-        run(&mut s, "solid.extrude", p);
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{to_body_apart:?}: {:?}", s.model.results);
-        assert_eq!(s.model.state().bodies.len(), 3, "{to_body_apart:?}: the body under the base stays its own body");
-        assert!((volume(&s, "Base") - 26_000.0).abs() < 1e-6, "{to_body_apart:?}: the base took the tool: {}", volume(&s, "Base"));
-        assert!((volume(&s, "Under") - 16_000.0).abs() < 1e-6, "{to_body_apart:?}: the body under it is untouched");
-    }
-    // No targets named: the body the sketch is on and the body the second side runs to, stored
-    // as the targets, and both join: 16 000 + 16 000 + 20 x 20 x 25.
-    let (mut s, sketch) = start();
-    run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert_eq!(targets(&s), ["Base", "Under"]);
-    assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
-    assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
-    // Both sides to an object, the targets named: up to the target and down to the body under
-    // the base, both kept.
-    let (mut s, sketch) = start();
-    run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join","targets":["Base"]}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert_eq!(s.model.state().bodies.len(), 3, "both bodies it runs to stay their own");
-    assert!((volume(&s, "Base") - 36_000.0).abs() < 1e-6, "the base took the tool: {}", volume(&s, "Base"));
-    // Both sides, no targets named: both bodies it runs to are among the stored targets.
-    let (mut s, sketch) = start();
-    run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert_eq!(targets(&s), ["Base", "Target", "Under"]);
-    assert_eq!(s.model.state().bodies.len(), 1, "all three join");
-    // `false` takes the body under the base too, whatever the targets say.
-    let (mut s, sketch) = start();
-    run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"],"to_body_apart":false}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
-    assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
-    // An edit that leaves the choice out keeps the extrude's own, as for the first side: a design
-    // whose second side joined that body keeps it joined.
-    let extrude = s.doc.features.last().map(|f| f.id).unwrap();
-    run(
-        &mut s,
-        "timeline.redefine",
-        json!({"feature":extrude,"command":"solid.extrude","params":{"sketch":sketch,"distance":6,"to2":[20,20,-20],"operation":"join","targets":["Base"]}}),
-    );
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert_eq!(s.model.state().bodies.len(), 2, "the edit keeps the body under the base joined");
+    });
 }
 
 /// #8151: a design saved before a Join To Object also joined the body it runs to (format 39 and

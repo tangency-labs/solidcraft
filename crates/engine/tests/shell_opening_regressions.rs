@@ -48,9 +48,11 @@ fn check(s: &Session, want: f64) {
 
 #[test]
 fn open_face_flush_with_the_back_keeps_the_wall_past_its_concave_edge() {
-    for t in [1.0, 1.5] {
+    let cases = [1.0, 1.5];
+    crate::run_parallel(cases.len(), |i| {
+        let t = cases[i];
         check(&shelled(17.5, t), shell_volume(17.5, t));
-    }
+    });
 }
 
 #[test]
@@ -110,23 +112,27 @@ fn revolved_hemisphere() -> Session {
 
 #[test]
 fn hemisphere_shell_opening_flat_face_leaves_a_bowl() {
-    for tangent_chain in [false, true] {
+    let cases = [false, true];
+    crate::run_parallel(cases.len(), |i| {
+        let tangent_chain = cases[i];
         let mut s = revolved_hemisphere();
         run(&mut s, "solid.shell", json!({"faces": [[10, 0, 0]], "thickness": 10, "tangent_chain": tangent_chain}));
         // Difference of concentric hemispheres, radii 50 and 40.
         check(&s, 2.0 / 3.0 * std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 40.0 * 40.0 * 40.0));
-    }
+    });
 }
 
 #[test]
 fn hemisphere_shell_opening_dome_leaves_a_spherical_sided_plate() {
-    for tangent_chain in [false, true] {
+    let cases = [false, true];
+    crate::run_parallel(cases.len(), |i| {
+        let tangent_chain = cases[i];
         let mut s = revolved_hemisphere();
         run(&mut s, "solid.shell", json!({"faces": [[30, 0, 40]], "thickness": 10, "tangent_chain": tangent_chain}));
         // Only the retained plane is offset, from z=0 to z=10. The rim stays on
         // the original R50 sphere: integrate pi*(50^2-z^2) from 0 to 10.
         check(&s, std::f64::consts::PI * (50.0 * 50.0 * 10.0 - 10.0 * 10.0 * 10.0 / 3.0));
-    }
+    });
 }
 
 fn revolved_sphere() -> Session {

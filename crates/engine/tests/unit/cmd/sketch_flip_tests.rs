@@ -130,7 +130,8 @@ fn older_designs_open_rebuild_and_save_unchanged() {
         std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "solidcraft")).collect();
     files.sort();
     assert!(files.len() >= 7, "corpus designs in {}", dir.display());
-    for old in files {
+    crate::run_parallel(files.len(), |idx| {
+        let old = &files[idx];
         let mut s = crate::session();
         run(&mut s, "doc.open", json!({"path": old}));
         assert!(!serde_json::to_string(&*s.doc).unwrap().contains("\"flipped\""), "{}", old.display());
@@ -141,12 +142,12 @@ fn older_designs_open_rebuild_and_save_unchanged() {
             assert!(close(p.origin, Vec3::ZERO) && close(p.x, Vec3::X) && close(p.y, Vec3::Z), "{p:?}");
         }
         let bodies = measured(&mut s);
-        let path = std::env::temp_dir().join(format!("solidcraft-old-{}.solidcraft", std::process::id()));
+        let path = std::env::temp_dir().join(format!("solidcraft-old-{}-{idx}.solidcraft", std::process::id()));
         run(&mut s, "file.save", json!({"path": path}));
         let mut reopened = crate::session();
         run(&mut reopened, "doc.open", json!({"path": path}));
         assert_eq!(*reopened.doc, *s.doc, "{}", old.display());
         assert_eq!(measured(&mut reopened), bodies, "{}", old.display());
         std::fs::remove_file(path).unwrap();
-    }
+    });
 }

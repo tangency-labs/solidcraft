@@ -241,7 +241,7 @@ fn strict_keeps_todays_errors() {
 /// it refuses over a key has one. (A call with a key the handler ignores is told apart below.)
 #[test]
 fn the_types_read_each_key_as_the_handlers_do() {
-    let (_, lines) = frame_session(ParamCheck::Off);
+    let (base, lines) = frame_session(ParamCheck::Off);
     let line = lines.first().cloned().unwrap_or_default();
     let member = |extra: Value| {
         let mut p = json!({"sketch": "Frame", "profile": tube()});
@@ -313,12 +313,31 @@ fn the_types_read_each_key_as_the_handlers_do() {
         (member(json!({"profiles": "none", "exact_regions": "yes"})), true),
         (member(json!({"profiles": null})), true),
     ];
-    for (p, takes) in cases {
-        let (mut s, _) = frame_session(ParamCheck::Off);
-        let outcome = s.execute("frame.member", &p);
-        assert_eq!(outcome.is_ok(), takes, "{p}: {outcome:?}");
-        assert_eq!(issues("frame.member", &p).is_empty(), takes, "{p}: {:?}", issues("frame.member", &p));
-    }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(cases.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((p, takes)) = cases.get(idx) else { break };
+                            let mut s = base.scratch();
+                            s.param_check = ParamCheck::Off;
+                            let outcome = s.execute("frame.member", p);
+                            assert_eq!(outcome.is_ok(), *takes, "{p}: {outcome:?}");
+                            assert_eq!(issues("frame.member", p).is_empty(), *takes, "{p}: {:?}", issues("frame.member", p));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 
     // One of `profile` and `profile_sketch`: with both or neither the handler refuses before it
     // reads the section's keys, and the check, which can't see the design, leaves it that.
@@ -329,14 +348,16 @@ fn the_types_read_each_key_as_the_handlers_do() {
         json!({"sketch": "Frame"}),
         json!({"sketch": "Frame", "profiles": "none"}),
     ] {
-        let (mut s, _) = frame_session(ParamCheck::Off);
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
         let error = s.execute("frame.member", &p).unwrap_err().to_string();
         assert!(error.contains("`profile`") && error.contains("one of them"), "{p}: {error}");
         assert!(issues("frame.member", &p).is_empty(), "{p}: {:?}", issues("frame.member", &p));
     }
 
     // The properties and insert commands.
-    let (mut s, _) = frame_session(ParamCheck::Off);
+    let mut s = base.scratch();
+    s.param_check = ParamCheck::Off;
     let bar = json!({"kind": "round_bar", "diameter": 10});
     for (p, takes) in [
         (json!({"profile": bar}), true),
@@ -537,7 +558,8 @@ fn the_multi_trim_schema_takes_what_the_handler_reads() {
 
 #[test]
 fn the_multi_trim_types_read_each_key_as_the_handler_does() {
-    let (_, lines) = frame_session(ParamCheck::Off);
+    let (mut base, lines) = frame_session(ParamCheck::Off);
+    base.execute("frame.member", &json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "name": "Rect"})).unwrap_or_else(|e| panic!("{e}"));
     let (a, b) = (lines.first().cloned().unwrap_or_default(), lines.get(1).cloned().unwrap_or_default());
     let trim = |extra: Value| {
         let mut p = json!({"feature": "Rect", "members": [a, b]});
@@ -546,7 +568,7 @@ fn the_multi_trim_types_read_each_key_as_the_handler_does() {
         }
         p
     };
-    for (p, takes) in [
+    let cases = [
         (trim(json!({})), true),
         (trim(json!({"kind": "mitre", "gap": "2 mm"})), true),
         (trim(json!({"kind": null, "flip": null, "gap": null, "remove": null})), true),
@@ -559,14 +581,32 @@ fn the_multi_trim_types_read_each_key_as_the_handler_does() {
         (trim(json!({"remove": "yes"})), false),
         (trim(json!({"members": [a]})), false),
         (trim(json!({"members": "l1"})), false),
-    ] {
-        let (mut s, _) = frame_session(ParamCheck::Off);
-        s.execute("frame.member", &json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "name": "Rect"}))
-            .unwrap_or_else(|e| panic!("{e}"));
-        let outcome = s.execute("frame.multi_trim", &p);
-        assert_eq!(outcome.is_ok(), takes, "{p}: {outcome:?}");
-        assert_eq!(issues("frame.multi_trim", &p).is_empty(), takes, "{p}: {:?}", issues("frame.multi_trim", &p));
-    }
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((p, takes)) = cases.get(idx) else { break };
+                            let mut s = base.scratch();
+                            s.param_check = ParamCheck::Off;
+                            let outcome = s.execute("frame.multi_trim", p);
+                            assert_eq!(outcome.is_ok(), *takes, "{p}: {outcome:?}");
+                            assert_eq!(issues("frame.multi_trim", p).is_empty(), *takes, "{p}: {:?}", issues("frame.multi_trim", p));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The "not blank" patterns are the shared one, which `conforms` doesn't read: pin where they are.
@@ -736,8 +776,7 @@ fn insert_replies_match_the_output_schema() {
 /// Members in every form, in Warn: each reply matches `FeatureResult` and carries no warning.
 #[test]
 fn member_replies_match_the_output_schema() {
-    let (mut s, lines) = frame_session(ParamCheck::Warn);
-    let mut run = |p: Value| s.execute("frame.member", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let (base, lines) = frame_session(ParamCheck::Warn);
     let first = lines.first().cloned().unwrap_or_default();
     let second = lines.get(1).cloned().unwrap_or_default();
     let calls = [
@@ -750,21 +789,27 @@ fn member_replies_match_the_output_schema() {
         json!({"sketch": "Frame", "profile_sketch": "Section", "profiles": [{"point": [0, 0]}], "exact_regions": true, "lines": [first], "anchor": "center"}),
         json!({"sketch": "Frame", "profile_sketch": "Section", "profiles": "all", "mirror": false, "angle": null, "names": null}),
     ];
-    for p in calls {
-        let reply = run(p.clone());
-        matches(output_schema_for::<FeatureResult>(), "frame.member", &reply);
-        assert!(reply["created_bodies"].as_array().is_some_and(|b| !b.is_empty()), "{p}: {reply}");
-    }
-    // By the id of the sketch.
-    let by_id = s_first_sketch_call(&mut s, &first);
-    matches(output_schema_for::<FeatureResult>(), "frame.member", &by_id);
-
-    // A misspelt key still runs in Warn, and says so, with a reply that matches.
-    let warned =
-        s.execute("frame.member", &json!({"sketch": "Frame", "profile": tube(), "lines": [first], "profil": 1})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(warned["param_warnings"], json!(["unknown key `profil`; did you mean `profile`?"]), "{warned}");
     let schema = output_schema_for::<FeatureResult>();
-    assert!(conforms(schema.as_value(), schema.as_value(), &warned), "{warned}");
+    crate::run_parallel(calls.len() + 2, |idx| {
+        let mut s = base.scratch();
+        if idx < calls.len() {
+            let p = &calls[idx];
+            let reply = s.execute("frame.member", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            matches(schema.clone(), "frame.member", &reply);
+            assert!(reply["created_bodies"].as_array().is_some_and(|b| !b.is_empty()), "{p}: {reply}");
+        } else if idx == calls.len() {
+            // By the id of the sketch.
+            let by_id = s_first_sketch_call(&mut s, &first);
+            matches(schema.clone(), "frame.member", &by_id);
+        } else {
+            // A misspelt key still runs in Warn, and says so, with a reply that matches.
+            let warned = s
+                .execute("frame.member", &json!({"sketch": "Frame", "profile": tube(), "lines": [first], "profil": 1}))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(warned["param_warnings"], json!(["unknown key `profil`; did you mean `profile`?"]), "{warned}");
+            assert!(conforms(schema.as_value(), schema.as_value(), &warned), "{warned}");
+        }
+    });
 }
 
 fn s_first_sketch_call(s: &mut Session, line: &str) -> Value {

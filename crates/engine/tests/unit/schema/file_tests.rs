@@ -778,34 +778,51 @@ fn export_replies_match_the_output_schema() {
         json!({"path": at("l.igs"), "writer": "cadmpeg"}),
         json!({"path": at("m.3dm")}),
     ];
-    for level in [ParamCheck::Warn, ParamCheck::Strict] {
+    let mid = calls.len().div_ceil(2);
+    let tasks = [
+        (ParamCheck::Warn, "replies-warn-a", 0usize, mid),
+        (ParamCheck::Warn, "replies-warn-b", mid, calls.len()),
+        (ParamCheck::Strict, "replies-strict-a", 0usize, mid),
+        (ParamCheck::Strict, "replies-strict-b", mid, calls.len()),
+    ];
+    crate::run_parallel(tasks.len(), |ti| {
+        let (level, tag, lo, hi) = tasks[ti];
+        let task_dir = folder(tag);
+        let task_at = |name: &str| task_dir.join(name).to_string_lossy().to_string();
         let mut s = two_cubes();
         s.param_check = level;
         mark_a_print_face(&mut s);
-        for p in &calls {
+        for p in &calls[lo..hi] {
+            let mut p = p.clone();
+            if let Some(name) = p["path"].as_str().and_then(|s| std::path::Path::new(s).file_name()).and_then(|s| s.to_str()) {
+                p["path"] = json!(task_at(name));
+            }
             let reply = run(&mut s, "file.export", p.clone());
             assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
             assert!(conforms(schema, schema, &reply), "{p}: {reply} doesn't match {schema}");
         }
-        // #18780: ExportResult with skipped bodies conforms to schema
-        let reply_with_skipped = json!({
-            "path": at("k.3mf"),
-            "bytes": 1024,
-            "format": "ThreeMf",
-            "skipped": ["BrokenBody"]
-        });
-        assert!(conforms(schema, schema, &reply_with_skipped));
-        // #24613: a STEP export with modelled threads says how many it modelled, and the schema
-        // declares that key (it accepts undeclared keys, so conforming alone would not show it).
-        let reply_with_threads = json!({
-            "path": at("n.step"),
-            "bytes": 2048,
-            "format": "Step",
-            "modelled_threads": 2
-        });
-        assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
-        assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
-    }
+        if lo == 0 {
+            // #18780: ExportResult with skipped bodies conforms to schema
+            let reply_with_skipped = json!({
+                "path": task_at("k.3mf"),
+                "bytes": 1024,
+                "format": "ThreeMf",
+                "skipped": ["BrokenBody"]
+            });
+            assert!(conforms(schema, schema, &reply_with_skipped));
+            // #24613: a STEP export with modelled threads says how many it modelled, and the schema
+            // declares that key (it accepts undeclared keys, so conforming alone would not show it).
+            let reply_with_threads = json!({
+                "path": task_at("n.step"),
+                "bytes": 2048,
+                "format": "Step",
+                "modelled_threads": 2
+            });
+            assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
+            assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+        }
+        let _ = std::fs::remove_dir_all(&task_dir);
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

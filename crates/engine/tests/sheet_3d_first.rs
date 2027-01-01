@@ -292,7 +292,14 @@ fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
         run(&mut s, "solid.cylinder", hole);
         (corners(&s), size(&s))
     };
-    let built = [("the tray", tray(0.25), tray(0.5)), ("the drilled wall", drilled(0.25), drilled(0.5))];
+    let built = crate::run_parallel(4, |i| match i {
+        0 => tray(0.25),
+        1 => tray(0.5),
+        2 => drilled(0.25),
+        _ => drilled(0.5),
+    });
+    let mut built = built.into_iter();
+    let built = [("the tray", built.next().unwrap(), built.next().unwrap()), ("the drilled wall", built.next().unwrap(), built.next().unwrap())];
     for (what, (a, size), (b, size_after)) in built {
         for (is, was) in size_after.iter().zip(size) {
             near(*is, was, was * 1e-9, &format!("{what}: its volume and area"));
@@ -330,7 +337,8 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
         }
         on
     };
-    let ([plate, wall], [plate_after, wall_after]) = (holes(0.25), holes(0.5));
+    let mut results = crate::run_parallel(2, |i| holes(if i == 0 { 0.25 } else { 0.5 })).into_iter();
+    let ([plate, wall], [plate_after, wall_after]) = (results.next().unwrap(), results.next().unwrap());
     let counts = [&plate, &wall, &plate_after, &wall_after].map(Vec::len);
     assert!(counts.iter().all(|n| *n > 10), "both panels are perforated: {counts:?}");
     // The holes of `p` that are not among those of `q`.
@@ -370,21 +378,27 @@ fn arc_over_a_wall(rise: f64, direction: &str) -> Session {
 /// radius, the angle it meets the flat at, and the side the metal is on.
 #[test]
 fn check_4_a_rip_against_a_curved_wall_leaves_the_gap_metal_to_metal() {
-    let mut wrong = Vec::new();
     // Radii of 50, 32.5, 30 and 31.25 mm, at 37, 67, 90 and 106 degrees; then the first with its metal outside.
-    for (rise, direction) in [(10.0, "inside"), (20.0, "inside"), (30.0, "inside"), (40.0, "inside"), (10.0, "outside")] {
+    let cases = [(10.0, "inside"), (20.0, "inside"), (30.0, "inside"), (40.0, "inside"), (10.0, "outside")];
+    let wrong: Vec<String> = crate::run_parallel(cases.len(), |i| {
+        let (rise, direction) = cases[i];
         let p = parts(&arc_over_a_wall(rise, direction));
         assert_eq!(p.len(), 2, "rise {rise}, {direction}: a flat panel and a curved one");
         // Each of the two rips by itself: the half of both panels on its side of the middle.
+        let mut local = Vec::new();
         for (side, x) in [("left", [-100.0, 0.0]), ("right", [0.0, 100.0])] {
             let half = solidcraft_kernel::box_solid(Vec3::new(x[0], -100.0, -10.0), Vec3::new(x[1], 100.0, 110.0)).unwrap();
             let on = |b: &Body| solidcraft_kernel::boolean(b, &half, solidcraft_kernel::BoolOp::Intersect).unwrap().unwrap();
             let gap = apart(&on(&p[0]), &on(&p[1]));
             if (gap - 1.0).abs() > 1e-4 {
-                wrong.push(format!("rise {rise}, metal {direction}, {side}: {gap:.4} mm"));
+                local.push(format!("rise {rise}, metal {direction}, {side}: {gap:.4} mm"));
             }
         }
-    }
+        local
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(wrong.is_empty(), "a rip of 1 mm leaves {wrong:?}");
 }
 
@@ -531,7 +545,7 @@ const READS_THE_FLAT: [&str; 3] = ["sheet.flat_pattern", "sheet.export_dxf", "sh
 /// A part check 8 builds.
 struct Part {
     name: String,
-    build: Box<dyn Fn() -> Session>,
+    build: Box<dyn Fn() -> Session + Sync>,
     measure: fn(&Session) -> f64,
     /// The measure by hand, and how close the part comes to it.
     want: f64,
@@ -703,49 +717,90 @@ const NOT_BUILT: &str = "not built";
 /// part's volume, area and corners, every digit of them, to the file [`SHAPES`] names, a line for each part.
 fn build_every_part(flat_on: bool) -> Vec<String> {
     use std::fmt::Write as _;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let said = |e: Box<dyn std::any::Any + Send>| {
         e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default()
     };
     if !flat_on {
         solidcraft_feature_sheet_metal::the_flat_fails_from_now_on();
     }
-    let (mut wrong, mut shapes) = (Vec::new(), String::new());
-    for part in &parts_that_need_no_flat() {
-        let name = &part.name;
-        let before = solidcraft_feature_sheet_metal::folds_so_far();
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let s = (part.build)();
-            near((part.measure)(&s), part.want, part.by, "its measure by hand");
-            let shape = format!("{:?} {:?}", size(&s), corners(&s));
-            (s, shape)
-        }));
-        let folds = solidcraft_feature_sheet_metal::folds_so_far() - before;
-        if flat_on && folds > 0 {
-            wrong.push(format!("{name}: its solid is folded from the flat ({folds} times)"));
+    let all_parts = parts_that_need_no_flat();
+    let count = all_parts.len();
+    let total_tasks = count + usize::from(!flat_on);
+    // Two subprocesses (FLAT_ON and FLAT_OFF) run concurrently, so each takes half the cores.
+    let workers = (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(1, 4).min(total_tasks);
+    let folds_before = solidcraft_feature_sheet_metal::folds_so_far();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<(Vec<String>, String)>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let masters_err: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total_tasks {
+                                break;
+                            }
+                            if idx == count {
+                                if let Err(e) = std::panic::catch_unwind(|| masters_are_where_they_belong(&mut plate_wall_and_lip())) {
+                                    *masters_err.lock().unwrap() = Some(format!("the masters of a plate, a wall and a lip: {}", said(e)));
+                                }
+                                continue;
+                            }
+                            let part = &all_parts[idx];
+                            let name = &part.name;
+                            let mut local_wrong = Vec::new();
+                            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let s = (part.build)();
+                                near((part.measure)(&s), part.want, part.by, "its measure by hand");
+                                let shape = format!("{:?} {:?}", size(&s), corners(&s));
+                                (s, shape)
+                            }));
+                            let shape = match made {
+                                Err(e) => {
+                                    local_wrong.push(format!("{name}: {}", said(e)));
+                                    NOT_BUILT.to_string()
+                                }
+                                Ok((_, shape)) if flat_on => shape,
+                                Ok((mut s, shape)) => {
+                                    match s.execute("sheet.flat_pattern", &json!({})).map_err(|e| e.to_string()) {
+                                        Err(e) if e.contains("switched the flat off") || (!part.lies_flat && e.contains(NO_FLAT_PATTERN)) => {}
+                                        Err(e) => local_wrong.push(format!("{name}: asked for its flat, it says {e}")),
+                                        Ok(_) => local_wrong.push(format!("{name}: it still has a flat, so the switch doesn't reach it")),
+                                    }
+                                    shape
+                                }
+                            };
+                            *slots[idx].lock().unwrap() = Some((local_wrong, shape));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let shape = match made {
-            Err(e) => {
-                wrong.push(format!("{name}: {}", said(e)));
-                NOT_BUILT.to_string()
-            }
-            Ok((_, shape)) if flat_on => shape,
-            Ok((mut s, shape)) => {
-                match s.execute("sheet.flat_pattern", &json!({})).map_err(|e| e.to_string()) {
-                    Err(e) if e.contains("switched the flat off") || (!part.lies_flat && e.contains(NO_FLAT_PATTERN)) => {}
-                    Err(e) => wrong.push(format!("{name}: asked for its flat, it says {e}")),
-                    Ok(_) => wrong.push(format!("{name}: it still has a flat, so the switch doesn't reach it")),
-                }
-                shape
-            }
-        };
-        writeln!(shapes, "{name}: {shape}").unwrap();
+    });
+    let mut wrong = Vec::new();
+    let mut shapes = String::new();
+    for (part, slot) in all_parts.iter().zip(slots) {
+        let (local_wrong, shape) = slot.into_inner().unwrap().unwrap();
+        wrong.extend(local_wrong);
+        writeln!(shapes, "{}: {shape}", part.name).unwrap();
+    }
+    if flat_on {
+        let total_folds = solidcraft_feature_sheet_metal::folds_so_far() - folds_before;
+        if total_folds > 0 {
+            wrong.push(format!("sheet solids were folded from the flat ({total_folds} times across {count} parts)"));
+        }
     }
     std::fs::write(std::env::var_os(SHAPES).unwrap(), shapes).unwrap();
-    if !flat_on {
-        let masters = std::panic::catch_unwind(|| masters_are_where_they_belong(&mut plate_wall_and_lip()));
-        if let Err(e) = masters {
-            wrong.push(format!("the masters of a plate, a wall and a lip: {}", said(e)));
-        }
+    if let Some(err) = masters_err.into_inner().unwrap() {
+        wrong.push(err);
     }
     wrong
 }

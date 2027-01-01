@@ -127,19 +127,30 @@ fn replies_match_the_output_schema() {
         ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 5, "sides": 6}), json!({"radius": 8})),
         ("sketch.polygon.edge", json!({"p0": [0, 0], "p1": [5, 0], "sides": 6}), json!({"length": 7})),
     ];
-    for (command, params, dimensions) in calls {
-        for extra in [json!({}), json!({"as_drawn": true}), json!({"as_drawn": true, "locate": true}), json!({"locate": true})] {
-            let mut s = scene(ParamCheck::Warn);
-            let mut p = json!({"command": command, "params": params, "dimensions": dimensions});
-            p.as_object_mut().into_iter().for_each(|o| o.extend(extra.as_object().cloned().unwrap_or_default()));
-            let reply = s.execute(ID, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-            matches(&reply);
-            assert!(reply["dimensions"].is_object(), "{reply}");
-            assert_eq!(reply.get("located").is_some(), p.get("locate") == Some(&json!(true)), "{reply}");
-        }
-    }
+    let base = scene(ParamCheck::Warn);
+    let extras = [json!({}), json!({"as_drawn": true}), json!({"as_drawn": true, "locate": true}), json!({"locate": true})];
+    let jobs: Vec<Value> = calls
+        .iter()
+        .flat_map(|(command, params, dimensions)| {
+            extras.iter().map(move |extra| {
+                let mut p = json!({"command": command, "params": params, "dimensions": dimensions});
+                p.as_object_mut().into_iter().for_each(|o| o.extend(extra.as_object().cloned().unwrap_or_default()));
+                p
+            })
+        })
+        .collect();
+    crate::run_parallel(jobs.len(), |i| {
+        let p = &jobs[i];
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        let reply = s.execute(ID, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        matches(&reply);
+        assert!(reply["dimensions"].is_object(), "{reply}");
+        assert_eq!(reply.get("located").is_some(), p.get("locate") == Some(&json!(true)), "{reply}");
+    });
     // Typed values alone (no flags), a definition and `locate`: `defined` and `located` appear.
-    let mut s = scene(ParamCheck::Warn);
+    let mut s = base.scratch();
+    s.param_check = ParamCheck::Warn;
     let reply = run(
         &mut s,
         ID,
@@ -178,16 +189,27 @@ fn sample(creator: &str) -> Value {
 /// Every creator, as drawn and located, in Warn: a reply that matches, with no warning.
 #[test]
 fn every_creator_replies_as_drawn_and_located() {
-    for creator in CREATORS {
-        for flags in [json!({"as_drawn": true}), json!({"locate": true}), json!({"as_drawn": true, "locate": true})] {
-            let mut s = scene(ParamCheck::Warn);
-            let mut p = json!({"command": creator, "params": sample(creator)});
-            p.as_object_mut().into_iter().for_each(|o| o.extend(flags.as_object().cloned().unwrap_or_default()));
-            let reply = s.execute(ID, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-            matches(&reply);
-            assert!(reply["dimensions"].is_object() && reply["curves"].is_array(), "{reply}");
-        }
-    }
+    let base = scene(ParamCheck::Warn);
+    let flag_sets = [json!({"as_drawn": true}), json!({"locate": true}), json!({"as_drawn": true, "locate": true})];
+    let jobs: Vec<Value> = CREATORS
+        .iter()
+        .flat_map(|creator| {
+            let params = sample(creator);
+            flag_sets.iter().map(move |flags| {
+                let mut p = json!({"command": creator, "params": params});
+                p.as_object_mut().into_iter().for_each(|o| o.extend(flags.as_object().cloned().unwrap_or_default()));
+                p
+            })
+        })
+        .collect();
+    crate::run_parallel(jobs.len(), |i| {
+        let p = &jobs[i];
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        let reply = s.execute(ID, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        matches(&reply);
+        assert!(reply["dimensions"].is_object() && reply["curves"].is_array(), "{reply}");
+    });
 }
 
 #[test]

@@ -439,23 +439,30 @@ fn half_and_bite(r2: &str) -> Session {
 /// made on 4 mm does, where it failed with "2 profiles of s are bounded by exactly the curves".
 #[test]
 fn a_region_a_change_makes_a_twin_of_another_keeps_building() {
-    let built = {
-        let mut s = half_and_bite("4 mm");
-        run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": [{"point": [5, 0]}], "distance": 2, "name": "E"}));
-        volume(&s)
-    };
-    for by_index in [false, true] {
-        let mut s = half_and_bite("2 mm");
-        let profiles = if by_index { json!(indices_at(&s, &[[5.0, 0.0]])) } else { json!([{"point": [5, 0]}]) };
-        run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": profiles, "distance": 2, "name": "E"}));
-        assert_eq!(result(&s, "E").0, None);
-        let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
-        assert!(saved.contains("\"curves\"") && saved.contains("\"sides\""), "saved by its curves and their sides: {saved}");
-        assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved pick reopens");
-        let before = volume(&s);
-        run(&mut s, "parameters.change", json!({"name": "r2", "expression": "4 mm"}));
-        assert_eq!(result(&s, "E").0, None, "by index: {by_index}");
-        let changed = volume(&s);
+    let results = crate::run_parallel(3, |i| match i {
+        0 => {
+            let mut s = half_and_bite("4 mm");
+            run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": [{"point": [5, 0]}], "distance": 2, "name": "E"}));
+            (volume(&s), 0.0)
+        }
+        idx => {
+            let by_index = idx == 2;
+            let mut s = half_and_bite("2 mm");
+            let profiles = if by_index { json!(indices_at(&s, &[[5.0, 0.0]])) } else { json!([{"point": [5, 0]}]) };
+            run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": profiles, "distance": 2, "name": "E"}));
+            assert_eq!(result(&s, "E").0, None);
+            let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+            assert!(saved.contains("\"curves\"") && saved.contains("\"sides\""), "saved by its curves and their sides: {saved}");
+            assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved pick reopens");
+            let before = volume(&s);
+            run(&mut s, "parameters.change", json!({"name": "r2", "expression": "4 mm"}));
+            assert_eq!(result(&s, "E").0, None, "by index: {by_index}");
+            (volume(&s), before)
+        }
+    });
+    let built = results[0].0;
+    for (idx, by_index) in [(1, false), (2, true)] {
+        let (changed, before) = results[idx];
         assert!((changed - built).abs() < 1e-3, "by index: {by_index}: {changed} after the change, {built} built so (before {before})");
         assert!(changed < before, "the bite grew into the right half: {before} to {changed}");
     }
@@ -752,23 +759,28 @@ fn edit_s2(s: &mut Session, deleted: &[&str]) {
 /// that names it, and the other circles still cut. Deleting every picked circle is still an error.
 #[test]
 fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
-    for picks in [json!([["c1"], ["c2"], ["c3"]]), json!([["c1"], {"point": [20, 10]}, ["c3"]])] {
-        let mut s = block_with_three_holes(picks.clone(), 3.0);
-        edit_s2(&mut s, &["c1"]);
-        let (error, warning) = result(&s, "Holes");
-        assert_eq!(error, None, "{picks}");
-        let warning = warning.unwrap_or_default();
-        assert!(
-            warning.contains("no profile of S2 is bounded by exactly `c1` any more (each of those curves deleted or made construction)"),
-            "{picks}: {warning}"
-        );
-        assert!((volume(&s) - (8000.0 - 2.0 * HOLE_3)).abs() < 0.5, "{picks}: {}", volume(&s));
-    }
-    let mut s = block_with_three_holes(json!([["c1"], ["c2"]]), 2.0);
-    edit_s2(&mut s, &["c1", "c2"]);
-    let (error, _) = result(&s, "Holes");
-    let error = error.unwrap_or_default();
-    assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
+    let cases = [json!([["c1"], ["c2"], ["c3"]]), json!([["c1"], {"point": [20, 10]}, ["c3"]])];
+    crate::run_parallel(3, |i| {
+        if i < 2 {
+            let picks = &cases[i];
+            let mut s = block_with_three_holes(picks.clone(), 3.0);
+            edit_s2(&mut s, &["c1"]);
+            let (error, warning) = result(&s, "Holes");
+            assert_eq!(error, None, "{picks}");
+            let warning = warning.unwrap_or_default();
+            assert!(
+                warning.contains("no profile of S2 is bounded by exactly `c1` any more (each of those curves deleted or made construction)"),
+                "{picks}: {warning}"
+            );
+            assert!((volume(&s) - (8000.0 - 2.0 * HOLE_3)).abs() < 0.5, "{picks}: {}", volume(&s));
+        } else {
+            let mut s = block_with_three_holes(json!([["c1"], ["c2"]]), 2.0);
+            edit_s2(&mut s, &["c1", "c2"]);
+            let (error, _) = result(&s, "Holes");
+            let error = error.unwrap_or_default();
+            assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
+        }
+    });
 }
 
 /// #35262: an extrude stored with `whole_boundaries` keeps its body and emits a profile fallback

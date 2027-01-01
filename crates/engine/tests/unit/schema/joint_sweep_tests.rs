@@ -67,7 +67,8 @@ fn schemas_and_the_key_check_agree() {
 /// the shared helper (on a sketch) doesn't fit.
 #[test]
 fn strict_keeps_todays_errors() {
-    for p in [
+    let base = door();
+    let cases = [
         json!({"joint": "Hinge"}),
         json!({"joint": "Hinge", "from": 0}),
         json!({"joint": true, "from": 0, "to": 90}),
@@ -86,16 +87,18 @@ fn strict_keeps_todays_errors() {
         swept(json!({"occurrences": ["Door"]})),
         swept(json!({"occurrences": ["Door", "Block"], "contact_sets": true})),
         swept(json!({"against": ["Block"]})),
-    ] {
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let p = &cases[i];
         let error = |level: ParamCheck| {
-            let mut s = door();
+            let mut s = base.scratch();
             s.param_check = level;
-            s.execute("joint.sweep", &p).err().map(|e| e.to_string())
+            s.execute("joint.sweep", p).err().map(|e| e.to_string())
         };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
+    });
 }
 
 /// #12844: the contract takes what the input schema allows: each call's check finds no issue
@@ -141,46 +144,62 @@ fn the_check_takes_what_the_schema_allows() {
 fn sweep_joint_replies_with_its_schema() {
     let schema = output_schema_for::<SweepResult>();
     let schema = schema.as_value();
-    let mut s = door();
-    s.param_check = ParamCheck::Warn;
+    let mut base = door();
+    base.param_check = ParamCheck::Warn;
     let sweep = |s: &mut Session, p: Value| {
         let r = s.execute("joint.sweep", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{r}");
         r
     };
-    let stopped = sweep(&mut s, swept(json!({})));
-    assert!(stopped["stopped_by"]["a"].is_string() && stopped["stopped_at"].is_number(), "{stopped}");
-    assert_eq!((&stopped["unit"], &stopped["applied"]), (&json!("deg"), &json!(false)), "{stopped}");
-    assert!(stopped.get("min_gap").is_none(), "{stopped}");
-    let samples = stopped["samples"].as_array().cloned().unwrap_or_default();
-    assert!(!samples.is_empty() && samples.iter().all(|x| x.as_object().is_some_and(|o| o.len() == 1 && o["value"].is_number())), "{stopped}");
-
-    let gaps = sweep(&mut s, swept(json!({"report_gaps": true, "refine": 0.1})));
-    assert!(gaps["min_gap"]["Door:1"]["mm"].is_number(), "{gaps}");
-    let keys = |x: &Value| {
-        let mut keys = x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
-        keys.sort();
-        keys
-    };
-    assert!(gaps["samples"].as_array().is_some_and(|all| all.iter().all(|x| keys(x) == ["min_gap_mm", "pair", "parts", "value"])), "{gaps}");
-
-    let reached = sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": "10 deg", "step": 5}));
-    assert_eq!((&reached["stopped_at"], &reached["stopped_by"]), (&Value::Null, &Value::Null), "{reached}");
-    assert!(reached["to"].as_f64().is_some_and(|to| (to - 10.0).abs() < 1e-9), "{reached}");
-
-    let before = s.doc.clone();
-    let applied = sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": 10, "step": 5, "apply": true}));
-    assert_eq!(applied["applied"], true, "{applied}");
-    assert_ne!(*s.doc, *before, "the hinge was left at 10 degrees");
-
-    // #5963: a time budget given, one run out at once, and a sweep past its
-    // sample cap all reply as the schema says.
-    for p in [
-        json!({"joint": "Hinge", "from": 0, "to": 90, "budget_s": 60}),
-        json!({"joint": "Hinge", "from": 0, "to": "90", "budget_s": 1e-9}),
-        json!({"joint": "Hinge", "from": 0, "to": 1e8, "step": 1e-3}),
-    ] {
-        sweep(&mut s, p);
-    }
+    crate::run_parallel(7, |i| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        match i {
+            0 => {
+                let stopped = sweep(&mut s, swept(json!({})));
+                assert!(stopped["stopped_by"]["a"].is_string() && stopped["stopped_at"].is_number(), "{stopped}");
+                assert_eq!((&stopped["unit"], &stopped["applied"]), (&json!("deg"), &json!(false)), "{stopped}");
+                assert!(stopped.get("min_gap").is_none(), "{stopped}");
+                let samples = stopped["samples"].as_array().cloned().unwrap_or_default();
+                assert!(
+                    !samples.is_empty() && samples.iter().all(|x| x.as_object().is_some_and(|o| o.len() == 1 && o["value"].is_number())),
+                    "{stopped}"
+                );
+            }
+            1 => {
+                let gaps = sweep(&mut s, swept(json!({"report_gaps": true, "refine": 0.1})));
+                assert!(gaps["min_gap"]["Door:1"]["mm"].is_number(), "{gaps}");
+                let keys = |x: &Value| {
+                    let mut keys = x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    keys.sort();
+                    keys
+                };
+                assert!(
+                    gaps["samples"].as_array().is_some_and(|all| all.iter().all(|x| keys(x) == ["min_gap_mm", "pair", "parts", "value"])),
+                    "{gaps}"
+                );
+            }
+            2 => {
+                let reached = sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": "10 deg", "step": 5}));
+                assert_eq!((&reached["stopped_at"], &reached["stopped_by"]), (&Value::Null, &Value::Null), "{reached}");
+                assert!(reached["to"].as_f64().is_some_and(|to| (to - 10.0).abs() < 1e-9), "{reached}");
+            }
+            3 => {
+                let before = s.doc.clone();
+                let applied = sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": 10, "step": 5, "apply": true}));
+                assert_eq!(applied["applied"], true, "{applied}");
+                assert_ne!(*s.doc, *before, "the hinge was left at 10 degrees");
+            }
+            4 => {
+                sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": 90, "budget_s": 60}));
+            }
+            5 => {
+                sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": "90", "budget_s": 1e-9}));
+            }
+            _ => {
+                sweep(&mut s, json!({"joint": "Hinge", "from": 0, "to": 1e8, "step": 1e-3}));
+            }
+        }
+    });
 }

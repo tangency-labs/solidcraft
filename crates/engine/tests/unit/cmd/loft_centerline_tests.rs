@@ -368,16 +368,44 @@ fn circles_loft_along_a_spline_with_five_sharp_turns_back() {
 /// itself there and is refused; it used to come out partly inside out (10.757 mm³ and 42 mm³).
 #[test]
 fn circles_lofted_round_a_hairpin_turn_with_it() {
-    for (points, thick, length) in [
-        (json!([[0, 0], [34.8661, 3.3404], [0, 2.2175], [37.7619, 5.4543]]), 0.3, 110.194_703_096),
-        (json!([[2.6716, 0], [26.481, 1.0182], [0.5225, 1.5043]]), 2.5, 49.836_707_163),
-    ] {
-        let want = PI * 0.005 * 0.005 * length;
-        let got = along_a_spline(points.clone(), 0.005).unwrap();
-        assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
-        let refused = along_a_spline(points, thick).unwrap_err();
-        assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
-    }
+    let cases = [
+        (json!([[0, 0], [34.8661, 3.3404], [0, 2.2175], [37.7619, 5.4543]]), 0.005, Some(110.194_703_096)),
+        (json!([[0, 0], [34.8661, 3.3404], [0, 2.2175], [37.7619, 5.4543]]), 0.3, None),
+        (json!([[2.6716, 0], [26.481, 1.0182], [0.5225, 1.5043]]), 0.005, Some(49.836_707_163)),
+        (json!([[2.6716, 0], [26.481, 1.0182], [0.5225, 1.5043]]), 2.5, None),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((points, radius, expected_len)) = cases.get(idx) else { break };
+                            match expected_len {
+                                Some(length) => {
+                                    let want = PI * 0.005 * 0.005 * length;
+                                    let got = along_a_spline(points.clone(), *radius).unwrap();
+                                    assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
+                                }
+                                None => {
+                                    let refused = along_a_spline(points.clone(), *radius).unwrap_err();
+                                    assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+                                }
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Breaking the centerline's curve keeps the loft along the whole of it.

@@ -123,12 +123,20 @@ fn hole_grid(n: usize, columns: usize, at: [f64; 2], pitch: f64) -> Vec<[f64; 2]
 #[test]
 fn a_hole_feature_drills_a_sheet_in_one_pass_like_holes_one_by_one() {
     let points = hole_grid(12, 6, [15.0, 20.0], 15.0);
-    let (mut once, mut each) = (crate::session(), crate::session());
+    let mut once = crate::session();
     tray(&mut once, 120.0, 80.0);
-    tray(&mut each, 120.0, 80.0);
     let before = volume(&mut once);
-    holes_at_once(&mut once, &points);
-    holes_one_by_one(&mut each, &points);
+    let mut each = once.scratch();
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                holes_one_by_one(&mut each, &points);
+            })
+            .expect("spawn one-by-one hole worker");
+        holes_at_once(&mut once, &points);
+        h.join().expect("one-by-one hole worker panicked");
+    });
     // Each hole takes π r² t from the base (the measure follows the walls' facets).
     let want = before - 12.0 * std::f64::consts::PI * 4.0 * 2.5;
     assert!((volume(&mut once) - want).abs() < 1e-5 * want, "{} {want}", volume(&mut once));
@@ -163,15 +171,23 @@ fn a_cut_after_a_text_cut_still_cuts() {
 fn labels_in_one_sketch_and_holes_in_one_feature_match_cutting_them_one_by_one() {
     let labels: Vec<(String, [f64; 2])> = (0..3).map(|i| (format!("A{i}"), [15.0 + 30.0 * i as f64, 55.0])).collect();
     let points = hole_grid(6, 6, [15.0, 20.0], 15.0);
-    let (mut once, mut each) = (crate::session(), crate::session());
+    let mut once = crate::session();
     tray(&mut once, 120.0, 80.0);
-    tray(&mut each, 120.0, 80.0);
-    labels_cut(&mut once, &labels);
-    holes_at_once(&mut once, &points);
-    for (i, (text, at)) in labels.iter().enumerate() {
-        label_cut(&mut each, &format!("Label{i}"), text, *at);
-    }
-    holes_one_by_one(&mut each, &points);
+    let mut each = once.scratch();
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                for (i, (text, at)) in labels.iter().enumerate() {
+                    label_cut(&mut each, &format!("Label{i}"), text, *at);
+                }
+                holes_one_by_one(&mut each, &points);
+            })
+            .expect("spawn one-by-one labels+holes worker");
+        labels_cut(&mut once, &labels);
+        holes_at_once(&mut once, &points);
+        h.join().expect("one-by-one labels+holes worker panicked");
+    });
     assert_same(&mut once, &mut each);
 }
 

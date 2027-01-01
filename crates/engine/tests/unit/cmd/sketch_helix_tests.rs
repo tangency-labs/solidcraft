@@ -202,7 +202,9 @@ fn a_plane_along_a_helix_of_many_turns_is_placed_halfway_along_it() {
 #[test]
 fn a_plane_anywhere_along_a_long_helix_stands_square_to_it() {
     let tau = 2.0 * std::f64::consts::PI;
-    for (turns, ts) in [(10.0, &[0.0, 0.13, 0.5, 0.77, 1.0][..]), (124.0, &[0.13])] {
+    let cases: [(f64, &[f64]); 2] = [(124.0, &[0.13]), (10.0, &[0.0, 0.13, 0.5, 0.77, 1.0])];
+    crate::run_parallel(cases.len(), |i| {
+        let (turns, ts) = cases[i];
         let mut s = crate::session();
         bar(&mut s);
         let r = run(&mut s, "sketch.helix", json!({"face": [10, 0, 20], "turns": turns}));
@@ -221,7 +223,7 @@ fn a_plane_anywhere_along_a_long_helix_stands_square_to_it() {
             let square = p.normal().dot(along).abs() / along.len();
             assert!((square - 1.0).abs() < 1e-6, "{turns} turns, t {t}: {p:?}");
         }
-    }
+    });
 }
 
 /// The helix follows its face: the bar made wider and taller winds the same 4 turns on the new

@@ -62,7 +62,10 @@ fn strict_keeps_todays_errors() {
     let many = vec![[0, 0, 0]; 10_001];
     let faces = vec![[0, 0, 0]; 65];
     let e = json!([[0, 0, 0]]);
-    for p in [
+    let mut base = crate::session();
+    run(&mut base, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "B"}));
+    run(&mut base, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "body_name": "T"}));
+    let cases = [
         json!({"target": "T", "edges": e}),
         json!({"body": 5, "target": "T", "edges": e}),
         json!({"body": "Nope", "target": "T", "edges": e}),
@@ -80,18 +83,18 @@ fn strict_keeps_todays_errors() {
         json!({"body": "B", "target": "T", "edges": e, "order": null}),
         json!({"body": "B", "target": "T", "edges": e, "order": 2}),
         json!({"body": "B", "target": "T", "edges": e}),
-    ] {
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let p = &cases[i];
         let error = |level: ParamCheck| {
-            let mut s = crate::session();
-            run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "B"}));
-            run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "body_name": "T"}));
+            let mut s = base.scratch();
             s.param_check = level;
-            s.execute("surface.match", &p).err().map(|e| e.to_string())
+            s.execute("surface.match", p).err().map(|e| e.to_string())
         };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
+    });
 }
 
 /// #10981: a match replies with `FeatureResult`, in Warn without warnings for good calls (the
@@ -105,24 +108,41 @@ fn a_match_replies_with_the_feature_result() {
         assert!(conforms(schema, schema, r), "{r} doesn't match {schema}");
         assert_eq!(r.get("param_warnings").is_some(), warned, "{r}");
     };
-    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
-    let on_skirt = boss_and_skirt(&mut s);
-    let chain = picks(&s);
-    let r = run(&mut s, "surface.match", json!({"body": "Skirt", "target": "Boss", "edges": chain, "order": "G2"}));
-    matches(&r, false);
-    assert_eq!(r["changed_bodies"], json!(["Skirt"]), "{r}");
-    let r = run(
-        &mut s,
-        "surface.match",
-        json!({"body": "Skirt", "faces": [on_skirt], "target": "Boss", "edges": chain, "order": "g1", "name": "Seam", "participants": ["*"]}),
-    );
-    matches(&r, false);
-    assert_eq!(r["name"], "Seam", "{r}");
-    matches(&run(&mut s, "surface.match", json!({"body": "Skirt", "target": "Boss", "edges": chain, "ordr": "g3"})), true);
-    s.param_check = ParamCheck::Strict;
-    let error = s.execute("surface.match", &json!({"body": "Skirt", "faces": [on_skirt, [1, 2]], "target": "Boss", "edges": chain}));
-    let error = error.err().map(|e| e.to_string());
-    assert!(error.as_deref().is_some_and(|e| e.contains("`faces` must be a list of points")), "{error:?}");
+    let mut base = crate::schema::tests::session_at(ParamCheck::Warn);
+    let on_skirt = boss_and_skirt(&mut base);
+    let chain = picks(&base);
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let mut s = base.scratch();
+            s.param_check = ParamCheck::Warn;
+            let r = run(&mut s, "surface.match", json!({"body": "Skirt", "target": "Boss", "edges": chain, "order": "G2"}));
+            matches(&r, false);
+            assert_eq!(r["changed_bodies"], json!(["Skirt"]), "{r}");
+        }
+        1 => {
+            let mut s = base.scratch();
+            s.param_check = ParamCheck::Warn;
+            let r = run(
+                &mut s,
+                "surface.match",
+                json!({"body": "Skirt", "faces": [on_skirt], "target": "Boss", "edges": chain, "order": "g1", "name": "Seam", "participants": ["*"]}),
+            );
+            matches(&r, false);
+            assert_eq!(r["name"], "Seam", "{r}");
+        }
+        2 => {
+            let mut s = base.scratch();
+            s.param_check = ParamCheck::Warn;
+            matches(&run(&mut s, "surface.match", json!({"body": "Skirt", "target": "Boss", "edges": chain, "ordr": "g3"})), true);
+        }
+        _ => {
+            let mut s = base.scratch();
+            s.param_check = ParamCheck::Strict;
+            let error = s.execute("surface.match", &json!({"body": "Skirt", "faces": [on_skirt, [1, 2]], "target": "Boss", "edges": chain}));
+            let error = error.err().map(|e| e.to_string());
+            assert!(error.as_deref().is_some_and(|e| e.contains("`faces` must be a list of points")), "{error:?}");
+        }
+    });
 }
 
 /// `surface-match-x12-0.69.0.sc` and `surface-match-x10-0.69.0.sc` were saved by the SolidCraft
@@ -144,34 +164,38 @@ fn surface_matches_saved_by_0_69_0_report_rebuilt_side_and_midpoint_refusal() {
         (area, x_max, y_max)
     };
 
-    // x = 12: saved twisted (184.000958 mm²), rebuilt moves side x = 20 to x = 12.
-    let mut s12 = crate::session();
-    s12.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut s12, "doc.open", json!({"path": fixtures.join("surface-match-x12-0.69.0.sc")}));
-    let (saved12, saved_xmax12, _) = measure_plate(&mut s12);
-    assert!((saved12 - 184.0009576610291).abs() < 1e-4 && saved_xmax12 > 19.9, "shown as 0.69.0 saved: area={saved12} xmax={saved_xmax12}");
-    let said12 = s12.settle_recheck(true).join(" ");
-    assert!(said12.contains("plate came out differently") && said12.contains("Undo"), "{said12}");
-    let (kept12, _, _) = measure_plate(&mut s12);
-    assert!((kept12 - saved12).abs() < 1e-5, "kept as saved: {kept12} vs {saved12}");
-    run(&mut s12, "edit.undo", json!({}));
-    let (rebuilt12, xmax12, ymax12) = measure_plate(&mut s12);
-    assert!(
-        rebuilt12 > 290.0 && xmax12 <= 12.1 && ymax12 <= 25.1,
-        "rebuilt x=12 should move side x=20: area={rebuilt12} xmax={xmax12} ymax={ymax12}"
-    );
-
-    // x = 10: saved twisted (183.097040 mm²), now refused as ambiguous midpoint.
-    let mut s10 = crate::session();
-    s10.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut s10, "doc.open", json!({"path": fixtures.join("surface-match-x10-0.69.0.sc")}));
-    let (saved10, _, _) = measure_plate(&mut s10);
-    assert!((saved10 - 183.09704007891688).abs() < 1e-4, "shown as 0.69.0 saved: area={saved10}");
-    let said10 = s10.settle_recheck(true).join(" ");
-    assert!(said10.contains("plate came out differently"), "{said10}");
-    let (kept10, _, _) = measure_plate(&mut s10);
-    assert!((kept10 - saved10).abs() < 1e-5, "kept as saved: {kept10} vs {saved10}");
-    let match_id = s10.doc.features.iter().find(|f| f.name == "Match1").unwrap().id;
-    let err10 = s10.model.result(match_id).and_then(|r| r.error.as_deref()).unwrap_or("");
-    assert!(err10.contains("equally close"), "expected ambiguous refusal on Match1, got: {err10:?}");
+    crate::run_parallel(2, |i| {
+        if i == 0 {
+            // x = 12: saved twisted (184.000958 mm²), rebuilt moves side x = 20 to x = 12.
+            let mut s12 = crate::session();
+            s12.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+            run(&mut s12, "doc.open", json!({"path": fixtures.join("surface-match-x12-0.69.0.sc")}));
+            let (saved12, saved_xmax12, _) = measure_plate(&mut s12);
+            assert!((saved12 - 184.0009576610291).abs() < 1e-4 && saved_xmax12 > 19.9, "shown as 0.69.0 saved: area={saved12} xmax={saved_xmax12}");
+            let said12 = s12.settle_recheck(true).join(" ");
+            assert!(said12.contains("plate came out differently") && said12.contains("Undo"), "{said12}");
+            let (kept12, _, _) = measure_plate(&mut s12);
+            assert!((kept12 - saved12).abs() < 1e-5, "kept as saved: {kept12} vs {saved12}");
+            run(&mut s12, "edit.undo", json!({}));
+            let (rebuilt12, xmax12, ymax12) = measure_plate(&mut s12);
+            assert!(
+                rebuilt12 > 290.0 && xmax12 <= 12.1 && ymax12 <= 25.1,
+                "rebuilt x=12 should move side x=20: area={rebuilt12} xmax={xmax12} ymax={ymax12}"
+            );
+        } else {
+            // x = 10: saved twisted (183.097040 mm²), now refused as ambiguous midpoint.
+            let mut s10 = crate::session();
+            s10.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+            run(&mut s10, "doc.open", json!({"path": fixtures.join("surface-match-x10-0.69.0.sc")}));
+            let (saved10, _, _) = measure_plate(&mut s10);
+            assert!((saved10 - 183.09704007891688).abs() < 1e-4, "shown as 0.69.0 saved: area={saved10}");
+            let said10 = s10.settle_recheck(true).join(" ");
+            assert!(said10.contains("plate came out differently"), "{said10}");
+            let (kept10, _, _) = measure_plate(&mut s10);
+            assert!((kept10 - saved10).abs() < 1e-5, "kept as saved: {kept10} vs {saved10}");
+            let match_id = s10.doc.features.iter().find(|f| f.name == "Match1").unwrap().id;
+            let err10 = s10.model.result(match_id).and_then(|r| r.error.as_deref()).unwrap_or("");
+            assert!(err10.contains("equally close"), "expected ambiguous refusal on Match1, got: {err10:?}");
+        }
+    });
 }

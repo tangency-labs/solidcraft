@@ -59,13 +59,16 @@ fn shell_box_on_box_overhanging_saddle_corner() {
 /// volume is exact.
 #[test]
 fn shell_saddle_corner_volume_is_exact() {
-    for t in [1.0, 1.5] {
-        let mut s = box_on_box(2.5);
+    let base = box_on_box(2.5);
+    let ts = [1.0, 1.5];
+    crate::run_parallel(ts.len(), |i| {
+        let t = ts[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"faces": [[12.5, 8.75, 0.0]], "thickness": t}));
         sound(&s);
         let (got, want) = (volume(&s), open_bottom_shell_volume(2.5, t));
         assert!((got - want).abs() < 1e-6 * want, "thickness {t}: shell volume {got}, want {want}");
-    }
+    });
 }
 
 /// An overhang (1 mm) thinner than the wall (1.5 mm): the overhang's cavity is only 1 mm deep.
@@ -85,16 +88,19 @@ fn shell_saddle_corner_with_an_overhang_thinner_than_the_wall() {
 /// walls, `(40 - 2t) × (20 - 2t) × (10 - t)`.
 #[test]
 fn a_shell_thicker_than_half_a_rib_in_the_middle_of_a_face_keeps_the_rib_solid() {
-    for t in [1.6, 2.0] {
-        let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 40.0, "width": 20.0, "height": 10.0}));
-        run(&mut s, "solid.box", json!({"corner": [0.0, 8.5, 10.0], "length": 40.0, "width": 3.0, "height": 10.0, "operation": "join"}));
+    let mut base = crate::session();
+    run(&mut base, "solid.box", json!({"length": 40.0, "width": 20.0, "height": 10.0}));
+    run(&mut base, "solid.box", json!({"corner": [0.0, 8.5, 10.0], "length": 40.0, "width": 3.0, "height": 10.0, "operation": "join"}));
+    let ts = [1.6, 2.0];
+    crate::run_parallel(ts.len(), |i| {
+        let t = ts[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"faces": [[20.0, 10.0, 0.0]], "thickness": t}));
         sound(&s);
         let want = 40.0 * 20.0 * 10.0 + 40.0 * 3.0 * 10.0 - (40.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
         let got = volume(&s);
         assert!((got - want).abs() < 1e-6 * want, "thickness {t}: shell volume {got}, want {want}");
-    }
+    });
 }
 
 fn volume(s: &Session) -> f64 {
@@ -434,7 +440,7 @@ fn railed_loft_sketches(s: &mut Session) {
 /// closed body lighter than the loft.
 #[test]
 fn shell_of_a_railed_loft_open_at_its_far_end() {
-    let lofted = || {
+    let base = {
         let mut s = crate::session();
         railed_loft_sketches(&mut s);
         let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
@@ -448,15 +454,17 @@ fn shell_of_a_railed_loft_open_at_its_far_end() {
         sound(&s);
         s
     };
+    let solid = volume(&base);
     let far_end = [75.0, 8.371383540684064, 76.49014543438062];
-    for faces in [json!([far_end]), json!([[10.0, 0.0, 0.0], far_end])] {
-        let mut s = lofted();
-        let solid = volume(&s);
+    let cases = [json!([far_end]), json!([[10.0, 0.0, 0.0], far_end])];
+    crate::run_parallel(cases.len(), |i| {
+        let faces = &cases[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"body": "Body1", "faces": faces, "thickness": "2 mm", "tangent_chain": true}));
         sound(&s);
         let shelled = volume(&s);
         assert!(shelled > 0.0 && shelled < solid, "{faces}: {shelled} vs {solid}");
-    }
+    });
 }
 
 /// The same railed loft built as a surface loft, two patches and a stitch, as in the
@@ -468,7 +476,7 @@ fn shell_of_a_railed_loft_open_at_its_far_end() {
 /// stitched solid.
 #[test]
 fn shell_of_a_stitched_railed_loft_with_split_rims() {
-    for faces in [json!([[75.0, 8.371383540684064, 76.49014543438062]]), json!([[10.0, 0.0, 0.0]])] {
+    let base = {
         let mut s = crate::session();
         railed_loft_sketches(&mut s);
         let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
@@ -487,12 +495,18 @@ fn shell_of_a_stitched_railed_loft_with_split_rims() {
         }
         feature(&mut s, json!({"id": 10, "name": "Stitch1", "type": "stitch", "bodies": ["Body2", "Body3", "Body4"], "tolerance": "0"}));
         sound(&s);
-        let solid = volume(&s);
+        s
+    };
+    let solid = volume(&base);
+    let cases = [json!([[75.0, 8.371383540684064, 76.49014543438062]]), json!([[10.0, 0.0, 0.0]])];
+    crate::run_parallel(cases.len(), |i| {
+        let faces = &cases[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"body": "Body2", "faces": faces, "thickness": "2 mm", "tangent_chain": true}));
         sound(&s);
         let shelled = volume(&s);
         assert!(shelled > 0.0 && shelled < solid, "{faces}: {shelled} vs {solid}");
-    }
+    });
 }
 
 /// #24206: a 40 × 20 × 10 block with one spline wall whose knots end in five triple breaks
@@ -761,14 +775,17 @@ fn shell_two_cylinders_joined_by_a_short_conical_loft() {
 /// removes the wall; opening the actual cap at y=46 keeps the wall instead.
 #[test]
 fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
-    for (pick, opens_wall) in [(json!([[0, 0, 0]]), true), (json!([[0, 46, 0]]), false)] {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY"}));
-        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0,0],[14,3],[22,14],[22,26],[14,36],[6,40],[6,46]]}));
-        run(&mut s, "sketch.line", json!({"points": [[6,46],[0,46]]}));
-        run(&mut s, "sketch.line", json!({"points": [[0,46],[0,0]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg"}));
+    let mut base = crate::session();
+    run(&mut base, "sketch.create", json!({"plane": "XY"}));
+    run(&mut base, "sketch.spline.fit_point", json!({"points": [[0,0],[14,3],[22,14],[22,26],[14,36],[6,40],[6,46]]}));
+    run(&mut base, "sketch.line", json!({"points": [[6,46],[0,46]]}));
+    run(&mut base, "sketch.line", json!({"points": [[0,46],[0,0]]}));
+    run(&mut base, "sketch.finish", json!({}));
+    run(&mut base, "solid.revolve", json!({"axis": "y", "angle": "360 deg"}));
+    let cases = [(json!([[0, 0, 0]]), true), (json!([[0, 46, 0]]), false)];
+    crate::run_parallel(cases.len(), |i| {
+        let (ref pick, opens_wall) = cases[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"faces": pick, "thickness": "2 mm"}));
         sound(&s);
         let state = s.model.state();
@@ -779,7 +796,7 @@ fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
             body.classify_point(cad_values::Vec3::new(22.0, 20.0, 0.0)).unwrap(),
             if opens_wall { solidcraft_kernel::PointClass::Outside } else { solidcraft_kernel::PointClass::Inside }
         );
-    }
+    });
 }
 
 /// #32524: a block 40 × 40 × 20 (23000 less its cavity) with a closed cavity in it. The Shell
@@ -814,61 +831,76 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         run(s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Part"}))
     };
     let top = json!([[0, 0, 20]]);
-    for (wall, faces, want) in [(1.0, json!([]), 9296.0), (1.0, top.clone(), 7852.0), (3.0, top.clone(), 20688.0)] {
-        let mut s = crate::session();
-        block(&mut s);
-        run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
-        run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall}));
-        valid(&s);
-        assert_eq!(s.model.state().bodies.len(), if wall < 3.0 { 2 } else { 1 });
-        let got = volume(&s);
-        assert!((got - want).abs() < 1e-6 * want, "wall {wall}, open {faces}: shell volume {got}, want {want}");
-        // The middle of the old cavity is empty.
-        let state = s.model.state();
-        let body = &state.bodies[0].body;
-        assert_eq!(body.classify_point(cad_values::Vec3::new(0.0, 0.0, 10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "wall {wall}");
-    }
-    // Two cavities 1 mm apart, each 14.5 × 30 × 10, and a wall of 1.5 with no face open: the
-    // skin of each reaches 0.5 mm into the other, and both stay empty. Outer wall
-    // 32000 − 37 · 37 · 17 = 8727; the two skins together fill 33 × 33 × 13 = 14157 less the
-    // cavities' 8700, 5457, clear of the wall: 14184.
-    let mut s = crate::session();
-    block(&mut s);
-    for x in [-15.0, 0.5] {
-        run(&mut s, "solid.box", json!({"corner": [x, -15, 5], "length": 14.5, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
-    }
-    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.5}));
-    valid(&s);
-    let got = volume(&s);
-    assert!((got - 14184.0).abs() < 1e-6 * 14184.0, "two cavities: shell volume {got}, want 14184");
-    for (x, want) in [
-        (-0.75, solidcraft_kernel::PointClass::Outside),
-        (-8.0, solidcraft_kernel::PointClass::Outside),
-        (0.75, solidcraft_kernel::PointClass::Outside),
-        (8.0, solidcraft_kernel::PointClass::Outside),
-        (0.0, solidcraft_kernel::PointClass::Inside),
-    ] {
-        let state = s.model.state();
-        let class = if state
-            .bodies
-            .iter()
-            .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
-        {
-            solidcraft_kernel::PointClass::Inside
-        } else {
-            solidcraft_kernel::PointClass::Outside
-        };
-        assert_eq!(class, want, "x {x}");
-    }
-
-    let mut s = crate::session();
-    block(&mut s);
-    run(&mut s, "solid.sphere", json!({"center": [0, 0, 10], "radius": 3, "operation": "cut", "targets": ["Part"]}));
-    run(&mut s, "solid.shell", json!({"faces": top, "thickness": 1}));
-    valid(&s);
-    let want = 4564.0 + 4.0 * std::f64::consts::PI / 3.0 * (64.0 - 27.0);
-    let got = volume(&s);
-    assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
+    let box_cases = [(1.0, json!([]), 9296.0), (1.0, top.clone(), 7852.0), (3.0, top.clone(), 20688.0)];
+    crate::run_parallel(5, |idx| match idx {
+        0..=2 => {
+            let (wall, ref faces, want) = box_cases[idx];
+            let mut s = crate::session();
+            block(&mut s);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}),
+            );
+            run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall}));
+            valid(&s);
+            assert_eq!(s.model.state().bodies.len(), if wall < 3.0 { 2 } else { 1 });
+            let got = volume(&s);
+            assert!((got - want).abs() < 1e-6 * want, "wall {wall}, open {faces}: shell volume {got}, want {want}");
+            // The middle of the old cavity is empty.
+            let state = s.model.state();
+            let body = &state.bodies[0].body;
+            assert_eq!(body.classify_point(cad_values::Vec3::new(0.0, 0.0, 10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "wall {wall}");
+        }
+        3 => {
+            // Two cavities 1 mm apart, each 14.5 × 30 × 10, and a wall of 1.5 with no face open: the
+            // skin of each reaches 0.5 mm into the other, and both stay empty. Outer wall
+            // 32000 − 37 · 37 · 17 = 8727; the two skins together fill 33 × 33 × 13 = 14157 less the
+            // cavities' 8700, 5457, clear of the wall: 14184.
+            let mut s = crate::session();
+            block(&mut s);
+            for x in [-15.0, 0.5] {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [x, -15, 5], "length": 14.5, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}),
+                );
+            }
+            run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.5}));
+            valid(&s);
+            let got = volume(&s);
+            assert!((got - 14184.0).abs() < 1e-6 * 14184.0, "two cavities: shell volume {got}, want 14184");
+            for (x, want) in [
+                (-0.75, solidcraft_kernel::PointClass::Outside),
+                (-8.0, solidcraft_kernel::PointClass::Outside),
+                (0.75, solidcraft_kernel::PointClass::Outside),
+                (8.0, solidcraft_kernel::PointClass::Outside),
+                (0.0, solidcraft_kernel::PointClass::Inside),
+            ] {
+                let state = s.model.state();
+                let class = if state
+                    .bodies
+                    .iter()
+                    .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+                {
+                    solidcraft_kernel::PointClass::Inside
+                } else {
+                    solidcraft_kernel::PointClass::Outside
+                };
+                assert_eq!(class, want, "x {x}");
+            }
+        }
+        _ => {
+            let mut s = crate::session();
+            block(&mut s);
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, 10], "radius": 3, "operation": "cut", "targets": ["Part"]}));
+            run(&mut s, "solid.shell", json!({"faces": &top, "thickness": 1}));
+            valid(&s);
+            let want = 4564.0 + 4.0 * std::f64::consts::PI / 3.0 * (64.0 - 27.0);
+            let got = volume(&s);
+            assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
+        }
+    });
 }
 
 /// #14741: a 100 × 100 × 30 box shelled 3 mm with its top open, a 25.5 × 25.5 pillar on its floor
@@ -889,51 +921,73 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
 ///   98² · 28 − 96² · 27 + 23.5² · 26 = 34438.5: 88111.5 mm³ of wall.
 #[test]
 fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
-    let part = |shelled: bool| {
+    let base_unshelled = {
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 30, "body_name": "Part"}));
         run(&mut s, "solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3}));
         let pillar = json!({"corner": [-12.75, -12.75, 3], "length": 25.5, "width": 25.5, "height": 25, "operation": "join", "targets": ["Part"]});
         run(&mut s, "solid.box", pillar);
-        if shelled {
-            run(&mut s, "solid.shell", json!({"faces": [[3, -5, 28]], "thickness": 2}));
-        }
         s
     };
     let shell = |at: [f64; 3], thickness: f64, direction: &str| json!({"body": "Part", "faces": [at], "thickness": thickness, "direction": direction, "tangent_chain": true});
     let (mouth, ring) = ([7.42, -6.51, 28.0], [11.75, 0.0, 28.0]);
 
-    let mut s = part(true);
-    let before = s.doc.to_json();
-    for (direction, thickness) in [("both", 2.0), ("both", 1.0), ("outside", 2.0), ("inside", 0.5)] {
-        let error = s.execute("solid.shell", &shell(mouth, thickness, direction)).unwrap_err().to_string();
-        assert!(
-            error.contains("no face at [7.42, -6.51, 28]") && error.contains("pick a face the body still has"),
-            "{direction} {thickness}: {error}"
-        );
-        assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
-    }
-    let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
-    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
-    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
-    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
-    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
-
-    for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {
-        let mut s = part(shelled);
-        run(&mut s, "solid.shell", shell(at, thickness, "both"));
-        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-        assert!(errors.is_empty(), "{errors:?}");
-        let state = s.model.state();
-        for body in &state.bodies {
-            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
-            assert!(body.body.is_manifold_solid().unwrap(), "closed");
+    let base_shelled = {
+        let mut s = base_unshelled.scratch();
+        run(&mut s, "solid.shell", json!({"faces": [[3, -5, 28]], "thickness": 2}));
+        s
+    };
+    crate::run_parallel(3, |idx| match idx {
+        0 => {
+            let mut s = base_shelled.scratch();
+            let before = s.doc.to_json();
+            for (direction, thickness) in [("both", 2.0), ("both", 1.0), ("outside", 2.0), ("inside", 0.5)] {
+                let error = s.execute("solid.shell", &shell(mouth, thickness, direction)).unwrap_err().to_string();
+                assert!(
+                    error.contains("no face at [7.42, -6.51, 28]") && error.contains("pick a face the body still has"),
+                    "{direction} {thickness}: {error}"
+                );
+                assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+            }
+            let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
+            // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
+            assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
+            assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
+            assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
         }
-        let mut got: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
-        got.sort_by(f64::total_cmp);
-        assert_eq!(got.len(), want.len(), "thickness {thickness}: {got:?}, want {want:?}");
-        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "thickness {thickness}: shell volumes {got:?}, want {want:?}");
-    }
+        1 => {
+            let mut s = base_shelled.scratch();
+            run(&mut s, "solid.shell", shell(ring, 1.0, "both"));
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{errors:?}");
+            let state = s.model.state();
+            for body in &state.bodies {
+                assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+                assert!(body.body.is_manifold_solid().unwrap(), "closed");
+            }
+            let mut got: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(f64::total_cmp);
+            let want = [2699.25, 44052.75];
+            assert_eq!(got.len(), want.len(), "thickness 1.0: {got:?}, want {want:?}");
+            assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "thickness 1.0: shell volumes {got:?}, want {want:?}");
+        }
+        _ => {
+            let mut s = base_unshelled.scratch();
+            run(&mut s, "solid.shell", shell(mouth, 2.0, "both"));
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{errors:?}");
+            let state = s.model.state();
+            for body in &state.bodies {
+                assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+                assert!(body.body.is_manifold_solid().unwrap(), "closed");
+            }
+            let mut got: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(f64::total_cmp);
+            let want = [88111.5];
+            assert_eq!(got.len(), want.len(), "thickness 2.0: {got:?}, want {want:?}");
+            assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "thickness 2.0: shell volumes {got:?}, want {want:?}");
+        }
+    });
 }
 
 /// `shell-cavity-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the 40 × 40 × 20
@@ -973,12 +1027,15 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
 fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
     let core = 6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - 1.2;
     let cavity_area = std::f64::consts::PI * core * core;
+    let mut base = crate::session();
+    run(&mut base, "solid.cylinder", json!({"radius": 6, "height": 14, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+    run(&mut base, "solid.thread", json!({"face": [0, -6, 7], "designation": "M12x1.75", "modeled": true}));
+    let solid = volume(&base);
     // closed, the cavity ends 1.2 short of both caps; with the bottom open it runs out there
-    for (faces, height, shells) in [(json!([]), 14.0 - 2.4, 2), (json!([[0, 0, 0]]), 14.0 - 1.2, 1)] {
-        let mut s = crate::session();
-        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 14, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
-        run(&mut s, "solid.thread", json!({"face": [0, -6, 7], "designation": "M12x1.75", "modeled": true}));
-        let solid = volume(&s);
+    let cases = [(json!([]), 14.0 - 2.4, 2), (json!([[0, 0, 0]]), 14.0 - 1.2, 1)];
+    crate::run_parallel(cases.len(), |i| {
+        let (ref faces, height, shells) = cases[i];
+        let mut s = base.scratch();
         run(&mut s, "solid.shell", json!({"faces": faces, "thickness": 1.2, "body": "Part"}));
         let st = s.model.state();
         assert_eq!(st.bodies.len(), 1);
@@ -988,7 +1045,7 @@ fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
         let removed = solid - volume(&s);
         let want = cavity_area * height;
         assert!((removed - want).abs() < 1e-6 * solid, "open faces {faces}: removed {removed}, want {want}");
-    }
+    });
 }
 
 /// #21873: the same M12x1.75 rod with a hole of radius 1.5, 4 mm deep, in its top. A 1.225 mm
@@ -1043,7 +1100,9 @@ fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
 #[test]
 fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
     let want = 16_200_000_000_000.0 + 2_151_000_000_000.0 * std::f64::consts::PI;
-    for o in [0.0, 10.0, 1000.0] {
+    let offsets = [0.0, 10.0, 1000.0];
+    crate::run_parallel(offsets.len(), |i| {
+        let o = offsets[i];
         let at = |x: f64, y: f64, z: f64| [x + o, y + o, z + o];
         let mut edges = Vec::new();
         for (y, z) in [(0.0, 0.0), (0.0, 25000.0), (40000.0, 0.0), (40000.0, 25000.0)] {
@@ -1068,7 +1127,7 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
         let got = volume(&s);
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
-    }
+    });
 }
 
 /// The volume left of the block `[length, width, height]` named A shelled `wall` with the face at
@@ -1584,16 +1643,18 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
     crossed.extend(slot([22.025, 3.247, 21.145], [-0.831, -0.053, 0.238], 76.065, [0.325358, -9.040157, -1.0]));
     crossed.extend(slot([24.815, 4.123, 21.145], up, 127.969, [8.991712, 0.316771, 11.259]));
     crossed.push(("solid.shell", json!({"body": "A", "faces": [[-0.3718239272130167, 10.73047271490835, 0.0]], "thickness": 2.0})));
-    for (part, commands, want) in [("one round open", rounded, 4963.0678), ("open below", crossed, 6377.1940)] {
+    let parts = [("one round open", rounded, 4963.0678), ("open below", crossed, 6377.1940)];
+    crate::run_parallel(parts.len(), |i| {
+        let (part, ref commands, want) = parts[i];
         let mut s = crate::session();
         for (command, params) in commands {
-            run(&mut s, command, params);
+            run(&mut s, command, params.clone());
         }
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{part}: {errors:?}");
         let got = volume(&s);
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
-    }
+    });
 }
 
 /// The opening ends in an inside corner, on the step's flat: the wall on that flat runs right up

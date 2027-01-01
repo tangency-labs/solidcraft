@@ -141,18 +141,41 @@ fn the_types_read_each_key_as_the_handlers_do() {
         (DXF, json!({"camera": camera(), "tolerance": 1.0})),
         (DXF, json!({"camera": camera(), "path": file})),
     ];
-    for (id, p) in cases {
-        let run = |level: ParamCheck| with_box(level).execute(id, &p).map_err(|e| e.to_string());
-        let (off, warn, strict) = (run(ParamCheck::Off), run(ParamCheck::Warn), run(ParamCheck::Strict));
-        match &off {
-            Ok(_) => {
-                let warned = warn.as_ref().ok().and_then(|r| r.get("param_warnings"));
-                assert!(warned.is_none(), "{id} {p}: {warned:?}");
-                assert!(strict.is_ok(), "{id} {p}: works today, strict says {strict:?}");
-            }
-            Err(e) => assert_eq!(strict.as_ref().err(), Some(e), "{id} {p}"),
+    let base = with_box(ParamCheck::Off);
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((id, p)) = cases.get(idx) else { break };
+                            let run = |level: ParamCheck| {
+                                let mut s = base.scratch();
+                                s.param_check = level;
+                                s.execute(id, p).map_err(|e| e.to_string())
+                            };
+                            let (off, warn, strict) = (run(ParamCheck::Off), run(ParamCheck::Warn), run(ParamCheck::Strict));
+                            match &off {
+                                Ok(_) => {
+                                    let warned = warn.as_ref().ok().and_then(|r| r.get("param_warnings"));
+                                    assert!(warned.is_none(), "{id} {p}: {warned:?}");
+                                    assert!(strict.is_ok(), "{id} {p}: works today, strict says {strict:?}");
+                                }
+                                Err(e) => assert_eq!(strict.as_ref().err(), Some(e), "{id} {p}"),
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -257,62 +280,93 @@ fn folder() -> PathBuf {
 /// no warning. A misspelt key still runs, says so, and the reply still matches; strict refuses.
 #[test]
 fn replies_match_the_output_schema() {
-    let mut s = with_box(ParamCheck::Warn);
-    s.execute("solid.sphere", &json!({"radius": 5, "center": [60, 0, 0], "body_name": "Ball"})).unwrap_or_else(|e| panic!("{e}"));
+    let mut base = with_box(ParamCheck::Warn);
+    base.execute("solid.sphere", &json!({"radius": 5, "center": [60, 0, 0], "body_name": "Ball"})).unwrap_or_else(|e| panic!("{e}"));
     let dir = folder();
-    let run = |s: &mut Session, id: &str, p: Value| {
-        let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        assert!(r.get("param_warnings").is_none(), "{id} {p}: {r}");
-        r
-    };
-    for p in [
+    let sil_schema = output_schema_for::<SilhouetteResult>();
+    let dxf_schema = output_schema_for::<ViewDxfResult>();
+    let target = json!([20, 15, 5]);
+    let top = json!({"target": target, "yaw": 0, "pitch": std::f64::consts::FRAC_PI_2, "distance": 150, "fov": 0});
+    let file = dir.join("top.dxf");
+    let sil_cases = [
         json!({}),
         json!({"view": "top", "rows": 40}),
         json!({"view": "ISO", "bodies": "Plate"}),
         json!({"view": "right", "bodies": ["Plate", "Ball"], "rows": 18446744073709551615u64}),
         json!({"camera": {"target": [20, 15, 5], "yaw": 0.4, "pitch": 0.3, "distance": 300}, "rows": 32}),
         json!({"camera": {"target": [20, 15, 5], "yaw": 0.4, "pitch": 0.3, "distance": 300, "fov": 0.6}, "bodies": ["Plate"]}),
-    ] {
-        let r = run(&mut s, SIL, p.clone());
-        matches(output_schema_for::<SilhouetteResult>(), SIL, &r);
-        let projection = if p["camera"]["fov"].as_f64().is_some_and(|f| f > 0.0) { "perspective" } else { "parallel" };
-        assert_eq!(r["projection"], projection, "{p}");
-        assert!(r["mask"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
-        assert_eq!(r.as_object().map(|o| o.len()), Some(10), "{r}");
-    }
-    let target = json!([20, 15, 5]);
-    let top = json!({"target": target, "yaw": 0, "pitch": std::f64::consts::FRAC_PI_2, "distance": 150, "fov": 0});
-    let file = dir.join("top.dxf");
-    for p in [
+    ];
+    let dxf_cases = [
         json!({"camera": top}),
         json!({"camera": top, "hidden": "omit", "tolerance": 0.5}),
         json!({"camera": top, "hidden": "dashed", "tolerance": 0.0001}),
         json!({"camera": {"target": target, "yaw": 0.5, "pitch": 0.5, "distance": 200, "fov": 0.5}, "hidden": "dashed"}),
         json!({"camera": top, "path": file}),
-    ] {
-        let r = run(&mut s, DXF, p.clone());
-        matches(output_schema_for::<ViewDxfResult>(), DXF, &r);
-        assert_eq!(r["units"], "mm", "{r}");
-        if p.get("path").is_some() {
-            assert!(r.get("dxf").is_none() && r["path"] == json!(file), "{r}");
-            assert!(std::fs::read_to_string(&file).is_ok_and(|t| t.contains("LINE")));
-        } else {
-            assert!(r.get("path").is_none() && r["dxf"].as_str().is_some_and(|t| t.contains("LINE")), "{r}");
+    ];
+    let typo_cases: [(&str, Value, bool); 2] = [(SIL, json!({"rowz": 40}), true), (DXF, json!({"camera": top, "tolerence": 0.5}), false)];
+    let total_jobs = sil_cases.len() + dxf_cases.len() + typo_cases.len();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total_jobs).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < sil_cases.len() {
+                                let p = &sil_cases[idx];
+                                let mut s = base.scratch();
+                                s.param_check = ParamCheck::Warn;
+                                let r = s.execute(SIL, p).unwrap_or_else(|e| panic!("{SIL} {p}: {e}"));
+                                assert!(r.get("param_warnings").is_none(), "{SIL} {p}: {r}");
+                                matches(sil_schema.clone(), SIL, &r);
+                                let projection = if p["camera"]["fov"].as_f64().is_some_and(|f| f > 0.0) { "perspective" } else { "parallel" };
+                                assert_eq!(r["projection"], projection, "{p}");
+                                assert!(r["mask"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+                                assert_eq!(r.as_object().map(|o| o.len()), Some(10), "{r}");
+                            } else if idx < sil_cases.len() + dxf_cases.len() {
+                                let p = &dxf_cases[idx - sil_cases.len()];
+                                let mut s = base.scratch();
+                                s.param_check = ParamCheck::Warn;
+                                let r = s.execute(DXF, p).unwrap_or_else(|e| panic!("{DXF} {p}: {e}"));
+                                assert!(r.get("param_warnings").is_none(), "{DXF} {p}: {r}");
+                                matches(dxf_schema.clone(), DXF, &r);
+                                assert_eq!(r["units"], "mm", "{r}");
+                                if p.get("path").is_some() {
+                                    assert!(r.get("dxf").is_none() && r["path"] == json!(file), "{r}");
+                                    assert!(std::fs::read_to_string(&file).is_ok_and(|t| t.contains("LINE")));
+                                } else {
+                                    assert!(r.get("path").is_none() && r["dxf"].as_str().is_some_and(|t| t.contains("LINE")), "{r}");
+                                }
+                                assert_eq!(
+                                    r["projection"],
+                                    if p["camera"]["fov"].as_f64().is_some_and(|f| f > 0.0) { "perspective" } else { "orthographic" },
+                                    "{r}"
+                                );
+                            } else if idx < total_jobs {
+                                let (id, ref p, is_sil) = typo_cases[idx - sil_cases.len() - dxf_cases.len()];
+                                let schema = if is_sil { &sil_schema } else { &dxf_schema };
+                                let mut s = base.scratch();
+                                s.param_check = ParamCheck::Warn;
+                                let r = s.execute(id, p).unwrap_or_else(|e| panic!("{id}: {e}"));
+                                assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{r}");
+                                assert!(conforms(schema.as_value(), schema.as_value(), &r), "{id}: {r}");
+                                s.param_check = ParamCheck::Strict;
+                                let error = s.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
+                                assert!(error.contains("unknown key"), "{id}: {error}");
+                            } else {
+                                break;
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert_eq!(r["projection"], if p["camera"]["fov"].as_f64().is_some_and(|f| f > 0.0) { "perspective" } else { "orthographic" }, "{r}");
-    }
-    // A misspelt key runs in warn and says so; the reply still matches. Strict refuses it.
-    for (id, p, schema) in [
-        (SIL, json!({"rowz": 40}), output_schema_for::<SilhouetteResult>()),
-        (DXF, json!({"camera": top, "tolerence": 0.5}), output_schema_for::<ViewDxfResult>()),
-    ] {
-        let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{r}");
-        assert!(conforms(schema.as_value(), schema.as_value(), &r), "{id}: {r}");
-        s.param_check = ParamCheck::Strict;
-        let error = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error.contains("unknown key"), "{id}: {error}");
-        s.param_check = ParamCheck::Warn;
-    }
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -98,11 +98,18 @@ fn strict_keeps_todays_errors() {
     {
         cases.push(("motion.trace.edit", p));
     }
-    for (id, p) in cases {
-        let off = door_with_trace(ParamCheck::Off).execute(id, &p).err().map(|e| e.to_string());
+    let base = door_with_trace(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
+        let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
-        assert_eq!(door_with_trace(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
-    }
+        assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    });
 }
 
 /// Keys of the wrong type that the handlers ignore today (a `name` that isn't text is read as no
@@ -110,17 +117,26 @@ fn strict_keeps_todays_errors() {
 /// the call still works, with a warning naming the key.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
-    for (id, p, key) in [
+    let base = door_with_trace(ParamCheck::Off);
+    let cases = [
         ("motion.trace.keep", corner_with("name", json!(5)), "name"),
         ("motion.trace.keep", corner_with("auto_update", json!("no")), "auto_update"),
         ("motion.trace.edit", json!({"sketch": "Corner", "auto_update": "no"}), "auto_update"),
-    ] {
-        assert!(door_with_trace(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
-        let warned = door_with_trace(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p, key) = cases[i];
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{id} {p} works today");
+        let mut s_warn = base.scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = door_with_trace(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
-    }
+    });
 }
 
 /// The schemas take what the handlers take. Each call is checked against both the schema and the
@@ -168,10 +184,13 @@ fn the_schemas_take_what_the_handlers_take() {
     ] {
         calls.push(("motion.trace.edit", &edit, p));
     }
-    for (id, schema, p) in calls {
-        let takes = door_with_trace(ParamCheck::Off).execute(id, &p).is_ok();
-        assert_eq!(conforms(schema.as_value(), schema.as_value(), &p), takes, "{id} {p}");
-    }
+    crate::run_parallel(calls.len(), |i| {
+        let (id, schema, ref p) = calls[i];
+        let mut sc = s.scratch();
+        sc.param_check = ParamCheck::Off;
+        let takes = sc.execute(id, p).is_ok();
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), p), takes, "{id} {p}");
+    });
 }
 
 /// A slider stopped by contact: the trace ends at the sample where it stopped, and says which

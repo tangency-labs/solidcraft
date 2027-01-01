@@ -60,15 +60,20 @@ fn strict_keeps_todays_errors() {
         ("solid.offset_face", json!({"faces": [], "distance": 1})),
         ("solid.offset_face", json!({"faces": [""], "distance": 1})),
     ]);
+    let base_cube = cube(ParamCheck::Off);
     for p in [
         json!({"faces": [[10, 10, 20]], "distance": true}),
         json!({"faces": [[10, 10, 20]], "distance": " "}),
         json!({"faces": [[10, 10, 20]], "distance": "nope + 1"}),
         json!({"faces": [[10, 10, 20]], "distance": "2 deg"}),
     ] {
-        let off = cube(ParamCheck::Off).execute("solid.offset_face", &p).err().map(|e| e.to_string());
+        let mut s_off = base_cube.scratch();
+        s_off.param_check = ParamCheck::Off;
+        let off = s_off.execute("solid.offset_face", &p).err().map(|e| e.to_string());
         assert!(off.is_some(), "{p} should fail today");
-        assert_eq!(cube(ParamCheck::Strict).execute("solid.offset_face", &p).err().map(|e| e.to_string()), off, "{p}");
+        let mut s_strict = base_cube.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        assert_eq!(s_strict.execute("solid.offset_face", &p).err().map(|e| e.to_string()), off, "{p}");
     }
 }
 
@@ -77,56 +82,71 @@ fn strict_keeps_todays_errors() {
 /// Warn the call still works, with a warning naming the key.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
-    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (holed_plate, "face.delete", json!({"faces": hole_wall(), "heal": "no"}), "heal"),
-        (holed_plate, "face.delete", json!({"faces": hole_wall(), "body": 5}), "body"),
-        (cube, "solid.offset_face", json!({"faces": [[10, 10, 20]], "distance": 5, "body": ["Box"]}), "body"),
+    let (base_plate, base_cube) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| holed_plate(ParamCheck::Off));
+        (h.join().unwrap(), cube(ParamCheck::Off))
+    });
+    let cases = [
+        (true, "face.delete", json!({"faces": hole_wall(), "heal": "no"}), "heal"),
+        (true, "face.delete", json!({"faces": hole_wall(), "body": 5}), "body"),
+        (false, "solid.offset_face", json!({"faces": [[10, 10, 20]], "distance": 5, "body": ["Box"]}), "body"),
     ];
-    for (fixture, id, p, key) in cases {
-        assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
-        let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    crate::run_parallel(cases.len(), |i| {
+        let (is_plate, id, p, key) = &cases[i];
+        let base = if *is_plate { &base_plate } else { &base_cube };
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{id} {p} works today");
+        let mut s_warn = base.scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
-    }
+    });
 }
 
 /// #12740: the schemas take what the handlers take. Each call is checked against both the schema
 /// and the handler, with the check off, so the two can't drift apart.
 #[test]
 fn the_schemas_take_what_the_handlers_take() {
-    let agree = |fixture: fn(ParamCheck) -> Session, id: &str, schema: schemars::Schema, calls: &[Value]| {
-        let schema = schema.as_value();
-        for p in calls {
-            let takes = fixture(ParamCheck::Off).execute(id, p).is_ok();
-            assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
-        }
-    };
-    agree(
-        cube,
-        "solid.offset_face",
-        input_schema_for::<OffsetFaceParams>(),
-        &[
-            json!({"faces": [[10, 10, 20]], "distance": 5}),
-            json!({"faces": [[10, 10, 20], [10, 10, 0]], "distance": "2 mm", "body": "Box", "name": "Push"}),
-            json!({"faces": [[10, 10, 20]], "distance": ""}),
-            json!({"faces": [], "distance": 5}),
-            json!({"faces": [[10, 10]], "distance": 5}),
-            json!({"distance": 5}),
-        ],
-    );
-    agree(
-        holed_plate,
-        "face.delete",
-        input_schema_for::<DeleteFaceParams>(),
-        &[
+    let (base_plate, base_cube) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| holed_plate(ParamCheck::Off));
+        (h.join().unwrap(), cube(ParamCheck::Off))
+    });
+    let offset_schema = input_schema_for::<OffsetFaceParams>();
+    let delete_schema = input_schema_for::<DeleteFaceParams>();
+    let jobs: Vec<(bool, &str, &Value, Value)> = [
+        json!({"faces": [[10, 10, 20]], "distance": 5}),
+        json!({"faces": [[10, 10, 20], [10, 10, 0]], "distance": "2 mm", "body": "Box", "name": "Push"}),
+        json!({"faces": [[10, 10, 20]], "distance": ""}),
+        json!({"faces": [], "distance": 5}),
+        json!({"faces": [[10, 10]], "distance": 5}),
+        json!({"distance": 5}),
+    ]
+    .into_iter()
+    .map(|p| (false, "solid.offset_face", offset_schema.as_value(), p))
+    .chain(
+        [
             json!({"faces": hole_wall()}),
             json!({"faces": hole_wall(), "heal": true, "body": "Plate"}),
             json!({"faces": hole_wall(), "heal": false, "body_name": "Open"}),
             json!({"faces": [[12, 10]]}),
             json!({}),
-        ],
-    );
+        ]
+        .into_iter()
+        .map(|p| (true, "face.delete", delete_schema.as_value(), p)),
+    )
+    .collect();
+    crate::run_parallel(jobs.len(), |i| {
+        let (is_plate, id, schema, p) = &jobs[i];
+        let mut s = if *is_plate { base_plate.scratch() } else { base_cube.scratch() };
+        s.param_check = ParamCheck::Off;
+        let takes = s.execute(id, p).is_ok();
+        assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
+    });
 }
 
 /// #12740: both commands reply as a feature command does, in Warn without warnings: the plate's
@@ -136,22 +156,44 @@ fn the_schemas_take_what_the_handlers_take() {
 fn face_edits_reply_with_their_schemas() {
     let schema = output_schema_for::<FeatureResult>();
     let schema = schema.as_value();
-    let check = |s: &mut Session, id: &str, p: Value| {
-        let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-        assert!(r.get("param_warnings").is_none(), "{r}");
-        r
-    };
-    let r = check(&mut holed_plate(ParamCheck::Warn), "face.delete", json!({"faces": hole_wall(), "name": "Fill"}));
-    assert_eq!((&r["name"], &r["changed_bodies"]), (&json!("Fill"), &json!(["Plate"])), "{r}");
-    let r = check(&mut cube(ParamCheck::Warn), "solid.offset_face", json!({"faces": [[10, 10, 20]], "distance": 5}));
-    assert_eq!(r["changed_bodies"], json!(["Box"]), "{r}");
-    // A misspelt key.
-    let p = json!({"faces": hole_wall(), "heel": false});
-    let r = holed_plate(ParamCheck::Warn).execute("face.delete", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    assert!(r["param_warnings"].to_string().contains("heel"), "{r}");
-    let error = holed_plate(ParamCheck::Strict).execute("face.delete", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(error.contains("`heel`"), "{error}");
+    let (base_plate, base_cube) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| holed_plate(ParamCheck::Warn));
+        (h.join().unwrap(), cube(ParamCheck::Warn))
+    });
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let mut s = base_plate.scratch();
+            s.param_check = ParamCheck::Warn;
+            let p = json!({"faces": hole_wall(), "name": "Fill"});
+            let r = s.execute("face.delete", &p).unwrap_or_else(|e| panic!("face.delete {p}: {e}"));
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+            assert!(r.get("param_warnings").is_none(), "{r}");
+            assert_eq!((&r["name"], &r["changed_bodies"]), (&json!("Fill"), &json!(["Plate"])), "{r}");
+        }
+        1 => {
+            let mut s = base_cube.scratch();
+            s.param_check = ParamCheck::Warn;
+            let p = json!({"faces": [[10, 10, 20]], "distance": 5});
+            let r = s.execute("solid.offset_face", &p).unwrap_or_else(|e| panic!("solid.offset_face {p}: {e}"));
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+            assert!(r.get("param_warnings").is_none(), "{r}");
+            assert_eq!(r["changed_bodies"], json!(["Box"]), "{r}");
+        }
+        2 => {
+            let mut s = base_plate.scratch();
+            s.param_check = ParamCheck::Warn;
+            let p = json!({"faces": hole_wall(), "heel": false});
+            let r = s.execute("face.delete", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(r["param_warnings"].to_string().contains("heel"), "{r}");
+        }
+        _ => {
+            let mut s = base_plate.scratch();
+            s.param_check = ParamCheck::Strict;
+            let p = json!({"faces": hole_wall(), "heel": false});
+            let error = s.execute("face.delete", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("`heel`"), "{error}");
+        }
+    });
 }
 
 const TRANSFORM_FACE: &str = "solid.transform_face";

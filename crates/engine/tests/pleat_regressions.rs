@@ -35,14 +35,12 @@ fn cut_stopping_short_of_a_face_leaves_the_skin() {
         );
         volume(&s, "Wall")
     };
-    // 48 wide, 3.5 deep (of the wall's 3.75), 90 high.
+    // 48 wide, 3.5 deep (of the wall's 3.75), 90 high; and a profile ending on the far face still cuts clean through.
+    let vols = crate::run_parallel(2, |i| wall(if i == 0 { 3.75 } else { 3.5 }));
     let want = 200.0 * 3.75 * 95.0 - 48.0 * 3.5 * 90.0;
-    let v = wall(3.75);
-    assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
-    // A profile ending on the far face still cuts clean through, as before.
+    assert!((vols[0] - want).abs() < 1e-6 * want, "{} vs {want}", vols[0]);
     let want = 200.0 * 3.5 * 95.0 - 48.0 * 3.5 * 90.0;
-    let v = wall(3.5);
-    assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+    assert!((vols[1] - want).abs() < 1e-6 * want, "{} vs {want}", vols[1]);
 }
 
 /// The features of `s` that failed, with their errors.

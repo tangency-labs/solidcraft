@@ -352,7 +352,9 @@ fn offset_curve_stays_on_its_side_when_the_curve_moves_past_the_face_point() {
 /// offset from a projected copy of it and an offset from an offset; so does Undo.
 #[test]
 fn offset_curves_stay_when_their_source_spline_is_reversed() {
-    for control in [false, true] {
+    let cases = [false, true];
+    crate::run_parallel(cases.len(), |i| {
+        let control = cases[i];
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
         let top = json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Mark"});
@@ -397,7 +399,7 @@ fn offset_curves_stay_when_their_source_spline_is_reversed() {
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(s.doc.to_json(), reversed);
         expect(&mut s, "reversed");
-    }
+    });
 }
 
 /// `link`: an offset curve changed in place keeps its link and 3D curve ids, in one undo step.

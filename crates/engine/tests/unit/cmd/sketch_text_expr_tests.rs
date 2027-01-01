@@ -380,14 +380,18 @@ fn bare_numbers_in_a_text_expression_are_in_the_designs_units() {
     assert!((stored(&s, r["link"].as_str().unwrap()).1 - 2.0).abs() < 1e-12);
 }
 
-/// A 100 x 30 x 10 mm block with a text cut 1 mm into its face, its words given by `words`
-/// (`{"text": …}` or `{"text_expression": …}`). The text's sketch is `S`; the reply is
-/// `sketch.text`'s.
-fn block_with_text(s: &mut Session, words: Value) -> Value {
-    run(s, "sketch.create", json!({"plane": "XY"}));
-    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
-    run(s, "sketch.finish", json!({}));
-    run(s, "solid.extrude", json!({"distance": -10}));
+/// A 100 x 30 x 10 mm block, ready for a text sketch on its top face.
+fn base_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10}));
+    s
+}
+
+/// Cut `words` (`{"text": …}` or `{"text_expression": …}`) 1 mm into `s`'s existing block.
+fn cut_text_into_block(s: &mut Session, words: Value) -> Value {
     run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let mut p = json!({"at": [5, 10], "height": 8});
     for (k, v) in words.as_object().unwrap() {
@@ -397,6 +401,17 @@ fn block_with_text(s: &mut Session, words: Value) -> Value {
     run(s, "sketch.finish", json!({}));
     run(s, "solid.extrude", json!({"distance": -1, "operation": "cut"}));
     r
+}
+
+/// A 100 x 30 x 10 mm block with a text cut 1 mm into its face, its words given by `words`
+/// (`{"text": …}` or `{"text_expression": …}`). The text's sketch is `S`; the reply is
+/// `sketch.text`'s.
+fn block_with_text(s: &mut Session, words: Value) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": -10}));
+    cut_text_into_block(s, words)
 }
 
 fn volume(s: &mut Session) -> f64 {
@@ -442,70 +457,81 @@ fn an_older_text_parameter_named_after_a_unit_is_renamed_in_its_texts_words() {
 /// follows in the same rebuild, as if its words had been typed.
 #[test]
 fn a_texts_words_follow_its_text_parameters_and_so_does_its_cut() {
+    let base = base_block();
     let typed = |words: &str| {
-        let mut s = crate::session();
-        block_with_text(&mut s, json!({"text": words}));
+        let mut s = base.scratch();
+        cut_text_into_block(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = crate::session();
-    let r = run(&mut s, "parameters.add", json!({"name": "Label", "expression": "IT", "unit": "text"}));
-    assert_eq!((r["unit"].as_str(), r["text"].as_str()), (Some("text"), Some("IT")), "{r}");
-    let r = block_with_text(&mut s, json!({"text_expression": "Label + '-L'"}));
-    let link = r["link"].as_str().unwrap().to_string();
-    assert_eq!(r["exprs"], json!({"text": "Label + '-L'"}), "{r}");
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "IT-L");
-    same(volume(&mut s), typed("IT-L"), "IT-L");
+    std::thread::scope(|scope| {
+        let h_it = scope.spawn(|| typed("IT-L"));
+        let h_wwm = scope.spawn(|| typed("WWM-L"));
+        let h_i = scope.spawn(|| typed("I-L"));
 
-    // A parameter edit relabels; the cut follows in the same rebuild, and after a save.
-    run(&mut s, "parameters.change", json!({"name": "Label", "expression": "WWM"}));
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "WWM-L");
-    let wide = typed("WWM-L");
-    same(volume(&mut s), wide, "WWM-L");
-    let mut again = reopened(&s);
-    no_trouble(&again);
-    same(volume(&mut again), wide, "WWM-L reopened");
+        let mut s = crate::session();
+        let r = run(&mut s, "parameters.add", json!({"name": "Label", "expression": "IT", "unit": "text"}));
+        assert_eq!((r["unit"].as_str(), r["text"].as_str()), (Some("text"), Some("IT")), "{r}");
+        let r = block_with_text(&mut s, json!({"text_expression": "Label + '-L'"}));
+        let link = r["link"].as_str().unwrap().to_string();
+        assert_eq!(r["exprs"], json!({"text": "Label + '-L'"}), "{r}");
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "IT-L");
+        same(volume(&mut s), h_it.join().unwrap(), "IT-L");
 
-    // A configuration row sets it like any parameter.
-    run(&mut s, "config.configure", json!({"params": ["Label"]}));
-    run(&mut s, "config.row", json!({"name": "Short", "values": {"Label": "I"}}));
-    run(&mut s, "config.row", json!({"name": "Wide", "values": {"Label": "WWM"}}));
-    run(&mut s, "config.activate", json!({"row": "Short"}));
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "I-L");
-    same(volume(&mut s), typed("I-L"), "row Short");
-    run(&mut s, "config.activate", json!({"row": "Wide"}));
-    same(volume(&mut s), wide, "row Wide");
+        // A parameter edit relabels; the cut follows in the same rebuild, and after a save.
+        run(&mut s, "parameters.change", json!({"name": "Label", "expression": "WWM"}));
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "WWM-L");
+        let wide = h_wwm.join().unwrap();
+        same(volume(&mut s), wide, "WWM-L");
+        let saved_wide = s.doc.to_json();
+        let h_reopen = scope.spawn(move || {
+            let mut again = crate::session_new(solidcraft_doc::Document::from_json(&saved_wide).unwrap());
+            no_trouble(&again);
+            same(volume(&mut again), wide, "WWM-L reopened");
+        });
 
-    // Listed with its text; a rename follows into the expression; deleting it is refused while
-    // the text uses it.
-    let list = run(&mut s, "parameters.list", json!({}));
-    let row = list["parameters"].as_array().unwrap().iter().find(|r| r["name"] == "Label").cloned().unwrap();
-    assert_eq!((row["unit"].as_str(), row["text"].as_str()), (Some("text"), Some("WWM")), "{row}");
-    run(&mut s, "parameters.rename", json!({"name": "Label", "new_name": "Tag"}));
-    assert_eq!(word_expr(&s, &link), json!("Tag + '-L'"));
-    let users = run(&mut s, "parameters.users", json!({"name": "Tag"}));
-    assert!(users["drives"].to_string().contains("\"S\""), "{users}");
-    let e = s.execute("parameters.delete", &json!({"name": "Tag"})).unwrap_err().to_string();
-    assert!(e.contains("Text"), "{e}");
-    no_trouble(&s);
-    same(volume(&mut s), wide, "after the rename");
+        // A configuration row sets it like any parameter.
+        run(&mut s, "config.configure", json!({"params": ["Label"]}));
+        run(&mut s, "config.row", json!({"name": "Short", "values": {"Label": "I"}}));
+        run(&mut s, "config.row", json!({"name": "Wide", "values": {"Label": "WWM"}}));
+        run(&mut s, "config.activate", json!({"row": "Short"}));
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "I-L");
+        same(volume(&mut s), h_i.join().unwrap(), "row Short");
+        run(&mut s, "config.activate", json!({"row": "Wide"}));
+        same(volume(&mut s), wide, "row Wide");
 
-    // Words typed as a text replace the expression.
-    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
-    run(&mut s, "sketch.edit_text", json!({"link": link, "text": "OK"}));
-    run(&mut s, "sketch.finish", json!({}));
-    assert_eq!((words(&s, &link).as_str(), word_expr(&s, &link)), ("OK", Value::Null));
+        // Listed with its text; a rename follows into the expression; deleting it is refused while
+        // the text uses it.
+        let list = run(&mut s, "parameters.list", json!({}));
+        let row = list["parameters"].as_array().unwrap().iter().find(|r| r["name"] == "Label").cloned().unwrap();
+        assert_eq!((row["unit"].as_str(), row["text"].as_str()), (Some("text"), Some("WWM")), "{row}");
+        run(&mut s, "parameters.rename", json!({"name": "Label", "new_name": "Tag"}));
+        assert_eq!(word_expr(&s, &link), json!("Tag + '-L'"));
+        let users = run(&mut s, "parameters.users", json!({"name": "Tag"}));
+        assert!(users["drives"].to_string().contains("\"S\""), "{users}");
+        let e = s.execute("parameters.delete", &json!({"name": "Tag"})).unwrap_err().to_string();
+        assert!(e.contains("Text"), "{e}");
+        no_trouble(&s);
+        same(volume(&mut s), wide, "after the rename");
 
-    // An expression naming an unknown parameter, or a text parameter in number(), is refused.
-    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
-    for (bad, says) in [("Nope + 'x'", "Nope"), ("number(Tag)", "Tag"), ("Tag +", "")] {
-        let e = s.execute("sketch.edit_text", &json!({"link": link, "text_expression": bad})).unwrap_err().to_string();
-        assert!(e.contains(says), "{bad}: {e}");
-    }
+        // Words typed as a text replace the expression.
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.edit_text", json!({"link": link, "text": "OK"}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!((words(&s, &link).as_str(), word_expr(&s, &link)), ("OK", Value::Null));
+
+        // An expression naming an unknown parameter, or a text parameter in number(), is refused.
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        for (bad, says) in [("Nope + 'x'", "Nope"), ("number(Tag)", "Tag"), ("Tag +", "")] {
+            let e = s.execute("sketch.edit_text", &json!({"link": link, "text_expression": bad})).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        h_reopen.join().unwrap();
+    });
 }
 
 /// #727: a cut that picked every region of a text by index (`profiles: [0, 1]`) follows
@@ -513,57 +539,69 @@ fn a_texts_words_follow_its_text_parameters_and_so_does_its_cut() {
 /// same number of glyphs (`22` to `25`), a glyph with a counter (`30`) and more glyphs (`177`).
 #[test]
 fn a_cut_of_a_texts_regions_picked_by_index_follows_its_new_words() {
+    let base = base_block();
     let whole = |words: &str| {
-        let mut s = crate::session();
-        block_with_text(&mut s, json!({"text": words}));
+        let mut s = base.scratch();
+        cut_text_into_block(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
-    let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": -10}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    let link = run(&mut s, "sketch.text", json!({"text_expression": "Label", "at": [5, 10], "height": 8}))["link"].as_str().unwrap().to_string();
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0, 1], "distance": -1, "operation": "cut"}));
-    no_trouble(&s);
-    let first = volume(&mut s);
-    assert!((first - whole("22")).abs() < 1e-6, "22: {first} against {} by the whole sketch", whole("22"));
-
-    for w in ["25", "30", "177"] {
-        run(&mut s, "parameters.change", json!({"name": "Label", "expression": w}));
-        assert_eq!(words(&s, &link), w);
-        no_trouble(&s);
-        let (got, want) = (volume(&mut s), whole(w));
-        assert!((got - want).abs() < 1e-6, "{w}: {got} against {want} by the whole sketch");
-    }
-
-    // Saved as the text, not its curves: it reopens and still follows the words.
     let saved = |s: &Session| serde_json::to_value(&s.doc.find_feature("Extrude2").unwrap().kind).unwrap().to_string();
-    assert!(saved(&s).contains(r#""text_regions""#), "{}", saved(&s));
-    let mut again = reopened(&s);
-    run(&mut again, "parameters.change", json!({"name": "Label", "expression": "22"}));
-    no_trouble(&again);
-    assert!((volume(&mut again) - first).abs() < 1e-6, "22 after a save");
+    std::thread::scope(|scope| {
+        let h_22 = scope.spawn(|| whole("22"));
+        let h_25 = scope.spawn(|| whole("25"));
+        let h_30 = scope.spawn(|| whole("30"));
+        let h_177 = scope.spawn(|| whole("177"));
+        let h_one = scope.spawn(|| {
+            // One letter of two stays one letter: a part of a text never grows into the whole text.
+            let mut one = crate::session();
+            run(&mut one, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
+            run(&mut one, "sketch.create", json!({"plane": "XY"}));
+            run(&mut one, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
+            run(&mut one, "sketch.finish", json!({}));
+            run(&mut one, "solid.extrude", json!({"distance": -10}));
+            run(&mut one, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut one, "sketch.text", json!({"text_expression": "Label", "at": [5, 10], "height": 8}));
+            run(&mut one, "sketch.finish", json!({}));
+            run(&mut one, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": -1, "operation": "cut"}));
+            no_trouble(&one);
+            assert!(!saved(&one).contains(r#""text_regions""#), "{}", saved(&one));
+            30000.0 - volume(&mut one)
+        });
 
-    // One letter of two stays one letter: a part of a text never grows into the whole text.
-    let mut one = crate::session();
-    run(&mut one, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
-    run(&mut one, "sketch.create", json!({"plane": "XY"}));
-    run(&mut one, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
-    run(&mut one, "sketch.finish", json!({}));
-    run(&mut one, "solid.extrude", json!({"distance": -10}));
-    run(&mut one, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut one, "sketch.text", json!({"text_expression": "Label", "at": [5, 10], "height": 8}));
-    run(&mut one, "sketch.finish", json!({}));
-    run(&mut one, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": -1, "operation": "cut"}));
-    no_trouble(&one);
-    assert!(!saved(&one).contains(r#""text_regions""#), "{}", saved(&one));
-    let half = 30000.0 - volume(&mut one);
-    assert!(half > 0.0 && (half - (30000.0 - first) / 2.0).abs() < 1e-6, "one 2 of 22 cuts half of what both do: {half}");
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": -10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let link = run(&mut s, "sketch.text", json!({"text_expression": "Label", "at": [5, 10], "height": 8}))["link"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0, 1], "distance": -1, "operation": "cut"}));
+        no_trouble(&s);
+        let first = volume(&mut s);
+        let w22 = h_22.join().unwrap();
+        assert!((first - w22).abs() < 1e-6, "22: {first} against {w22} by the whole sketch");
+
+        for (w, h) in [("25", h_25), ("30", h_30), ("177", h_177)] {
+            run(&mut s, "parameters.change", json!({"name": "Label", "expression": w}));
+            assert_eq!(words(&s, &link), w);
+            no_trouble(&s);
+            let (got, want) = (volume(&mut s), h.join().unwrap());
+            assert!((got - want).abs() < 1e-6, "{w}: {got} against {want} by the whole sketch");
+        }
+
+        // Saved as the text, not its curves: it reopens and still follows the words.
+        assert!(saved(&s).contains(r#""text_regions""#), "{}", saved(&s));
+        let mut again = reopened(&s);
+        run(&mut again, "parameters.change", json!({"name": "Label", "expression": "22"}));
+        no_trouble(&again);
+        assert!((volume(&mut again) - first).abs() < 1e-6, "22 after a save");
+
+        let half = h_one.join().unwrap();
+        assert!(half > 0.0 && (half - (30000.0 - first) / 2.0).abs() < 1e-6, "one 2 of 22 cuts half of what both do: {half}");
+    });
 }
 
 /// #727: a cut of two whole texts picked by index is saved as both texts. When new words run
@@ -596,43 +634,53 @@ fn a_cut_of_two_texts_that_new_words_run_together_is_an_error() {
 /// deleting the parameter is refused while the text shows it.
 #[test]
 fn a_texts_words_show_a_number_parameter_and_follow_it() {
+    let base = base_block();
     let typed = |words: &str| {
-        let mut s = crate::session();
-        block_with_text(&mut s, json!({"text": words}));
+        let mut s = base.scratch();
+        cut_text_into_block(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "85 mm"}));
-    run(&mut s, "parameters.add", json!({"name": "Tilt", "expression": "30 deg"}));
-    let r = block_with_text(&mut s, json!({"text_expression": "'W' + number(Width)"}));
-    let link = r["link"].as_str().unwrap().to_string();
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "W85");
-    same(volume(&mut s), typed("W85"), "W85");
+    std::thread::scope(|scope| {
+        let h_85 = scope.spawn(|| typed("W85"));
+        let h_90 = scope.spawn(|| typed("W90"));
 
-    run(&mut s, "parameters.change", json!({"name": "Width", "expression": "90 mm"}));
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "W90");
-    let wide = typed("W90");
-    same(volume(&mut s), wide, "W90");
-    let mut again = reopened(&s);
-    no_trouble(&again);
-    same(volume(&mut again), wide, "W90 reopened");
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "Width", "expression": "85 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "Tilt", "expression": "30 deg"}));
+        let r = block_with_text(&mut s, json!({"text_expression": "'W' + number(Width)"}));
+        let link = r["link"].as_str().unwrap().to_string();
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "W85");
+        same(volume(&mut s), h_85.join().unwrap(), "W85");
 
-    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
-    run(&mut s, "sketch.edit_text", json!({"link": link, "text_expression": "number(Width, 1) + ' / ' + Tilt"}));
-    run(&mut s, "sketch.finish", json!({}));
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "90.0 / 30°");
+        run(&mut s, "parameters.change", json!({"name": "Width", "expression": "90 mm"}));
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "W90");
+        let wide = h_90.join().unwrap();
+        same(volume(&mut s), wide, "W90");
+        let saved_90 = s.doc.to_json();
+        let h_reopen = scope.spawn(move || {
+            let mut again = crate::session_new(solidcraft_doc::Document::from_json(&saved_90).unwrap());
+            no_trouble(&again);
+            same(volume(&mut again), wide, "W90 reopened");
+        });
 
-    run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Span"}));
-    assert_eq!(word_expr(&s, &link), json!("number(Span, 1) + ' / ' + Tilt"));
-    let e = s.execute("parameters.delete", &json!({"name": "Span"})).unwrap_err().to_string();
-    assert!(e.contains("Text"), "{e}");
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "90.0 / 30°");
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.edit_text", json!({"link": link, "text_expression": "number(Width, 1) + ' / ' + Tilt"}));
+        run(&mut s, "sketch.finish", json!({}));
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "90.0 / 30°");
+
+        run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Span"}));
+        assert_eq!(word_expr(&s, &link), json!("number(Span, 1) + ' / ' + Tilt"));
+        let e = s.execute("parameters.delete", &json!({"name": "Span"})).unwrap_err().to_string();
+        assert!(e.contains("Text"), "{e}");
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "90.0 / 30°");
+        h_reopen.join().unwrap();
+    });
 }
 
 /// #26038: a text's words can read a text parameter built from a count (`code` is
@@ -640,32 +688,38 @@ fn a_texts_words_show_a_number_parameter_and_follow_it() {
 /// rebuild, also after a save, as if the words had been typed.
 #[test]
 fn a_texts_words_follow_a_text_parameter_built_from_a_count() {
+    let base = base_block();
     let typed = |words: &str| {
-        let mut s = crate::session();
-        block_with_text(&mut s, json!({"text": words}));
+        let mut s = base.scratch();
+        cut_text_into_block(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
-    run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + k", "unit": "text"}));
-    let r = block_with_text(&mut s, json!({"text_expression": "code"}));
-    let link = r["link"].as_str().unwrap().to_string();
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "STRIP-4");
-    let four = typed("STRIP-4");
-    same(volume(&mut s), four, "STRIP-4");
+    std::thread::scope(|scope| {
+        let h_four = scope.spawn(|| typed("STRIP-4"));
+        let h_seven = scope.spawn(|| typed("STRIP-7"));
 
-    run(&mut s, "parameters.change", json!({"name": "k", "expression": "7"}));
-    no_trouble(&s);
-    assert_eq!(words(&s, &link), "STRIP-7");
-    let seven = typed("STRIP-7");
-    assert!((four - seven).abs() > 1e-3, "the two codes cut different volumes: {four} and {seven}");
-    same(volume(&mut s), seven, "STRIP-7");
-    let mut again = reopened(&s);
-    no_trouble(&again);
-    same(volume(&mut again), seven, "STRIP-7 reopened");
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + k", "unit": "text"}));
+        let r = block_with_text(&mut s, json!({"text_expression": "code"}));
+        let link = r["link"].as_str().unwrap().to_string();
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "STRIP-4");
+        let four = h_four.join().unwrap();
+        same(volume(&mut s), four, "STRIP-4");
+
+        run(&mut s, "parameters.change", json!({"name": "k", "expression": "7"}));
+        no_trouble(&s);
+        assert_eq!(words(&s, &link), "STRIP-7");
+        let seven = h_seven.join().unwrap();
+        assert!((four - seven).abs() > 1e-3, "the two codes cut different volumes: {four} and {seven}");
+        same(volume(&mut s), seven, "STRIP-7");
+        let mut again = reopened(&s);
+        no_trouble(&again);
+        same(volume(&mut again), seven, "STRIP-7 reopened");
+    });
 }
 
 #[test]

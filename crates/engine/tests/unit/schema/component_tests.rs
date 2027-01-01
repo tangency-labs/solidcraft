@@ -897,13 +897,19 @@ fn two_parts(level: ParamCheck) -> (Session, u64, u64) {
 
 /// Each case fails today (the handler's message, in Off) and fails the same in strict.
 fn strict_keeps(cases: impl Fn(u64, u64) -> Vec<(&'static str, Value)>) {
-    let (_, a, b) = two_parts(ParamCheck::Off);
-    for (id, p) in cases(a, b) {
-        let error = |level: ParamCheck| two_parts(level).0.execute(id, &p).err().map(|e| e.to_string());
+    let (base, a, b) = two_parts(ParamCheck::Off);
+    let cases = cases(a, b);
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
-    }
+    });
 }
 
 const FLAT_MATRIX: [i32; 12] = [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0];

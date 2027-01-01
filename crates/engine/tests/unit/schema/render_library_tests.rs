@@ -539,25 +539,53 @@ fn apply_and_prepare_calls() -> Vec<(&'static str, Value)> {
 fn the_types_read_each_key_as_the_handlers_do() {
     let calls = apply_and_prepare_calls();
     assert!(calls.len() > 150, "{}", calls.len());
-    let mut tally = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-    for (id, p) in &calls {
-        let run = |level: ParamCheck| {
-            let mut s = with_a_target(level);
-            s.execute(id, p).map_err(|e| e.to_string())
-        };
-        let off = run(ParamCheck::Off);
-        assert_eq!(run(ParamCheck::Warn), off, "warn: {id} {p}");
-        assert_eq!(run(ParamCheck::Strict), off, "strict: {id} {p}");
-        let count = tally.entry(id).or_default();
-        match &off {
-            Ok(reply) => {
-                count.0 += 1;
-                assert!(reply.get("param_warnings").is_none(), "{id} {p}: {reply}");
-                assert!(crate::schema::issues(id, p).is_empty(), "{id} {p}");
-            }
-            Err(_) => count.1 += 1,
+    let base = with_a_target(ParamCheck::Off);
+    let tally = std::sync::Mutex::new(std::collections::BTreeMap::<&str, (usize, usize)>::new());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((id, p)) = calls.get(idx) else { break };
+                            let run = |level: ParamCheck| {
+                                let mut s = base.scratch();
+                                s.param_check = level;
+                                s.execute(id, p).map_err(|e| e.to_string())
+                            };
+                            let off = run(ParamCheck::Off);
+                            assert_eq!(run(ParamCheck::Warn), off, "warn: {id} {p}");
+                            assert_eq!(run(ParamCheck::Strict), off, "strict: {id} {p}");
+                            let count = local.entry(*id).or_default();
+                            match &off {
+                                Ok(reply) => {
+                                    count.0 += 1;
+                                    assert!(reply.get("param_warnings").is_none(), "{id} {p}: {reply}");
+                                    assert!(crate::schema::issues(id, p).is_empty(), "{id} {p}");
+                                }
+                                Err(_) => count.1 += 1,
+                            }
+                        }
+                        let mut g = tally.lock().unwrap();
+                        for (id, (a, r)) in local {
+                            let e = g.entry(id).or_default();
+                            e.0 += a;
+                            e.1 += r;
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let tally = tally.into_inner().unwrap();
     // Every command ran calls of both kinds (the HDR ones accept only in a build with the bundled
     // library).
     assert_eq!(tally.len(), 6, "{tally:?}");
@@ -595,18 +623,24 @@ fn the_schemas_take_what_the_handlers_read() {
     assert_eq!(defaults(input_schema_for::<StudioApplyParams>(), "replace_stage"), json!(false));
     // Every call that works conforms to its schema; so does no call that is missing a required
     // key or has a value of the wrong type.
-    let mut conforming = 0;
-    for (id, p) in apply_and_prepare_calls() {
+    let base = with_a_target(ParamCheck::Off);
+    let calls = apply_and_prepare_calls();
+    let conforming: usize = crate::run_parallel(calls.len(), |i| {
+        let (id, p) = &calls[i];
         let schema = crate::cmd::find_command(id).and_then(|c| c.contract).map(|c| c.input_schema()).unwrap();
         let schema = schema.as_value();
-        let works = with_a_target(ParamCheck::Off).execute(id, &p).is_ok();
-        let fits = conforms(schema, schema, &p);
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        let works = s.execute(id, p).is_ok();
+        let fits = conforms(schema, schema, p);
         assert!(!works || fits, "{id} {p} works but doesn't match its schema");
-        conforming += usize::from(fits);
         let object = p.as_object().unwrap();
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().all(|k| object.contains_key(k.as_str().unwrap())) || !fits, "{id} {p}");
-    }
+        usize::from(fits)
+    })
+    .into_iter()
+    .sum();
     assert!(conforming > 40, "{conforming}");
 }
 
@@ -643,13 +677,23 @@ fn the_id_pattern_the_confirmations_and_the_set_cap_are_pinned() {
         assert_eq!(set["type"], json!("object"), "{name}");
     }
     // The schema says what the handlers do about them.
-    let apply = |p: Value| with_a_target(ParamCheck::Off).execute("render.library.studio.apply", &p).is_err();
+    let base = with_a_target(ParamCheck::Off);
+    let apply = |p: Value| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        s.execute("render.library.studio.apply", &p).is_err()
+    };
     assert!(apply(json!({"name": "Rig", "rig": {"id": "RIG-001", "variant": "emitters_only", "center_mm": [0, 0, 0], "subject_extent_mm": 1}})));
-    let physical = with_a_target(ParamCheck::Off)
-        .execute("render.library.physical.prepare", &json!({"id": "PHYS-001", "name": "x", "acknowledge_reference": false}));
+    let mut s_phys = base.scratch();
+    s_phys.param_check = ParamCheck::Off;
+    let physical = s_phys.execute("render.library.physical.prepare", &json!({"id": "PHYS-001", "name": "x", "acknowledge_reference": false}));
     assert!(physical.is_err());
     // Without `name`, enable_indirect true is refused; with it, it makes no difference to a prepare.
-    let prepare = |p: Value| with_a_target(ParamCheck::Off).execute("render.library.studio.prepare", &p);
+    let prepare = |p: Value| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        s.execute("render.library.studio.prepare", &p)
+    };
     let rig = json!({"id": "RIG-001", "variant": "emitters_only", "center_mm": [0, 0, 0], "subject_extent_mm": 100});
     let mut with = rig.clone();
     with["enable_indirect"] = json!(true);
@@ -662,72 +706,105 @@ fn the_id_pattern_the_confirmations_and_the_set_cap_are_pinned() {
 /// Selene appearance, physical profile and rig, in each form the commands take.
 #[test]
 fn apply_and_prepare_commands_reply_with_their_schemas() {
-    let (appearance, environment, physical, surface, prepared, applied) = (
+    let schemas = [
         output_schema_for::<AppearanceApplied>(),
-        output_schema_for::<EnvironmentApplied>(),
-        output_schema_for::<PhysicalPlan>(),
         output_schema_for::<SurfacePrepared>(),
+        output_schema_for::<PhysicalPlan>(),
         output_schema_for::<StudioPrepared>(),
         output_schema_for::<StudioApplied>(),
-    );
+        output_schema_for::<EnvironmentApplied>(),
+    ];
+    let base = with_a_target(ParamCheck::Warn);
     let ids = |kind: &str| -> Vec<String> {
-        let mut s = crate::session();
+        let mut s = base.scratch();
         let r = s.execute("render.library.list", &json!({"kind": kind, "limit": 128})).unwrap();
         r["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
     };
-    let run = |schema: &schemars::Schema, id: &str, p: Value| -> Result<Value, String> {
-        let mut s = with_a_target(ParamCheck::Warn);
-        let r = s.execute(id, &p).map_err(|e| e.to_string())?;
-        let schema = schema.as_value();
-        assert!(conforms(schema, schema, &r), "{id} {p}: {r} doesn't match {schema}");
-        assert!(r.get("param_warnings").is_none(), "{id} {p}: {r}");
-        Ok(r)
-    };
-    let mut made = [0usize; 6];
+    let mut jobs: Vec<(usize, &'static str, Value)> = Vec::new();
     for id in ids("surfaces").into_iter().chain(ids("selene_appearances")) {
-        let r = run(&appearance, "render.library.appearance.apply", json!({"id": id, "variant": "uniform_opaque", "bodies": ["Target"]}));
-        made[0] += usize::from(r.is_ok());
+        jobs.push((0, "render.library.appearance.apply", json!({"id": id, "variant": "uniform_opaque", "bodies": ["Target"]})));
     }
     for id in ids("surfaces") {
         for plane in ["xy", "yz", "zx"] {
-            let p = json!({"id": id, "body_index": 0, "body_name": "Target", "plane": plane, "scale": 2, "rotation_rad": 0.3, "origin": [1, 2, 3]});
-            made[1] += usize::from(run(&surface, "render.library.surface.prepare", p).is_ok());
+            jobs.push((
+                1,
+                "render.library.surface.prepare",
+                json!({"id": id, "body_index": 0, "body_name": "Target", "plane": plane, "scale": 2, "rotation_rad": 0.3, "origin": [1, 2, 3]}),
+            ));
         }
-        let p = json!({"id": id, "body_index": 0, "body_name": "Target", "origin": null});
-        made[1] += usize::from(run(&surface, "render.library.surface.prepare", p).is_ok());
+        jobs.push((1, "render.library.surface.prepare", json!({"id": id, "body_index": 0, "body_name": "Target", "origin": null})));
     }
     for id in ids("physical_profiles") {
-        let r = run(&physical, "render.library.physical.prepare", json!({"id": id, "name": "Reference", "acknowledge_reference": true}));
-        made[2] += usize::from(r.is_ok());
+        jobs.push((2, "render.library.physical.prepare", json!({"id": id, "name": "Reference", "acknowledge_reference": true})));
     }
     let cpu = json!({"width": 8, "height": 8, "job": {"method": "cpu_raytrace", "options": {}}});
     let gpu = json!({"width": 8, "height": 8, "job": {"method": "gpu_path", "options": {}}});
     for id in ids("rigs") {
         for variant in ["complete", "emitters_only"] {
             let rig = json!({"id": id, "variant": variant, "center_mm": [10, 20, 30], "subject_extent_mm": 100});
-            made[3] += usize::from(run(&prepared, "render.library.studio.prepare", rig.clone()).is_ok());
+            jobs.push((3, "render.library.studio.prepare", rig.clone()));
             for extra in [json!({"name": "Cpu"}), json!({"name": "Rig", "set": cpu, "enable_indirect": true}), json!({"name": null, "set": {}})] {
                 let mut p = rig.clone();
                 p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-                made[3] += usize::from(run(&prepared, "render.library.studio.prepare", p).is_ok());
+                jobs.push((3, "render.library.studio.prepare", p));
             }
             for (set, indirect) in [(&gpu, false), (&cpu, false), (&cpu, true)] {
-                let p = json!({"rig": rig, "name": "Rig", "set": set, "replace_lighting_and_environment": true, "enable_indirect": indirect,
-                    "replace_stage": false, "expected_revision": null});
-                made[4] += usize::from(run(&applied, "render.library.studio.apply", p).is_ok());
+                jobs.push((
+                    4,
+                    "render.library.studio.apply",
+                    json!({"rig": rig, "name": "Rig", "set": set, "replace_lighting_and_environment": true, "enable_indirect": indirect,
+                        "replace_stage": false, "expected_revision": null}),
+                ));
             }
         }
     }
     if cfg!(feature = "bundled-render-library") {
         for id in ids("hdr") {
             for set in [&cpu, &gpu] {
-                let p = json!({"id": id, "name": "E", "set": set, "rotation_rad": 0.5, "intensity": 2, "samples": 4, "replace_environment": false});
-                made[5] += usize::from(run(&environment, "render.library.environment.apply", p).is_ok());
+                jobs.push((
+                    5,
+                    "render.library.environment.apply",
+                    json!({"id": id, "name": "E", "set": set, "rotation_rad": 0.5, "intensity": 2, "samples": 4, "replace_environment": false}),
+                ));
             }
         }
-        let p = json!({"id": "HDR-001", "name": "Cpu", "replace_environment": true});
-        made[5] += usize::from(run(&environment, "render.library.environment.apply", p).is_ok());
+        jobs.push((5, "render.library.environment.apply", json!({"id": "HDR-001", "name": "Cpu", "replace_environment": true})));
     }
+    let made = std::sync::Mutex::new([0usize; 6]);
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local = [0usize; 6];
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((slot, id, p)) = jobs.get(idx) else { break };
+                            let mut s = base.scratch();
+                            s.param_check = ParamCheck::Warn;
+                            if let Ok(r) = s.execute(id, p) {
+                                let schema = schemas[*slot].as_value();
+                                assert!(conforms(schema, schema, &r), "{id} {p}: {r} doesn't match {schema}");
+                                assert!(r.get("param_warnings").is_none(), "{id} {p}: {r}");
+                                local[*slot] += 1;
+                            }
+                        }
+                        let mut g = made.lock().unwrap();
+                        for i in 0..6 {
+                            g[i] += local[i];
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let made = made.into_inner().unwrap();
     // Surfaces and appearances, profiles with one density, rigs with a CPU or GPU projection:
     // each command made some replies, and `physical.prepare` refuses the profiles without one.
     assert!(made[0] >= 90 && made[1] >= 190 && (40..=60).contains(&made[2]) && made[3] >= 50 && made[4] >= 30, "{made:?}");
@@ -778,6 +855,7 @@ fn a_misspelt_key_is_reported_in_warn_and_refused_in_strict() {
             "intensity",
         ),
     ];
+    let base = with_a_target(ParamCheck::Off);
     for (id, mut p, typo, key) in cases {
         let ok = p.clone();
         p[typo] = json!(1);
@@ -786,7 +864,8 @@ fn a_misspelt_key_is_reported_in_warn_and_refused_in_strict() {
         let want = format!("unknown key `{typo}`; did you mean `{key}`?");
         assert_eq!(issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>(), [want.as_str()], "{id}");
         for level in [ParamCheck::Warn, ParamCheck::Strict] {
-            let mut s = with_a_target(level);
+            let mut s = base.scratch();
+            s.param_check = level;
             let error = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(error.contains(typo), "{id} {level:?}: {error}");
             assert_eq!(error.contains(&want), level == ParamCheck::Strict, "{id} {level:?}: {error}");

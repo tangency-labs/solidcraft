@@ -89,9 +89,10 @@ fn strict_keeps_todays_errors() {
 /// it reads the other keys.
 #[test]
 fn paste_strict_keeps_todays_errors() {
-    let mut source = crate::session();
-    plate(&mut source);
-    run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+    let mut base = crate::schema::tests::session_at(ParamCheck::Off);
+    plate(&mut base);
+    run(&mut base, "timeline.copy", json!({"features": ["S"]}));
+    let foreign_copy = base.foreign_copy.clone();
     let cases = [
         json!({"translate": [1, 2]}),
         json!({"translate": null}),
@@ -104,23 +105,29 @@ fn paste_strict_keeps_todays_errors() {
         json!({"component_path": [-1]}),
         json!({"component_path": vec![0; 65]}),
     ];
-    for design in [false, true] {
-        for case in &cases {
-            let mut p = case.clone();
-            p["from_design"] = json!(design);
-            let error = |level: ParamCheck| {
-                let mut s = crate::schema::tests::session_at(level);
-                plate(&mut s);
-                s.foreign_copy = source.foreign_copy.clone();
-                run(&mut s, "timeline.copy", json!({"features": ["S"]}));
-                s.foreign_copy = source.foreign_copy.clone();
-                s.execute("timeline.paste", &p).err().map(|e| e.to_string())
-            };
-            let off = error(ParamCheck::Off);
-            assert!(off.is_some_and(|e| !e.contains("nothing copied")), "{p} should fail on the key");
-            assert_eq!(error(ParamCheck::Strict), error(ParamCheck::Off), "{p}");
-        }
-    }
+    let jobs: Vec<Value> = [false, true]
+        .into_iter()
+        .flat_map(|design| {
+            cases.iter().map(move |case| {
+                let mut p = case.clone();
+                p["from_design"] = json!(design);
+                p
+            })
+        })
+        .collect();
+    crate::run_parallel(jobs.len(), |i| {
+        let p = &jobs[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.clipboard = base.clipboard.clone();
+            s.foreign_copy = foreign_copy.clone();
+            s.execute("timeline.paste", p).err().map(|e| e.to_string())
+        };
+        let off = error(ParamCheck::Off);
+        assert!(off.as_deref().is_some_and(|e| !e.contains("nothing copied")), "{p} should fail on the key");
+        assert_eq!(error(ParamCheck::Strict), off, "{p}");
+    });
 }
 
 /// A hole pasted to the side of the plate it is in still changes that plate alone (#39383), and
