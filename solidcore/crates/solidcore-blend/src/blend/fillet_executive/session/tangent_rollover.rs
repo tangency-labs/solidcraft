@@ -56,8 +56,8 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p5::edge_ride::balls_held_by_edge;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{
-    band_within_own_face, carried_flat_offsets, flat_past_round_sides, planar_section,
-    tangent_rollover_supports, CarriedFlat, Rollover,
+    band_within_own_face, carried_flat_offsets, contact_still_on_cylinder, flat_past_round_sides,
+    planar_section, tangent_rollover_supports, CarriedFlat, Rollover,
 };
 use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
@@ -266,7 +266,8 @@ impl Strip {
 /// its rail on the held plane stays there and its rail on `shared` stays too or rolls onto a
 /// prismatic support. This needs neither a radius bound nor a sampled rail. `None` for any other
 /// round, one whose contact lies past the end of `shared` among them
-/// ([`band_within_own_face`]), which keeps the joint section construction.
+/// ([`band_within_own_face`]) and one that rolls off it by less than the body's tolerance can
+/// tell ([`contact_still_on_cylinder`]), which keeps the joint section construction.
 ///
 /// # Errors
 /// Those of the topology queries, the tangency test and the round's section.
@@ -322,16 +323,21 @@ fn strip_of(
     };
     let from = plane.evaluate_point_fast(Point2::new(0.0, 0.0));
     let normal = plane.evaluate_normal() * offset.signum();
-    let to = if shared_roll.is_some() {
+    let Some(section) = planar_section(k, target, inputs.edge, inputs.faces, inputs.offsets)?
+    else {
+        return Ok(None);
+    };
+    let Some(contact) = section.contact(rail, shared_offset) else {
+        return Ok(None);
+    };
+    let to = if let Some(roll) = shared_roll {
+        // Past the smooth edge by a hair, a round rolled over it has a sliver between two edges
+        // and is refused; the joint construction takes its contact on the plane.
+        if contact_still_on_cylinder(k, target, &section, roll.face, contact)? {
+            return Ok(None);
+        }
         None
     } else {
-        let Some(section) = planar_section(k, target, inputs.edge, inputs.faces, inputs.offsets)?
-        else {
-            return Ok(None);
-        };
-        let Some(contact) = section.contact(rail, shared_offset) else {
-            return Ok(None);
-        };
         // Past the plane's own end the round holds the sharp corner there, which only the
         // construction of a round on its own does.
         if !band_within_own_face(target, &section, inputs.edge, shared, contact)? {

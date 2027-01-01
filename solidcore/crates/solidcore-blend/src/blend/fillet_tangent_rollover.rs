@@ -2115,6 +2115,28 @@ pub(crate) fn band_within_own_face(
     Ok(true)
 }
 
+/// Whether `contact`, a ball's contact in `section` on a face's plane past that face's smooth far
+/// edge, still lies on the cylinder `beyond` the edge within the body's tolerance: the ball has
+/// gone past the edge by so little that the plane and the cylinder are one surface to it. Never
+/// on a face that is not a cylinder along the section's edge.
+///
+/// # Errors
+///
+/// Those of [`prismatic_profile`].
+pub(crate) fn contact_still_on_cylinder(
+    k: &Kernel,
+    target: &Brep,
+    section: &PlanarSection,
+    beyond: FaceId,
+    contact: Point3,
+) -> Result<bool> {
+    let tol = target.tolerance();
+    let PlanarSection { d, m, x, y, .. } = *section;
+    let profile = prismatic_profile(k, target, beyond, contact, m, [d, x, y], tol)?;
+    let at = ((contact - m).dot(x), (contact - m).dot(y));
+    Ok(matches!(profile, Some(circle @ Profile::Circle { .. }) if circle.holds(at, tol)))
+}
+
 /// The cylindrical counterpart of [`band_within_plane_face`]. Unrolled, the band is
 /// the rectangle between the smooth far ruling and the contact ruling, over the picked
 /// edge's span. The far edge's binormal fixes its angular sense. Every other boundary must

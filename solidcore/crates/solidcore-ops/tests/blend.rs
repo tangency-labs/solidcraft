@@ -61017,3 +61017,53 @@ fn a_window_lip_in_a_strip_narrower_than_its_round_is_never_carried_past_the_cor
         }
     }
 }
+
+/// A window [8,24] in a 40 x 40 x 120 block whose corner is rounded R15, so that the front stays
+/// flat to x = 25, 1 mm beside the window. Both upright edges in one pick, at radii a hair past
+/// that 1 mm: each still removes the quarter-square spandrel 80 r^2 (1 - pi/4), as the older round
+/// has fallen back from the plane by (r - 1)^2 / 30 at the contact, under 1e-7 mm here. At 1.2 mm
+/// the near round rolls onto the older one, and its contact is found as in
+/// `separated_window_lips_round_together_across_a_tangent_seam`.
+#[test]
+fn window_lips_a_hair_wider_than_the_strip_beside_an_older_round_still_build_together() {
+    rig_fixes();
+    fn integral(r: f64, u: f64) -> f64 {
+        0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
+    }
+    let (older, seam, edge) = (15.0_f64, 25.0, 24.0);
+    for r in [0.999, 1.0, 1.0 + 1e-5, 1.0001, 1.0005, 1.001, 1.2_f64] {
+        let spandrel = r * r * (1.0 - PI / 4.0);
+        let near = if r < 1.1 {
+            spandrel
+        } else {
+            let centre: f64 = edge + r;
+            let c = older - ((older - r).powi(2) - (centre - seam).powi(2)).sqrt();
+            let t = seam + (centre - seam) * older / (older - r);
+            c * (t - edge) - integral(r, t - centre) + integral(r, -r) - older * (t - seam)
+                + integral(older, t - seam)
+        };
+        let mut body = make_box([0.0; 3], [40.0, 40.0, 120.0]).unwrap();
+        let corner = edge_at(&body, [40.0, 0.0, 60.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[corner],
+            &[older],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let window = make_box([8.0, -10.0, 20.0], [16.0, 20.0, 80.0]).unwrap();
+        body = solidcore_ops::boolean::boolean(body, window, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&body);
+        let edges = [8.0, edge].map(|x| edge_at(&body, [x, 0.0, 60.0]));
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r = {r}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {report}");
+        let (got, removed) = (before - volume(&body), 80.0 * (spandrel + near));
+        assert!((got - removed).abs() < 1e-3, "r = {r}: {got} vs {removed}");
+    }
+}
