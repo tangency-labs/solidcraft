@@ -15,7 +15,7 @@
   "nav.creo.help": "Tažení prostředním tlačítkem otáčí, Shift+prostřední posouvá, Ctrl+prostřední se svislým tažením přibližuje (tažením dolů přiblížíte); přibližuje i kolečko",
   "nav.drag_keeps_mode.help": "Tažení prostředním nebo pravým tlačítkem pokračuje v otáčení, posunu nebo přibližování, jak začalo, dokud tlačítko neuvolníte, bez ohledu na to, jaké klávesy mezitím stisknete nebo pustíte. Vypnuto: o režimu v každém okamžiku tažení rozhodují držené klávesy.",
   "nav.drag_keeps_mode.label": "Tažení si ponechá navigaci, se kterou začalo",
-  "nav.free_orbit.snap_help": "Myš a 3D myš otáčejí přes oba póly a zachovávají natočení. Podržením klávesy Shift při otáčení tažením přichytíte směr pohledu a natočení.",
+  "nav.free_orbit.snap_help": "Myš otáčí přes oba póly a zachovává natočení. 3D myš se řídí tímto nastavením, pokud na její stránce nezvolíte jiný styl otáčení. Podržením klávesy Shift při otáčení tažením přichytíte směr pohledu a natočení.",
   "nav.free_orbit_key.help": "Podržte tuto klávesu na začátku tažení otáčením a tažení bude volné otáčení, nebo otáčení na točně, pokud je výše zvoleno Volné. Když je zapnuto \"Tažení si ponechá navigaci, se kterou začalo\", tažení si svůj způsob ponechá až do uvolnění tlačítka; když je vypnuto, rozhoduje klávesa držená v každém okamžiku. Klávesa, kterou už otáčení potřebuje podle nastavení myši, nemá žádný účinek.",
   "nav.free_orbit_key.label": "Volné otáčení při podržení",
   "nav.free_orbit_upright.help": "Vodorovné tažení myší otáčí model kolem svislé osy světa; tažení nahoru a dolů ho naklání přes vrchol bez omezení.",

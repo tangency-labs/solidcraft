@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "occurrences",
             "point_clouds",
             "preserve_projection_link",
+            "to_marker",
         ],
     );
 }
@@ -125,6 +126,7 @@ fn the_schema_takes_every_selection_item() {
         Sel::ExternalSketchCurve { sketch: 2, id: "c1".into() },
         Sel::ExternalSketchPoint { sketch: 2, id: "p1".into() },
         Sel::SketchConstraint { id: "k1".into() },
+        Sel::SketchPattern { id: "pat1".into() },
         Sel::Profile { sketch: 2, index: 0 },
         Sel::Plane { name: "XY".into(), feature: None },
         Sel::ConstructionPoint { name: "P".into(), feature: None },

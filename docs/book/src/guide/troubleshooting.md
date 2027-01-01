@@ -20,8 +20,9 @@ the next normal start offers what it kept.
 - Linux: `solidcraft --safe-mode` (Flatpak: `flatpak run io.tangencylabs.solidcraft --safe-mode`)
 
 Setting `SOLIDCRAFT_SAFE_MODE=1` does the same. From 0.10.2, if two launches in a row stop
-before the window opens, the next one starts in safe mode by itself. `SOLIDCRAFT_RENDERER=cpu`
-uses only the software renderer and keeps your settings.
+before the window opens, the next one starts in safe mode by itself. A launch that is still
+loading when you start SolidCraft again is not counted, unless it has been loading for more than
+30 seconds. `SOLIDCRAFT_RENDERER=cpu` uses only the software renderer and keeps your settings.
 
 ## Safe graphics mode
 
@@ -71,7 +72,7 @@ so the kept result is tested again.
 - **Open the previous save.** Every save keeps the version it replaced next to it as
   `<file>.bak` (see [Files](files.md)). Copy it to a new name ending in `.sc`, for
   example `bracket-previous.sc`, and open that. Work saved after the previous save is
-  not in it.
+  not in it. A save over an empty or cut-short `.sc` leaves a good `<file>.bak` as it is.
 - **Check the crash reports.** If SolidCraft crashed while the design was open, the newest report
   in the `crashes` folder (see the table below) usually holds a `design.sc` with the
   design as it was. `solidcraft-cli crashes` lists the reports.
