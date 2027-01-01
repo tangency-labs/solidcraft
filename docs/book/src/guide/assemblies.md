@@ -555,9 +555,11 @@ outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
-`floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves. A joint on a part that isn't placed now, because the active
-configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
+`floating`. `inspect.sweep_clearance`, `joint.sweep` and `joint.find_limits` refuse such a joint with
+the same reason, as they would only measure parts that stand still. Ground a part of the chain, or
+join it to a grounded part (a rigid as-built joint keeps it where it is), and it moves. A joint on a
+part that isn't placed now, because the active configuration suppresses the part, is listed with
+`inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
 hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
@@ -697,11 +699,10 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
-at each position. If the solid search runs out of work, it uses the distance between the pair's
-contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
-and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
-including both bodies' tessellation tolerances when their triangles were used. Pairs
+(0.01 mm by default) across it. The sweep measures gaps on the solids
+(`gap_method` is `"brep"`). A pair whose gap takes too long to settle to the last digit is
+measured to about a thousandth of its bodies' size for the rest of the sweep. `gap_tolerance_mm`
+gives the largest gap error allowance. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
@@ -951,7 +952,7 @@ with its components.
   moves the whole occurrence. You cannot join two components of one rigid occurrence.
 - A **flexible** occurrence (**Make Flexible**, `component.link_mode {component, occurrence,
   flexible: true}`) has the joints of the linked design as joints of this design. **Drive
-  Joints** and motion studies then move its components. Each flexible occurrence has its own
+  Joints**, **Animate Joint** and motion studies then move its components. Each flexible occurrence has its own
   pose. For example, two occurrences of one gas strut can have different lengths. **Make
   Rigid** removes the joints and shows the saved pose again. It does not need the file of the
   linked design.

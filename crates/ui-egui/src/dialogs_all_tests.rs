@@ -1003,6 +1003,21 @@ fn representative(h: &Harness, command: &str) -> Dialog {
     if let Kind::Thread { designation, .. } = &mut d.kind {
         *designation = "M20x2.5".into();
     }
+    if let Kind::JointPlate(k) = &mut d.kind {
+        // A joint as finding them lists it for the picked face: drawing doesn't find them again.
+        k.found_for = crate::dialogs_joint_plate::face_pick(&d.inputs);
+        let face = k.found_for.clone().unwrap_or_default();
+        let members = vec!["Body1".into(), "Body2".into()];
+        k.joints.push(crate::dialogs_joint_plate::JointRow {
+            face,
+            members,
+            reach: vec![String::new(); 2],
+            on: true,
+            found: true,
+            missing: Vec::new(),
+            loaded: vec![true; 2],
+        });
+    }
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Cam(f)) = &mut d.kind {
         f.b = s.doc.assembly.joints[2].id;
     }
@@ -1355,6 +1370,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
+        "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Fixing" if command == "frame.joint_plate" => Role::ComboBox,
         "ui.start" | "ui.end" if matches!(command, "solid.rib" | "solid.web") => Role::ComboBox,
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -1447,6 +1463,25 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
 form_case!(mirror, "solid.mirror", ["Operation"]);
 form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
+form_case!(
+    joint_plate,
+    "frame.joint_plate",
+    [
+        "Edges",
+        "Reach By",
+        "Reach",
+        "Thickness",
+        "Sides",
+        "Corner Cut-back",
+        "Edge Set-back",
+        "Hole Lines",
+        "Plate hole diameter",
+        "Member hole diameter",
+        "Edge Distance",
+        "Pitch",
+        "End Clearance"
+    ]
+);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
 /// as they got them, in English.
@@ -7054,6 +7089,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
+        Purpose::PlaneOrCylinder => Some(selection::PLANES | selection::FACES),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -7115,7 +7151,6 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "construct.plane.midplane: Second plane",
             "construct.plane.offset: Plane",
             "construct.plane.perpendicular: Plane",
-            "construct.plane.tangent: Reference plane",
             "construct.point.edge_plane: Plane",
             "construct.point.three_planes: First plane",
             "construct.point.three_planes: Second plane",
@@ -9388,4 +9423,51 @@ fn edit_ok_keeps_a_shells_open_face_after_it_moved() {
     h.frames(6);
     assert!(h.app.dialog.is_none(), "OK closes the window");
     assert!((volume(&mut h) - open_end).abs() < 1e-3, "the same face stays open: {}", volume(&mut h));
+}
+
+/// A moved component whose position is not captured: the edit window placed the saved picks by
+/// the design's saved positions, so it showed no face or could not be confirmed (OK did nothing).
+#[test]
+fn edit_ok_works_in_a_component_with_an_uncaptured_move() {
+    for active in [false, true] {
+        let mut h = Harness::new();
+        let made = |h: &mut Harness, command: &str, params: serde_json::Value| h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let features = [
+            // A face.
+            made(&mut h, "construct.plane.offset", json!({"base":{"face":[10,10,20]},"offset":5})),
+            made(&mut h, "surface.offset", json!({"body":"B","faces":[[10,10,20]],"distance":3,"body_name":"O"})),
+            // An edge.
+            made(&mut h, "solid.fillet", json!({"edges":[[20,0,20]],"radius":2})),
+            made(&mut h, "solid.shell", json!({"body":"B","faces":[[40,15,10]],"thickness":1})),
+        ];
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+        let moved = json!({"occurrence":occurrence,"translate":[100,60,30],"angle":90,"axis":[0,0,1],"capture":false});
+        h.app.run("occurrence.move", moved).unwrap();
+        if active {
+            h.app.run("component.activate", json!({"component":"C"})).unwrap();
+        }
+        let measured = |h: &mut Harness| {
+            let v = h.app.run("inspect.measure", json!({})).unwrap();
+            v["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["name"].to_string(), b["area_mm2"].as_f64().unwrap().round() as i64))
+                .collect::<Vec<_>>()
+        };
+        let before = measured(&mut h);
+        for id in features {
+            let case = format!("component active {active}, {}", h.app.session.doc.feature(id).unwrap().name);
+            h.app.edit_feature(id);
+            h.frames(6);
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(6);
+            assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+            assert_eq!(measured(&mut h), before, "{case}: nothing was changed");
+        }
+    }
 }

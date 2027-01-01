@@ -4428,6 +4428,51 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #35583: an agent without a folder limit is told as well when it saved a design in the system's
+/// temporary folder, headless and bridged, by any tool. It is a note: the design is saved. Opening one
+/// there, or a save elsewhere, says nothing.
+#[test]
+fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
+    solidcraft_engine_app::install();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-temp-note-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
+    // The scripted app writes nothing; `slow.sc` is a save it has not finished.
+    let (addr, _) = scripted_app(|req| {
+        let slow = req["params"].to_string().contains("slow.sc");
+        json!({"ok": true, "result": if slow { json!({"note": crate::backend::STILL_RUNNING}) } else { json!({}) }})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
+        let mut noted = |name: &str, args: Value| {
+            let r = raw_tool(&mut s, name, args);
+            assert_ne!(r["result"]["isError"], json!(true), "{name}: {r}");
+            let notes = r["result"]["content"].as_array().unwrap().iter().filter(|c| c.to_string().contains("system's temporary folder")).count();
+            assert!(notes <= 1, "said once: {r}");
+            notes == 1
+        };
+        let save = |path: String| json!({"command": "file.save", "params": {"path": path}});
+        assert!(noted("save", json!({"path": at(&dir, "a.sc")})));
+        assert!(noted("execute", save(at(&dir, "b.sc"))));
+        assert!(noted("batch", json!({"commands": [save(at(&dir, "c.sc")), save(at(&dir, "d.sc"))]})));
+        assert!(bridged || dir.join("d.sc").is_file(), "a note, not a refusal");
+        // A relative path is the app's to resolve, against a folder this side doesn't know.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+            let relative = format!("{up}{}", at(&dir, "f.sc").trim_start_matches('/'));
+            assert_eq!(noted("save", json!({"path": relative})), !bridged);
+        }
+        if bridged {
+            assert!(!noted("save", json!({"path": at(&dir, "slow.sc")})), "not known to be saved");
+            assert!(!noted("save", json!({"path": at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "e.sc")})));
+        } else {
+            assert!(!noted("open", json!({"path": at(&dir, "a.sc")})));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #528: an agent saves the angle of a product photo as a named view once, then renders the
 /// model from that view after each change. The render must use the saved camera, not a
 /// standard view.
@@ -9477,6 +9522,48 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(false)), "{body}");
     assert!(body["restore_error"].as_str().unwrap().contains("still running"), "{body}");
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
+}
+
+/// A dry run that names no `document` is pinned to the tab it started on, so bringing another tab
+/// to the front meanwhile cannot make the way back restore the wrong design (#42039).
+struct TabbedRecorder(Recorder);
+
+impl crate::backend::Backend for TabbedRecorder {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "tabbed recorder".into()
+    }
+    fn design_state(&mut self) -> Option<crate::DesignState> {
+        Some(crate::DesignState { document_id: "doc-a".into(), revision: 1, structure: None })
+    }
+}
+
+#[test]
+fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
+    solidcraft_engine_app::install();
+    let mut b = TabbedRecorder(Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) });
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    let restore = b.0.calls.iter().find(|(_, p)| p["command"] == "edit.restore_checkpoint").expect("the dry run went back");
+    assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
+}
+
+/// A dry run that starts a new design on its way still goes back to the design it started from.
+#[test]
+fn a_dry_run_that_starts_a_new_design_goes_back() {
+    use crate::Backend;
+    let mut b = Headless::new(app_session());
+    let sides = json!({"length": 7, "width": 7, "height": 7, "body_name": "Mine"});
+    b.call("engine.execute", json!({"command": "solid.box", "params": sides})).unwrap();
+    let steps = json!([{"command": "file.new"}, {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]);
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": steps}));
+    let names: Vec<String> = b.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Mine"], "{r}");
 }
 
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run

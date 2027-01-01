@@ -92,6 +92,7 @@ pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
+mod dialogs_fabrication_rules;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
@@ -102,6 +103,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_joint_plate;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -202,6 +204,7 @@ pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
+pub mod joint_rule_sets;
 pub(crate) mod joint_symbols;
 mod kept_measurements;
 pub(crate) mod keyboard_profiles;
@@ -693,6 +696,10 @@ pub struct UiState {
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
+    /// Show the open sketch's grid on the face it lies on (#6799), which hides it otherwise: the grid
+    /// is drawn under the bodies. A Sketch Palette display choice, off by default.
+    #[serde(skip)]
+    pub sketch_grid_on_faces: bool,
     /// Which camera to reuse when reopening an existing sketch; chosen in the Sketch Palette.
     /// The saved design and Preferences remain unchanged.
     #[serde(skip)]
@@ -771,6 +778,7 @@ impl UiState {
             ribbon_context,
             dimension_hide_design_unit,
             constraint_glyphs_selected_only,
+            sketch_grid_on_faces,
             sketch_open_view,
             ..
         } = now;
@@ -782,6 +790,7 @@ impl UiState {
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
+        self.sketch_grid_on_faces = *sketch_grid_on_faces;
         self.sketch_open_view = *sketch_open_view;
         self.last_shaded_style = now.shaded_style();
     }
@@ -810,6 +819,7 @@ impl Default for UiState {
             palette_open: false,
             dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
+            sketch_grid_on_faces: false,
             sketch_open_view: Default::default(),
             dark: true,
             pick_off: Vec::new(),
@@ -879,6 +889,10 @@ pub struct Services {
     pub install_app: Option<install::InstallApp>,
     /// A browser: open a document made in memory (its name, its media type, its bytes) in a new tab.
     pub open_bytes: Option<Box<dyn Fn(&str, &str, &[u8]) -> Result<(), String>>>,
+    /// The folder [`Self::pick_open`] or [`Self::pick_open_many`] is asked to open in, written just
+    /// before the call: the one set for Insert Design, Insert STEP or Insert Mesh (#23906). Empty,
+    /// or a folder that is gone: the host's usual one. The browser has no folders.
+    pub open_dialog_folder: std::rc::Rc<std::cell::RefCell<String>>,
     /// Open a file in the program the system opens its kind with (a PDF in its viewer, to print).
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
@@ -929,6 +943,7 @@ pub struct Services {
     pub save_as_ended: Option<Box<dyn Fn(save_job::SaveAsEnd)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
+    /// Show a file in its folder, in the system's file manager; a folder is opened itself.
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.
@@ -3884,7 +3899,8 @@ impl SolveApp {
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
-        self.pick_open(|app, path| {
+        let folder = self.preferences.insert_design_folder.clone();
+        self.pick_open_in(&folder, |app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
@@ -4399,6 +4415,11 @@ impl SolveApp {
             view_gizmo::set_home(self);
             return;
         }
+        // A rendered result pans and zooms only: rolling would turn the model's view, which it hides.
+        if (id == "view.level" || crate::navigation::rolls_view(id).is_some()) && render_workspace::result_active(self) {
+            self.set_status(tr!(self, "render.result_navigation"), false);
+            return;
+        }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
         // command search and the VIEW tab's menus must not move the tab either (#10540).
@@ -4406,6 +4427,7 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.level"
                 | "view.roll_left"
                 | "view.roll_right"
                 | "select.dimensions_on_click"
@@ -4697,13 +4719,17 @@ impl SolveApp {
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
             use solidcraft_engine::io::formats::{ImportTarget, extensions_read_as};
-            self.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
-                mesh_units::insert_chosen(app, paths);
+            let folder = self.preferences.insert_mesh_folder.clone();
+            self.in_open_folder(&folder, |app| {
+                app.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
+                    mesh_units::insert_chosen(app, paths);
+                });
             });
             return;
         }
         if matches!(id, "file.insert_step" | "pointcloud.insert") {
-            self.pick_open(|app, path| {
+            let folder = if id == "file.insert_step" { self.preferences.insert_step_folder.clone() } else { String::new() };
+            self.pick_open_in(&folder, |app, path| {
                 if let Some(path) = path {
                     app.insert_path_async(&path);
                 }

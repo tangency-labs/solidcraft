@@ -99,6 +99,7 @@ pub mod joint_types;
 pub mod length_format;
 pub mod line_maths;
 pub mod measure;
+mod moved;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
@@ -2002,6 +2003,61 @@ impl Drawing {
                 gdt::Controls::Dimension(_) => {}
             }
         }
+        // Every field by name, so one added later does not build until it says here whether it refers to
+        // the model. The first eleven are the ones gone through below.
+        let Drawing {
+            views: _,
+            dimensions: _,
+            balloons: _,
+            centre_marks: _,
+            centre_lines: _,
+            centre_circles: _,
+            notes: _,
+            placed_symbols: _,
+            feature_frames: _,
+            datum_features: _,
+            weld_annotations: _,
+            format: _,
+            format_pending: _,
+            id: _,
+            name: _,
+            sources: _,
+            properties: _,
+            units: _,
+            drafting_profile: _,
+            length_format: _,
+            alternate_unit: _,
+            dates: _,
+            prints_as_saved: _,
+            projection: _,
+            updates: _,
+            language: _,
+            font: _,
+            line_group: _,
+            line_weights: _,
+            text_height: _,
+            tangent_edges: _,
+            centre_style: _,
+            pitch_text: _,
+            auto_centres: _,
+            dimension_spacing: _,
+            view_letters: _,
+            sheets: _,
+            thin_section_hatches: _,
+            cut_only_sections: _,
+            images: _,
+            sheet_images: _,
+            tables: _,
+            symbols: _,
+            gdt_standard: _,
+            revisions: _,
+            sketches: _,
+            fills: _,
+            patterns: _,
+            newer_file: _,
+            show_units: _,
+            load_warnings: _,
+        } = &*self;
         for view in &mut self.views {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
