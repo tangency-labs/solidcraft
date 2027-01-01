@@ -1944,7 +1944,11 @@ fn build_to(
     if !source.appearances.features.is_empty() {
         for (old, new) in bodies.iter().filter(|(old, _)| frozen.contains(old)) {
             let Some(body) = state.body(old) else { continue };
-            for (face, point, look) in source.feature_looks_on_faces(body, |id| !features.contains_key(&id)) {
+            // A feature that is copied as well gives its look only to what it makes in the copy: the
+            // faces it made before the body was taken as it is are the body's own there.
+            let cut = frozen_info_by_body.get(old).map(|info| info.source_cut_idx);
+            let taken = |id| !features.contains_key(&id) || source.feature_index(id).zip(cut).is_none_or(|(at, cut)| at <= cut);
+            for (face, point, look) in source.feature_looks_on_faces(body, taken) {
                 from_features.entry(old).or_default().insert(face);
                 scratch.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
                     body: new.clone(),

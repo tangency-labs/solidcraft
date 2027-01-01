@@ -1833,7 +1833,8 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|(body, pt, name)| {
             look.as_ref().is_some_and(|l| {
-                let entry = s.doc.appearances.faces.iter().any(|f| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name);
+                let own = |f: &FaceLook| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name && !f.name_only;
+                let entry = s.doc.appearances.faces.iter().any(own);
                 entry
                     && st.body(body).is_some_and(|mb| {
                         solidcraft_doc::appearance::face_index_at(mb, *pt)
@@ -1872,8 +1873,9 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         if shown {
             continue;
         }
-        // One entry per face: a new one replaces any at the same spot.
-        let clears = clearing.get(k).copied().unwrap_or_default();
+        // One entry per face: a new one replaces any at the same spot, but not a look carried there,
+        // which shows again when the new one is cleared.
+        let clears = clearing.get(k).copied().unwrap_or(appearance_features::Clears::ByHand);
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9 && clears.takes(f)));
         if let Some(l) = &look {
             if a.faces.len() >= 100_000 {

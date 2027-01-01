@@ -90,9 +90,17 @@ pub struct LibraryTargets {
     /// Components, by name.
     #[serde(default)]
     pub components: Vec<String>,
-    /// Features that create or change a body, by id.
+    /// Features that create or change a body, by id or name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub features: Vec<u64>,
+    pub features: Vec<LibraryFeature>,
+}
+
+/// A feature of the timeline: its id, or its name.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, expecting = "each of `features` must be a feature id or name")]
+pub enum LibraryFeature {
+    Id(u64),
+    Name(String),
 }
 
 /// A face, by its body and a point on it.

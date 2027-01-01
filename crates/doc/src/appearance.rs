@@ -692,8 +692,14 @@ impl Document {
         if looks.is_empty() {
             return Vec::new();
         }
-        let mut faces = crate::feature_faces::feature_faces(b, |id| looks.get(&id).map(|look| (look, of(id)))).faces;
-        faces.retain(|(_, (_, taken))| *taken);
+        let mut faces = self.feature_look_faces(b).faces;
+        // A face two features made and only one of them keeps would lose the look they share.
+        let left: std::collections::HashSet<usize> = crate::feature_faces::feature_faces(b, |id| looks.contains_key(&id).then(|| of(id)))
+            .faces
+            .into_iter()
+            .filter_map(|(face, taken)| (!taken).then_some(face))
+            .collect();
+        faces.retain(|(face, _)| !left.contains(face));
         if faces.is_empty() {
             return Vec::new();
         }
@@ -702,7 +708,7 @@ impl Document {
         faces
             .into_iter()
             .filter(|(face, _)| !by_hand.contains(face))
-            .filter_map(|(face, (look, _))| Some((face, spots.get(face).copied().flatten()?.point, look.clone())))
+            .filter_map(|(face, look)| Some((face, spots.get(face).copied().flatten()?.point, look.clone())))
             .collect()
     }
 
@@ -1557,6 +1563,10 @@ mod tests {
         };
         assert_eq!(told(&doc, 2), [vec![1, 2], vec![], vec![0, 6]]);
         assert_eq!(told(&doc, 4), [vec![4], vec![], vec![]]);
+        // A face left out is told of for each feature that may have made it, asked for together too.
+        let both = doc.faces_made_by(&state, &[1, 2]);
+        assert_eq!([on(&both[&1].unsure), on(&both[&2].unsure)], [vec![0, 6], vec![0, 6]]);
+        assert_eq!([on(&both[&1].faces), on(&both[&2].faces)], [vec![5, 7], vec![1, 2]]);
         doc.appearances.faces = vec![FaceLook {
             body: "B".into(),
             point: crate::naming::face_spots(&body)[1].unwrap().point,
@@ -1571,6 +1581,47 @@ mod tests {
         assert_eq!([1, 3, 6].map(|face| crate::feature_faces::feature_of_face(&body, face)), [Some(2), Some(3), None]);
         doc.identification.features = BTreeMap::from([(2, [1, 2, 3])]);
         assert_eq!(doc.identification_faces(&body).into_iter().map(|(face, _)| face).collect::<Vec<_>>(), [1, 2, 4], "the same faces");
+    }
+
+    /// A face two features made shows a look when both have the same one. What is told of the
+    /// features, and what is told of them before they are given a look, is what is drawn (#45714).
+    #[test]
+    fn a_face_two_features_made_is_told_of_as_it_is_drawn() {
+        let (mut doc, mut body) = machined();
+        let mut names = crate::history_names::Names::given(crate::naming::names(&body).faces.clone());
+        names.info[6].aliases.push("F1:base".into());
+        body.names = crate::naming::NameCell::saved(std::sync::Arc::new(names), Some(1));
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let (blue, green) = (Look::custom([0, 0, 200], 1.), Look::custom([0, 200, 0], 1.));
+        let has = |made: &BTreeMap<u64, crate::feature_faces::MadeFaces>, id: u64| {
+            let made = &made[&id];
+            let six = |faces: &[(String, usize)]| faces.iter().any(|(_, face)| *face == 6);
+            (six(&made.faces), six(&made.unsure))
+        };
+        let (shown, left_out) = ((true, false), (false, true));
+        // (looks of the two features, is the face drawn in one, told of each, before one look is
+        // given to the first alone and to both)
+        for (first, second, drawn, told, alone, together) in [
+            (None, None, false, left_out, left_out, shown),
+            (Some(&blue), None, false, left_out, left_out, shown),
+            (Some(&blue), Some(&green), false, left_out, left_out, shown),
+            (Some(&blue), Some(&blue), true, shown, shown, shown),
+        ] {
+            doc.appearances.features = [(1, first), (2, second)].into_iter().filter_map(|(id, look)| Some((id, look?.clone()))).collect();
+            assert_eq!(doc.feature_face_colors(&body).iter().any(|(face, _)| *face == 6), drawn, "{first:?} {second:?}");
+            let made = doc.faces_made_by(&state, &[1, 2]);
+            assert_eq!([has(&made, 1), has(&made, 2)], [told; 2], "{first:?} {second:?}");
+            assert_eq!(has(&doc.faces_made_by(&state, &[1]), 1), told);
+            assert_eq!(has(&doc.faces_taking_one_look(&state, &[1]), 1), alone);
+            let made = doc.faces_taking_one_look(&state, &[1, 2]);
+            assert_eq!([has(&made, 1), has(&made, 2)], [together; 2]);
+        }
+        // The look both have stays on the face when only one of them does.
+        for kept in [1, 2] {
+            assert!(doc.feature_looks_on_faces(&body, |id| id != kept).iter().any(|(face, _, _)| *face == 6));
+        }
+        assert!(doc.feature_looks_on_faces(&body, |_| false).is_empty());
     }
 
     /// A look on a face given by hand is one by hand on the copies of the face and on its pieces.

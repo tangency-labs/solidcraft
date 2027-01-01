@@ -996,10 +996,12 @@ fn copied_face_looks(doc: &Document, body: &solidcraft_doc::ModelBody) -> Vec<so
         return Vec::new();
     }
     let spots = solidcraft_doc::naming::face_spots(body);
+    // A look's point is where its face was made, which a body moved to another component is not.
+    let made_at = solidcraft_doc::mat_inverse(&body.source_transform).unwrap_or(solidcraft_doc::IDENTITY);
     let look = |(face, look): (usize, _)| {
         Some(solidcraft_doc::appearance::FaceLook {
             body: body.name.clone(),
-            point: spots.get(face).copied().flatten()?.point,
+            point: solidcraft_doc::apply_point(&made_at, spots.get(face).copied().flatten()?.point),
             look,
             name: None,
             strict_name: false,

@@ -112,6 +112,30 @@ fn library_commands_reply_with_their_schemas() {
     let r = run(&mut s, "library.apply", json!({"path": file.0, "entry": look, "revision": look_revision, "targets": targets}));
     matches(&applied, &r);
     assert_eq!(s.doc.appearances.features.len(), 1, "a feature takes the entry's look: {r}");
+    // By name too, as `appearance.assign` takes it; one that is not there or no feature changes nothing.
+    let name = s.doc.features[0].name.clone();
+    s.doc_mut().appearances.features.clear();
+    let apply = |s: &mut Session, features: Value| {
+        s.execute("library.apply", &json!({"path": file.0, "entry": look, "revision": look_revision, "targets": {"features": features}}))
+    };
+    let first = s.doc.features[0].id;
+    let r = apply(&mut s, json!([name, first])).unwrap();
+    matches(&applied, &r);
+    assert_eq!(r["result"]["features"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(s.doc.appearances.features.len(), 1);
+    for (wrong, why) in [
+        (json!(["Nothing"]), "Nothing"),
+        (json!([99]), "99"),
+        (json!([true]), "feature id or name"),
+        (json!([-1]), "feature id or name"),
+        (json!([1.5]), "feature id or name"),
+        (Value::Array(vec![json!(name); 1025]), "1024"),
+    ] {
+        let before = s.doc.clone();
+        let e = apply(&mut s, wrong).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+    }
     let (material, material_revision) = entry("material");
     let r = run(
         &mut s,

@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.apply", "Apply Local Library Entry", crate::checked!("library.apply", apply)).icon("import").enabled(super::not_in_sketch)
         .contract(&APPLY_CONTRACT)
         .output(output_schema_for::<LibraryApplied>)
-        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?, features?: [id]}; name?: physical material name on import. Copies values in one undo step; material conflicts are explicit"),
+        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?, features?: [ids or names]}; name?: physical material name on import. Copies values in one undo step; material conflicts are explicit"),
     CommandSpec::new("library.places.list", "List Library Places", crate::checked!("library.places.list", places_list)).icon("list").noundo().doc_only()
         .contract(&PLACES_LIST_CONTRACT)
         .output(output_schema_for::<LibraryPlacesListed>)

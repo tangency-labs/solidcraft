@@ -83,9 +83,8 @@ pub(super) fn note_unseen(s: &Session, features: &[FeatureFacesReply], notes: &m
 
 /// Which of the looks saved for a picked face a clear takes away: only the one that shows, so the
 /// next one comes out.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) enum Clears {
-    #[default]
     All,
     ByHand,
     Nothing,
