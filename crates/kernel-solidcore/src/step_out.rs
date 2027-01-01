@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, SetCurve, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, LengthUnit, SetCurve, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -34,6 +34,7 @@ fn product_header(h: &StepHeader) -> product::Header {
         preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
         edition: h.edition,
+        length_unit: h.length_unit,
     }
 }
 
@@ -203,6 +204,75 @@ mod tests {
         }
     }
 
+    /// #34015: a file in any unit reads back as the same body. The block is the issue's: 60 × 40 × 25
+    /// less a hole of radius 5 through it, 60000 − 625π mm³. The others have every kind of face
+    /// written: a ball, a cone, a ring, a slanted cut (an ellipse) and a hole across a cylinder (a
+    /// spline edge), with volumes by hand where there is a formula.
+    #[test]
+    fn every_length_unit_reads_back_as_the_same_body() {
+        use std::f64::consts::PI;
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let block = cut(&block, &crate::cylinder(Vec3::new(30.0, 20.0, -5.0), Vec3::Z, 5.0, 35.0).unwrap());
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let drilled = cut(&rod, &crate::cylinder(Vec3::new(-20.0, 0.0, 20.0), Vec3::X, 4.0, 40.0).unwrap());
+        // Radius 10 at the foot and 4 at the top, 15 up.
+        let cone = crate::build::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [10.0, 0.0], [4.0, 15.0], [0.0, 15.0]]).remove(0);
+        // Cut through the axis at 20, so what one side is short of the other has over.
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: *Vec3::new(1.0, 0.0, 0.5).unit().unwrap(), y: Vec3::Y };
+        let slanted = crate::half_space_part(&rod, &slant, false).unwrap().unwrap();
+        let bodies = [
+            ("block", block, Some(60_000.0 - 625.0 * PI)),
+            ("ball", crate::sphere(Vec3::new(3.0, 4.0, 5.0), 12.5).unwrap(), Some(4.0 / 3.0 * PI * 12.5_f64.det_powi(3))),
+            ("cone", cone, Some(PI * 15.0 / 3.0 * (100.0 + 40.0 + 16.0))),
+            ("slanted rod", slanted, Some(2000.0 * PI)),
+            ("ring", crate::torus(Vec3::ZERO, 20.0, 5.0).unwrap(), Some(2.0 * PI * PI * 20.0 * 25.0)),
+            ("drilled rod", drilled, None),
+        ];
+        for (name, body, volume) in &bodies {
+            let was = crate::measure(body).unwrap();
+            for unit in LengthUnit::ALL {
+                let header = StepHeader { length_unit: unit, ..Default::default() };
+                let text = step_export_bodies(&[ExportBody { name: "Part".into(), body, color: None }], &header).unwrap();
+                let read = crate::step_import(&text).unwrap();
+                assert!(read.warnings.is_empty(), "{name} {unit:?}: {:?}", read.warnings);
+                assert_eq!(read.bodies.len(), 1, "{name} {unit:?}");
+                assert!(read.bodies[0].closed && read.bodies[0].refused.is_none(), "{name} {unit:?}");
+                let m = crate::measure(&read.bodies[0].body).unwrap();
+                let want = volume.unwrap_or(was.volume);
+                assert!((m.volume - want).abs() < 1e-7 * want, "{name} {unit:?}: volume {} for {want}", m.volume);
+                assert!((m.area - was.area).abs() < 1e-7 * was.area, "{name} {unit:?}: area {} for {}", m.area, was.area);
+                assert_eq!(m.faces, was.faces, "{name} {unit:?}");
+            }
+        }
+    }
+
+    /// #34015: where a part is placed is a length too. A cube 100 mm along x and turned a quarter
+    /// turn about z, written in feet, is read where it was.
+    #[test]
+    fn a_placement_is_written_in_the_files_unit() {
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 5.0, -7.0, 1.0]];
+        let part =
+            |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+        let products = [
+            part("Root", vec![], vec![(1, turned, "Cube:1".into())]),
+            part("Cube", vec![ExportBody { name: "Cube".into(), body: &cube, color: None }], vec![]),
+        ];
+        let placed = |unit| {
+            let text = step_export_products(&products, 0, &StepHeader { length_unit: unit, ..Default::default() }).unwrap();
+            let read = crate::step_import(&text).unwrap();
+            assert_eq!((read.bodies.len(), read.warnings.len()), (1, 0), "{unit:?}: {:?}", read.warnings);
+            let b = read.bodies[0].body.exact_bounds().unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        for unit in LengthUnit::ALL {
+            let got = placed(unit);
+            let want = [80.0, 5.0, -7.0, 100.0, 15.0, 23.0];
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{unit:?}: {got:?}");
+        }
+    }
+
     /// A body's paint layer is written as the layer it is assigned to, and read back as it.
     #[test]
     fn a_paint_layer_is_written_and_read_back() {
@@ -247,7 +317,7 @@ mod tests {
 
     /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
     /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
-    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it is bounded by
     /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
     #[test]
     fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
@@ -268,7 +338,7 @@ mod tests {
             ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
             ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
             ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
-            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
+            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 1),
         ];
         for (case, body, (volume, area), faces, poles) in cases {
             let text = crate::step_export(&[&body], "test").unwrap();
@@ -283,19 +353,28 @@ mod tests {
         }
     }
 
-    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
-    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
-    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
-    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    /// #36258: a sphere face whose seam is a boundary of its own beside others, or a dome's, is
+    /// written to the byte as it was before whole spheres got a pole for theirs, which is how every
+    /// edge is written when it is asked for: a ball drilled clear of its seam, one whose hole's rim
+    /// runs through a pole or so close by it that a reader can miss it going round (18 of 900 such
+    /// balls came back open), and a ball on the end of a rod, its rim beside the seam. What does
+    /// change shows the comparison can tell: a whole ball, and a ball drilled across its seam. The
+    /// seam runs from the poles to one rim there, and Open CASCADE can lose its way on it (#38628):
+    /// the pole and each rim are its boundaries now, and the seam's edges are gone.
     #[test]
     fn spheres_with_a_hole_are_written_as_they_were() {
         let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
-        let rod = |along: Vec3, from: f64| crate::cylinder(along * from, along, 3.0, 40.0).unwrap();
+        let rod = |at: Vec3, along: Vec3, from: f64| crate::cylinder(at + along * from, along, 3.0, 40.0).unwrap();
         let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
+        // Its axis 0.03 mm less than its radius from the pole, at a slant so it misses the other.
+        let tilted = Vec3::new(0.5, 0.0, 1.0).normalized().unwrap();
+        let past = Vec3::Z * 10.5 + tilted.cross(Vec3::Y) * -2.97;
         let cases = [
-            ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
-            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
-            ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
+            ("hole clear of the seam", with(&rod(Vec3::ZERO, Vec3::Y, -20.0), crate::BoolOp::Cut), true),
+            ("hole through the poles", with(&rod(Vec3::Y * 3.0, Vec3::Z, -20.0), crate::BoolOp::Cut), true),
+            ("hole just past a pole", with(&rod(past, tilted, -30.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::ZERO, Vec3::X, -20.0), crate::BoolOp::Cut), false),
+            ("ball on a rod", with(&rod(Vec3::ZERO, Vec3::Y, 0.0), crate::BoolOp::Union), true),
             ("whole ball", ball.clone(), false),
         ];
         for (case, body, same) in cases {
@@ -304,6 +383,14 @@ mod tests {
             let (now, before) = (written(false), written(true));
             assert_eq!(now == before, same, "{case}: {now}");
             assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
+            if case == "hole across the seam" {
+                let count = |text: &str, name: &str| text.matches(name).count();
+                // One boundary more, the pole; the seam's two pieces, run twice each, are gone.
+                assert_eq!(count(&now, "VERTEX_LOOP("), 1, "{case}");
+                assert_eq!(count(&now, "BOUND("), count(&before, "BOUND(") + 1, "{case}");
+                assert_eq!(count(&now, "EDGE_CURVE(") + 2, count(&before, "EDGE_CURVE("), "{case}");
+                assert_eq!(count(&now, "=ORIENTED_EDGE(") + 4, count(&before, "=ORIENTED_EDGE("), "{case}");
+            }
         }
     }
 

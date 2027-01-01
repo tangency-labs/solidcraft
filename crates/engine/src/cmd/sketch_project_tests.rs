@@ -10650,6 +10650,58 @@ fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as
     }
 }
 
+/// #29732: `round-wall-seen-along-its-axis-0.76.0.sc` holds a pin 12 mm high whose round side is
+/// projected into a sketch on XY, and `Disc`, 3 mm thick, made from that. 0.76.0 marked the link lost,
+/// so the disc kept its 4 mm radius when the pin's went from 4 to 10 mm, with no error. It opens as
+/// saved and says that `Disc` came out differently, and Undo shows it as wide as the pin; so it does
+/// where only the sketch's result number tells that an older build saved it.
+#[test]
+fn a_disc_left_behind_by_a_round_wall_in_0_76_0_is_said_and_undo_shows_it_as_wide_as_the_pin() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-wall-seen-along-its-axis-0.76.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged_but(&path, dir.path(), Some("sketch"))] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let pin = std::f64::consts::PI * 10.0 * 10.0 * 12.0;
+        let (saved, drawn) = (pin + std::f64::consts::PI * 4.0 * 4.0 * 3.0, pin + std::f64::consts::PI * 10.0 * 10.0 * 3.0);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Disc") && said.contains("came out differently"), "{}: {said:?}", file.display());
+        assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {} for {saved}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
+        let lost: Vec<bool> = s.model.state().sketches.iter().flat_map(|k| k.sketch.links.iter().map(|l| l.lost)).collect();
+        assert_eq!(lost, [false], "{}: the link is current", file.display());
+    }
+}
+
+/// #43421: `rounded-corner-seen-along-its-axis-0.76.0.sc` holds a 20 x 20 x 10 block, one upright
+/// edge rounded with 3 mm, the round's wall projected into a sketch on XY, and `Disc`, 3 mm thick,
+/// made from that. 0.76.0 read the quarter arc as a whole circle. It opens with the disc as saved and
+/// says so; Undo shows the arc, which encloses nothing, and the extrude says that.
+#[test]
+fn a_disc_0_76_0_made_from_a_rounded_corner_is_kept_and_undo_shows_the_arc() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounded-corner-seen-along-its-axis-0.76.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged_but(&path, dir.path(), Some("sketch"))] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let quarter = std::f64::consts::FRAC_PI_4 * 9.0;
+        let (block, disc) = ((400.0 - 9.0 + quarter) * 10.0, 4.0 * quarter * 3.0);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Disc"), "{}: {said:?}", file.display());
+        assert!((volume(&mut s) - block - disc).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - block).abs() < 1e-3, "{} for {block}", volume(&mut s));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert_eq!(errors.len(), 1, "{}: {errors:?}", file.display());
+        let state = s.model.state();
+        let rim = &state.sketches[0].sketch;
+        assert!(!rim.links[0].lost && rim.link_curves(&rim.links[0].id).len() == 1, "{}: one arc", file.display());
+    }
+}
+
 /// #41738: projecting a closed control-point spline onto another sketch plane preserves its closed
 /// mode so the target sketch has a closed profile that extrudes to the same volume.
 #[test]

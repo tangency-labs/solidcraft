@@ -162,7 +162,7 @@ impl ScreenSession {
         let mut linker = Linker::new(&engine);
         bindings::ScreenPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).map_err(|e| trap(e.to_string()))?;
         store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
-        // Anything the component imports beyond log and source is not linked, so it can't start.
+        // Undeclared imports remain unlinked.
         let guest = bindings::ScreenPlugin::instantiate(&mut store, &compiled, &linker).map_err(|e| HostError::PermissionDenied {
             permission: format!("a screen component imports only craft:plugin log and source: {}", e.root_cause()),
         })?;

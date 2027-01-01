@@ -14,7 +14,7 @@ use solidcraft_engine::kernel::MAX_LOFT_RAILS;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::selection::{CURVES, FACES, SelInput};
+use crate::selection::{CURVES, EDGES, FACES, SelInput};
 
 /// The orientation choices, in combo order: perpendicular, parallel, a direction, faces.
 const ORIENTATIONS: [&str; 4] = ["Turn with Path", "Keep as Drawn", "Follow Direction", "Square to Faces"];
@@ -159,10 +159,10 @@ pub const LOFT_RAIL_TIP: &str = "ui.loft_rail_tip";
 /// takes fewer kinds of section and end than a Loft.
 pub const SURFACE_LOFT_RAIL_TIP: &str = "ui.surface_loft_rail_tip";
 
-/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional. `tip` is
+/// The input that picks rail `k`'s curves or edges of a body (from 0), in order along the rail; optional. `tip` is
 /// what its row says on hover (a message id).
 fn rail_input(k: usize, tip: Option<&'static str>) -> SelInput {
-    let mut input = SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true);
+    let mut input = SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES | EDGES, true);
     input.tip = tip;
     input
 }
@@ -379,13 +379,34 @@ pub fn rails_as_centerline(p: &mut Value) -> Result<(), String> {
     }
 }
 
+/// A rail with edges of a body among its pieces: the edges as `{edge, body}`, the other curves
+/// each with its sketch, in the order picked.
+fn rail_with_edges(app: &SolveApp, sels: &[Sel]) -> Result<Value, String> {
+    let mut pieces = Vec::with_capacity(sels.len());
+    for sel in sels {
+        match sel {
+            Sel::Edge { body, point, .. } => pieces.push(json!({"edge": crate::selection::point_value(*point), "body": body})),
+            Sel::SketchCurve { id, .. } => {
+                let sketch = crate::dialogs::picks_sketch(app, std::slice::from_ref(sel), None).ok_or("each rail's curves must be in one sketch")?;
+                pieces.push(json!({"sketch": sketch, "curve": id}));
+            }
+            _ => {}
+        }
+    }
+    Ok(json!({"curves": pieces}))
+}
+
 /// The picked rails (each in the sketch its curves are in) and the fit (`fit`, an index into
 /// [`RAIL_FITS`]), added to `p`; whether any rail was picked. A rail picked in several sketches
 /// (#15267) is in its first curve's sketch, and each curve of another sketch is given with that
-/// sketch.
+/// sketch. An edge of a body is given as the edge, which the command includes in a sketch.
 pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) -> Result<bool, String> {
     let mut given = Vec::new();
     for sels in rails.iter().copied() {
+        if sels.iter().any(|x| matches!(x, Sel::Edge { .. })) {
+            given.push(rail_with_edges(app, sels)?);
+            continue;
+        }
         let curves: Vec<String> = sels.curve_ids();
         if curves.is_empty() {
             continue;

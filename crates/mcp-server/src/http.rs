@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::server::{PARSE_ERROR, Server, Tools, error as rpc_error};
+use crate::server::{MAX_BATCH, PARSE_ERROR, Server, Tools, cancelled_from_params, error as rpc_error};
 
 /// Canonical MCP Streamable HTTP endpoint path.
 pub const MCP_PATH: &str = "/mcp";
@@ -456,6 +456,7 @@ struct HttpShared {
     design_idle: Option<Duration>,
     open_connections: AtomicUsize,
     active_streams: ActiveStreams,
+    flights: Mutex<Vec<Flight>>,
     #[cfg(test)]
     refuse_threads: Arc<AtomicBool>,
     #[cfg(test)]
@@ -464,9 +465,60 @@ struct HttpShared {
     accept_error_delay: Duration,
 }
 
+/// A request admitted and not yet answered. The dispatch thread is busy with a call until it
+/// ends, so `notifications/cancelled` reaches it here, on the connection that brought it.
+struct Flight {
+    session_id: Option<String>,
+    /// The ids of the message's requests (several in a batch).
+    ids: Vec<Value>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Takes a request off the list when its connection is done with it.
+struct FlightGuard<'a> {
+    shared: &'a HttpShared,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.flights().retain(|f| !Arc::ptr_eq(&f.cancel, &self.cancel));
+    }
+}
+
 impl HttpShared {
     fn sessions(&self) -> MutexGuard<'_, SessionStore> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn flights(&self) -> MutexGuard<'_, Vec<Flight>> {
+        self.flights.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Set the flags of the session's requests that `message` cancels, then list its own requests.
+    fn admit(&self, session_id: Option<&str>, message: &Value) -> FlightGuard<'_> {
+        // A batch too large is refused as a whole, so nothing in it cancels anything.
+        let messages = message.as_array().map_or_else(|| std::slice::from_ref(message), |b| if b.len() > MAX_BATCH { &[] } else { b.as_slice() });
+        let mut ids = Vec::new();
+        let mut flights = self.flights();
+        for m in messages {
+            if let Some(id) = m.get("id") {
+                if m.get("method").is_some() {
+                    ids.push(id.clone());
+                }
+            } else if m.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(cancelled) = m.get("params").and_then(cancelled_from_params)
+            {
+                for f in flights.iter().filter(|f| f.session_id.as_deref() == session_id && f.ids.contains(&cancelled.request_id)) {
+                    f.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if !ids.is_empty() {
+            flights.push(Flight { session_id: session_id.map(str::to_owned), ids, cancel: Arc::clone(&cancel) });
+        }
+        FlightGuard { shared: self, cancel }
     }
 
     fn accepts_session(&self, id: &str) -> bool {
@@ -483,6 +535,7 @@ impl HttpShared {
 struct DispatchJob {
     session_id: Option<String>,
     value: Value,
+    cancel: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<DispatchReply>,
 }
 
@@ -505,6 +558,14 @@ fn initialized(shared: &HttpShared, reply: Option<Value>) -> DispatchReply {
 }
 
 impl<T: Tools> Server<T> {
+    /// Handle a message while its tools can watch `cancel`.
+    fn handle_cancellable(&mut self, message: Value, cancel: Arc<AtomicBool>) -> Option<Value> {
+        self.tools().set_cancel_flag(Some(cancel));
+        let reply = self.handle_value(message);
+        self.tools().set_cancel_flag(None);
+        reply
+    }
+
     /// Bind a loopback-only TCP listener on `addr` and serve MCP Streamable HTTP until
     /// `config.shutdown` is triggered.
     pub fn serve_http(&mut self, addr: SocketAddr, config: HttpConfig) -> io::Result<()> {
@@ -525,7 +586,7 @@ impl<T: Tools> Server<T> {
                 if let Some(id) = &job.session_id {
                     self.tools().set_session(id);
                 }
-                let value = self.handle_value(job.value);
+                let value = self.handle_cancellable(job.value, job.cancel);
                 let reply = match job.session_id {
                     None => {
                         let reply = initialized(shared, value);
@@ -577,7 +638,7 @@ impl<T: Tools> Server<T> {
                     Some(id) => match servers.get_mut(&id) {
                         None => DispatchReply::Missing,
                         Some(server) => {
-                            let value = server.handle_value(job.value);
+                            let value = server.handle_cancellable(job.value, job.cancel);
                             // Time spent on a long tool call is not idle time.
                             shared.sessions().finish(&id);
                             DispatchReply::Message(value, Some(id))
@@ -626,6 +687,7 @@ fn serve_listener(
         design_idle,
         open_connections: AtomicUsize::new(0),
         active_streams: ActiveStreams::default(),
+        flights: Mutex::default(),
         #[cfg(test)]
         refuse_threads: config.refuse_threads,
         #[cfg(test)]
@@ -1441,7 +1503,9 @@ fn handle_post(
         return write_json_response(writer, 404, "Not Found", None, &json!({"error": "session not found"}), keep_alive).is_ok();
     }
     let (reply_tx, reply_rx) = mpsc::channel();
-    if let Err(failed) = work_tx.send(DispatchJob { session_id: req_session_id, value: parsed, reply_tx }) {
+    let flight = shared.admit(req_session_id.as_deref(), &parsed);
+    let cancel = Arc::clone(&flight.cancel);
+    if let Err(failed) = work_tx.send(DispatchJob { session_id: req_session_id, value: parsed, cancel, reply_tx }) {
         if shared.design_idle.is_some()
             && let Some(id) = failed.0.session_id
         {
@@ -1890,6 +1954,69 @@ mod tests {
     /// Tools that clients share are told of a session when it opens, before its client has the id,
     /// and which sessions are still there: one that has ended is dropped, one that is only quiet
     /// is not (#31720).
+    #[test]
+    fn a_cancel_reaches_the_call_in_progress_from_its_own_session_only() {
+        /// `wait` returns when its flag is set, or after a while says it never was.
+        struct Waiting(Option<Arc<AtomicBool>>, mpsc::Sender<()>);
+        impl Tools for Waiting {
+            fn instructions(&self) -> String {
+                String::new()
+            }
+            fn list(&mut self) -> Vec<Value> {
+                vec![tool("wait", "Wait", "Wait for a cancel.", object(json!({}), &[]), Effect::ReadOnly)]
+            }
+            fn call(&mut self, _: &str, _: &Value) -> Value {
+                let _ = self.1.send(());
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(3) {
+                    if self.0.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                        return text_result("cancelled", false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                text_result("ran to the end", false)
+            }
+            fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+                self.0 = flag;
+            }
+        }
+        let token = "cancel-token-0123456789abcdef";
+        let config = HttpConfig::new(token);
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let (tx, running) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let info = Info { name: "waiting", title: "Waiting", version: "1.0.0", max_line: 1 << 16 };
+            Server::new(info, Waiting(None, tx)).serve_http_listener(listener, config)
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let open = || post_json(addr, Some(token), None, &init).header("mcp-session-id").unwrap().to_string();
+        let (mine, other) = (open(), open());
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "wait", "arguments": {}}});
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}});
+        // Another client's request 7 is not this one: its cancel changes nothing.
+        // Nor does a batch that is refused for its size.
+        let mut oversized = vec![Value::Null; 1001];
+        oversized[0] = cancel.clone();
+        let oversized = Value::Array(oversized);
+        for (sender, sent, status, expected) in
+            [(&other, &cancel, 202, "ran to the end"), (&mine, &oversized, 200, "ran to the end"), (&mine, &cancel, 202, "cancelled")]
+        {
+            let reply = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| post_json(addr, Some(token), Some(&mine), &call).json());
+                running.recv_timeout(Duration::from_secs(5)).unwrap();
+                let notified = scope.spawn(|| post_json(addr, Some(token), Some(sender), sent).status);
+                let reply = waiting.join().unwrap();
+                assert_eq!(notified.join().unwrap(), status);
+                reply
+            });
+            assert_eq!(reply["result"]["content"][0]["text"], expected);
+        }
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
     #[test]
     fn shared_tools_know_the_open_sessions() {
         #[derive(Clone, Default)]

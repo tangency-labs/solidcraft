@@ -156,7 +156,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new().name("quick measure".into()).spawn(measure).ok()?;
+        solidcraft_engine::kernel::kernel_thread("quick measure").spawn(measure).ok()?;
     }
     #[cfg(target_arch = "wasm32")]
     measure();

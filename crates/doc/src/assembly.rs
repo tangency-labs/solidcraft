@@ -722,6 +722,7 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         | PlaneRef::TwoEdges { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
+        | PlaneRef::BestFit { .. }
         | PlaneRef::AlongPath { .. }
         | PlaneRef::Perpendicular { .. }
         | PlaneRef::SquareToLine { .. } => {
@@ -1110,11 +1111,22 @@ impl FeatureKind {
                     Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
-                if let Some(d) = moved(body) {
+            FeatureKind::SurfaceMatch { body, faces, target, edges, mirror, .. } => {
+                let sheet = moved(body);
+                if let Some(d) = &sheet {
                     for p in faces.iter_mut() {
-                        p.0 = apply_point(&d, p.0);
+                        p.0 = apply_point(d, p.0);
                     }
+                }
+                match mirror.as_mut().and_then(|side| side.plane.as_mut()) {
+                    // A mirror plane given by its place lies on the sheet with the faces.
+                    Some(p @ (PlaneRef::Custom { .. } | PlaneRef::Placed { .. })) => {
+                        if let Some(d) = &sheet {
+                            map_plane_ref(d, p);
+                        }
+                    }
+                    Some(p) => map_plane_ref(m, p),
+                    None => {}
                 }
                 if let Some(d) = moved(target) {
                     for e in edges.iter_mut() {
@@ -1566,16 +1578,19 @@ impl Document {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
         }
+        // Asked first: every solve comes here, and most designs have no such copy.
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
         let marker = self.marker.unwrap_or(self.features.len());
         let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
         let mut first_of = std::collections::HashMap::new();
         for o in &self.occurrences {
+            #[cfg(test)]
+            VISITED.with(|v| v.set(v.get() + 1));
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
-        }
-        let owners = self.pattern_copy_owners();
-        if owners.is_empty() {
-            return std::collections::BTreeMap::new();
         }
         // The patterns that lost a seed, and the ones that copy them.
         let mut stopped = std::collections::HashSet::new();
@@ -2629,7 +2644,7 @@ impl Document {
     pub fn replay_occurrence_transforms(
         &self,
     ) -> Result<(std::collections::BTreeMap<u64, Mat>, std::collections::BTreeMap<u64, crate::CapturedJoint>)> {
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let mut working = self.clone();
         for o in &mut working.occurrences {
             if let Some(base) = o.base_transform {
