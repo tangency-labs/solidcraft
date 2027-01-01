@@ -622,8 +622,13 @@ mated as above and the cavity is the unchamfered body's
 Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, so a
 strip is taken out only where all it runs on into have closed too (`closes_on_both_ways`). Only a
 shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in. A
-shell refused with strips taken out, or that then fails the validity check, is made again with them
-left in, as it was made before.
+shell refused with strips taken out, or that then fails the validity check or whose wall is thinner
+than asked somewhere, is made again with them left in, as it was made before. The wall is measured
+at places a sixteenth of it apart along the hollow's edges (`wall_kept_closely`). That matters where a
+neighbour of the strip is the wall of a hole: it grows in the inset while every other face moves in,
+and can swallow the inset of the strip's other neighbour too. The two then share no edge, and the
+hollow ran on into the wall round the hole, in one plate by 0.05 mm between two quarters of an edge
+(solidcraft#46038).
 
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two

@@ -1101,6 +1101,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::dialogs_move::type_row(app, d, host);
         crate::dialogs_move::coordinates::options(app, d, host);
         crate::dialogs_move::direction_row(app, d, host);
+        crate::dialogs_move::travel_row(app, d, host);
         let n = d.inputs.len();
         let start = if crate::dialogs_move::coordinates::pivot_input(d) { 1 } else { 2 };
         picks_range(host, d, &app.session, start..n, PickLayout::Inline);

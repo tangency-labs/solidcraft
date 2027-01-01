@@ -3025,6 +3025,11 @@ impl Model {
             if stale {
                 model.stamped_records = Some(doc.body_components.clone());
             }
+            // A failure the file kept stands only on the key of the components it reached, worked
+            // out here from the state it left, the one it failed on. Without it the failure would
+            // be evaluated again, and with it every kept feature after it (#37085).
+            let failures = doc.features.iter().zip(&model.results).filter(|(_, r)| !r.unkept && r.error.is_some());
+            model.component_keys = failures.map(|(f, r)| (f.id, component_digests.reachable_digest(doc, f, &r.state))).collect();
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state
             // in a thinned file written before `feature_bodies` was saved.
@@ -3279,6 +3284,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // A rebuild that takes the spline's cuts from the last few kept (`change_kept`) runs no
+        // operation, so a tag saved then leaves the cuts' family out.
+        FeatureKind::ShaftSpline { .. } => Some(Family::Boolean),
         // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
         // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
         // pattern's copies are moved, not made, so no operation of the kernel tags them.

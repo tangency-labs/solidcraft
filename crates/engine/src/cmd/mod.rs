@@ -61,6 +61,7 @@ mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_query;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
@@ -268,6 +269,7 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
+pub(crate) use features::take_plastic_rule;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features::{transform_face_motion, transform_face_picks};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -1228,6 +1230,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_query::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
