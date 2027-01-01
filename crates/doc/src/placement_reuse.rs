@@ -775,7 +775,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             path,
             path_body,
             path_edges: _,
-            orientation: _,
+            orientation,
             twist: _,
             scale: _,
             rails,
@@ -796,6 +796,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
+                && orientation.faces().is_none_or(|on| body_owned_by(doc, components, before, &on.body.0, f.component))
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
@@ -1398,9 +1399,11 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_names_unsettled: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        unsure_picks: _,
         threads_as_symbols,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
@@ -1456,6 +1459,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         print_faces,
         // Read only by Use Rebuilt Body: no feature's geometry depends on it.
         kept_faces: _,
+        // Read only as an edit brings such a body back: no feature's geometry depends on it.
+        kept_pieces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1503,6 +1508,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
+        kept_on_solidcore: _,
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
@@ -1630,6 +1636,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         profile_frame,
@@ -1681,6 +1688,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {

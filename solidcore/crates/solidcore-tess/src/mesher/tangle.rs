@@ -13,6 +13,10 @@ use solidcore::math::det;
 /// shared vertex or along a seam's two uses a period apart, is not a crossing).
 const STRADDLE: f64 = 1e-10;
 
+/// A sweep that meets no more pairs than this for each chord is made along u without counting
+/// what one along v would meet.
+const FEW_MET: usize = 32;
+
 /// One chord of a loop, or a copy of it whole periods along.
 struct Chord {
     /// The chord's place in the face: its loop and its first node.
@@ -169,73 +173,67 @@ pub(crate) fn events(s: &super::poles::Face, reach: f64, loops: &[seam::Loop]) -
     };
     // Sweep along u: only chords whose u ranges overlap can cross.
     chords.sort_by(|x, y| x.lo(0).total_cmp(&y.lo(0)));
+    // Or along v where that leaves fewer pairs: a boundary that runs to and fro along u has every
+    // chord over the same u.
+    let across = chords_by_v(&chords);
     let mut out: Vec<Event> = Vec::new();
-    for (i, x) in chords.iter().enumerate() {
-        for y in chords.iter().skip(i + 1) {
-            if y.lo(0) > x.hi(0) {
-                break;
+    each_near_pair(&chords, across.as_deref(), &mut |x, y| {
+        if adjacent(x.at, y.at) || meet(x, y) {
+            return;
+        }
+        if cross(x.a, x.b, y.a, y.b) {
+            let r = [x.b[0] - x.a[0], x.b[1] - x.a[1]];
+            let s = [y.b[0] - y.a[0], y.b[1] - y.a[1]];
+            let q = [y.a[0] - x.a[0], y.a[1] - x.a[1]];
+            let det = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+            let den = det(r, s);
+            // Parallel chords have no single crossing point; a fraction is kept only where it
+            // names a point strictly inside its chord.
+            let inside = |f: f64| f.is_finite() && f > 0.0 && f < 1.0;
+            let (fx, fy) = (det(q, s) / den, det(q, r) / den);
+            if inside(fx) {
+                out.push(Event {
+                    at: x.at,
+                    other: y.at,
+                    end: None,
+                    fraction: fx,
+                });
             }
-            if y.lo(1) > x.hi(1)
-                || x.lo(1) > y.hi(1)
-                || adjacent(x.at, y.at)
-                || meet(x, y)
-            {
+            if inside(fy) {
+                out.push(Event {
+                    at: y.at,
+                    other: x.at,
+                    end: None,
+                    fraction: fy,
+                });
+            }
+        }
+        // A node of one chord lying on the other (inside it, not at its ends) is no crossing,
+        // but no triangulation can keep both as constraints either: where two curves leave a
+        // vertex they touch at along one tangent (a circle touching another from inside), the
+        // inner one's node can fall on the outer one's chord (with the outer chord twice the
+        // inner, exactly so but for the next order). Split that chord at the node's projection.
+        // (Not where the two chords run along one line: a seam's two uses, a period apart,
+        // lie on each other as copies.)
+        for (a, b) in [(x, y), (y, x)] {
+            if along(a.a, a.b, b.a, b.b) {
                 continue;
             }
-            if cross(x.a, x.b, y.a, y.b) {
-                let r = [x.b[0] - x.a[0], x.b[1] - x.a[1]];
-                let s = [y.b[0] - y.a[0], y.b[1] - y.a[1]];
-                let q = [y.a[0] - x.a[0], y.a[1] - x.a[1]];
-                let det = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
-                let den = det(r, s);
-                // Parallel chords have no single crossing point; a fraction is kept only where it
-                // names a point strictly inside its chord.
-                let inside = |f: f64| f.is_finite() && f > 0.0 && f < 1.0;
-                let (fx, fy) = (det(q, s) / den, det(q, r) / den);
-                if inside(fx) {
+            for (end, q) in [b.a, b.b].into_iter().enumerate() {
+                if on(a.a, a.b, q) {
+                    let dx = a.b[0] - a.a[0];
+                    let dy = a.b[1] - a.a[1];
+                    let f = ((q[0] - a.a[0]) * dx + (q[1] - a.a[1]) * dy) / (dx * dx + dy * dy);
                     out.push(Event {
-                        at: x.at,
-                        other: y.at,
-                        end: None,
-                        fraction: fx,
+                        at: a.at,
+                        other: b.at,
+                        end: Some(end),
+                        fraction: f,
                     });
-                }
-                if inside(fy) {
-                    out.push(Event {
-                        at: y.at,
-                        other: x.at,
-                        end: None,
-                        fraction: fy,
-                    });
-                }
-            }
-            // A node of one chord lying on the other (inside it, not at its ends) is no crossing,
-            // but no triangulation can keep both as constraints either: where two curves leave a
-            // vertex they touch at along one tangent (a circle touching another from inside), the
-            // inner one's node can fall on the outer one's chord (with the outer chord twice the
-            // inner, exactly so but for the next order). Split that chord at the node's projection.
-            // (Not where the two chords run along one line: a seam's two uses, a period apart,
-            // lie on each other as copies.)
-            for (a, b) in [(x, y), (y, x)] {
-                if along(a.a, a.b, b.a, b.b) {
-                    continue;
-                }
-                for (end, q) in [b.a, b.b].into_iter().enumerate() {
-                    if on(a.a, a.b, q) {
-                        let dx = a.b[0] - a.a[0];
-                        let dy = a.b[1] - a.a[1];
-                        let f = ((q[0] - a.a[0]) * dx + (q[1] - a.a[1]) * dy) / (dx * dx + dy * dy);
-                        out.push(Event {
-                            at: a.at,
-                            other: b.at,
-                            end: Some(end),
-                            fraction: f,
-                        });
-                    }
                 }
             }
         }
-    }
+    });
     out.sort_by(|a, b| {
         (a.at, a.other, a.end)
             .cmp(&(b.at, b.other, b.end))
@@ -243,6 +241,55 @@ pub(crate) fn events(s: &super::poles::Face, reach: f64, loops: &[seam::Loop]) -
     });
     out.dedup_by(|a, b| a.at == b.at && a.other == b.other && a.end == b.end);
     out
+}
+
+/// Each pair of `chords` (sorted by where they start along u) whose ranges overlap along u and v,
+/// once, the one before the other along u first: by a sweep along u, or along v in the order
+/// `across` ([`chords_by_v`]). The pairs are the same either way.
+fn each_near_pair(chords: &[Chord], across: Option<&[usize]>, near: &mut dyn FnMut(&Chord, &Chord)) {
+    let at = |i: usize| across.map_or(Some(i), |order| order.get(i).copied());
+    let swept = usize::from(across.is_some());
+    for i in 0..chords.len() {
+        let Some((first, from)) = at(i).and_then(|f| Some((f, chords.get(f)?))) else {
+            continue;
+        };
+        for j in i + 1..chords.len() {
+            let Some((second, to)) = at(j).and_then(|s| Some((s, chords.get(s)?))) else {
+                continue;
+            };
+            if to.lo(swept) > from.hi(swept) {
+                break;
+            }
+            let (x, y) = if first < second { (from, to) } else { (to, from) };
+            if y.lo(0) > x.hi(0) || y.lo(1) > x.hi(1) || x.lo(1) > y.hi(1) {
+                continue;
+            }
+            near(x, y);
+        }
+    }
+}
+
+/// The order of `chords` (sorted by where they start along u) by where they start along v, where a
+/// sweep along v meets fewer pairs of them than one along u; `None` where it does not, or where
+/// the sweep along u meets few enough that counting is not worth it.
+fn chords_by_v(chords: &[Chord]) -> Option<Vec<usize>> {
+    let met = |starts: &[f64], ends: &mut dyn Iterator<Item = f64>| -> usize {
+        ends.enumerate().fold(0usize, |sum, (i, end)| {
+            let upto = starts.partition_point(|s| *s <= end);
+            sum.saturating_add(upto.saturating_sub(i + 1))
+        })
+    };
+    let starts: Vec<f64> = chords.iter().map(|c| c.lo(0)).collect();
+    let along_u = met(&starts, &mut chords.iter().map(|c| c.hi(0)));
+    if along_u <= chords.len().saturating_mul(FEW_MET) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..chords.len()).collect();
+    let start = |i: usize| chords.get(i).map_or(f64::INFINITY, |c| c.lo(1));
+    order.sort_by(|a, b| start(*a).total_cmp(&start(*b)));
+    let starts: Vec<f64> = order.iter().map(|i| start(*i)).collect();
+    let mut ends = order.iter().map(|i| chords.get(*i).map_or(f64::INFINITY, |c| c.hi(1)));
+    (met(&starts, &mut ends) < along_u).then_some(order)
 }
 
 /// Whether `q` lies on the segment `ab` within [`STRADDLE`] (of the segment's squared length,
@@ -303,5 +350,49 @@ mod tests {
         assert!(!cross([0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 1.0]));
         assert!(!cross([0.0, 0.0], [2.0, 0.0], [2.0, 0.0], [3.0, 1.0]));
         assert!(!cross([0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [3.0, 0.0]));
+    }
+
+    #[test]
+    fn the_near_pairs_are_the_same_along_u_and_along_v() {
+        // Chords here and there, and chords to and fro over the whole of u, each a little higher:
+        // these the sweep along v takes, with a thousandth of the pairs.
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            f64::from((seed >> 40) as u32) / f64::from(1u32 << 24)
+        };
+        let chord = |k: usize, a: [f64; 2], b: [f64; 2]| Chord {
+            at: (0, k),
+            a,
+            b,
+            ends: [None, None],
+        };
+        let mut strewn: Vec<Chord> = (0..300)
+            .map(|k| {
+                let a = [next(), next()];
+                chord(k, a, [a[0] + 0.2 * (next() - 0.5), a[1] + 0.2 * (next() - 0.5)])
+            })
+            .collect();
+        let mut to_and_fro: Vec<Chord> = (0..300)
+            .map(|k| {
+                let v = k as f64;
+                chord(k, [(k % 2) as f64, v], [((k + 1) % 2) as f64, v + 1.0])
+            })
+            .collect();
+        for (chords, along_v) in [(&mut strewn, false), (&mut to_and_fro, true)] {
+            chords.sort_by(|x, y| x.lo(0).total_cmp(&y.lo(0)));
+            assert_eq!(chords_by_v(chords).is_some(), along_v);
+            let mut order: Vec<usize> = (0..chords.len()).collect();
+            order.sort_by(|i, j| chords[*i].lo(1).total_cmp(&chords[*j].lo(1)));
+            let pairs = |across: Option<&[usize]>| {
+                let mut out = Vec::new();
+                each_near_pair(chords, across, &mut |x, y| out.push((x.at, y.at)));
+                out.sort_unstable();
+                out
+            };
+            let along_u = pairs(None);
+            assert!(along_u.len() >= 299, "{}", along_u.len());
+            assert_eq!(pairs(Some(&order)), along_u);
+        }
     }
 }

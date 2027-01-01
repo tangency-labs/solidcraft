@@ -18,7 +18,15 @@ passed already when any of these holds:
   - the pull request's own change is the same before and after the merge (equal `git patch-id
     --verbatim`, whitespace included), or the merge is exactly the one git makes by itself (`git
     merge-tree` of its two parents, without a conflict, gives HEAD's tree: main changed lines near
-    the change's own). Either way nobody resolved a conflict or added anything in the merge;
+    the change's own). Either way nobody resolved a conflict or added anything in the merge.
+    Or, for a change to the app only, its own lines are the same: per file the same added and
+    removed lines in the same order, each block in the same function or item and under or over the same
+    attribute (see own_lines); and
+    HEAD is git's own merge everywhere but inside the conflicts git left (see only_in_conflicts),
+    so that a person can have worked nowhere else. What no rule can tell is the order in which main's
+    lines and the change's meet inside one conflict: the quick compile and the merge batch's tests
+    cover that. That one also prints `joined=<the change>`: such a head
+    still gets the quick compile;
   - a ci.yml run of this pull request (by number, or for a fork, where GitHub lists no pull
     request on the run, by head repository and branch) for the change before the merge passed
     with the test shards. When that change was
@@ -37,8 +45,10 @@ prints `again=<url>`, the pass not used. Reads GH_TOKEN from the environment for
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 
@@ -70,19 +80,176 @@ def automatic_merge(change, merged, head):
     return p.returncode == 0 and p.stdout.split("\n")[0].strip() == git("rev-parse", f"{head}^{{tree}}").strip()
 
 
+# A change that touches any of these carries only with an equal patch id: the kernel, the dependencies, what gets
+# built, CI itself.
+STRICT = re.compile(r"^(solidcore|crates/(kernel[^/]*|smlib)|vendor|scripts|xtask|\.github|\.cargo|\.config)/|(^|/)(Cargo\.(lock|toml)|build\.rs)$|^rust-toolchain")
+# git's own function patterns for the languages it knows; without them a method's heading is only its `impl`.
+ATTRIBUTES = "*.rs diff=rust\n*.py diff=python\n"
+ITEM = re.compile(r"((pub(\([^)]*\))?|async|const|unsafe|default|extern( \"[^\"]*\")?)\s+)*(fn|impl|mod|trait|struct|enum|union|class|def)\b|macro_rules!")
+MAX_FILES = 300
+# More separate edits than this in one file are not compared: `enclosing` walks up the file for each.
+MAX_BLOCKS = 500
+# What `git merge-tree` writes into a file where the two sides clash.
+CONFLICT = re.compile(r"^<<<<<<< .*?^>>>>>>> [^\n]*\n?", re.S | re.M)
+MARKER = re.compile(r"^(<<<<<<<|>>>>>>>)", re.M)
+# A comment behind the code of a line.
+BEHIND = re.compile(r"\s+(//.*|/\*.*\*/|#\s.*)$")
+
+
+def enclosing(lines, at, first):
+    """The headings of the functions and items around line number `at` (0-based), innermost first, by their indentation, each down
+    to its `{`. git's heading names only the nearest one: `fn new` may be in another `impl` of the file. Raises ValueError when the
+    outermost line is no heading: a comment or the text of a string at the margin hides the item around it."""
+    indent = len(first) - len(first.lstrip())
+    out = []
+    for number in range(at - 1, -1, -1):
+        if indent == 0:
+            break
+        line, text = lines[number], lines[number].lstrip()
+        # The rest of a heading over several lines stands as far left as its first one.
+        if not text.strip() or text[0] in ")]}>{" or re.match(r"where\b", text):
+            continue
+        if len(line) - len(text) < indent:
+            indent = len(line) - len(text)
+            if ITEM.match(text):
+                end = next((i for i in range(number, at) if BEHIND.sub("", lines[i].rstrip()).endswith(("{", ";", ":", "}"))), number)
+                out.append("\n".join(lines[number:end + 1]))
+            elif indent == 0:
+                raise ValueError(f"no function or item: {text[:60]!r}")
+    return out
+
+
+# The last line of an attribute or a decorator: it belongs to the code under it. A `)` or `]` alone may end one of several lines.
+ATTRIBUTE = re.compile(r"#!?\[|@|.*\)\]$|[)\]]$")
+COMMENT = re.compile(r"$|//|/\*|\*( |/|$)|#(?!!?\[)")
+
+
+def attribute_above(lines, at):
+    """The attribute that ends right above line number `at`, over blank lines and comments, or None."""
+    text = next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), "")
+    # Both ways: what looks like a comment behind it may stand in a string.
+    return text if ATTRIBUTE.match(text) or ATTRIBUTE.match(BEHIND.sub("", text)) else None
+
+
+def code_below(lines, at):
+    """The first line from number `at` on that is no attribute, comment or blank line: what an attribute above `at` belongs to."""
+    depth = 0
+    for text in (line.strip() for line in lines[at:]):
+        if COMMENT.match(text):
+            continue
+        if depth <= 0 and not re.match(r"#!?\[|@", text):
+            return text
+        bare = BEHIND.sub("", re.sub(r'"[^"]*"', "", text))
+        depth += sum(bare.count(c) for c in "([{") - sum(bare.count(c) for c in ")]}")
+    return None
+
+
+def own_lines(a, b, attributes):
+    """What `git diff a b` adds and removes, without main's lines beside it: {path: (modes, status, blobs of a binary file, blocks)}. A block is a run of
+    removed and added lines with git's heading for it (the function or item), the items around that, the attribute right
+    above it and, when it ends with an attribute itself, the code that one belongs to. None when the
+    change is not one to the app alone."""
+    def run(*args):
+        out = subprocess.run(["git", "-c", f"core.attributesFile={attributes}", *args], capture_output=True, check=True).stdout
+        return out.decode("utf-8", "surrogateescape")
+
+    raw = run("diff", "--raw", "-z", "--no-abbrev", "--no-renames", a, b).split("\0")
+    entries = list(zip(raw[0::2], raw[1::2]))
+    if len(entries) > MAX_FILES or any(STRICT.search(path) for _, path in entries):
+        return None
+    files = {}
+    for info, path in entries:
+        old_mode, new_mode, old_blob, new_blob, status = info.lstrip(":").split(" ")
+        patch = run("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", a, b, "--", f":(literal){path}").split("\n")
+        starts = [i for i, line in enumerate(patch) if line.startswith("@@ ")]
+        if len(starts) > MAX_BLOCKS:
+            return None
+        # No text to compare: the very same file before and after.
+        whole = (old_blob, new_blob) if any(line.startswith("Binary files ") for line in patch[:starts[0] if starts else None]) else ()
+        sides = {"-": run("show", f"{a}:{path}").split("\n") if starts and status != "A" else [],
+                 "+": run("show", f"{b}:{path}").split("\n") if starts and status != "D" else []}
+        blocks = []
+        for start, end in zip(starts, [*starts[1:], len(patch)]):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)", patch[start], re.S)
+            body = [line for line in patch[start + 1:end] if line]
+            around = []
+            for sign, number in (("-", m[1]), ("+", m[2])):
+                first = next((line[1:] for line in body if line[0] == sign and line[1:].strip()), None)
+                if first is not None:
+                    top, own = int(number) - 1, [line[1:] for line in body if line[0] == sign]
+                    ends = attribute_above(own, len(own))
+                    around.append((sign, enclosing(sides[sign], top, first), attribute_above(sides[sign], top),
+                                   ends and code_below(sides[sign], top + len(own))))
+            # `mod x;` above the block is a neighbour, not where the block is.
+            blocks.append(("" if m[3].endswith(";") else m[3], around, body))
+        files[path] = (old_mode, new_mode, status, whole, blocks)
+    return files
+
+
+def only_in_conflicts(change, merged, head):
+    """Whether HEAD is git's own merge of its two parents everywhere but inside the conflicts git left. Without this a line of
+    the change could move within its function, or leave an attribute of main without its test."""
+    def run(*args, codes=(0,)):
+        p = subprocess.run(["git", *args], capture_output=True)
+        if p.returncode not in codes:
+            raise subprocess.CalledProcessError(p.returncode, p.args)
+        return p.stdout.decode("utf-8", "surrogateescape")
+
+    tree, *clashed = run("merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", change, merged, codes=(0, 1)).split("\0")[:-1]
+    for path in run("diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, head).split("\0")[:-1]:
+        # git made this file by itself, or the text of a marker stands in the file: where a person worked can't be told.
+        if path not in clashed or any(MARKER.search(run("show", f"{side}:{path}")) for side in (change, merged)):
+            return False
+        # A file that only one of them has raises: nothing is carried.
+        automatic, joined = run("show", f"{tree}:{path}"), run("show", f"{head}:{path}")
+        kept = CONFLICT.split(automatic)
+        if len(kept) < 2 or not joined.startswith(kept[0]) or not joined.endswith(kept[-1]):
+            return False
+        at, end = len(kept[0]), len(joined) - len(kept[-1])
+        if at > end:
+            return False
+        for text in kept[1:-1]:
+            found = joined.find(text, at, end)
+            if found < 0:
+                return False
+            at = found + len(text)
+    return True
+
+
+def same_own_lines(fork_point, change, merged, head):
+    """Whether the change's own lines are the same before (fork_point..change) and after the merge (merged..head), and nothing
+    outside the conflicts of the merge was touched."""
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".gitattributes") as f:
+            f.write(ATTRIBUTES)
+            f.flush()
+            before = own_lines(fork_point, change, f.name)
+            return bool(before) and before == own_lines(merged, head, f.name) and only_in_conflicts(change, merged, head)
+    except (subprocess.CalledProcessError, OSError, ValueError, TypeError, IndexError) as e:
+        print(f"own lines not compared ({e})", file=sys.stderr)
+        return False
+
+
 def merge_of_main(base, head):
     """The first parent of HEAD when HEAD only merges main into an unchanged change, else None."""
+    return merge_kind(base, head)[0]
+
+
+def merge_kind(base, head):
+    """(merge_of_main, whether only the change's own lines are the same, not the lines of main beside them)."""
     parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
     if len(parents) != 2:
-        return None
+        return None, False
     change, merged = parents
     if subprocess.run(["git", "merge-base", "--is-ancestor", merged, base]).returncode != 0:
-        return None
+        return None, False
     fork_point = git("merge-base", change, merged).strip()
     before, after = patch_id(fork_point, change), patch_id(merged, head)
     if not before:
-        return None
-    return change if before == after or automatic_merge(change, merged, head) else None
+        return None, False
+    if before == after or automatic_merge(change, merged, head):
+        return change, False
+    return (change, True) if same_own_lines(fork_point, change, merged, head) else (None, False)
 
 
 def merge_chain(base, head):
@@ -184,7 +351,7 @@ def main():
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--full-ci", action="store_true")
     a = ap.parse_args()
-    carried = ""
+    carried = joined = ""
     try:
         token = os.environ.get("GH_TOKEN", "")
         if token and a.run_id:
@@ -199,7 +366,11 @@ def main():
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
+        above = a.head
         for change in merge_chain(a.base, a.head) if token and not carried else []:
+            if merge_kind(a.base, above)[1]:
+                joined = change
+            above = change
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
@@ -207,6 +378,9 @@ def main():
                     print(f"again={carried}")
                     carried = ""
                 break
+        if joined and carried:
+            print(f"joined={joined}")
+            print(f"only the change's own lines are the same as in {joined}: main changed lines beside them", file=sys.stderr)
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
         print(f"not carried ({e})", file=sys.stderr)
         carried = ""
