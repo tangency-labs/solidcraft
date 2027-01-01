@@ -3047,6 +3047,65 @@ mod penumbra_one_click {
     }
 
     #[test]
+    fn cold_render_drops_a_recoloured_weld_but_keeps_the_ready_host() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        weld_a_tee(&mut h);
+        h.app.preferences.weld_bead_colour = None;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        enter(&mut h.app, true).unwrap();
+        h.app.render_workspace.view.live_paused = true;
+        h.app.render_workspace.view.draft.width = 64;
+        h.app.render_workspace.view.draft.height = 48;
+        h.frames(3);
+        assert!(penumbra_selected(&h.app));
+        let blue = solidcraft_engine::doc::weld_process::BLUE;
+        assert_eq!(product_scene(&h.app).unwrap().meshes[2].color, blue);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        let revision = h.app.session.revision;
+        let document = h.app.session.doc.clone();
+        let model = h.app.session.model.state();
+        let visual = ribbon::final_visual(&h.app);
+        h.app.preferences.weld_bead_colour = Some(blue);
+        assert_eq!(ribbon::final_visual(&h.app), visual, "explicit and implicit blue look the same");
+        super::penumbra::sync(&mut h.app);
+        assert!(penumbra_pending(&h.app));
+        let red = [200, 30, 30];
+        h.app.preferences.weld_bead_colour = Some(red);
+        assert_eq!(product_scene(&h.app).unwrap().meshes[2].color, red);
+        assert_eq!(revision, h.app.session.revision);
+        assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+        assert!(Arc::ptr_eq(&model, &h.app.session.model.state()));
+        tx.send(Ok(host.clone())).unwrap();
+        super::penumbra::sync(&mut h.app);
+        assert_ne!(ribbon::final_visual(&h.app), visual);
+        assert!(!penumbra_pending(&h.app));
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::Ready(_)));
+        assert!(host.is_available());
+        assert!(!super::prepare::busy(&h.app));
+        assert!(h.app.render_workspace.view.job.is_none());
+        let queue = h.app.session.render_queue_state();
+        assert_eq!((queue.running, queue.waiting, queue.job), (0, 0, None));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        super::close(&mut h.app);
+        assert!(!host.is_available());
+    }
+
+    #[test]
+    fn changing_the_default_bead_colour_does_not_invalidate_a_plain_box() {
+        let mut h = fixture();
+        h.app.preferences.weld_bead_colour = None;
+        let visual = ribbon::final_visual(&h.app);
+        h.app.preferences.weld_bead_colour = Some([200, 30, 30]);
+        assert_eq!(ribbon::final_visual(&h.app), visual);
+    }
+
+    #[test]
     fn failed_initialization_requires_a_fresh_click() {
         let mut h = fixture();
         let (tx, rx) = mpsc::channel();

@@ -317,8 +317,13 @@ pub(super) struct PendingFinal {
     visual: serde_json::Value,
 }
 pub(super) fn final_visual(app: &SolveApp) -> serde_json::Value {
+    // The preference recolours existing beads without editing the document.
+    // Avoid waiting for a bead mesh while the device is starting.
+    let uses_standard = !app.session.welds_folder_hidden()
+        && app.session.doc.welds.iter().any(|w| !w.suppressed && w.settings.bead_colour.is_none() && !app.session.weld_hidden(w.id));
+    let bead_colour = uses_standard.then(|| app.preferences.weld_bead_colour.unwrap_or(solidcraft_engine::doc::weld_process::BLUE));
     json!({"request":super::image_request(app).ok(),"presentation":presentation(app),
-        "visibility":app.session.visibility})
+        "visibility":app.session.visibility,"bead_colour":bead_colour})
 }
 pub(super) fn pending_current(app: &SolveApp, pending: &PendingFinal) -> bool {
     std::sync::Weak::ptr_eq(&pending.document, &std::sync::Arc::downgrade(&app.session.doc))
