@@ -11,7 +11,7 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
-use super::measure_shape::{Shape, Slot, add_round, centre};
+use super::measure_shape::{Shape, Slot, add_round, centre_for_picks};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
@@ -22,6 +22,7 @@ use crate::{Result, Sel, Session};
 use cad_geom::round_reach::{Reach, on_arc};
 use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
 /// Geometry of a picked item, as points or triangles.
@@ -53,14 +54,31 @@ fn polyline_dist(e: &[Vec3], point: Vec3) -> f64 {
     e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
 }
 
-/// The mesh edge a selection means: by index if it still passes through the point, otherwise
-/// (or with no index) the nearest.
-fn edge_index(m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
+/// The edge of `b`, drawn in `m`, a selection means: by index if it still passes through the point,
+/// as drawn or on its own curve, otherwise (or with no index) the nearest. A point on no drawn line
+/// goes by the exact curves: two circles nearer each other than their drawn lines lie inside them
+/// are told apart.
+fn edge_index(b: &solidcraft_doc::ModelBody, m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
     let tol = m.bounds().diagonal().max(1.0) * 1e-6;
-    if let Some(index) = index.filter(|&i| m.edges.get(i).is_some_and(|e| polyline_dist(e, point) < tol)) {
+    let exact = |edge: usize| solidcraft_kernel::edge_distance(&b.body, edge, point).ok().flatten();
+    if let Some(index) = index
+        && let Some(drawn) = m.edges.get(index)
+        && (polyline_dist(drawn, point) < tol || exact(index).is_some_and(|d| d < tol))
+    {
         return Some(index);
     }
-    m.edges.iter().enumerate().min_by(|(_, a), (_, b)| polyline_dist(a, point).total_cmp(&polyline_dist(b, point))).map(|(i, _)| i)
+    let drawn: Vec<f64> = m.edges.iter().map(|e| polyline_dist(e, point)).collect();
+    let (nearest, off) = drawn.iter().copied().enumerate().min_by(|(_, x), (_, y)| x.total_cmp(y))?;
+    if off < tol || b.body.is_mesh() {
+        return Some(nearest);
+    }
+    // A drawn line lies within the display tolerance of its curve: no edge further off is nearer,
+    // and an exact distance larger than that allows is a nearest point missed: the drawn one stands.
+    let reach = off + 2.0 * b.display_tol();
+    let near = drawn.iter().copied().enumerate().filter(|(_, d)| *d <= reach);
+    near.map(|(edge, d)| (edge, exact(edge).filter(|x| *x <= d + b.display_tol()).unwrap_or(d)))
+        .min_by(|(_, x), (_, y)| x.total_cmp(y))
+        .map(|(edge, _)| edge)
 }
 
 fn face_tris(m: &Mesh, f: usize) -> Vec<[Vec3; 3]> {
@@ -453,21 +471,24 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     Some(Item { geo, dir: planar, json, shape, slot, exact: None, on_mesh: OnMesh::default() })
 }
 
-/// A slot this cylindrical face is one end of, from the body's other faces.
-fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
-    let faces = m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0);
+/// A slot this cylindrical face is one end of, from the surfaces of the body's other faces and the
+/// exact edges around them. `pts` are points of the picked face.
+pub(crate) fn face_slot(b: &solidcraft_doc::ModelBody, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
+    let Shape::Round { radius, .. } = *shape else { return None };
+    let faces = b.body.face_count();
     if faces > 4000 {
         return None;
     }
-    let mut verts: Vec<Vec<Vec3>> = vec![Vec::new(); faces];
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if let (Some(v), Some(tri)) = (verts.get_mut(*f as usize), m.tri(t)) {
-            v.extend(tri);
-        }
-    }
-    let surfaces: Vec<(solidcraft_kernel::FaceSurface, Vec<Vec3>)> =
-        verts.into_iter().enumerate().filter_map(|(i, v)| Some((face_surface_of(b, i)?, v))).collect();
-    super::measure_shape::slot_from_faces(shape, pts, &surfaces)
+    let surfaces: Vec<(usize, solidcraft_kernel::FaceSurface)> = (0..faces).filter_map(|i| Some((i, face_surface_of(b, i)?))).collect();
+    let query = std::cell::LazyCell::new(|| solidcraft_kernel::query::Query::of(&b.body));
+    // Within a thousandth of the radius, points along an arc are at most 0.09 rad apart: close enough
+    // for a whole turn to count as one.
+    let border = |face: usize| {
+        let loops = query.face_loops(face).unwrap_or_default();
+        let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten();
+        edges.filter_map(|(edge, _)| query.edge_points(*edge as usize, radius * 1e-3)).flatten().map(|(_, p)| p).collect()
+    };
+    super::measure_shape::slot_from_faces(shape, pts, &surfaces, border)
 }
 
 /// The surface face `index` of `b` lies on.
@@ -550,7 +571,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
+            let index = if is_stand_in(body) { *index } else { edge_index(b, &m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {
@@ -615,6 +636,18 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                     json["inner_perimeter_mm"] = json!(inner);
                 }
             }
+            // A flat round end has the size of the circle around it (#37720). It stays a plane: a
+            // distance to it is still measured from the face, not from its centre.
+            if measure && planar.is_some() {
+                let circle = |edge: usize| match edge_round_within(b, &m, edge, false, tol)? {
+                    (Shape::Round { center, radius, angle, .. }, true) => Some((center, radius, angle)),
+                    _ => None,
+                };
+                if let Some(radius) = super::measure_exact::patch_circle(&m, &patch, tol * 10.0, circle) {
+                    json["diameter"] = json!(2.0 * radius);
+                    json["radius"] = json!(radius);
+                }
+            }
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
             let surface = face_surface_of(b, *index);
             let shape = match surface {
@@ -630,7 +663,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             };
             add_round(&mut json, &shape);
             super::measure_shape::add_curved(&mut json, surface);
-            let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
+            let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &shape, &verts) } else { None };
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();
             }
@@ -1368,7 +1401,7 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
         let index = m.surface_patch(index).first().copied().unwrap_or(index);
         return Ok(Sel::Face { body, index, point });
     }
-    let resolved = edge_index(&m, index, point)
+    let resolved = edge_index(b, &m, index, point)
         .filter(|&i| index.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
         .or(index)
         .ok_or_else(|| format!("no edge of '{body}' at the picked point"))?;
@@ -1541,7 +1574,7 @@ pub(super) fn measure_items(
         };
         let farthest = farthest(&a.geo, &b.geo);
         let far = farthest.map(|(p, q, _)| (p, q));
-        let c = centre(&a.shape, &b.shape);
+        let c = centre_for_picks(&a.shape, &b.shape, is_axis(0) || is_axis(1));
         // An exact closest or farthest distance stands only where the mesh agrees with it to
         // within its chord error and its two points lie on the items: a bounded face, an arc or a
         // slotted wall can end before the exact value's point.

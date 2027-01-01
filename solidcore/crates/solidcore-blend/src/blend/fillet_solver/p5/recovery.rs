@@ -25,13 +25,13 @@ mod chain;
 pub(in crate::blend::fillet_solver) mod planned;
 
 pub(super) use super::super::p1::rails::SupportIntersection;
-use super::edge_ride::edge_ride;
+use super::edge_ride::{balls_held_by_edge, edge_ride};
 use super::{
     edge, eu, ignored, p2, Brep, CurveClassification, EdgeId, EdgeuseId, EntityRef, FilletBrep,
     FilletCornerId, FilletCornerType, FilletGeomId, FilletGeomType, Kernel, PointClassType, Result,
     RolloverOwnership, SolidError, SurfOfRevolution, OP,
 };
-use crate::blend::edge_support::{held_by_edge, outward_normal_near};
+use crate::blend::edge_support::pipe_foot;
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{
@@ -46,14 +46,11 @@ use crate::curve::curve::Curve;
 use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure as Solver};
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
-use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::point_class::PointClassification;
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
-use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::{FaceId, FaceuseId, Vertex, VertexId};
 
@@ -534,8 +531,6 @@ const CLASSIFIED: &str = "a rail of the roll-over lost its curve classification:
 /// A split's vertex slot is empty.
 const SPLIT_VERTEX: &str = "a split of the roll-over left no vertex for a rail that hit a side \
                             edge: each split fills the vertex of every rail that hit one";
-/// The points inside a riding piece's other rail its balls are checked at, less one.
-const RIDE_CHECKS: u32 = 10;
 /// A riding piece's other rail has no curve.
 const RIDE_RAIL_CURVE: &str = "the other rail of a piece that rides an edge has no curve: the \
                                trace that made the piece gave each rail one";
@@ -608,30 +603,6 @@ fn crossing_uv(section: &TsectPnt, index: usize) -> Result<Point2> {
         .and_then(|pv| pv.first())
         .ok_or_else(|| SolidError::blend_null_defect(OP, RIDE_END_USE))?;
     Ok(Point2::new(uv.x, uv.y))
-}
-
-/// The parameters over `domain` of the ball's `centre` on `support`, an edge's pipe moved in onto
-/// the edge ([`edge_ride`]): its foot on the pipe, which the centre lies on. The two share their
-/// parameters. `None` where `support` is no moved pipe or the centre has no foot on it.
-///
-/// # Errors
-/// Those of the drop.
-fn pipe_foot(
-    k: &Kernel,
-    support: &Surface,
-    domain: &Extent2d,
-    centre: Point3,
-) -> Result<Option<Point2>> {
-    let crate::surface::surface::SurfaceKind::OffsetSurface(moved) = support.kind() else {
-        return Ok(None);
-    };
-    let foot = moved.base_surface().drop_point::<NoObject>(
-        k,
-        centre,
-        domain,
-        &DropPointOptions::default(),
-    )?;
-    Ok(foot.success.then_some(foot.result_uv))
 }
 
 impl Recovery<'_> {
@@ -1149,15 +1120,9 @@ impl Recovery<'_> {
 
     /// Not upstream (#16948): whether the balls of geometry `geom`, whose rail `which` rides
     /// `side` from the face `rolled_off` to the face `beyond`, are held by that edge as traced.
-    /// Checked at nine points spread evenly inside the other rail ([`RIDE_CHECKS`]), not between
-    /// them: the ball's centre `r` from the other rail's face along its outward normal lies `r`
-    /// from `side` (within the solver's fit and twice the edge's tolerance, the bound a rail
-    /// rolled onto an edge is accepted on), and the ball lies in the closed fan between the two
-    /// faces' outward normals at that point of the edge, to within the same bound its centre is
-    /// known to ([`held_by_edge`]). The pipe's fan is taken at the edge's middle; this looks at it
-    /// where the ball is. At the piece's two ends the ball touches `rolled_off` as well, on the
-    /// fan's bound, and a point near an end lies as near it as the edge crosses the rail flatly,
-    /// so no angle inside the fan is asked for.
+    /// ([`balls_held_by_edge`], over the other rail). At the piece's two ends the ball touches
+    /// `rolled_off` as well, on the fan's bound, and a point near an end lies as near it as the
+    /// edge crosses the rail flatly, so no angle inside the fan is asked for.
     ///
     /// # Errors
     /// `SM_ERR_NULL_POINTER` for a missing rail, curve or offset surface; those of the drops,
@@ -1188,33 +1153,16 @@ impl Recovery<'_> {
             .surface
             .offset_distance()
             .abs();
-        let zone = edge::tolerance(&*self.target, side)?.max(self.target.tolerance());
-        let bound = self.solver.solver().approx_tol_3d + 2.0 * zone;
-        for i in 1..RIDE_CHECKS {
-            self.k.check_cancelled(OP)?;
-            let at = span.evaluate(f64::from(i) / f64::from(RIDE_CHECKS));
-            let foot = curve.evaluate_point(self.k, at)?;
-            let Some(up) = outward_normal_near(self.k, &*self.target, face, foot)? else {
-                return Ok(false);
-            };
-            let centre = foot + up * radius;
-            let on =
-                crate::query::api_queries::edge_closest_point(self.k, &*self.target, side, centre)?
-                    .closest;
-            if (on.distance - radius).abs() > bound {
-                return Ok(false);
-            }
-            let (Some(n0), Some(n1)) = (
-                outward_normal_near(self.k, &*self.target, rolled_off, on.point)?,
-                outward_normal_near(self.k, &*self.target, beyond, on.point)?,
-            ) else {
-                return Ok(false);
-            };
-            if !held_by_edge(centre, on.point, n0, n1, bound)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        balls_held_by_edge(
+            self.k,
+            &*self.target,
+            (curve, span),
+            face,
+            radius,
+            self.solver.solver().approx_tol_3d,
+            side,
+            [rolled_off, beyond],
+        )
     }
 
     pub(super) fn process(

@@ -1,0 +1,1 @@
+offset: a Surface Extend that runs back through the face it extends is refused at distances where the crossing went unread and it was built with a not-checked note (#35351)
