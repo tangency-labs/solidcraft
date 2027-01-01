@@ -160,7 +160,8 @@ def report(runs, run_id, base_of, results, nights, compared, limit, repo, run_ur
         if not slower:
             continue
         found += len(slower)
-        built = next((run for run in runs if run["head_sha"] == sha), None)
+        # The first night at that commit, where `since` starts too: main may have stood still for more.
+        built = min((run for run in runs if run["head_sha"] == sha), key=lambda run: run["id"], default=None)
         age = SPANS[span][1]
         lines += [
             f"### Against main of {age}" + (f", {name(day(built))}" if built else "") + f" ({sha[:10]})",
@@ -186,7 +187,7 @@ def report(runs, run_id, base_of, results, nights, compared, limit, repo, run_ur
         lines.append("")
     if not found:
         return "", 0
-    spans = " and ".join(f"its build of {SPANS[s][1]} ({sha[:10]})" for s, sha in base_of.items())
+    spans = " and ".join(f"its build of {SPANS[s][1]} ({sha[:10]})" for s, sha in base_of.items() if results.get(s))
     head = [
         f"The speed gate ran main at {tonight['head_sha'][:10]} beside {spans}, each pair of builds on one runner "
         f"([run]({run_url})). These cases got slower over that time: more than {limit:g}x and 0.25 s after repeated runs, or "
@@ -222,7 +223,7 @@ def report(runs, run_id, base_of, results, nights, compared, limit, repo, run_ur
         ]
         size += len("\n".join(block)) + 1
         if size > MAX_BODY:
-            block = [f"[Everything merged before the night of {name(day(run))}]({compare})", ""]
+            block = [f"[Everything merged before the night of {name(day(run))}]({compare})", "", *note]
         lines += block
     return "\n".join(head + lines + tail) + "\n", found
 

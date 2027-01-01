@@ -135,6 +135,20 @@ class Report(unittest.TestCase):
         self.assertEqual((found, len(calls)), (2, 1))
         self.assertLess(text.index("of a week before, 26 December"), text.index("of four weeks before, 25 December"))
 
+    def test_a_span_without_results_is_not_said_to_have_run(self):
+        text, found, _ = self.report({"week": {G2: self.slow}, "month": {}}, {"week": "aaa2", "month": "aaa1"})
+        self.assertEqual(found, 1)
+        self.assertIn("beside its build of a week before (aaa2), each pair", text)
+        self.assertNotIn("four weeks before", text)
+
+    def test_the_older_build_is_dated_by_its_first_night(self):
+        """Main stood still from 25 to 27 December: the runs of these nights name one commit, and the
+        list of runs gives the newest first."""
+        self.runs[1]["head_sha"] = self.runs[2]["head_sha"] = "aaa1"
+        self.runs.reverse()
+        text, _, _ = self.report({"week": {G2: self.slow}})
+        self.assertIn("### Against main of a week before, 25 December (aaa1)", text)
+
     def test_a_worse_mesh_or_a_case_no_night_recorded_has_no_night(self):
         mesh = record("a/mesh", [], [], fails=["mesh denser: 4006 triangles vs 1998"])
         text, found, calls = self.report({"week": {"a/mesh": mesh}})
@@ -167,6 +181,12 @@ class Report(unittest.TestCase):
         text, _, _ = self.report({"week": {G2: self.slow}}, subjects=many)
         self.assertLess(len(text), 65_536)
         self.assertIn("[Everything merged before the night of 27 December](https://github.com/o/r/compare/aaa2...aaa3)", text)
+        self.assertNotIn("can name too many", text)
+        # A night that did not record its base says so beside the link too.
+        self.compared[3] = None
+        text, _, _ = self.report({"week": {G2: self.slow}}, subjects=many)
+        self.assertIn("[Everything merged before the night of 27 December]", text)
+        self.assertIn("can name too many", text)
 
     def test_a_table_of_hundreds_of_cases_ends_with_the_number_left_out(self):
         row = {f"fillets/a-case-with-a-long-name-of-its-own-{n:03}": record("", [1.0], [3.0], fails=["slower: 3.00 s vs 1.00 s (3.0×)"]) for n in range(400)}
