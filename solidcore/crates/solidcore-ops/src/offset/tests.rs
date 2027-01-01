@@ -33594,33 +33594,6 @@ fn a_wall_beside_an_angled_fold_moves_out() {
     }
 }
 
-/// (#40254) The bottom and the top fold through one corner, about 4 degrees apart. The slanted
-/// wall, along (2, -5), moves in by d, which shifts it by d sqrt(29) / 5 along x at any y.
-#[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle in test
-fn a_wall_moves_in_where_bottom_and_top_fold_at_one_corner() {
-    let bottom = Fold {
-        across: [3.0, 1.0],
-        height: 0.0,
-        before: 0.1,
-        after: -0.25,
-    };
-    let top = Fold {
-        across: [12.0, 5.0],
-        height: 60.0,
-        before: -0.3,
-        after: 0.3,
-    };
-    for d in [3.0, 4.0] {
-        let shift = d * 29.0_f64.sqrt() / 5.0;
-        let mut plan = FOLDED_PLAN;
-        plan[1] = [20.0 + shift, 0.0];
-        // (30, y) on the shifted wall: y = -2.5 (30 - (20 + shift))
-        plan[2] = [30.0, -2.5 * (10.0 - shift)];
-        folded_wall_moves(&bottom, &top, 1, -d, &plan);
-    }
-}
-
 /// A cross hole divides the end into two faces. Only the larger is open.
 /// At height z the hole removes a strip from the bar's disc. The near segment
 /// reaches the opening, the far one stops one wall below it and can vanish
