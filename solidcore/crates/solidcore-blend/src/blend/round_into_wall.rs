@@ -225,7 +225,8 @@ pub struct WallColumn {
     /// of its plane. The column is the slab below the face within [`Self::box_corners`], cut to
     /// all the run's half-spaces together (the walls of one solid). A round wall whose axis lies
     /// along the face is carried on as its whole cylinder. Empty for a loop and for a cylinder
-    /// square to the face carried on ([`Self::open_ends`]).
+    /// square to the face carried on ([`Self::open_ends`]). Only the walls that picked edges end
+    /// on, where those alone cut the blend off ([`cut_off_by`]).
     pub half_spaces: Vec<HalfSpace>,
     /// The faces of the round walls among [`Self::half_spaces`].
     pub round_walls: Vec<FaceId>,
@@ -1436,6 +1437,54 @@ fn wide_outline(
     Ok(Some(wide))
 }
 
+/// Not the fork's (SolidCraft #46298): the places in `feet` of the walls that alone cut off the
+/// blend of `picked`, of an open run of walls all square to face `f` round one convex piece of
+/// material (each its foot and the unit vector into its material): those that a picked edge of `f`
+/// ends on, coming from in front and square to the wall. Its blend ends on that wall over its whole
+/// width, as one built alone does, and nothing of it lies behind the wall. Cut off by the common
+/// part of all the walls it would also be left on what lies behind the wall and outside another
+/// one: under an arm thinner than the blend is wide, and along the edge beyond the arm, which is
+/// one edge with the picked one where the arm is taken away.
+///
+/// Empty where no picked edge ends on a wall's own foot, or one ends there askew to the wall: part
+/// of its blend is then behind that wall's plane, and every wall tells what is left of it.
+///
+/// # Errors
+/// The kernel's errors reading the edges' faces, vertices and curves.
+fn cut_off_by(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    feet: &[(EdgeId, Vec3)],
+    picked: &[EdgeId],
+) -> Result<Vec<usize>> {
+    let mut walls = Vec::new();
+    for (i, &(g, into)) in feet.iter().enumerate() {
+        let Some(foot) = ends(b, g)? else {
+            continue;
+        };
+        for &q in picked {
+            if !edge::faces(b, q, None)?.contains(&f) {
+                continue;
+            }
+            for (v, far) in ends(b, q)?.into_iter().flat_map(|[s, t]| [(s, t), (t, s)]) {
+                if !foot.contains(&v) {
+                    continue;
+                }
+                let along = vertex::point(b, far)? - vertex::point(b, v)?;
+                let square = along.dot(into) <= (LEANS - 1.0) * along.length();
+                if !square || !straight(k, b, q)? {
+                    return Ok(Vec::new());
+                }
+                if !walls.contains(&i) {
+                    walls.push(i);
+                }
+            }
+        }
+    }
+    Ok(walls)
+}
+
 /// The angle, in degrees, within which a curved face runs on smoothly from a wall.
 const SMOOTH_DEG: f64 = 0.1;
 
@@ -1666,6 +1715,11 @@ fn half_space_column(
         .map(|c| (*c - at).length())
         .fold(0.0_f64, f64::max);
     let wide = 4.0 * reach + width;
+    let own_feet: Vec<(EdgeId, Vec3)> = kept
+        .iter()
+        .zip(&walls)
+        .filter_map(|(&i, &(.., into, _, _))| run.get(i).map(|&(g, _)| (g, into)))
+        .collect();
     let mut half_spaces = Vec::new();
     for (a, z, d, s, through, into, round, _) in walls {
         if let Some((origin, axis, radius)) = round {
@@ -1733,6 +1787,16 @@ fn half_space_column(
                     into_walls.push((q, wall));
                 }
             }
+        }
+    }
+    // (an edge that ends on an earlier round's foot keeps every wall: [`WallColumn::into_walls`])
+    if square && convex && into_walls.is_empty() {
+        let alone = cut_off_by(k, b, f, &own_feet, picked)?;
+        if !alone.is_empty() {
+            half_spaces = alone
+                .iter()
+                .filter_map(|&i| half_spaces.get(i).cloned())
+                .collect();
         }
     }
     Ok(Some(WallColumn {

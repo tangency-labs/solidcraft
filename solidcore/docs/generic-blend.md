@@ -1068,7 +1068,12 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the face beside them in their runs; where it does not, no loop or cylinder of that face is
   planned and the planes square to it join those runs, of which only a run with a leaning wall
   is planned, or, as a caller's last try (`BlendOptions::square_wall_runs`), a run of walls all
-  square to the face that a straight rounded edge runs into at its end. A round refused as having no room on the flat face is built this way under one
+  square to the face that a straight rounded edge runs into at its end. Where such a run goes
+  round one convex piece of material (an arm between the face and something in front of it), and
+  the edge ends square to the wall it runs into, that wall alone is carried on
+  (`round_into_wall::cut_off_by`): the blend ends on its plane, as it ends by itself at a lower
+  size, and the part behind the plane stays as it was. Cut off by all the arm's walls, the blend
+  also stayed under a thin arm and on the edge beyond it, which was not picked. A round refused as having no room on the flat face is built this way under one
   condition, a planned wall that leaves none at any size: one leaning over the face, or one
   whose foot ends on the rounded edge. And where the build with the columns of such feet gives
   nothing, the round is built with the columns of the faces whose feet all close into loops,
