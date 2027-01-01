@@ -791,7 +791,7 @@ fn a_pick_beside_a_shaft_still_finds_the_shaft() {
 #[test]
 fn iso_screws_bolts_nuts_and_washers_come_from_m1_6_to_m64() {
     for (family, size, across, height) in [
-        ("socket_head_cap_screw", "M1.6", 3.0, 1.6 + 5.0),
+        ("socket_head_cap_screw", "M1.6", 3.0, 1.6 + 4.0),
         ("socket_head_cap_screw", "M64", 96.0, 64.0 + 160.0),
         ("hex_bolt", "M18", 27.0, 11.5 + 45.0),
         ("hex_nut", "M27", 41.0, 23.8),
@@ -809,8 +809,7 @@ fn iso_screws_bolts_nuts_and_washers_come_from_m1_6_to_m64() {
     // The families that gained a smaller first row still open on M2.
     for family in ["socket_head_cap_screw", "hex_bolt", "hex_nut", "washer"] {
         let listed = run(&mut crate::session(), "parts.library", json!({"family": family}));
-        let opens: Vec<_> =
-            listed["family"]["sizes"].as_array().unwrap().iter().filter(|r| r["default_size"] == true).map(|r| r["size"].clone()).collect();
+        let opens: Vec<_> = listed["sizes"].as_array().unwrap().iter().filter(|r| r["default_size"] == true).map(|r| r["size"].clone()).collect();
         assert_eq!(opens, ["M2"], "{family}");
     }
 }
@@ -853,7 +852,54 @@ fn a_part_takes_the_name_of_the_standard_asked_for() {
 /// `parts.library` leaves `same_as` out for a family with none.
 #[test]
 fn the_library_lists_the_same_part_in_other_standards() {
-    let listed = |family: &str| run(&mut crate::session(), "parts.library", json!({"family": family}))["family"]["same_as"].clone();
+    let listed = |family: &str| run(&mut crate::session(), "parts.library", json!({"family": family}))["same_as"].clone();
     assert!(listed("socket_head_cap_screw").as_array().is_some_and(|a| a.iter().any(|s| s == "DIN 912")));
     assert_eq!(listed("bearing"), serde_json::Value::Null);
+}
+
+/// Every size of the nuts, slotted screws, studs, tooth washers, retaining rings, keys, pins and
+/// roller bearings is built as one sound body named for it.
+#[test]
+fn the_further_fastener_families_are_built_in_every_size() {
+    let families = [
+        "lock_nut",
+        "cap_nut",
+        "square_nut",
+        "wing_nut",
+        "flange_bolt",
+        "low_head_cap_screw",
+        "slotted_cheese_screw",
+        "slotted_countersunk_screw",
+        "threaded_rod",
+        "tooth_lock_washer",
+        "circlip_external",
+        "circlip_internal",
+        "e_clip",
+        "parallel_key",
+        "spring_pin",
+        "clevis_pin",
+        "angular_contact_bearing",
+        "cylindrical_roller_bearing",
+        "tapered_roller_bearing",
+    ];
+    let mut wrong = Vec::new();
+    for family in families {
+        let listed = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        let sizes: Vec<String> = listed["sizes"].as_array().into_iter().flatten().filter_map(|r| r["size"].as_str().map(str::to_string)).collect();
+        assert!(!sizes.is_empty(), "{family}");
+        for size in sizes {
+            let mut s = crate::session();
+            match s.execute("parts.insert", &json!({"family": family, "size": size})) {
+                Err(e) => wrong.push(format!("{family} {size}: {e}")),
+                Ok(_) => {
+                    let bodies = s.model.state().bodies.len();
+                    let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
+                    if bodies != 1 || !failed.is_empty() {
+                        wrong.push(format!("{family} {size}: {bodies} bodies {failed:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

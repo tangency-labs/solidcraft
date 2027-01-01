@@ -43,6 +43,7 @@ fn schemas_and_the_key_check_agree() {
             "point",
             "property_class",
             "size",
+            "standard",
             "thread",
             "through_bolt",
             "washer_thickness_mm",

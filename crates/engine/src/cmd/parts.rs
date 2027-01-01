@@ -21,6 +21,8 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::threads as kernel_threads;
 
+mod extra;
+
 use super::CommandSpec;
 use super::component_link::references::{BodyNow, BuiltAnew, follow_faces};
 use crate::params::{bad, direction3, num, str_, vec3};
@@ -65,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
          dowel_pin_gost | hex_cap_screw_inch | socket_head_cap_screw_inch | button_head_cap_screw_inch | countersunk_socket_screw_inch | \
          set_screw_cup_inch | hex_nut_inch | machine_screw_nut_inch | washer_sae | washer_uss | lock_washer_inch | washer_narrow | washer_large | washer_extra_large, also iso_7092, din_433, narrow_washer, iso_7093, din_9021, fender_washer, iso_7094, din_933, din_934, din_6334, iso_4035, iso_4161, iso_2338 | \
-         wood_screw | tee_nut); size? (\"M6\", \"M10x1\" with a fine pitch parts.library lists under fine_pitches (hex_bolt, hex_nut, socket_head_cap_screw), \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         wood_screw | tee_nut | lock_nut | cap_nut | square_nut | wing_nut | flange_bolt | low_head_cap_screw | slotted_cheese_screw | slotted_countersunk_screw | threaded_rod | tooth_lock_washer | circlip_external | circlip_internal | e_clip | parallel_key | spring_pin | clevis_pin | angular_contact_bearing | cylindrical_roller_bearing | tapered_roller_bearing); size? (\"M6\", \"M10x1\" with a fine pitch parts.library lists under fine_pitches (hex_bolt, hex_nut, socket_head_cap_screw), \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"#10-32 UNF\" for the number sizes, \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, or the bolt a clearance hole's feature was made for while the hole is ISO 273's for it, whatever allowance widened it, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
@@ -121,8 +123,6 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("pan_head_screw", "Pan head screw, cross recess", "ISO 7045"),
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
-    ("hex_bolt_din", "Hex head screw", "DIN 933"),
-    ("hex_nut_din", "Hex nut", "DIN 934"),
     ("hex_nut_thin", "Thin hex nut", "ISO 4035"),
     ("coupling_nut", "Coupling nut", "DIN 6334"),
     ("hex_nut_flange", "Hex flange nut", "ISO 4161"),
@@ -138,6 +138,27 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
     ("parallel_pin_unhardened", "Parallel pin, unhardened", "ISO 2338"),
     ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68/69 series)"),
+    ("lock_nut", "Prevailing torque hex nut, nylon insert", "DIN 985"),
+    ("cap_nut", "Domed cap nut", "DIN 1587"),
+    ("square_nut", "Square nut", "DIN 557"),
+    ("wing_nut", "Wing nut", "DIN 315"),
+    ("flange_bolt", "Hex flange bolt", "DIN 1665"),
+    ("low_head_cap_screw", "Low head socket cap screw", "DIN 7984"),
+    ("slotted_cheese_screw", "Slotted cheese head screw", "ISO 1207"),
+    ("slotted_countersunk_screw", "Slotted countersunk screw", "ISO 2009"),
+    ("threaded_rod", "Threaded rod", "DIN 976"),
+    ("tooth_lock_washer", "Internal tooth lock washer", "DIN 6797"),
+    ("circlip_external", "Circlip for shafts", "DIN 471"),
+    ("circlip_internal", "Circlip for bores", "DIN 472"),
+    ("e_clip", "Retaining washer (E-clip)", "DIN 6799"),
+    ("parallel_key", "Parallel key, round ends", "DIN 6885"),
+    ("spring_pin", "Spring pin, slotted", "ISO 8752"),
+    ("clevis_pin", "Clevis pin with head", "ISO 2341"),
+    ("angular_contact_bearing", "Angular contact ball bearing (envelope)", "ISO 15"),
+    ("cylindrical_roller_bearing", "Cylindrical roller bearing (envelope)", "ISO 15"),
+    ("tapered_roller_bearing", "Tapered roller bearing (envelope)", "ISO 355"),
+    ("hex_bolt_din", "Hex head screw", "DIN 933"),
+    ("hex_nut_din", "Hex nut", "DIN 934"),
     // The woodworking families stand with the metric ones, before the GOST block (which the tests keep last).
     ("wood_screw", "Countersunk wood screw", "DIN 7997"),
     ("tee_nut", "Tee nut (prongs not modeled)", "DIN 1624"),
@@ -277,7 +298,10 @@ fn materials(family: &str) -> &'static [&'static str] {
         | "countersunk_socket_screw_inch"
         | "set_screw_cup_inch"
         | "machine_screw_nut_inch"
-        | "lock_washer_inch" => &[],
+        | "lock_washer_inch"
+        | "angular_contact_bearing"
+        | "cylindrical_roller_bearing"
+        | "tapered_roller_bearing" => &[],
         _ => MATERIALS,
     }
 }
@@ -1907,6 +1931,8 @@ enum Shape {
     /// A tee nut: a flange of diameter `flange` and thickness `c` on z 0…c, a barrel down −z to
     /// an overall height `h`, and a bore of the thread's diameter through both.
     TeeNut { d: f64, pitch: f64, barrel: f64, flange: f64, c: f64, h: f64 },
+    /// A part of one of the families in [`extra`].
+    Extra(extra::Extra),
 }
 
 /// What a rod's tip looks like.
@@ -2304,7 +2330,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).copied().ok_or_else(|| need("bearing"))?;
             Shape::Bearing { bore, outer, width, od_chamfer: co, id_chamfer: ci, boundary: land }
         }
-        o => return Err(format!("unknown part family `{o}` (parts.library lists them)")),
+        o => return extra::shape(o, size, length),
     })
 }
 
@@ -2567,6 +2593,15 @@ fn threaded(family: &str) -> bool {
             | "set_screw_dog"
             | "shoulder_screw"
             | "tee_nut"
+            | "lock_nut"
+            | "cap_nut"
+            | "square_nut"
+            | "wing_nut"
+            | "flange_bolt"
+            | "low_head_cap_screw"
+            | "slotted_cheese_screw"
+            | "slotted_countersunk_screw"
+            | "threaded_rod"
     )
 }
 
@@ -2616,6 +2651,7 @@ fn modeled_turns(family: &str, sh: &Shape) -> Option<(f64, f64)> {
         Shape::Nut { pitch: Some(p), m, .. } => Some((m, p)),
         Shape::FlangeNut { pitch, m, .. } => Some((m, pitch)),
         Shape::TeeNut { pitch, h, .. } => Some((h, pitch)),
+        Shape::Extra(e) => e.turns(),
         // ISO 7379's thread is the size the shoulder is named by, and it is cut at the tip.
         Shape::Shoulder { thread, thread_length, .. } => metric(&format!("M{thread}")).map(|(_, p)| (thread_length, p)),
         _ => None,
@@ -2678,7 +2714,10 @@ thread_local!(static EACH_EVALUATES: std::cell::Cell<bool> = const { std::cell::
 /// Build a part in the active component. Each of its sketches is evaluated once, when it is
 /// finished, rather than after every command that draws it (#29955).
 fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
-    leaving_evaluation(s, DRAWING, |s| build_shape(s, family, sh, mode, body_name))
+    leaving_evaluation(s, DRAWING, |s| {
+        build_shape(s, family, sh, mode, body_name)?;
+        extra::finish(s, family, sh)
+    })
 }
 
 /// The commands that place a part's copies and seat them. A copy and a joint place parts: the
@@ -2704,6 +2743,12 @@ fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'static str], f: 
 fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
+        Shape::Extra(e) => {
+            extra::build(s, e, body_name)?;
+            if let (Some((m, p)), Some(d)) = (e.turns(), e.bore()) {
+                thread(s, mode, (d, p), Vec3::new(d / 2.0, 0.0, m / 2.0), Vec3::new(d / 2.0, 0.0, 0.0), None, false)?;
+            }
+        }
         Shape::Screw { d, pitch, len, head, socket, tip } => {
             let k = match head {
                 // One revolved outline: the chamfered tip, the shank, and a head whose top edge is
@@ -2721,6 +2766,8 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
                         ]
                     } else {
                         let mut shank = shank;
+                        // With no round, the last point is the top edge itself.
+                        shank.pop();
                         shank.extend([(dk / 2.0, k), (0.0, k)]);
                         vec![Seg::Line(shank)]
                     };
@@ -2998,7 +3045,7 @@ fn family_lengths(id: &str) -> Option<Vec<f64>> {
         "parallel_pin_unhardened" => Some(ISO_PIN_LENGTHS.to_vec()),
         _ if !inch_ladder(id).is_empty() => Some(inch_lengths(id)),
         "wood_screw" => Some(WOOD_SCREW_LENGTHS.to_vec()),
-        _ => None,
+        _ => extra::lengths(id),
     }
 }
 
@@ -3146,7 +3193,7 @@ fn family_sizes(id: &str) -> Vec<Value> {
             .iter()
             .map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "barrel_diameter": r.1, "flange_diameter": r.2, "flange_thickness": r.3, "lengths": r.4}))
             .collect(),
-        _ => Vec::new(),
+        _ => extra::sizes(id),
     }
 }
 
@@ -3221,6 +3268,9 @@ fn part_name(family: &str, size: &str, sh: &Shape) -> String {
             format!("{} {}", label(family), size_with_length(family, size, *len))
         }
         Shape::TeeNut { h, .. } => format!("{} {}", label(family), size_with_length(family, size, *h)),
+        Shape::Extra(extra::Extra::Key { len, .. } | extra::Extra::Cut { len: Some(len), .. }) => {
+            format!("{} {}", label(family), size_with_length(family, size, *len))
+        }
         _ => format!("{} {size}", label(family)),
     }
 }
@@ -3236,6 +3286,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode, asked: Optio
     let size = match sh {
         Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => size_with_length(family, size, *len),
         Shape::TeeNut { h, .. } => size_with_length(family, size, *h),
+        Shape::Extra(extra::Extra::Key { len, .. } | extra::Extra::Cut { len: Some(len), .. }) => size_with_length(family, size, *len),
         _ => size.to_string(),
     };
     let plain_shank =
@@ -3281,6 +3332,22 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode, asked: Optio
         "hex_nut_inch" | "machine_screw_nut_inch" => "ASME B18.2.2",
         "lock_washer_inch" => "ASME B18.21.1",
         "washer_sae" | "washer_uss" => "ANSI B18.22.1",
+        "lock_nut" => "DIN 985",
+        "cap_nut" => "DIN 1587",
+        "square_nut" => "DIN 557",
+        "wing_nut" => "DIN 315",
+        "flange_bolt" => "DIN 1665",
+        "low_head_cap_screw" => "DIN 7984",
+        "slotted_cheese_screw" => "ISO 1207",
+        "slotted_countersunk_screw" => "ISO 2009",
+        "threaded_rod" => "DIN 976",
+        "tooth_lock_washer" => "DIN 6797",
+        "circlip_external" => "DIN 471",
+        "circlip_internal" => "DIN 472",
+        "e_clip" => "DIN 6799",
+        "parallel_key" => "DIN 6885",
+        "spring_pin" => "ISO 8752",
+        "clevis_pin" => "ISO 2341",
         "wood_screw" => "DIN 7997",
         "tee_nut" => "DIN 1624",
         _ => "",
@@ -3346,6 +3413,22 @@ fn label(family: &str) -> &'static str {
         "washer_uss" => "USS Washer",
         "lock_washer_inch" => "Lock Washer",
         "wood_screw" => "Wood Screw",
+        "lock_nut" => "Lock Nut",
+        "cap_nut" => "Cap Nut",
+        "square_nut" => "Square Nut",
+        "wing_nut" => "Wing Nut",
+        "flange_bolt" => "Flange Bolt",
+        "low_head_cap_screw" => "Low Head SHCS",
+        "slotted_cheese_screw" => "Cheese Head",
+        "slotted_countersunk_screw" => "Slotted CSK",
+        "threaded_rod" => "Threaded Rod",
+        "tooth_lock_washer" => "Tooth Washer",
+        "circlip_external" => "Circlip",
+        "circlip_internal" => "Internal Circlip",
+        "e_clip" => "E-Clip",
+        "parallel_key" => "Key",
+        "spring_pin" => "Spring Pin",
+        "clevis_pin" => "Clevis Pin",
         "tee_nut" => "Tee Nut",
         _ => "Bearing",
     }
@@ -4220,6 +4303,7 @@ fn flat_reach(sh: &Shape) -> Option<f64> {
         Shape::Shoulder { head_diameter, .. } => Some(head_diameter / 2.0),
         Shape::Bearing { outer, od_chamfer, .. } => Some(outer / 2.0 - od_chamfer),
         Shape::FlangeNut { flange, .. } | Shape::TeeNut { flange, .. } => Some(flange / 2.0),
+        Shape::Extra(e) => e.reach(),
         _ => None,
     }
 }
@@ -5046,6 +5130,7 @@ fn shape_len(sh: &Shape) -> Option<f64> {
     match sh {
         Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => Some(*len),
         Shape::TeeNut { h, .. } => Some(*h),
+        Shape::Extra(e) => e.len(),
         _ => None,
     }
 }
@@ -6654,10 +6739,10 @@ mod tests {
             ("countersunk_socket_screw", "\"M3\""),
             ("hex_bolt", "\"M2\""),
             ("hex_nut", "\"M2\""),
-            ("hex_bolt_din", "\"M2\""),
-            ("hex_nut_din", "\"M2\""),
             ("washer", "\"M2\""),
             ("set_screw", "\"M3\""),
+            ("hex_bolt_din", "\"M2\""),
+            ("hex_nut_din", "\"M2\""),
         ];
         assert_eq!(opening, want.map(|(a, b)| (a.to_string(), b.to_string())));
         // An M2 x 5: head Ø3.5, 1.3 high, and a part number that names no standard.

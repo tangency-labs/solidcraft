@@ -37,7 +37,11 @@ pub struct PartsInsertParams {
     /// set_screw_cup_inch, hex_nut_inch, machine_screw_nut_inch, washer_sae, washer_uss,
     /// lock_washer_inch, washer_narrow (ISO 7092 / DIN 433; also taken as iso_7092, din_433 or
     /// narrow_washer), washer_large (ISO 7093-1 / DIN 9021; also taken as iso_7093, din_9021 or
-    /// fender_washer), washer_extra_large (ISO 7094; also taken as iso_7094), wood_screw or tee_nut.
+    /// fender_washer), washer_extra_large (ISO 7094; also taken as iso_7094), wood_screw, tee_nut,
+    /// lock_nut, cap_nut, square_nut, wing_nut, flange_bolt, low_head_cap_screw,
+    /// slotted_cheese_screw, slotted_countersunk_screw, threaded_rod, tooth_lock_washer,
+    /// circlip_external, circlip_internal, e_clip, parallel_key, spring_pin, clevis_pin,
+    /// angular_contact_bearing, cylindrical_roller_bearing or tapered_roller_bearing.
     #[serde(deserialize_with = "family")]
     pub family: String,
     /// The size, as `parts.library` lists it: `M6`, `M10x1` with one of the size's `fine_pitches`
