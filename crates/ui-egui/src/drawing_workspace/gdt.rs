@@ -94,16 +94,16 @@ pub struct Draft {
     pub(crate) type_chosen: bool,
     /// The length unit of its numbers: the drawing's on a sheet, the design's on the model.
     units: &'static str,
+    /// The lengths of the frame being edited, in mm, each with the text its field shows for it: one
+    /// keeps its size to the last digit until its field is typed in.
+    saved_tolerance: Option<(String, f64)>,
+    saved_projected: Option<(String, f64)>,
     tolerance: String,
     /// Words or a mark beside the tolerance, on a drawing: empty for none.
     tolerance_text: String,
     diameter: bool,
     material: Option<MaterialModifier>,
     projected: String,
-    /// The lengths of the frame being edited, in mm, each with the text its field shows for it: one
-    /// keeps its size to the last digit until its field is typed in.
-    saved_tolerance: Option<(String, f64)>,
-    saved_projected: Option<(String, f64)>,
     datums: [String; 3],
     /// Each datum compartment's own modifier, kept from the record (the panel doesn't offer one yet).
     datum_materials: [Option<MaterialModifier>; 3],
@@ -129,13 +129,13 @@ impl Draft {
             characteristic: Characteristic::Flatness,
             type_chosen: false,
             units: "mm",
+            saved_tolerance: None,
+            saved_projected: None,
             tolerance: "0.1".into(),
             tolerance_text: String::new(),
             diameter: false,
             material: None,
             projected: String::new(),
-            saved_tolerance: None,
-            saved_projected: None,
             datums: Default::default(),
             datum_materials: [None; 3],
             letters: String::new(),
