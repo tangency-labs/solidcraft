@@ -1,5 +1,6 @@
 //! A face moved along the walls it runs into: every face beside it is a plane or a cylinder the
-//! move runs along, so all it does is make those walls longer or shorter ([`slide_face`]).
+//! move runs along, so all it does is make those walls longer or shorter ([`slide_face`]). A cone
+//! moved along its normals is moved along its axis, and slides so too ([`slide_cone`]).
 //!
 //! Not upstream. A half ball that ends a pin, or the half-round bottom of a slot, meets its walls
 //! smoothly. A local operation finds a moved edge again where the new surfaces of its two faces
@@ -16,20 +17,31 @@
 //! parameters. The result passes the local operation's own final gate, and no face that moved or
 //! grew may run through another.
 //!
+//! A cone that runs to its own tip has no crossings to find there either. Each of its points moved
+//! along its own normal leaves the tip: the offset is cut off short of it or opens round it, and
+//! the faces beside the cone meet it there no more. The cone that the offset is a part of is the
+//! same cone further along its axis, tip and all.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::local_operation::{cylinder_axis, refuse_unsound, InputStanding};
+use super::local_operation::{
+    curved_supports, cylinder_axis, keep_analytic, refuse_unsound, InputStanding,
+};
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
-use crate::offset::offset_executive::reach::extended_by_margin;
+use crate::offset::offset_executive::reach::extended_as;
+use crate::offset::offset_faces::outward_move;
 use crate::offset::offset_geometry_creation::{exact_collinear_line, OffsetGeometryCreation};
 use crate::primitive::api_curves::create_line_segment;
 use crate::query::api_queries::face_reach_box;
-use crate::surface::implicit::AnalyticSupport;
+use crate::surface::extend::ConeForm;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self, OldSurface};
 use crate::topology::brep::p3::edit_brep;
@@ -52,6 +64,9 @@ struct Runner {
     ends: [Point3; 2],
     /// The edge gets longer, so the walls beside it do.
     longer: bool,
+    /// Nothing is left of the edge: its ends would come within their tolerances of each other, or
+    /// pass each other.
+    closes: bool,
 }
 
 /// What a move of a face along its walls changes ([`plan`]).
@@ -75,19 +90,74 @@ struct Slide {
 ///
 /// A cancellation, and those of reading the topology; `b` is then as it came in.
 pub fn slide_face(k: &mut Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Result<bool> {
-    let Some(slide) = plan(b, face, by)? else {
-        return Ok(false);
+    match plan(k, b, face, by, true)? {
+        Some(slide) if !slide.runners.iter().any(|r| r.closes) => made(k, b, face, &slide, true),
+        _ => Ok(false),
+    }
+}
+
+/// Moves the conical `face` of the solid `b` by `distance` along its outward normals, where the
+/// faces beside it are planes and cylinders that the cone's axis runs along: the face slides along
+/// its axis (the module's text, solidcraft#46300). Returns the axes of the cylinders run on beside
+/// it, each a point on it and its direction; `None`, with `b` as it came in, for any other face, and
+/// for a move after which a face runs through another or that passes a separate skin of the body.
+///
+/// # Errors
+///
+/// [`OffsetFailure::EdgeVanishes`] where nothing would be left of a straight edge between two of
+/// those faces; those of [`slide_face`], and of reading the surfaces. `b` is then as it came in,
+/// but for a cancellation once the face has moved: work on a copy.
+pub fn slide_cone(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    distance: f64,
+) -> Result<Option<Vec<(Point3, Vec3)>>> {
+    let own = match face_ops::surface(b, face)? {
+        Some(own) => form_of(k, own)?,
+        None => None,
     };
+    let axis = match own {
+        Some(Implicit::Cone {
+            axis, tan_angle, ..
+        }) if tan_angle != 0.0 => axis,
+        _ => return Ok(None),
+    };
+    // (a cone's normal leans along its axis by the same part at each of its points)
+    let by = axis * (distance / outward_move(k, b, face, axis)?);
+    let Some(slide) = plan(k, b, face, by, false)? else {
+        return Ok(None);
+    };
+    if let Some(gone) = slide.runners.iter().find(|r| r.closes) {
+        let closes = OffsetFailure::EdgeVanishes {
+            edge: Some(gone.edge),
+            face: Some(face),
+        };
+        return Err(Failure::new(OP, closes).into_error());
+    }
+    let walls = slide.walls.iter();
+    let rounds = curved_supports(walls.filter_map(|&f| b.face(f).ok()?.surface.as_ref()));
+    if !made(k, b, face, &slide, false)? {
+        return Ok(None);
+    }
+    // (the walls ran on along their nets: a cylinder among them is one again, as after a face's
+    // move by the local operation, solidcraft#33860)
+    keep_analytic(k, b, &rounds).map(Some)
+}
+
+/// Makes `slide` of `face` where the body it gives is sound. `smooth`: only where the face runs
+/// smoothly into a wall, for a face that the local operation moves in every other case.
+fn made(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide, smooth: bool) -> Result<bool> {
     let made = b.with_rollback_untouched(
         |b| {
             // (reading a face's reach can build a surface's cache, so this is asked in here too)
-            if passes_a_skin(k, b, face, slide.by)? || !runs_smoothly_on(k, b, &slide)? {
+            if passes_a_skin(k, b, face, slide.by)? || (smooth && !runs_smoothly_on(k, b, slide)?) {
                 return Ok(false);
             }
             let mut input = InputStanding::of(b)?;
-            apply(k, b, face, &slide)?;
+            apply(k, b, face, slide)?;
             refuse_unsound(k, b, &mut input)?;
-            runs_through(k, b, face, &slide).map(|through| !through)
+            runs_through(k, b, face, slide).map(|through| !through)
         },
         |r| matches!(r, Ok(true)),
     );
@@ -97,24 +167,40 @@ pub fn slide_face(k: &mut Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Resul
     }
 }
 
-/// How far a move by `by` takes `wall` off itself: the part of it square to a plane, or square to
-/// a cylinder's axis. `None` for any other surface.
-fn off_the_wall(wall: &Surface, by: Vec3) -> Option<f64> {
-    if wall.procedural_definition().is_some() {
-        return None;
+/// The plane, cylinder or cone that `s` is, also where an earlier move made it longer and left it
+/// without its label.
+fn form_of(k: &Kernel, s: &Surface) -> Result<Option<Implicit>> {
+    if s.procedural_definition().is_some() {
+        return Ok(None);
     }
-    if let Some((placement, _)) = cylinder_axis(wall) {
-        let axis = placement.z_axis();
-        return Some((by - axis * by.dot(axis)).length());
+    if let Some(form) = ConeForm::read(k, s)? {
+        return Ok(Some(form.implicit()));
     }
-    match AnalyticSupport::of(wall)? {
-        AnalyticSupport::Plane { placement, .. } => Some(by.dot(placement.z_axis()).abs()),
-        _ => None,
-    }
+    // (with no tolerance to spare it is that surface, or none)
+    Ok(analytic_of(k, s, 0.0)?.map(|found| found.implicit))
 }
 
-/// The slide that moving `face` by `by` is, `None` where it is none ([`slide_face`]).
-fn plan(b: &Brep, face: FaceId, by: Vec3) -> Result<Option<Slide>> {
+/// How far a move by `by` takes `wall` off itself: the part of it square to a plane, or square to
+/// a cylinder's axis. `None` for any other surface, and where `labelled` for one without its label.
+fn off_the_wall(k: &Kernel, wall: &Surface, by: Vec3, labelled: bool) -> Result<Option<f64>> {
+    if labelled && AnalyticSupport::of(wall).is_none() {
+        return Ok(None);
+    }
+    Ok(match form_of(k, wall)? {
+        Some(Implicit::Plane { normal, .. }) => Some(by.dot(normal).abs()),
+        Some(Implicit::Cone {
+            axis,
+            tan_angle: 0.0,
+            ..
+        }) => Some((by - axis * by.dot(axis)).length()),
+        _ => None,
+    })
+}
+
+/// The slide that moving `face` by `by` is, `None` where it is none ([`slide_face`]). `labelled`:
+/// only between walls that still have their labels, for a face that the local operation moves
+/// between others.
+fn plan(k: &Kernel, b: &Brep, face: FaceId, by: Vec3, labelled: bool) -> Result<Option<Slide>> {
     let Some(own) = face_ops::surface(b, face)? else {
         return Ok(None);
     };
@@ -157,7 +243,10 @@ fn plan(b: &Brep, face: FaceId, by: Vec3) -> Result<Option<Slide>> {
             if f == face || walls.contains(&f) {
                 continue;
             }
-            let along = face_ops::surface(b, f)?.and_then(|wall| off_the_wall(wall, by));
+            let along = match face_ops::surface(b, f)? {
+                Some(wall) => off_the_wall(k, wall, by, labelled)?,
+                None => None,
+            };
             if along.is_none_or(|off| off.is_nan() || off > slack) {
                 return Ok(None);
             }
@@ -196,8 +285,7 @@ fn runs_smoothly_on(k: &Kernel, b: &mut Brep, slide: &Slide) -> Result<bool> {
 }
 
 /// Edge `e`, which ends at the vertex `v` that moves by `by`, after the move. `None` where it is no
-/// straight edge along the move from a vertex that stays (none of `moved`), or where its ends would
-/// come within their tolerances of each other or pass each other.
+/// straight edge along the move from a vertex that stays (none of `moved`).
 fn runner(
     b: &Brep,
     e: EdgeId,
@@ -222,17 +310,14 @@ fn runner(
     let square = by - unit * by.dot(unit);
     let reach = vertex::tolerance(b, v)? + vertex::tolerance(b, stays)?;
     let left = (new - from).length();
-    if square.length() > 0.25 * b.tolerance()
-        || (new - from).dot(old - from) <= 0.0
-        || left.is_nan()
-        || left <= reach
-    {
+    if square.length() > 0.25 * b.tolerance() {
         return Ok(None);
     }
     Ok(Some(Runner {
         edge: e,
         ends: if start == v { [new, from] } else { [from, new] },
         longer: left > (old - from).length(),
+        closes: (new - from).dot(old - from) <= 0.0 || left.is_nan() || left <= reach,
     }))
 }
 
@@ -299,7 +384,8 @@ fn apply(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide) -> Result<()
                 .iter()
                 .any(|r| r.longer && beside.contains(&r.edge));
             let margin = far * if longer { 1.0 + SPARE } else { SPARE };
-            walls.push((wall, extended_by_margin(k, own, margin, &[])?));
+            let form = ConeForm::read(k, own)?;
+            walls.push((wall, extended_as(k, own, form.as_ref(), margin, &[])?));
         }
         for &v in &slide.vertices {
             let point = b.vertex(v)?.point + slide.by;
