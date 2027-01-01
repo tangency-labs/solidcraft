@@ -5574,6 +5574,58 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// A 1.3 mm round along the tangent chain round a plate's bottom rim, its rounded end and its top
+/// rim, with a 21 mm round in the bend and two 1.6 mm rounds in a notch the chain does not reach
+/// (SolidCraft #45733). It was refused, after minutes, as cutting the plate into pieces: the
+/// middles of its sections were taken as outside the plate. It takes off the closed form of its
+/// kernel case's `method`.
+#[test]
+fn a_rim_round_on_a_plate_with_earlier_rounds_takes_off_its_closed_form() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "45733-rim-round-beside-a-patch-running-out-to-a-point.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b1"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let edges = [
+        [25.0, 0.0, 0.0],
+        [25.0, 0.0, 9.0],
+        [49.8, -0.743, 0.0],
+        [49.8, -0.743, 9.0],
+        [58.0, -4.727, 0.0],
+        [58.0, -4.727, 9.0],
+        [0.506, 0.0, 2.427],
+        [2.353, 0.0, 8.455],
+    ]
+    .map(|p| nearest_edge(&b, p));
+    let before = volume(&b);
+    blend(&b, Blend::Round, &edges, &[1.3], &[], Corners::Filled).unwrap();
+    let quarter = 1.0 - std::f64::consts::FRAC_PI_4;
+    // the area the round takes of a section, and that area's moment about the edge
+    let (area, moment) = (quarter * 1.3 * 1.3, 1.3 * 1.3 * 1.3 * (quarter - 1.0 / 6.0));
+    let slope = (11.0_f64 * 11.0 + 6.5 * 6.5).sqrt();
+    let turn = det::atan2(6.5, 11.0);
+    // the 21 mm round's contact lies 21 tan(turn / 2) from the bend
+    let set_back = 21.0 * (slope - 11.0) / 6.5;
+    let rim = area * (50.0 - 4.5 + slope - 2.0 * set_back)
+        + moment * 11.0 / 6.5
+        + turn * (21.0 * area + moment);
+    let end = PI * (4.5 * area - moment);
+    let taken = before - volume(&b);
+    assert!(
+        (taken - (2.0 * rim + end)).abs() < 1.0e-5,
+        "{taken}, want {}",
+        2.0 * rim + end
+    );
+}
+
 /// The slot bar with a post on its rounded end of the kernel case
 /// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
 /// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle

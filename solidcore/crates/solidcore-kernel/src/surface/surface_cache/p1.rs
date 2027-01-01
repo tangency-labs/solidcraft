@@ -169,6 +169,7 @@ use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::surface::surface::p1::SurfaceBoxes;
 use crate::surface::surface::p5::SS_NONE;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::trim_srf_cache::{POINT_CLASS_EDGE, POINT_CLASS_VERTEX};
 
 thread_local! {
     /// The polar boxes of surface patches this thread's cache trees computed (each a pass over
@@ -4027,8 +4028,15 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     /// Classifies every unclassified leaf inside or outside the face
     /// (`MarkFaceContainment`): each connected region of unknown leaves takes the
     /// class (and face) of a classified neighbour, else that of `PointClassify` at
-    /// the middle of its first node; classes and marks are propagated to the
-    /// parents.
+    /// the middle of its first node that lies on no edge or vertex; classes and marks
+    /// are propagated to the parents.
+    ///
+    /// Upstream asks the first node alone and takes a middle on an edge or a vertex as
+    /// outside. No trim crosses a region, so all its nodes lie on one side, and such a
+    /// middle does not tell which: near a pole a whole node can lie within an edge's
+    /// tolerance (solidcraft#45733: the patch of a round that runs out to a point was
+    /// outside its own face, so no ray met it). A region all of whose middles lie on
+    /// edges or vertices is outside, as upstream.
     ///
     /// # Errors
     ///
@@ -4090,16 +4098,23 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                     None => zone_tol_3d(k, SmallTopoType::NormalSize),
                 };
 
-                let test_pt = self.aux(curr_node)?.uv_domain.evaluate(0.5, 0.5);
-                let (classification, object_in_or_on) =
-                    classifier.point_classify(k, test_pt, src_zone_tol_3d)?;
+                // (not upstream) a leaf's middle on an edge or a vertex tells neither side: the
+                // next leaf of the region is asked
+                found_class = NodeClass::Outside;
+                for &node in &region.nodes {
+                    let test_pt = self.aux(node)?.uv_domain.evaluate(0.5, 0.5);
+                    let (classification, object_in_or_on) =
+                        classifier.point_classify(k, test_pt, src_zone_tol_3d)?;
 
-                // remember the Node is in or out of the Face (SM_PC_FACE)
-                if classification == POINT_CLASS_FACE {
-                    found_class = NodeClass::Inside;
-                    found_face = object_in_or_on;
-                } else {
-                    found_class = NodeClass::Outside;
+                    // remember the Node is in or out of the Face (SM_PC_FACE)
+                    if classification == POINT_CLASS_FACE {
+                        found_class = NodeClass::Inside;
+                        found_face = object_in_or_on;
+                        break;
+                    }
+                    if ![POINT_CLASS_EDGE, POINT_CLASS_VERTEX].contains(&classification) {
+                        break;
+                    }
                 }
             }
 
@@ -4728,6 +4743,108 @@ mod tests {
             Some(first[3])
         );
         assert!(c.patch_at(2, 0, 2, 2).is_err());
+    }
+
+    /// A 2x2 grid of leaves of no class yet, combined into a tree.
+    fn unclassified_grid() -> (SurfaceCache<i64>, Vec<NodeId>) {
+        let mut c = bilinear_cache();
+        let mut tree: Tree<i64> = Tree::new(Some(crate::geom::tree::TreeOwner::SurfaceCache));
+        let mut leaves = Vec::new();
+        for (k, (u, v)) in [(0.0, 0.0), (0.0, 0.5), (0.5, 0.0), (0.5, 0.5)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = tree.add_node(TreeNode {
+                parent: None,
+                child1: None,
+                child2: None,
+                bbox: Extent3d::from_bounds(u, v, 0.0, u + 0.5, v + 0.5, 0.0),
+                aux_type: AuxDataType::BezierSurface,
+                data: NodeData::Surface(SurfaceAux {
+                    split_dir: SplitDir::Unknown,
+                    is_marked: false,
+                    node_class: NodeClass::Unknown,
+                    face: None,
+                    surface: Some(-1),
+                    slot: Some(k),
+                }),
+                geom_type: NodeGeomType::Default,
+            });
+            c.patches_mut().push(BezierPatch {
+                aux: BezierAux2d {
+                    uv_domain: Extent2d::from_bounds(u, v, u + 0.5, v + 0.5),
+                    owning_tree_node: Some(id),
+                    ..BezierAux2d::default()
+                },
+                ..BezierPatch::default()
+            });
+            leaves.push(id);
+        }
+        c.set_tree(Some(tree));
+        c.build_tree_top(&leaves, 2, 2).unwrap();
+        (c, leaves)
+    }
+
+    /// Answers with `first` in turn, then that the point is in face 4.
+    struct Answers {
+        first: Vec<i32>,
+        asked: Vec<Point2>,
+    }
+
+    impl FaceContainmentClassifier<i64> for Answers {
+        fn zone_tol_3d(&mut self, _k: &Kernel, _face: i64) -> Result<f64> {
+            Ok(1.0e-5)
+        }
+
+        fn point_classify(
+            &mut self,
+            _k: &Kernel,
+            uv: Point2,
+            _tol: f64,
+        ) -> Result<(i32, Option<i64>)> {
+            let class = self.first.get(self.asked.len()).copied();
+            self.asked.push(uv);
+            Ok((class.unwrap_or(POINT_CLASS_FACE), Some(4)))
+        }
+    }
+
+    /// Leaves no trim crosses lie on one side of it. A leaf's middle on an edge or a vertex
+    /// does not tell which, so the next one is asked (solidcraft#45733); one outside the face
+    /// tells it at once.
+    #[test]
+    fn a_leaf_s_middle_on_the_boundary_does_not_place_its_region() {
+        use crate::surface::trim_srf_cache::POINT_CLASS_UNKNOWN;
+        let k = Kernel::default();
+        for (first, class, asked) in [
+            (vec![], NodeClass::Inside, 1),
+            (vec![POINT_CLASS_EDGE], NodeClass::Inside, 2),
+            (
+                vec![POINT_CLASS_VERTEX, POINT_CLASS_EDGE],
+                NodeClass::Inside,
+                3,
+            ),
+            (vec![POINT_CLASS_UNKNOWN], NodeClass::Outside, 1),
+            (
+                vec![POINT_CLASS_EDGE, POINT_CLASS_UNKNOWN],
+                NodeClass::Outside,
+                2,
+            ),
+            (vec![POINT_CLASS_EDGE; 4], NodeClass::Outside, 4),
+        ] {
+            let (mut c, leaves) = unclassified_grid();
+            let mut answers = Answers {
+                first: first.clone(),
+                asked: Vec::new(),
+            };
+            c.mark_face_containment_with(&k, &mut answers).unwrap();
+            assert_eq!(answers.asked.len(), asked, "{first:?}");
+            for id in leaves {
+                match c.tree().unwrap().node(id).unwrap().data {
+                    NodeData::Surface(a) => assert_eq!(a.node_class, class, "{first:?}"),
+                    _ => panic!("no data"),
+                }
+            }
+        }
     }
 
     /// A solve's modes override the cache's for its point test without changing the
