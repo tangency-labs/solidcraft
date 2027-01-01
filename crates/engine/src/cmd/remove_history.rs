@@ -570,6 +570,7 @@ fn trial(
     want: (Shape, u64),
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
+    doc.keep_material_in_force(name);
     let in_place = in_place_import.filter(|id| removable.first() == Some(id));
     let mut gone: BTreeSet<u64> = removable.iter().copied().collect();
     if let Some(orig_id) = in_place {
@@ -607,6 +608,8 @@ fn trial(
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
+        // The names below give each face of the frozen body its place in it.
+        f.link_face_numbers = Default::default();
         (orig_id, None)
     } else {
         // The body's creator stays: its body goes just before the base brings the frozen one in.

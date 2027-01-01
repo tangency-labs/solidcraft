@@ -2,8 +2,8 @@
 
 A point cloud is scanned points kept in the design as a reference to model from (#5151): a
 lidar or SLAM map, a photogrammetry result, a part from a handheld scanner. It is drawn as dots
-in the viewport, depth-tested with the bodies, and never becomes a body; nothing in the timeline
-depends on it.
+in the viewport, depth-tested with the bodies. A scan mesh keeps its own copy of the measured
+surface. The cloud remains available as a reference.
 
 ## Files
 
@@ -31,8 +31,10 @@ after the turn.
 
 ## Reloading
 
-A cloud remembers where its file was (`source`, the absolute path it was inserted from), so a
-file that changed can be read again: **Reload from file** in the Edit Point Cloud card, or
+A cloud remembers where its file was (`source`), so a file that changed can be read again. The
+open design has the whole path; a saved one names the file from the design's own folder, as a
+link does, or keeps the whole path for a file on another drive or server. To read it again, use
+**Reload from file** in the Edit Point Cloud card, or
 `pointcloud.reload`. The points, colours, segments, triangles and properties are replaced; the
 name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.
@@ -228,6 +230,72 @@ In **Align Scan**, pick points for the primary plane, direction and **Origin**. 
 preview moves the point cloud, click the points where the preview shows them to add or remove
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
+
+## An open mesh from height samples
+
+For a surface with one height per location, preview the measured patches in a CLI script or
+through MCP. For example, project along the design's Z axis onto XY.
+
+```json
+{"command":"scan.mesh","params":{"cloud":"Tiles","direction":[0,0,1],"max_edge":1.5,"preview":true}}
+```
+
+The command uses the placed points, including hidden ones. To choose a region, pass
+`rows` with distinct zero-based indices into the stored cloud, after any thinning at insert.
+Select between 3 and 2,000,000 samples. The command reports both rows if their heights
+disagree at the same projected location. Use a smaller region or change the direction.
+
+`max_edge` limits each triangle edge in 3D, in millimetres. On a square grid with 1 mm spacing
+a diagonal measures about 1.414 mm. A limit of 1.5 mm keeps these triangles, while 1.4 mm
+leaves the grid empty. Short edges alone cannot prove that the space between samples was
+measured. Inspect the patch areas, boundaries and unused points before applying.
+`spacing_mm` describes the shortest incident edges on the retained mesh, or is null for an
+empty preview. Counts are complete. Lists show up to 100 patches and 4096 rows per category.
+`truncated` flags shorter lists. A boundary always ends with an edge back to its first row.
+
+To add the mesh at the root of the design, run the same request with `preview` set to false
+(the default). Optionally set `body_name` and pass the preview's `source.digest` as
+`expected_digest` to refuse a changed scan. Undo removes the mesh in one step. The mesh
+can be sectioned or exported and keeps its open edges. Reopening requires no scan file.
+
+Call `scan.mesh_source` with the returned `feature` to check the saved settings and the
+source row of each vertex. Use `offset` to page through the vertex and unused row lists,
+4096 entries at a time. Moving the cloud or reloading changed measurements sets `stale`
+without moving or replacing the mesh. Deleting the cloud also sets `missing`. To use new
+measurements, preview and create another mesh.
+
+Pasting a scan mesh in the same design keeps its link to the cloud. When Break Link
+brings in a mesh's history from another design, the measurements stay there. The saved
+rows and settings remain available. The report gives `source.cloud` as 0 and sets both
+`missing` and `stale`, even if a local cloud has the same number as the original.
+
+## A plane through scan points
+
+`construct.plane.best_fit` makes the construction plane nearest three or more picked points (least
+squares), to sketch on a scanned face. It is a command only for now, without a button.
+
+```json
+{"command": "construct.plane.best_fit", "params": {"name": "Top", "points": [
+  {"cloud": "Scan", "point": [0, 0, 5]}, {"cloud": "Scan", "point": [40, 0, 5]},
+  {"cloud": "Scan", "point": [40, 30, 5]}, {"cloud": "Scan", "point": [0, 30, 5]}]}}
+```
+
+- Each scan point is the shown point of the cloud nearest the place given. Up to 1000 points.
+- Fixed points can go with them. A plane on vertices, construction points or sketch points takes no
+  scan points: it follows the model, and one on a scan follows the scan.
+- The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
+  distances from it; and `largest`, the largest of them (mm).
+- Three points give the plane `construct.plane.three_points` makes: it starts at the first, its X
+  runs towards the second, it faces by the order of the picks, and nothing is off it. From four
+  points on, its origin is the middle of the points. Its X and the side it faces still come from
+  the order of the picks, so they turn with the cloud. `reverse` turns either round.
+- A scan point is known by its place in the cloud's file. The plane follows the cloud when it is
+  moved, aligned or given another unit or up axis, and a reload finds the points again whatever
+  their order and whichever others came or went.
+- When the cloud no longer has one of the points (another scan, a point thinned out, the cloud
+  deleted), the plane stays where it was, with a warning to pick its points again.
+- A plane copied with its component, into another design or pasted somewhere else keeps its points
+  where they are; the copy does not follow the cloud.
 
 ## Commands
 

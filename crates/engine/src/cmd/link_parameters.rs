@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{SelectedConfiguration, component_key};
 use crate::params::bad;
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// Parameters one link may set.
 const MAX_LINK_PARAMETERS: usize = 64;
@@ -118,6 +118,10 @@ pub(super) fn set_link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The update builds the part with the new values and refuses ones outside its limits; the
     // command is one edit, so a refusal puts the old values back.
-    let updated = s.execute("component.update_links", &json!({"component": component}))?;
+    let updated = s.execute("component.update_links", &json!({"component": component})).map_err(|error| match error {
+        // The caller ran this command, not the update inside it.
+        EngineError::BadParams { msg, .. } => bad(cmd, msg),
+        other => other,
+    })?;
     Ok(json!({"component": component, "parameters": values, "updated": updated.get("updated").cloned().unwrap_or_else(|| json!([]))}))
 }
