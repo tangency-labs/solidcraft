@@ -2038,8 +2038,10 @@ pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kern
 fn opened_imports_note(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> Option<&'static str> {
     let mut cancelled = false;
     loop {
-        let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
-        let ended = running.iter().all(|checks| {
+        // All of them, not only those that still run: one may have been cancelled before this wait.
+        let reports = opened.model.results.iter().filter_map(|r| r.import_report.as_ref());
+        let checks: Vec<_> = reports.map(|report| report.checks.clone()).collect();
+        let ended = checks.iter().all(|checks| {
             let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
             cancelled |= matches!(end, solidcraft_kernel::ImportCheckWait::Cancelled);
             !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
