@@ -154,12 +154,17 @@
       "inputs": [
         "b4"
       ],
-      "op": "merge_faces_keeping_edges",
+      "op": "merge_faces",
       "outputs": [
         "b5"
       ],
       "params": {
-        "keep_edges": 0
+        "keep": {
+          "kind": "edge",
+          "picked": [],
+          "points": [],
+          "tolerance": 0.0002
+        }
       }
     },
     {
