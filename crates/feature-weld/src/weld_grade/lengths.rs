@@ -9,10 +9,10 @@ use crate::weld_fillet::{MIN_THROAT_PARTS, row_spans};
 use crate::weld_tolerance::Family;
 use solidcraft_kernel::Body;
 
-const EN_GAP: &str = "EN 1993-1-8:2005 4.3.2.2(2), Figure 4.1";
-const EN_ENDS: &str = "EN 1993-1-8:2005 4.3.2.2(4)";
-const EN_MEMBER: &str = "EN 1993-1-8:2005 4.3.2.2(5), Figure 4.1";
-const EN_LENGTH: &str = "EN 1993-1-8:2005 4.5.1(2)";
+const EN_GAP: &str = "EN 1993-1-8:2005 4.3.2.2(2), Figure 4.1, EN 1993-1-8:2024 6.3.2.3";
+const EN_ENDS: &str = "EN 1993-1-8:2005 4.3.2.2(4), EN 1993-1-8:2024 6.3.2.3";
+const EN_MEMBER: &str = "EN 1993-1-8:2005 4.3.2.2(5), Figure 4.1, EN 1993-1-8:2024 6.3.2.3";
+const EN_LENGTH: &str = "EN 1993-1-8:2005 4.5.1(2), EN 1993-1-8:2024 6.5.1(2)";
 const AWS_GAP: &str = "AWS D1.1:2025 4.13.2.1";
 const AWS_LENGTH: &str = "AWS D1.1:2025 4.5.2.4";
 
@@ -311,5 +311,22 @@ mod tests {
         assert_eq!(told(&WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..fillet(4.0, 32.0, 60.0) }, 8.0), [("fillet_length", 32.0, 38.0)]);
         assert!(told(&WeldSettings { quality: Some("ISO 10042-C".into()), ..fillet(4.0, 20.0, 60.0) }, 8.0).is_empty());
         assert!(told(&fillet(4.0, 20.0, 60.0), 3.0).is_empty());
+    }
+
+    /// W230: the limits of the lengths are cited from both editions of EN 1993-1-8.
+    #[test]
+    fn the_length_sources_name_both_editions_w230() {
+        for (source, clauses) in [
+            (EN_GAP, ["4.3.2.2(2)", "6.3.2.3"]),
+            (EN_ENDS, ["4.3.2.2(4)", "6.3.2.3"]),
+            (EN_MEMBER, ["4.3.2.2(5)", "6.3.2.3"]),
+            (EN_LENGTH, ["4.5.1(2)", "6.5.1(2)"]),
+        ] {
+            let named = ["EN 1993-1-8:2005 ", "EN 1993-1-8:2024 "]
+                .iter()
+                .zip(clauses)
+                .all(|(edition, clause)| source.contains(&format!("{edition}{clause}")));
+            assert!(named, "{source}");
+        }
     }
 }
