@@ -2304,6 +2304,47 @@ fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
     }
 }
 
+/// A remembered value that names a parameter the design lacks comes back as what it came to, not
+/// as a name that opens the dialog in an error; where the parameter is there, it stays.
+#[test]
+fn remembered_values_naming_a_missing_parameter_come_back_as_numbers() {
+    use crate::dialogs::Dialog;
+    let dialog = |h: &Harness, id| Dialog::for_command(&h.app, id).unwrap();
+    let mut h = design("mm");
+    h.app.preferences.remember_dialog_values = true;
+    for (name, expression, unit) in [("w", "7 mm", "mm"), ("a", "12 deg", "deg"), ("n", "3", "")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression, "unit": unit})).unwrap();
+    }
+    let mut shell = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &mut shell.kind else { panic!("a shell dialog") };
+    *thickness = "w * 2".into();
+    crate::dialogs::remember(&mut h.app, &shell);
+    let mut draft = dialog(&h, "solid.draft");
+    let Kind::Draft { angle, .. } = &mut draft.kind else { panic!("a draft dialog") };
+    *angle = "a".into();
+    crate::dialogs::remember(&mut h.app, &draft);
+    let mut pattern = dialog(&h, "solid.pattern.circular");
+    let Kind::PatternCirc { count, .. } = &mut pattern.kind else { panic!("a pattern dialog") };
+    *count = "n".into();
+    crate::dialogs::remember(&mut h.app, &pattern);
+    let mut fillet = dialog(&h, "solid.fillet");
+    fillet.extra.insert("type".into(), json!("variable"));
+    fillet.extra.insert("radius2".into(), json!("w / 2"));
+    crate::dialogs::remember(&mut h.app, &fillet);
+    let values = |h: &Harness| {
+        let Kind::Shell { thickness } = dialog(h, "solid.shell").kind else { panic!("a shell dialog") };
+        let Kind::Draft { angle, .. } = dialog(h, "solid.draft").kind else { panic!("a draft dialog") };
+        let Kind::PatternCirc { count, .. } = dialog(h, "solid.pattern.circular").kind else { panic!("a pattern dialog") };
+        let radius2 = dialog(h, "solid.fillet").extra["radius2"].as_str().unwrap().to_string();
+        [thickness, angle, count, radius2]
+    };
+    assert_eq!(values(&h), ["w * 2", "a", "n", "w / 2"]);
+    for name in ["w", "a", "n"] {
+        h.app.run("parameters.delete", json!({"name": name})).unwrap();
+    }
+    assert_eq!(values(&h), ["14 mm", "12 deg", "3", "3.5 mm"]);
+}
+
 /// Remember command dialog values: a length typed without a unit comes back as the same length
 /// in the other design's unit, and as typed where the unit is the same.
 #[test]
