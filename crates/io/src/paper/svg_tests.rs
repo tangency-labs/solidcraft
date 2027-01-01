@@ -361,6 +361,7 @@ fn fuzzed_clips_cut_pictures_in_both_writers() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
     };
+    let mut cases = Vec::with_capacity(240);
     for case in 0..240 {
         let (x, y) = (r(0.0, 20.0), r(0.0, 12.0));
         let rect = Aabb2 { min: p(x, y), max: p(x + r(1.0, 10.0), y + r(1.0, 8.0)) };
@@ -384,30 +385,51 @@ fn fuzzed_clips_cut_pictures_in_both_writers() {
                 Clip::Circle { center: centre, radius }
             }
         };
-        let scene = clipped_picture(clip, rect, true);
-        check_pixels(case, &scene, &clip, rect);
-        // The same clip as the picture's own cuts the PNG's pixels alike.
-        check_pixels(case, &own_clipped_picture(clip, rect), &clip, rect);
-
-        let provider = Provider::default();
-        let text = pictured(&scene, 300.0, &provider);
-        check_asked(case, &provider, &clip);
-        let corners = [rect.min, p(rect.max.x, rect.min.y), rect.max, p(rect.min.x, rect.max.y)];
-        let whole = corners.iter().all(|corner| depth(&clip, *corner) >= 0.0);
-        let clipped_paths = text.matches("<clipPath").count();
-        assert_eq!(clipped_paths, images(&text).iter().filter(|image| image.contains("clip-path")).count(), "case {case}");
-        assert!(clipped_paths <= 1, "case {case}");
-        if whole {
-            assert_eq!(clipped_paths, 0, "case {case}: {clip:?} holds all of {rect:?}");
-        } else if case % 8 == 0 || case % 8 == 1 {
-            // Their middle lies on the picture, so an image shows it unless it's under one pixel.
-            assert_eq!(clipped_paths, 1, "case {case}: {clip:?} crosses {rect:?}");
-        }
-        let nearest = p(clip.bounds().center().x.clamp(rect.min.x, rect.max.x), clip.bounds().center().y.clamp(rect.min.y, rect.max.y));
-        if depth(&clip, nearest) < -1e-6 {
-            assert!(images(&text).is_empty() && provider.asked.borrow().is_empty(), "case {case}: {clip:?} misses {rect:?}");
-        }
+        cases.push((case, rect, clip));
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(case, rect, clip)) = cases.get(i) else { break };
+                        let scene = clipped_picture(clip, rect, true);
+                        check_pixels(case, &scene, &clip, rect);
+                        // The same clip as the picture's own cuts the PNG's pixels alike.
+                        check_pixels(case, &own_clipped_picture(clip, rect), &clip, rect);
+
+                        let provider = Provider::default();
+                        let text = pictured(&scene, 300.0, &provider);
+                        check_asked(case, &provider, &clip);
+                        let corners = [rect.min, p(rect.max.x, rect.min.y), rect.max, p(rect.min.x, rect.max.y)];
+                        let whole = corners.iter().all(|corner| depth(&clip, *corner) >= 0.0);
+                        let clipped_paths = text.matches("<clipPath").count();
+                        assert_eq!(clipped_paths, images(&text).iter().filter(|image| image.contains("clip-path")).count(), "case {case}");
+                        assert!(clipped_paths <= 1, "case {case}");
+                        if whole {
+                            assert_eq!(clipped_paths, 0, "case {case}: {clip:?} holds all of {rect:?}");
+                        } else if case % 8 == 0 || case % 8 == 1 {
+                            // Their middle lies on the picture, so an image shows it unless it's under one pixel.
+                            assert_eq!(clipped_paths, 1, "case {case}: {clip:?} crosses {rect:?}");
+                        }
+                        let nearest =
+                            p(clip.bounds().center().x.clamp(rect.min.x, rect.max.x), clip.bounds().center().y.clamp(rect.min.y, rect.max.y));
+                        if depth(&clip, nearest) < -1e-6 {
+                            assert!(images(&text).is_empty() && provider.asked.borrow().is_empty(), "case {case}: {clip:?} misses {rect:?}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The cut follows the sheet's own pixels: at 2400 dpi a picture is asked for at half that, and the

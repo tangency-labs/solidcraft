@@ -794,36 +794,70 @@ fn routed_curve_sweeps_are_solidcore_ops() {
     let bits = |m: &[Affine; 3]| m.iter().flat_map(|a| a.m.iter().flatten().chain(&a.t).map(|x| x.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
     let ops_bits =
         |m: &[ops::Affine; 3]| m.iter().flat_map(|a| a.m.iter().flatten().chain(&a.t).map(|x| x.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
-    let mut swept = 0;
-    for path in [&rounded, &corner, &curve] {
-        for profile in &profiles {
+    let paths = [&rounded, &corner, &curve];
+    let mut cases = Vec::with_capacity(paths.len() * profiles.len() * 4);
+    for (pi, _) in paths.iter().enumerate() {
+        for (ri, _) in profiles.iter().enumerate() {
             for (frame, of) in [(SweepFrame::Follow, ops::SweepFrame::Follow), (SweepFrame::Translate, ops::SweepFrame::Translate)] {
                 for cap in [true, false] {
-                    let ours = sweep_placed(profile, path, frame, cap);
-                    let (curves, along) = (ops_curves(profile), ops_curves(path));
-                    let exact = match frame {
-                        SweepFrame::Follow => ops::sweep_round_closed_path(&curves, &along, cap),
-                        SweepFrame::Translate => Ok(None),
-                    };
-                    let direct = match exact {
-                        Ok(Some(built)) => Ok(built),
-                        _ => ops::curve_sweep(&curves, &along, of, cap, solidcore_ops::Contract::Closed),
-                    };
-                    match (ours, direct) {
-                        (Ok((b, m)), Ok((ob, om))) => {
-                            assert_eq!(b.to_smb(false).unwrap(), ob.to_smb(false).unwrap(), "{frame:?} {cap} {profile:?} {path:?}");
-                            assert_eq!(bits(&m), ops_bits(&om));
-                            swept += 1;
-                        }
-                        (Err(_), Err(_)) => {}
-                        (ours, direct) => {
-                            panic!("{frame:?} {cap}: {:?} against {:?}", ours.map(|(b, _)| counts(&b)), direct.map(|(b, _)| counts(&b).unwrap()))
-                        }
-                    }
+                    cases.push((pi, ri, frame, of, cap));
                 }
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let swept: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                let paths = &paths;
+                let profiles = &profiles;
+                let bits = &bits;
+                let ops_bits = &ops_bits;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut local = 0usize;
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(pi, ri, frame, of, cap)) = cases.get(idx) else { break };
+                            let path = paths[pi];
+                            let profile = &profiles[ri];
+                            let ours = sweep_placed(profile, path, frame, cap);
+                            let (curves, along) = (ops_curves(profile), ops_curves(path));
+                            let exact = match frame {
+                                SweepFrame::Follow => ops::sweep_round_closed_path(&curves, &along, cap),
+                                SweepFrame::Translate => Ok(None),
+                            };
+                            let direct = match exact {
+                                Ok(Some(built)) => Ok(built),
+                                _ => ops::curve_sweep(&curves, &along, of, cap, solidcore_ops::Contract::Closed),
+                            };
+                            match (ours, direct) {
+                                (Ok((b, m)), Ok((ob, om))) => {
+                                    assert_eq!(b.to_smb(false).unwrap(), ob.to_smb(false).unwrap(), "{frame:?} {cap} {profile:?} {path:?}");
+                                    assert_eq!(bits(&m), ops_bits(&om));
+                                    local += 1;
+                                }
+                                (Err(_), Err(_)) => {}
+                                (ours, direct) => {
+                                    panic!(
+                                        "{frame:?} {cap}: {:?} against {:?}",
+                                        ours.map(|(b, _)| counts(&b)),
+                                        direct.map(|(b, _)| counts(&b).unwrap())
+                                    )
+                                }
+                            }
+                        }
+                        local
+                    })
+                    .expect("spawn routed curve sweep worker")
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     assert!(swept >= 24, "{swept} sweeps compared");
 }
 

@@ -573,32 +573,45 @@ fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
         (0.1, 25.0, Floor::Any),
         (0.05, 40.0, Floor::ItsFormOrItsOwnTorus),
     ];
-    for (arc_deg, cutter_radius, floor) in cases {
-        let at = format!("a {arc_deg} degree arc, cutter radius {cutter_radius}");
-        let tool = run_out_tool(arc_deg, cutter_radius);
-        let arrays = to_arrays(&tool).unwrap();
-        let made = &arrays.reals[&FACE_TORUS_MAJOR_RADIUS];
-        assert_eq!(made.len(), 1, "{at}: the floor is one torus");
-        assert!(rel(made[0], 13.725 + cutter_radius) < 1e-12, "{at}: major radius {}", made[0]);
-        let back = from_arrays(&arrays).unwrap();
-        let again = to_arrays(&back).unwrap();
-        // how many tori the arrays that come back name: the floor, or none where it is its form
-        let named = again.reals.get(&FACE_TORUS_MAJOR_RADIUS).map_or(0, Vec::len);
-        if floor == Floor::ItsOwnTorus || (floor == Floor::ItsFormOrItsOwnTorus && named > 0) {
-            for id in [FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS] {
-                let (was, is) = (&arrays.reals[&id], &again.reals[&id]);
-                assert_eq!(was.len(), is.len(), "{at}: array {id}");
-                for (a, b) in was.iter().zip(is) {
-                    assert!((a - b).abs() <= 8.0 * f64::EPSILON * (1.0 + a.abs()), "{at}: array {id}: {a} came back {b}");
-                }
-            }
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = cases
+            .chunks(2)
+            .map(|chunk| {
+                sc.spawn(move || {
+                    for &(arc_deg, cutter_radius, floor) in chunk {
+                        let at = format!("a {arc_deg} degree arc, cutter radius {cutter_radius}");
+                        let tool = run_out_tool(arc_deg, cutter_radius);
+                        let arrays = to_arrays(&tool).unwrap();
+                        let made = &arrays.reals[&FACE_TORUS_MAJOR_RADIUS];
+                        assert_eq!(made.len(), 1, "{at}: the floor is one torus");
+                        assert!(rel(made[0], 13.725 + cutter_radius) < 1e-12, "{at}: major radius {}", made[0]);
+                        let back = from_arrays(&arrays).unwrap();
+                        let again = to_arrays(&back).unwrap();
+                        // how many tori the arrays that come back name: the floor, or none where it is its form
+                        let named = again.reals.get(&FACE_TORUS_MAJOR_RADIUS).map_or(0, Vec::len);
+                        if floor == Floor::ItsOwnTorus || (floor == Floor::ItsFormOrItsOwnTorus && named > 0) {
+                            for id in [FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS]
+                            {
+                                let (was, is) = (&arrays.reals[&id], &again.reals[&id]);
+                                assert_eq!(was.len(), is.len(), "{at}: array {id}");
+                                for (a, b) in was.iter().zip(is) {
+                                    assert!((a - b).abs() <= 8.0 * f64::EPSILON * (1.0 + a.abs()), "{at}: array {id}: {a} came back {b}");
+                                }
+                            }
+                        }
+                        assert!(super::check(&back, CheckLevel::All).unwrap().is_valid(), "{at}: the tool");
+                        let shaft = make_cylinder([0.0; 3], 15.75, 60.0).unwrap();
+                        let cut = boolean(&shaft, &back, BooleanOp::Subtract).unwrap().unwrap();
+                        let cut = from_arrays(&to_arrays(&cut).unwrap()).unwrap();
+                        assert!(super::check(&cut, CheckLevel::All).unwrap().is_valid(), "{at}: the shaft cut with it");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert!(super::check(&back, CheckLevel::All).unwrap().is_valid(), "{at}: the tool");
-        let shaft = make_cylinder([0.0; 3], 15.75, 60.0).unwrap();
-        let cut = boolean(&shaft, &back, BooleanOp::Subtract).unwrap().unwrap();
-        let cut = from_arrays(&to_arrays(&cut).unwrap()).unwrap();
-        assert!(super::check(&cut, CheckLevel::All).unwrap().is_valid(), "{at}: the shaft cut with it");
-    }
+    });
 }
 
 /// Arrays that name a torus a thousandth off its NURBS form do not put that torus on the form: the
@@ -1037,38 +1050,48 @@ fn circles_and_ellipses_come_back_to_the_bit_from_every_read() {
         let (t, d) = (0.6 * a).det_sin_cos();
         b.transformed(&[[c, -s, 0., 0.], [s * d, c * d, -t, 0.], [s * t, c * t, d, 0.], [at, -at, 0.5 * at, 1.]]).unwrap()
     };
-    for (angle, at) in [(0.0, 0.0), (0.7, 0.0), (0.7, 1000.0), (2.1, 35.3)] {
-        let mut body = Brep::make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
-        for (x, r) in [(5.0, 1.7), (12.0, 0.9), (19.3, 2.3)] {
-            let hole = Brep::make_cylinder([x, 7.0, -1.0], r, 6.0).unwrap();
-            body = body.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
-        }
-        let boss = Brep::make_cylinder([27.0, 9.0, 3.0], 2.1, 5.0).unwrap();
-        body = body.boolean(&boss, BooleanOp::Union).unwrap().unwrap();
-        let (s, c) = 0.4_f64.det_sin_cos();
-        let pin = Brep::make_cylinder([0.0, 0.0, -9.0], 1.3, 18.0).unwrap();
-        let pin = pin.transformed(&[[c, 0., s, 0.], [0., 1., 0., 0.], [-s, 0., c, 0.], [34.0, 10.0, 2.0, 1.]]).unwrap();
-        body = turned(&body.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap(), angle, at);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = [(0.0, 0.0), (0.7, 0.0), (0.7, 1000.0), (2.1, 35.3)]
+            .into_iter()
+            .map(|(angle, at)| {
+                sc.spawn(move || {
+                    let mut body = Brep::make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
+                    for (x, r) in [(5.0, 1.7), (12.0, 0.9), (19.3, 2.3)] {
+                        let hole = Brep::make_cylinder([x, 7.0, -1.0], r, 6.0).unwrap();
+                        body = body.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+                    }
+                    let boss = Brep::make_cylinder([27.0, 9.0, 3.0], 2.1, 5.0).unwrap();
+                    body = body.boolean(&boss, BooleanOp::Union).unwrap().unwrap();
+                    let (s, c) = 0.4_f64.det_sin_cos();
+                    let pin = Brep::make_cylinder([0.0, 0.0, -9.0], 1.3, 18.0).unwrap();
+                    let pin = pin.transformed(&[[c, 0., s, 0.], [0., 1., 0., 0.], [-s, 0., c, 0.], [34.0, 10.0, 2.0, 1.]]).unwrap();
+                    body = turned(&body.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap(), angle, at);
 
-        let (want, volume) = (body.counts().unwrap(), body.volume(1e-9).unwrap());
-        let mut rec = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
-        let fixed = conic_bits(&rec);
-        assert!(rec.edges.iter().any(|e| matches!(e.curve, b::Curve::Ellipse { .. })) && fixed.len() >= 10, "{fixed:?}");
-        // the plate is 45 mm across, so its circles are within that of where it was moved to
-        let far = |c: &Vec<u64>| [at, -at, 0.5 * at].iter().zip(c).all(|(t, v)| (f64::from_bits(*v) - t).abs() < 50.0);
-        assert!(fixed.iter().all(far), "{angle} rad: not {at} out");
-        for round in 1..=4 {
-            let back = Brep::from_record(&rec, true).unwrap();
-            assert_eq!(back.counts().unwrap(), want, "{angle} rad, {at} out, round {round}");
-            assert!(rel(back.volume(1e-9).unwrap(), volume) < 1e-9, "{angle} rad, {at} out, round {round}");
-            rec = back.to_native().unwrap();
-            assert!(conic_bits(&rec) == fixed, "{angle} rad, {at} out, round {round}: a circle or ellipse changed");
+                    let (want, volume) = (body.counts().unwrap(), body.volume(1e-9).unwrap());
+                    let mut rec = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+                    let fixed = conic_bits(&rec);
+                    assert!(rec.edges.iter().any(|e| matches!(e.curve, b::Curve::Ellipse { .. })) && fixed.len() >= 10, "{fixed:?}");
+                    // the plate is 45 mm across, so its circles are within that of where it was moved to
+                    let far = |c: &Vec<u64>| [at, -at, 0.5 * at].iter().zip(c).all(|(t, v)| (f64::from_bits(*v) - t).abs() < 50.0);
+                    assert!(fixed.iter().all(far), "{angle} rad: not {at} out");
+                    for round in 1..=4 {
+                        let back = Brep::from_record(&rec, true).unwrap();
+                        assert_eq!(back.counts().unwrap(), want, "{angle} rad, {at} out, round {round}");
+                        assert!(rel(back.volume(1e-9).unwrap(), volume) < 1e-9, "{angle} rad, {at} out, round {round}");
+                        rec = back.to_native().unwrap();
+                        assert!(conic_bits(&rec) == fixed, "{angle} rad, {at} out, round {round}: a circle or ellipse changed");
+                    }
+                    // a post on the far corner touches none of them
+                    let post = turned(&Brep::make_box([1.0, 15.0, 3.0], [2.0, 2.0, 5.0]).unwrap(), angle, at);
+                    let joined = Brep::from_record(&rec, true).unwrap().boolean(&post, BooleanOp::Union).unwrap().unwrap();
+                    assert!(conic_bits(&joined.to_native().unwrap()) == fixed, "{angle} rad, {at} out: changed by the Join");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        // a post on the far corner touches none of them
-        let post = turned(&Brep::make_box([1.0, 15.0, 3.0], [2.0, 2.0, 5.0]).unwrap(), angle, at);
-        let joined = Brep::from_record(&rec, true).unwrap().boolean(&post, BooleanOp::Union).unwrap().unwrap();
-        assert!(conic_bits(&joined.to_native().unwrap()) == fixed, "{angle} rad, {at} out: changed by the Join");
-    }
+    });
 }
 
 /// A conic's Y axis from the arrays counts only where it squares with the axis and reference

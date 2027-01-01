@@ -188,17 +188,26 @@ fn offset_face_beside_a_round_all_round_a_spline_outline_moves_the_round() {
     let outline = crate::sweeps::Curve::Nurbs { degree: 3, points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(), knots };
     let plain = Brep::extrude(&[outline], [0.0, 0.0, 1.0], 25.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
     let section = volume(&plain) / 25.0;
-    // through the record, as the app hands SMLib a body
-    let rounded = Brep::from_record(&plain.fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6).unwrap().to_native().unwrap(), true).unwrap();
+    let rounded_rec = plain.fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6).unwrap().to_native().unwrap();
+    let rounded = Brep::from_record(&rounded_rec, true).unwrap();
     let round = volume(&plain) - volume(&rounded);
+    let rounded_faces = rounded.counts().unwrap()[0];
     // the round's section (1 - pi/4) 1.6^2 along the outline, some 158 mm round
     assert!((round / ((1.0 - std::f64::consts::FRAC_PI_4) * 1.6 * 1.6) - 158.0).abs() < 10.0, "round {round}");
-    for (distance, height) in [(10.0, 35.0), (-2.0, 23.0)] {
-        let moved = rounded.offset_faces(&[[0.0, 0.0, 25.0]], 0.1, distance).unwrap();
-        shot(&moved, &format!("offset_face_spline_round_{distance}"));
-        assert_close(volume(&moved), section * height - round, 1e-7, "moved top");
-        assert_eq!(moved.counts().unwrap()[0], rounded.counts().unwrap()[0], "the same faces");
-    }
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let r2 = Brep::from_record(&rounded_rec, true).unwrap();
+            let moved = r2.offset_faces(&[[0.0, 0.0, 25.0]], 0.1, -2.0).unwrap();
+            shot(&moved, "offset_face_spline_round_-2");
+            assert_close(volume(&moved), section * 23.0 - round, 1e-7, "moved top");
+            assert_eq!(moved.counts().unwrap()[0], rounded_faces, "the same faces");
+        });
+        let moved = rounded.offset_faces(&[[0.0, 0.0, 25.0]], 0.1, 10.0).unwrap();
+        shot(&moved, "offset_face_spline_round_10");
+        assert_close(volume(&moved), section * 35.0 - round, 1e-7, "moved top");
+        assert_eq!(moved.counts().unwrap()[0], rounded_faces, "the same faces");
+        h.join().unwrap();
+    });
 }
 
 /// Moving the top of a closed hollow out keeps the hollow (#18570): the faces moved are rebuilt
@@ -326,10 +335,15 @@ fn a_shell_whose_walls_would_meet_is_refused_as_such() {
     let notch = Brep::make_box([25.0, -5.0, -5.0], [10.0, 10.0, 20.0]).unwrap();
     let part = block.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap().boolean(&notch, BooleanOp::Subtract).unwrap().unwrap();
     let bottom = [[50.0, 30.0, 0.0]];
-    assert_eq!(part.shell(&bottom, 0.1, -2.0).unwrap_err(), Error::WallsTouch);
-    for t in [1.5, 2.5] {
-        shot(&part.shell(&bottom, 0.1, -t).unwrap(), &format!("shell-4711-{t}"));
-    }
+    let p1 = part.try_clone().unwrap();
+    let p2 = part.try_clone().unwrap();
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(move || shot(&p1.shell(&bottom, 0.1, -1.5).unwrap(), "shell-4711-1.5"));
+        let h2 = sc.spawn(move || shot(&p2.shell(&bottom, 0.1, -2.5).unwrap(), "shell-4711-2.5"));
+        assert_eq!(part.shell(&bottom, 0.1, -2.0).unwrap_err(), Error::WallsTouch);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    });
 }
 
 #[test]
@@ -404,29 +418,51 @@ fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
 /// On the 20 cube's edge y = z = 20, 3 -> 1 takes 18.5377834 whichever end is the start.
 #[test]
 fn a_variable_round_follows_its_law() {
-    let c = cube(20.0);
     let knots = [0.0, 0.0, 1.0, 1.0];
-    let r = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
-    shot(&r, "variable-3-1");
-    assert_close(volume(&r), 8000.0 - 18.5377834, 1e-5, "linear law");
-    let back = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [20.0, 20.0, 20.0], 1, &knots, &[1.0, 3.0]).unwrap();
-    assert_close(volume(&back), volume(&r), 1e-7, "reversed");
-    assert!(c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.5, 1.0, 1.0], &[3.0, 1.0]).is_err());
-    assert!(matches!(c.fillet_variable([90.0, 90.0, 90.0], 0.1, [0.0; 3], 1, &knots, &[3.0, 1.0]), Err(Error::NoMatch { .. })));
-    // A quadratic law with control radii 4, 1, 4, r(t) = 4(1 − t)² + 2t(1 − t) + 4t²: 39.019820.
-    let quad = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[4.0, 1.0, 4.0]).unwrap();
-    shot(&quad, "variable-quadratic");
-    assert_close(volume(&quad), 8000.0 - 39.019820, 1e-5, "quadratic law");
-    // Down to zero at the far end: the round closes to the edge's end point, 22.594877.
-    let zero = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[4.0, 0.0]).unwrap();
-    shot(&zero, "variable-to-zero");
-    assert_close(volume(&zero), 8000.0 - 22.594877, 1e-5, "down to zero");
-    // A law down to zero inside the edge would pinch the round to a point: refused.
-    let pinch = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[4.0, 0.0, 4.0]);
-    assert!(pinch.is_err(), "a law pinching to zero inside the edge");
-    let smooth_knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
-    let smooth = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 3, &smooth_knots, &[4.0, 10.0 / 3.0, 2.0, 2.0, 2.0, 10.0 / 3.0, 4.0]);
-    shot(&smooth.unwrap(), "variable-smooth-4-2-4");
+    std::thread::scope(|sc| {
+        let h_lin = sc.spawn(|| {
+            let c = cube(20.0);
+            let r = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+            shot(&r, "variable-3-1");
+            let vr = volume(&r);
+            assert_close(vr, 8000.0 - 18.5377834, 1e-5, "linear law");
+            assert!(c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.5, 1.0, 1.0], &[3.0, 1.0]).is_err());
+            assert!(matches!(c.fillet_variable([90.0, 90.0, 90.0], 0.1, [0.0; 3], 1, &knots, &[3.0, 1.0]), Err(Error::NoMatch { .. })));
+            vr
+        });
+        let h_back = sc.spawn(|| {
+            let c = cube(20.0);
+            let back = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [20.0, 20.0, 20.0], 1, &knots, &[1.0, 3.0]).unwrap();
+            volume(&back)
+        });
+        let h_quad = sc.spawn(|| {
+            let c = cube(20.0);
+            // A quadratic law with control radii 4, 1, 4, r(t) = 4(1 − t)² + 2t(1 − t) + 4t²: 39.019820.
+            let quad = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[4.0, 1.0, 4.0]).unwrap();
+            shot(&quad, "variable-quadratic");
+            assert_close(volume(&quad), 8000.0 - 39.019820, 1e-5, "quadratic law");
+        });
+        let h_zero = sc.spawn(|| {
+            let c = cube(20.0);
+            // Down to zero at the far end: the round closes to the edge's end point, 22.594877.
+            let zero = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[4.0, 0.0]).unwrap();
+            shot(&zero, "variable-to-zero");
+            assert_close(volume(&zero), 8000.0 - 22.594877, 1e-5, "down to zero");
+            // A law down to zero inside the edge would pinch the round to a point: refused.
+            let pinch = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[4.0, 0.0, 4.0]);
+            assert!(pinch.is_err(), "a law pinching to zero inside the edge");
+        });
+        let c = cube(20.0);
+        let smooth_knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let smooth =
+            c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 3, &smooth_knots, &[4.0, 10.0 / 3.0, 2.0, 2.0, 2.0, 10.0 / 3.0, 4.0]);
+        shot(&smooth.unwrap(), "variable-smooth-4-2-4");
+        let vr = h_lin.join().unwrap();
+        let vb = h_back.join().unwrap();
+        assert_close(vb, vr, 1e-7, "reversed");
+        h_quad.join().unwrap();
+        h_zero.join().unwrap();
+    });
 }
 
 /// A law with a corner (4 → 2 → 4, straight on both halves) on the 20 cube's edge y = z = 20: the

@@ -89,8 +89,12 @@ fn later_frames_fit_to_each_earlier_groups_actual_placement() {
             assert!((bounds.min.y - low).abs() < 1e-6 && (bounds.max.y - high).abs() < 1e-6, "{name}: {bounds:?}");
         }
     };
-    check(&doc);
-    check(&Document::from_json(&doc.to_json()).unwrap());
+    let roundtripped = Document::from_json(&doc.to_json()).unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| check(&doc));
+        check(&roundtripped);
+        h.join().unwrap();
+    });
 }
 
 #[test]
@@ -177,7 +181,11 @@ fn i_beams_fit_to_an_earlier_channel_with_a_gap_wider_than_its_root_radius() {
         }
         uprights.iter().map(|bb| bb.min.y).collect::<Vec<f64>>()
     };
-    let (flush, gapped) = (ends("0"), ends("10"));
+    let (flush, gapped) = std::thread::scope(|s| {
+        let h = s.spawn(|| ends("0"));
+        let gapped = ends("10");
+        (h.join().unwrap(), gapped)
+    });
     for (f, g) in flush.iter().zip(&gapped) {
         assert!((g - (f + 10.0)).abs() < 1e-6, "with no gap the end is at {f}, with 10 at {g}");
     }
@@ -203,8 +211,11 @@ fn a_tube_passing_through_an_earlier_tube_stands_off_it_by_the_weld_gap() {
         assert_eq!(made.len(), 2, "gap {gap}: {made:?}");
         (made[0].max.y, made[1].min.y)
     };
-    let (below, above) = pieces("0");
-    assert!((below + 20.0).abs() < 1e-6 && (above - 20.0).abs() < 1e-6, "{below} {above}");
-    let (below, above) = pieces("2");
-    assert!((below + 22.0).abs() < 1e-6 && (above - 22.0).abs() < 1e-6, "{below} {above}");
+    let ((below0, above0), (below2, above2)) = std::thread::scope(|s| {
+        let h = s.spawn(|| pieces("0"));
+        let p2 = pieces("2");
+        (h.join().unwrap(), p2)
+    });
+    assert!((below0 + 20.0).abs() < 1e-6 && (above0 - 20.0).abs() < 1e-6, "{below0} {above0}");
+    assert!((below2 + 22.0).abs() < 1e-6 && (above2 - 22.0).abs() < 1e-6, "{below2} {above2}");
 }

@@ -155,9 +155,11 @@ fn poly2(v: &Value) -> Result<Poly2, String> {
 /// A rational polynomial patch `(hx, hy, hz) / hw` on a parameter box: the `param` truth.
 #[derive(Clone, Debug)]
 pub struct ParamPatch {
-    hom: [Poly2; 4],
-    dhu: [Poly2; 4],
-    dhv: [Poly2; 4],
+    hom: [Vec<(usize, usize, f64)>; 4],
+    dhu: [Vec<(usize, usize, f64)>; 4],
+    dhv: [Vec<(usize, usize, f64)>; 4],
+    rows: usize,
+    cols: usize,
     domain: [f64; 4],
     /// Seeds: the 41 x 41 grid of the domain (u major), with the patch evaluated there.
     seeds: Vec<(f64, f64, V3)>,
@@ -319,18 +321,33 @@ fn quadric_distance(p: V3, center: V3, axes: &[V3; 3], abc: V3, signs: Option<V3
     e.abs() / norm(grad)
 }
 
-/// `c(u, w)` with the powers `up[i] = u**i`, `wp[j] = w**j` precomputed (the same `pow` calls
-/// numpy makes, once per exponent instead of once per term).
-fn p2_eval_pow(c: &Poly2, up: &[f64], wp: &[f64]) -> f64 {
-    let mut out = 0.0;
-    for (row, &ui) in c.iter().zip(up) {
-        for (&cij, &wj) in row.iter().zip(wp) {
+/// Sparse non-zero terms of `c` in exact `(i, j)` iteration order for bit-identical summation.
+fn p2_sparse(c: &Poly2) -> Vec<(usize, usize, f64)> {
+    let mut out = Vec::new();
+    for (i, row) in c.iter().enumerate() {
+        for (j, &cij) in row.iter().enumerate() {
             if cij != 0.0 {
-                out += cij * ui * wj;
+                out.push((i, j, cij));
             }
         }
     }
     out
+}
+
+#[inline]
+fn p2_eval_sparse(terms: &[(usize, usize, f64)], up: &[f64], wp: &[f64]) -> f64 {
+    let mut out = 0.0;
+    for &(i, j, cij) in terms {
+        out += cij * up[i] * wp[j];
+    }
+    out
+}
+
+#[inline]
+fn fill_pow_table(x: f64, n: usize, buf: &mut [f64]) {
+    for (i, slot) in buf.iter_mut().take(n).enumerate() {
+        *slot = powi_np(x, i);
+    }
 }
 
 fn pow_table(x: f64, n: usize) -> Vec<f64> {
@@ -353,60 +370,88 @@ const N_SEED: usize = 41;
 
 impl ParamPatch {
     fn new(hom: [Poly2; 4], domain: [f64; 4]) -> ParamPatch {
-        let dhu = [p2_du(&hom[0]), p2_du(&hom[1]), p2_du(&hom[2]), p2_du(&hom[3])];
-        let dhv = [p2_dv(&hom[0]), p2_dv(&hom[1]), p2_dv(&hom[2]), p2_dv(&hom[3])];
-        let mut patch = ParamPatch { hom, dhu, dhv, domain, seeds: Vec::new() };
+        let rows = hom.iter().map(Vec::len).max().unwrap_or(1);
+        let cols = hom.iter().flat_map(|c| c.iter().map(Vec::len)).max().unwrap_or(1);
+        let dhu = [p2_sparse(&p2_du(&hom[0])), p2_sparse(&p2_du(&hom[1])), p2_sparse(&p2_du(&hom[2])), p2_sparse(&p2_du(&hom[3]))];
+        let dhv = [p2_sparse(&p2_dv(&hom[0])), p2_sparse(&p2_dv(&hom[1])), p2_sparse(&p2_dv(&hom[2])), p2_sparse(&p2_dv(&hom[3]))];
+        let hom = [p2_sparse(&hom[0]), p2_sparse(&hom[1]), p2_sparse(&hom[2]), p2_sparse(&hom[3])];
         let us = linspace(domain[0], domain[1], N_SEED);
         let vs = linspace(domain[2], domain[3], N_SEED);
+        let up_grid: Vec<Vec<f64>> = us.iter().map(|&u| pow_table(u, rows)).collect();
+        let vp_grid: Vec<Vec<f64>> = vs.iter().map(|&v| pow_table(v, cols)).collect();
         let mut seeds = Vec::with_capacity(N_SEED * N_SEED);
-        for &u in &us {
-            for &v in &vs {
-                seeds.push((u, v, patch.eval(u, v)));
+        for (ui, &u) in us.iter().enumerate() {
+            let up = &up_grid[ui];
+            for (vi, &v) in vs.iter().enumerate() {
+                let vp = &vp_grid[vi];
+                let h = [0, 1, 2, 3].map(|k| p2_eval_sparse(&hom[k], up, vp));
+                seeds.push((u, v, [h[0] / h[3], h[1] / h[3], h[2] / h[3]]));
             }
         }
-        patch.seeds = seeds;
-        patch
-    }
-
-    fn pows(&self, u: f64, v: f64) -> (Vec<f64>, Vec<f64>) {
-        let rows = self.hom.iter().map(Vec::len).max().unwrap_or(1);
-        let cols = self.hom.iter().flat_map(|c| c.iter().map(Vec::len)).max().unwrap_or(1);
-        (pow_table(u, rows), pow_table(v, cols))
+        ParamPatch { hom, dhu, dhv, rows, cols, domain, seeds }
     }
 
     pub fn eval(&self, u: f64, v: f64) -> V3 {
-        let (up, vp) = self.pows(u, v);
-        let h = [0, 1, 2, 3].map(|k| p2_eval_pow(&self.hom[k], &up, &vp));
-        [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+        if self.rows <= 16 && self.cols <= 16 {
+            let (mut up, mut vp) = ([0.0; 16], [0.0; 16]);
+            fill_pow_table(u, self.rows, &mut up);
+            fill_pow_table(v, self.cols, &mut vp);
+            let h = [0, 1, 2, 3].map(|k| p2_eval_sparse(&self.hom[k], &up[..self.rows], &vp[..self.cols]));
+            [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+        } else {
+            let (up, vp) = (pow_table(u, self.rows), pow_table(v, self.cols));
+            let h = [0, 1, 2, 3].map(|k| p2_eval_sparse(&self.hom[k], &up, &vp));
+            [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+        }
     }
 
-    fn derivs(&self, u: f64, v: f64) -> (V3, V3, V3) {
-        let (up, vp) = self.pows(u, v);
-        let h = [0, 1, 2, 3].map(|k| p2_eval_pow(&self.hom[k], &up, &vp));
-        let hu = [0, 1, 2, 3].map(|k| p2_eval_pow(&self.dhu[k], &up, &vp));
-        let hv = [0, 1, 2, 3].map(|k| p2_eval_pow(&self.dhv[k], &up, &vp));
+    #[inline]
+    fn derivs_with(&self, up: &[f64], vp: &[f64]) -> (V3, V3, V3) {
+        let h = [0, 1, 2, 3].map(|k| p2_eval_sparse(&self.hom[k], up, vp));
+        let hu = [0, 1, 2, 3].map(|k| p2_eval_sparse(&self.dhu[k], up, vp));
+        let hv = [0, 1, 2, 3].map(|k| p2_eval_sparse(&self.dhv[k], up, vp));
         let s: V3 = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
         let su: V3 = [0, 1, 2].map(|k| (hu[k] - s[k] * hu[3]) / h[3]);
         let sv: V3 = [0, 1, 2].map(|k| (hv[k] - s[k] * hv[3]) / h[3]);
         (s, su, sv)
     }
 
+    fn derivs(&self, u: f64, v: f64) -> (V3, V3, V3) {
+        if self.rows <= 16 && self.cols <= 16 {
+            let (mut up, mut vp) = ([0.0; 16], [0.0; 16]);
+            fill_pow_table(u, self.rows, &mut up);
+            fill_pow_table(v, self.cols, &mut vp);
+            self.derivs_with(&up[..self.rows], &vp[..self.cols])
+        } else {
+            let (up, vp) = (pow_table(u, self.rows), pow_table(v, self.cols));
+            self.derivs_with(&up, &vp)
+        }
+    }
+
     /// `param_distance`: Gauss-Newton closest point from the 12 nearest grid seeds in turn,
     /// clamped to the domain, until one lands within 1e-12.
     pub fn distance(&self, x: V3) -> f64 {
-        let d2: Vec<f64> = self
-            .seeds
-            .iter()
-            .map(|&(_, _, g)| {
-                let d = sub(x, g);
-                d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
-            })
-            .collect();
-        let mut order: Vec<usize> = (0..d2.len()).collect();
-        order.sort_by(|&a, &b| d2[a].total_cmp(&d2[b]));
+        const TOP: usize = 12;
+        let mut top = [(f64::INFINITY, usize::MAX); TOP];
+        let mut count = 0usize;
+        for (idx, &(_, _, g)) in self.seeds.iter().enumerate() {
+            let d = sub(x, g);
+            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if count < TOP || d2.total_cmp(&top[count - 1].0).is_lt() {
+                let mut pos = count.min(TOP - 1);
+                if count < TOP {
+                    count += 1;
+                }
+                while pos > 0 && d2.total_cmp(&top[pos - 1].0).is_lt() {
+                    top[pos] = top[pos - 1];
+                    pos -= 1;
+                }
+                top[pos] = (d2, idx);
+            }
+        }
         let d0 = self.domain;
         let mut out = f64::INFINITY;
-        for &seed in order.iter().take(12) {
+        for &(_, seed) in &top[..count] {
             if !(out > 1e-12) {
                 break;
             }
@@ -425,8 +470,14 @@ impl ParamPatch {
                 }
                 let du = (a22 * b1 - a12 * b2) / det;
                 let dv = (a11 * b2 - a12 * b1) / det;
-                u = clip(u + du, d0[0], d0[1]);
-                v = clip(v + dv, d0[2], d0[3]);
+                let un = clip(u + du, d0[0], d0[1]);
+                let vn = clip(v + dv, d0[2], d0[3]);
+                let converged = un.to_bits() == u.to_bits() && vn.to_bits() == v.to_bits();
+                u = un;
+                v = vn;
+                if converged {
+                    break;
+                }
             }
             out = np_minimum(out, norm(sub(self.eval(u, v), x)));
         }

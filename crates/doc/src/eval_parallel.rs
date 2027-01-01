@@ -958,17 +958,43 @@ mod tests {
             doc.feature_mut(ch_id).unwrap().component = comp;
         }
 
-        for validation in [kernel::Validation::EachStep, kernel::Validation::EachFeature] {
-            // Sequential baseline with caching enabled (identical cache keys & Relative stamping).
-            let mut sequential = Model::new();
-            sequential.set_validation(validation);
-            let seq_counts = cost_tests::counted(|| without_parallel(|| sequential.evaluate(&doc)));
-
-            // Full from-scratch baseline (`no_cache = true`, skips cache & Relative stamping).
-            let mut no_cache = Model::new();
-            no_cache.set_validation(validation);
-            no_cache.no_cache = true;
-            no_cache.evaluate(&doc);
+        let validations = [kernel::Validation::EachStep, kernel::Validation::EachFeature];
+        // Run the 4 independent single-threaded baselines (sequential & no_cache for both
+        // validation modes) concurrently across workers, then verify parallel parity for each.
+        let mut seq_out: [Option<(Model, cost_tests::Counts)>; 2] = [None, None];
+        let mut nc_out: [Option<Model>; 2] = [None, None];
+        std::thread::scope(|s| {
+            let h_seq0 = s.spawn(|| {
+                let mut m = Model::new();
+                m.set_validation(validations[0]);
+                let c = cost_tests::counted(|| without_parallel(|| m.evaluate(&doc)));
+                (m, c)
+            });
+            let h_nc0 = s.spawn(|| {
+                let mut m = Model::new();
+                m.set_validation(validations[0]);
+                m.no_cache = true;
+                m.evaluate(&doc);
+                m
+            });
+            let h_seq1 = s.spawn(|| {
+                let mut m = Model::new();
+                m.set_validation(validations[1]);
+                let c = cost_tests::counted(|| without_parallel(|| m.evaluate(&doc)));
+                (m, c)
+            });
+            let mut m_nc1 = Model::new();
+            m_nc1.set_validation(validations[1]);
+            m_nc1.no_cache = true;
+            m_nc1.evaluate(&doc);
+            nc_out[1] = Some(m_nc1);
+            seq_out[0] = Some(h_seq0.join().unwrap());
+            nc_out[0] = Some(h_nc0.join().unwrap());
+            seq_out[1] = Some(h_seq1.join().unwrap());
+        });
+        for (vi, validation) in validations.into_iter().enumerate() {
+            let (sequential, seq_counts) = seq_out[vi].take().unwrap();
+            let no_cache = nc_out[vi].take().unwrap();
 
             let mut parallel = Model::new();
             parallel.set_validation(validation);
@@ -1111,13 +1137,19 @@ mod tests {
             with_cores(4, || model.evaluate(doc));
             (PREFETCHED.with(std::cell::Cell::get) - from, model)
         };
-        let (ahead, _) = prefetched(&before_sheet);
-        let (with_sheet, parallel) = prefetched(&doc);
+        let ((ahead, _), (with_sheet, parallel), sequential) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| prefetched(&before_sheet));
+            let h2 = s.spawn(|| {
+                let mut sequential = Model::new();
+                without_parallel(|| sequential.evaluate(&doc));
+                sequential
+            });
+            let p = prefetched(&doc);
+            (h1.join().unwrap(), p, h2.join().unwrap())
+        });
         assert!(ahead >= 6, "each part's block and hole are worked out ahead: {ahead}");
         assert_eq!(with_sheet, ahead, "the same features as without the sheet metal and what follows it");
 
-        let mut sequential = Model::new();
-        without_parallel(|| sequential.evaluate(&doc));
         assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
         assert_eq!(parallel.state().surface_sheets.len(), 1, "the bracket is sheet metal");
         assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
@@ -1161,15 +1193,21 @@ mod tests {
             let work = cost_tests::counted(|| with_cores(4, || model.evaluate(doc)));
             (PREFETCHED.with(std::cell::Cell::get) - from, work.prefetched_taken, model)
         };
-        let (ahead, ahead_taken, _) = prefetched(&at_the_limit);
-        let (past, past_taken, parallel) = prefetched(&doc);
+        let ((ahead, ahead_taken, _), (past, past_taken, parallel), sequential) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| prefetched(&at_the_limit));
+            let h2 = s.spawn(|| {
+                let mut sequential = Model::new();
+                without_parallel(|| sequential.evaluate(&doc));
+                sequential
+            });
+            let p = prefetched(&doc);
+            (h1.join().unwrap(), p, h2.join().unwrap())
+        });
         assert!(ahead >= 6 && ahead_taken >= 6, "each part's block and hole are worked out ahead: {ahead}, {ahead_taken} taken");
         assert_eq!((past, past_taken), (ahead, ahead_taken), "the same features as the design cut at the limit, none past it");
         let last = parallel.results.len() - 1;
         assert!(crate::naming::past_limit(&parallel.results[last - 1].state), "the design goes past the naming depth limit");
 
-        let mut sequential = Model::new();
-        without_parallel(|| sequential.evaluate(&doc));
         assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
         assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
     }

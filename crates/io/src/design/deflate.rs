@@ -83,21 +83,48 @@ mod tests {
     /// length does at the pieces' and the steps' ends, and hardly larger than one encoder's.
     #[test]
     fn pieces_read_back_as_one_stream() {
-        for length in [1, STEP, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE + 3 * STEP + 17] {
-            let bytes = sample(length);
-            for level in [1, 6, 9] {
-                let stream = deflated(&bytes, level).unwrap().concat();
-                let mut back = Vec::new();
-                let mut decoder = flate2::bufread::DeflateDecoder::new(stream.as_slice());
-                decoder.read_to_end(&mut back).unwrap();
-                assert!(back == bytes, "{length} bytes at level {level}");
-                assert_eq!(decoder.total_in(), stream.len() as u64, "nothing follows the stream's end");
-                let mut one = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
-                std::io::Write::write_all(&mut one, &bytes).unwrap();
-                let one = one.finish().unwrap().len();
-                assert!(stream.len() <= one + one / 100 + 64, "{length} bytes at level {level}: {} against {one}", stream.len());
+        let samples: Vec<(usize, Vec<u8>)> =
+            [1, STEP, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE + 3 * STEP + 17].into_iter().map(|length| (length, sample(length))).collect();
+        let mut cases = Vec::with_capacity(samples.len() * 3);
+        for s_idx in 0..samples.len() {
+            for level in [1u32, 6, 9] {
+                cases.push((s_idx, level));
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    let cases = &cases;
+                    let samples = &samples;
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(s_idx, level)) = cases.get(idx) else { break };
+                                let (length, bytes) = &samples[s_idx];
+                                let stream = deflated(bytes, level).unwrap().concat();
+                                let mut back = Vec::new();
+                                let mut decoder = flate2::bufread::DeflateDecoder::new(stream.as_slice());
+                                decoder.read_to_end(&mut back).unwrap();
+                                assert!(back == *bytes, "{length} bytes at level {level}");
+                                assert_eq!(decoder.total_in(), stream.len() as u64, "nothing follows the stream's end");
+                                let mut one = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+                                std::io::Write::write_all(&mut one, bytes).unwrap();
+                                let one = one.finish().unwrap().len();
+                                assert!(stream.len() <= one + one / 100 + 64, "{length} bytes at level {level}: {} against {one}", stream.len());
+                            }
+                        })
+                        .expect("spawn deflate stream worker")
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     #[test]

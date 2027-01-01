@@ -180,21 +180,45 @@ fn hostile_documents_walk_as_before() {
     // Few component ids and parents drawn from them, so repeats, missing parents, cycles and
     // duplicated ids all come up.
     let mut state = 4032;
-    for round in 0..300 {
-        let n = next(&mut state) % 40;
-        let components = 1 + next(&mut state) % 12;
-        let occurrences = (0..n)
-            .map(|i| {
-                let id = if next(&mut state).is_multiple_of(9) { i / 2 } else { i + 1 };
-                let component = 1 + next(&mut state) % components;
-                let parent = next(&mut state) % (components + 2);
-                occurrence(id, component, parent)
+    let docs: Vec<(usize, Document)> = (0..300)
+        .map(|round| {
+            let n = next(&mut state) % 40;
+            let components = 1 + next(&mut state) % 12;
+            let occurrences = (0..n)
+                .map(|i| {
+                    let id = if next(&mut state).is_multiple_of(9) { i / 2 } else { i + 1 };
+                    let component = 1 + next(&mut state) % components;
+                    let parent = next(&mut state) % (components + 2);
+                    occurrence(id, component, parent)
+                })
+                .collect();
+            (round, with(occurrences))
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(docs.len().max(1));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next_idx = &next_idx;
+                let docs = &docs;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((round, doc)) = docs.get(i) else { break };
+                            assert_eq!(doc.placements(), scanning_placements(doc), "round {round}");
+                            assert_eq!(same_inside(doc), Ok(()), "round {round}");
+                        }
+                    })
+                    .expect("spawn hostile walk worker")
             })
             .collect();
-        let doc = with(occurrences);
-        assert_eq!(doc.placements(), scanning_placements(&doc), "round {round}");
-        assert_eq!(same_inside(&doc), Ok(()), "round {round}");
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A generated assembly of `top` modules, each holding `parts` parts, each part holding `pins`

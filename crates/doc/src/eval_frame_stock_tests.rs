@@ -26,11 +26,11 @@ fn certify_stock_reference(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
         .iter()
         .zip(ids)
         .map(|((index, _), id)| {
-            let record = id.and_then(|id| {
+            let record = id.as_deref().and_then(|id| {
                 if path_route {
-                    return path_records.get(&id).cloned();
+                    return path_records.get(id).cloned();
                 }
-                stock_record_reference(doc, vals, f, st, profile, &id)
+                stock_record_reference(doc, vals, f, st, profile, id)
             });
             (*index, record)
         })
@@ -309,25 +309,49 @@ fn random_frames_match_member_by_member() {
         seed ^= seed << 17;
         seed % n
     };
-    let mut made = 0;
-    for case in 0..6 {
-        let count = 2 + next(6);
-        let mut lines = Vec::new();
-        while (lines.len() as u64) < count {
-            let a = [100.0 * next(9) as f64, 100.0 * next(9) as f64];
-            let b = [100.0 * next(9) as f64, 100.0 * next(9) as f64];
-            if a != b {
-                lines.push([a, b]);
+    let cases: Vec<(usize, Vec<Line>, &'static str, &'static str, &'static str)> = (0..6)
+        .map(|case| {
+            let count = 2 + next(6);
+            let mut lines = Vec::new();
+            while (lines.len() as u64) < count {
+                let a = [100.0 * next(9) as f64, 100.0 * next(9) as f64];
+                let b = [100.0 * next(9) as f64, 100.0 * next(9) as f64];
+                if a != b {
+                    lines.push([a, b]);
+                }
             }
-        }
-        let diameter = ["20", "33.7", "48.3"][next(3) as usize];
-        let angle = ["0", "15", "90"][next(3) as usize];
-        let up = ["Z", "Y", "-X"][next(3) as usize];
-        let (doc, id) = frame(&lines, tube(diameter), json!({"body_name": "Tube", "angle": angle, "up": up}));
-        let [before, after] = parity(&doc, id);
-        assert!(after.layouts <= 1 && after.layouts <= before.layouts, "case {case}");
-        made += after.made();
-    }
+            let diameter = ["20", "33.7", "48.3"][next(3) as usize];
+            let angle = ["0", "15", "90"][next(3) as usize];
+            let up = ["Z", "Y", "-X"][next(3) as usize];
+            (case, lines, diameter, angle, up)
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let made: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next_idx = &next_idx;
+                let cases = &cases;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut local = 0usize;
+                        loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((case, lines, diameter, angle, up)) = cases.get(i) else { break };
+                            let (doc, id) = frame(lines, tube(diameter), json!({"body_name": "Tube", "angle": angle, "up": up}));
+                            let [before, after] = parity(&doc, id);
+                            assert!(after.layouts <= 1 && after.layouts <= before.layouts, "case {case}");
+                            local += after.made();
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     assert!(made > 0, "no random frame was certified");
 }
 
@@ -523,21 +547,36 @@ mod fit_members_side_by_side {
     #[test]
     fn a_ladders_rungs_fit_as_one_by_one() {
         let regions = rect();
-        for (coped, gap) in [(false, 0.0), (false, 2.0), (true, 0.0)] {
-            let l = laid(&ladder(6), &regions, coped, gap).unwrap();
-            // Each rung's two ends on the rails' middles.
-            assert_eq!(l.fits.len(), 12, "{:?}", l.fits);
-            let (result, out, _) = as_laid(&l, &regions, (coped, gap));
-            assert_eq!(result, Ok(()));
-            // The rails have no cut end, so no body yet ([`cut_members`]); every rung is fitted.
-            assert!(l.fits.iter().all(|f| out[f.member].is_some()), "{out:?}");
-            assert_ne!(out, l.cut.iter().map(body_bits).collect::<Vec<_>>(), "nothing was fitted");
-            // Each rung's faces are named, from history, for both of its fitted ends.
-            for f in &l.fits {
-                let names = out[f.member].as_deref().unwrap_or_default();
-                assert!(names.contains("corner_start:") && names.contains("corner_end:"), "{names}");
+        let cases = [(false, 0.0), (false, 2.0), (true, 0.0)];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(coped, gap)| {
+                    let regions = &regions;
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let l = laid(&ladder(6), regions, coped, gap).unwrap();
+                            // Each rung's two ends on the rails' middles.
+                            assert_eq!(l.fits.len(), 12, "{:?}", l.fits);
+                            let (result, out, _) = as_laid(&l, regions, (coped, gap));
+                            assert_eq!(result, Ok(()));
+                            // The rails have no cut end, so no body yet ([`cut_members`]); every rung is fitted.
+                            assert!(l.fits.iter().all(|f| out[f.member].is_some()), "{out:?}");
+                            assert_ne!(out, l.cut.iter().map(body_bits).collect::<Vec<_>>(), "nothing was fitted");
+                            // Each rung's faces are named, from history, for both of its fitted ends.
+                            for f in &l.fits {
+                                let names = out[f.member].as_deref().unwrap_or_default();
+                                assert!(names.contains("corner_start:") && names.contains("corner_end:"), "{names}");
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
 
     #[test]
@@ -553,7 +592,11 @@ mod fit_members_side_by_side {
             fit_members_reference(&l.segs, &regions, &placed, &l.ends, &l.fits, members, (false, 0.0), swapped).unwrap();
             out
         };
-        let (plain, swapped) = (fitted(false), fitted(true));
+        let (plain, swapped) = std::thread::scope(|scope| {
+            let h1 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || fitted(false)).unwrap();
+            let h2 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || fitted(true)).unwrap();
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
         let shapes = |out: &[Option<Traced>]| out.iter().map(|t| t.as_ref().map(|t| shape_bits(&t.body))).collect::<Vec<_>>();
         assert_eq!(shapes(&plain), shapes(&swapped));
         for f in &l.fits {
@@ -568,12 +611,26 @@ mod fit_members_side_by_side {
         let regions = rect();
         let mut lines: Vec<Line> = vec![[[0.0, 0.0], [1400.0, 0.0]], [[0.0, 500.0], [1400.0, 500.0]], [[0.0, 250.0], [1400.0, 250.0]]];
         lines.extend((1..=6).map(|k| [[200.0 * f64::from(k), -10.0], [200.0 * f64::from(k), 500.0]]));
-        for gap in [0.0, 1.5] {
-            let l = laid(&lines, &regions, false, gap).unwrap();
-            assert!(l.crossed.contains(&true), "{:?}", l.crossed);
-            let (result, _, _) = as_laid(&l, &regions, (false, gap));
-            assert_eq!(result, Ok(()));
-        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [0.0, 1.5]
+                .into_iter()
+                .map(|gap| {
+                    let (regions, lines) = (&regions, &lines);
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let l = laid(lines, regions, false, gap).unwrap();
+                            assert!(l.crossed.contains(&true), "{:?}", l.crossed);
+                            let (result, _, _) = as_laid(&l, regions, (false, gap));
+                            assert_eq!(result, Ok(()));
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     /// Random frames on a coarse grid, so that lines end on others, cross, overlap and repeat; some refused.
@@ -587,23 +644,48 @@ mod fit_members_side_by_side {
             seed % n
         };
         let regions = rect();
-        let mut fitted = 0;
-        for _ in 0..12 {
-            let count = 3 + next(5);
-            let mut lines: Vec<Line> = Vec::new();
-            while (lines.len() as u64) < count {
-                let a = [100.0 * next(7) as f64, 100.0 * next(7) as f64];
-                let b = [100.0 * next(7) as f64, 100.0 * next(7) as f64];
-                if a != b {
-                    lines.push([a, b]);
+        let cases: Vec<(Vec<Line>, bool, f64)> = (0..12)
+            .map(|_| {
+                let count = 3 + next(5);
+                let mut lines: Vec<Line> = Vec::new();
+                while (lines.len() as u64) < count {
+                    let a = [100.0 * next(7) as f64, 100.0 * next(7) as f64];
+                    let b = [100.0 * next(7) as f64, 100.0 * next(7) as f64];
+                    if a != b {
+                        lines.push([a, b]);
+                    }
                 }
-            }
-            let coped = next(2) == 0;
-            let gap = [0.0, 1.0, 2.5][next(3) as usize];
-            let Some(l) = laid(&lines, &regions, coped, gap) else { continue };
-            let (result, _, _) = as_laid(&l, &regions, (coped, gap));
-            fitted += usize::from(result.is_ok() && !l.fits.is_empty());
-        }
+                let coped = next(2) == 0;
+                let gap = [0.0, 1.0, 2.5][next(3) as usize];
+                (lines, coped, gap)
+            })
+            .collect();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let fitted: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next_idx = &next_idx;
+                    let cases = &cases;
+                    let regions = &regions;
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut local = 0usize;
+                            loop {
+                                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((lines, coped, gap)) = cases.get(i) else { break };
+                                let Some(l) = laid(lines, regions, *coped, *gap) else { continue };
+                                let (result, _, _) = as_laid(&l, regions, (*coped, *gap));
+                                local += usize::from(result.is_ok() && !l.fits.is_empty());
+                            }
+                            local
+                        })
+                        .expect("spawn random frame worker")
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
         assert!(fitted > 0, "no random frame was fitted");
     }
 
@@ -640,25 +722,46 @@ mod fit_members_side_by_side {
     fn dropped_members_odd_gaps_and_no_fits_match() {
         let regions = rect();
         let l = laid(&ladder(6), &regions, false, 0.0).unwrap();
-        // A member already dropped keeps its body as it was.
-        let mut dropped = vec![false; l.segs.len()];
         let m = l.fits[0].member;
-        dropped[m] = true;
-        let (result, out, gone) = parity(&l, &regions, &l.fits, (&l.cut, &dropped), (false, 0.0));
-        assert_eq!(result, Ok(()));
-        assert_eq!(out[m], body_bits(&l.cut[m]));
-        assert!(gone[m]);
-        // A weld gap that isn't a number, or -0, on every fit or the frame: whatever comes out, it is the same, and the
-        // same either way (no fit has a gap of its own). At -0 every rung is fitted.
-        for odd in [f64::NAN, -0.0] {
-            let fits: Vec<Fit> = l.fits.iter().map(|f| Fit { gap: Some(odd), ..f.clone() }).collect();
-            let each = parity(&l, &regions, &fits, (&l.cut, &vec![false; l.segs.len()]), (false, 0.0));
-            let frame = parity(&l, &regions, &l.fits, (&l.cut, &vec![false; l.segs.len()]), (false, odd));
-            assert_eq!(each, frame);
-            assert!(odd.is_nan() || each.0.is_ok(), "{:?}", each.0);
-        }
-        // No fits: nothing changes.
-        let (result, out, _) = parity(&l, &regions, &[], (&l.cut, &vec![false; l.segs.len()]), (false, 0.0));
-        assert_eq!((result, out), (Ok(()), l.cut.iter().map(body_bits).collect()));
+        std::thread::scope(|scope| {
+            let h_dropped = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    // A member already dropped keeps its body as it was.
+                    let mut dropped = vec![false; l.segs.len()];
+                    dropped[m] = true;
+                    let (result, out, gone) = parity(&l, &regions, &l.fits, (&l.cut, &dropped), (false, 0.0));
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(out[m], body_bits(&l.cut[m]));
+                    assert!(gone[m]);
+                })
+                .unwrap();
+            let odd_handles: Vec<_> = [(f64::NAN, true), (f64::NAN, false), (-0.0, true), (-0.0, false)]
+                .into_iter()
+                .map(|(odd, per_fit)| {
+                    let (l, regions) = (&l, &regions);
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            if per_fit {
+                                let fits: Vec<Fit> = l.fits.iter().map(|f| Fit { gap: Some(odd), ..f.clone() }).collect();
+                                parity(l, regions, &fits, (&l.cut, &vec![false; l.segs.len()]), (false, 0.0))
+                            } else {
+                                parity(l, regions, &l.fits, (&l.cut, &vec![false; l.segs.len()]), (false, odd))
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect();
+            // No fits: nothing changes.
+            let (result, out, _) = parity(&l, &regions, &[], (&l.cut, &vec![false; l.segs.len()]), (false, 0.0));
+            assert_eq!((result, out), (Ok(()), l.cut.iter().map(body_bits).collect()));
+            h_dropped.join().unwrap();
+            let odd_out: Vec<_> = odd_handles.into_iter().map(|h| h.join().unwrap()).collect();
+            for (odd, pair) in [f64::NAN, -0.0].into_iter().zip(odd_out.as_chunks::<2>().0) {
+                assert_eq!(pair[0], pair[1]);
+                assert!(odd.is_nan() || pair[0].0.is_ok(), "{:?}", pair[0].0);
+            }
+        });
     }
 }

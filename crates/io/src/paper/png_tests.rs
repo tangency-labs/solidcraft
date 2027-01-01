@@ -823,8 +823,13 @@ fn text_counts_toward_the_point_cap() {
         let runs = (0..runs).map(|_| made_up_run(p(0.0, 0.0), 200.0, 600)).collect();
         paper_png(&text_sheet(runs, vec![made_up_font(vec![circle.clone()])]).prepare().unwrap(), options, &NoPictures, Vec::new())
     };
-    assert!(drawn(1).is_ok());
-    let e = drawn(2).unwrap_err();
+    let (r1, r2) = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| drawn(1));
+        let r2 = drawn(2);
+        (h1.join().unwrap(), r2)
+    });
+    assert!(r1.is_ok());
+    let e = r2.unwrap_err();
     assert!(e.to_string().contains("16777216 points"), "{e}");
 }
 

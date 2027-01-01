@@ -395,205 +395,239 @@ fn every_entry_point_answers() {
         set_dump_dir(None);
     }
     let _ = current_call();
-    let a = says("make_box", Brep::make_box([0.0; 3], [10.0; 3])).unwrap();
-    let t = says("make_box", Brep::make_box([5.0; 3], [10.0; 3])).unwrap();
     let p = |x: f64, y: f64, z: f64| [x, y, z];
     let edge = [p(5.0, 10.0, 10.0)];
     let top = [p(5.0, 5.0, 10.0)];
     let path = dir.join("a.smb");
-    says("write", a.write(&path, false));
-    says("read", Brep::read(&path, false));
-    says("try_clone", a.try_clone());
-    says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
-    says("turned_ball", a.turned_ball(solidcore_ops::session::BallTurn::First));
-    let ball = says("make_sphere", Brep::make_sphere([0.0; 3], 5.0));
-    assert!(ball.and_then(|ball| says("turned_ball", ball.turned_ball(solidcore_ops::session::BallTurn::Second))).flatten().is_some());
-    says("volume", a.volume(1e-6));
-    says("counts", a.counts());
-    says("boolean", a.boolean(&t, BooleanOp::Union));
-    says("boolean_tagged", a.boolean_tagged(&t, BooleanOp::Union));
-    says("boolean_tagged_owned", a.try_clone().and_then(|x| Brep::boolean_tagged_owned(Err(x), Ok(&t), BooleanOp::Union)));
-    says("union_all", Brep::union_all(&[&a, &t]));
-    says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
-    says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
-    says("imprint", a.imprint(&t));
-    says("imprint_edges", a.imprint_edges(&t));
-    says("solid_count", a.solid_count());
-    says("fillet", a.fillet(&edge, 0.1, 1.0));
-    says("chamfer", a.chamfer(&edge, 0.1, 1.0));
-    says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
-    says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
-    says(
-        "blend_dropping_turns",
-        a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
-    );
-    says(
-        "blend_dropping_turns_edges",
-        a.blend_dropping_turns_edges(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &[0], &[1.0]),
-    );
-    says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
-    assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
-    says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
-    assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
-    says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));
-    assert!(a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
-    let corner = [p(10.0, 10.0, 10.0)];
-    let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
-    says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
-    says("blend_setback_edges", a.blend_setback_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
-    says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
-    says("blend_setback_open_edges", a.blend_setback_open_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
-    says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_variable_chains", a.fillet_variable_chains(&[edge.to_vec()], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_variable_chains_edges", a.fillet_variable_chains_edges(&[vec![0]], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
-    let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
-    says("hold_line_radii", a.hold_line_radii(&edge, 0.1, p(0.0, 10.0, 10.0), &hold, hold[0]));
-    says("hold_line_radii_edges", a.hold_line_radii_edges(&[0], p(0.0, 10.0, 10.0), &hold, hold[0]));
-    says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
-    says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
-    says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
-    says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
-    says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
-    says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
-    says("shell", a.shell(&top, 0.1, 1.0));
-    says("shell_faces", a.shell_faces(&[0], 1.0));
-    says("shell_faces_noted", a.shell_faces_noted(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
-    says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
-    says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
-    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
-    says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
-    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
-    assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
-    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
-    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
-    let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
-    assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
-    says("thicken", a.thicken(1.0, false));
-    says("thicken_by_joints", a.thicken_by_joints(1.0, false));
-    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
-    says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
-    says("has_rim_joints", a.has_rim_joints());
-    says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
-    says("offset_solid", a.offset_solid(1.0, true));
-    says("merge_faces", a.merge_faces(&top, 0.1));
-    says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
-    says("draft", a.draft(&[p(5.0, 10.0, 5.0)], 0.1, [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
-    says("draft_faces", a.draft_faces(&[0], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
-    assert!(a.draft_faces(&[], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
-    assert!(a.draft_faces(&[usize::MAX], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
-    let tool =
-        says("Surface::plane", ssi::Surface::plane(p(0.0, 0.0, 5.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0), [-50.0, 50.0], [-50.0, 50.0])).unwrap();
-    says("split_faces", a.split_faces(&[0], &[&tool]));
-    says("split_body", a.split_body(&tool));
     let square = [p(0.0, 0.0, 5.0), p(10.0, 0.0, 5.0), p(10.0, 10.0, 5.0), p(0.0, 10.0, 5.0)];
     let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
-    let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
-    says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
-    says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
-    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
-    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
-    says("split_sheet", a.split_sheet(&sheet));
-    says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
-    says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
-    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
-    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
-    assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
-    says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
-    says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
-    assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
-    assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
-    says("face_points", a.face_points());
-    says("face_point", a.face_point(0));
-    says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
-    says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
-    says("stitch", sheet.stitch(0.1));
-    says("stitch_sheets", sheet.stitch_sheets(0.1));
-    says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
-    says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
-    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
-    says("stitch_imported", sheet.stitch_imported(0.1));
-    says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
-    says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
-    says("offset_sheet", sheet.offset_sheet(1.0));
-    says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
-    assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
-    says("turns_sharply", sheet.turns_sharply(1.0));
-    assert!(sheet.turns_sharply(f64::NAN).is_err());
-    says("classify_point", a.classify_point([1.0; 3]));
-    says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
-    says(
-        "refuting_point",
-        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]], 0.0),
-    );
-    says("right_at_every_point", a.right_at_every_point(&t, BooleanOp::Union, None, &[[7.0, 7.0, 10.0], [f64::NAN; 3]]));
-    says("has_sunk_cylinder", a.has_sunk_cylinder(&t));
-    says("has_sunk_cylinder", a.has_sunk_cylinder(&a));
-    says("mass_properties", a.mass_properties(1e-6));
-    says("clearly_encloses_volume", a.clearly_encloses_volume());
-    says("bounds", a.bounds());
-    says("edge_face_distance", a.edge_face_distance(0, 0));
-    let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
-    says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
-    says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
-    says("area", a.area(1e-6));
-    says("is_manifold_solid", a.is_manifold_solid());
-    says("history", says("tagged", a.tagged(0)).unwrap().history());
-    says("check", a.check(CheckLevel::All));
-    says("check_stitched", a.check_stitched(CheckLevel::All));
-    says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
-    says("face_flat_corners", a.face_flat_corners(0));
-    says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
-    says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
-    says("check_owned_stitched", a.try_clone().and_then(|c| c.check_owned_stitched(CheckLevel::All)));
-    says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
-    says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
-    says("make_cone", Brep::make_cone([0.0; 3], 2.0, 1.0, 1.0));
-    says("make_torus", Brep::make_torus([0.0; 3], 2.0, 1.0));
-    says("arrays", a.arrays());
-    says("to_native", a.to_native().map_err(|_| Error::Argument));
-    says("to_native_prepared", a.to_native_prepared().map_err(|_| Error::Argument));
-    says("extrude", Brep::extrude(&lines, p(0.0, 0.0, 1.0), 1.0, 0.0, DraftCorner::Curvature, true));
-    says("revolve", Brep::revolve(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
-    says("revolve_joining_arcs", Brep::revolve_joining_arcs(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
-    let run = [Curve::Line { start: p(5.0, 5.0, 5.0), end: p(5.0, 5.0, 15.0) }];
-    says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
-    says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
-    says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
-    says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
-    says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
-    says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
-    says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
-    let lifted: Vec<Curve> = (0..4)
-        .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
-        .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
-    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
-    let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
-    says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
-    says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
-    // The base twice, at one height: its own refusal.
-    says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
-    says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
-    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
-    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
-    says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
-    says(
-        "screw_sweep_with_options",
-        Brep::screw_sweep_with_options(
-            &lines,
-            p(30.0, 0.0, 0.0),
-            p(0.0, 0.0, 1.0),
-            12.0,
-            1.0,
-            crate::sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.01 },
-        ),
-    );
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| {
+            let a = says("make_box", Brep::make_box([0.0; 3], [10.0; 3])).unwrap();
+            let t = says("make_box", Brep::make_box([5.0; 3], [10.0; 3])).unwrap();
+            says("write", a.write(&path, false));
+            says("read", Brep::read(&path, false));
+            says("try_clone", a.try_clone());
+            says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+            says("turned_ball", a.turned_ball(solidcore_ops::session::BallTurn::First));
+            let ball = says("make_sphere", Brep::make_sphere([0.0; 3], 5.0));
+            assert!(ball.and_then(|ball| says("turned_ball", ball.turned_ball(solidcore_ops::session::BallTurn::Second))).flatten().is_some());
+            says("volume", a.volume(1e-6));
+            says("counts", a.counts());
+            says("boolean", a.boolean(&t, BooleanOp::Union));
+            says("boolean_tagged", a.boolean_tagged(&t, BooleanOp::Union));
+            says("boolean_tagged_owned", a.try_clone().and_then(|x| Brep::boolean_tagged_owned(Err(x), Ok(&t), BooleanOp::Union)));
+            says("union_all", Brep::union_all(&[&a, &t]));
+            says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
+            says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
+            says("imprint", a.imprint(&t));
+            says("imprint_edges", a.imprint_edges(&t));
+            says("solid_count", a.solid_count());
+            says("fillet", a.fillet(&edge, 0.1, 1.0));
+            says("chamfer", a.chamfer(&edge, 0.1, 1.0));
+            says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
+            says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+            says(
+                "blend_dropping_turns",
+                a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
+            );
+            says(
+                "blend_dropping_turns_edges",
+                a.blend_dropping_turns_edges(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &[0], &[1.0]),
+            );
+            says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+            assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+            says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+            assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
+            says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+            assert!(a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+        });
+        let h2 = sc.spawn(|| {
+            let a = says("make_box", Brep::make_box([0.0; 3], [10.0; 3])).unwrap();
+            let corner = [p(10.0, 10.0, 10.0)];
+            let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
+            says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+            says("blend_setback_edges", a.blend_setback_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
+            says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+            says("blend_setback_open_edges", a.blend_setback_open_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
+            says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            says(
+                "fillet_variable_chains",
+                a.fillet_variable_chains(&[edge.to_vec()], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]),
+            );
+            says(
+                "fillet_variable_chains_edges",
+                a.fillet_variable_chains_edges(&[vec![0]], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]),
+            );
+            says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+            let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
+            says("hold_line_radii", a.hold_line_radii(&edge, 0.1, p(0.0, 10.0, 10.0), &hold, hold[0]));
+            says("hold_line_radii_edges", a.hold_line_radii_edges(&[0], p(0.0, 10.0, 10.0), &hold, hold[0]));
+            says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+            says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+            says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+            says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+            says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
+            says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
+        });
+        let h3 = sc.spawn(|| {
+            let a = says("make_box", Brep::make_box([0.0; 3], [10.0; 3])).unwrap();
+            let t = says("make_box", Brep::make_box([5.0; 3], [10.0; 3])).unwrap();
+            let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
+            says("shell", a.shell(&top, 0.1, 1.0));
+            says("shell_faces", a.shell_faces(&[0], 1.0));
+            says("shell_faces_noted", a.shell_faces_noted(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+            says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
+            says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
+            assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
+            says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
+            says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
+            assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+            says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
+            says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
+            let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
+            assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
+            says("thicken", a.thicken(1.0, false));
+            says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+            says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+            says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
+            says("has_rim_joints", a.has_rim_joints());
+            says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
+            says("offset_solid", a.offset_solid(1.0, true));
+            says("merge_faces", a.merge_faces(&top, 0.1));
+            says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
+            says("draft", a.draft(&[p(5.0, 10.0, 5.0)], 0.1, [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
+            says("draft_faces", a.draft_faces(&[0], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
+            assert!(a.draft_faces(&[], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
+            assert!(a.draft_faces(&[usize::MAX], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
+            let tool =
+                says("Surface::plane", ssi::Surface::plane(p(0.0, 0.0, 5.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0), [-50.0, 50.0], [-50.0, 50.0]))
+                    .unwrap();
+            says("split_faces", a.split_faces(&[0], &[&tool]));
+            says("split_body", a.split_body(&tool));
+            says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
+            says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+            says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
+            says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
+            says("split_sheet", a.split_sheet(&sheet));
+            says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
+            says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
+            says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+            says(
+                "extend_sheet_keeping_splits",
+                sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle),
+            );
+            assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
+            says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+            says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
+            assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
+            assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
+            says("face_points", a.face_points());
+            says("face_point", a.face_point(0));
+            says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
+            says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
+            says("stitch", sheet.stitch(0.1));
+            says("stitch_sheets", sheet.stitch_sheets(0.1));
+            says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
+            says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
+            says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+            says("stitch_imported", sheet.stitch_imported(0.1));
+            says(
+                "sheet_from_net",
+                Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None),
+            );
+            says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
+            says("offset_sheet", sheet.offset_sheet(1.0));
+            says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
+            assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
+            says("turns_sharply", sheet.turns_sharply(1.0));
+            assert!(sheet.turns_sharply(f64::NAN).is_err());
+            says("classify_point", a.classify_point([1.0; 3]));
+            says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
+            says(
+                "refuting_point",
+                a.refuting_point(
+                    &t,
+                    BooleanOp::Union,
+                    a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(),
+                    &[[7.0, 7.0, 10.0], [f64::NAN; 3]],
+                    0.0,
+                ),
+            );
+            says("right_at_every_point", a.right_at_every_point(&t, BooleanOp::Union, None, &[[7.0, 7.0, 10.0], [f64::NAN; 3]]));
+            says("has_sunk_cylinder", a.has_sunk_cylinder(&t));
+            says("has_sunk_cylinder", a.has_sunk_cylinder(&a));
+        });
+        let a = says("make_box", Brep::make_box([0.0; 3], [10.0; 3])).unwrap();
+        says("mass_properties", a.mass_properties(1e-6));
+        says("clearly_encloses_volume", a.clearly_encloses_volume());
+        says("bounds", a.bounds());
+        says("edge_face_distance", a.edge_face_distance(0, 0));
+        let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
+        says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+        says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+        says("area", a.area(1e-6));
+        says("is_manifold_solid", a.is_manifold_solid());
+        says("history", says("tagged", a.tagged(0)).unwrap().history());
+        says("check", a.check(CheckLevel::All));
+        says("check_stitched", a.check_stitched(CheckLevel::All));
+        says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
+        says("face_flat_corners", a.face_flat_corners(0));
+        says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
+        says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+        says("check_owned_stitched", a.try_clone().and_then(|c| c.check_owned_stitched(CheckLevel::All)));
+        says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
+        says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
+        says("make_cone", Brep::make_cone([0.0; 3], 2.0, 1.0, 1.0));
+        says("make_torus", Brep::make_torus([0.0; 3], 2.0, 1.0));
+        says("arrays", a.arrays());
+        says("to_native", a.to_native().map_err(|_| Error::Argument));
+        says("to_native_prepared", a.to_native_prepared().map_err(|_| Error::Argument));
+        says("extrude", Brep::extrude(&lines, p(0.0, 0.0, 1.0), 1.0, 0.0, DraftCorner::Curvature, true));
+        says("revolve", Brep::revolve(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
+        says("revolve_joining_arcs", Brep::revolve_joining_arcs(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
+        let run = [Curve::Line { start: p(5.0, 5.0, 5.0), end: p(5.0, 5.0, 15.0) }];
+        says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
+        says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
+        says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+        says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
+        says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+        says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+        says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
+        let lifted: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
+            .collect();
+        says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+        says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
+        let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
+        says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
+        says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
+        // The base twice, at one height: its own refusal.
+        says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
+        says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+        says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+        says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
+        says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
+        says(
+            "screw_sweep_with_options",
+            Brep::screw_sweep_with_options(
+                &lines,
+                p(30.0, 0.0, 0.0),
+                p(0.0, 0.0, 1.0),
+                12.0,
+                1.0,
+                crate::sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.01 },
+            ),
+        );
+        h1.join().unwrap();
+        h2.join().unwrap();
+        h3.join().unwrap();
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

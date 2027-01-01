@@ -309,6 +309,7 @@ fn other_contents_are_refused() {
 /// error or a solid, never a panic.
 #[test]
 fn hostile_native_cad_never_panics() {
+    let mut jobs: Vec<(&'static str, usize, Vec<u8>)> = Vec::new();
     for (good, name) in [(BLOCK_FCSTD, "hostile.FCStd"), (BLOCK_3DM, "hostile.3dm")] {
         let mut cases: Vec<Vec<u8>> = (0..good.len()).step_by((good.len() / 60).max(1)).map(|n| good[..n].to_vec()).collect();
         for i in (0..good.len()).step_by((good.len() / 80).max(1)) {
@@ -323,13 +324,37 @@ fn hostile_native_cad_never_panics() {
         tail.extend((0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
         cases.push(tail);
         cases.push(good.iter().rev().copied().collect());
-        for (i, bytes) in cases.iter().enumerate() {
-            for reader in READERS {
-                let r = std::panic::catch_unwind(|| crate::step_import_feature_read(bytes, name, crate::StepNames::default(), reader));
-                assert!(r.is_ok(), "{name} ({reader:?}): case {i} panicked");
-            }
+        for (i, bytes) in cases.into_iter().enumerate() {
+            jobs.push((name, i, bytes));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let jobs = &jobs;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((name, i, bytes)) = jobs.get(idx) else { break };
+                            for reader in READERS {
+                                let r =
+                                    std::panic::catch_unwind(|| crate::step_import_feature_read(bytes, name, crate::StepNames::default(), reader));
+                                assert!(r.is_ok(), "{name} ({reader:?}): case {i} panicked");
+                            }
+                        }
+                    })
+                    .expect("spawn native cad hostile worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// cadmpeg decodes with our STEP size limit, whose default is the size `crates/cadmpeg` scales its
@@ -624,16 +649,42 @@ fn detects_freecad_from_contents() {
 /// The history rebuild reads hostile files without a panic.
 #[test]
 fn hostile_freecad_history_never_panics() {
+    let mut jobs: Vec<(Option<usize>, Vec<u8>)> = Vec::new();
     for good in [BRACKET_FCSTD, KNOB_FCSTD, BASED_FCSTD] {
         for i in (0..good.len()).step_by((good.len() / 40).max(1)) {
             let mut b = good.to_vec();
             b[i] ^= 0x5a;
-            let r = std::panic::catch_unwind(|| native_cad_design(&b, "hostile.FCStd"));
-            assert!(r.is_ok(), "byte {i} panicked");
+            jobs.push((Some(i), b));
         }
-        let r = std::panic::catch_unwind(|| native_cad_design(&good[..good.len() / 2], "hostile.FCStd"));
-        assert!(r.is_ok());
+        jobs.push((None, good[..good.len() / 2].to_vec()));
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let jobs = &jobs;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((byte_idx, bytes)) = jobs.get(idx) else { break };
+                            let r = std::panic::catch_unwind(|| native_cad_design(bytes, "hostile.FCStd"));
+                            match byte_idx {
+                                Some(i) => assert!(r.is_ok(), "byte {i} panicked"),
+                                None => assert!(r.is_ok()),
+                            }
+                        }
+                    })
+                    .expect("spawn freecad hostile worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A body with holes in its sketch, a pocket along an origin axis, a mirror, polar and linear

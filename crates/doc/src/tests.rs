@@ -1944,10 +1944,21 @@ fn assert_pattern_posts_and_bores(body: &crate::kernel::Body) {
 fn a_pattern_that_holds_several_features_builds_with_all_of_them() {
     let mut doc = Document::new("cap with a pattern of several features");
     cap_with_a_pattern(&mut doc, 0);
-    let mut m = Model::new();
-    m.evaluate(&doc);
+    let (m, scratch) = std::thread::scope(|scope| {
+        let doc = &doc;
+        let h_eval = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let mut m = Model::new();
+                m.evaluate(doc);
+                m
+            })
+            .unwrap();
+        let h_scratch = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, move || from_scratch(doc)).unwrap();
+        (h_eval.join().unwrap(), h_scratch.join().unwrap())
+    });
     no_errors(&m);
-    assert_eq!(summary(&m.state()), from_scratch(&doc));
+    assert_eq!(summary(&m.state()), scratch);
     // One body: the disc with the hollow in it, the four bores the pattern cut and the four
     // posts it added.
     let st = m.state();
@@ -1979,11 +1990,22 @@ fn a_pattern_in_a_component_of_many_builds_with_all_of_its_features() {
         "Block",
         serde_json::json!({"type": "box", "corner": ["100", "0", "0"], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
     );
-    let mut m = Model::new();
-    m.evaluate(&doc);
+    let (m, scratch) = std::thread::scope(|scope| {
+        let doc = &doc;
+        let h_eval = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let mut m = Model::new();
+                m.evaluate(doc);
+                m
+            })
+            .unwrap();
+        let h_scratch = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, move || from_scratch(doc)).unwrap();
+        (h_eval.join().unwrap(), h_scratch.join().unwrap())
+    });
     no_errors(&m);
     // The same model as an evaluation without the prefetch gives.
-    assert_eq!(summary(&m.state()), from_scratch(&doc));
+    assert_eq!(summary(&m.state()), scratch);
     let st = m.state();
     assert_eq!(st.bodies.len(), 2);
     // The same posts and bores as in a document with one component: the pattern copies them all.
@@ -2423,30 +2445,65 @@ fn no_errors(m: &Model) {
 /// bodies match an evaluation from scratch.
 #[test]
 fn an_edit_in_one_component_recomputes_only_what_reads_it() {
-    for plane in [false, true] {
-        let mut doc = three_parts(plane);
-        let mut m = Model::new();
-        m.evaluate(&doc);
-        no_errors(&m);
-        for h in ["11 mm", "12 mm", "13 mm"] {
-            doc.set_param("A_h", h, None, None).unwrap();
-            m.evaluate(&doc);
-            no_errors(&m);
-            // The extrude, and the plane offset by `A_h`.
-            assert_eq!(m.last_recomputed, 1 + usize::from(plane), "A_h = {h}, plane: {plane}");
-            assert_eq!(summary(&m.state()), from_scratch(&doc));
+    let mut checks = Vec::new();
+    let per_plane: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [false, true]
+            .into_iter()
+            .map(|plane| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut doc = three_parts(plane);
+                        let mut m = Model::new();
+                        m.evaluate(&doc);
+                        no_errors(&m);
+                        let mut local = Vec::new();
+                        for h in ["11 mm", "12 mm", "13 mm"] {
+                            doc.set_param("A_h", h, None, None).unwrap();
+                            m.evaluate(&doc);
+                            no_errors(&m);
+                            // The extrude, and the plane offset by `A_h`.
+                            assert_eq!(m.last_recomputed, 1 + usize::from(plane), "A_h = {h}, plane: {plane}");
+                            local.push((doc.clone(), summary(&m.state())));
+                        }
+                        // The last fillet recomputes alone, as before.
+                        doc.set_param("C_r", "2 mm", None, None).unwrap();
+                        m.evaluate(&doc);
+                        assert_eq!(m.last_recomputed, 1);
+                        local.push((doc.clone(), summary(&m.state())));
+                        // Back where it was: every result comes from the cache.
+                        doc.set_param("A_h", "10 mm", None, None).unwrap();
+                        doc.set_param("C_r", "1 mm", None, None).unwrap();
+                        m.evaluate(&doc);
+                        local.push((doc.clone(), summary(&m.state())));
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    checks.extend(per_plane);
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(checks.len()).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (idx, checks) = (&idx, &checks);
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        while let Some((doc, warm)) = checks.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            assert_eq!(warm, &from_scratch(doc));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        // The last fillet recomputes alone, as before.
-        doc.set_param("C_r", "2 mm", None, None).unwrap();
-        m.evaluate(&doc);
-        assert_eq!(m.last_recomputed, 1);
-        assert_eq!(summary(&m.state()), from_scratch(&doc));
-        // Back where it was: every result comes from the cache.
-        doc.set_param("A_h", "10 mm", None, None).unwrap();
-        doc.set_param("C_r", "1 mm", None, None).unwrap();
-        m.evaluate(&doc);
-        assert_eq!(summary(&m.state()), from_scratch(&doc));
-    }
+    });
 }
 
 /// A component deleted, or another added before the rest, changes the bodies before the other
@@ -2525,18 +2582,27 @@ fn shown(m: &Model) -> Shown {
     (results, summary(&m.state()), m.state().body_counter)
 }
 
-/// The session's model is what opening the design's file and evaluating it afresh gives.
-fn same_as_opened(m: &Model, doc: &Document, what: &str) {
+/// What opening `doc`'s file and evaluating it afresh shows.
+fn opened_shown(doc: &Document) -> Shown {
     let mut opened = Model::new();
     opened.no_cache = true;
     let read = crate::format::read(&doc.to_json()).unwrap();
     opened.evaluate(&read);
     settled(&mut opened, &read);
-    let (kept, fresh) = (shown(m), shown(&opened));
+    shown(&opened)
+}
+
+fn assert_same_shown(doc: &Document, kept: &Shown, fresh: &Shown, what: &str) {
     for (f, (kept, fresh)) in doc.features.iter().zip(kept.0.iter().zip(&fresh.0)) {
         assert_eq!(kept, fresh, "{what}: feature {} `{}`", f.id, f.name);
     }
     assert_eq!(kept, fresh, "{what}");
+}
+
+/// The session's model is what opening the design's file and evaluating it afresh gives.
+fn same_as_opened(m: &Model, doc: &Document, what: &str) {
+    let (kept, fresh) = (shown(m), opened_shown(doc));
+    assert_same_shown(doc, &kept, &fresh, what);
 }
 
 fn boxed(doc: &mut Document, component: u64, name: &str, x: f64, body_names: &[&str]) -> u64 {
@@ -2902,9 +2968,6 @@ fn a_result_shown_before_its_check_refuses_it_is_not_kept() {
 fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let boxes = 205;
     let doc = rounded_boxes(boxes);
-    let mut m = Model::new();
-    m.evaluate(&doc);
-    no_errors(&m);
     let without = |boxes: &[usize]| {
         let mut d = doc.clone();
         for name in boxes.iter().flat_map(|i| [format!("Block {i}"), format!("Round {i}")]) {
@@ -2916,14 +2979,59 @@ fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let mut added = doc.clone();
     boxed(&mut added, 0, "Added", -20.0, &["Added"]);
     added.features.rotate_right(1);
-    for (what, d, failed) in [("first deleted", without(&[1]), 0), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 0)] {
-        m.evaluate(&d);
-        assert_eq!(m.results.iter().filter(|r| r.error.is_some()).count(), failed, "{what}");
-        same_as_opened(&m, &d, what);
-        m.evaluate(&doc);
-        assert_eq!(m.last_recomputed, 0, "{what}, undone");
+    let cases = [("first deleted", without(&[1]), 0usize), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 0)];
+    let cold_docs: [&Document; 4] = [&cases[0].1, &cases[1].1, &cases[2].1, &doc];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cold_docs.len());
+    let (kept_all, fresh_all) = std::thread::scope(|scope| {
+        let session = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let mut m = Model::new();
+                m.evaluate(&doc);
+                no_errors(&m);
+                let mut out = Vec::with_capacity(4);
+                for (what, d, failed) in &cases {
+                    m.evaluate(d);
+                    assert_eq!(m.results.iter().filter(|r| r.error.is_some()).count(), *failed, "{what}");
+                    out.push(shown(&m));
+                    m.evaluate(&doc);
+                    assert_eq!(m.last_recomputed, 0, "{what}, undone");
+                }
+                out.push(shown(&m));
+                out
+            })
+            .expect("spawn session thread");
+        let cold_handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&d) = cold_docs.get(i) else { break };
+                            local.push((i, opened_shown(d)));
+                        }
+                        local
+                    })
+                    .expect("spawn cold worker")
+            })
+            .collect();
+        let kept_all = session.join().unwrap();
+        let mut indexed: Vec<(usize, Shown)> = Vec::with_capacity(cold_docs.len());
+        for h in cold_handles {
+            indexed.extend(h.join().unwrap());
+        }
+        indexed.sort_by_key(|(i, _)| *i);
+        let fresh_all: Vec<Shown> = indexed.into_iter().map(|(_, s)| s).collect();
+        (kept_all, fresh_all)
+    });
+    for (i, (what, d, _)) in cases.iter().enumerate() {
+        assert_same_shown(d, &kept_all[i], &fresh_all[i], what);
     }
-    same_as_opened(&m, &doc, "all undone");
+    assert_same_shown(&doc, &kept_all[3], &fresh_all[3], "all undone");
 }
 
 /// Past the 400 features, the names a design is saved with are the ones it is evaluated with afresh,
@@ -3492,13 +3600,43 @@ fn edited_as_opened(seed: u64, steps: usize, before: usize, running: bool) -> us
     done.len()
 }
 
+fn parallel_edited_as_opened(from: u64, seeds: u64, steps: usize, before: usize, background: bool) -> usize {
+    let seed_list: Vec<u64> = (from..from + seeds).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(seed_list.len().max(1));
+    if workers <= 1 {
+        return seed_list.into_iter().map(|seed| edited_as_opened(seed, steps, before, background)).sum();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let seed_list = &seed_list;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut sum = 0usize;
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&seed) = seed_list.get(i) else { break };
+                            sum += edited_as_opened(seed, steps, before, background);
+                        }
+                        sum
+                    })
+                    .expect("spawn edit-seed worker")
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    })
+}
+
 /// Whatever is edited, in whatever order, the model a session holds is the one opening its design
 /// gives: the same bodies, names, errors and warnings, however much of it was kept.
 #[test]
 fn any_edits_leave_the_model_of_the_design_opened_afresh() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let (from, seeds, steps) = (env("SOLIDCRAFT_EDIT_SEED", 1), env("SOLIDCRAFT_EDIT_SEEDS", 8), env("SOLIDCRAFT_EDIT_STEPS", 25));
-    let done: usize = (from..from + seeds).map(|seed| edited_as_opened(seed, steps as usize, 0, false)).sum();
+    let done = parallel_edited_as_opened(from, seeds, steps as usize, 0, false);
     eprintln!("{done} edits compared");
 }
 
@@ -3507,7 +3645,7 @@ fn any_edits_leave_the_model_of_the_design_opened_afresh() {
 fn any_edits_with_checks_left_running_leave_the_model_of_the_design_opened_afresh() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let (from, seeds, steps) = (env("SOLIDCRAFT_EDIT_SEED", 1), env("SOLIDCRAFT_EDIT_SEEDS", 4), env("SOLIDCRAFT_EDIT_STEPS", 20));
-    let done: usize = (from..from + seeds).map(|seed| edited_as_opened(seed, steps as usize, 0, true)).sum();
+    let done = parallel_edited_as_opened(from, seeds, steps as usize, 0, true);
     eprintln!("{done} edits compared");
 }
 
@@ -3516,7 +3654,7 @@ fn any_edits_with_checks_left_running_leave_the_model_of_the_design_opened_afres
 fn any_edits_about_the_naming_limit_leave_the_model_of_the_design_opened_afresh() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let (from, seeds, steps) = (env("SOLIDCRAFT_EDIT_SEED", 1), env("SOLIDCRAFT_EDIT_SEEDS", 3), env("SOLIDCRAFT_EDIT_STEPS", 15));
-    let done: usize = (from..from + seeds).map(|seed| edited_as_opened(seed, steps as usize, 397, false)).sum();
+    let done = parallel_edited_as_opened(from, seeds, steps as usize, 397, false);
     eprintln!("{done} edits compared");
 }
 
@@ -4761,26 +4899,47 @@ fn a_cut_to_a_face_beside_its_profile_says_why_with_any_taper_and_sides() {
             Some("Above"),
         )
         .unwrap();
-    for (case, extra) in [
+    let mut base_model = Model::new();
+    base_model.evaluate(&doc);
+    let cases = [
         ("straight", serde_json::json!({})),
         ("tapered", serde_json::json!({"taper": "1 deg"})),
         ("straight, two sides", serde_json::json!({"distance2": "5"})),
         ("tapered, two sides", serde_json::json!({"taper": "1 deg", "distance2": "5"})),
-    ] {
-        let mut doc = doc.clone();
-        let mut extent = serde_json::json!({"direction": "negative", "distance": "40", "to": [0.0, 0.0, 18.0]});
-        for (k, v) in extra.as_object().into_iter().flatten() {
-            extent[k] = v.clone();
+    ];
+    std::thread::scope(|scope| {
+        let doc = &doc;
+        let base_model = &base_model;
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(case, extra)| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut doc = doc.clone();
+                        let mut extent = serde_json::json!({"direction": "negative", "distance": "40", "to": [0.0, 0.0, 18.0]});
+                        for (k, v) in extra.as_object().into_iter().flatten() {
+                            extent[k] = v.clone();
+                        }
+                        let cut = serde_json::json!({"type": "extrude", "sketch": above, "profiles": {"type": "all"}, "extent": extent, "operation": "cut"});
+                        let id = doc.add_feature(serde_json::from_value(cut).unwrap(), Some("Bore")).unwrap();
+                        let mut m = base_model.clone();
+                        m.evaluate(&doc);
+                        let r = m.result(id).unwrap();
+                        assert!(r.error.is_none(), "{case}: {:?}", r.error);
+                        let said = r.warning.as_deref().unwrap_or_default();
+                        assert!(
+                            said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"),
+                            "{case}: {said:?}"
+                        );
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let cut = serde_json::json!({"type": "extrude", "sketch": above, "profiles": {"type": "all"}, "extent": extent, "operation": "cut"});
-        let id = doc.add_feature(serde_json::from_value(cut).unwrap(), Some("Bore")).unwrap();
-        let mut m = Model::new();
-        m.evaluate(&doc);
-        let r = m.result(id).unwrap();
-        assert!(r.error.is_none(), "{case}: {:?}", r.error);
-        let said = r.warning.as_deref().unwrap_or_default();
-        assert!(said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"), "{case}: {said:?}");
-    }
+    });
 }
 
 /// A Join that leaves its body in separate pieces says so, and so does a Mirror or a Pattern of
@@ -12118,36 +12277,65 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         let phi = 2.0 * (d / (2.0 * R)).det_asin();
         before - (d * d * d / (4.0 * R) - 0.5 * R * R * (phi - phi.det_sin())) * 10.0
     };
-    for d in [2.0, 5.0, 100.0] {
-        // saved before: the same design's JSON without `measure`
-        let mut json: serde_json::Value = serde_json::from_str(&knife_chamfer_doc(d, crate::ChamferMeasure::AsBefore).to_json()).unwrap();
-        let chamfer = json["features"].as_array_mut().unwrap().iter_mut().find(|f| f.to_string().contains("\"chamfer\"")).unwrap();
-        let removed = chamfer
-            .as_object_mut()
-            .and_then(|f| f.values_mut().find_map(|v| v.as_object_mut().and_then(|k| k.remove("measure"))).or_else(|| f.remove("measure")));
-        assert!(removed.is_some(), "d {d}: no measure field saved: {chamfer}");
-        let saved = Document::from_json(&json.to_string()).unwrap();
-        assert!(
-            saved.features.iter().any(|f| matches!(f.kind, FeatureKind::Chamfer { measure: crate::ChamferMeasure::AsBefore, .. })),
-            "d {d}: a chamfer without `measure` reads as before"
-        );
-        let mut m = Model::new();
-        m.evaluate(&saved);
-        no_errors(&m);
-        let v = measure(&m.state().bodies[0].body).unwrap().volume;
-        let want = by_ball(d);
-        assert!(rel(v, want) < 1e-8, "d {d}: by the ball {v}, not {want}");
-        // a new chamfer measures along the faces
-        let mut m = Model::new();
-        m.evaluate(&knife_chamfer_doc(d, crate::ChamferMeasure::NEW));
-        if d < R * std::f64::consts::SQRT_2 {
-            no_errors(&m);
-            let v = measure(&m.state().bodies[0].body).unwrap().volume;
-            assert!(rel(v, along(d)) < 1e-8, "d {d}: along the faces {v}, not {}", along(d));
-        } else {
-            assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
+    let jobs: Vec<(f64, bool)> = [2.0, 5.0, 100.0].into_iter().flat_map(|d| [(d, true), (d, false)]).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let jobs = &jobs;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(d, as_before)) = jobs.get(i) else { break };
+                            if as_before {
+                                // saved before: the same design's JSON without `measure`
+                                let mut json: serde_json::Value =
+                                    serde_json::from_str(&knife_chamfer_doc(d, crate::ChamferMeasure::AsBefore).to_json()).unwrap();
+                                let chamfer =
+                                    json["features"].as_array_mut().unwrap().iter_mut().find(|f| f.to_string().contains("\"chamfer\"")).unwrap();
+                                let removed = chamfer.as_object_mut().and_then(|f| {
+                                    f.values_mut().find_map(|v| v.as_object_mut().and_then(|k| k.remove("measure"))).or_else(|| f.remove("measure"))
+                                });
+                                assert!(removed.is_some(), "d {d}: no measure field saved: {chamfer}");
+                                let saved = Document::from_json(&json.to_string()).unwrap();
+                                assert!(
+                                    saved
+                                        .features
+                                        .iter()
+                                        .any(|f| matches!(f.kind, FeatureKind::Chamfer { measure: crate::ChamferMeasure::AsBefore, .. })),
+                                    "d {d}: a chamfer without `measure` reads as before"
+                                );
+                                let mut m = Model::new();
+                                m.evaluate(&saved);
+                                no_errors(&m);
+                                let v = measure(&m.state().bodies[0].body).unwrap().volume;
+                                let want = by_ball(d);
+                                assert!(rel(v, want) < 1e-8, "d {d}: by the ball {v}, not {want}");
+                            } else {
+                                // a new chamfer measures along the faces
+                                let mut m = Model::new();
+                                m.evaluate(&knife_chamfer_doc(d, crate::ChamferMeasure::NEW));
+                                if d < R * std::f64::consts::SQRT_2 {
+                                    no_errors(&m);
+                                    let v = measure(&m.state().bodies[0].body).unwrap().volume;
+                                    assert!(rel(v, along(d)) < 1e-8, "d {d}: along the faces {v}, not {}", along(d));
+                                } else {
+                                    assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
+                                }
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// Point At Center on a flat face (#36683): a face whose whole outer edge is one circle gives the

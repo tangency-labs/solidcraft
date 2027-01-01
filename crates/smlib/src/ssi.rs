@@ -458,36 +458,63 @@ mod tests {
                 assert_eq!(bits(&routed.evaluate(u, v).unwrap()), bits(&direct.point(u, v).unwrap()));
             }
         }
-        let mut compared = 0;
-        for (i, (ra, da)) in made.iter().enumerate() {
-            for (rb, db) in made.iter().skip(i + 1) {
+        let mut cases = Vec::with_capacity(21 * 2 * 2);
+        for i in 0..made.len() {
+            for j in (i + 1)..made.len() {
                 for (method, m) in [(Method::Global, ops::Method::Global), (Method::Advanced, ops::Method::Advanced)] {
                     for tol in [1e-6, 0.0] {
-                        let routed = intersect(ra, rb, method, tol);
-                        let direct = ops::intersect(da, db, m, (tol > 0.0).then_some(tol));
-                        let (routed, direct) = match (routed, direct) {
-                            (Ok(r), Ok(d)) => (r, d),
-                            (Err(_), Err(_)) => continue,
-                            (r, d) => panic!("one of them failed: routed {:?}, direct {:?}", r.err(), d.err()),
-                        };
-                        assert_eq!(routed.curves.len(), direct.curves.len());
-                        for (r, d) in routed.curves.iter().zip(&direct.curves) {
-                            assert_eq!(r.curve_type, crate::core::ssi::curve_type(d.curve_type));
-                            assert_eq!(bits(&[r.deviation]), bits(&[d.deviation]));
-                            assert_eq!(bits(&r.interval), bits(&d.interval));
-                            assert_eq!(format!("{:?}", r.curve), format!("{:?}", d.curve));
-                            assert_eq!(format!("{:?}", r.uv_a), format!("{:?}", d.uv_a));
-                            assert_eq!(format!("{:?}", r.uv_b), format!("{:?}", d.uv_b));
-                        }
-                        assert_eq!(routed.points.len(), direct.points.len());
-                        for (r, d) in routed.points.iter().zip(&direct.points) {
-                            assert_eq!([bits(&r.xyz), bits(&r.uv_a), bits(&r.uv_b)], [bits(&d.xyz), bits(&d.uv_a), bits(&d.uv_b)]);
-                        }
-                        compared += 1;
+                        cases.push((i, j, method, m, tol));
                     }
                 }
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let compared: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    let cases = &cases;
+                    let made = &made;
+                    let bits = &bits;
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut local = 0usize;
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(i, j, method, m, tol)) = cases.get(idx) else { break };
+                                let (ra, da) = &made[i];
+                                let (rb, db) = &made[j];
+                                let routed = intersect(ra, rb, method, tol);
+                                let direct = ops::intersect(da, db, m, (tol > 0.0).then_some(tol));
+                                let (routed, direct) = match (routed, direct) {
+                                    (Ok(r), Ok(d)) => (r, d),
+                                    (Err(_), Err(_)) => continue,
+                                    (r, d) => panic!("one of them failed: routed {:?}, direct {:?}", r.err(), d.err()),
+                                };
+                                assert_eq!(routed.curves.len(), direct.curves.len());
+                                for (r, d) in routed.curves.iter().zip(&direct.curves) {
+                                    assert_eq!(r.curve_type, crate::core::ssi::curve_type(d.curve_type));
+                                    assert_eq!(bits(&[r.deviation]), bits(&[d.deviation]));
+                                    assert_eq!(bits(&r.interval), bits(&d.interval));
+                                    assert_eq!(format!("{:?}", r.curve), format!("{:?}", d.curve));
+                                    assert_eq!(format!("{:?}", r.uv_a), format!("{:?}", d.uv_a));
+                                    assert_eq!(format!("{:?}", r.uv_b), format!("{:?}", d.uv_b));
+                                }
+                                assert_eq!(routed.points.len(), direct.points.len());
+                                for (r, d) in routed.points.iter().zip(&direct.points) {
+                                    assert_eq!([bits(&r.xyz), bits(&r.uv_a), bits(&r.uv_b)], [bits(&d.xyz), bits(&d.uv_a), bits(&d.uv_b)]);
+                                }
+                                local += 1;
+                            }
+                            local
+                        })
+                        .expect("spawn routed ssi worker")
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
         // every pair, by both methods at both tolerances: 7 patches make 21 pairs
         assert_eq!(compared, 21 * 2 * 2, "an intersection failed both ways");
     }

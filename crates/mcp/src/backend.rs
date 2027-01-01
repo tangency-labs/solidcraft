@@ -271,6 +271,18 @@ impl Default for Headless {
     }
 }
 
+fn engine_error(e: solidcraft_engine::EngineError) -> String {
+    match e {
+        // MCP's `command_error` / `describe_error` replaces unknown-command hints whenever the id
+        // is <= 128 bytes and has alphanumeric characters, so skip `EngineError::UnknownCommand`'s
+        // `did_you_mean` scan that would immediately be discarded.
+        solidcraft_engine::EngineError::UnknownCommand(cmd) if cmd.len() <= 128 && cmd.bytes().any(|b| b.is_ascii_alphanumeric()) => {
+            format!("unknown command `{cmd}`")
+        }
+        other => other.to_string(),
+    }
+}
+
 impl Headless {
     pub fn new(mut session: Session) -> Self {
         match solidcraft_engine::render::job::CpuHost::for_platform() {
@@ -292,7 +304,7 @@ impl Headless {
         if commands::is_command(id) {
             self.panels.as_mut().map_err(|reason| commands::error_text(reason.clone()))?.execute(id, params).map_err(commands::error_text)
         } else {
-            self.session.execute(id, params).map_err(|e| e.to_string())
+            self.session.execute(id, params).map_err(engine_error)
         }
     }
     fn panel_sequence(&mut self, method: &str, p: &Value, steps: &[Value]) -> Result<Value, String> {
@@ -376,7 +388,7 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = str_p("command").ok_or("missing `command`")?;
-                s.execute(id, &call_params(&p)?).map_err(|e| e.to_string())
+                s.execute(id, &call_params(&p)?).map_err(engine_error)
             }
             "engine.script" => s.run_script(&p).map(Value::from).map_err(|e| e.to_string()),
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),

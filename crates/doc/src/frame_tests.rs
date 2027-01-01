@@ -1100,7 +1100,7 @@ fn joint_plate_packers_for_smaller_braces() {
 #[test]
 fn a_joint_that_no_longer_meets_fails_by_name() {
     // Off the chord, and on its own line through J but stopping short of it.
-    for b1 in [(0.0, 5.0), (100.0, 100.0)] {
+    let run_case = |b1: (f64, f64)| {
         let (_, model, id) = k_joint(None, b1, serde_json::json!({}));
         let error = model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
         assert!(error.contains("joint of chord, b1, b2 doesn't meet at one point: "), "{b1:?}: {error}");
@@ -1108,7 +1108,12 @@ fn a_joint_that_no_longer_meets_fails_by_name() {
         let why = if b1.0 == 0.0 { "members must meet at one point" } else { "a member doesn't reach the joint" };
         assert!(error.ends_with(why), "{b1:?}: {error}");
         assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
-    }
+    };
+    std::thread::scope(|s| {
+        let h = s.spawn(|| run_case((0.0, 5.0)));
+        run_case((100.0, 100.0));
+        h.join().unwrap();
+    });
 }
 
 /// The checks of the K joint with `extra` settings, as (level, text).
@@ -1123,21 +1128,31 @@ fn k_joint_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, S
 /// are wide, changes nothing.
 #[test]
 fn joint_plate_fitted_reaches_ignore_the_typed_reach() {
-    let built: Vec<_> = ["260", "400", "50"]
-        .iter()
-        .map(|reach| {
-            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": reach}));
+    let (built, checks) = std::thread::scope(|s| {
+        let h0 = s.spawn(|| {
+            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": "260"}));
             let bodies = joint_plate_bodies(&model, id);
             (bodies.len(), bodies.iter().map(|b| b.1).sum::<f64>())
-        })
-        .collect();
+        });
+        let h1 = s.spawn(|| {
+            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": "400"}));
+            let bodies = joint_plate_bodies(&model, id);
+            (bodies.len(), bodies.iter().map(|b| b.1).sum::<f64>())
+        });
+        let h2 = s.spawn(|| {
+            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": "50"}));
+            let bodies = joint_plate_bodies(&model, id);
+            (bodies.len(), bodies.iter().map(|b| b.1).sum::<f64>())
+        });
+        let checks = k_joint_checks(serde_json::json!({"lines": "one", "fit_holes": 60}));
+        (vec![h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap()], checks)
+    });
     assert_eq!(built[0].0, 1, "{built:?}");
     for (count, volume) in &built[1..] {
         assert_eq!(*count, built[0].0);
         assert!((volume - built[0].1).abs() <= 1e-9 * built[0].1, "{built:?}");
     }
     // Sixty holes at a 60 mm pitch don't fit within 1500 mm on any member.
-    let checks = k_joint_checks(serde_json::json!({"lines": "one", "fit_holes": 60}));
     let warn = crate::joint_plate::Level::Warn;
     for line in ["chord", "b1", "b2"] {
         let want = (warn, format!("Can't fit 60 holes on {line} within 1500 mm"));
@@ -1171,47 +1186,66 @@ fn joint_plate_both_sides_plates_and_packs_both() {
 #[test]
 fn joint_plate_checks_warn_of_an_arc_refused_and_a_cutback_limited() {
     let warn = crate::joint_plate::Level::Warn;
-    // The K joint's corners all sit on one circle; a longer first brace takes its corners off it.
-    let (mut doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"edges": "arc"}));
-    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
-    joints[0].members[1].reach = Some("400".into());
-    let f = doc.feature(id).unwrap();
-    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let (checks, cutback_checks) = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            // The K joint's corners all sit on one circle; a longer first brace takes its corners off it.
+            let (mut doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"edges": "arc"}));
+            let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
+            joints[0].members[1].reach = Some("400".into());
+            let f = doc.feature(id).unwrap();
+            crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap()
+        });
+        let cb = k_joint_checks(serde_json::json!({"cutback": "200"}));
+        (h.join().unwrap(), cb)
+    });
     let arc = crate::joint_plate::Check { level: warn, text: "Arc refused: the corners don't sit on one circle; straight edges used".into() };
     assert!(checks.contains(&arc), "{checks:?}");
     let limited = (warn, "Corner cut-back limited by a short edge".to_string());
-    assert!(k_joint_checks(serde_json::json!({"cutback": "200"})).contains(&limited));
+    assert!(cutback_checks.contains(&limited));
 }
 
 #[test]
 fn round_and_tilted_members_are_refused() {
     let error = |model: &crate::Model, id: u64| model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
-    let chs = serde_json::json!({"source": "library", "profile": {"kind": "round_tube", "diameter": "80", "wall": "5"}});
-    let (_, model, id) = k_joint(Some((chs, "XY")), (0.0, 0.0), serde_json::json!({}));
-    let e = error(&model, id);
-    assert!(e.contains("not supported yet: a joint plate takes rectangular hollow sections"), "{e}");
-    let shs = serde_json::json!({"source": "library", "profile": {"size": "SHS 100x100x5"}});
-    let (_, model, id) = k_joint(Some((shs, "XZ")), (0.0, 0.0), serde_json::json!({}));
-    let e = error(&model, id);
-    assert!(e.contains("not supported yet: a member must lie parallel to the plate"), "{e}");
+    let (e1, e2) = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let chs = serde_json::json!({"source": "library", "profile": {"kind": "round_tube", "diameter": "80", "wall": "5"}});
+            let (_, model, id) = k_joint(Some((chs, "XY")), (0.0, 0.0), serde_json::json!({}));
+            error(&model, id)
+        });
+        let shs = serde_json::json!({"source": "library", "profile": {"size": "SHS 100x100x5"}});
+        let (_, model, id) = k_joint(Some((shs, "XZ")), (0.0, 0.0), serde_json::json!({}));
+        (h.join().unwrap(), error(&model, id))
+    });
+    assert!(e1.contains("not supported yet: a joint plate takes rectangular hollow sections"), "{e1}");
+    assert!(e2.contains("not supported yet: a member must lie parallel to the plate"), "{e2}");
 }
 
 /// A tube turned about its axis has bounds wider than the tube: refused, not a wrong plate. A
 /// quarter turn of a square tube is square again.
 #[test]
 fn joint_plate_refuses_a_member_turned_about_its_axis() {
-    for (angle, refused) in [("45 deg", true), ("3 deg", true), ("90 deg", false)] {
-        let (mut doc, _, id) = k_joint(Some((shs("SHS 100x100x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
-        let braces = doc.features.iter().filter(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).nth(1).unwrap().id;
+    let (base_doc, base_model, id) = k_joint(Some((shs("SHS 100x100x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
+    let braces = base_doc.features.iter().filter(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).nth(1).unwrap().id;
+    let check_angle = |(angle, refused): (&str, bool)| {
+        let mut doc = base_doc.clone();
         let Some(crate::FeatureKind::FrameMember { angle: a, .. }) = doc.feature_mut(braces).map(|f| &mut f.kind) else { panic!("a member") };
         *a = Some(angle.into());
-        let mut model = crate::Model::new();
+        let mut model = base_model.clone();
         model.evaluate(&doc);
         assert!(error_of(&model, braces).is_empty(), "{angle}: {}", error_of(&model, braces));
         let e = error_of(&model, id);
         assert_eq!(e.contains("not supported yet: a member turned off square to the plate"), refused, "{angle}: {e}");
         assert_eq!(e.is_empty(), !refused, "{angle}: {e}");
-    }
+    };
+    let cases = [("45 deg", true), ("3 deg", true), ("90 deg", false)];
+    std::thread::scope(|s| {
+        let h0 = s.spawn(|| check_angle(cases[0]));
+        let h1 = s.spawn(|| check_angle(cases[1]));
+        check_angle(cases[2]);
+        h0.join().unwrap();
+        h1.join().unwrap();
+    });
 }
 
 /// Deleting the member the face was picked on fails the joint plate by its joint, not by the
@@ -1337,15 +1371,20 @@ fn joint_plate_on_a_chord_of_two_segments() {
 /// the checks say so; with no hole lines asked for, they don't.
 #[test]
 fn joint_plate_checks_name_a_member_without_holes() {
-    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "gauge": "70"}));
-    let f = doc.feature(id).unwrap();
-    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    let bare: Vec<&str> = checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).map(|c| c.text.as_str()).collect();
-    assert_eq!(bare.len(), 3, "{checks:?}");
-    assert!(checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).all(|c| c.level == crate::joint_plate::Level::Warn), "{checks:?}");
+    let (checks1, checks2) = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "gauge": "70"}));
+            let f = doc.feature(id).unwrap();
+            crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap()
+        });
+        let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"gauge": "70"}));
+        let f = doc.feature(id).unwrap();
+        let c2 = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+        (h.join().unwrap(), c2)
+    });
+    let bare: Vec<&str> = checks1.iter().filter(|c| c.text.starts_with("No holes fit on ")).map(|c| c.text.as_str()).collect();
+    assert_eq!(bare.len(), 3, "{checks1:?}");
+    assert!(checks1.iter().filter(|c| c.text.starts_with("No holes fit on ")).all(|c| c.level == crate::joint_plate::Level::Warn), "{checks1:?}");
     assert!(bare[0].starts_with("No holes fit on chord: "), "{bare:?}");
-    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"gauge": "70"}));
-    let f = doc.feature(id).unwrap();
-    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
+    assert!(!checks2.iter().any(|c| c.text.starts_with("No holes fit")), "{checks2:?}");
 }

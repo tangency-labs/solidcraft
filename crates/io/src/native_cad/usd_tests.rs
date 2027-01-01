@@ -356,16 +356,49 @@ fn other_contents_and_empty_layers_are_refused() {
 
 /// Mutations of a valid text layer, binary layer and package each give a result or an error,
 /// never a panic, within the time budget (#469).
+fn survives_parallel(what: &str, inputs: &[Vec<u8>], cap: usize, read: impl Fn(&[u8]) -> Option<usize> + Sync) {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(inputs.len().max(1));
+    if workers <= 1 || inputs.len() < 16 {
+        solidcraft_testkit::survives(what, inputs, cap, read);
+        return;
+    }
+    const CHUNK: usize = 16;
+    let chunks: Vec<&[Vec<u8>]> = inputs.chunks(CHUNK).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let chunks = &chunks;
+                let read = &read;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&chunk) = chunks.get(i) else { break };
+                            solidcraft_testkit::survives(what, chunk, cap, |b| read(b));
+                        }
+                    })
+                    .expect("spawn usd hostile worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+}
+
 #[test]
 fn hostile_usd_never_panics() {
-    use solidcraft_testkit::{mutations, survives};
+    use solidcraft_testkit::mutations;
     let read = |file: &'static str| move |b: &[u8]| crate::read_usd(b, file).ok().map(|(g, _)| g.feature.body_names.len());
-    survives("OpenUSD (.usda)", &mutations(HAND_WRITTEN.as_bytes(), true, 0x05da), usize::MAX, read("fuzz.usda"));
+    survives_parallel("OpenUSD (.usda)", &mutations(HAND_WRITTEN.as_bytes(), true, 0x05da), usize::MAX, read("fuzz.usda"));
     let (doc, model) = galvanometer();
     for (file, seed) in [("fuzz.usdc", 0x05dc), ("fuzz.usdz", 0x05d2)] {
         let (bytes, _) = usd_of(&doc, &model, file);
         assert!(crate::read_usd(&bytes, file).is_ok(), "{file}");
-        survives(&format!("OpenUSD ({file})"), &mutations(&bytes, false, seed), usize::MAX, read(file));
+        survives_parallel(&format!("OpenUSD ({file})"), &mutations(&bytes, false, seed), usize::MAX, read(file));
     }
 }
 
@@ -564,14 +597,14 @@ fn exact_reads_colours_as_srgb() {
 /// error through the exact route, never a panic; what cannot be read is refused naming the file.
 #[test]
 fn hostile_usd_through_exact_never_panics() {
-    use solidcraft_testkit::{mutations, survives};
+    use solidcraft_testkit::mutations;
     let read =
         |file: &'static str| move |b: &[u8]| crate::usd_import_feature(b, file, crate::StepNames::default()).ok().map(|(f, _)| f.body_names.len());
     let (doc, model) = galvanometer();
     for (file, seed) in [("fuzz.usda", 0x05e1), ("fuzz.usdc", 0x05e2), ("fuzz.usdz", 0x05e3)] {
         let (bytes, _) = usd_of(&doc, &model, file);
         assert!(crate::usd_import_feature(&bytes, file, crate::StepNames::default()).is_ok(), "{file}");
-        survives(&format!("OpenUSD exact ({file})"), &mutations(&bytes, file.ends_with(".usda"), seed), usize::MAX, read(file));
+        survives_parallel(&format!("OpenUSD exact ({file})"), &mutations(&bytes, file.ends_with(".usda"), seed), usize::MAX, read(file));
     }
     for (bytes, file) in [(&b"#usda 1.0\n"[..], "empty.usda"), (b"", "nothing.usdc"), (b"PK\x03\x04garbage", "broken.usdz")] {
         let e = crate::usd_import_feature(bytes, file, crate::StepNames::default()).err().unwrap_or_else(|| panic!("{file} was read"));

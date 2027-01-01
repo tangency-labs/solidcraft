@@ -629,8 +629,26 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     };
 
     let doc = doc_of(25.0);
-    let mut model = crate::Model::new();
-    model.evaluate(&doc);
+    let taller = doc_of(35.0);
+    let (model, model_taller) = std::thread::scope(|scope| {
+        let h1 = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let mut m = crate::Model::new();
+                m.evaluate(&doc);
+                m
+            })
+            .unwrap();
+        let h2 = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let mut m = crate::Model::new();
+                m.evaluate(&taller);
+                m
+            })
+            .unwrap();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     assert!(model.results.iter().all(|r| r.error.is_none()), "the thread builds");
     let (body, tops) = top_of(&model, 25.0);
     assert_eq!(tops.len(), 1, "one top face");
@@ -639,10 +657,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     let target = doc.lineage_face_target(&body, tops[0], cad_values::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
 
     // A taller part: the attachment finds the top face at its new height.
-    let taller = doc_of(35.0);
-    let mut model = crate::Model::new();
-    model.evaluate(&taller);
-    let (body, tops) = top_of(&model, 35.0);
+    let (body, tops) = top_of(&model_taller, 35.0);
     assert_eq!(tops.len(), 1);
     assert_eq!(taller.configuration_face_indices(&body, &target).unwrap(), tops);
 

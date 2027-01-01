@@ -96,7 +96,55 @@ mod tests {
     }
 
     fn distance_to_lines(p: Vec2, points: &[Vec2]) -> f64 {
-        points.windows(2).map(|w| p.extend(0.0).dist_to_segment(w[0].extend(0.0), w[1].extend(0.0))).fold(f64::INFINITY, f64::min)
+        let mut best_sq = f64::INFINITY;
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (abx, aby) = (b.x - a.x, b.y - a.y);
+            let (apx, apy) = (p.x - a.x, p.y - a.y);
+            let len_sq = abx * abx + aby * aby;
+            let (dx, dy) = if len_sq == 0.0 {
+                (apx, apy)
+            } else {
+                let t = ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0);
+                (apx - t * abx, apy - t * aby)
+            };
+            let d_sq = dx * dx + dy * dy;
+            if d_sq < best_sq {
+                best_sq = d_sq;
+            }
+        }
+        best_sq.sqrt()
+    }
+
+    fn check_samples_parallel(points: &[Vec2], tolerance: f64, sample: impl Fn(usize) -> Vec2 + Sync, label: impl Fn(usize) -> String + Sync) {
+        let workers = if points.len() >= 256 { std::thread::available_parallelism().map_or(1, usize::from).min(16) } else { 1 };
+        if workers <= 1 {
+            for k in 0..=1000 {
+                let d = distance_to_lines(sample(k), points);
+                assert!(d <= tolerance + 2.0, "{}: {d}", label(k));
+            }
+            return;
+        }
+        let chunk = 1001_usize.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    let start = w * chunk;
+                    let end = (start + chunk).min(1001);
+                    let sample = &sample;
+                    let label = &label;
+                    scope.spawn(move || {
+                        for k in start..end {
+                            let d = distance_to_lines(sample(k), points);
+                            assert!(d <= tolerance + 2.0, "{}: {d}", label(k));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     /// Every curve point within the tolerance of the lines, every line point on (or, for a chord,
@@ -114,26 +162,37 @@ mod tests {
                 for q in &points {
                     assert!((q.dist(c) - mm(radius)).abs() < 4.0, "a point on the circle: r {radius}, {:?}", q);
                 }
-                for k in 0..=1000 {
-                    let on = c + Vec2::from_angle(start + sweep * f64::from(k) / 1000.0) * mm(radius);
-                    let d = distance_to_lines(on, &points);
-                    assert!(d <= tolerance + 2.0, "arc r {radius} sweep {sweep}, tolerance {tolerance}: {d}");
-                }
+                check_samples_parallel(
+                    &points,
+                    tolerance,
+                    |k| c + Vec2::from_angle(start + sweep * f64::from(k as u32) / 1000.0) * mm(radius),
+                    |_| format!("arc r {radius} sweep {sweep}, tolerance {tolerance}"),
+                );
             }
             let cubic = [p(0.0, 0.0), p(10.0, 40.0), p(30.0, -20.0), p(40.0, 0.0)];
             let points = flatten(&on_grid(Seg2::Cubic { p0: cubic[0], p1: cubic[1], p2: cubic[2], p3: cubic[3] }), tolerance).unwrap();
-            for k in 0..=1000 {
-                let (t, s) = (f64::from(k) / 1000.0, 1.0 - f64::from(k) / 1000.0);
-                let q = cubic[0] * (s * s * s) + cubic[1] * (3.0 * s * s * t) + cubic[2] * (3.0 * s * t * t) + cubic[3] * (t * t * t);
-                assert!(distance_to_lines(p(mm(q.x), mm(q.y)), &points) <= tolerance + 2.0, "cubic at {t}, tolerance {tolerance}");
-            }
+            check_samples_parallel(
+                &points,
+                tolerance,
+                |k| {
+                    let (t, s) = (f64::from(k as u32) / 1000.0, 1.0 - f64::from(k as u32) / 1000.0);
+                    let q = cubic[0] * (s * s * s) + cubic[1] * (3.0 * s * s * t) + cubic[2] * (3.0 * s * t * t) + cubic[3] * (t * t * t);
+                    p(mm(q.x), mm(q.y))
+                },
+                |k| format!("cubic at {}, tolerance {tolerance}", f64::from(k as u32) / 1000.0),
+            );
             let (a, c, b) = (p(0.0, 0.0), p(10.0, 30.0), p(20.0, 0.0));
             let points = flatten(&on_grid(Seg2::Conic { a, apex: c, b, w: 1.0 }), tolerance).unwrap();
-            for k in 0..=1000 {
-                let (t, s) = (f64::from(k) / 1000.0, 1.0 - f64::from(k) / 1000.0);
-                let q = a * (s * s) + c * (2.0 * s * t) + b * (t * t);
-                assert!(distance_to_lines(p(mm(q.x), mm(q.y)), &points) <= tolerance + 2.0, "parabola at {t}, tolerance {tolerance}");
-            }
+            check_samples_parallel(
+                &points,
+                tolerance,
+                |k| {
+                    let (t, s) = (f64::from(k as u32) / 1000.0, 1.0 - f64::from(k as u32) / 1000.0);
+                    let q = a * (s * s) + c * (2.0 * s * t) + b * (t * t);
+                    p(mm(q.x), mm(q.y))
+                },
+                |k| format!("parabola at {}, tolerance {tolerance}", f64::from(k as u32) / 1000.0),
+            );
         }
     }
 
