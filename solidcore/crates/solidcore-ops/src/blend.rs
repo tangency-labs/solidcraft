@@ -8745,7 +8745,8 @@ fn blend_routes(
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
             // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
             // a whole circular rim's round or chamfer likewise, its section turned about the
-            // rim's axis ([`solidcore::blend::rim_run_out`])
+            // rim's axis ([`solidcore::blend::rim_run_out`]); and, rolled past, the round of the
+            // arc round a boss's top that sticks out of a wall by less than the radius (#22150)
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && in_turn == InTurn::No
@@ -15612,6 +15613,8 @@ fn build_run_out(
         Vec::new()
     };
     let mut built = None;
+    // The cuts of a chain made together, and the pieces they take.
+    let mut together: Vec<(solidcore::blend::run_out::RunOut, Vec<Body>)> = Vec::new();
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
     // Each run goes with its extent as planned, which tells its stopped ends.
@@ -15807,7 +15810,7 @@ fn build_run_out(
             && !through_walls
             && which != RunOutPlan::PastOverlappingStrips
         {
-            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
+            match leaving_what_stands(out, &blended, &pieces, &[p], whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Err(_) if whole.is_some() => return Ok(None),
@@ -15837,10 +15840,30 @@ fn build_run_out(
             }
         }
         built = Some(blended);
+        if p.cut_together {
+            together.push((run, pieces));
+        }
     }
-    let Some(out) = built else {
+    let Some(mut out) = built else {
         return Ok(None);
     };
+    // Cuts made together are judged together: one can leave a thing standing on the strip
+    // held by what the next one takes. What stands is read on the part as it was (#36570).
+    // A strip's part that comes apart all the same is refused below.
+    if !together.is_empty() && out.solid_count()? > snapshot.solid_count()? {
+        let runs: Vec<_> = together.iter().map(|(run, _)| run).collect();
+        let mut pieces = Vec::new();
+        for (_, of_run) in &together {
+            for piece in of_run {
+                pieces.push(piece.copy()?);
+            }
+        }
+        match leaving_what_stands(&snapshot, &out, &pieces, &runs, false) {
+            Ok(Some(standing)) => out = standing,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     // a slot open at the end of the edge, which the fill has covered and partly filled
     for at in beside {
         if out.classify_point(at)? == crate::PointClass::Inside
@@ -16600,7 +16623,8 @@ enum RunOutPlan {
     ChamferFill,
 }
 
-/// A run-out's section carried along its edge's line, as the record's planar region.
+/// A run-out's section carried along its edge's line, as the record's planar region, or turned
+/// about its edge's axis and cut off by a wall's plane.
 struct Prism {
     plane: solidcore_record::Plane,
     section: solidcore_record::Loop2,
@@ -16608,12 +16632,15 @@ struct Prism {
     to: f64,
     /// The extent of the full run: an end short of it is a stopped one ([`Self::body`]).
     full: [f64; 2],
-    /// A whole circular rim's run-out: its section's pieces in space and the axis they are
-    /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
+    /// A whole circular rim's run-out, or a boss's arc's: its section's pieces in space and the
+    /// axis they are turned a whole turn about, instead of the prism
+    /// ([`solidcore::blend::run_out::RunOut::about`]).
     turned: Option<(
         Vec<solidcore::blend::run_out::SectionPiece>,
         solidcore::blend::run_out::RevolveAxis,
     )>,
+    /// The wall the turned section is cut off by ([`solidcore::blend::run_out::RunOut::wall`]).
+    wall: Option<solidcore::blend::run_out::WallCut>,
 }
 
 impl Prism {
@@ -16697,7 +16724,32 @@ impl Prism {
             to: p.to,
             full: [p.from, p.to],
             turned: p.about.map(|axis| (p.section_pieces(), axis)),
+            wall: p.wall,
         }
+    }
+
+    /// The part of `ring` on the outward side of the plane of `wall`.
+    ///
+    /// # Errors
+    /// The kernel's errors from the extrusion and the boolean; [`Error::Empty`] where nothing of
+    /// it lies there.
+    fn in_front_of(ring: Body, wall: &solidcore::blend::run_out::WallCut) -> Result<Body> {
+        let a3 = |v: Vec3| [v.x, v.y, v.z];
+        let [c0, c1, c2, c3] = wall.corners;
+        let outline =
+            [(c0, c1), (c1, c2), (c2, c3), (c3, c0)].map(|(a, b)| crate::sweep::Curve::Line {
+                start: a3(a),
+                end: a3(b),
+            });
+        let ahead = crate::sweep::extrude(
+            &outline,
+            a3(wall.out),
+            wall.depth,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )?;
+        crate::boolean::boolean(ring, ahead, crate::BooleanOp::Intersect)?.ok_or(Error::Empty)
     }
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
@@ -16737,13 +16789,17 @@ impl Prism {
                     },
                 })
                 .collect();
-            crate::sweep::revolve(
+            let ring = crate::sweep::revolve(
                 &profile,
                 a3(axis.origin),
                 a3(axis.direction),
                 std::f64::consts::TAU,
                 true,
-            )?
+            )?;
+            match &self.wall {
+                Some(wall) => Self::in_front_of(ring, wall)?,
+                None => ring,
+            }
         } else {
             crate::prism::extrude_planar_regions(
                 &self.plane,
@@ -17019,8 +17075,9 @@ fn pieces_run_on(
     Ok(on)
 }
 
-/// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
-/// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
+/// `out` less the run-outs `runs`' `pieces` with what stands on their edges' faces within the
+/// bands left standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids
+/// than `out`:
 /// a pin on the face within the band lost all the material under it and hung in the air. The
 /// part's material past each face that holds the band, over the band, is what stands there; its
 /// faces in the face's plane are its footprints
@@ -17041,7 +17098,7 @@ fn leaving_what_stands(
     out: &Body,
     cut: &Body,
     pieces: &[Body],
-    p: &solidcore::blend::run_out::RunOut,
+    runs: &[&solidcore::blend::run_out::RunOut],
     keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::blend::run_out::{leaning_columns, regions_in_plane, stands_leaning};
@@ -17051,7 +17108,10 @@ fn leaving_what_stands(
     }
     let mut found = Vec::new();
     let mut leaning = Vec::new();
-    for f in p.band_faces() {
+    for (p, f) in runs
+        .iter()
+        .flat_map(|&p| p.band_faces().into_iter().map(move |f| (p, f)))
+    {
         let standing = crate::boolean::boolean(
             out.copy()?,
             layer_past(p, &f, [0.0, f.width])?,
@@ -17084,7 +17144,7 @@ fn leaving_what_stands(
         };
         if !footprints.is_empty() {
             leaning.push(columns);
-            found.push((f, footprints));
+            found.push((p, f, footprints));
         }
     }
     if found.is_empty() {
@@ -17094,7 +17154,7 @@ fn leaving_what_stands(
     let holds = |made: &Body| Ok::<_, Error>(keep_all || made.solid_count()? < loose);
     if leaning.iter().any(|columns| !columns.is_empty()) {
         let most = out.solid_count()?;
-        match less_what_stands(out, pieces, p, &found, &leaning) {
+        match less_what_stands(out, pieces, &found, &leaning) {
             // (with `keep_all` too, nothing the leaning columns leave may come loose: the caller
             // refuses such a result, where the square ones can still give one)
             Ok(Some(made)) if holds(&made)? && (!keep_all || made.solid_count()? <= most) => {
@@ -17104,7 +17164,7 @@ fn leaving_what_stands(
             Ok(_) | Err(_) => {}
         }
     }
-    let Some(made) = less_what_stands(out, pieces, p, &found, &[])? else {
+    let Some(made) = less_what_stands(out, pieces, &found, &[])? else {
         return Ok(None);
     };
     Ok(holds(&made)?.then_some(made))
@@ -17140,7 +17200,8 @@ fn layer_past(
     crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
 }
 
-/// `out` less `pieces`, but for what is past the plane of each of the `found` faces and the
+/// `out` less `pieces`, but for what is past the plane of each of the `found` faces, each with
+/// its run-out, and the
 /// material under its footprints: square to the face, or for a footprint one of the face's
 /// `leaning` columns stands on, along that column.
 ///
@@ -17149,8 +17210,8 @@ fn layer_past(
 fn less_what_stands(
     out: &Body,
     pieces: &[Body],
-    p: &solidcore::blend::run_out::RunOut,
     found: &[(
+        &solidcore::blend::run_out::RunOut,
         solidcore::blend::run_out::BandFace,
         Vec<solidcore::prism::profile::Region2>,
     )],
@@ -17158,7 +17219,7 @@ fn less_what_stands(
 ) -> Result<Option<Body>> {
     let mut kept = Vec::new();
     let mut slanted = Vec::new();
-    for (i, (f, footprints)) in found.iter().enumerate() {
+    for (i, (p, f, footprints)) in found.iter().enumerate() {
         // the layer first, so no side of what stands is left for its column's sides to meet
         kept.push(layer_past(p, f, f.across)?);
         let columns = leaning.get(i).map_or(&[][..], Vec::as_slice);
@@ -17172,7 +17233,7 @@ fn less_what_stands(
         for c in columns {
             if footprints.iter().any(|x| c.stands_on(x)) {
                 let column = crate::prism::extrude_in_frame(&c.frame, &c.region, c.levels)?;
-                slanted.push((f, column));
+                slanted.push((f, column, p.tolerance));
             }
         }
     }
@@ -17184,9 +17245,9 @@ fn less_what_stands(
             let Some(t) = taken else { break };
             taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
         }
-        for (f, column) in &slanted {
+        for (f, column, tolerance) in &slanted {
             let Some(t) = taken else { break };
-            taken = less_under(t, column, f, p.tolerance)?;
+            taken = less_under(t, column, f, *tolerance)?;
         }
         let Some(taken) = taken else { continue };
         let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
@@ -19240,10 +19301,10 @@ fn fillet_variable_chains_impl(
         })
     };
     let run = |run_on| {
-        variable_round_tries(body, |divides, let_by, smooth| {
+        variable_round_tries(body, |divides, tries, smooth| {
             let law = (degree, knots, radii);
             fillet_variable_chains_once(
-                body, chains, start, law, with, run_on, divides, let_by, smooth,
+                body, chains, start, law, with, run_on, divides, tries, smooth,
             )
         })
     };
@@ -19257,7 +19318,7 @@ fn fillet_variable_chains_impl(
 }
 
 /// [`fillet_variable_chains_impl`]'s one attempt, past its edges' ends as `run_on` says.
-/// `divides` and `let_by` are [`divided_where_refused_as_one`]'s.
+/// `divides` and `tries` are [`divided_where_refused_as_one`]'s.
 #[allow(clippy::too_many_arguments)] // [`fillet_variable_chains_impl`]'s and the try's
 fn fillet_variable_chains_once(
     body: &Body,
@@ -19267,7 +19328,7 @@ fn fillet_variable_chains_once(
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
     run_on: RunOn,
     divides: bool,
-    let_by: &RoundingLetBy,
+    tries: &RoundTries,
     smooth: &SmoothRound,
 ) -> Result<()> {
     let contract = Contract::Closed;
@@ -19284,7 +19345,7 @@ fn fillet_variable_chains_once(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    held_run_on_first(run_on, |run_on, curved, work| {
+    held_run_on_first(run_on, divides, tries, |run_on, curved, work| {
         or_without_rim_reach(|reach| {
             ConcaveTrim::run_or_retry(|trim| {
                 with_body("fillet_variable_chain", body, |k, b| {
@@ -19317,7 +19378,7 @@ fn fillet_variable_chains_once(
                                 with(law)?
                                     .with_run_on(run_on)
                                     .with_proof_work(work)
-                                    .dividing_at_rounding(divides, let_by),
+                                    .dividing_at_rounding(divides, &tries.let_by),
                             );
                         }
                     }
@@ -19432,23 +19493,47 @@ pub fn hold_line_radii(
 /// every round the other does. Where both are refused the first refusal is the answer, unless it
 /// names no reason of its own. Any other `run_on` than [`RunOn::Held`] is run alone.
 ///
+/// `divides` and `tries` are [`divided_where_refused_as_one`]'s: its first attempt notes in `tries`
+/// which run-on's proof was given up, a cause the refusal answered with need not name, and its
+/// second makes the run-ons that `tries` leaves it ([`RoundTries::left`]).
+///
 /// # Errors
 /// Those of `f`; a cancellation, a stop for fuel or a body changed meanwhile at once.
 fn held_run_on_first<T>(
     run_on: RunOn,
+    divides: bool,
+    tries: &RoundTries,
     f: impl Fn(RunOn, &std::cell::Cell<bool>, &ProofWork) -> Result<T>,
 ) -> Result<T> {
     let curved = std::cell::Cell::new(false);
     let work = ProofWork::default();
+    let TriesLeft {
+        held: holds,
+        runs_on,
+    } = if divides {
+        tries.left()
+    } else {
+        TriesLeft::ALL
+    };
+    let run = |run_on| {
+        let made = f(run_on, &curved, &work);
+        if let (false, Err(e)) = (divides, &made) {
+            tries.note(run_on, e);
+        }
+        made
+    };
     if run_on != RunOn::Held {
-        return f(run_on, &curved, &work);
+        return run(run_on);
     }
-    let held = match f(RunOn::Held, &curved, &work) {
+    if !holds {
+        return run(RunOn::PerEnd);
+    }
+    let held = match run(RunOn::Held) {
         Err(e) if stands_for_every_run_on(&e) => return Err(e),
-        Err(e) if curved.get() => e,
+        Err(e) if curved.get() && runs_on => e,
         other => return other,
     };
-    match f(RunOn::PerEnd, &curved, &work) {
+    match run(RunOn::PerEnd) {
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -19539,18 +19624,18 @@ fn fillet_variable_impl(
 /// Those of `attempt`.
 fn variable_round_tries(
     body: &Body,
-    attempt: impl Fn(bool, &RoundingLetBy, &SmoothRound) -> Result<()>,
+    attempt: impl Fn(bool, &RoundTries, &SmoothRound) -> Result<()>,
 ) -> Result<()> {
     // the plain attempt is the round in strips, as every round was before #39682: the only try
     // with its corners after the trim
-    let once = || attempt(true, &RoundingLetBy::default(), &SmoothRound::as_it_comes());
+    let once = || attempt(true, &RoundTries::default(), &SmoothRound::as_it_comes());
     if crate::session::is_differenced_otherwise() {
         return once();
     }
     let run = || {
         or_with_trace_ends_closed(|| {
-            divided_where_refused_as_one(body, |divides, let_by| {
-                law_corners_or_as_before(body, divides, |smooth| attempt(divides, let_by, smooth))
+            divided_where_refused_as_one(body, |divides, tries| {
+                law_corners_or_as_before(body, divides, |smooth| attempt(divides, tries, smooth))
             })
         })
     };
@@ -19578,17 +19663,17 @@ fn fillet_variable_run_on(
     run_on: RunOn,
 ) -> Result<()> {
     // `divides`: the round in strips, as every round was before #39682
-    let once = |closing: &ClosingCorner, divides, let_by: &RoundingLetBy, smooth: &SmoothRound| {
+    let once = |closing: &ClosingCorner, divides, tries: &RoundTries, smooth: &SmoothRound| {
         fillet_variable_once(
             body, order, edge, start, degree, knots, radii, contract, section, run_on, closing,
-            divides, let_by, smooth,
+            divides, tries, smooth,
         )
     };
     let attempt = |closing: &ClosingCorner| {
         or_with_trace_ends_closed(|| {
-            divided_where_refused_as_one(body, |divides, let_by| {
+            divided_where_refused_as_one(body, |divides, tries| {
                 law_corners_or_as_before(body, divides, |smooth| {
-                    once(closing, divides, let_by, smooth)
+                    once(closing, divides, tries, smooth)
                 })
             })
         })
@@ -19604,7 +19689,7 @@ fn fillet_variable_run_on(
         once(
             &ClosingCorner::default(),
             true,
-            &RoundingLetBy::default(),
+            &RoundTries::default(),
             &SmoothRound::as_it_comes(),
         )
     };
@@ -19618,7 +19703,7 @@ fn fillet_variable_run_on(
         return once(
             &turned,
             false,
-            &RoundingLetBy::default(),
+            &RoundTries::default(),
             &SmoothRound::as_it_comes(),
         );
     }
@@ -19763,22 +19848,86 @@ fn or_with_corners_after_the_trim<T>(
     }
 }
 
+/// What the first attempt of [`divided_where_refused_as_one`], a round in one face, tells the
+/// second, the round in strips.
+#[derive(Default)]
+struct RoundTries {
+    /// The joints of its laws that the first left undivided.
+    let_by: RoundingLetBy,
+    /// Whether each try with the trace held ([`RunOn::Held`]) was refused as not proved
+    /// ([`Error::BlendNotCertified`]); `None` where none was refused.
+    held: std::cell::Cell<Option<bool>>,
+    /// The same of the tries that run on another way.
+    runs_on: std::cell::Cell<Option<bool>>,
+}
+
+/// The run-ons the second attempt of [`divided_where_refused_as_one`] makes.
+struct TriesLeft {
+    held: bool,
+    runs_on: bool,
+}
+
+impl TriesLeft {
+    const ALL: Self = Self {
+        held: true,
+        runs_on: true,
+    };
+}
+
+impl RoundTries {
+    /// Notes that the first attempt was refused with `e` running on as `run_on` says.
+    fn note(&self, run_on: RunOn, e: &Error) {
+        let unproved = matches!(e, Error::BlendNotCertified { .. });
+        let tries = if run_on == RunOn::Held {
+            &self.held
+        } else {
+            &self.runs_on
+        };
+        tries.set(Some(unproved && tries.get().unwrap_or(true)));
+    }
+
+    /// What is left to try in strips. Everything where a law's slope jumped at a joint let by
+    /// ([`RoundingLetBy::jump`]), and where no proof was given up.
+    ///
+    /// The other joints are those of a smooth law, and its strips are proved on the sections the
+    /// one face was: the law's knots are stations of either. So a run-on whose proof was given up
+    /// is not proved over again in strips, at the cost of all it went through before. A run-on
+    /// refused for another reason is tried in strips as ever.
+    fn left(&self) -> TriesLeft {
+        let (held, runs_on) = (self.held.get(), self.runs_on.get());
+        if self.let_by.jump() || (held != Some(true) && runs_on != Some(true)) {
+            return TriesLeft::ALL;
+        }
+        TriesLeft {
+            held: held == Some(false),
+            runs_on: runs_on == Some(false),
+        }
+    }
+
+    /// Whether the round is tried in strips.
+    fn again(&self) -> bool {
+        let left = self.left();
+        self.let_by.any() && (left.held || left.runs_on)
+    }
+}
+
 /// COMPROMISE: `attempt` with its round in one face across every joint of the radius law that
 /// jumps by no more than rounding, and where that is refused, `attempt` again with the round
 /// divided at those joints ([`FilletLaw::divides_at_rounding`]), as before #39682. As one face
 /// some rounds are still refused that build in strips: a loft's whose surface's net doubles back
 /// on itself, a wall's tapering to a hundredth of its radius. The second attempt is made only
-/// where a joint was let by, since the round is the same without one. Where both are refused the
-/// first refusal is the answer. A cancellation, a fuel limit or a body changed meanwhile ends it
-/// at once.
+/// where a joint was let by, since the round is the same without one, and without the run-ons
+/// whose proof the first gave up where it would only do that over ([`RoundTries::left`], #32976).
+/// Where both are refused the first refusal is the answer. A cancellation, a fuel limit or a body
+/// changed meanwhile ends it at once.
 fn divided_where_refused_as_one<T>(
     body: &Body,
-    attempt: impl Fn(bool, &RoundingLetBy) -> Result<T>,
+    attempt: impl Fn(bool, &RoundTries) -> Result<T>,
 ) -> Result<T> {
-    let let_by = RoundingLetBy::default();
+    let tries = RoundTries::default();
     // the body as the attempt finds it, as in [`law_corners_or_as_before`]
     let edits = body.edits_now();
-    let first = match attempt(false, &let_by) {
+    let first = match attempt(false, &tries) {
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -19787,10 +19936,10 @@ fn divided_where_refused_as_one<T>(
             | Error::Internal(_)
             | Error::Argument),
         ) => return Err(e),
-        Err(e) if let_by.any() => e,
+        Err(e) if tries.again() => e,
         made => return made,
     };
-    match crate::body::expecting_unchanged(body, edits, || attempt(true, &let_by)) {
+    match crate::body::expecting_unchanged(body, edits, || attempt(true, &tries)) {
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -20047,7 +20196,7 @@ fn fillet_variable_once(
     run_on: RunOn,
     closing: &ClosingCorner,
     divides: bool,
-    let_by: &RoundingLetBy,
+    tries: &RoundTries,
     smooth: &SmoothRound,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
@@ -20063,7 +20212,7 @@ fn fillet_variable_once(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    held_run_on_first(run_on, |run_on, curved, work| {
+    held_run_on_first(run_on, divides, tries, |run_on, curved, work| {
         or_without_rim_reach(|reach| {
             ConcaveTrim::run_or_retry(|trim| {
                 with_body("fillet_variable", body, |k, b| {
@@ -20102,7 +20251,7 @@ fn fillet_variable_once(
                         .with_section(section)
                         .with_run_on(run_on)
                         .with_proof_work(work)
-                        .dividing_at_rounding(divides, let_by);
+                        .dividing_at_rounding(divides, &tries.let_by);
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
                     // at the seam or repeating the whole law on each piece.
@@ -20161,14 +20310,17 @@ fn fillet_variable_once(
                         // read along arc length, their radius would change at another rate where
                         // the pieces meet, and the two rounds would end on different circles of
                         // one ball, leaving the body open.
-                        let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                        // (a corner of the law itself: a round tried again in strips reads its
+                        // law as the first try did)
+                        let cornered =
+                            !law.own_corner_parameters(&edge.interval, false)?.is_empty();
                         laws.into_iter()
                             .map(|law| {
                                 let law = law
                                     .with_section(section)
                                     .with_run_on(run_on)
                                     .with_proof_work(work)
-                                    .dividing_at_rounding(divides, let_by);
+                                    .dividing_at_rounding(divides, &tries.let_by);
                                 if cornered {
                                     law.keeping_parameter()
                                 } else {
@@ -20310,7 +20462,7 @@ fn fillet_variable_once(
                                                 .with_section(section)
                                                 .with_run_on(run_on)
                                                 .with_proof_work(work)
-                                                .dividing_at_rounding(divides, let_by)],
+                                                .dividing_at_rounding(divides, &tries.let_by)],
                                             ..base.clone()
                                         };
                                         let made = pass(k, b, expect, p, &|k, b| {
