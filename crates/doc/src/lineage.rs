@@ -2654,32 +2654,39 @@ const SPLIT_PLACE: &str = "piece:";
 /// (`piece:1`): the halves of a ball have no other difference. Of more, some are pieces of one side
 /// in the kernel's order, which an edit can change. Then it is the least face name the body had that
 /// only this piece holds, as for a join, or else the place. `before` is the model before the split.
+///
+/// Sketch curves that cut one after the other (`in_turn`, #28993) give the pieces a new curve makes
+/// last. One can cut the piece with the recorded face: the first part that still has the face keeps
+/// the name. Its place is recorded beside the face and given too, so that the part can take it.
 pub(crate) fn kept_split_piece(
     parts: &[Traced],
     source: &crate::ModelBody,
     before: &crate::ModelState,
     f: &crate::Feature,
-) -> Option<(usize, (u64, String))> {
+    in_turn: bool,
+) -> Option<(usize, Option<usize>, Vec<(u64, String)>)> {
     let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
     let own = || faces_of_parts(parts, source, before);
     if record.is_empty() {
         let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
         let at = first_largest(&pieces.iter().collect::<Vec<_>>(), &f.name)?;
         let face = if parts.len() > 2 { own_face(&own(), at) } else { None };
-        return Some((at, (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))));
+        let place = Some(format!("{SPLIT_PLACE}{at}")).filter(|_| in_turn || face.is_none());
+        return Some((at, None, face.into_iter().chain(place).map(|piece| (source.feature, piece)).collect()));
     }
-    // A split cuts one body, so its one entry is that body's, also where another feature than the
+    // A split cuts one body, so its entry is that body's, also where another feature than the
     // recorded one makes the body now: its history was removed, or came in with Break Link.
     let entry = record.first()?;
-    let at = match entry.1.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
+    let place = |piece: &str| piece.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok());
+    let at = match place(&entry.1) {
         Some(place) => Some(place).filter(|place| *place < parts.len()),
         None => {
             let own = own();
             let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
-            with.next().filter(|_| with.next().is_none())
+            with.next().filter(|_| in_turn || with.next().is_none())
         }
     }?;
-    Some((at, entry.clone()))
+    Some((at, record.get(1).and_then(|(_, piece)| place(piece)), record.to_vec()))
 }
 
 /// The mark in the record of a Split Body whose piece was picked by a point ([`split_pick`]): what follows says

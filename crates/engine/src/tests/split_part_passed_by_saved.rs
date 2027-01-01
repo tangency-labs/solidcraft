@@ -36,6 +36,23 @@ fn a_design_saved_by_0_72_0_with_the_second_copy_removed_keeps_its_three_pieces(
     holds(&mut s, "after an edit of the split", &saved);
 }
 
+/// The same design with a line added to its ring split (#28993), across the longer part only: the
+/// Remove still takes the copy, not a piece of the body.
+#[test]
+fn a_line_added_to_a_split_saved_with_a_copy_leaves_the_copy_to_its_remove() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-passed-by-copy-removed-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "sketch.edit", json!({"sketch": 3}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 15], [25, 35]], "ids": ["across the longer"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"body": "Two", "sketch": 3, "line": "ring", "curves": ["across the longer"], "extend": false});
+    run(&mut s, "timeline.redefine", json!({"feature": 4, "command": "solid.split_body", "params": params}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let got = volumes_of(&s, "Two");
+    assert!(got.len() == 4 && got.iter().zip([PIN, 500.0, 2000.0, 2500.0 - PIN]).all(|(a, b)| rel(*a, b) < 1e-9), "{got:?}");
+}
+
 /// A split by a plane has no copy to keep, so one saved before and now given a ring gives the part
 /// the ring passes by once: a plane, one straight sketch line, and the plane of a face.
 #[test]

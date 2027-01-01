@@ -2793,14 +2793,16 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_body_features: Vec<FeatureId>,
         /// Curves of this sketch as the tool (#1552), which follow the sketch: one straight line
-        /// splits as the plane through it along the sketch's normal; any other curve, or the
+        /// splits as the plane through it along the sketch's normal; any other curve, or each
         /// chain `line` and `curves` join into, is swept along the normal through the body, its
         /// open ends continued past it, and cuts as that sheet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sketch: Option<SketchId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line: Option<String>,
-        /// More curves of `sketch`, joined end to end with `line` into one chain (#7492).
+        /// More curves of `sketch`: those that meet end to end, `line` among them, cut as one
+        /// chain (#7492), and each chain cuts the pieces it crosses, an end that lies on another
+        /// stopping there (#28993).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         curves: Vec<String>,
         /// With sketch curves: an open chain's ends run on along their tangents past the body (the
@@ -8253,7 +8255,8 @@ pub struct Feature {
     /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
-    /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
+    /// piece holds (`lineage::kept_split_piece`), with its place in a second entry where several
+    /// sketch curves cut. A whole solid as the tool goes before it: its inside keeps the
     /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
     /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
     /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
