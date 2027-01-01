@@ -12654,7 +12654,9 @@ fn blend_session(
             )?;
             // (not upstream, solidcraft#40576) refused, so the body is put back
             if let (Some(asked), Ok(_)) = (&asked, &made) {
-                apart = only_cut_apart(k, asked, b)?;
+                if let Some(picked) = asked_edges_on(asked, order, edges) {
+                    apart = only_cut_apart(k, asked, b, &picked, each)?;
+                }
                 if apart {
                     return Ok(Err(cut_apart()));
                 }
@@ -12821,16 +12823,26 @@ fn blend_session(
 /// The share of a body's volume up to which [`only_cut_apart`] takes two volumes as the same.
 const SAME_VOLUME: f64 = 1e-9;
 
+/// The share of the chip's own measure, size squared times length, up to which [`only_cut_apart`]
+/// takes nothing as taken off: in a large body a thin web's whole chip is under [`SAME_VOLUME`].
+const NO_CHIP: f64 = 1e-3;
+
 /// Whether the chamfer `after` is the body `before` cut into more solids, with nothing taken off
 /// or filled in: the chamfer's face splits the body and the chip it should have taken stays
 /// beside it (solidcraft#40576). A chamfer that cuts a part in two takes its chip off, and is one.
-/// `false` where the solids can't be counted or a volume can't be measured: the chamfer then
-/// stands as it was built.
+/// `picked` are the chamfered edges of `before`, `sizes` theirs. `false` where the solids can't be
+/// counted or a volume or a length can't be measured: the chamfer then stands as it was built.
 ///
 /// # Errors
 /// A cancellation.
-fn only_cut_apart(k: &Kernel, before: &Brep, after: &Brep) -> solidcore::Result<bool> {
-    use solidcore::mass::integrator::properties::brep_volume_default;
+fn only_cut_apart(
+    k: &Kernel,
+    before: &Brep,
+    after: &Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<bool> {
+    use solidcore::mass::integrator::properties::{brep_volume_default, edge_length};
     use solidcore::query::api_queries::brep_material_census;
     let counted =
         brep_material_census(before).and_then(|was| Ok((was, brep_material_census(after)?)));
@@ -12850,8 +12862,17 @@ fn only_cut_apart(k: &Kernel, before: &Brep, after: &Brep) -> solidcore::Result<
             Err(_) => return Ok(false),
         };
     }
+    let mut chip = 0.0;
+    for (&edge, size) in picked.iter().zip(sizes) {
+        match edge_length(k, before, edge, 1e-6) {
+            Ok(length) => chip += size * size * length,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    }
     let [was, now] = volumes;
-    Ok((was - now).abs() <= SAME_VOLUME * was.abs())
+    let moved = (was - now).abs();
+    Ok(moved <= SAME_VOLUME * was.abs() && moved <= NO_CHIP * chip)
 }
 
 /// The refusal of a chamfer that [`only_cut_apart`] finds.
