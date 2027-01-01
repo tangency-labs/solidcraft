@@ -1916,24 +1916,40 @@ fn meets_limited(
     tol: f64,
     splits: Option<usize>,
 ) -> Result<Contact> {
-    if !(tol.is_finite() && tol > 0.0) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "the tolerance is finite and positive",
-        ));
-    }
+    usable_tolerance(tol)?;
     let pb = Prepared::new(k, b, pa.origin)?;
+    meets_both_prepared(k, (a, pa), (b, &pb), tol, splits)
+}
+
+fn usable_tolerance(tol: f64) -> Result<()> {
+    if tol.is_finite() && tol > 0.0 {
+        return Ok(());
+    }
+    Err(SolidError::invalid_input(
+        OP,
+        "the tolerance is finite and positive",
+    ))
+}
+
+/// The search of [`meets_limited`], with both bodies prepared about one origin.
+fn meets_both_prepared(
+    k: &Kernel,
+    (a, pa): (&mut Brep, &Prepared),
+    (b, pb): (&mut Brep, &Prepared),
+    tol: f64,
+    splits: Option<usize>,
+) -> Result<Contact> {
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing.
     let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
     let first_limit = splits.map_or(FIRST_CONTACT_PAIRS, |more| {
         pieces(pa)
-            .saturating_mul(pieces(&pb))
+            .saturating_mul(pieces(pb))
             .saturating_add(more)
             .min(MAX_CONTACT_PAIRS)
     });
-    let mut sides = (Side::still(k, a, pa)?, Side::still(k, b, &pb)?);
+    let mut sides = (Side::still(k, a, pa)?, Side::still(k, b, pb)?);
     let walk = |sides: &mut (Side<'_>, Side<'_>), limit: usize| {
         bracket(
             k,
@@ -1950,7 +1966,7 @@ fn meets_limited(
     // (a caller with a limit of its own has another way to answer)
     if !first.3 && splits.is_none() {
         let gap = usable_radial_gap(
-            radial_clearance(k, sides.0.brep, pa, sides.1.brep, &pb, tol),
+            radial_clearance(k, sides.0.brep, pa, sides.1.brep, pb, tol),
             first.1,
         )?;
         // A walk that ends leaves the pair undecided where a point of one body can't be placed in
@@ -2053,10 +2069,14 @@ pub fn meets(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<Contact
     let boxes = (body_box(k, a)?, body_box(k, b)?);
     let origin = box_pair_origin(boxes.0, boxes.1);
     let mut pa = Prepared::new(k, a, origin)?;
-    if let Some(contact) = met_near_the_other(k, (&mut *a, &mut pa), b, boxes, tol)? {
+    usable_tolerance(tol)?;
+    let mut pb = Prepared::new(k, b, origin)?;
+    if let Some(contact) =
+        met_near_the_other(k, (&mut *a, &mut pa), (&mut *b, &mut pb), boxes, tol)?
+    {
         return Ok(contact);
     }
-    meets_prepared(k, a, &pa, b, tol)
+    meets_both_prepared(k, (a, &pa), (b, &pb), tol, None)
 }
 
 /// How much of the tolerance a witness of [`met_near_the_other`] may take. One nearer the
@@ -2075,52 +2095,65 @@ const NEAR_PAIRS: usize = 1 << 6;
 ///
 /// `None` where the whole search has to decide: no such witness within [`NEAR_PAIRS`] more pairs,
 /// nothing to leave out, or more pairs of pieces than that search takes ([`MAX_CONTACT_PAIRS`]),
-/// which it leaves undecided, and callers choose by that (#35653).
-/// `pa` has all its faces again on every return but an error.
+/// which it leaves undecided, and callers choose by that (#35653). `None` too where the search
+/// here fails: the whole one may answer before it comes to the pieces that failed. Only a stop is
+/// passed on. `pa` and `pb` have all their faces again on every return.
 fn met_near_the_other(
     k: &Kernel,
     (a, pa): (&mut Brep, &mut Prepared),
-    b: &mut Brep,
+    (b, pb): (&mut Brep, &mut Prepared),
     (box_a, box_b): ((Point3, Point3), (Point3, Point3)),
     tol: f64,
 ) -> Result<Option<Contact>> {
-    if !(tol.is_finite() && tol > 0.0) {
+    let near =
+        faces_near(k, a, box_b, tol).and_then(|near| Ok((near, faces_near(k, b, box_a, tol)?)));
+    let Some((near_a, near_b)) = unless_stopped(near)? else {
         return Ok(None);
-    }
-    let near_a = faces_near(k, a, box_b, tol)?;
-    let near_b = faces_near(k, b, box_a, tol)?;
+    };
     let some = |near: &[bool]| near.contains(&true);
     if !(some(&near_a) && some(&near_b)) || !(near_a.contains(&false) || near_b.contains(&false)) {
         return Ok(None);
     }
-    let mut pb = Prepared::new(k, b, pa.origin)?;
     let pairs = |pa: &Prepared, pb: &Prepared| {
         let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
         pieces(pa).saturating_mul(pieces(pb))
     };
-    if pairs(pa, &pb) >= MAX_CONTACT_PAIRS {
+    if pairs(pa, pb) >= MAX_CONTACT_PAIRS {
         return Ok(None);
     }
-    let far = pa.set_aside(&near_a);
-    pb.set_aside(&near_b);
-    let limit = pairs(pa, &pb).saturating_add(NEAR_PAIRS);
-    let (_, upper, witness, _) = bracket(
-        k,
-        &mut Side::still(k, a, pa)?,
-        &mut Side::still(k, b, &pb)?,
-        tol,
-        limit,
-        Projection::AtTrim,
-        None,
-        &|lower, upper| upper <= tol || lower > tol,
-    )?;
-    pa.put_back(far);
-    Ok((upper <= WELL_WITHIN * tol).then_some(Contact {
-        verdict: Verdict::Yes,
-        lower: 0.0,
-        upper,
-        witness,
+    let far = (pa.set_aside(&near_a), pb.set_aside(&near_b));
+    let limit = pairs(pa, pb).saturating_add(NEAR_PAIRS);
+    let found = Side::still(k, a, pa).and_then(|mut a| {
+        bracket(
+            k,
+            &mut a,
+            &mut Side::still(k, b, pb)?,
+            tol,
+            limit,
+            Projection::AtTrim,
+            None,
+            &|lower, upper| upper <= tol || lower > tol,
+        )
+    });
+    pa.put_back(far.0);
+    pb.put_back(far.1);
+    Ok(unless_stopped(found)?.and_then(|(_, upper, witness, _)| {
+        (upper <= WELL_WITHIN * tol).then_some(Contact {
+            verdict: Verdict::Yes,
+            lower: 0.0,
+            upper,
+            witness,
+        })
     }))
+}
+
+/// What a first look found: `None` where it failed, and an error only where it was stopped.
+fn unless_stopped<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Which faces of `b`, in its face list's order, have a box that comes within `tol` of the box
@@ -5833,6 +5866,23 @@ mod tests {
             undecided += usize::from(before.verdict == Verdict::Undecided);
         }
         assert!(undecided > 0, "no tolerance here is left undecided");
+    }
+
+    #[test]
+    fn a_first_look_that_fails_leaves_the_answer_to_the_whole_search() {
+        let failure = SolidError::invalid_input(OP, "no such piece");
+        assert_eq!(unless_stopped::<f64>(Err(failure)), Ok(None));
+        assert_eq!(unless_stopped(Ok(0.25)), Ok(Some(0.25)));
+        for stop in [
+            SolidError::cancelled(OP),
+            SolidError::OutOfFuel {
+                operation: OP,
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert_eq!(unless_stopped::<f64>(Err(stop.clone())), Err(stop));
+        }
     }
 
     #[test]
