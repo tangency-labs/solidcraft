@@ -57,9 +57,15 @@ impl TriMesh {
     }
 
     /// Measured properties of a mesh body.
-    pub(crate) fn measure(&self) -> (solidcraft_geom::MeshMeasure, solidcraft_geom::Aabb3) {
-        let m = self.to_mesh();
-        (m.measure(), m.bounds())
+    pub(crate) fn measure(&self) -> (solidcraft_geom::MeshMeasure, Aabb3) {
+        // The box of the triangles' corners: a vertex no triangle uses is no part of the body.
+        let mut bounds = Aabb3::EMPTY;
+        for t in &self.triangles {
+            if let [Some(a), Some(b), Some(c)] = t.map(|i| self.positions.get(i as usize)) {
+                [a, b, c].into_iter().for_each(|p| bounds.add(*p));
+            }
+        }
+        (solidcraft_geom::measure_triangles(&self.positions, &self.triangles, self.closed, || bounds), bounds)
     }
 
     /// Triangle count.
@@ -74,6 +80,10 @@ impl TriMesh {
 
     /// Distinct undirected triangle sides.
     pub(crate) fn edge_count(&self) -> usize {
+        // Two triangles on each side, and three sides to a triangle.
+        if self.closed {
+            return self.triangles.len() / 2 * 3;
+        }
         let mut set = std::collections::HashSet::new();
         for t in &self.triangles {
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -473,6 +483,48 @@ mod reduction_tests {
             assert_eq!(source.triangle_mesh().unwrap().1, original_facets);
             assert_eq!(source.triangle_corner_normals().unwrap(), original_normals);
             assert!(!source.is_closed_mesh());
+        }
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    /// A mesh body measures, to the bit, what its display mesh with a vertex of its own at every
+    /// corner does, and its sides are counted once each: a closed body here and far away, an open
+    /// one, one with a vertex no triangle uses, a flat one and one of a single triangle.
+    #[test]
+    fn a_mesh_body_measures_as_its_display_mesh() {
+        let grid = |far: f64, lift: f64| -> Vec<Vec3> {
+            (0..36)
+                .map(|i| (f64::from(i % 6), f64::from(i / 6)))
+                .map(|(x, y)| Vec3::new(far + x * 1.1, y * 0.7, lift * (x * y * 0.37 - x * x * 0.11)))
+                .collect()
+        };
+        let sheet: Vec<[u32; 3]> = (0..25).map(|i| i / 5 * 6 + i % 5).flat_map(|i| [[i, i + 1, i + 7], [i, i + 7, i + 6]]).collect();
+        let corners = |far: f64| [[0., 0., 0.], [3., 0., 0.1], [0., 2., 0.], [0.3, 0.2, 5.]].map(|[x, y, z]| Vec3::new(far + x, y, z));
+        let solid = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let mut spare = corners(0.0).to_vec();
+        spare.push(Vec3::new(50.0, 50.0, 50.0));
+        let meshes: [(Vec<Vec3>, &[[u32; 3]], usize); 7] = [
+            (corners(0.0).to_vec(), &solid, 6),
+            (corners(1e6).to_vec(), &solid, 6),
+            (corners(0.0).to_vec(), &solid[1..], 6),
+            (spare, &solid, 6),
+            (grid(0.0, 1.0), &sheet, 85),
+            (grid(1e5, 0.0), &sheet, 85),
+            (corners(0.0).to_vec(), &solid[..1], 3),
+        ];
+        for (k, (positions, triangles, sides)) in meshes.into_iter().enumerate() {
+            let body = mesh_body(&positions, triangles).unwrap();
+            let mesh = body.mesh.as_ref().unwrap();
+            assert_eq!(mesh.closed, [0, 1, 3].contains(&k), "mesh {k}");
+            let (display, (measured, bounds)) = (mesh.to_mesh(), mesh.measure());
+            let bits = |m: solidcraft_geom::MeshMeasure| [m.volume, m.area, m.centroid.x, m.centroid.y, m.centroid.z].map(f64::to_bits);
+            assert_eq!(bits(measured), bits(display.measure()), "mesh {k}");
+            assert_eq!((bounds.min, bounds.max), (display.bounds().min, display.bounds().max), "mesh {k}");
+            assert_eq!(mesh.edge_count(), sides, "mesh {k}");
         }
     }
 }
