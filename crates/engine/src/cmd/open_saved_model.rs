@@ -1506,6 +1506,9 @@ fn rebuild_notices(saved: &ModelState, rebuilt: &ModelState, doc: &Document, ski
             continue;
         }
         let Some(&(now, component)) = current.get(body.name.as_str()) else { continue };
+        if linked_component(doc, body).is_some() || linked_component(doc, now).is_some() {
+            continue;
+        }
         let reason = if owner != component {
             "in another component"
         } else if offset(body).iter().flatten().zip(offset(now).iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-12) {
@@ -3784,7 +3787,7 @@ impl Recheck {
                     });
                     KeptDesign { doc: settled_doc, before, steps: settled, model: on.model, said, first, now_built, as_saved }
                 });
-                let notices = if kept.is_some() { Vec::new() } else { rebuild_notices(&shown, &model.state(), &design, &[]) };
+                let notices = if kept.is_some() { Vec::new() } else { rebuild_notices(original, &state, &design, &[]) };
                 let sketches = sketches_differing(&shown, &model.state(), &design);
                 let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
                 let ahead = solidcraft_doc::progress::watch(watched.clone(), || taken_ahead(taken, of));
@@ -4121,6 +4124,9 @@ impl Session {
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
+            // The next worker compares against the edited window, which may already
+            // show the corrected placement. Carry the original notices like sketch warnings.
+            let to_check = to_check.into_iter().chain(notices).collect();
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
@@ -4433,6 +4439,31 @@ mod tests {
         doc.body_offsets.get_mut("Pin").unwrap()[0][3] = 12.0;
         assert!(notices(&doc, &rebuilt)[0].contains("another position"));
         assert!(super::rebuild_notices(&saved, &rebuilt, &doc, &["Pin"]).is_empty());
+    }
+
+    #[test]
+    fn placement_notices_leave_out_a_body_following_its_link() {
+        let (s, name) = linked_with(false, &|_, _| {});
+        let saved = s.model.state();
+        let mut rebuilt = (*saved).clone();
+        let body = rebuilt.bodies.iter_mut().find(|b| b.name == name).unwrap();
+        body.transferred = true;
+        body.component = 42;
+        assert!(super::rebuild_notices(&saved, &rebuilt, &s.doc, &[]).is_empty());
+    }
+
+    #[test]
+    fn placement_notices_survive_an_edit_while_the_design_rebuilds() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"})).unwrap();
+        let mut shown = (*s.model.state()).clone();
+        shown.bodies[0].transferred = true;
+        shown.bodies[0].component = 42;
+        let check = super::Recheck::start(s.doc.clone(), None, Arc::new(shown), s.validation());
+        s.execute("solid.box", &json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "New"})).unwrap();
+        s.recheck = check;
+        let said = s.settle_recheck(true);
+        assert_eq!(said.iter().filter(|line| line.contains("Pin") && line.contains("another component")).count(), 1, "{said:?}");
     }
 
     /// The rebuild beside the window of a design with an imported STEP file brings the import's
