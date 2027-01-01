@@ -1602,7 +1602,14 @@ rim tangentially where its planar support ends. Its strips share their section o
 support. Where a rail crosses that rim into free space, the continued wall cuts the strip at the
 crease. Where the rim bounds a slot or pocket with straight rims and flat walls, one of them leaning, all
 its walls are continued and cut the strip together, so its ends lie on the leaning ones too (`blend.rs`
-`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). The crease and the crossed rim edges bound the extension of the wall. A closed strip
+`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). A blend over any other opening (a bent one, one
+with round corners, one wholly under the blend) is refused, and an application makes it with the face
+carried on (`carry_on`). That face counts as whole over an opening whose flat walls lean, and the body
+between the opening's outlines just under the face and past the blend's top is cut out of what the
+blend adds, so it ends on those walls there too (`carried_face.rs`
+`a_bent_mouth_moves_out_by_the_lean_of_each_of_its_walls`). A chamfer or a countersink round a mouth is
+no wall of the opening: over it the blend is open straight up. The crease and the crossed rim edges
+bound the extension of the wall. A closed strip
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.

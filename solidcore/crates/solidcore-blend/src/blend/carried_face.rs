@@ -21,17 +21,20 @@
 //! squareness is compared at [`SQUARE`].
 
 use crate::blend::chamfer_side::outward;
+use crate::blend::fillet_overflow::ContinuedWall;
+use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::error::ignored;
 use crate::eval::Frame;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use crate::prism::profile::{loop_crosses, Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
 use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::cone::Cone;
-use crate::surface::implicit::AnalyticSupport;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -931,7 +934,12 @@ pub struct Raised {
     /// The outlines, square to the face, of what stands beside those holes and covers some of them
     /// ([`leaning_beside_a_foot`]): the blend is not open over these.
     pub aside_feet: Vec<Region2>,
-    /// Whether one of the holes in the face is in neither of these: a blend that covers it can't be
+    /// The holes in the face whose flat walls lean out or in ([`LeaningMouth`]), each as its outline
+    /// just under the face and past the top of the blend, in the frame's directions from the point
+    /// given with it: a blend that covers one is open between the two, whose sides are the hole's walls
+    /// carried on. Its edges are among [`Raised::rims`]: the face is taken whole over it, as over a foot.
+    pub leaning: Vec<[(Point3, Region2); 2]>,
+    /// Whether one of the holes in the face is in none of these: a blend that covers it can't be
     /// opened over it.
     pub unopened: bool,
     /// The lids of those holes that something standing beside them covers in part
@@ -1324,8 +1332,6 @@ fn straight_far_edge_covers_band(
     picked: EdgeId,
     level: f64,
 ) -> Result<bool> {
-    use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
-    use crate::error::ignored;
     let tol = b.tolerance().max(MIN_SECTION_TOL);
     let side_dir = c.across * (-c.other_side);
     let mut spans: Vec<(f64, f64)> = Vec::new();
@@ -1582,6 +1588,23 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         }
         out.lids.push(closing);
     }
+    // the holes whose own walls lean, by mouth
+    let mut leaning: Vec<Option<[(Point3, Region2); 2]>> = Vec::new();
+    for m in &mouths {
+        let read = if m.falls.len() == m.rim.len() {
+            // (walls that can't be read are not known to lean)
+            ignored(leaning_mouth(k, b, &faces, m, tol))?
+        } else {
+            None
+        };
+        let ends = read
+            .flatten()
+            .and_then(|walls| walls.ends(blend_height(c), tol));
+        if ends.is_some() {
+            out.rims.extend(m.rim.iter().map(|&(e, _)| e));
+        }
+        leaning.push(ends.map(|ends| ends.map(|(high, outline)| (c.origin + up * high, outline))));
+    }
     let section_at = |depth: f64| -> Result<Vec<Region2>> {
         let at = c.origin - up * depth;
         let below = Frame {
@@ -1615,10 +1638,25 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
-    if !feet.is_empty() && !deep.iter().all(square) {
+    // just under the face such a hole lies a little inside its mouth, or a little around it
+    let leans = |hole: &Loop2| {
+        let meets = |a: &Loop2, b: &Loop2| {
+            let mut sides = a.segs.iter();
+            sides.any(|s| b.holds(s.point_at(0.5)) == Some(true))
+        };
+        let mut own = mouths.iter().zip(&leaning).filter(|(_, l)| l.is_some());
+        own.any(|(m, _)| meets(hole, &m.outline) || meets(&m.outline, hole))
+    };
+    if !feet.is_empty() && !deep.iter().all(|h| square(h) || leans(h)) {
+        // (a foot is filled only where everything on the face is read)
+        let rims = mouths.iter().zip(&leaning).filter(|(_, l)| l.is_some());
         return Ok(Raised {
             faces,
+            rims: rims
+                .flat_map(|(m, _)| m.rim.iter().map(|&(e, _)| e))
+                .collect(),
             unopened: !out.lids.is_empty(),
+            leaning: leaning.into_iter().flatten().collect(),
             lids: out.lids,
             lid_depth: out.lid_depth,
             short: out.short,
@@ -1645,6 +1683,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             falls,
             outline: mouth,
         } = beside;
+        if let Some(ends) = leaning.get_mut(at).and_then(Option::take) {
+            out.leaning.push(ends);
+            continue;
+        }
         if falls.len() < rim.len() {
             // what can't be read of the part above the face is not known to cover the hole
             let above = section_at(-shallow).ok();
@@ -1756,6 +1798,231 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         });
     }
     Ok(out)
+}
+
+/// The most a blend of the size `c` was measured for stands over its face: a round no higher than it
+/// reaches along the face, a chamfer no higher than its distance.
+fn blend_height(c: &CarriedFace) -> f64 {
+    let [contact, level] = c.contact;
+    contact.max((contact - level) / level_within())
+}
+
+/// The mouth of a hole whose walls lean: each wall a plane, or a cone or cylinder about the face's
+/// normal. As they are carried on out of the face, each side of the mouth moves outwards by its wall's
+/// lean, straight with the height, and so do the corners between them.
+struct LeaningMouth {
+    /// Its sides on the face, turning to the left.
+    sides: Vec<Seg2>,
+    /// How far each moves out for each unit up.
+    leans: Vec<f64>,
+}
+
+impl LeaningMouth {
+    /// How far the corner between the sides `a` and `b` moves for each unit up: on the line both walls
+    /// share. `None` where they share no straight line: a corner between a flat wall and a round one,
+    /// or between two round ones, that is no smooth join.
+    fn corner(a: (&Seg2, f64), b: (&Seg2, f64), tol: f64, height: f64) -> Option<Vec2> {
+        // the outward normal at a side's end or start
+        let normal = |side: &Seg2, at: Point2| match *side {
+            Seg2::Line { a, b } => {
+                let d = b - a;
+                Vec2::new(d.y, -d.x) * (1.0 / d.length())
+            }
+            Seg2::Arc { center, sweep, .. } => {
+                let d = at - center;
+                d * (sweep.signum() / d.length())
+            }
+            _ => Vec2::UNDEF,
+        };
+        let (m, n) = (normal(a.0, a.0.end()), normal(b.0, b.0.start()));
+        let turn = m.x * n.y - m.y * n.x;
+        if turn.abs() * height <= tol && m.dot(n) > 0.0 {
+            return ((a.1 - b.1).abs() * height <= tol).then_some(n * b.1);
+        }
+        let flat = matches!((a.0, b.0), (Seg2::Line { .. }, Seg2::Line { .. }));
+        (flat && turn.abs() * height > tol)
+            .then(|| Vec2::new(a.1 * n.y - b.1 * m.y, b.1 * m.x - a.1 * n.x) * (1.0 / turn))
+    }
+
+    /// The outline `up` over the face, its corners moved by `moves`. `None` where a side has shrunk to
+    /// nothing by there, or the outline runs through itself.
+    fn at(&self, moves: &[Vec2], up: f64, tol: f64) -> Option<Region2> {
+        let next = moves.iter().skip(1).chain(moves.first());
+        let mut segs = Vec::new();
+        for ((side, lean), (from, to)) in self
+            .sides
+            .iter()
+            .zip(&self.leans)
+            .zip(moves.iter().zip(next))
+        {
+            segs.push(match *side {
+                Seg2::Line { a, b } => {
+                    let (p, q) = (a + *from * up, b + *to * up);
+                    if (q - p).dot(b - a) <= tol * (b - a).length() {
+                        return None;
+                    }
+                    Seg2::Line { a: p, b: q }
+                }
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                } => {
+                    let radius = radius + lean * sweep.signum() * up;
+                    if radius <= tol {
+                        return None;
+                    }
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    }
+                }
+                _ => return None,
+            });
+        }
+        let apart = vec![0; segs.len()];
+        (!loop_crosses(&segs, &apart, tol)).then_some(Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        })
+    }
+
+    /// Its outlines a little under the face and a little over `height`, with how high each lies. Every
+    /// side and corner moves straight from one to the other, so with no side gone at either end the
+    /// walls run whole between them. `None` where a side is gone by there, or two walls meet in no
+    /// straight line.
+    fn ends(&self, height: f64, tol: f64) -> Option<[(f64, Region2); 2]> {
+        let walls = || self.sides.iter().zip(self.leans.iter().copied());
+        let last = walls().next_back()?;
+        let before = std::iter::once(last).chain(walls());
+        let moves = before
+            .zip(walls())
+            .map(|(a, b)| Self::corner(a, b, tol, height))
+            .collect::<Option<Vec<_>>>()?;
+        let [low, high] = [-PAST_BLEND * height, (1.0 + PAST_BLEND) * height];
+        Some([
+            (low, self.at(&moves, low, tol)?),
+            (high, self.at(&moves, high, tol)?),
+        ])
+    }
+}
+
+/// How far past the face and past the top of the blend an opening is carried on, as a share of the
+/// blend's height, so that none of its ends lies on a face of the blend.
+const PAST_BLEND: f64 = 0.01;
+
+/// The walls of the hole `mouth`, where a flat one leans and all are planes, or cones and cylinders
+/// about the face's normal. `None` for any other, for a hole with none but round walls (a drilled one
+/// or a countersink, whose blend is open straight over the mouth), and where what leans is no wall of
+/// the hole but a chamfer round its mouth ([`chamfers_mouth`]).
+fn leaning_mouth(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    mouth: &Mouth,
+    tol: f64,
+) -> Result<Option<LeaningMouth>> {
+    let up = mouth.piece.along.cross(mouth.piece.across);
+    let height = blend_height(&mouth.piece);
+    // each wall, whether it is flat, and how far it runs outwards for each unit up (a round one: how
+    // much wider it gets)
+    let mut walls = Vec::new();
+    for &(e, _) in &mouth.rim {
+        let beside = edge::faces(b, e, None)?;
+        let mut across = beside.into_iter().filter(|f| !faces.contains(f));
+        let (Some(wall), None) = (across.next(), across.next()) else {
+            return Ok(None);
+        };
+        let (flat, lean) =
+            if let Some(ContinuedWall::Plane { outward, .. }) = ContinuedWall::of(k, b, wall)? {
+                let rise = outward.dot(up);
+                (true, rise / (outward - up * rise).length())
+            } else {
+                // (a drafted round corner may be there as its exact net alone)
+                match wall_support(k, b, wall)?.map(|s| s.implicit()) {
+                    Some(Implicit::Cone {
+                        axis, tan_angle, ..
+                    }) if axis.cross(up).length() * height <= tol => {
+                        (false, tan_angle * axis.dot(up).signum())
+                    }
+                    _ => return Ok(None),
+                }
+            };
+        if !lean.is_finite() {
+            return Ok(None);
+        }
+        walls.push((wall, flat, lean));
+    }
+    let leans = |lean: f64| lean.abs() * height > tol;
+    if !walls.iter().any(|&(_, flat, lean)| flat && leans(lean)) {
+        return Ok(None);
+    }
+    for &(wall, _, lean) in &walls {
+        if leans(lean) && chamfers_mouth(k, b, wall, up, &mouth.rim)? {
+            return Ok(None);
+        }
+    }
+    let Some(mut sides) = rim_sides(k, b, &mouth.piece, &mouth.rim, tol)? else {
+        return Ok(None);
+    };
+    let mut leans = Vec::new();
+    for (&(_, flat, lean), side) in walls.iter().zip(&sides) {
+        leans.push(match (flat, side) {
+            (true, Seg2::Line { .. }) => lean,
+            (false, Seg2::Arc { sweep, .. }) => lean * sweep.signum(),
+            _ => return Ok(None),
+        });
+    }
+    let outline = Loop2 {
+        segs: sides.clone(),
+    };
+    if outline.signed_area()?.sign() == Some(false) {
+        sides = outline.reversed().segs;
+        leans.reverse();
+    }
+    Ok(Some(LeaningMouth { sides, leans }))
+}
+
+/// Whether `wall`, a face beside the mouth `rim` of a hole in a face with the normal `up`, is a chamfer
+/// round that mouth: it goes over into the hole's own wall below it at a sharp outside edge. A wall of
+/// the hole ends at its floor, at an inside or a smooth edge, or comes out on a face that looks down.
+fn chamfers_mouth(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    up: Vec3,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<bool> {
+    let mut corners = Vec::new();
+    for &(e, _) in rim {
+        let (from, to) = edge::start_end_vertices(b, e)?;
+        corners.extend(from.into_iter().chain(to));
+    }
+    let mut below = false;
+    for e in face_p4::edges(b, wall, None, false, None)? {
+        let (from, to) = edge::start_end_vertices(b, e)?;
+        let at_mouth = from.into_iter().chain(to).any(|v| corners.contains(&v));
+        if at_mouth || rim.iter().any(|&(r, _)| r == e) {
+            continue;
+        }
+        let smooth = ignored(test_manifold_tangent_rollover(k, b, e, 1e-3))?;
+        if is_concave_edge(k, b, e)? || smooth.is_some_and(|(tangent, _)| tangent) {
+            return Ok(false);
+        }
+        for f in edge::faces(b, e, None)? {
+            // (more down than aside)
+            if let Some(ContinuedWall::Plane { outward, .. }) = ContinuedWall::of(k, b, f)? {
+                if f != wall && outward.dot(up) < -std::f64::consts::FRAC_1_SQRT_2 {
+                    return Ok(false);
+                }
+            }
+        }
+        below = true;
+    }
+    Ok(below)
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes
@@ -2149,6 +2416,22 @@ fn mouth_outline(
     rim: &[(EdgeId, OrientType)],
     tol: f64,
 ) -> Result<Option<Loop2>> {
+    let Some(segs) = rim_sides(k, b, c, rim, tol)? else {
+        return Ok(None);
+    };
+    let out = Loop2 { segs };
+    let right = out.signed_area()?.sign() == Some(false);
+    Ok(Some(if right { out.reversed() } else { out }))
+}
+
+/// The sides of [`mouth_outline`], one for each edge of `rim` in its order and direction.
+fn rim_sides(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    tol: f64,
+) -> Result<Option<Vec<Seg2>>> {
     /// Steps along an arc, each less than half a turn.
     const STEPS: u32 = 8;
     let flat = |p: Point3| {
@@ -2209,9 +2492,7 @@ fn mouth_outline(
             sweep,
         });
     }
-    let out = Loop2 { segs };
-    let right = out.signed_area()?.sign() == Some(false);
-    Ok(Some(if right { out.reversed() } else { out }))
+    Ok(Some(segs))
 }
 
 /// The least tolerance a section's pieces are joined within.
@@ -2860,6 +3141,84 @@ mod tests {
             .collect();
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         create_taper_extrude(k, &refs, h, 0.0, 3, false).unwrap()
+    }
+
+    /// The walls of a bent pocket carried on: each side moves out by its own lean for each unit up, and
+    /// the corners with them, the inside one too. By hand at the height 4 (carried on a hundredth past
+    /// it to 4.04), and as far under the face. A round corner stays round about its own middle.
+    #[test]
+    fn a_bent_mouth_moves_out_by_the_lean_of_each_of_its_walls() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Point2::new(a.0, a.1),
+            b: Point2::new(b.0, b.1),
+        };
+        let bent = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 5.0),
+            (4.0, 5.0),
+            (4.0, 9.0),
+            (0.0, 9.0),
+        ];
+        let sides = |pts: &[(f64, f64)]| -> Vec<Seg2> {
+            let next = pts.iter().skip(1).chain(pts.first());
+            pts.iter().zip(next).map(|(&a, &b)| line(a, b)).collect()
+        };
+        let mouth = LeaningMouth {
+            sides: sides(&bent),
+            leans: vec![0.25, 0.0, 0.5, 0.25, 0.0, -0.25],
+        };
+        let ends = mouth.ends(4.0, 1e-9).unwrap();
+        for (up, region) in ends {
+            let q = 0.25 * up;
+            let by_hand = [
+                (q, -q),
+                (10.0, -q),
+                (10.0, 5.0 + 2.0 * q),
+                (4.0 + q, 5.0 + 2.0 * q),
+                (4.0 + q, 9.0),
+                (q, 9.0),
+            ];
+            assert_eq!(region.outer.segs.len(), 6);
+            for (seg, want) in region.outer.segs.iter().zip(by_hand) {
+                let at = seg.start();
+                assert!(
+                    (at.x - want.0).abs() < 1e-12 && (at.y - want.1).abs() < 1e-12,
+                    "{up}: {at:?} for {want:?}"
+                );
+            }
+            assert!((up - 4.04).abs().min((up + 0.04).abs()) < 1e-12, "{up}");
+        }
+        // a wall that is gone before the top: the side 4 long between two that lean in by half
+        let closing = LeaningMouth {
+            sides: sides(&bent),
+            leans: vec![0.0, 0.0, 0.0, -0.5, 0.0, -0.5],
+        };
+        assert!(closing.ends(4.0, 1e-9).is_none());
+        // a round corner of 1 between two sides, all leaning out by a quarter
+        let rounded = |lean: f64| LeaningMouth {
+            sides: vec![
+                line((0.0, 0.0), (9.0, 0.0)),
+                Seg2::Arc {
+                    center: Point2::new(9.0, 1.0),
+                    radius: 1.0,
+                    start: -0.5 * PI,
+                    sweep: 0.5 * PI,
+                },
+                line((10.0, 1.0), (10.0, 6.0)),
+                line((10.0, 6.0), (0.0, 6.0)),
+                line((0.0, 6.0), (0.0, 0.0)),
+            ],
+            leans: vec![0.25, lean, 0.25, 0.25, 0.25],
+        };
+        let [_, (up, top)] = rounded(0.25).ends(4.0, 1e-9).unwrap();
+        let r = 1.0 + 0.25 * up;
+        // the square block of the corner less its quarter circle
+        let by_hand = (10.0 + 0.5 * up) * (6.0 + 0.5 * up) - r * r * (1.0 - PI / 4.0);
+        let area = top.outer.signed_area().unwrap().value;
+        assert!((area - by_hand).abs() < 1e-12, "{area} for {by_hand}");
+        // one that leans otherwise than the flat walls beside it meets them in no straight line
+        assert!(rounded(0.1).ends(4.0, 1e-9).is_none());
     }
 
     /// The ledge at each face's end of an L's inner edge, by hand: the ball of 25 rests on the end of

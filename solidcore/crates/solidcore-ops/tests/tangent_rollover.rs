@@ -589,6 +589,10 @@ impl CarryOnOps for Steps {
         extrude_planar_regions(plane, regions, from, to).map(|b| vec![b])
     }
 
+    fn between(&self, _: &[(Plane, Region2); 2]) -> Result<Body, Error> {
+        Err(Error::Argument)
+    }
+
     fn cylinder(&self, _: Vec3, _: Vec3, _: f64, _: f64) -> Result<Body, Error> {
         Err(Error::Argument)
     }

@@ -69,6 +69,12 @@ pub trait CarryOnOps {
         from: f64,
         to: f64,
     ) -> Result<Vec<Self::Body>, Self::Error>;
+    /// The solid between two outlines of as many sides on parallel planes, each side running straight
+    /// to the one in its place on the other.
+    ///
+    /// # Errors
+    /// The application's.
+    fn between(&self, ends: &[(Plane, Region2); 2]) -> Result<Self::Body, Self::Error>;
     /// The cylinder of `radius` on the circle at `base` square to `axis`, `height` along it.
     ///
     /// # Errors
@@ -765,6 +771,9 @@ fn opened<O: CarryOnOps>(
             square = upright.map_err(failed(what))?;
         }
         let mut aside = Vec::new();
+        for ends in &raised.leaning {
+            aside.push(ops.between(ends).map_err(failed(what))?);
+        }
         // whole pins, bored or not: a bore in one is not the hole's
         let feet = if raised.aside_feet.is_empty() {
             Vec::new()
@@ -984,6 +993,21 @@ pub fn carry_on<O: CarryOnOps>(
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))
         })?;
+        // A hole whose walls lean goes on up with them, over the other face too: it is taken out of
+        // all that is kept.
+        let what = "keeping the holes with leaning walls open";
+        let leaning = raised
+            .leaning
+            .iter()
+            .map(|ends| ops.between(ends).map_err(failed(what)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let opened = |keep: O::Body| {
+            leaning.iter().try_fold(keep, |keep, hole| {
+                ops.boolean(&keep, hole, CarryOnBool::Cut)
+                    .map_err(failed(what))?
+                    .ok_or_else(nothing(what))
+            })
+        };
         // What the fill adds within `keep`, joined to the body, and that material.
         let within = |kept: Result<Option<O::Body>, O::Error>| -> Joined<O::Body, O::Error> {
             let what = "keeping the added material within the face's outline";
@@ -1021,6 +1045,7 @@ pub fn carry_on<O: CarryOnOps>(
                 .boolean(&prism, &beyond, CarryOnBool::Union)
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))?;
+            let keep = opened(keep)?;
             within(ops.boolean(&fill, &keep, CarryOnBool::Intersect)).or_else(|first| {
                 let joined =
                     blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?;
@@ -1036,7 +1061,13 @@ pub fn carry_on<O: CarryOnOps>(
             if c.fills_past {
                 return Err(first);
             }
-            within(either_way(ops, &fill, &prism, CarryOnBool::Intersect)).map_err(|_| first)
+            let within_face =
+                |prism: &O::Body| within(either_way(ops, &fill, prism, CarryOnBool::Intersect));
+            match leaning.as_slice() {
+                [] => within_face(&prism),
+                _ => opened(prism).and_then(|prism| within_face(&prism)),
+            }
+            .map_err(|_| first)
         })?;
         if !ops
             .keeps_features(&joined)

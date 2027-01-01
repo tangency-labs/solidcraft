@@ -14779,7 +14779,10 @@ pub struct Raised {
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
-    /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
+    /// The holes in the face whose walls lean, each as its outlines on two planes along the face's
+    /// normal: a blend that covers one is open between them. Their edges are among `rims`.
+    pub leaning: Vec<[(solidcore_record::Plane, solidcore_record::Region2); 2]>,
+    /// Whether a hole in the face is in none of these: a blend that covers it can't be opened over it.
     pub unopened: bool,
     /// The lids of the holes that something standing beside them covers in part.
     pub covered: Vec<solidcore_record::Region2>,
@@ -14950,6 +14953,21 @@ pub fn raised_ordered(
                     .aside_feet
                     .iter()
                     .map(solidcore_convert::record_region2)
+                    .collect(),
+                leaning: raised
+                    .leaning
+                    .iter()
+                    .map(|ends| {
+                        ends.each_ref().map(|(origin, region)| {
+                            let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+                            let plane = solidcore_record::Plane {
+                                origin: r(*origin),
+                                x: r(carried.along),
+                                y: r(carried.across),
+                            };
+                            (plane, solidcore_convert::record_region2(region))
+                        })
+                    })
                     .collect(),
                 unopened: raised.unopened,
                 covered: raised

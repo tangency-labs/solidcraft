@@ -44051,6 +44051,66 @@ fn a_foot_round_over_a_slot_ends_on_its_leaning_sides() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// What stands open over the floor carried on beside a wall's foot: a pocket with upright walls is open
+/// straight over its mouth, one whose walls lean is not (tangency-labs/solidcraft#44952). There the
+/// floor counts as whole over all edges of the mouth, and its opening is given with its walls. A bent
+/// pocket, and one with two corners rounded 2, where the walls between the flat ones are cones.
+#[test]
+fn a_pocket_with_leaning_walls_is_not_open_straight_over_its_mouth() {
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let quarter = |x: f64, y: f64, start: f64| Curve::Arc {
+        center: [x, y, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 2.0,
+        start,
+        end: start + PI / 2.0,
+    };
+    let bent = vec![
+        line([2.0, -6.0], [10.0, -6.0]),
+        line([10.0, -6.0], [10.0, 6.0]),
+        line([10.0, 6.0], [5.0, 6.0]),
+        line([5.0, 6.0], [5.0, 1.0]),
+        line([5.0, 1.0], [2.0, 1.0]),
+        line([2.0, 1.0], [2.0, -6.0]),
+    ];
+    let rounded = vec![
+        line([2.0, -6.0], [8.0, -6.0]),
+        quarter(8.0, -4.0, 1.5 * PI),
+        line([10.0, -4.0], [10.0, 4.0]),
+        quarter(8.0, 4.0, 0.0),
+        line([8.0, 6.0], [2.0, 6.0]),
+        line([2.0, 6.0], [2.0, -6.0]),
+    ];
+    for (what, outline) in [("bent", bent), ("rounded", rounded)] {
+        for draft in [0.0, 0.2, -0.1] {
+            // down from the floor, so a mouth wider than the pocket's bottom for a draft above 0
+            let corner = DraftCorner::default();
+            let pocket = extrude(&outline, [0.0, 0.0, -1.0], 3.0, draft, corner, true).unwrap();
+            let cut = solidcore_ops::BooleanOp::Subtract;
+            let b = solidcore_ops::boolean::boolean(floor_and_wall(), pocket, cut)
+                .unwrap()
+                .unwrap();
+            let order = b.own_order();
+            let foot = edge_at(&b, [0.0, -15.0, 0.0]);
+            let found = solidcore_ops::carried_faces_ordered(&b, &order, foot, 6.0).unwrap();
+            let mut flat = found.iter();
+            let floor = flat.find(|c| c.along[2].abs() + c.across[2].abs() < 1e-9);
+            let floor = floor.unwrap();
+            let raised = solidcore_ops::raised_ordered(&b, &order, floor, foot).unwrap();
+            let (straight, mouth) = if draft == 0.0 { (1, 0) } else { (0, 6) };
+            let what = format!("{what}, drafted {draft}");
+            assert_eq!(raised.open.len(), straight, "{what}");
+            assert_eq!(raised.rims.len(), mouth, "{what}");
+            assert!(!raised.unopened && raised.lids.len() == 1, "{what}");
+        }
+    }
+}
+
 /// #37977: a boss with no hole but with more faces (72 sides and a top) than the 64 that the
 /// caller's search for lost bosses takes, in the same band. The caller doesn't watch it, so the
 /// round must keep it or be refused, never be made without it. Kept, it adds to the rounded part
@@ -57053,6 +57113,10 @@ impl solidcore_ops::CarryOnOps for RimRecipeOps {
                 )
             })
             .collect()
+    }
+
+    fn between(&self, _: &[(RecordPlane, RecordRegion); 2]) -> solidcore_ops::Result<Body> {
+        Err(Error::Argument)
     }
 
     fn cylinder(&self, _: RecordVec, _: RecordVec, _: f64, _: f64) -> solidcore_ops::Result<Body> {

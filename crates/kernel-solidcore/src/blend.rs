@@ -1649,6 +1649,10 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         Ok(crate::build::extrude(plane, regions, from, to)?.into_iter().map(Traced::made).collect())
     }
 
+    fn between(&self, ends: &[(solidcore_record::Plane, solidcore_record::Region2); 2]) -> Result<Traced> {
+        crate::build::loft_regions(ends).map(Traced::made)
+    }
+
     fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Traced> {
         crate::build::cylinder(base, axis, radius, height).map(Traced::made)
     }
