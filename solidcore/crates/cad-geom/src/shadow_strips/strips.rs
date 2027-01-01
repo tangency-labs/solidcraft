@@ -1,5 +1,6 @@
 //! The area of a region that faces up or down which lies under its blockers, by strips.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use cad_values::Vec3;
@@ -320,7 +321,13 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
             }
         }
         poll.tick(count(all.len()))?;
-        all.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+        if region.piece || near.iter().any(|b| b.piece) {
+            // Curved faces that repeat along the view have the same lines over each other, as many as
+            // there are faces. They cross any other at the same place.
+            all = without_repeats(all);
+        } else {
+            all.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+        }
         for (i, &(first, owner)) in all.iter().enumerate() {
             for &(second, other) in all.iter().skip(i + 1) {
                 if second[0][0] > first[1][0] {
@@ -328,7 +335,7 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
                 }
                 poll.tick(1)?;
                 // An outline does not cross itself.
-                if owner != other
+                if (owner != other || owner == SHARED)
                     && let Some(x) = crossing(first, second).filter(inside)
                 {
                     poll.tick(CROSSING)?;
@@ -341,6 +348,31 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
     limits.sort_by(f64::total_cmp);
     limits.dedup_by(|a, b| (*a - *b).abs() < SAME_LIMIT);
     Ok(limits)
+}
+
+/// The owner of an edge that several outlines have: none of them, so that it is asked for its
+/// crossings with the edges of each.
+const SHARED: usize = usize::MAX;
+
+/// Each of some edges once, by the x of their lower ends, those of more than one outline as
+/// [`SHARED`]. Two that are shared may have the same owners and no others: to ask for their crossing
+/// then finds no more than a corner that they have in common.
+fn without_repeats(mut edges: Vec<(Edge, usize)>) -> Vec<(Edge, usize)> {
+    let order = |a: &Edge, b: &Edge| {
+        let pairs = a.as_flattened().iter().zip(b.as_flattened());
+        pairs.fold(Ordering::Equal, |so_far, (a, b)| {
+            so_far.then(a.total_cmp(b))
+        })
+    };
+    edges.sort_by(|(a, _), (b, _)| order(a, b));
+    edges.dedup_by(|(next, other), (kept, owner)| {
+        let same = order(next, kept).is_eq();
+        if same && owner != other {
+            *owner = SHARED;
+        }
+        same
+    });
+    edges
 }
 
 /// A number of things looked at, as steps.
@@ -1449,6 +1481,42 @@ pub(super) mod tests {
                 near(covered, 15.0, 1e-9);
             }
         }
+    }
+
+    /// The grooves of a shaft lie over each other like this, each of the same pieces.
+    #[test]
+    fn pieces_that_repeat_along_the_view_are_crossed_once() {
+        let down = v(0.0, 0.0, -1.0);
+        // Two halves of the square that overlap: under both together lies all of it but the corner
+        // between their slanted sides, 10 × 5 / 2.
+        let halves = [
+            [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+        ];
+        let lids: Vec<Patch> = (0..200)
+            .map(|face| {
+                let corners = halves[face % 2].map(|[x, y]| v(x, y, 1.0 + face as f64));
+                Patch {
+                    face,
+                    shape: Shape::Piece {
+                        normal: down,
+                        faces: down,
+                    },
+                    ..flat(down, &corners)
+                }
+            })
+            .collect();
+        let view = square_on();
+        let region = seen(&piece(0.0, true, [0.0, 10.0], true), &view, 1.0);
+        let lids: Vec<Seen> = lids.iter().map(|lid| seen(lid, &view, -1.0)).collect();
+        let lids: Vec<&Seen> = lids.iter().collect();
+        let running = || false;
+        let mut poll = Poll::new(&running, None);
+        let got = covered(&region, &lids, &view, &tolerances(), &mut poll).unwrap();
+        near(got.blocked, 75.0, 1e-9);
+        assert_eq!(got.by, (0..200).collect());
+        // Their 600 sides, each with every other, would be 179,700.
+        assert!(poll.used() < 10_000, "{}", poll.used());
     }
 
     #[test]
