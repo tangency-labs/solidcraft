@@ -236,6 +236,7 @@ pub fn stretches(q: &Query, view: Vec3, size: f64, tolerance: &[f64]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// The lean is the cosine of the angle, whatever the lengths: a wall tilted by `a` from the view
     /// leans by sin a, a face square to it by 1, one behind it by -1.
@@ -246,8 +247,8 @@ mod tests {
         assert_eq!(lean(Vec3::new(0.0, 0.0, 5.0), up), Some(1.0));
         assert_eq!(lean(Vec3::new(0.0, 0.0, -5.0), up), Some(-1.0));
         let a = 0.4_f64.to_radians();
-        let tilted = lean(Vec3::new(a.cos(), 0.0, a.sin()), up).unwrap();
-        assert!((tilted - a.sin()).abs() < 1e-15, "{tilted}");
+        let tilted = lean(Vec3::new(det::cos(a), 0.0, det::sin(a)), up).unwrap();
+        assert!((tilted - det::sin(a)).abs() < 1e-15, "{tilted}");
         assert!(tilted > EDGE_ON);
         assert_eq!(lean(Vec3::ZERO, up), None);
         assert_eq!(lean(up, Vec3::ZERO), None);
