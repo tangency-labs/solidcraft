@@ -159,6 +159,8 @@ pub(super) struct Placement {
     preview: Option<Marks>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<std::sync::mpsc::Receiver<Option<Marks>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
 }
 
 impl Placement {
@@ -179,6 +181,8 @@ impl Placement {
             preview: None,
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            starter: crate::worker::Starter::default(),
         })
     }
 
@@ -424,22 +428,25 @@ impl Placement {
                 self.worker = None;
             }
             if changed {
-                let session = app.session.scratch();
-                let request = key.1.clone();
+                self.preview = None;
                 let (tx, rx) = std::sync::mpsc::channel();
-                let repaint = ctx.clone();
-                if std::thread::Builder::new()
-                    .name("drawing placement preview".into())
-                    .spawn(move || {
+                if self.starter.wait().is_none() {
+                    let job = (app.session.scratch(), key.1.clone(), ctx.clone());
+                    let started = self.starter.start("drawing placement preview", job, move |(session, request, repaint)| {
                         let preview = snapshot_marks(session, &request);
                         let _ = tx.send(preview);
                         repaint.request_repaint();
-                    })
-                    .is_ok()
-                {
-                    self.worker = Some(rx);
+                    });
+                    if started.is_ok() {
+                        self.worker = Some(rx);
+                    }
                 }
-                self.preview = None;
+                if let Some(wait) = self.starter.wait() {
+                    // Not started: nothing is shown for any key, so the next try is for what is asked then.
+                    self.key = None;
+                    ctx.request_repaint_after(wait);
+                    return;
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -531,6 +538,41 @@ pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
 #[cfg(test)]
 mod scale_tests {
     use super::*;
+
+    /// A preview whose thread did not start is asked for again, also for what was shown before (#44490).
+    #[test]
+    fn a_preview_whose_thread_did_not_start_is_tried_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        let ctx = h.ctx.clone();
+        let mut tool = Placement::new(&h.app).unwrap();
+        let request = |tool: &mut Placement, orientation: NamedView| {
+            tool.orientation = orientation;
+            tool.request(h.app.session.drawing("drawing.inspect").unwrap()).unwrap()
+        };
+        let (front, top) = (request(&mut tool, NamedView::Front), request(&mut tool, NamedView::Top));
+        assert_ne!(front, top);
+        let shown = |tool: &mut Placement| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while tool.preview.is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tool.update_preview(&h.app, &ctx, front.clone());
+            }
+            tool.preview.is_some()
+        };
+        assert!(shown(&mut tool), "the front view");
+        crate::worker::refused(|| tool.update_preview(&h.app, &ctx, top.clone()));
+        assert!(tool.preview.is_none() && tool.worker.is_none(), "no thread for the top view");
+        // At once it is too soon, whether or not there is room by now.
+        tool.update_preview(&h.app, &ctx, front.clone());
+        assert!(tool.worker.is_none(), "it waits");
+        tool.starter.waited();
+        assert!(shown(&mut tool), "the front view again");
+    }
 
     #[test]
     fn the_scale_list_starts_at_full_size_and_the_command_takes_every_entry() {

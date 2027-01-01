@@ -279,7 +279,7 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
 
     let (light, stripes) = (Vec3::new(2.0, -1.0, 2.0).normalized().unwrap(), 6.0);
     let shown = view_of(c, mesh, AnalysisMode::Isophotes { stripes, light }, camera());
-    let (mut black, mut white, mut bent) = (0, 0, 0);
+    let (mut black, mut white, mut joined, mut bent) = (0, 0, 0, 0);
     for step in -26..=26 {
         // Across the side the front view sees.
         let lon = (f64::from(step) * 2.0 - 90.0).to_radians();
@@ -294,7 +294,12 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
         for z in [-14.0, -7.0, -0.4] {
             assert_eq!(shown(side * 10.0 + Vec3::Z * z), Some(want), "straight along the rod, {step} at {z}");
         }
-        assert_eq!(shown(on_cap(0.04) * 10.0), Some(want), "just past the join, {step}");
+        // The light's height adds up to 0.08 bands by here, so some places are now too near an edge to tell.
+        let near = on_cap(0.04);
+        if isophote_shade(near, light, stripes).is_some() {
+            assert_eq!(shown(near * 10.0), Some(want), "just past the join, {step}");
+            joined += 1;
+        }
         // Here the light's height adds 0.59 bands, about half the way to the same shade again.
         let high = on_cap(0.3);
         if let Some(turned) = isophote_shade(high, light, stripes) {
@@ -303,6 +308,7 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
         }
     }
     assert!(black > 5 && white > 5, "{black} black, {white} white");
+    assert!(joined > 25, "the lines run on across the join: {joined} places checked");
     assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
 }
 
