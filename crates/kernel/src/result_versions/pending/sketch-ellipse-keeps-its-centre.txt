@@ -1,1 +1,0 @@
-sketch: an ellipse whose major end a parameter moves keeps its centre and gets the size it was given (#44794)

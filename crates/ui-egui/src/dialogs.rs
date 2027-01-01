@@ -10963,11 +10963,20 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *at = fresh_at.clone();
         }
         (
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, .. }),
+            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, units, radians_trig, .. }),
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation {
-                three_d: fresh, coordinates: fresh_coordinates, x: fresh_x, y: fresh_y, ..
+                three_d: fresh,
+                coordinates: fresh_coordinates,
+                x: fresh_x,
+                y: fresh_y,
+                units: own,
+                radians_trig: legacy,
+                ..
             }),
         ) => {
+            // The unit and angle notes belong to the curve that was edited, not to a new one.
+            units.clone_from(own);
+            *radians_trig = *legacy;
             // 3D Sketch is the sketch's option, not the last dialog's, and a plane sketch shows no
             // z(t) row: a recalled formula there could neither be seen nor cleared (#12662).
             *three_d = *fresh;
@@ -11877,8 +11886,8 @@ fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
     usable_custom_extrude_distance(app, text).filter(|v| v.abs() > 1e-9)
 }
 
-/// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
-/// `last_used`; none where its extent isn't a plain distance (Through All, To Object).
+/// The distance a new (not edited) extrude was applied with, in the design's unit, for
+/// `extrude_start` `last_used`; none where its extent isn't a plain distance (Through All, To Object).
 pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<String> {
     let Kind::Extrude { distance, all, .. } = &d.kind else { return None };
     if d.editing.is_some() || *all || to_object_on(&d.inputs) {
@@ -11886,7 +11895,8 @@ pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<
     }
     // Read as the field reads it: a bare number is in the design's unit, not millimetres.
     let mm = crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok()?;
-    (mm.is_finite() && mm.abs() > 1e-9).then(|| format!("{mm} mm"))
+    // In the design's unit: 0.3 in is 7.619999999999999 mm in binary.
+    (mm.is_finite() && mm.abs() > 1e-9).then(|| crate::length_input::model(&app.session.doc, mm))
 }
 
 /// A new Solid Fillet's radius: the last new Fillet applied this session, or the size the tool

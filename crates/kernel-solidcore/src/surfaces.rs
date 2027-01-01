@@ -577,6 +577,16 @@ fn with_history(body: Body, same_order: bool, h: History, counts: &[(usize, usiz
     if same_order { body.with_history_counts(h, counts) } else { Ok(body.without_history()) }
 }
 
+/// `bodies` as one body, nothing sewn: each one's faces on its own edges, and for each face its
+/// place in the bodies' faces in a row. It has no history.
+pub(crate) fn unsewn(bodies: &[&Body]) -> Result<(Body, Vec<usize>)> {
+    let records: Vec<&Brep> = bodies.iter().map(|b| b.record()).collect();
+    let unchecked: Vec<Vec<usize>> = bodies.iter().map(|b| b.unchecked_faces()).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
+    Ok((c.body()?.without_history(), c.faces))
+}
+
 /// A surface body of the record `r` (faces another builder made) with no history.
 pub(crate) fn surface_body(r: &Brep) -> Result<Body> {
     record_body(r).map(|(body, _)| body.without_history())
