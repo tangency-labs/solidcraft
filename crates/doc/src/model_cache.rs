@@ -1205,6 +1205,10 @@ impl Model {
                         if let Some(code) = &r.error_code {
                             f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
                         }
+                        // What was picked on its faces says so ([`FeatureResult::failed_itself`]).
+                        if r.failed_itself {
+                            f["failed_itself"] = json!(true);
+                        }
                         if let Some(w) = &r.warning {
                             f["warning"] = json!(w);
                         }
@@ -2533,6 +2537,7 @@ impl Model {
                 name: f.name.clone(),
                 error: None,
                 error_code: None,
+                failed_itself: false,
                 internal: false,
                 warning: None,
                 unsettled_warning: None,
@@ -2812,10 +2817,7 @@ impl Model {
                 && prepared_states.insert(at)
             {
                 prepared_now = true;
-                let original = matches!(
-                    &f.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                );
+                let original = crate::naming::makes_body_alone(&f.kind);
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
@@ -2857,6 +2859,7 @@ impl Model {
                 name: f.name.clone(),
                 error: error.filter(|_| failed),
                 error_code: error_code.filter(|_| failed),
+                failed_itself: failed && r.get("failed_itself").and_then(Json::as_bool).unwrap_or(false),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 unsettled_warning: None,
@@ -3389,6 +3392,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),

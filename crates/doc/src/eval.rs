@@ -3833,6 +3833,8 @@ struct PinnedImport {
 struct CachedEval<S> {
     error: Option<String>,
     error_code: Option<kernel::ErrorCode>,
+    /// [`FeatureResult::failed_itself`].
+    failed_itself: bool,
     warning: Option<String>,
     import_report: Option<Arc<kernel::ImportReport>>,
     repair: Option<Arc<kernel::RepairReport>>,
@@ -4886,6 +4888,7 @@ impl<S> CachedEval<S> {
         CachedEval {
             error: self.error.clone(),
             error_code: self.error_code.clone(),
+            failed_itself: self.failed_itself,
             warning: self.warning.clone(),
             import_report: self.import_report.clone(),
             repair: self.repair.clone(),
@@ -5495,6 +5498,11 @@ pub struct FeatureResult {
     /// made from one: to group and replay failures by, without reading `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<kernel::ErrorCode>,
+    /// The feature failed in its own work, with everything it was made from still there: a refusal of
+    /// the kernel or of a size, not a lost pick, profile or projection. What was picked on its faces
+    /// is not lost then, and says so ([`name_failed_makers`]).
+    #[serde(skip)]
+    pub failed_itself: bool,
     /// `error` is the kernel's internal error (a panic it caught, [`kernel::KernelError::Internal`]),
     /// not the feature's failure: the command that made the feature reports it as one.
     #[serde(skip)]
@@ -12100,6 +12108,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
         has_captured_anchor = true;
     }
+    // So is a face picked as the mirror plane of a surface's edge (#40202).
+    for anchor in f.kind.mirror_planes().into_iter().filter_map(crate::face_anchor::plane_face_anchor) {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+        has_captured_anchor = true;
+    }
     // A sketch, profile or path of another component is moved through both placements, unless the
     // feature captured its component's frame at creation time (in which case only the sketch's
     // component motion relative to their common ancestor affects the local profile).
@@ -12696,11 +12709,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
         }
-        FeatureKind::FingerJoint { bodies, .. } => {
-            frame = bodies.first().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+        FeatureKind::FingerJoint { bodies, body_features, features_first, .. } => {
+            let first_body = || bodies.first().map(|n| n.0.as_str());
+            let first_feat = || st.and_then(|st| body_features.iter().find_map(|id| st.feature_body_names(id.0).into_iter().next()));
+            let first = if *features_first { first_feat().or_else(first_body) } else { first_body().or_else(first_feat) };
+            frame = first.and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
             for body in bodies {
                 reads.placed_body(st, body);
                 reads.body(doc, st, body);
+            }
+            if let Some(st) = st {
+                for id in body_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                        reads.body(doc, Some(st), name);
+                    }
+                }
             }
         }
         // A pattern of picked faces moves its copies into the frame of the body the faces are on
@@ -15022,6 +15046,7 @@ impl Model {
                         name: f.name.clone(),
                         error: None,
                         error_code: None,
+                        failed_itself: false,
                         internal: false,
                         warning: None,
                         unsettled_warning: None,
@@ -15057,6 +15082,7 @@ impl Model {
                         name: f.name.clone(),
                         error: Some(e),
                         error_code: None,
+                        failed_itself: false,
                         internal: false,
                         warning: None,
                         unsettled_warning: None,
@@ -15122,12 +15148,17 @@ impl Model {
                         })
                         .filter(|r| r.error.is_some() || legacy_current(eval_doc, f, &state, &r.state))
                 {
-                    if let Some(k) = kept.filter(|_| r.refused_at.is_none()) {
+                    // A message naming a failed earlier feature ([`name_failed_makers`]) is not kept: the
+                    // key says what the feature is built on, not why that feature failed.
+                    if let Some(k) = kept.filter(|_| r.refused_at.is_none())
+                        && r.error.as_deref().is_none_or(|e| crate::maker_failed_parts(e).is_none())
+                    {
                         k.put(
                             key.whole,
                             &CachedEval {
                                 error: r.error.clone(),
                                 error_code: r.error_code.clone(),
+                                failed_itself: r.failed_itself,
                                 warning: r.whole_warning().clone(),
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
@@ -15202,6 +15233,7 @@ impl Model {
                         name: f.name.clone(),
                         error: c.error,
                         error_code: c.error_code,
+                        failed_itself: c.failed_itself,
                         internal: false,
                         warning,
                         unsettled_warning: None,
@@ -15309,6 +15341,7 @@ impl Model {
                             let whole = CachedEval {
                                 error: None,
                                 error_code: None,
+                                failed_itself: false,
                                 warning: build.warning.clone(),
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
@@ -15335,6 +15368,7 @@ impl Model {
                             name: f.name.clone(),
                             error: None,
                             error_code: None,
+                            failed_itself: false,
                             internal: false,
                             warning: with_retained_notes(doc, build.warning.clone(), f, &state),
                             unsettled_warning: None,
@@ -15532,6 +15566,8 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
+                // It failed in its own work ([`FeatureResult::failed_itself`]).
+                let mut own_failure = frame_error.is_none() && bad_param.is_some();
                 // A fast run's refusal a preview did not run again certified, or one worded without
                 // the tries it leaves to a later run (`surface::Wording`): not cached.
                 let mut unretried = false;
@@ -15547,6 +15583,7 @@ impl Model {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
                     None if was_refused && !retry_refused => {
+                        own_failure = true;
                         let refused = refused.clone().map(|x| (x.error, x.warning, x.import_report, x.repair));
                         match refused {
                             Some((e, w, ir, rp)) => {
@@ -15593,6 +15630,9 @@ impl Model {
                             let mut stopped = false;
                             // Its steps made its bodies: a failure after that is the check's.
                             let mut made = false;
+                            // So does a check that refuses what they made; only the feature's own
+                            // error, below, can say otherwise.
+                            own_failure = true;
                             let r = kernel::rigor::second_try(check_refusal.is_some(), || {
                                 kernel::with_rigor(at, || {
                                     kernel::guard(&f.name, || {
@@ -15647,6 +15687,7 @@ impl Model {
                                             e => {
                                                 stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
                                                 kernel_error_code = feature_failure_code(&e);
+                                                own_failure = matches!(e, crate::DocError::Kernel(_) | crate::DocError::RefusedFaces { .. });
                                                 settled = proofs_cannot_change(&f.kind, &e)
                                                     || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                                 if let crate::DocError::LostProjections { links, .. } = &e {
@@ -15771,12 +15812,12 @@ impl Model {
                                         || crate::progress::cancelled();
                                     if let Some(first) = check_refusal.take().filter(|_| fast_refusal_stands(&r, false, stopped, cancelled)) {
                                         (warning, import_report, repair) = (first.warning, first.import_report, first.repair);
-                                        (refused_faces, lost_projections, kernel_error_code) = (None, None, None);
+                                        (refused_faces, lost_projections, kernel_error_code, own_failure) = (None, None, None, true);
                                         break Err(first.error);
                                     }
                                     let says_less = fast_refusal_stands(&r, refused_faces.is_some(), stopped, cancelled);
                                     if let Some((fast, faces, code)) = fast_refusal.take().filter(|_| says_less) {
-                                        (refused_faces, kernel_error_code) = (Some(faces), code);
+                                        (refused_faces, kernel_error_code, own_failure) = (Some(faces), code, true);
                                         break fast;
                                     }
                                     break r;
@@ -15967,6 +16008,7 @@ impl Model {
                     (None, Some(_)) => kernel_error_code,
                     (_, None) => None,
                 };
+                let failed_itself = error.is_some() && cached.as_ref().map_or(own_failure, |c| c.failed_itself);
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 let refused_faces = refused_faces.filter(|_| error.is_some());
                 // Evaluated here while the design's own stop was set (its tab closed): the kernel
@@ -15986,6 +16028,7 @@ impl Model {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
+                        failed_itself,
                         warning: warning.clone(),
                         import_report: import_report.clone(),
                         repair: repair.clone(),
@@ -16026,6 +16069,7 @@ impl Model {
                     name: f.name.clone(),
                     error,
                     error_code,
+                    failed_itself,
                     internal,
                     warning,
                     unsettled_warning: None,
@@ -16116,6 +16160,7 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         note_loose_letters(doc, &mut out);
+        name_failed_makers(&mut out);
         self.results = out;
         self.settle_cavity_notes();
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
@@ -22578,6 +22623,30 @@ fn edge_maker_ids(name: &str) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Each feature that lost a pick on a face of a feature that failed itself
+/// ([`FeatureResult::failed_itself`]) names that feature, the first of them in the timeline, instead
+/// of asking to pick again: the pick is kept, and there is nothing to pick until the other builds.
+/// So does one that picked a face of such a feature in turn. Where the first of them lost what it was
+/// made from (a sketch emptied), nothing changes: that pick may well have to be made again.
+fn name_failed_makers(out: &mut [FeatureResult]) {
+    let mut failed: Vec<(u64, String)> = Vec::new();
+    for r in out {
+        let Some(error) = r.error.as_deref() else { continue };
+        let lost = if failed.is_empty() { None } else { crate::reselect_parts(error) };
+        let named = lost.and_then(|(feature, reference)| {
+            let makers = edge_maker_ids(reference);
+            let (_, maker) = failed.iter().find(|(id, _)| makers.contains(id))?;
+            Some(crate::maker_failed_message(feature, maker))
+        });
+        if named.is_some() || r.failed_itself || crate::maker_failed_parts(error).is_some() {
+            failed.push((r.id, r.name.clone()));
+        }
+        if named.is_some() {
+            r.error = named;
+        }
+    }
 }
 
 /// Names of suppressed features before `f` in `doc` that directly made the faces of `edge_name`.
@@ -41085,8 +41154,7 @@ mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub(crate) use surface::blended_loft_wall_turned;
-pub use surface::boundary_notice;
-pub use surface::keep_ruled_chain_side;
+pub use surface::{boundary_notice, keep_ruled_chain_side, plane_in_component};
 pub use surface::{patch_picks_kept, surface_edge_picks};
 pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
 pub(crate) use sweep_faces::{PathOn, Turn};
@@ -43200,14 +43268,42 @@ fn eval_finger_joint(
     f: &Feature,
     st: &mut ModelState,
     bodies: &[crate::BodyName],
+    body_features: &[FeatureId],
+    features_first: bool,
     count: usize,
     clearance: &crate::Expr,
     inverted: bool,
     edge_offset: Option<&crate::Expr>,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    let mut resolved = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+    if features_first && !body_features.is_empty() {
+        let mut ordered = Vec::with_capacity(resolved.len());
+        for id in body_features {
+            if doc.feature(id.0).is_some_and(|src| !src.suppressed) {
+                for name in st.feature_body_names(id.0) {
+                    let bn = crate::BodyName(name.to_string());
+                    if resolved.contains(&bn) && !ordered.contains(&bn) {
+                        ordered.push(bn);
+                    }
+                }
+            }
+        }
+        for bn in resolved {
+            if !ordered.contains(&bn) {
+                ordered.push(bn);
+            }
+        }
+        resolved = ordered;
+    }
+    let bodies = &resolved;
     if bodies.len() < 2 || bodies.len() > crate::MAX_FINGER_JOINT_BODIES {
-        return Err(DocError::Invalid(format!("a finger joint needs 2 to {} different bodies", crate::MAX_FINGER_JOINT_BODIES)));
+        let base = format!("a finger joint needs 2 to {} different bodies", crate::MAX_FINGER_JOINT_BODIES);
+        let msg = match warning.as_deref() {
+            Some(w) if !body_features.is_empty() && bodies.len() < 2 => format!("{base}: {w}"),
+            _ => base,
+        };
+        return Err(DocError::Invalid(msg));
     }
     let mut seen = std::collections::BTreeSet::new();
     for name in bodies {
@@ -43239,6 +43335,7 @@ fn eval_finger_joint(
     let feature_world = doc.component_transform(f.component);
     let inverse = crate::mat_inverse(&feature_world).ok_or_else(|| DocError::Invalid("the active component has an invalid placement".into()))?;
     let mut applied = 0usize;
+    let mut pair_error = false;
     let anchor = bodies.first().ok_or_else(|| DocError::Invalid("a finger joint needs at least two bodies".into()))?;
     for second in bodies.iter().skip(1) {
         let pair = [anchor.clone(), second.clone()];
@@ -43266,10 +43363,13 @@ fn eval_finger_joint(
                 applied += 1;
             }
             Ok(None) => {}
-            Err(error) => append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}")),
+            Err(error) => {
+                pair_error = true;
+                append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}"));
+            }
         }
     }
-    if applied == 0 && warning.is_none() {
+    if applied == 0 && !pair_error {
         append_warning(warning, "finger joint found no intersecting body pairs".into());
     }
     Ok(())
@@ -44019,23 +44119,26 @@ fn eval_feature_on_any(
             let scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-            let made = eval_feature_kind(
-                doc,
-                vals,
-                f,
-                &mut again_st,
-                &mut again_warning,
-                import_report,
-                repair,
-                heal,
-                prepared_meshes,
-                prepared_import,
-                previous_import,
-                history,
-                sources,
-                Some(&scope),
-                &sides,
-            );
+            let attempt = || {
+                eval_feature_kind(
+                    doc,
+                    vals,
+                    f,
+                    &mut again_st,
+                    &mut again_warning,
+                    import_report,
+                    repair,
+                    heal,
+                    prepared_meshes,
+                    prepared_import,
+                    previous_import,
+                    history,
+                    sources,
+                    Some(&scope),
+                    &sides,
+                )
+            };
+            let made = kernel::held_kernel::instead(attempt, Result::is_ok);
             made.ok().map(|()| (again_st, again_warning))
         };
         // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
@@ -44081,23 +44184,26 @@ fn eval_feature_on_any(
         (*st, *warning) = (st0, warning0);
         kernel::failure::clear();
         let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
-        result = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &nearest,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &nearest,
+            )
+        };
+        result = kernel::held_kernel::instead(attempt, Result::is_ok);
         left_short = short;
     }
     if result.is_ok() {
@@ -44114,23 +44220,26 @@ fn eval_feature_on_any(
         let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
         let slivers = LeftOutSlivers::scope();
         let (mut again_st, mut again_warning) = (st0, warning0);
-        let made = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            &mut again_st,
-            &mut again_warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &sides,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                &mut again_st,
+                &mut again_warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &sides,
+            )
+        };
+        let made = kernel::held_kernel::instead(attempt, |made| made.is_ok() && slivers.any());
         if made.is_ok() && slivers.any() {
             *st = again_st;
             *warning = again_warning;
@@ -44169,24 +44278,27 @@ fn eval_feature_on_any(
                 let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
                 let (mut again_st, mut again_warning) = (st0.clone(), warning0);
                 let off_the_edge = RibStepsScope::new(true);
-                let made = eval_feature_kind(
-                    doc,
-                    vals,
-                    f,
-                    &mut again_st,
-                    &mut again_warning,
-                    import_report,
-                    repair,
-                    heal,
-                    prepared_meshes,
-                    prepared_import,
-                    previous_import,
-                    history,
-                    sources,
-                    overflow_scope.as_ref(),
-                    &sides,
-                )
-                .and_then(|()| checked(&again_st));
+                let attempt = || {
+                    eval_feature_kind(
+                        doc,
+                        vals,
+                        f,
+                        &mut again_st,
+                        &mut again_warning,
+                        import_report,
+                        repair,
+                        heal,
+                        prepared_meshes,
+                        prepared_import,
+                        previous_import,
+                        history,
+                        sources,
+                        overflow_scope.as_ref(),
+                        &sides,
+                    )
+                    .and_then(|()| checked(&again_st))
+                };
+                let made = kernel::held_kernel::instead(attempt, Result::is_ok);
                 drop(off_the_edge);
                 match made {
                     Ok(()) => {
@@ -46963,8 +47075,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
-            eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
+        FeatureKind::FingerJoint { bodies, body_features, features_first, count, clearance, inverted, edge_offset } => {
+            eval_finger_joint(doc, vals, f, st, bodies, body_features, *features_first, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
         FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;

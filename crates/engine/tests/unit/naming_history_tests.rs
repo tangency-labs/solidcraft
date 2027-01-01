@@ -3873,6 +3873,76 @@ fn a_round_lists_every_edge_an_upstream_edit_removed() {
     assert_eq!(error(&s, "Round"), None);
 }
 
+/// A pick on a face of a feature that failed names that feature: nothing is there to pick again until
+/// it builds, and then the pick is found. A round on the lug's corner, and one on that round's end:
+/// `size` 0 is refused as the lug's height or as the first round's radius, and in a design opened
+/// again the words are the same. Where the lug's own outline was deleted, they still ask to pick again.
+#[test]
+fn a_pick_on_a_feature_that_failed_names_that_feature() {
+    let design = |height: &str, radius: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "size", "expression": "2 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": height, "operation": "new", "name": "Lug"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 1]], "radius": radius, "name": "First"}));
+        // The middle of the round's top edge.
+        let mid = 2.0 - std::f64::consts::SQRT_2;
+        run(&mut s, "solid.fillet", json!({"edges": [[mid, mid, 2]], "radius": 0.5, "name": "Second"}));
+        assert_eq!([error(&s, "First"), error(&s, "Second")], [None, None]);
+        s
+    };
+    let named = |feature: &str, maker: &str| Some(solidcraft_doc::maker_failed_message(feature, maker));
+    for (height, radius, failed) in [("2 mm", "size", "First"), ("size", "2 mm", "Lug")] {
+        let mut s = design(height, radius);
+        let picks = |s: &Session| ["First", "Second"].map(|n| s.doc.find_feature(n).unwrap().edge_names.clone());
+        let saved = picks(&s);
+        run(&mut s, "parameters.change", json!({"name": "size", "expression": "0 mm"}));
+        let says = |s: &Session, when: &str| {
+            assert!(error(s, failed).is_some_and(|e| solidcraft_doc::maker_failed_parts(&e).is_none()), "{failed} fails itself, {when}");
+            if failed == "Lug" {
+                assert_eq!(error(s, "First"), named("First", "Lug"), "{when}");
+            }
+            assert_eq!(error(s, "Second"), named("Second", failed), "{when}");
+            assert_eq!(picks(s), saved, "{when}");
+        };
+        says(&s, "changed");
+        let dir = tempfile::tempdir().unwrap();
+        run(&mut s, "file.save", json!({"path": dir.path().join("failed.sc")}));
+        let mut opened = crate::session();
+        run(&mut opened, "doc.open", json!({"path": dir.path().join("failed.sc")}));
+        says(&opened, "opened");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        says(&opened, "computed again");
+        run(&mut opened, "parameters.change", json!({"name": "size", "expression": "2 mm"}));
+        assert_eq!(["Lug", "First", "Second"].map(|n| error(&opened, n)), [None, None, None], "{failed} builds again");
+    }
+
+    // Named as it is called now, and not named once it is suppressed and so no longer fails.
+    let mut s = design("2 mm", "size");
+    run(&mut s, "parameters.change", json!({"name": "size", "expression": "0 mm"}));
+    run(&mut s, "timeline.rename", json!({"feature": "First", "name": "Corner"}));
+    assert_eq!(error(&s, "Second"), named("Second", "Corner"));
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": "Corner", "suppressed": suppressed}));
+        for computed in [false, true] {
+            if computed {
+                run(&mut s, "timeline.compute_all", json!({}));
+            }
+            let said = error(&s, "Second").expect("its pick is on a round that isn't there");
+            assert_eq!(solidcraft_doc::maker_failed_parts(&said).is_none(), suppressed, "suppressed {suppressed}, computed {computed}: {said}");
+        }
+    }
+
+    let mut s = design("2 mm", "2 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(error(&s, "Lug").is_some());
+    assert!(reselect(&s, "First").is_some() && reselect(&s, "Second").is_some(), "{:?}, {:?}", error(&s, "First"), error(&s, "Second"));
+}
+
 /// A rounded clearance barely enters the walls of a pocket. Its small spherical caps
 /// are new cut faces, even when their entire display mesh lies near a pocket plane.
 #[test]
@@ -4961,6 +5031,94 @@ fn a_design_saved_by_0_75_0_keeps_a_round_picked_before_or_after_its_projected_r
     let mut s = open("round-over-moved-projected-rim-0.75.0.sc");
     assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s3|F5:top"], "premise: a piece the saved sketch does not hold");
     assert_as_built(&mut s, &mut rounded_boss(8.5), "picked again, opened");
+}
+
+/// #6870, #7200: 0.23.1 and 0.24 turned each line of a full revolve into three walls (`F2:side:l2#1`
+/// to `#3`), which are one face now. A sketch that projected such a wall finds the whole one, on a
+/// rebuild and on a design opened with its saved model. A point off the wall finds none, and
+/// neither does a body that a later feature changed.
+#[test]
+fn a_sketch_projected_from_a_third_of_a_revolved_wall_finds_the_whole_wall() {
+    // XZ runs along -Z: a cone from radius 20 at z = 0 to 10 at z = -20.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [10, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg", "name": "Cone"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rims"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "face": [15, 0, -10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (cone, rims) = (id(&s, "Cone"), id(&s, "Rims"));
+    let state = s.model.state();
+    let expected = &state.sketch(rims).unwrap().sketch;
+    assert_eq!(expected.link_curves("j1").len(), 2, "the two rims");
+    let wall = expected.links[0].face_name.clone().unwrap();
+    assert!(wall.starts_with(&format!("F{cone}:side:l")) && !wall.contains('#'), "{wall}");
+    let saved = |at: Vec3, rounded: bool| {
+        let mut source = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        if rounded {
+            run(&mut source, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 1, "name": "Round"}));
+        }
+        let mut doc: Value = serde_json::from_str(&source.doc.to_json()).unwrap();
+        let features = doc["features"].as_array_mut().unwrap();
+        // The rounded cone's sketch comes after the round.
+        let at_end = features.iter().position(|f| f["name"] == "Rims").unwrap();
+        let mut sketch = features.remove(at_end);
+        let link = &mut sketch["sketch"]["links"][0];
+        link["face_name"] = json!(format!("{wall}#3"));
+        link["source"]["at"] = json!([at.x, at.y, at.z]);
+        features.push(sketch);
+        solidcraft_doc::Document::from_json(&doc.to_string()).unwrap()
+    };
+    // As old designs hold it: a point of the wall's display mesh, 0.02 mm inside it.
+    let on_the_wall = Vec3::new(-7.49, 12.96, -10.0);
+    let mut cold = crate::session_new(saved(on_the_wall, false));
+    assert_eq!(error(&cold, "Rims"), None);
+    let same = |s: &Session| {
+        let state = s.model.state();
+        let now = &state.sketch(rims).unwrap().sketch;
+        assert!(!now.links[0].lost);
+        assert_eq!((&now.curves, &now.points), (&expected.curves, &expected.points));
+    };
+    same(&cold);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cone.solidcraft");
+    run(&mut cold, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    for suppressed in [true, false] {
+        run(&mut opened, "timeline.suppress", json!({"feature": "Rims", "suppressed": suppressed}));
+    }
+    assert_eq!(error(&opened, "Rims"), None);
+    same(&opened);
+    for (at, rounded) in [(Vec3::new(-7.49, 12.96, 25.0), false), (on_the_wall, true)] {
+        let lost = crate::session_new(saved(at, rounded));
+        assert!(error(&lost, "Rims").is_some_and(|e| e.contains("is lost")), "{at:?}, rounded: {rounded}");
+    }
+}
+
+/// #6870: `revolved-wall-lost-0.77.0.sc`, saved by the SolidCraft 0.77.0 release: a drum of radius 20
+/// and 15 high whose rims a sketch projected as 0.24 saved them (`F2:side:l2#3`, three arcs a rim),
+/// and a 3 mm deep cut through the outline. 0.77.0 lost the wall, so its saved model holds the drum
+/// uncut. Opened, the sketch has its two rims and the cut is there; saved again, it is as opened.
+#[test]
+fn a_design_saved_while_its_revolved_wall_was_lost_opens_with_its_cut() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolved-wall-lost-0.77.0.sc");
+    let folder = tempfile::tempdir().unwrap();
+    let again = folder.path().join("again.sc");
+    let volume = |height: f64| std::f64::consts::PI * 400.0 * height;
+    for path in [&path, &again] {
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!((error(&s, "Rims"), error(&s, "Cut")), (None, None), "{}", path.display());
+        let state = s.model.state();
+        let link = &state.sketch(id(&s, "Rims")).unwrap().sketch;
+        assert!(!link.links[0].lost);
+        assert_eq!(link.link_curves("j1").len(), 2, "the two rims");
+        let cut = solidcraft_kernel::measure(&state.body("Body1").unwrap().body).unwrap().volume;
+        assert!((cut - volume(12.0)).abs() < 1e-3, "{cut}, not {}: {}", volume(12.0), path.display());
+        run(&mut s, "file.save", json!({"path": again.to_string_lossy()}));
+    }
 }
 
 /// #11196: two rings on a plate, each continuing a hole of the plate, saved when a ring's hole had a
