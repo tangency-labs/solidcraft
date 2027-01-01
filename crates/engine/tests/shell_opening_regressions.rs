@@ -610,3 +610,53 @@ fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
         check(&s, whole - bored_out(hole, 4.0, beside) + bored_out(hole + wall, inner, beside));
     }
 }
+
+/// What an upright cylinder of radius `q`, its axis `beside` the pin's, holds of the pin of radius 4
+/// with a ball on its height `height`, from `floor` up to the ball and no farther than `reach` from
+/// the pin's axis: rings round that axis, each with its arc in the cylinder, by the midpoint rule
+/// over `u` with the ring's radius `middle + half sin(u)`.
+fn bored_down(q: f64, beside: f64, reach: f64, floor: f64, height: f64) -> f64 {
+    let (steps, pi) = (20_000_u32, std::f64::consts::PI);
+    let (low, high) = (beside - q, reach.min(beside + q));
+    let (middle, half, h) = (f64::midpoint(low, high), (high - low) / 2.0, pi / f64::from(steps));
+    let ring = |i: u32| {
+        let (sin, cos) = ((f64::from(i) + 0.5) * h - pi / 2.0).det_sin_cos();
+        let r = middle + half * sin;
+        let arc = 2.0 * ((r * r + beside * beside - q * q) / (2.0 * r * beside)).clamp(-1.0, 1.0).det_acos();
+        arc * r * (height + (16.0 - r * r).sqrt() - floor) * half * cos * h
+    };
+    (0..steps).map(ring).sum()
+}
+
+/// A pin closed by a half ball, an upright hole beside its middle that stops inside, open at the
+/// dome (#46240). The dome's seam ran across what the hole's wall leaves of the dome, and that piece
+/// of it was only fitted when the shell was saved, 0.0003 mm off the ball, so three of these four
+/// walls were refused.
+///
+/// By hand: the pin's shell with no hole as in the test above, less the hole, and with what the
+/// hole grown by the wall, on a floor that much lower, keeps of the hollow.
+#[test]
+fn a_pin_with_an_upright_hole_beside_its_middle_is_shelled() {
+    let (height, hole, floor) = (6.0_f64, 0.496_f64, 3.6_f64);
+    let at = [2.372867813835822_f64, -0.9497821790946039_f64];
+    let beside = (at[0] * at[0] + at[1] * at[1]).sqrt();
+    for wall in [0.552_f64, 0.56, 0.58, 0.8] {
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 4, "height": height, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.sphere", json!({"center": [0.0, 0.0, height], "radius": 4, "body_name": "Q"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Q"], "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [at[0], at[1], floor], "axis": [0, 0, 1], "radius": hole, "height": 38, "operation": "cut"}));
+        let on_dome = [0.8175306956793491, 2.0424601738154013, 9.340658617698013];
+        run(&mut s, "solid.shell", json!({"faces": [on_dome], "thickness": wall, "body": "P"}));
+        let (pi, inner) = (std::f64::consts::PI, 4.0 - wall);
+        let h = (16.0 - inner * inner).sqrt();
+        let whole = pi * (16.0 * height - inner * inner * (height - wall)) + 2.0 * pi * h * h * h / 3.0;
+        let hole_out = bored_down(hole, beside, 4.0, floor, height);
+        let kept = bored_down(hole + wall, beside, inner, floor - wall, height);
+        check(&s, whole - hole_out + kept);
+    }
+}

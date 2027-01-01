@@ -6857,8 +6857,8 @@ fn taking_rims_whole(
 ///
 /// (not upstream, solidcraft#46240) An inward shell open at pieces of one surface is made of the
 /// body with those made one face first, so that its seams are turned clear as on a body never
-/// split. Turned on the pieces, they come to stand elsewhere, and the joined face could be refused
-/// or end a hair off its rim. Where that body is refused it is made as before.
+/// split. Turned on the pieces, they come to stand elsewhere, and the joined face could be refused.
+/// Where that body is refused it is made as before.
 ///
 /// # Errors
 ///
