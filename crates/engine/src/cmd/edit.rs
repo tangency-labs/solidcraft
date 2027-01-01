@@ -8609,8 +8609,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             trial.pending_joint_bases.remove(&jid);
         }
     }
-    // A face given as the profile made its sketch after the slot: the feature reads it, so it
-    // goes before (#29619).
+    // A face given as the profile made its sketch after the slot, and faces given to Thicken their
+    // sheet (#15322): the feature reads it, so it goes before (#29619).
     let made_for_it: Vec<u64> = trial
         .doc
         .feature(id)
@@ -8618,6 +8618,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         .unwrap_or_default()
         .into_iter()
         .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .chain(super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none()))
         .collect();
     if !made_for_it.is_empty()
         && let Some(at) = trial.doc.feature_index(id)
@@ -8804,7 +8805,19 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // The sheets made for faces given to Thicken lie on them: hidden, as a new Thicken hides them.
+    // Taken from the feature, which names them also where the history marker is before it.
+    let on_faces: Vec<String> = match trial.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Thicken { bodies, .. }) => {
+            bodies.iter().filter(|b| model_before.body(b.as_ref()).is_none()).map(|b| b.as_ref().to_string()).collect()
+        }
+        _ => Vec::new(),
+    };
     s.doc = trial.doc;
+    if !on_faces.is_empty() {
+        s.visibility.hidden_bodies.extend(on_faces);
+        s.refresh_display();
+    }
     let table = drop_columns_of_lost_inputs(s, &old);
     if !shown_by_join.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
