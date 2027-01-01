@@ -96,35 +96,84 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
 }
 
-/// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
-/// copy of other geometry for sketches to use), which the import leaves out. cadmpeg 0.7.0 hides a
-/// PartDesign body's members itself, a binder in a body among them, but not a binder outside one.
-/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
-pub(crate) fn hide_binders(ir: &mut CadIr) {
-    let binders: std::collections::HashSet<String> = ir
-        .native
-        .namespace("fcstd")
-        .and_then(|n| n.arenas().get("objects"))
-        .into_iter()
-        .flatten()
-        .filter(|r| r.field("type_name").and_then(|t| t.as_str().map(|t| t.ends_with("ShapeBinder"))).unwrap_or(false))
-        .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
-        .collect();
-    if binders.is_empty() {
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError, bytes: &[u8], policy: &DecodePolicy) -> ExchangeError {
+    use cadmpeg_core::decode::{LimitScope, ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+        && limit.scope == LimitScope::Session
+    {
+        let required = limit.used.saturating_add(limit.additional);
+        // Ask the codec for the allowance with just the policy cap raised. Its other
+        // bound depends on the input length, even when the policy cap was hit first.
+        let mut raised = *policy;
+        raised.limits.max_retained_bytes = required;
+        let arena = DecodeArena::new();
+        if limit.limit == policy.limits.max_retained_bytes
+            && DecodeContext::from_root_bytes(bytes, &arena, &raised).is_ok_and(|(ctx, _)| ctx.retained_bytes_available() >= required)
+        {
+            return ExchangeError::ImportMemory { detail, required };
+        }
+        return ExchangeError::Unreadable(format!("{detail}. The import setting cannot raise the memory allowance for this input size."));
+    }
+    ExchangeError::Unreadable(detail)
+}
+
+/// Mark hidden the shapes FreeCAD does not show though the file marks them visible, which the
+/// import leaves out: a binder's (a `ShapeBinder` or `SubShapeBinder`: a reference copy of other
+/// geometry for sketches to use), and a tool body's (a Body a PartDesign `Boolean` depends on,
+/// other than the one that holds the Boolean: FreeCAD shows the Boolean's result, and its "show the tools" display mode is a view setting,
+/// which the import does not follow). A tool an `App::Link` places is left as the file says:
+/// hiding its shape would hide the linked copy too. cadmpeg 0.7.0 hides a PartDesign body's
+/// members itself, a binder in a body among them, but not a binder outside one. A FreeCAD body's
+/// id names its object (`fcstd:model:body#<object>:...`).
+///
+/// The Boolean's `Group` names its tools, but cadmpeg keeps properties only when it decodes a
+/// design's history, so this reads each object's dependencies, which every decode keeps.
+pub(crate) fn hide_unshown(ir: &mut CadIr) {
+    use std::collections::{HashMap, HashSet};
+    let Some(native) = ir.native.namespace("fcstd") else { return };
+    let text = |r: &cadmpeg_ir::native::NativeRecord, field: &str| r.field(field).and_then(|v| v.as_str().map(str::to_string));
+    let (mut hidden, mut linked) = (HashSet::new(), HashSet::new());
+    // Each body's and each Boolean's dependencies.
+    let (mut bodies, mut booleans) = (HashMap::new(), Vec::new());
+    for object in native.arenas().get("objects").into_iter().flatten() {
+        let (Some(kind), Some(name)) = (text(object, "type_name"), text(object, "name")) else { continue };
+        // A dependency names its target object by name or by record id.
+        let depends = || {
+            let list = object.field("dependencies");
+            let list = list.as_ref().and_then(|v| v.as_array()).into_iter().flatten().filter_map(|d| d.as_str());
+            list.map(|d| d.rsplit_once('#').map_or(d, |(_, name)| name).to_string()).collect::<Vec<_>>()
+        };
+        if kind.ends_with("ShapeBinder") {
+            hidden.insert(name);
+        } else if kind == "PartDesign::Body" {
+            bodies.insert(name, depends());
+        } else if kind == "PartDesign::Boolean" {
+            booleans.push((name, depends()));
+        } else if kind == "App::Link" {
+            linked.extend(depends());
+        }
+    }
+    for (boolean, depends) in booleans {
+        // A body depends on its members, and a Boolean on the body that holds it too.
+        let tools = depends.into_iter().filter(|d| bodies.get(d).is_some_and(|members: &Vec<String>| !members.contains(&boolean)));
+        hidden.extend(tools.filter(|tool| !linked.contains(tool)));
+    }
+    if hidden.is_empty() {
         return;
     }
     let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
     for body in &mut ir.geometry.bodies {
-        if object(body.id.as_str()).is_some_and(|o| binders.contains(&o)) {
+        if object(body.id.as_str()).is_some_and(|o| hidden.contains(&o)) {
             body.visible = Some(false);
         }
     }
@@ -226,6 +275,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     }
 }
 
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
+}
+
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
 /// own conversion does, adding its findings to `warnings`. The loose edges and points a body
 /// with faces also lists (a FreeCAD compound that holds a solid and, again, some of the solid's
@@ -257,9 +311,8 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
-    if !ir.model.drawings.is_empty() {
-        warnings.push(format!("{name}: the file's drawings are not imported, only its parts"));
-    }
+    // First: the window names only the first warning, and this one says that something is missing.
+    warnings.splice(0..0, drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {

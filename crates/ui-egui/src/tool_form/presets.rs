@@ -40,14 +40,23 @@ pub(crate) fn pick<'a>(
 pub(crate) struct NamePrompt {
     pub name: String,
     pub renaming: bool,
+    /// Serialized record snapshot when Rename started, so confirming never renames a different
+    /// record that took the same name in another tab (#33554).
+    pub target: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PersonalState {
     pub selected: String,
     pub prompt: Option<NamePrompt>,
-    pub confirming_delete: bool,
+    /// Serialized record snapshot when Delete was clicked; `None` when not confirming (#33554).
+    pub confirming_delete: Option<serde_json::Value>,
     pub error: Option<&'static str>,
+}
+
+/// Whether `current` still matches the record snapshot captured when a pending action opened.
+pub(crate) fn same_record<T: serde::Serialize>(current: &T, expected: &serde_json::Value) -> bool {
+    serde_json::to_value(current).ok().as_ref() == Some(expected)
 }
 
 pub(crate) struct Personal<'a> {

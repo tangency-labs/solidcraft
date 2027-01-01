@@ -15,7 +15,7 @@ in those diagnostics. The JSON reply includes a
 Scripts can check for this field to flag incomplete pictures. Both commands omit it
 when no feature failed.
 
-`snapshot` looks at the model from the iso view. `--view NAME` takes another standard view (`front`, `back`, `top`, `bottom`, `left`, `right`) or the name of a view saved in the design with `view.save`. A standard view's name comes first, in any letter case, so a view saved as `Top` is not reached by `--view Top` (`view.save` warns about such a name). `--camera JSON` takes any camera, as the MCP `screenshot` tool does (its conventions are in [the MCP page](mcp.md#camera-and-close-up-recipe)). A script that applies a view itself with `view.apply` sets the camera too. The ground grid lies on Z 0, so it cuts through a part that straddles it: `--no-grid` leaves it out of the picture, and `--no-axes` the origin's axes. `--transparent` saves the picture on a transparent background instead of the gradient. Where nothing is drawn the picture is fully transparent; the model is fully opaque, and its anti-aliased edges and see-through bodies are partly transparent. The picture is drawn twice to recover the alpha, so it takes about twice as long. The grid and the axes stay unless `--no-grid` and `--no-axes` leave them out. The picture is drawn on the GPU with the viewport's own pipelines, so it shows what the window would (a surface analysis such as `inspect.zebra` included); a machine without a GPU uses a software one (Mesa's lavapipe on Linux, WARP on Windows), and with neither (a Mac without usable Metal, a Linux box without Mesa's Vulkan) the CPU rasterizer draws it, without surface analysis colours, and the reply's `renderer` says `cpu` with a warning. `SOLIDCRAFT_GPU=auto|hardware|software|cpu` chooses (`hardware` and `software` fail rather than fall to the CPU), and `solidcraft-cli gpu` lists the adapters and the tier a snapshot would use.
+`snapshot` looks at the model from the iso view. `--view NAME` takes another standard view (`front`, `back`, `top`, `bottom`, `left`, `right`) or the name of a view saved in the design with `view.save`. A standard view's name comes first, in any letter case, so a view saved as `Top` is not reached by `--view Top` (`view.save` warns about such a name). `--camera JSON` takes any camera, as the MCP `screenshot` tool does (its conventions are in [the MCP page](mcp.md#camera-and-close-up-recipe)). A script that applies a view itself with `view.apply` sets the camera too. The ground grid lies on Z 0, so it cuts through a part that straddles it: `--no-grid` leaves it out of the picture, and `--no-axes` the origin's axes. `--threads` draws the marks of cosmetic threads, which the app shows and a snapshot otherwise leaves out. `--transparent` saves the picture on a transparent background instead of the gradient. Where nothing is drawn the picture is fully transparent; the model is fully opaque, and its anti-aliased edges and see-through bodies are partly transparent. The picture is drawn twice to recover the alpha, so it takes about twice as long. The grid and the axes stay unless `--no-grid` and `--no-axes` leave them out. The picture is drawn on the GPU with the viewport's own pipelines, so it shows what the window would (a surface analysis such as `inspect.zebra` included); a machine without a GPU uses a software one (Mesa's lavapipe on Linux, WARP on Windows), and with neither (a Mac without usable Metal, a Linux box without Mesa's Vulkan) the CPU rasterizer draws it, without surface analysis colours, and the reply's `renderer` says `cpu` with a warning. `SOLIDCRAFT_GPU=auto|hardware|software|cpu` chooses (`hardware` and `software` fail rather than fall to the CPU), and `solidcraft-cli gpu` lists the adapters and the tier a snapshot would use.
 
 ```sh
 solidcraft-cli snapshot part.sc --out photo.png --view Photo
@@ -83,7 +83,10 @@ design never has its design replaced.
 A command that fails stops the script. A feature can also fail later, when a parameter change
 rebuilds it; `run` then exits with status 1, lists the failing features and writes none of
 its `--out` and `--save` files, because the bodies lack what those features should have made.
-`--allow-errors` writes them anyway. `eval` prints its report in full, with each failing
+`--allow-errors` writes them anyway. A file the script's own steps wrote before the run stopped, as
+`file.save` and `file.export` do, is on disk by then: `file.save` without a `path` writes over the
+design given as `--in`. The error lists the files those steps reported; one a step changed beside
+its own, such as a linked drawing file that `file.save` updates, may be missing from the list. `eval` prints its report in full, with each failing
 feature's `error` in `timeline`, and then exits with status 1 for the same reason and lists the
 failing features on stderr; `eval --allow-errors` exits with status 0, for a design you are
 inspecting because it fails.
@@ -144,7 +147,7 @@ instead of the script's at the first step that sets it, so a plain JSON command 
 whose sizes come from the command line; a later `parameters.change` in the script still changes it: `solidcraft-cli run cabinet.json --param "W=900 mm"`. A script
 given as `--in` runs as it loads, before any override, so overrides are refused there. A missing `=`, an
 empty name or expression, or an expression that does not evaluate fails the run with the command's own
-message, and nothing is written. `eval` takes the same two options.
+message, and no `--out` or `--save` file is written. `eval` takes the same two options.
 
 ```sh
 solidcraft-cli run part.sc --param width=30mm --param depth=width/2 --out part.step
@@ -155,12 +158,13 @@ commands that have one (`describe_command` in the MCP server shows them); the de
 checks nothing. A misspelt optional key, such as `operaton` for `solid.box`'s `operation`, is
 otherwise ignored, and the step builds without it. `warn` runs the step and prints
 ``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr; `strict`
-stops the run at that step, and nothing is written.
+stops the run at that step. No `--out` or `--save` file is written.
 
 ## Results, timings and profiles
 
 `run` prints each command's result with `--results` (otherwise the measurement), and `eval`
-prints the measurement, as JSON on stdout. `--json-out FILE` writes that JSON to a file
+prints the measurement, as JSON on stdout. What a step warns of, such as a point that lies on two
+parts, is printed on stderr either way, with the step's number. `--json-out FILE` writes that JSON to a file
 instead. The file is plain UTF-8, which is not what a redirect gives you everywhere: Windows
 PowerShell's `>` re-encodes a program's output, as UTF-16 or as UTF-8 with a byte-order mark
 depending on its settings, and strict JSON readers such as Python's `json.load` then refuse it.
@@ -177,12 +181,54 @@ its wall time in the kernel's booleans, in tessellation and in everything else, 
 profiler's table on stderr: where the time went, the kernel's calls to the commands
 (`docs/perf.md`, "Where the time goes"); `--profile-out trace.json` also writes the spans as a
 Chrome trace. `--profile` works on a design or STEP file too. With
-`--results` as well, the results go in the same object as `results`; `--results` alone still
-prints a plain array.
+`--results` as well, the results go in the same object as `results`. On a successful run,
+`--results` alone prints a plain array.
 
 ```sh
 cargo run --release -p solidcraft-cli -- run examples/bracket.json --profile
 ```
+
+If a step in `run script.json --results` fails, the CLI writes an object to stdout or
+the file given by `--json-out`. Its `results` array holds only the steps that finished
+before the failure. Read `error.step` for the step number (starting at 1) and
+`error.error` for the message. When the command is known, `error.command` gives its
+name. Even with `--allow-errors`, the script stops there, exits with status 1 and
+writes no `--out` or `--save` file. A script passed with `--in` runs while loading,
+so a failure there can exit before the CLI writes any results.
+
+A successful cut can split a body into several pieces. If you expect one piece, check
+`created_bodies` on the `solid.combine` cut result before exporting just the named
+target. The cut can list new bodies there even when `warning` is null.
+
+### Read a wall at one point
+
+Use `run --results` with this script in a new millimetre design. With MCP, pass each object
+to `execute` in order. The last two calls read the same point on the underside of a 2 mm plate.
+
+```json
+[
+  {"command":"solid.box","params":{"length":10,"width":10,"height":2,"body_name":"Plate"}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["thickness","overhang"]}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["overhang"],"direction":[0,0,-1]}}
+]
+```
+
+The first reading gives `thickness_mm` of 2 and `overhang_deg` of 90. The underside rests
+on the build plate, so `on_build_plate` is true and `overhang` is false. The plate level
+comes from the lowest visible geometry along the build direction. Reversing that direction
+makes the same face point up (−90°). Vertical walls read 0°. Only points off the plate
+and strictly beyond the angle limit plus its allowance count as overhanging.
+
+The command reads the nearest exact face at the supplied world point in mm. It also accepts
+`draft` and `curvature` in the same `values` list. The draft `pull` is independent of the build
+direction. A missing measurement is omitted and explained in `note`. A measured zero stays
+zero, as for a ball touching a sharp convex edge.
+
+Each option overrides the matching active analysis for this call alone. With no matching
+analysis, thickness uses `method: "ray"` along the inward normal and `edge_margin: 0`.
+Use `"ball"` for the inscribed diameter or a margin such as `"0.2 mm"` to exclude points
+near sharp convex edges. Overhang defaults to `direction: "Z"`, `angle: 45` and
+`angle_tolerance_deg: 0`. Both angles are in degrees from 0 to 90.
 
 ## A design as a script
 

@@ -1,1 +1,0 @@
-blend: a round passes no cross-section at a curve knot outside its edge, and rounds that all shrink to the vertex where they meet end there with no corner patch (#35160)

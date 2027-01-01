@@ -621,13 +621,19 @@ fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until
     h.frames(3);
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
     assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    assert!(h.widget("Not rebuilt since the last change").is_none(), "nothing changed (#37784)");
     // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
     h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_some());
+    assert!(h.widget("Rows not rebuilt since the last change").is_some());
+    assert!(h.widget("Not rebuilt since the last change").is_some());
+    assert!(scenario::rect_of("config:unchecked:Inside out").is_some(), "under the row whose value changed");
     h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_none(), "it builds now");
+    assert!(h.widget("Rows not rebuilt since the last change").is_none(), "and every row is built");
+    assert!(h.widget("Not rebuilt since the last change").is_none());
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
 }
 
@@ -963,6 +969,57 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
         h.app.start(command);
         h.frames(8);
         assert_card_top(&h);
+    }
+}
+
+/// A tool's window opens at its first row, also to edit a feature, wherever the last one was
+/// scrolled to; an open one stays where the user scrolled it.
+#[test]
+fn a_tool_window_opens_at_its_top_and_retains_user_scroll() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":520}));
+    h.app.run("solid.chamfer", json!({"edges":[[5,0,10]],"distance":1})).unwrap();
+    let open = |h: &mut Harness, edit: bool| {
+        if edit {
+            h.call("ui.editFeature", json!({"feature":"Chamfer1"}));
+        } else {
+            h.app.start("solid.chamfer");
+        }
+        h.frames(8);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some() == edit));
+        scenario::count_of("dialog:body:scroll_y")
+    };
+    for (first, then) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(open(&mut h, first), Some(0.0), "editing {first}");
+        scroll_card(&mut h, -400.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "the form must be taller than its window");
+        h.frames(8);
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_eq!(open(&mut h, then), Some(0.0), "editing {then} after {first}");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    }
+}
+
+/// Move/Copy starts over when its Object changes between bodies and faces: at its first row too.
+#[test]
+fn move_copy_goes_to_its_top_when_its_object_changes() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":420}));
+    h.app.start("solid.move");
+    h.frames(8);
+    for object in ["Faces", "Bodies"] {
+        // Little enough that the Object row stays in view.
+        scroll_card(&mut h, -12.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "{object}: the form must be taller than its window");
+        h.step(&json!({"click":{"handle":"dialog:Object"}})).unwrap();
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset), "{object}: opening the list moves nothing");
+        h.step(&json!({"click":{"handle":format!("dialog:Object:{object}")}})).unwrap();
+        h.frames(8);
+        assert_eq!(h.app.dialog.as_ref().is_some_and(crate::dialogs_move::moving_faces), object == "Faces");
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(0.0), "{object}");
     }
 }
 

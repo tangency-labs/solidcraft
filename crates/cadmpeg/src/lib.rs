@@ -33,9 +33,11 @@ mod export_tests;
 mod export_textures;
 mod export_write;
 mod freecad_history;
+mod freecad_storeys;
 mod records;
 #[cfg(test)]
 mod tests;
+mod usd_joints;
 mod usd_meshes;
 mod usd_names;
 mod validation;
@@ -81,6 +83,8 @@ pub struct DesignHistory {
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
+    /// The note that the file's drawings do not come in, when it holds any.
+    pub drawings_note: Option<String>,
     /// The shapes the file stores for the states of its design, read when asked for.
     pub stored: StoredShapes,
 }
@@ -318,6 +322,10 @@ pub enum ExchangeError {
     /// The file is larger than [`ImportOptions::max_bytes`].
     #[error("{0}")]
     TooLarge(String),
+    /// The decoder exceeded its retained-byte budget. The import size setting scales this
+    /// budget, but cannot help with an allocation failure or a fixed structural limit.
+    #[error("{detail}")]
+    ImportMemory { detail: String, required: u64 },
     /// The contents are not the format asked for, or no format cadmpeg reads.
     #[error("{0}")]
     WrongFormat(String),
@@ -546,12 +554,55 @@ pub struct ExportOptions {
     pub physics: bool,
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep).
     pub meshes_only: bool,
+    /// OpenUSD: how the physics is written, when [`Self::physics`] asks for it.
+    pub simulation: Simulation,
+    /// OpenUSD: the root prim's name. Default: the design's name, else the file's stem.
+    pub root_name: Option<String>,
+    /// OpenUSD: name each placement after its component when the component is placed once, rather
+    /// than after the placement (`Arm` rather than `Arm_1`).
+    pub component_names: bool,
     /// OpenUSD: the stage says Y is up, and one prim under its root turns the design, which has Z
     /// up, to stand in it. Not with physics written: its world frames and gravity are Z-up.
     pub y_up: bool,
     /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour; `None`
     /// writes such a body with no material.
     pub default_colour: Option<[u8; 3]>,
+}
+
+/// How a motion link between two joints is written in an OpenUSD physics export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CouplingForm {
+    /// A mimic constraint on the follower joint (`PhysxMimicJointAPI`), which keeps the coupling
+    /// inside the articulation: Newton and PhysX both read it.
+    Mimic,
+    /// A PhysX gear or rack-and-pinion joint beside the articulation, as physics exports always
+    /// wrote them.
+    #[default]
+    Joint,
+}
+
+/// How a design's physics is written for a simulator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Simulation {
+    /// The grounded placements are not fixed to the world: the robot floats, its articulation
+    /// rooted where the grounding put it.
+    pub floating_base: bool,
+    /// A `PhysicsScene` is written (gravity), which an asset loaded into a simulator's own scene
+    /// leaves out.
+    pub scene: bool,
+    /// How motion links are written.
+    pub couplings: CouplingForm,
+    /// How far past its leader's range a follower's limits reach (degrees for a revolute
+    /// follower, mm for a slider), so that the leader's own limit always stops the pair first.
+    pub follower_margin: f64,
+    /// Whether an articulation's links collide with each other: `None` leaves it to the simulator.
+    pub self_collision: Option<bool>,
+}
+
+impl Default for Simulation {
+    fn default() -> Self {
+        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Joint, follower_margin: 0.0, self_collision: None }
+    }
 }
 
 /// Which bodies of a model [`export`] reads the mesh of.
@@ -630,6 +681,12 @@ pub struct Part {
     /// What it weighs, when physics is asked for: its mass, `None` when it is not a closed solid,
     /// or why it could not be measured.
     pub mass: Option<Result<Option<BodyMass>, String>>,
+    /// What it is to a simulator (`body.collision`).
+    pub collision: solidcraft_doc::CollisionShape,
+    /// Its material's name and contact properties, when the material has them.
+    pub contact: Option<(String, solidcraft_doc::ContactProperties)>,
+    /// Whether it is a closed solid: an open surface has no inside to collide with.
+    pub closed: bool,
 }
 
 /// A placement of a component in another (or in the design).
@@ -651,7 +708,7 @@ pub struct Structure {
     pub components: Vec<Component>,
     pub placements: Vec<ExportPlacement>,
     /// Each model body in its component's frame; empty when the writer does not hold the structure
-    /// or the placements are not all rigid ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
+    /// or the placements cannot be written ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
     pub parts: Vec<Part>,
     /// The occurrence paths the design's own walk reaches, and whether that walk reached them all.
     pub walked: std::collections::HashSet<Vec<u64>>,
@@ -660,8 +717,9 @@ pub struct Structure {
     pub shown: std::collections::HashMap<u64, Vec<Vec<u64>>>,
     /// The paths of the placements the view hides itself.
     pub hidden_placements: std::collections::HashSet<Vec<u64>>,
-    /// The name of the first placement that is not a rigid one (a mirror, or a number that is not
-    /// finite): the bodies are then written where the design shows them.
+    /// Why the placements cannot be written, naming the first that stops it (a mirror, a number
+    /// that is not finite, or a part two copies of a flexible subassembly show in different
+    /// places): the bodies are then written where the design shows them.
     pub unplaced: Option<String>,
 }
 
@@ -698,6 +756,10 @@ pub struct ExportJoint {
 pub struct ExportPhysics {
     pub joints: Vec<ExportJoint>,
     pub links: Vec<solidcraft_doc::joints::MotionLink>,
+    /// A placement (its path) whose link frame is moved to a point of its component's frame (mm):
+    /// its meshes, mass and joint frames are written about that point, its axes kept, so nothing
+    /// moves in the world.
+    pub base_frame: Option<(Vec<u64>, [f64; 3])>,
 }
 
 /// A design as [`export`] takes it.
@@ -724,6 +786,8 @@ pub struct Exported {
     pub bytes: Vec<u8>,
     /// What the file could not carry.
     pub warnings: Vec<String>,
+    /// OpenUSD physics: the design's joints written, with what the file holds of each.
+    pub joints: Vec<WrittenJoint>,
 }
 
 /// `model` as a file of `format`, called `options.name`. OpenUSD, Rhino and IGES are written;
@@ -731,4 +795,94 @@ pub struct Exported {
 pub fn export(model: &ExportModel, format: Format, options: &ExportOptions) -> Result<Exported, ExchangeError> {
     solidcraft_kernel::guard("cadmpeg export", || Ok(export_write::write(model, export_write::Target::of(format), options)))
         .unwrap_or_else(|e| Err(ExchangeError::Internal(e.to_string())))
+}
+
+/// A number a joint value saves for a run or a simulator (`joint.dynamics`, `joint.limits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JointSetting {
+    /// N·m·s/rad or N·s/m.
+    Damping,
+    /// N·m or N.
+    Friction,
+    /// kg·m² or kg.
+    Armature,
+    /// N·m or N.
+    EffortLimit,
+    /// rad/s or m/s.
+    SpeedLimit,
+    /// N·m/rad or N/m.
+    DriveStiffness,
+    /// N·m·s/rad or N·s/m.
+    DriveDamping,
+    /// rad or m.
+    DriveTarget,
+    /// rad or mm.
+    LowerLimit,
+    /// rad or mm.
+    UpperLimit,
+}
+
+/// One value a file holds of a joint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileValue {
+    /// Which of the joint's values it is of, as the design counts them: a cylindrical joint's angle
+    /// is 0 and its slide 1.
+    pub index: usize,
+    pub setting: JointSetting,
+    /// The attribute of the joint's prim that holds it.
+    pub attribute: String,
+    /// In the design's unit ([`JointSetting`]), whatever unit the file has it in.
+    pub value: f64,
+}
+
+/// One side of a joint in a file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileSide {
+    /// The placed part's name; `None` for the world.
+    pub part: Option<String>,
+    /// The joint's frame on it, in the world, its z the joint's axis (mm).
+    pub frame: solidcraft_doc::Mat,
+}
+
+/// A joint as a file holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileJoint {
+    /// Its name: the design's in the model an export writes, the prim's in a file read.
+    pub name: String,
+    /// `None` for a motion the design's joints do not have.
+    pub kind: Option<solidcraft_doc::joints::JointKind>,
+    /// Side A (`physics:body0`) and side B (`physics:body1`). A positive value moves B against A.
+    pub sides: [Option<FileSide>; 2],
+    pub values: Vec<FileValue>,
+}
+
+/// A joint an export wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenJoint {
+    /// The design's joint.
+    pub joint: u64,
+    /// The joint whose range its limits come from through a motion link, when it saves none.
+    pub limits_from: Option<u64>,
+    /// A motion link the file holds, as a mimic or a coupling joint, drives it.
+    pub linked: bool,
+    pub file: FileJoint,
+}
+
+/// What an OpenUSD physics export holds of `j`'s saved settings, without writing one: worked out
+/// by the functions the export builds the joint with.
+pub fn usd_joint_values(j: &solidcraft_doc::joints::Joint) -> Vec<FileValue> {
+    usd_joints::usd_joint_values(j)
+}
+
+/// The joints an OpenUSD file (`file` is its name) holds, in the file's order. Panics inside
+/// cadmpeg become errors.
+pub fn read_usd_joints(bytes: &[u8], file: &str, max_bytes: u64) -> Result<Vec<FileJoint>, ExchangeError> {
+    usd_joints::read_usd_joints(bytes, file, max_bytes)
+}
+
+/// The joint of `read` each of `written` became, `None` for one the file does not hold. Each prim is
+/// of one joint, of its kind: the one it is named for exactly before one it could be numbered for
+/// (`Arm_2` is joint `Arm_2`, else a second `Arm`), and one between the same parts first.
+pub fn match_joints(written: &[WrittenJoint], read: Vec<FileJoint>) -> Vec<Option<FileJoint>> {
+    usd_joints::match_joints(written, read)
 }
