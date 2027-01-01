@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use scx_bodyq::{BodyqError, BodyqRefusal, MAX_PICK_TOLERANCE, PickRule, PointPicks, Tie, pick_by_points, tight_body_box};
 use scx_brep::{Brep, Document, EdgeId, Entity, EntityKind, FaceId, VertexId};
+use scx_num::extent3d::Extent3d;
 use scx_num::units::Length;
 use scx_num::vector3d::Point3;
 use scx_surface::same_surface;
@@ -137,17 +138,10 @@ fn missed(what: &str, e: &BodyqError, points: &[Vec3]) -> BackendError {
 /// How large the body is: across its corners from end to end, or across all of it where they are in
 /// one place (a ring has one).
 fn size(what: &str, body: &Brep) -> Result<f64, BackendError> {
-    let mut corners = body.vertices().map(|v| v.point());
-    if let Some(first) = corners.next() {
-        let grow = |(low, high): (Point3, Point3), p: Point3| {
-            (Point3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)), Point3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)))
-        };
-        let (low, high) = corners.fold((first, first), grow);
-        let across = (high - low).length();
-        if across > 0.0 {
-            return Ok(across);
-        }
+    let across = Extent3d::hull(body.vertices().map(|v| v.point())).map_or(0.0, |corners| corners.size().length());
+    if across > 0.0 {
+        return Ok(across);
     }
     let all = with_cx(what, &Document::default(), |cx| tight_body_box(body, cx).map_err(|e| sorted(what, e.kind(), e)))?;
-    Ok((all.max() - all.min()).length())
+    Ok(all.size().length())
 }
