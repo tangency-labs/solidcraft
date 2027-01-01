@@ -169,19 +169,26 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
     reply(HIGHLIGHTED, HighlightNotesResult { enabled, param_warnings: Vec::new() })
 }
 
-/// Lines `gone` were merged into line `kept`: what was noted on them is noted on it.
-pub(super) fn merge(sk: &mut Sketch, kept: &str, gone: &[String]) {
+/// Lines `gone` were merged into line `kept`: what was noted on them is noted on it. Refused when
+/// that is more than one note holds, so nothing written is lost.
+pub(super) fn merge(sk: &mut Sketch, kept: &str, gone: &[String], cmd: &str) -> Result<()> {
     let texts: Vec<String> = std::iter::once(kept).chain(gone.iter().map(String::as_str)).filter_map(|id| sk.notes.remove(id)).collect();
-    if !texts.is_empty() {
-        sk.notes.insert(kept.to_string(), texts.join("\n").chars().take(MAX_NOTE_CHARS).collect());
+    let text = texts.join("\n");
+    if texts.len() > 1 && text.chars().count() > MAX_NOTE_CHARS {
+        return Err(bad(cmd, format!("the notes on these lines are longer than {MAX_NOTE_CHARS} characters together: shorten or delete one first")));
     }
+    if !texts.is_empty() {
+        sk.notes.insert(kept.to_string(), text);
+    }
+    Ok(())
 }
 
 /// Which notes one agent has been shown, so that each reaches it once, with the reply to whatever
 /// it asked next, and again when a person changes it. It belongs to the agent's connection and is
-/// not saved: another agent, or the same one another day, is shown them all.
+/// not saved: another agent, or the same one another day, is shown them all. By design, sketch and
+/// entity, the text it knows.
 #[derive(Default)]
-pub struct Shown(std::collections::HashSet<(u64, String, String)>);
+pub struct Shown(std::collections::HashMap<(String, u64, String), String>);
 
 /// The most notes, and characters of them, added to one reply. The rest follow with the next ones.
 const MAX_SHOWN: usize = 5;
@@ -190,29 +197,31 @@ const MAX_SHOWN_CHARS: usize = 2_000;
 const MAX_REMEMBERED: usize = 20_000;
 
 impl Shown {
-    /// The notes of `notes` this agent has not been shown, as the block of text a reply ends with.
-    /// Those the call itself wrote or its reply already has (`exchange`, as JSON) count as shown.
-    pub fn block(&mut self, notes: Vec<SketchNote>, exchange: &str) -> Option<String> {
+    /// The notes of `notes`, on design `design`, this agent has not been shown, as the block of text
+    /// a reply ends with. Those the call itself wrote or its reply already has (`exchange`, as JSON:
+    /// both the text and the id of what it is on) count as shown.
+    pub fn block(&mut self, design: &str, notes: Vec<SketchNote>, exchange: &str) -> Option<String> {
         if self.0.len() > MAX_REMEMBERED {
             self.0.clear();
         }
         let (mut lines, mut chars, mut left) = (Vec::new(), 0, 0);
         for note in notes {
-            let key = (note.sketch, note.entity, note.text);
-            if self.0.contains(&key) {
+            let key = (design.to_string(), note.sketch, note.entity);
+            if self.0.get(&key) == Some(&note.text) {
                 continue;
             }
-            let text = Value::from(key.2.as_str()).to_string();
-            if !exchange.contains(&text) {
+            let json = |s: &str| Value::from(s).to_string();
+            let text = json(&note.text);
+            if !(exchange.contains(&text) && exchange.contains(&json(&key.2))) {
                 // The first one goes whole, however long.
                 if lines.len() >= MAX_SHOWN || (!lines.is_empty() && chars + text.len() > MAX_SHOWN_CHARS) {
                     left += 1;
                     continue;
                 }
                 chars += text.len();
-                lines.push(format!("- {} (id {}), {} {}: {text}", note.name, note.sketch, note.kind, key.1));
+                lines.push(format!("- {} (id {}), {} {}: {text}", note.name, note.sketch, note.kind, key.2));
             }
-            self.0.insert(key);
+            self.0.insert(key, note.text);
         }
         if lines.is_empty() {
             return None;

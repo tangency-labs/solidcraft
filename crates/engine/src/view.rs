@@ -1061,8 +1061,7 @@ fn sketch_lines_in(
         }
     }
     // 3D curves are in world coordinates already.
-    let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| wire_visible(sk, w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1074,6 +1073,12 @@ fn sketch_lines_in(
         out.push((w.pts.clone(), col, false));
     }
     out
+}
+
+/// Is 3D curve `w` of `sk` drawn? Not a pen's ink, and not a projection while it is hidden.
+pub fn wire_visible(sk: &Sketch, w: &solidcraft_sketch::Wire) -> bool {
+    let hidden_link = w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
+    w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link
 }
 
 /// Should sketch curve `i` be drawn and picked? The Sketch Palette's two geometry toggles each

@@ -161,3 +161,87 @@ fn the_toggle_marks_what_has_a_note() {
     h.app.start(sketch_note::HIGHLIGHTED);
     assert_eq!(key(&h), off);
 }
+
+/// The box on `l1`, with `text` typed after what it has and not kept yet.
+fn typing(h: &mut Harness, text: &str) {
+    step(h, json!({"click": {"sketch": LINE}}));
+    h.app.start(sketch_note::WRITE);
+    h.frames(3);
+    step(h, json!({"text": text}));
+    assert!(shown(h).is_some_and(|(_, typing)| typing));
+}
+
+#[test]
+fn a_cancelled_sketch_takes_the_note_being_typed_with_it() {
+    let (mut h, sketch) = drawn();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    typing(&mut h, "Never mind");
+    h.app.run("sketch.cancel", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!((on(&h, sketch, "l1"), shown(&h)), (None, None));
+}
+
+#[test]
+fn a_text_too_long_for_a_note_is_cut_where_it_is_typed_and_a_refused_one_says_so() {
+    let (mut h, sketch) = drawn();
+    typing(&mut h, &"x".repeat(MAX_NOTE_CHARS + 1));
+    step(&mut h, json!({"key": "Enter"}));
+    assert_eq!(on(&h, sketch, "l1").map(|text| text.len()), Some(MAX_NOTE_CHARS));
+    let gone = Open { owner: h.app.session.uid, sketch, entity: "l99".into(), text: "a".into(), typing: true, focus: false };
+    assert!(!keep(&mut h.app, &gone));
+}
+
+#[test]
+fn the_box_stays_in_sight_when_the_middle_of_its_line_does_not() {
+    let (mut h, _) = drawn();
+    h.app.run(sketch_note::WRITE, json!({"entity": "l1", "text": "Rail"})).unwrap();
+    step(&mut h, json!({"click": {"sketch": LINE}}));
+    let inside = |h: &Harness| {
+        let view = h.app.viewport.rect.unwrap();
+        solidcraft_ui_registry::rect_of("viewport:sketch_note").is_some_and(|r| view.contains(r.center()))
+    };
+    assert!(inside(&h));
+    // The view moved so that only the line's start is in it, then none of it.
+    let half = h.app.cam.half_height();
+    h.app.cam.target = Vec3::new(-half * 0.5, 0.0, 0.0);
+    h.app.cam.distance *= 0.5;
+    h.frames(3);
+    assert!(inside(&h), "at what is in sight of the line");
+    h.app.start(sketch_note::WRITE);
+    h.app.cam.target = Vec3::new(-half * 20.0, 0.0, 0.0);
+    h.frames(3);
+    assert!(inside(&h), "what is typed stays in sight");
+}
+
+/// Each view draws the sketch; the letters typed go into one field.
+#[test]
+fn a_note_is_typed_once_with_the_view_split() {
+    let (mut h, sketch) = drawn();
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.settle();
+    h.app.run("select.set", json!({"items": [{"type": "sketch_curve", "id": "l1"}]})).unwrap();
+    h.app.start(sketch_note::WRITE);
+    h.frames(3);
+    step(&mut h, json!({"text": "Rail"}));
+    step(&mut h, json!({"key": "Enter"}));
+    assert_eq!(on(&h, sketch, "l1").as_deref(), Some("Rail"));
+}
+
+#[test]
+fn a_noted_point_of_a_finished_sketch_is_marked() {
+    let (mut h, sketch) = drawn();
+    for at in [[5, 60], [25, 60]] {
+        h.app.run("sketch.point", json!({"point": at})).unwrap();
+    }
+    let point = h.app.session.doc.sketch(sketch).unwrap().points.last().unwrap().id.clone();
+    h.app.run(sketch_note::WRITE, json!({"entity": point, "text": "Hole"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(3);
+    let marked = |h: &Harness| crate::viewport::standalone_points_of(&h.app, true);
+    assert!(marked(&h).is_empty(), "the marks are off");
+    h.app.start(sketch_note::HIGHLIGHTED);
+    assert_eq!(marked(&h), [(sketch, Vec3::new(25.0, 60.0, 0.0))]);
+}

@@ -6448,7 +6448,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let halo = sc.color(c4(tk.sketch_halo));
         // What has a note, drawn as a highlighter does: under the curve, which keeps the colour
         // that tells its state.
-        marks.extend(ss.sketch.wires.iter().filter(|w| noted.is_some_and(|notes| notes.contains_key(&w.id))).map(|w| w.pts.clone()));
+        let wires = ss.sketch.wires.iter().filter(|w| solidcraft_engine::view::wire_visible(&ss.sketch, w));
+        marks.extend(wires.filter(|w| noted.is_some_and(|notes| notes.contains_key(&w.id))).map(|w| w.pts.clone()));
         let mark = sc.color(c4(tk.sketch_note));
         let mark_width = crate::prefs::sketch_highlight_width(&app.preferences, SKETCH_NOTE_WIDTH);
         for m in &frames {
@@ -18726,6 +18727,14 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 /// [`standalone_points`], each with the sketch it belongs to, so the view can fade the points of
 /// another component's sketch as it fades that sketch's curves ([`standalone_point_colour`]).
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
+    standalone_points_of(app, false)
+}
+
+/// [`standalone_sketch_points`], or of them only those `inspect.sketch_notes` marks.
+pub(crate) fn standalone_points_of(app: &SolveApp, only_noted: bool) -> Vec<(u64, Vec3)> {
+    if only_noted && !app.session.sketch_notes {
+        return Vec::new();
+    }
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
     let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS));
@@ -18739,6 +18748,11 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
         if sk.view.hide_points {
             continue;
         }
+        let noted = crate::sketch_notes::marked(app, sid).filter(|_| only_noted);
+        if only_noted && noted.is_none() {
+            continue;
+        }
+        let takes = |id: &str| noted.is_none_or(|notes| notes.contains_key(id));
         // On every copy of its part shown, too.
         let frames = sketch_frames(app, &st, sid, own.contains(&sid));
         if frames.is_empty() {
@@ -18750,7 +18764,8 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
         points.extend(
             sk.wires
                 .iter()
-                .filter(|wire| wire.ink_diameter.is_none() && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1)))
+                .filter(|wire| takes(&wire.id) && wire.ink_diameter.is_none())
+                .filter(|wire| app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1))
                 .flat_map(|wire| wire.fit.iter().copied()),
         );
         if !sk.view.hide_projected {
@@ -18758,7 +18773,8 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                 sk.wires
                     .iter()
                     .filter(|wire| {
-                        wire.ink_diameter.is_none()
+                        takes(&wire.id)
+                            && wire.ink_diameter.is_none()
                             && wire.fit.is_empty()
                             && wire.pts.len() == 1
                             && !wire.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
@@ -18766,7 +18782,9 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                     .filter_map(|wire| wire.pts.first().copied()),
             );
         }
-        points.extend(sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)));
+        points.extend(
+            sk.points.iter().zip(finished_points_drawn(sk)).filter(|(p, drawn)| *drawn && takes(&p.id)).map(|(p, _)| ss.plane.to_world(p.pos)),
+        );
         out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
     }
     out
@@ -18866,6 +18884,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
+    }
+    for sp in standalone_points_of(app, true).into_iter().filter_map(|(_, p)| proj.to_screen(p)) {
+        painter.circle_filled(sp, SKETCH_NOTE_WIDTH, t.sketch_note);
     }
     for (sketch, p) in standalone_sketch_points(app) {
         if let Some(sp) = proj.to_screen(p) {

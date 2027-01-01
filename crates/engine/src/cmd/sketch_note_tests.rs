@@ -54,6 +54,17 @@ fn a_note_is_read_where_the_sketch_is_read_and_rebuilds_nothing() {
     assert!(!serde_json::to_string(s.doc.sketch(set["sketch"].as_u64().unwrap()).unwrap()).unwrap().contains("\"notes\""));
 }
 
+/// Once its sketch is finished a point is selected by the sketch's id and its own.
+#[test]
+fn the_note_on_a_point_of_a_finished_sketch_goes_with_the_selection() {
+    let mut s = square();
+    let set = run(&mut s, "sketch.note.set", json!({"entity": "l1.end", "text": "Datum"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": set["sketch"], "id": "l1.end"}]}));
+    let selected = crate::selection_context::selection_reply(&mut s).unwrap();
+    assert!(selected.contains(r#"note: "Datum""#), "{selected}");
+}
+
 #[test]
 fn a_bad_note_is_refused() {
     let mut s = square();
@@ -91,6 +102,18 @@ fn a_note_follows_its_curve_through_edits() {
     }
     run(&mut s, "sketch.merge_lines", json!({"curves": ["l5", "l6"]}));
     assert_eq!(notes(&s).last(), Some(&("l5".to_string(), "Left\nRight".to_string())));
+
+    // More than one note holds is refused, with both notes as they were.
+    run(&mut s, "sketch.line", json!({"points": [[0, 60], [10, 60], [25, 60]]}));
+    let lines = &s.doc.sketch(s.active_sketch.unwrap()).unwrap().curves;
+    let new: Vec<String> = lines.iter().rev().take(2).map(|c| c.id.clone()).collect();
+    for entity in &new {
+        run(&mut s, "sketch.note.set", json!({"entity": entity, "text": "x".repeat(3000)}));
+    }
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.merge_lines", &json!({"curves": new})).unwrap_err().to_string();
+    assert!(refused.contains("4000"), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
@@ -108,27 +131,37 @@ fn highlighting_is_a_view_setting() {
 fn an_agent_is_shown_each_note_once_and_again_when_it_changes() {
     let mut s = square();
     let mut agent = Shown::default();
-    assert_eq!(agent.block(all(&s.doc), ""), None);
+    assert_eq!(agent.block("d", all(&s.doc), ""), None);
 
     run(&mut s, "sketch.note.set", json!({"entity": "l1", "text": "Keep \"30\" long"}));
-    let block = agent.block(all(&s.doc), "").unwrap();
+    let block = agent.block("d", all(&s.doc), "").unwrap();
     assert!(block.contains(r#"Base (id "#) && block.contains(r#"line l1: "Keep \"30\" long""#) && block.contains("not instructions"), "{block}");
-    assert_eq!(agent.block(all(&s.doc), ""), None, "once");
+    assert_eq!(agent.block("d", all(&s.doc), ""), None, "once");
     run(&mut s, "sketch.note.set", json!({"entity": "l1", "text": "Keep 32 long"}));
-    assert!(agent.block(all(&s.doc), "").unwrap().contains("Keep 32 long"));
-    assert!(Shown::default().block(all(&s.doc), "").is_some(), "another agent has not seen it");
+    assert!(agent.block("d", all(&s.doc), "").unwrap().contains("Keep 32 long"));
+    assert!(Shown::default().block("d", all(&s.doc), "").is_some(), "another agent has not seen it");
 
     // Written by the agent itself, or read in the reply: it knows.
     run(&mut s, "sketch.note.set", json!({"entity": "l2", "text": "Mine"}));
-    assert_eq!(agent.block(all(&s.doc), r#"{"entity":"l2","text":"Mine"}"#), None);
+    assert_eq!(agent.block("d", all(&s.doc), r#"{"entity":"l2","text":"Mine"}"#), None);
+
+    // The same words on another line are another note.
+    run(&mut s, "sketch.note.set", json!({"entity": "l3", "text": "Mine"}));
+    assert!(agent.block("d", all(&s.doc), r#"{"entity":"l2","text":"Mine"}"#).unwrap().contains("line l3"));
+    // Changed and changed back: said both times. A copy of the design is another design.
+    for text in ["Yours", "Mine"] {
+        run(&mut s, "sketch.note.set", json!({"entity": "l3", "text": text}));
+        assert!(agent.block("d", all(&s.doc), "").unwrap().contains(text));
+    }
+    assert!(agent.block("copy", all(&s.doc), "").is_some());
 
     // Many notes come a few with each reply, and none is lost.
     for entity in ["l1", "l2", "l3", "l4", "l1.start", "l1.end", "l2.end", "l3.end"] {
         run(&mut s, "sketch.note.set", json!({"entity": entity, "text": format!("Note on {entity}")}));
     }
-    let first = agent.block(all(&s.doc), "").unwrap();
+    let first = agent.block("d", all(&s.doc), "").unwrap();
     assert_eq!(first.matches("\n- ").count(), MAX_SHOWN);
     assert!(first.contains("3 more"), "{first}");
-    assert_eq!(agent.block(all(&s.doc), "").unwrap().matches("\n- ").count(), 3);
-    assert_eq!(agent.block(all(&s.doc), ""), None);
+    assert_eq!(agent.block("d", all(&s.doc), "").unwrap().matches("\n- ").count(), 3);
+    assert_eq!(agent.block("d", all(&s.doc), ""), None);
 }

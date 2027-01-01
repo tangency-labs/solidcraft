@@ -691,8 +691,9 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
             };
             let label: String = label.chars().take(60).collect();
             // What a person wrote on a sketch curve or point goes with it.
-            let sketch = value["sketch"].as_u64().or(session.active_sketch).and_then(|id| session.doc.sketch(id).ok());
-            let note = sketch.zip(value["id"].as_str()).and_then(|(sketch, id)| sketch.notes.get(id));
+            let own = value["sketch"].as_u64().or(session.active_sketch);
+            let at = value["id"].as_str().and_then(|id| Sel::point_sketch(id).or_else(|| own.map(|sketch| (sketch, id))));
+            let note = at.and_then(|(sketch, id)| session.doc.sketch(sketch).ok()?.notes.get(id));
             let detail = note.map_or_else(String::new, |note| format!("note: {}", json!(note.chars().take(300).collect::<String>())));
             Entry::new(Kind::Other, capitalised(&label), detail)
         }
@@ -764,6 +765,7 @@ pub fn document_reply(session: &mut Session) -> Value {
     let notes = crate::cmd::sketch_note::all(&session.doc);
     if !notes.is_empty() {
         reply["sketch_notes"] = json!(notes);
+        reply["sketch_notes_design"] = json!(session.document_id);
     }
     reply
 }

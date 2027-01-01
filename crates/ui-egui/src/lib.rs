@@ -5607,6 +5607,9 @@ impl SolveApp {
 
     /// Successful UI and programmatic exits share the same window cleanup.
     fn sketch_closed(&mut self, open: Option<u64>, finished: bool) {
+        if !finished {
+            sketch_notes::cancelled(self, open);
+        }
         // Capture the actual editing tile before the existing exit preference restores
         // its earlier camera. A cancelled new sketch has no surviving feature to remember.
         if let Some(sketch) = open.filter(|sketch| self.session.doc.feature(*sketch).is_some())

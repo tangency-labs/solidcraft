@@ -8433,6 +8433,7 @@ fn every_reply_carries_the_selection_and_none_when_nothing_is_selected() {
 /// when it changes, and never the agent's own.
 #[test]
 fn a_reply_carries_each_sketch_note_the_agent_has_not_seen() {
+    use solidcraft_mcp_server::Tools;
     let mut s = server();
     let sketch = json!({"commands": [
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
@@ -8441,6 +8442,7 @@ fn a_reply_carries_each_sketch_note_the_agent_has_not_seen() {
     tool(&mut s, "batch", sketch);
     let blocks = |s: &mut Server, name: &str, args: Value| -> Vec<String> {
         let r = raw_tool(s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{r}");
         r["result"]["content"].as_array().unwrap().iter().skip(1).map(|c| c["text"].as_str().unwrap().to_owned()).collect()
     };
     let list = |s: &mut Server| blocks(s, "list_commands", json!({}));
@@ -8458,6 +8460,17 @@ fn a_reply_carries_each_sketch_note_the_agent_has_not_seen() {
     s.backend().call("engine.execute", set("Sits on the frame")).unwrap();
     assert!(blocks(&mut s, "execute", json!({"command": "sketch.inspect"})).is_empty());
     assert!(list(&mut s).is_empty());
+
+    // Each client of a shared server is shown it, once; one that left and is back is new.
+    for client in ["a", "b"] {
+        s.clients().set_session(client);
+        assert_eq!(list(&mut s).len(), 1, "{client}");
+        assert!(list(&mut s).is_empty(), "{client}");
+    }
+    s.clients().keep_sessions(&|client| client == "b");
+    assert!(list(&mut s).is_empty());
+    s.clients().set_session("a");
+    assert_eq!(list(&mut s).len(), 1);
 }
 
 /// `solidcraft://selection` reads `document.selection`, and bridged tool replies automatically

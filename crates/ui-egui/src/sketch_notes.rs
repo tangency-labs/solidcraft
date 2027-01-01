@@ -5,11 +5,12 @@
 
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::cmd::sketch_note;
-use solidcraft_engine::doc::notes::NoteColor;
+use solidcraft_engine::doc::notes::{MAX_NOTE_CHARS, NoteColor};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::point_along;
 use solidcraft_theme::Tokens;
@@ -87,25 +88,36 @@ pub(crate) fn start(app: &mut SolveApp) {
     app.viewport.sketch_note = Some(Open { owner: app.session.uid, sketch, entity, text, typing: true, focus: true });
 }
 
-/// Keep what was typed: a new or changed text is the note, an emptied one deletes it.
-fn keep(app: &mut SolveApp, open: &Open) {
+/// The sketch was cancelled: what was being typed on it goes with its other changes.
+pub(crate) fn cancelled(app: &mut SolveApp, sketch: Option<u64>) {
+    let owner = app.session.uid;
+    app.viewport.sketch_note.take_if(|open| open.owner == owner && Some(open.sketch) == sketch);
+}
+
+/// Keep what was typed: a new or changed text is the note, an emptied one deletes it. False when
+/// it was refused.
+fn keep(app: &mut SolveApp, open: &Open) -> bool {
     if !open.typing || open.owner != app.session.uid {
-        return;
+        return true;
     }
     let before = note(app, open.sketch, &open.entity);
     let text = open.text.trim();
     let mut params = json!({"sketch": open.sketch, "entity": open.entity});
     let done = match before {
-        None if text.is_empty() => return,
+        None if text.is_empty() => return true,
         Some(_) if text.is_empty() => app.run("sketch.note.delete", params),
-        before if before == Some(text) => return,
+        before if before == Some(text) => return true,
         _ => {
             params["text"] = json!(text);
             app.run(sketch_note::WRITE, params)
         }
     };
-    if let Err(why) = done {
-        app.set_status(why, true);
+    match done {
+        Ok(_) => true,
+        Err(why) => {
+            app.set_status(why, true);
+            false
+        }
     }
 }
 
@@ -136,24 +148,43 @@ fn box_pos(app: &SolveApp, at: Pos2, size: egui::Vec2) -> Pos2 {
     if !clear(pos) && clear(below) { below } else { pos }
 }
 
-/// Where the box points: the middle of the curve, or the point.
+/// How many steps along a curve are tried for a place in sight.
+const STEPS: u32 = 64;
+
+/// Where the box points: the middle of the curve, or the point. With that out of sight, the first
+/// place along the curve that is in sight, and while a note is typed the edge of the view nearest
+/// to the middle, so that the box never leaves with the text.
 fn anchor(app: &SolveApp, open: &Open, proj: &Proj) -> Option<Pos2> {
     let state = crate::open_meshing::shown_world(app);
     let solved = state.sketch(open.sketch)?;
     let sk = &solved.sketch;
     if let Some(wire) = sk.wires.iter().find(|w| w.id == open.entity) {
-        return proj.to_screen(*wire.pts.get(wire.pts.len() / 2)?);
+        return place(open, proj, *wire.pts.get(wire.pts.len() / 2)?, wire.pts.iter().copied());
     }
-    let at = match sk.curve_index(&open.entity) {
-        Some(curve) => point_along(sk, curve, 0.5)?,
-        None => sk.resolve_point(&open.entity).and_then(|i| sk.point(i))?,
+    let world = |at| solved.plane.to_world(at);
+    let Some(curve) = sk.curve_index(&open.entity) else {
+        let at = sk.resolve_point(&open.entity).and_then(|i| sk.point(i))?;
+        return place(open, proj, world(at), std::iter::empty());
     };
-    proj.to_screen(solved.plane.to_world(at))
+    let along = (0..=STEPS).filter_map(|k| point_along(sk, curve, f64::from(k) / f64::from(STEPS)));
+    place(open, proj, world(point_along(sk, curve, 0.5)?), along.map(world))
+}
+
+/// [`anchor`]'s choice between `middle` and the places `along` the curve.
+fn place(open: &Open, proj: &Proj, middle: Vec3, along: impl Iterator<Item = Vec3>) -> Option<Pos2> {
+    let middle = proj.to_screen(middle);
+    let seen = |at: &Pos2| proj.rect.contains(*at);
+    let edge = || middle.map_or(proj.rect.center(), |at| proj.rect.clamp(at));
+    middle.filter(seen).or_else(|| along.filter_map(|at| proj.to_screen(at)).find(seen)).or_else(|| open.typing.then(edge))
 }
 
 /// Each frame: the box follows the selection. Enter, a click elsewhere or another selection keeps
-/// what was typed, Shift+Enter starts a new line and Esc leaves the note as it was.
+/// what was typed, Shift+Enter starts a new line and Esc leaves the note as it was. With several
+/// views it is in the focused one, once: a second field would take each letter typed again.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    if app.viewport.card {
+        return;
+    }
     let picked = selected(app).filter(|_| app.tool.is_none() && app.dialog.is_none());
     let same = |open: &Open| picked.as_ref().is_some_and(|(sketch, entity)| open.sketch == *sketch && open.entity == *entity);
     if let Some(left) = app.viewport.sketch_note.take_if(|open| open.owner != app.session.uid || !same(open)) {
@@ -170,7 +201,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         app.viewport.sketch_note = Some(open);
         return;
     }
-    let Some(at) = anchor(app, &open, proj).filter(|at| proj.rect.contains(*at)) else {
+    let Some(at) = anchor(app, &open, proj) else {
         app.viewport.sketch_note = Some(open);
         return;
     };
@@ -193,6 +224,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
             if std::mem::take(&mut open.focus) {
                 response.request_focus();
             }
+            // No more than a note holds: a longer one would be refused when it is kept.
+            if let Some((end, _)) = open.text.char_indices().nth(MAX_NOTE_CHARS) {
+                open.text.truncate(end);
+            }
             // The field's own focus: `Response::has_focus` is also false while the window has none,
             // and what is typed then (by an agent, say) would be lost.
             open.typing |= ui.memory(|m| m.has_focus(field));
@@ -209,7 +244,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         app.viewport.sketch_note = kept.map(|text| Open { text, ..open });
     } else if enter || left {
         ctx.memory_mut(|m| m.surrender_focus(field));
-        keep(app, &open);
+        if !keep(app, &open) {
+            // Refused: the text stays to be changed.
+            open.focus = enter;
+            app.viewport.sketch_note = Some(open);
+        }
     } else {
         app.viewport.sketch_note = Some(open);
     }
