@@ -856,7 +856,7 @@ impl<'a> Panel<'a> {
         self.height_bottom.filter(|b| b - self.bounded_anchor(ctx).y >= self.chrome(ctx)).map_or(bottom, |b| b.min(bottom))
     }
 
-    /// A newly opened manager starts at its first section. Later frames retain user scrolling.
+    /// A newly opened window starts at its first row. Later frames retain user scrolling.
     pub fn reset_scroll(mut self, reset: bool) -> Self {
         self.reset_scroll = reset;
         self

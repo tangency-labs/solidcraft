@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
+use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::joints::cam::CamProfile;
-use solidcraft_doc::joints::{Assembly, Coupling, JointOrigin, Size};
+use solidcraft_doc::joints::{Assembly, AxisRef, AxisTarget, Coupling, JointOrigin, Size};
 use solidcraft_doc::persistent_name::{Base, FaceName, FeatureId, Place};
 
 use crate::{EngineError, Result};
@@ -248,7 +249,14 @@ fn origin(
     bodies: &BTreeMap<String, String>,
     doc: &Document,
 ) -> Option<JointOrigin> {
-    fn datum_side(snap: &mut solidcraft_doc::joints::Snap, occurrences: &BTreeMap<u64, u64>, doc: &Document) -> Option<()> {
+    /// Puts the plane or axis a snap is on, on the copy's own.
+    fn plane_or_axis(
+        snap: &mut solidcraft_doc::joints::Snap,
+        occurrences: &BTreeMap<u64, u64>,
+        features: &BTreeMap<u64, u64>,
+        bodies: &BTreeMap<String, String>,
+        doc: &Document,
+    ) -> Option<()> {
         let remap = |d: &mut solidcraft_doc::construct::DatumRef| -> Option<()> {
             // A datum side names an exact placement by its complete occurrence path. A path that
             // ends inside the copied tree is rewritten to the copy's own walk (the source's
@@ -258,18 +266,23 @@ fn origin(
             Some(())
         };
         match snap {
-            solidcraft_doc::joints::Snap::Plane { plane, .. } => {
-                if let solidcraft_doc::PlaneRef::Datum { datum } = plane.as_mut() {
-                    remap(datum)?;
+            solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_mut() {
+                solidcraft_doc::PlaneRef::Datum { datum } => remap(datum)?,
+                // `None`: a plane built on a placement's datum is refused, not left on the original's.
+                plane => solidcraft_doc::remap_plane_clone(plane, features, bodies, &BTreeMap::new(), None).ok()?,
+            },
+            solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_mut() {
+                AxisRef::Target(AxisTarget::Datum { datum } | AxisTarget::Geo { geo: GeoRef::Datum { datum } }) => remap(datum)?,
+                AxisRef::Target(AxisTarget::Construction { feature } | AxisTarget::Geo { geo: GeoRef::Axis { feature } }) => {
+                    feature.0 = *features.get(&feature.0)?;
                 }
-            }
-            solidcraft_doc::joints::Snap::Axis { axis, .. } => {
-                if let solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Datum { datum }) = axis.as_mut() {
-                    remap(datum)?;
-                }
-            }
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::SketchCurve { sketch, .. } }) => *sketch = *features.get(sketch)?,
+                // An axis on a face of a copied body: the same face of the copy's body.
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { body: Some(body), .. } }) => *body = bodies.get::<str>(body.as_ref())?.into(),
+                _ => {}
+            },
             solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
-                datum_side(inner, occurrences, doc)?;
+                plane_or_axis(inner, occurrences, features, bodies, doc)?;
             }
             _ => {}
         }
@@ -278,7 +291,7 @@ fn origin(
     let mut out = origin.clone();
     out.occurrence = *occurrences.get(&origin.occurrence)?;
     out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
-    datum_side(&mut out.snap, occurrences, doc)?;
+    plane_or_axis(&mut out.snap, occurrences, features, bodies, doc)?;
     if let Some(feature) = out.snap.secondary_axis_feature_mut() {
         *feature = *features.get(feature)?;
     }

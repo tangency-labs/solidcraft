@@ -483,6 +483,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
         "form.prototype.topology"
             | "form.prototype.unweld"
             | "form.prototype.weld"
+            | "form.prototype.merge_edge"
             | "form.prototype.insert_edge"
             | "form.prototype.insert_loop"
             | "form.prototype.insert_points"
@@ -675,7 +676,7 @@ fn start_repair_entry(app: &mut SolveApp, ctx: &egui::Context, feature: u64) {
         let copy = app.session.scratch();
         let wake = ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-support-repair".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-support-repair").spawn(move || {
             let result = copy.compute_commands(&[("form.repair".into(), json!({"feature":feature}))], None).map_err(|e| e.to_string());
             let _ = tx.send(result);
             wake.request_repaint();
