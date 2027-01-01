@@ -108,6 +108,17 @@ fn face_off_the_profile_plane_turns_the_extent_to_that_face() {
 }
 
 #[test]
+fn the_length_to_the_object_is_in_the_designs_unit() {
+    let mut h = scene();
+    // The scene's numbers are millimetres, so the unit changes once it is built.
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.frames(2);
+    assert!(click(&mut h, |h| face_hit(h, Vec3::new(40.0, 10.0, 20.0))));
+    assert!(to_object(dialog(&h)).is_some());
+    assert_eq!(distance(dialog(&h)), "0.787401574803 in");
+}
+
+#[test]
 fn coplanar_face_stays_a_profile() {
     let mut h = scene();
     assert!(click(&mut h, |h| face_hit(h, Vec3::new(40.0, 10.0, 0.0))));
@@ -266,7 +277,7 @@ fn second_side_to_object_accepts_a_parallel_plane() {
 #[test]
 fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
     let mut h = scene();
-    h.step(&json!({"widget": "Thin Extrude"})).unwrap();
+    h.step(&json!({"widget": "Thin extrude"})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     assert_eq!(dialog(&h).active_input().unwrap().label, "To Object");
@@ -282,7 +293,7 @@ fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
 #[test]
 fn thin_extrude_picked_by_curves_takes_a_parallel_plane_as_its_to_object() {
     let mut h = scene();
-    h.step(&json!({"widget": "Thin Extrude"})).unwrap();
+    h.step(&json!({"widget": "Thin extrude"})).unwrap();
     h.frames(2);
     let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
     // The picked profile's curves (a profile alone now walls its outline as `profiles`, #29484).

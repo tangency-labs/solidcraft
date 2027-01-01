@@ -656,7 +656,7 @@ fn on_the_hole(s: &Session, w: f64) {
 
 fn origin(s: &Session, joint: &str, a: bool) -> Snap {
     let j = s.doc.assembly.joints.iter().find(|j| j.name == joint).map(|j| if a { &j.a } else { &j.b });
-    j.map(|o| o.snap.clone()).unwrap_or(Snap::Point { point: Vec3::ZERO, z: None, x: None })
+    j.map(|o| o.snap.clone()).unwrap_or(Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None })
 }
 
 #[test]
@@ -828,11 +828,12 @@ fn an_origin_without_an_end_or_turn_opens_as_before() {
         point: Vec3::ZERO,
         z: None,
         x: None,
+        slot_faces: None,
     });
-    assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, x: None });
+    assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, past_chamfer: false, x: None });
     let back: Value = serde_json::to_value(&snap).unwrap_or_default();
     assert_eq!(back, json!({"type": "circle_center", "pick": [1.0, 2.0, 3.0], "face": "F1:side"}));
-    let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }) };
+    let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }), mesh_centre: false };
     let v = serde_json::to_value(&turned).unwrap_or_default();
     assert_eq!(v["x"], json!({"face": "F2:+x"}));
     assert_eq!(serde_json::from_value::<Snap>(v).ok(), Some(turned));
@@ -955,6 +956,73 @@ fn a_joint_saved_by_0_30_1_under_a_countersink_stays_there_in_a_thicker_plate() 
     seats(&mut s, 25.43);
 }
 
+/// `joint-half-disc-centre-0.69.0.sc`, saved by the 0.69.0 release (`solidcraft-cli run --save`): a
+/// half disc of radius 500, `H` = 5 mm thick, and a pin (its bottom's middle at (1501, 1501, 20) of its
+/// component) joined by `Mount` to the centre of the disc's flat top. 0.69.0 took that centre from the
+/// mesh and measured the pin at (0.034279667, 211.771690495); the exact centre is 4 r / (3 pi) =
+/// 212.206590789 from the straight edge. The pin stays where 0.69.0 saved it when the design opens,
+/// is rebuilt, saved and opened again and gets another thickness (0.69.0 measures it there too, at
+/// 3 mm, where today's display mesh has more points on the rim) or offset. With the face picked again
+/// it goes to the exact centre, as a new joint does (#39653).
+#[test]
+fn a_part_at_a_curved_faces_centre_stays_where_0_69_0_saved_it_until_picked_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-half-disc-centre-0.69.0.sc");
+    let seated = |s: &Session, want: Vec3, when: &str| {
+        let at = place(s, "Pin", Vec3::new(1501.0, 1501.0, 20.0));
+        assert!(near(at, want), "{when}: {at:?}, not {want:?}");
+    };
+    let saved = |z: f64| Vec3::new(0.034_279_667, 211.771_690_495, z);
+    let exact = |z: f64| Vec3::new(0.0, 2000.0 / (3.0 * std::f64::consts::PI), z);
+    // As a window opens it, the saved model first, and as a script does.
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| {}));
+        }
+        run(&mut s, "doc.open", json!({"path": path}));
+        seated(&s, saved(5.0), "opened");
+        s.settle_recheck(true);
+        seated(&s, saved(5.0), "rebuilt");
+        run(&mut s, "joint.solve", json!({}));
+        seated(&s, saved(5.0), "solved");
+
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        s.refresh();
+        seated(&s, saved(5.0), "saved and opened again");
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "3 mm"}));
+        seated(&s, saved(3.0), "3 mm thick");
+        run(&mut s, "joint.edit", json!({"joint": "Mount", "offset": 2}));
+        seated(&s, saved(5.0), "2 mm off the face");
+
+        let half = occ(&s, "Half");
+        run(&mut s, "joint.edit", json!({"joint": "Mount", "offset": 0, "a": {"occurrence": half, "face": [0, 250, 3]}}));
+        seated(&s, exact(3.0), "picked again");
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "5 mm"}));
+        seated(&s, exact(5.0), "picked again, 5 mm thick");
+    }
+}
+
+/// The same file as `solidcraft-cli run --in` opens it ([`Session::opened_container_at`]): this shows
+/// every part at its saved place and solves the joints at the first change after that. There 0.72.0
+/// moved the pin to the exact centre, (0, 212.206591); at 4 mm thick 0.69.0 has it where it was, at
+/// (0.034280, 211.771690) (#39653). (The plate's cut is 6 mm deep: a thicker one is a full disc on top.)
+#[test]
+fn a_part_at_a_curved_faces_centre_stays_there_at_the_first_change_after_run_in() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-half-disc-centre-0.69.0.sc");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut s, warnings) = Session::opened_container_at(&bytes, path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let seated = |s: &Session, z: f64, when: &str| {
+        let at = place(s, "Pin", Vec3::new(1501.0, 1501.0, 20.0));
+        assert!(near(at, Vec3::new(0.034_279_667, 211.771_690_495, z)), "{when}: {at:?}");
+    };
+    seated(&s, 5.0, "opened");
+    for (thickness, z) in [("4 mm", 4.0), ("3 mm", 3.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": thickness}));
+        seated(&s, z, thickness);
+    }
+}
+
 #[test]
 fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
     // A plate made at the origin, then placed by an offset (turned a quarter about x, moved):
@@ -978,13 +1046,13 @@ fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
         (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
     };
     // The top face's centre: by its name, and by the point alone.
-    let named = resolve(Snap::FaceCenter { pick: top_pick, face: top, x: None });
-    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, face: None, x: None });
+    let named = resolve(Snap::FaceCenter { pick: top_pick, face: top, x: None, mesh_centre: false });
+    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, face: None, x: None, mesh_centre: false });
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.1, up) && (named.0 - at(Vec3::new(0.0, 0.0, 5.0))).dot(up).abs() < 1e-6, "{named:?}");
     // The hole's top end (the pick nearer it): by the wall's name, and by the point alone.
-    let named = resolve(Snap::CircleCenter { pick: wall_pick, face: wall, end: None, x: None });
-    let unnamed = resolve(Snap::CircleCenter { pick: wall_pick, face: None, end: None, x: None });
+    let named = resolve(Snap::CircleCenter { pick: wall_pick, face: wall, end: None, past_chamfer: false, x: None });
+    let unnamed = resolve(Snap::CircleCenter { pick: wall_pick, face: None, end: None, past_chamfer: false, x: None });
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.0, at(Vec3::new(20.0, 20.0, 5.0))) && near(named.1, up), "{named:?}");
 }
@@ -1031,7 +1099,7 @@ fn a_face_centre_stays_put_when_a_hole_in_its_face_moves_or_goes() {
     let top = face_name(&mut s, "Plate", pick);
     run(&mut s, "joint.origin", json!({"name": "Top", "face": top}));
     let by_point = |s: &Session| {
-        let o = solidcraft_doc::joints::JointOrigin::new(occ(s, "Plate"), Snap::FaceCenter { pick, face: None, x: None });
+        let o = solidcraft_doc::joints::JointOrigin::new(occ(s, "Plate"), Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false });
         let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok()?;
         Some((Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2])))
     };
@@ -1244,6 +1312,26 @@ fn planar_face_with_hole_locates_outline_centre_from_brep_loops() {
     let point = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
     // The plate outline is [-50, 50] in X and Y, centered at (0, 0), so outline centre is at (0, 0, 10).
     assert!((point.x).abs() < 1e-4 && (point.y).abs() < 1e-4 && (point.z - 10.0).abs() < 1e-4, "expected (0, 0, 10), got {point:?}");
+}
+
+/// A joint origin at the centre of a flat face with a curved edge lands on the face's exact
+/// centroid: the half disc on top of a half cylinder of radius 10 has its centroid 40/(3π) from
+/// the diameter. Centres taken from the display mesh missed it by about 0.0087 mm here, and by a
+/// share of the part's size in general (#39653).
+#[test]
+fn face_centre_joint_origin_is_the_exact_centroid_of_a_curved_face() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Half"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "body_name": "Body"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 7, "corner": [-20, -20, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.origin", json!({"name": "Centre", "occurrence": "Half:1", "face": [0, 5, 5]}));
+    assert!(r["error"].is_null(), "{r}");
+    let jo = s.doc.assembly.origins.iter().find(|o| o.name == "Centre").unwrap();
+    let frame = s.doc.origin_world(&s.model.state(), &jo.origin).unwrap();
+    let p = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
+    let y = 40.0 / (3.0 * std::f64::consts::PI);
+    assert!(p.x.abs() < 1e-9 && (p.y - y).abs() < 1e-9 && (p.z - 5.0).abs() < 1e-9, "expected (0, {y}, 5), got {p:?}");
 }
 
 /// Plate spanning x in [PX, PX + 5], y in [0, 100], z in [0, 100] with an X-axis Ø6 through-hole
@@ -1544,7 +1632,10 @@ fn joint_create_and_edit_face_on_cylinder_hole_resolves_axis_on_identity_and_rot
     assert!(near(vec(&info["joints"][0]["a"]["frame"]["z"]), Vec3::Z), "{info}");
 
     // 5. Legacy saved `Snap::FaceCenter` naming a cylinder resolves to the cylinder axis, not the distant plane.
-    let legacy = solidcraft_doc::joints::JointOrigin::new(plate1, Snap::FaceCenter { pick: local_pick, face: Some(hole_wall.clone()), x: None });
+    let legacy = solidcraft_doc::joints::JointOrigin::new(
+        plate1,
+        Snap::FaceCenter { pick: local_pick, face: Some(hole_wall.clone()), x: None, mesh_centre: false },
+    );
     let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &legacy).unwrap();
     let legacy_origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
     let legacy_z = Vec3::new(m[2][0], m[2][1], m[2][2]);
@@ -1567,6 +1658,51 @@ fn joint_create_and_edit_face_on_cylinder_hole_resolves_axis_on_identity_and_rot
         .expect_err("sphere face must not silently snap to box plane")
         .to_string();
     assert!(err.contains("not planar or round"), "{err}");
+}
+
+/// A slot cut along a round boss, through the spot a joint was picked at, leaves two pieces of
+/// one cylinder: the joint stays on its axis and at its end. A groove round the boss leaves pieces at
+/// two heights, and the joint says its face is gone instead of taking one of them (#40905).
+#[test]
+fn a_joint_on_a_round_wall_stays_when_a_slot_takes_the_spot_picked() {
+    let jointed = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 20, "base": [30, 20, 10], "operation": "join"}));
+        run(&mut s, "component.create", json!({"name": "Ring", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [200, 0, 0], "operation": "new", "body_name": "RingBody"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "cylindrical", "name": "J", "a": {"occurrence": "Base:1", "face": [38, 20, 20]}, "b": {"occurrence": "Ring:1", "face": [208, 0, 15]}}),
+        );
+        run(&mut s, "component.activate", json!({"component": "Base"}));
+        s
+    };
+    let mut s = jointed();
+    let before = run(&mut s, "joint.list", json!({}));
+    assert_eq!(before["errors"], json!([]), "before the slot: {before}");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 4, "height": 30, "corner": [30, 18, 10], "operation": "cut"}));
+    let after = run(&mut s, "joint.list", json!({}));
+    assert_eq!(after["errors"], json!([]), "after the slot: {after}");
+    for part in ["origin", "z"] {
+        let v = |list: &Value| {
+            let at = |i: usize| list["joints"][0]["frame_a"][part][i].as_f64().unwrap();
+            Vec3::new(at(0), at(1), at(2))
+        };
+        assert!(near(v(&before), v(&after)), "the joint's {part} moved: {before} -> {after}");
+    }
+
+    let mut s = jointed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 18, "name": "Groove"}));
+    for radius in [7, 12] {
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": radius}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Groove", "distance": 4, "operation": "cut"}));
+    let grooved = run(&mut s, "joint.list", json!({}));
+    assert_eq!(grooved["errors"].as_array().map(Vec::len), Some(1), "after the groove: {grooved}");
 }
 
 /// A 20 mm slot between two walls (inner faces x = 10 and x = 30) in a grounded Slot component.
@@ -2113,6 +2249,84 @@ fn a_delete_that_breaks_no_mate_names_none() {
     assert!(r.get("would_fail_joints").is_none(), "{r}");
 }
 
+/// The Pin of #43993, joined to the last of four holes a pattern makes in a grounded Plate; and the
+/// pattern's id and the joint's.
+fn pin_in_the_last_hole() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "diameter": 8, "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "name": "Row"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 30, "base": [200, 0, 0], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (plate, pin) = (occ(&s, "Plate"), occ(&s, "Pin"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let (a, b) = (json!({"occurrence": plate, "circle": [84, 20, 10]}), json!({"occurrence": pin, "circle": [204, 0, 0]}));
+    let r = run(&mut s, "joint.create", json!({"type": "revolute", "name": "PinInHole", "a": a, "b": b}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    let (row, joint) = (s.doc.find_feature("Row").unwrap().id, s.doc.assembly.joints[0].id);
+    (s, row, joint)
+}
+
+/// #43993: an edit, a redefine and a suppress that take away the hole a joint holds name the joint, with
+/// what `joint.solve` says of it, as a delete does. A joint that failed already is not named again, also in
+/// the design opened anew, and one that solves again is no news.
+#[test]
+fn a_change_that_takes_away_what_a_joint_holds_names_the_joint() {
+    let (mut s, row, joint) = pin_in_the_last_hole();
+    let three = json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": row, "set": {"pattern.count1": "3"}})),
+        ("timeline.redefine", json!({"feature": row, "command": "solid.pattern.rectangular", "params": three})),
+        ("timeline.suppress", json!({"feature": row, "suppressed": true})),
+        ("timeline.delete", json!({"feature": row})),
+    ] {
+        let r = run(&mut s, command, params);
+        let solved = run(&mut s, "joint.solve", json!({"quiet": true}));
+        assert_eq!(solved["errors"].as_array().map(Vec::len), Some(1), "{command}: {solved}");
+        assert_eq!(r["failing_joints"], solved["errors"], "{command}: {r}");
+        assert_eq!((&r["failing_joints"][0]["joint"], &r["failing_joints"][0]["name"]), (&json!(joint), &json!("PinInHole")), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.joint_issues().is_empty(), "{command} undone: {:?}", s.joint_issues());
+    }
+
+    let mut sound = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let r = run(&mut sound, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    assert_eq!(r["failing_joints"][0]["name"], "PinInHole", "the first change after the design is opened: {r}");
+
+    run(&mut s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "3"}}));
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut opened] {
+        let again = run(s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "2"}}));
+        assert!(again.get("failing_joints").is_none(), "it failed before: {again}");
+    }
+    let back = run(&mut s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "4"}}));
+    assert!(back.get("failing_joints").is_none() && s.joint_issues().is_empty(), "{back}");
+    run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    let back = run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": false}));
+    assert!(back.get("failing_joints").is_none() && s.joint_issues().is_empty(), "{back}");
+}
+
+/// A change that leaves the joints working, and one in a design without any, name none (#43993).
+#[test]
+fn a_change_that_breaks_no_joint_names_none() {
+    let (mut s, row, _) = pin_in_the_last_hole();
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": row, "set": {"pattern.count1": "5"}})),
+        ("timeline.edit", json!({"feature": "Hole", "set": {"diameter": "7"}})),
+        ("timeline.reorder", json!({"feature": row, "position": 2})),
+    ] {
+        let r = run(&mut s, command, params);
+        assert!(r.get("failing_joints").is_none(), "{command}: {r}");
+    }
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
+    let r = run(&mut plain, "timeline.edit", json!({"feature": "Box", "set": {"length": "20"}}));
+    assert!(r.get("failing_joints").is_none(), "{r}");
+}
+
 /// Where the joint's part stands, as its body's size.
 fn size_of(s: &mut Session, component: &str) -> Vec3 {
     let at = occ(s, component);
@@ -2307,7 +2521,7 @@ fn torus_joint_origin_tilted_partial_offset_and_redefine() {
     }
 
     // Legacy `Snap::FaceCenter` naming a torus face also resolves to its centre and axis.
-    let legacy = solidcraft_doc::joints::JointOrigin::new(0, Snap::FaceCenter { pick, face: Some(face_name), x: None });
+    let legacy = solidcraft_doc::joints::JointOrigin::new(0, Snap::FaceCenter { pick, face: Some(face_name), x: None, mesh_centre: false });
     let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &legacy).unwrap();
     assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(25.0, -10.0, 5.0)));
     assert!(near(Vec3::new(m[2][0], m[2][1], m[2][2]), Vec3::Z));

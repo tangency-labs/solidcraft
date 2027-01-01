@@ -1610,6 +1610,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4d. the next point for the current step size
         if !trace_step(v, k, tsp, step_size, next, &mut st)? {
             // an error return indicates that it can never succeed
+            note_broken_off(v.intersector_mut(), tsp)?;
             break;
         }
 
@@ -1662,6 +1663,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 after_corner = true;
                 continue;
             }
+            note_broken_off(v.intersector_mut(), tsp)?;
             break;
         }
 
@@ -1774,6 +1776,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4g. a step size this small: stop near the problem
         if step_size < EFF_ZERO * 100.0 {
+            note_broken_off(v.intersector_mut(), tsp)?;
             // (bDone = TRUE: done tracing)
             break;
         }
@@ -1795,6 +1798,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 after_corner = true;
                 continue;
             }
+            note_broken_off(v.intersector_mut(), tsp)?;
             // (bDone = TRUE: done tracing)
             break;
         }
@@ -1905,6 +1909,22 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         }
     }
     drop_unturned_corner(v.intersector_mut());
+    Ok(())
+}
+
+/// Notes that the trace could not go on from its last point `at`
+/// ([`SurfaceIntersector::trace_broke_off`]), unless that lies on a side of a domain, where it ends.
+/// Its parameters are held against the domains themselves: a derived intersector's point need not
+/// be classified against them ([`TsectPnt::is_bounded`]).
+fn note_broken_off(si: &mut SurfaceIntersector<'_>, at: TsectId) -> Result<()> {
+    let point = si.point(at)?;
+    let on_side = [SrfIndex::First, SrfIndex::Second]
+        .into_iter()
+        .zip(si.uv_domains.iter().zip(si.trace_uv_tolerances()))
+        .any(|(s, (domain, tol))| domain.is_point_on_boundary(point.uv_pos(s), tol).0);
+    if !on_side {
+        si.trace_broke_off = true;
+    }
     Ok(())
 }
 
@@ -2558,6 +2578,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     // Not upstream (#2500): an extension past the end stops back at the start
     v.intersector_mut().extension_closed = false;
     v.intersector_mut().traced_end_parameter = None;
+    v.intersector_mut().trace_broke_off = false;
     if v.intersector().extension_stops_on_closure
         && opts.extend_after_end
         && v.intersector().end_point.is_none()
@@ -2585,7 +2606,10 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let traced = match trace_curve_with(v, k, tsp_id, &out.curves_3d) {
         Ok(()) => true,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
+        Err(_) => {
+            v.intersector_mut().trace_broke_off = true;
+            false
+        }
     };
     // Not upstream: whether the extension past the end came back to the start (and kept half
     // of the gap), for the extension back from the start below

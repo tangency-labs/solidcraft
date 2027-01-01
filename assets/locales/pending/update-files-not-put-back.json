@@ -1,0 +1,26 @@
+{
+  "en": {
+    "update.install_failed_left": "The update didn't install: {error}. These files couldn't be put back: {files}. Download in web browser gets the package instead."
+  },
+  "de": {
+    "update.install_failed_left": "Das Update wurde nicht installiert: {error}. Diese Dateien konnten nicht zurückgelegt werden: {files}. „Im Webbrowser herunterladen“ holt das Paket."
+  },
+  "ar": {
+    "update.install_failed_left": "لم يُثبَّت التحديث: {error}. تعذّرت إعادة هذه الملفات: {files}. «تنزيل في متصفح الويب» يجلب الحزمة بدلًا من ذلك."
+  },
+  "he": {
+    "update.install_failed_left": "העדכון לא הותקן: {error}. לא ניתן היה להחזיר את הקבצים האלה: {files}. 'הורדה בדפדפן האינטרנט' תוריד את החבילה במקום זאת."
+  },
+  "ja": {
+    "update.install_failed_left": "アップデートをインストールできませんでした: {error}。次のファイルを元に戻せませんでした: {files}。「Webブラウザでダウンロード」でパッケージを入手できます。"
+  },
+  "vi": {
+    "update.install_failed_left": "Bản cập nhật không thể cài đặt: {error}. Không thể khôi phục các tệp này: {files}. Bạn có thể tải về gói cài đặt để cài thủ công."
+  },
+  "zh": {
+    "update.install_failed_left": "更新未安装:{error}。以下文件无法恢复原位:{files}。可用“在网页浏览器中下载”获取安装包。"
+  },
+  "ko": {
+    "update.install_failed_left": "업데이트를 설치하지 못했습니다: {error}. 다음 파일을 되돌리지 못했습니다: {files}. '웹 브라우저에서 다운로드'로 패키지를 받을 수 있습니다."
+  }
+}

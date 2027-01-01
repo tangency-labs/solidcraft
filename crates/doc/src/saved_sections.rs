@@ -78,7 +78,10 @@ pub struct SectionSupport {
 pub enum SectionGeometry {
     Plane,
     Axis,
+    /// A flat face, by its construction plane.
     Face(String),
+    /// A face by its surface: the axis of a round one, or the plane of a flat one that has no
+    /// construction plane.
     Bore(String),
     Edge(String),
 }

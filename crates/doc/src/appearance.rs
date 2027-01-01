@@ -26,6 +26,9 @@ pub struct Look {
     pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
+    /// The glow it gives off by itself, as a lit LED does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<crate::emissive::Emissive>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,8 @@ struct LookWire {
     origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default)]
     pbr: Option<crate::pbr_appearance::PbrParameters>,
+    #[serde(default)]
+    emissive: Option<crate::emissive::Emissive>,
 }
 
 impl TryFrom<LookWire> for Look {
@@ -46,7 +51,7 @@ impl TryFrom<LookWire> for Look {
         if value.pbr.is_some() && value.opacity != 1.0 {
             return Err("opaque PBR requires opacity 1; refraction/transmission is not supported".into());
         }
-        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, origin: value.origin })
+        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, emissive: value.emissive, origin: value.origin })
     }
 }
 
@@ -75,14 +80,14 @@ pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
 
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, origin: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, emissive: None, origin: None }
     }
 
     /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
     pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
         let opacity = opacity.clamp(0.0, 1.0);
         let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
-        Look { name, color, opacity, pbr: None, origin: None }
+        Look { name, color, opacity, pbr: None, emissive: None, origin: None }
     }
 
     /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
@@ -162,6 +167,19 @@ impl ImportedLook {
             name: b.body.paint().and_then(|p| p.name.clone()),
             face_names,
         }))
+    }
+
+    /// `copy`, a copy of `source` with its faces in the same order, painted with this look.
+    pub(crate) fn painted_on(&self, source: &crate::ModelBody, copy: solidcraft_kernel::Body) -> solidcraft_kernel::Body {
+        let painted = |(face, name): (usize, &String)| {
+            let name = crate::naming::strip_piece(name);
+            let (color, opacity) = *self.faces.get(name)?;
+            Some(solidcraft_kernel::FacePaint { face, color, opacity, name: self.face_names.get(name).cloned() })
+        };
+        let faces: Vec<_> =
+            if self.faces.is_empty() { Vec::new() } else { crate::naming::face_names(source).iter().enumerate().filter_map(painted).collect() };
+        let paint = solidcraft_kernel::Paint { opacity: self.opacity.unwrap_or(1.0), faces, name: self.name.clone(), layer: None };
+        copy.with_color(self.color).with_paint(Some(paint))
     }
 }
 
@@ -309,11 +327,11 @@ pub fn library(name: &str) -> Option<Look> {
     LIBRARY
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, origin: None })
+        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, emissive: None, origin: None })
         .or_else(|| {
             let (name, color, metallic, roughness) = OPAQUE_FINISHES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))?;
             let pbr = crate::pbr_appearance::PbrParameters::new(*metallic, *roughness, 1.5).ok()?;
-            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), origin: None })
+            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), emissive: None, origin: None })
         })
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
@@ -324,7 +342,7 @@ pub fn library(name: &str) -> Option<Look> {
 pub fn material_look(material: &str) -> Option<Look> {
     let (name, _, look) = crate::MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(material.trim()))?;
     let (color, opacity) = (*look)?;
-    Some(Look { name: name.to_string(), color, opacity, pbr: None, origin: None })
+    Some(Look { name: name.to_string(), color, opacity, pbr: None, emissive: None, origin: None })
 }
 
 /// Whether a model body has a colour of its own from the file it came from: its kernel paint
@@ -985,18 +1003,36 @@ pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize>
     (0..b.body.face_count()).filter(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()).collect()
 }
 
-/// The face of `b` nearest `p` and how far it is, however far.
+/// The face of `b` nearest `p` and how far it is, however far. A click's point lies on a display
+/// triangle, inside a convex wall by the triangle's sag, so the exact far side of a thin wall can
+/// be nearer it or even hold it: the triangle under the point comes first and names its face, at
+/// no less than the body's tolerance. Any other point names the nearest exact face.
 pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
-    let m = b.mesh();
-    let mut best: Option<(f64, u32)> = None;
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
-        if best.is_none_or(|(x, _)| d < x) {
-            best = Some((d, *f));
+    let on_triangles = || {
+        let m = b.mesh();
+        let mut best: Option<(f64, usize)> = None;
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let Some([a, bb, c]) = m.tri(t) else { continue };
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
+            if best.is_none_or(|(x, _)| d < x) {
+                best = Some((d, *f as usize));
+            }
         }
+        best
+    };
+    if b.body.is_mesh() {
+        return on_triangles();
     }
-    best.map(|(d, f)| (d, f as usize))
+    let exact = b.body.nearest_face(p);
+    let tolerance = b.body.tolerance();
+    // No triangle lies as far off its face as a pick may, so a point further off is no click.
+    if exact.is_some_and(|(d, _)| d > pick_tolerance(b)) {
+        return exact;
+    }
+    let rounding = 1e-9 * (b.body.size() + p.length());
+    // How far: as the exact faces say where one holds the point, else no less than the tolerance.
+    let held = exact.map(|(d, _)| d).filter(|&d| d <= tolerance);
+    on_triangles().filter(|&(d, _)| d <= rounding).map(|(d, face)| (held.unwrap_or(d.max(tolerance)), face)).or(exact)
 }
 
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).
@@ -1326,7 +1362,7 @@ mod tests {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
         doc.file_materials.insert("B".into(), "Brass".into());
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, emissive: None, origin: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
         assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
@@ -1369,7 +1405,7 @@ mod tests {
     #[test]
     fn a_material_assigned_after_import_shows_over_the_file_colour() {
         let (mut doc, mut state) = chain_fixture();
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, emissive: None, origin: None };
         let carried = Look::imported([51, 102, 153], 1.0, None);
         state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
         let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);

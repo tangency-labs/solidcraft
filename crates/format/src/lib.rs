@@ -25,6 +25,7 @@ use serde_json::Value;
 pub mod build;
 pub mod container;
 pub mod newer;
+pub mod zip_list;
 
 /// Why a file is refused: its text says what is wrong, as the user reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

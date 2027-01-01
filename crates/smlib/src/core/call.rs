@@ -92,13 +92,13 @@ pub(crate) fn ops_once<T>(
 /// other as [`Error::Solidcore`] with the call's name before it. Where the call failed with a
 /// kernel error, the text is the kernel's own statement of it (`detail`,
 /// [`solidcore_ops::session::take_failure_detail`]), exactly as a kernel error of a call this
-/// crate runs itself reads; else it is solidcore-ops' statement of its error.
+/// crate runs itself reads; else it is solidcore-ops' statement of its error. A call out of fuel
+/// keeps its type ([`Error::Refused`]): it is stopped work, no answer about its input
+/// ([`Error::is_stopped`]).
 pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
-    // A body whose solid test is named is the same refusal to this crate's callers. The
-    // variant is `#[non_exhaustive]`, so its field is read through the method.
-    if e.not_solid_test().is_some() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e) {
+        return no_solid;
     }
     match e {
         Ops::Argument => Error::Argument,
@@ -107,10 +107,17 @@ pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<
         Ops::Exception => Error::Exception,
         Ops::NotOneFoot { found } => Error::NotOneFoot { found },
         Ops::Cancelled => Error::Cancelled(call),
+        e @ Ops::OutOfFuel { .. } => Error::Refused(e),
         Ops::Internal(what) => Error::Internal(what),
-        e => Error::Solidcore(match detail {
-            Some(kernel) => format!("{call}: {kernel}"),
-            None => format!("{call}: {e}"),
-        }),
+        e => {
+            let words = match detail {
+                Some(kernel) => format!("{call}: {kernel}"),
+                None => format!("{call}: {e}"),
+            };
+            match e {
+                Ops::SolidLeaks { by_rule } => Error::SolidLeaks { by_rule, words },
+                _ => Error::Solidcore(words),
+            }
+        }
     }
 }

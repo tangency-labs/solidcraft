@@ -180,6 +180,7 @@ impl Assembly<'_> {
         let frames: Vec<Option<brep::Frame>> = self.faces.iter().map(|f| crate::kernel::form::frame_of(&f.surface)).collect();
         for fi in 0..n {
             if frames.get(fi).is_some_and(Option::is_some) {
+                super::go_on()?;
                 let extent = self.face_extent(fi)?;
                 if let Some(f) = self.faces.get_mut(fi) {
                     f.extent = extent;

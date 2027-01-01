@@ -15,7 +15,8 @@
 //! `FlatFromBrep` does, but fitted within half the face's own tolerance rather than half the
 //! body's largest (#21926): an implicit offset gets the kernel's certified net, proved within it
 //! at every parameter, where that net has no `C0` knot inside it; any other surface
-//! `SmSurface::ApproximateSurface`'s fit, checked at samples.
+//! `SmSurface::ApproximateSurface`'s fit, checked at samples: along a knot where the surface
+//! steps, within twice that, the face's own tolerance.
 //!
 //! [`from_arrays`] also runs the capi's `PutEnclosingShellsFirst` ([`put_enclosing_shells_first`],
 //! an addition to SmuConvert): a bounded region of several shells starts its list at the shell
@@ -37,13 +38,14 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
-use solidcore::geom::tol::approx_tol3d;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
+use solidcore::query::face::p1::calculate_shell_bounding_box;
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
 use solidcore::surface::plane::Plane;
@@ -62,7 +64,6 @@ use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, ed
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
 use solidcore_ops::face_surface::AnalyticSupport;
 use solidcore_ops::pcurve::drop_unsupported_knots;
-use solidcore_record::brep::approximation_tolerance;
 
 use crate::flat::*;
 use crate::import::Arrays;
@@ -75,6 +76,11 @@ use super::{Body, answer, run, with_body, with_own_body};
 /// A solidcore error from `call`.
 fn sc(call: &'static str) -> impl Fn(SolidError) -> Error {
     move |e| Error::Solidcore(format!("{call}: {e}"))
+}
+
+/// [`sc`] of a kernel error that comes with its call ([`written_net::Called`]).
+fn called((call, e): (&'static str, SolidError)) -> Error {
+    sc(call)(e)
 }
 
 /// The arrays (or the body) are not what the conversion can carry: SMLib's `SM_ERR`.
@@ -764,127 +770,6 @@ fn zone_tol_with_faces(b: &Brep, own: f64, brep_tol: f64, faces: &[FaceId]) -> R
     Ok(tol)
 }
 
-/// `GetMaxZoneTol3d`: the largest of the B-rep's, its faces', edges' and vertices' tolerances.
-fn max_zone_tol(b: &Brep) -> Result<f64> {
-    let mut max = b.tolerance();
-    let mut take = |t: f64| {
-        if t.is_finite() && t >= 0.0 && t > max {
-            max = t;
-        }
-    };
-    for f in bl::faces(b, None).map_err(sc("GetFaces"))? {
-        take(face_tolerance(b, f)?);
-    }
-    for e in bl::edges(b, None).map_err(sc("GetEdges"))? {
-        take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
-    }
-    for v in bl::vertices(b, None).map_err(sc("GetVertices"))? {
-        take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
-    }
-    Ok(max)
-}
-
-/// The B-spline written for a face surface with no B-spline form, within `tol` of it (#21926).
-/// An implicit offset surface gets the kernel's certified net of it, proved within `tol` at
-/// every parameter ([`solidcore_ops::offset::certified_offset_net`], the net a shell or a thicken
-/// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
-/// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
-/// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
-/// its failure to reach `tol` fails the export, as does no surface, which would leave the arrays
-/// without this face's NURBS: the face's tolerance in the record cannot be raised to cover a
-/// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
-/// face is not where it says.
-///
-/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) not proved
-/// smooth is written only where that fit fails. There the base is only `C0` in its parameter (a
-/// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
-/// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
-/// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
-/// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
-/// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
-/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]). A net that is
-/// its base's circles turned (#28775: the offset of a surface of revolution, built as one) is
-/// written: its every such knot is one of the base's circles or a profile knot where the net holds
-/// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
-/// (a crease only where the base's face has one). The base's own face is written with those knots
-/// too. Where the fit does not reach `tol` (a base with double knots, or one extended past its
-/// smooth neighbours), the net is still within `tol`, and a face that a later offset may refuse is
-/// better than none.
-fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
-    let unproved = match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound, circle_joints))) if bound <= tol => {
-            if circle_joints
-                || !has_interior_c0_knot(k, &net)?
-                || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)
-            {
-                return Ok(net);
-            }
-            Some(net)
-        }
-        Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-        Ok(_) | Err(_) => None,
-    };
-    let fitted = match (surface.approximate_surface(k, approx_tol3d(k, tol), 5, true), unproved) {
-        (Err(e), Some(net)) if !e.is_unported_or_cancelled() => return Ok(net),
-        (fitted, _) => fitted,
-    };
-    fitted.map_err(sc("SmSurface::ApproximateSurface"))?.surface.ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
-}
-
-/// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
-/// (not upstream): every joint is at least `C1` in its parameters (an imported degree-12 loft's
-/// knot of multiplicity 11), so its offset is one tangent continuous surface and a certified
-/// net's `C0` knot there is the offset's own. A base with a knot of full multiplicity (a
-/// revolution's circle at its quarter knots, or a net written so before and offset again) is
-/// refitted, as before: even where its two sides are proved to meet tangentially, a written
-/// net across such a joint left a later Thicken of the sheet (an emboss on a revolved dome)
-/// unable to prove its offset regular, where the refitted face builds.
-fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> Result<bool> {
-    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
-        return Ok(false);
-    };
-    let base = offset.extended_base_surface().unwrap_or_else(|| offset.base_surface());
-    if bspline_surface_part(k, base)?.and_then(|part| part.gw_nurb()).is_none() {
-        return Ok(false);
-    }
-    Ok(!has_interior_c0_knot(k, base)?)
-}
-
-/// Whether the certified `net` written for the implicit offset `surface` is itself proved
-/// tangent continuous at its `C0` knots (not upstream; `offset_joints_meet` at the offset's own
-/// distance and `tol`): the gate that a later offset of the written face (a Thicken of the
-/// sheet, #22180, or an Offset of it again) meets the same joints as one surface, not a crease.
-/// `tol` is the face's tolerance as the record states it, the zone a later operation reads the
-/// face within, not the finer one its net is fitted to: a bicubic net is a patchwork joined
-/// `C0` at every knot, its normal turning there by about its fit over a patch's width, so at
-/// its own fit tolerance no net finer than a few patches would ever pass.
-fn net_is_tangent_continuous(k: &Kernel, surface: &Surface, net: &Surface, tol: f64) -> Result<bool> {
-    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
-        return Ok(false);
-    };
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
-        return Ok(false);
-    };
-    Ok(solidcore_ops::offset::offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
-}
-
-/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
-/// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
-fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
-        return Ok(false);
-    };
-    let (p, q) = nurb.degrees();
-    let c0 = |knots: &[f64], deg: usize| {
-        let (Some(&lo), Some(&hi)) = (knots.get(deg), knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i))) else {
-            return false;
-        };
-        let interior: Vec<f64> = knots.iter().copied().filter(|&x| x > lo && x < hi).collect();
-        deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
-    };
-    Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
-}
-
 /// The shells in `SmBrepData::FromBrep`'s order: the regions, the infinite one first, each
 /// region's shells in list order.
 fn shells_in_order(b: &Brep) -> Result<Vec<ShellId>> {
@@ -961,9 +846,9 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     // entity to the B-rep's), so every crossing between the kernels spread the largest tolerance
     // over the body. Curves are still approximated to the largest; a face's surface is
     // approximated to its own tolerance ([`solidcore_record::brep::approximation_tolerance`]).
-    let zone = max_zone_tol(b)?;
+    let zone = written_net::max_zone_tol(b).map_err(called)?;
     let brep_tol = b.tolerance();
-    let xsect = 2.0 * if brep_tol.is_finite() && brep_tol > 0.0 && brep_tol < zone { brep_tol } else { zone };
+    let xsect = written_net::record_tolerance(b, zone);
     let approx_tol = zone / 2.0;
     let bbox = calculate_bounding_box(k, b, BoundingBoxOptions { approx: false, tight: false, expand_by_zone_tol_3d: false })
         .map_err(sc("CalculateBoundingBox"))?;
@@ -1153,13 +1038,15 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             // Every analytic class is an SmBSplineSurface: its own NURBS, in face order with the
             // NURBS faces' surfaces. Another surface (an offset) is approximated within half the
             // tolerance the record states for the face ([`solidcore_record::brep::approximation_tolerance`]), never the body's
-            // largest (#21926); see [`approximate_face_surface`].
+            // largest (#21926); see [`written_net::written_face_surface`], which a grown solid's faces with a seam
+            // got their nets from already.
             let approximated;
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    let zone = face_tolerance(b, f)?;
-                    approximated = approximate_face_surface(k, surface, approximation_tolerance(zone, xsect), zone)?;
+                    approximated = written_net::written_face_surface(k, b, f, surface, xsect)
+                        .map_err(called)?
+                        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
@@ -3032,7 +2919,7 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
     // Trusted data keeps its region shell lists verbatim (build_regions appends them in
     // order). Other data can go through the healer before the order is checked.
     let trusted = f.i(SOURCE).first() == Some(&1);
-    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
+    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b, trusted)?;
     Ok((b, proven))
 }
 
@@ -3109,11 +2996,21 @@ thread_local! {
 /// `== TRUE`, and a region where no candidate is shown to enclose the others keeps its order.
 /// solidcore errors the C++ has no counterpart for (a call without a port, a dangling id) refuse
 /// the conversion, as does a body needing more than [`MAX_CONTAINMENT_TESTS`] containment tests.
-fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
-    use solidcore::query::face::p1::calculate_shell_bounding_box;
+///
+/// Each test casts a ray through every face of the body, which takes seconds on a part of a few
+/// thousand. In data SMLib wrote (`trusted`), where every other shell's box leaves at least one
+/// corner point (vertex) of the first shell strictly outside it
+/// ([`each_other_box_leaves_out_a_first_corner`]), no other shell can enclose the first (a shell
+/// that encloses the first holds all of the first inside its box), so no test could change the
+/// order: none is made, the order stays as it is, and the region is not proven (the boxes do not
+/// show that the first shell encloses the others). Shells without vertices (such as a whole sphere
+/// or torus) have no corner point to rule the others out, so their containment tests still run.
+fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
     let infinite = b.infinite_region();
     let mut tests = 0usize;
     let mut proven = true;
+    // the body's search trees, one for all its shells
+    let mut rays = None;
     for r in bl::regions(b, None).map_err(sc("GetRegions"))? {
         if Some(r) == infinite {
             continue;
@@ -3123,6 +3020,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
             continue;
         }
         let mut candidates: Vec<(f64, ShellId)> = Vec::new();
+        let mut boxes: Vec<(Point3, Point3)> = Vec::new();
         for &s in &shells {
             let rec = b.shell(s).map_err(sc("GetShells"))?;
             if !rec.is_faceuse_shell() || !rec.is_closed(b, s).map_err(sc("SmShell::IsClosed"))? {
@@ -3132,11 +3030,17 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 Ok(bx) => {
                     let size = bx.size();
                     candidates.push((size.x * size.y * size.z, s));
+                    boxes.push((bx.min(), bx.max()));
                 }
                 Err(e) if e.is_unported() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
                 // != SM_SUCCESS: not a candidate
                 Err(_) => {}
             }
+        }
+        // Every shell a candidate, so `boxes` in the region's own order.
+        if trusted && boxes.len() == shells.len() && each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes)? {
+            proven = false;
+            continue;
         }
         // stable: equal boxes keep the arrays' order
         candidates.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -3153,7 +3057,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }
-                if shell::is_inner_shell_of(k, b, s, Some(candidate)).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
+                let rays = rays.get_or_insert_with(|| shell::NestingRays::new(b));
+                if shell::is_inner_shell_of_kept(k, b, s, Some(candidate), rays).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
                     encloses = false;
                     break;
                 }
@@ -3171,6 +3076,112 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
         proven &= established;
     }
     Ok(proven)
+}
+
+/// The faces of `s`, each with the vertices of its loops (one shared by two loops is listed twice).
+fn shell_face_vertices(b: &Brep, s: ShellId) -> Result<Vec<(FaceId, Vec<VertexId>)>> {
+    let mut faces = Vec::new();
+    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
+        let faceuse = b.faceuse(fu).map_err(sc("GetFaceuses"))?;
+        let Some(f) = faceuse.face else { continue };
+        let mut vertices = Vec::new();
+        for &lu in &faceuse.loopuses {
+            for v in vertex::loopuse_vertices(b, lu).map_err(sc("GetVertices"))? {
+                let missing = || sc("GetVertices")(SolidError::invalid_input("GetVertices", "a vertex use without vertex"));
+                vertices.push(v.ok_or_else(missing)?);
+            }
+        }
+        faces.push((f, vertices));
+    }
+    Ok(faces)
+}
+
+/// All distinct vertices of `s`, each with its 3D point and vertex zone tolerance.
+fn shell_corner_points(b: &Brep, s: ShellId) -> Result<Vec<(Point3, f64)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut corners = Vec::new();
+    for (_, vertices) in shell_face_vertices(b, s)? {
+        for v in vertices {
+            if seen.insert(v) {
+                let p = vertex::point(b, v).map_err(sc("SmVertex::GetPoint"))?;
+                let tol = vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?;
+                corners.push((p, tol));
+            }
+        }
+    }
+    Ok(corners)
+}
+
+/// Largest entity zone tolerance among the faces, edges and vertices of `s` (at least the
+/// B-rep's own tolerance), used to pad a tight box that holds no tolerance margin itself.
+fn shell_max_tolerance(b: &Brep, s: ShellId) -> Result<f64> {
+    let mut max = b.tolerance();
+    let mut take = |t: f64| {
+        if t.is_finite() && t >= 0.0 && t > max {
+            max = t;
+        }
+    };
+    for (f, vertices) in shell_face_vertices(b, s)? {
+        take(face_tolerance(b, f)?);
+        for v in vertices {
+            take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
+            // Every edge of the face starts at one of its loops' vertices.
+            for e in vertex::edges(b, v, Some(f)).map_err(sc("GetEdges"))? {
+                take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
+            }
+        }
+    }
+    Ok(max)
+}
+
+/// Whether `p` (with vertex tolerance `corner_tol`) lies strictly outside `[lo, hi]` beyond
+/// `box_tol` and coordinate-scaled numeric rounding: a corner on the box (or within tolerances
+/// of it) proves nothing.
+fn corner_outside_box(p: Point3, corner_tol: f64, lo: Point3, hi: Point3, box_tol: f64) -> bool {
+    let finite = |q: Point3| q.x.is_finite() && q.y.is_finite() && q.z.is_finite();
+    if !finite(p) || !finite(lo) || !finite(hi) {
+        return false;
+    }
+    let scale = [p, lo, hi].iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs()));
+    let tol = corner_tol.max(0.0) + box_tol.max(0.0) + EFF_ZERO * scale;
+    if !tol.is_finite() {
+        return false;
+    }
+    p.x < lo.x - tol || p.x > hi.x + tol || p.y < lo.y - tol || p.y > hi.y + tol || p.z < lo.z - tol || p.z > hi.z + tol
+}
+
+/// Whether every other shell's box leaves at least one corner point (vertex) of the first shell
+/// strictly outside it: any shell that enclosed the first would hold all of the first inside its
+/// box, so such a corner proves the other shell cannot enclose the first.
+///
+/// Each other shell is checked against its cheap loose box first (which already includes entity
+/// tolerances); only when a shell's control-point box extends past every corner of the first does
+/// it fall back to that shell's tight box (padded by the shell's max tolerance). A first shell
+/// without vertices (such as a whole sphere or torus) has no corner to prove anything, so this
+/// returns `false`.
+fn each_other_box_leaves_out_a_first_corner(k: &mut Kernel, b: &Brep, shells: &[ShellId], boxes: &[(Point3, Point3)]) -> Result<bool> {
+    let Some((&first_shell, other_shells)) = shells.split_first() else { return Ok(false) };
+    let corners = shell_corner_points(b, first_shell)?;
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    for (&other_shell, &(lo, hi)) in other_shells.iter().zip(&boxes[1..]) {
+        if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, lo, hi, 0.0)) {
+            continue;
+        }
+        match calculate_shell_bounding_box(k, b, other_shell, true) {
+            Ok(tight) => {
+                let other_tol = shell_max_tolerance(b, other_shell)?;
+                if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, tight.min(), tight.max(), other_tol)) {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Err(e) if e.is_cancelled() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3201,5 +3212,47 @@ mod tests {
         let rat = bspline_curve_from_arrays(&arc, &[1.0, w, 1.0], &clamped, 2, 3).unwrap();
         let got: Vec<[f64; 4]> = rat.gw_nurb().unwrap().cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
         assert_eq!(got, vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]]);
+    }
+
+    #[test]
+    fn corner_outside_box_requires_strict_margin_past_tolerances() {
+        let lo = Point3::new(-5.0, -5.0, -5.0);
+        let hi = Point3::new(5.0, 5.0, 5.0);
+        // On the box boundary or within tolerances + scaled rounding: proves nothing.
+        assert!(!corner_outside_box(Point3::new(5.0, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 1e-5, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 0.0, lo, hi, 1e-5));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-12, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(f64::NAN, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        // Strictly outside beyond tolerances and scaled rounding: proves non-enclosure.
+        assert!(corner_outside_box(Point3::new(5.0 + 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+        assert!(corner_outside_box(Point3::new(-5.0 - 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+    }
+
+    #[test]
+    fn vertexless_first_shell_does_not_skip_containment_tests() {
+        let outer = super::super::make_sphere([0.0; 3], 20.0).unwrap();
+        let inner = super::super::make_box([-5.0; 3], [10.0; 3]).unwrap();
+        let hollow = super::super::boolean::boolean(&outer, &inner, crate::BooleanOp::Subtract).unwrap().unwrap();
+        with_own_body("vertexless", &hollow, |k, b| {
+            let inf = b.infinite_region();
+            let reg = bl::regions(b, None)?.into_iter().find(|&r| Some(r) != inf && b.region(r).is_ok_and(|x| x.shells.len() == 2)).unwrap();
+            let shells = b.region(reg)?.shells.clone();
+            // Clear loop uses on the sphere shell so it has zero corner points.
+            for fu in b.shell(shells[0])?.get_faceuses()? {
+                b.faceuse_mut(fu)?.loopuses.clear();
+            }
+            assert!(shell_corner_points(b, shells[0]).unwrap().is_empty());
+            let boxes: Vec<_> = shells
+                .iter()
+                .map(|&s| {
+                    let bx = calculate_shell_bounding_box(k, b, s, false).unwrap();
+                    (bx.min(), bx.max())
+                })
+                .collect();
+            assert!(!each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes).unwrap());
+            Ok(true)
+        })
+        .unwrap();
     }
 }

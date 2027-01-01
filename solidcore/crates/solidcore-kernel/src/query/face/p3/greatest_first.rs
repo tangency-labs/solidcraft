@@ -156,7 +156,7 @@ pub(super) fn settle<'b>(
         {
             continue;
         }
-        let rises = patch_rises(&patch, dir);
+        let rises = patch_rises(&patch, dir, Some(rounding));
         if !rises.is_empty() {
             set_aside.cells.push((cell, rises));
             continue;

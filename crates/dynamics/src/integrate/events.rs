@@ -105,7 +105,7 @@ impl Run<'_> {
                 if matches!(self.settings.integrator, Integrator::Adaptive { .. }) && (!landed || factor < 1.0) {
                     *h_next = h * factor;
                 }
-                self.accept(pending, y);
+                self.accept(pending, y, *t)?;
                 self.track(y, &[]);
                 continue;
             }
@@ -147,7 +147,7 @@ impl Run<'_> {
             *t = (t0 + lo).min(t_end);
             *y = y_lo;
             self.stats.steps += 1;
-            self.accept(lo_pending, y);
+            self.accept(lo_pending, y, *t)?;
             for &k in &hitting {
                 self.engage(*t, y, k);
             }

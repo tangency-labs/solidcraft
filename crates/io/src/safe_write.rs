@@ -6,7 +6,7 @@
 //! rename can replace it: a file saved with a backup is backed up first and then written in place
 //! ([`replace_in_place`]), and any other write is refused.
 
-use crate::design_lock::{FileStamp, changed_since};
+use crate::design_lock::{FileStamp, path_changed_since};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -527,8 +527,48 @@ fn names_of(f: &fs::File) -> std::io::Result<u64> {
 /// crash or a failed write.
 const TORN: [u8; 8] = [0; 8];
 
+/// The length of a zip file's closing record without its comment.
+const ZIP_END: usize = 22;
+
+/// Whether `file` can't be a whole design: it is empty, it starts with [`TORN`] (also what a drive
+/// that lost the content leaves), or it is a container that doesn't end with its closing record,
+/// which the reader refuses (`solidcraft_format`'s container). Only the ends are read.
+fn is_damaged(mut file: impl Read + Seek) -> std::io::Result<bool> {
+    let len = file.seek(std::io::SeekFrom::End(0))?;
+    file.rewind()?;
+    let mut head = Vec::new();
+    file.by_ref().take(TORN.len() as u64).read_to_end(&mut head)?;
+    if head.is_empty() || head == TORN {
+        return Ok(true);
+    }
+    if !head.starts_with(b"PK\x03\x04") {
+        return Ok(false);
+    }
+    // The record and the longest comment it takes.
+    let most = (ZIP_END + usize::from(u16::MAX)) as u64;
+    file.seek(std::io::SeekFrom::Start(len.saturating_sub(most)))?;
+    let mut tail = Vec::new();
+    file.take(most).read_to_end(&mut tail)?;
+    let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06").and_then(|at| tail.get(at..)).unwrap_or_default();
+    let comment = end.get(20..ZIP_END).map(|n| n.iter().rev().fold(0, |sum, b| sum * 256 + usize::from(*b)));
+    Ok(comment.is_none_or(|comment| end.len() != ZIP_END + comment))
+}
+
+/// Whether a save over `path`, which holds `now`, leaves its backup as it is: the file is damaged
+/// and the backup is not, so the backup may be the only good version left. A file that can't be
+/// read isn't said to be damaged.
+fn keeps_backup(path: &Path, now: impl Read + Seek) -> bool {
+    let bak = backup_path(path);
+    let keeps = bak.is_file() && is_damaged(now).unwrap_or(false) && !fs::File::open(&bak).and_then(is_damaged).unwrap_or(false);
+    if keeps {
+        log::warn!("{} is damaged: saving over it leaves its backup {} as it is", path.display(), bak.display());
+    }
+    keeps
+}
+
 /// Save over a file that can be written but not deleted ([`delete_refused`]). The old version is
-/// whole and flushed in `<file>.bak` before the file changes, so a crash at any moment leaves one
+/// whole and flushed in `<file>.bak` before the file changes (or, if it is damaged, the backup
+/// there already is the good one, [`keeps_backup`]), so a crash at any moment leaves one
 /// of the two whole; a write that fails puts the old content back. The file is opened first, so a
 /// save it refuses leaves the backup as it was, and no temporary file is made, as that might not go
 /// again either.
@@ -545,12 +585,14 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Opt
     // The last moment Cancel stops it: nothing has changed yet.
     begin_commit()?;
     // A torn file never replaces the backup: that holds the last whole version.
-    if !old.starts_with(&TORN) {
+    if !old.starts_with(&TORN) && !keeps_backup(path, std::io::Cursor::new(&old)) {
         back_up_in_place(path, &old)?;
     }
     if stop == Some(Step::BackupWritten) {
         return Ok(f);
     }
+    // Asked again: writing and flushing the whole backup can take a while.
+    check_expected(path, expected)?;
     if let Err(e) = overwrite(&mut f, bytes, true) {
         return Err(match overwrite(&mut f, &old, false) {
             Err(_) => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
@@ -600,7 +642,9 @@ fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()
 }
 
 /// `expected`: the version the save may replace (`None`: any). It is checked before the backup is
-/// replaced, so a refused save leaves that as it was too, and again right before the file is.
+/// replaced, so a save refused there leaves that as it was too, and again right before the file is.
+/// A save refused by that last check has already renewed the backup. The older one is not put back:
+/// the other program may be another SolidCraft, which has just made its own.
 fn write_steps(
     path: &Path,
     bytes: &[u8],
@@ -643,6 +687,8 @@ fn write_steps(
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
+    // A damaged file never replaces a good backup.
+    let backup = backup && !(path.is_file() && fs::File::open(path).is_ok_and(|now| keeps_backup(path, now)));
     let linked = if backup && path.is_file() { link_backup(path, expected) } else { Ok(false) };
     let linked = match linked {
         Ok(linked) => linked,
@@ -735,14 +781,28 @@ pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
 /// Refuse to go on when `path` is no longer the file stamped `expected` (`None`: any file will do).
 fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
     match expected {
-        Some(known) if changed_since(&path.to_string_lossy(), known) => Err(std::io::Error::other(ChangedOnDisk)),
+        Some(known) if path_changed_since(path, known) => Err(std::io::Error::other(ChangedOnDisk)),
         _ => Ok(()),
     }
+}
+
+/// A failed write to a name Windows keeps for a device (`NUL`, `COM1:`) says so, before the
+/// system's own words, which speak of another disk drive. Not for `NUL.step`: Windows 11 writes
+/// an ordinary file of that name, so its save failed for another reason.
+fn explain_device(error: std::io::Error, path: &Path, windows: bool) -> std::io::Error {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or("");
+    let plain_file = name.contains('.') && !name.contains(':');
+    if !windows || plain_file || !crate::vfs::device_name(name) {
+        return error;
+    }
+    std::io::Error::new(error.kind(), format!("Windows keeps the name `{name}` for a device: give the file another name ({error})"))
 }
 
 /// The bare "Permission denied (os error 13)" of a refused save becomes a [`WriteDenied`] naming
 /// the file. A refusal already explained (the Windows one) and any other error stay as they are.
 fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
+    let error = explain_device(error, path, cfg!(windows));
     if error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_some() {
         log::debug!("save of {} refused: {error}", path.display());
         return std::io::Error::new(std::io::ErrorKind::PermissionDenied, WriteDenied { path: path.to_path_buf() });
@@ -751,7 +811,7 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 }
 
 /// Write `bytes` to `path` atomically; with `backup`, the file being replaced is kept as
-/// `<path>.bak` first. A symbolic link at `path` is followed (the file it points to is replaced,
+/// `<path>.bak` first, unless it is damaged and the backup there isn't. A symbolic link at `path` is followed (the file it points to is replaced,
 /// the link stays), and the file keeps the permissions it had. The app's own folders (autosave,
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
@@ -772,8 +832,13 @@ pub fn is_read_only_on_disk(path: &Path) -> bool {
 /// since, even while `bytes` were being made or written, nothing is replaced and the error is one
 /// [`is_changed_on_disk`] knows. `None` replaces whatever is there.
 pub fn write_design_atomic(path: &Path, bytes: &[u8], expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
+    write_expected_atomic(path, bytes, true, expected)
+}
+
+/// [`write_design_atomic`], with a `backup` or without.
+pub fn write_expected_atomic(path: &Path, bytes: &[u8], backup: bool, expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, expected, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, backup, expected, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
@@ -1998,6 +2063,50 @@ mod tests {
         }
     }
 
+    /// A design's file written in place is not replaced either when another program writes it after
+    /// the first check, while the backup is made.
+    #[test]
+    fn a_design_saved_in_place_is_checked_again_once_its_backup_is_made() {
+        /// The other program: writes the file as the save commits, after its first check.
+        struct Meanwhile(PathBuf);
+        impl solidcraft_kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin_commit(&self) -> bool {
+                fs::write(&self.0, b"theirs").unwrap();
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let d = fresh_dir("expected-in-place");
+        let path = d.join("a.sc");
+        write_design_atomic(&path, b"one", None).unwrap();
+        let known = write_design_atomic(&path, b"two", None).unwrap().unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let refused = without_deleting(|| solidcraft_kernel::watch::watching(watch, || write_design_atomic(&path, b"mine", Some(&known))));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), b"two", "the backup is whole: the version this save was made from");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The file checked is the one replaced, also where a link leads to a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_design_linked_to_a_name_that_is_not_utf8_is_checked_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = fresh_dir("expected-not-utf8");
+        let (link, target) = (d.join("a.sc"), d.join(std::ffi::OsStr::from_bytes(b"\xff.sc")));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let known = write_design_atomic(&link, b"one", None).unwrap().unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let refused = write_design_atomic(&link, b"mine", Some(&known));
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
     /// not supported" (os error 45). The file is then flushed the plain way and the save goes on;
     /// any other failure still fails the save.
@@ -2494,6 +2603,63 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// A design left empty, zeroed or cut short (a power cut, a network drive that lost it) never
+    /// replaces a whole backup, however the drive lets a save go through: that may be the only
+    /// good version left. The save after it refreshes the backup again.
+    #[test]
+    fn a_damaged_design_never_replaces_its_whole_backup() {
+        let whole = |text: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("document.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let good = whole("the last good version");
+        let (cut, cut_by_one) = (good[..good.len() / 2].to_vec(), good[..good.len() - 1].to_vec());
+        let zeros_after = [&good[..], &[0; 64]].concat();
+        for (links_refused, delete_refused) in [(false, false), (true, false), (false, true)] {
+            for (what, damaged) in [
+                ("empty", Vec::new()),
+                ("zeroed", vec![0; good.len()]),
+                ("cut", cut.clone()),
+                ("cut by one", cut_by_one.clone()),
+                ("zeros after", zeros_after.clone()),
+            ] {
+                let what = format!("{what}, links refused {links_refused}, deleting refused {delete_refused}");
+                let d = fresh_dir("damaged-design");
+                let p = d.join("plate.sc");
+                fs::write(&p, &damaged).unwrap();
+                fs::write(backup_path(&p), &good).unwrap();
+                LINKS_REFUSED.with(|r| r.set(links_refused));
+                DELETE_REFUSED.with(|r| r.set(delete_refused));
+                let saved = whole("saved over it");
+                write_atomic(&p, &saved, true).unwrap();
+                let first = (fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap());
+                write_atomic(&p, b"{\"saved\": \"again\"}", true).unwrap();
+                let second = fs::read(backup_path(&p)).unwrap();
+                LINKS_REFUSED.with(|r| r.set(false));
+                DELETE_REFUSED.with(|r| r.set(false));
+                assert!(first.0 == saved, "{what}: the design is saved");
+                assert!(first.1 == good, "{what}: the backup stays");
+                assert!(second == saved, "{what}: the next save refreshes the backup");
+                assert!(stale_temps(&p).is_empty(), "{what}");
+                fs::remove_dir_all(d).unwrap();
+            }
+        }
+    }
+
+    /// A damaged backup is worth no more than the damaged design, and is replaced as before.
+    #[test]
+    fn a_damaged_backup_is_replaced() {
+        let d = fresh_dir("damaged-backup");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"PK\x03\x04 cut short").unwrap();
+        fs::write(backup_path(&p), b"").unwrap();
+        write_atomic(&p, b"new", true).unwrap();
+        assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"new".to_vec(), b"PK\x03\x04 cut short".to_vec()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// While a file is written in place it starts with the mark of a torn one, so a crash at any
     /// point of the write leaves a file the next save knows as torn.
     #[test]
@@ -2809,6 +2975,32 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save to a device's name fails with a message about the name; any other failure, and any
+    /// other system, keeps the system's own words.
+    #[test]
+    fn a_failed_save_to_a_device_name_says_so() {
+        let failed = |path: &str, windows| super::explain_device(std::io::Error::other("disk words"), Path::new(path), windows).to_string();
+        for (path, name) in [("NUL", "NUL"), (r"C:\work\NUL:", "NUL:"), ("C:/work/com1", "com1"), ("NUL:x.step", "NUL:x.step")] {
+            let text = failed(path, true);
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")) && text.contains("disk words"), "{text}");
+            assert_eq!(failed(path, false), "disk words");
+        }
+        // A file in such a folder, and a name an ordinary file can have on Windows 11.
+        for path in [r"C:\nul\plate.step", "NUL.step"] {
+            assert_eq!(failed(path, true), "disk words");
+        }
+    }
+
+    /// The same through a real save on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_to_nul_is_refused_with_its_name() {
+        for name in ["NUL", "NUL:"] {
+            let text = write_atomic(Path::new(name), b"x", false).unwrap_err().to_string();
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")), "{text}");
+        }
     }
 
     /// A save Windows refuses because the design is read-only leaves its backup as it was: still

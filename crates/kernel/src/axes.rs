@@ -13,7 +13,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::SurfaceAxes;
 use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::record::brep::Surface;
-use solidcraft_kernel_api::record::{Plane, Vec3};
+use solidcraft_kernel_api::record::{Plane, Vec2, Vec3};
 
 pub use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis};
 
@@ -22,6 +22,17 @@ use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Body, Result, Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// The body's outer radius along an axis, laid into the sketch plane.
+/// `None` if a tilted body exceeds the exact section budget.
+pub fn spun_profile(body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.spun_profile(body, origin, direction, plane, intervals),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("spun_profile: {NO_KERNEL}"))),
+    }
+}
 
 /// The section of face `face` of `body` by `plane` when its surface is one of revolution the
 /// record holds and the plane holds its axis wherever it passes the body's box. `Ok(None)` for any
@@ -109,6 +120,23 @@ pub fn faces_about_axis(body: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Re
         Which::Solidcore => Solidcore.faces_about_axis(body, faces, on, dir),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("faces_about_axis: {NO_KERNEL}"))),
+    }
+}
+
+/// How far `body` goes round the line through `on` along `axis` from the side `towards` lies on: the
+/// greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact face stops
+/// rising. A whole turn when a curved face, or an edge that is curved or beside one, crosses that side,
+/// or when an edge or a face can't be read; a flat face with straight edges across it counts by its
+/// corners.
+///
+/// # Errors
+/// A mesh body, an axis or point that is not usable, or the kernel's stop.
+pub fn farthest_turn_about(body: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.farthest_turn_about(body, on, axis, towards),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("farthest_turn_about: {NO_KERNEL}"))),
     }
 }
 

@@ -33,9 +33,13 @@ use cad_geom::det::DetMath;
 pub(crate) mod auto_marks;
 
 mod centre_ends;
+mod cut_line;
 mod detail_region;
+mod grips;
+mod symbol_grips;
 pub(crate) mod text_snap;
 mod view_tools;
+pub(crate) use view_tools::table_snap_lines;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -133,6 +137,9 @@ const MAX_POINTS: usize = 1 << 22;
 const TOLERANCE_PX: f64 = 0.2;
 /// How close the pointer must come to an object's box to be over it, in points.
 pub(crate) const HOVER_BAND: f64 = 6.0;
+/// How close a table's side, or the placing tool's pointer, must come to a line to snap onto it, in
+/// points: twice the hover band, as a corner is easier to reach than an edge.
+const TABLE_SNAP_BAND: f64 = 2.0 * HOVER_BAND;
 /// The paper's corner radius on screen, in points: very slight (D29).
 const PAPER_CORNER: u8 = 4;
 
@@ -325,6 +332,12 @@ pub struct Page {
     /// The parts list under the pointer on the last frame. A table is not one of the selection's
     /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
     parts_list: Option<u64>,
+    /// What the last frame drew, in paint order: Select Other lists what is under the
+    /// pointer from it ([`everything_under`]).
+    objects: Arc<[SheetObject]>,
+    /// What was chosen from that list last, and the list: a right-click that finds the same objects
+    /// again is about it.
+    chosen: Option<(Vec<Under>, Under)>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -353,6 +366,8 @@ impl Default for Page {
             auto_marks: Default::default(),
             hover: None,
             parts_list: None,
+            objects: Arc::from([]),
+            chosen: None,
             drawn_at: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
@@ -514,6 +529,94 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
     app.drawing_workspace.page.parts_list
 }
 
+/// Something under the pointer on the sheet, as Select Other lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Under {
+    /// An object of the drawing, by its id.
+    Object(u64),
+    /// An automatic centre mark, or centre line: part of its view, picked on its own.
+    AutoMark(auto_marks::Which),
+}
+
+impl Under {
+    /// Whether it is selected, or for an automatic mark picked.
+    fn is_selected(&self, app: &SolveApp) -> bool {
+        match self {
+            Self::Object(id) => app.session.selection.iter().any(|sel| matches!(sel, solidcraft_engine::Sel::Drawing { object, .. } if object == id)),
+            Self::AutoMark(which) => auto_marks::is_picked(app, which),
+        }
+    }
+}
+
+/// One row of Select Other on a sheet.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub under: Under,
+    /// Its name in the browser.
+    pub label: String,
+    pub icon: &'static str,
+}
+
+/// Everything under screen point `at` on the sheet the last frame drew: what a click there selects
+/// first, then what lies beneath it. An automatic centre mark or line comes before the view it is
+/// part of and after what is placed over that; beneath a table, which isn't selected, none is found.
+pub(crate) fn everything_under(app: &SolveApp, at: Pos2) -> Vec<Under> {
+    let page = &app.drawing_workspace.page;
+    let (Some((_, on_screen)), Ok(drawing)) = (page.drawn_at, app.session.drawing(drawing_scene::CMD)) else { return Vec::new() };
+    let point = on_screen.paper(at);
+    let hits = drawing_scene::hits(&page.objects, point, HOVER_BAND / on_screen.scale);
+    let covered = hits.first().is_some_and(|hit| matches!(hit.kind, ObjectKind::PartsList | ObjectKind::RevisionTable));
+    let mut all: Vec<_> = hits.into_iter().map(|hit| hit.object).filter(|object| drawing.has_object(*object)).collect();
+    let beneath = all.split_off(all.iter().take_while(|object| drawing.view(**object).is_none()).count());
+    let marks = if covered { Vec::new() } else { auto_marks::all_at(app, point, on_screen) };
+    let marks = marks.iter().map(|mark| Under::AutoMark(auto_marks::Which::of(mark)));
+    let all = all.into_iter().map(Under::Object).chain(marks).chain(beneath.into_iter().map(Under::Object));
+    // A click on a section's cutting line selects the section ([`drawing_scene::hit_sheet`]).
+    let cut = auto_marks::cut_at(app, point, on_screen).map(Under::Object);
+    cut.iter().cloned().chain(all.filter(|under| Some(under) != cut.as_ref())).collect()
+}
+
+/// The rows of Select Other at screen point `at`: [`everything_under`] it, by name.
+pub(crate) fn listed_under(app: &SolveApp, at: Pos2) -> Vec<Listed> {
+    let Some(sheet) = active_sheet(app) else { return Vec::new() };
+    let row = |under: Under| {
+        let (label, icon) = match &under {
+            Under::Object(id) => crate::drawing_workspace::browser::object_name(app, sheet, *id)?,
+            Under::AutoMark(mark) if mark.line => (tr!(app, "ui.drawing_panel.center_line").to_owned(), "drawing_centre_line"),
+            Under::AutoMark(_) => (tr!(app, "ui.drawing_panel.center_mark").to_owned(), "drawing_centre_mark"),
+        };
+        Some(Listed { under, label, icon })
+    };
+    everything_under(app, at).into_iter().filter_map(row).collect()
+}
+
+/// Select `under`, chosen in Select Other opened at `at`: with `add` beside what is selected, with
+/// `toggle` out of it if it is in. An automatic mark takes the selection's place.
+pub(crate) fn choose(app: &mut SolveApp, at: Pos2, under: Under, add: bool, toggle: bool) {
+    let list = everything_under(app, at);
+    match &under {
+        Under::Object(object) => {
+            let Ok(drawing) = app.session.drawing(drawing_scene::CMD).map(|drawing| drawing.id) else { return };
+            crate::viewport::select(app, Some(solidcraft_engine::Sel::Drawing { drawing, object: *object }), add, toggle);
+        }
+        Under::AutoMark(which) => {
+            if let Some(mark) = auto_marks::find(app, which) {
+                auto_marks::pick(app, mark);
+            }
+        }
+    }
+    app.drawing_workspace.page.chosen = Some((list, under));
+}
+
+/// What was chosen from the things in `list` last, while it is still selected: the menu opened on
+/// the same things again is about it, not about what covers it. Of two marks as near the pointer,
+/// either may come first, so their order says nothing.
+pub(crate) fn chosen_from(app: &SolveApp, list: &[Under]) -> Option<Under> {
+    let (of, chosen) = app.drawing_workspace.page.chosen.as_ref()?;
+    let same = of.len() == list.len() && of.iter().all(|under| list.contains(under));
+    (same && chosen.is_selected(app)).then(|| chosen.clone())
+}
+
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
 /// page's hover uses: the view it is in and the body that drew it. Returns `None` over empty
 /// canvas or before the sheet has been drawn.
@@ -543,20 +646,15 @@ pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
     view_tools::clear(app) || auto_marks::clear(app)
 }
 
-/// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
-/// inside its view: `None` where something placed on the view is under the pointer (#34859).
-pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene::AutoMarkState> {
-    let (_, on_screen) = app.drawing_workspace.page.drawn_at?;
-    let over_placed = match &app.drawing_workspace.page.hover {
+/// Whether the pointer was on something placed on a view, or beside one, on the last frame: it
+/// covers the view's automatic centre marks and lines (#34859).
+pub(crate) fn over_placed(app: &SolveApp) -> bool {
+    match &app.drawing_workspace.page.hover {
         Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
             app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
         }
         _ => false,
-    };
-    if over_placed {
-        return None;
     }
-    auto_marks::at(app, on_screen.paper(at), on_screen)
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -775,13 +873,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         return false;
     };
     select_sheet(app, sheet);
+    crate::drawing_workspace::say_other_projection(app, ui.ctx(), &drawing);
     let t = Tokens::get();
     let canvas = ui.max_rect();
     let (stage, paper, colours) = sheet_colours(app);
     ui.painter().rect_filled(canvas, 0.0, stage);
     app.viewport.rect = Some(canvas);
     crate::viewport::refresh_layout(app, ui.ctx());
-    let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+    // While Select Other is open, a press beside it only closes it, and only its row lights up.
+    let listing = crate::select_other::is_open(app);
+    let response = ui.allocate_rect(canvas, if listing { Sense::hover() } else { Sense::click_and_drag() });
     let (view, working) = match scene_for_frame(app, sheet) {
         Ok(view) => view,
         Err(e) => {
@@ -789,7 +890,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             return true;
         }
     };
-    auto_marks::keep(app, view.auto_marks.clone());
+    auto_marks::keep(app, view.auto_marks.clone(), view.cuts.clone());
     // A view worked out beside the window, or text waiting for its font: look again soon.
     if working || view.waiting_for_fonts {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -819,7 +920,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
+    if !owns_tools
+        || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.cuts, &view.stale, &view.balloons, &view.centres)
+    {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -877,7 +980,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if app.drawing_workspace.page_view != 0 {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
-    let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
+    let hover_screen = response.hover_pos().filter(|p| !listing && !crate::shell::covered(app, *p));
     // Views and annotations use sheet coordinates throughout the unobstructed canvas.
     // Preview them with the same clip as their ink. Images and the title block stay on paper.
     let hover = hover_screen.map(|p| at.paper(p)).filter(|p| p.is_finite());
@@ -896,7 +999,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_section {
         crate::drawing_workspace::section::follow_sheet(app, sheet);
         if let Some(point) = hover {
-            crate::drawing_workspace::section::on_sheet(app, &painter, at, &view.objects, sheet, point, response.clicked());
+            let drawn = crate::drawing_workspace::section::Drawn { objects: &view.objects, marks: &view.mark_middles };
+            crate::drawing_workspace::section::on_sheet(app, &painter, at, drawn, sheet, point, response.clicked());
         }
     }
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
@@ -907,18 +1011,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = hover {
         crate::drawing_workspace::note::on_sheet(app, &painter, at, point, sheet, response.clicked());
     }
-    // Read before the tool runs, as the note's: the click that places a list opens its panel, and
-    // isn't the sheet's own click too.
-    let placing_parts_list = owns_tools && crate::drawing_workspace::placing_parts_list(app);
-    if placing_parts_list
-        && let Some(point) = hover
-        && let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet)
-    {
-        // Twice the hover band: a corner is easier to reach than an edge.
-        let band = 2.0 * HOVER_BAND / at.scale;
-        // Its corners are those of the sheet as drawn, zone strip included (#26830).
-        let resolved = drawing.resolved_sheet(record).map(std::borrow::Cow::into_owned).unwrap_or_else(|_| record.as_ref().clone());
-        crate::drawing_workspace::parts_list::on_sheet(app, &painter, at, &resolved, point, band, response.clicked());
+    // Read before the tool runs, as the note's: the click that places a table (and opens a list's
+    // panel) isn't the sheet's own click too.
+    let placing_table = owns_tools && crate::drawing_workspace::placing_parts_list(app);
+    if placing_table && let Some(point) = hover {
+        // The suppress-snap keys held: the table goes where the pointer has it, as when it is dragged.
+        let off = crate::prefs::suppress_sketch_snap_held(app, ui.input(|input| input.modifiers));
+        let band = if off { 0.0 } else { TABLE_SNAP_BAND / at.scale };
+        crate::drawing_workspace::table_place::on_sheet(app, &painter, at, &drawing, &view.objects, sheet, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
@@ -991,7 +1091,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_section
         || placing_break
         || placing_note
-        || placing_parts_list
+        || placing_table
         || placing_dimension
         || placing_balloon
         || placing_image
@@ -999,7 +1099,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_centre_line
         || placing_tag
         || gdt_clicks;
-    view_tools::Canvas {
+    let refused = view_tools::Canvas {
         interactive: owns_tools,
         at,
         painter: &painter,
@@ -1007,6 +1107,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         drawing: &drawing,
         sheet,
         objects: &view.objects,
+        cuts: &view.cuts,
         stale: &view.stale,
         balloons: &view.balloons,
         centres: &view.centres,
@@ -1018,7 +1119,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit_sheet(&view.objects, &view.cuts, p, HOVER_BAND / at.scale)).or(annotation);
     // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
     let hovered_mark = hover
         .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
@@ -1031,6 +1132,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.parts_list =
         hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
+    app.drawing_workspace.page.objects = view.objects.clone();
+    // A choice from Select Other ends with its selection: selecting the same object again later,
+    // on its own, says nothing about what covers it elsewhere.
+    if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, chosen)| !chosen.is_selected(app)) {
+        app.drawing_workspace.page.chosen = None;
+    }
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
     // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools
@@ -1045,23 +1152,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::context_menu::open(app, point, held);
         }
     }
+    // A double-click on an arrow of a section's cutting line flips the section (#32740); elsewhere on
+    // the line it opens the section's options, as a double-click on the section does.
+    let sheet_grips = grips::Sheet { drawing: &drawing, objects: &view.objects, cuts: &view.cuts, centres: &view.centres, stale: &view.stale };
+    let flipped = owns_tools
+        && response.double_clicked()
+        && !placing
+        && response.interact_pointer_pos().is_some_and(|screen| cut_line::flip_at(app, at, sheet_grips, screen));
     if owns_tools
         && response.double_clicked()
         && !placing
+        && !flipped
         && let Some(hit) = hit
     {
-        let opens = matches!(
-            hit.kind,
-            ObjectKind::View
-                | ObjectKind::Dimension
-                | ObjectKind::Note
-                | ObjectKind::Balloon
-                | ObjectKind::PartsList
-                | ObjectKind::RevisionTable
-                | ObjectKind::RevisionTag
-                | ObjectKind::FeatureFrame
-                | ObjectKind::DatumFeature
-        );
+        let opens = crate::drawing_workspace::kinds::double_click_opens(hit.kind);
         let kind = opens.then(|| crate::drawing_workspace::page_for(&drawing, hit.object)).flatten();
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
         let at = response.interact_pointer_pos().or_else(|| response.hover_pos());
@@ -1075,7 +1179,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools
         && response.double_clicked()
         && !placing
-        && !hit.is_some_and(|hit| drawing.has_object(hit.object) || matches!(hit.kind, ObjectKind::PartsList | ObjectKind::RevisionTable))
+        && !hit.is_some_and(|hit| drawing.has_object(hit.object) || crate::drawing_workspace::kinds::covers_title_cells(hit.kind))
         && let (Some(point), Some(at)) = (on_paper, response.interact_pointer_pos())
     {
         crate::drawing_workspace::edit_title_cell(app, sheet, point, at);
@@ -1094,15 +1198,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    // Select Other lights what its row stands for, and nothing else, to tell it from what covers it.
+    let listed = crate::select_other::hovered_on_sheet(app).cloned();
+    match &listed {
+        Some(Under::Object(object)) => lit = vec![*object],
+        Some(Under::AutoMark(_)) => lit.clear(),
+        None => {}
+    }
     lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
+    match &listed {
+        Some(Under::Object(_)) => {}
+        Some(Under::AutoMark(which)) => auto_marks::paint_listed(app, &painter, at, which),
+        None => auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref()),
+    }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
+    }
+    if let Some((pointer, words)) = refused {
+        view_tools::say_beside(app, &painter, free_area(app, canvas), pointer, &words);
     }
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
@@ -1114,7 +1232,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
-        let text = tr!("ui.sheet_page.working", count = &waiting.max(1).to_string());
+        let count = waiting.max(1).to_string();
+        let text = match crate::drawing_jobs::percent(app) {
+            Some(percent) => tr!("ui.sheet_page.working_percent", count = &count, percent = &percent.to_string()),
+            None => tr!("ui.sheet_page.working", count = &count),
+        };
         hint(&painter, free_area(app, canvas), &text);
     }
     let area = free_area(app, canvas);
@@ -1155,6 +1277,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // them to that view. The sheet draws no frame-rate readout for the panel to stack on.
     if !app.viewport.card {
         app.frame_rate.top = None;
+        crate::select_other::show(app, ui.ctx());
         crate::operations::show(app, ui, canvas);
     }
     // The shared toasts, as the model and render pages show them: what a command or an export or
@@ -1249,7 +1372,12 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, out_of_date);
+        let mut words = words(&state.status, state.left_out.as_ref(), out_of_date);
+        if let Status::Drawn = &state.status
+            && let Some(parts) = &state.uncut_bodies
+        {
+            words.push(tr!("ui.sheet_page.uncut_warning", count = &parts.count.to_string(), names = &parts.names));
+        }
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1266,6 +1394,18 @@ fn view_states(
             continue;
         }
         let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm));
+        if matches!(state.status, Status::Drawn) && state.left_out.is_none() && !out_of_date {
+            // The section is current and whole. Keep the warning above its title, without D26's
+            // dashed Needs update outline. A cutting-line label has a boundary of its own.
+            if r.intersects(painter.clip_rect()) {
+                let mut visible = r.intersect(painter.clip_rect());
+                for label in objects.iter().filter(|o| o.kind == ObjectKind::ViewLabel && o.object == state.view && o.boundary_mm.is_none()) {
+                    visible.min.y = visible.min.y.min(at.rect(&label.bounds_mm).top() - t.space_4);
+                }
+                said.push((visible, words.join(" · "), colour, state.view));
+            }
+            continue;
+        }
         let stroke = Stroke::new(t.space_2 * 0.75, colour);
         let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
         match &state.status {
@@ -1291,8 +1431,18 @@ fn view_states(
 /// A view's state in words on a chip above its box `r`, for every state alike.
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    // A backend diagnostic can be wider than the space to the right of this view.
+    let clip = painter.clip_rect().shrink(t.space_4);
+    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(1.0));
+    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    if r.intersects(clip) {
+        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
+        if at.y < clip.top() && r.bottom() + t.space_8 + galley.size().y <= clip.bottom() {
+            at.y = r.bottom() + t.space_8;
+        }
+        // Even zoomed into the view, keep the words within the visible sheet area.
+        at.y = at.y.max(clip.top());
+    }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
     painter.galley(at, galley, colour);
@@ -1324,15 +1474,22 @@ fn say_undrawn(painter: &egui::Painter, at: &OnScreen, drawing: &solidcraft_engi
     }
 }
 
-/// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
-/// "Needs update"). Nothing for a
-/// view drawn and current.
-pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
+/// What is missing from a view, why it draws nothing, and whether it needs an update.
+fn words(status: &Status, left_out: Option<&drawing_scene::ViewOmission>, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
-        Status::Drawn => {}
+        Status::Drawn => match left_out {
+            Some(drawing_scene::ViewOmission::Tessellation(why)) => {
+                words.push(tr!("ui.sheet_page.left_out", reason = &crate::i18n::tr_diagnostic(why)))
+            }
+            Some(drawing_scene::ViewOmission::PerforationLimit(count)) => {
+                words.push(tr!("ui.sheet_page.perforation_limit", count = &count.to_string()))
+            }
+            Some(drawing_scene::ViewOmission::Perforations(_)) => words.push(tr!("ui.sheet_page.perforations_invalid").to_owned()),
+            None => {}
+        },
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
-        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = &crate::i18n::tr_diagnostic(why))),
     }
     if out_of_date {
         words.push(tr!("ui.sheet_page.needs_update").to_owned());

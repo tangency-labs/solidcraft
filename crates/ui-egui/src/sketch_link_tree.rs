@@ -48,6 +48,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             }
         }
         LinkSource::Body { body } => name(body),
+        LinkSource::FeatureBodies { feature } => name(&app.session.doc.feature_label(*feature)),
         LinkSource::Vertex { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.vertex_named").to_string()
@@ -752,6 +753,28 @@ mod tests {
         let receiver = h.app.session.active_sketch.unwrap();
         let stored = h.app.session.doc.sketch(receiver).unwrap().link(&link).unwrap();
         assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), Some(vec![a1]));
+    }
+
+    /// Edit Link takes a whole feature too, as Project does: the link then follows that feature's
+    /// bodies.
+    #[test]
+    fn edit_link_takes_a_feature_as_the_new_source() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let size = |x: i32| json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]});
+        h.app.run("solid.box", size(0)).unwrap();
+        let other = h.app.run("solid.box", size(40)).unwrap()["feature"].as_u64().unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let r = h.app.run("sketch.project", json!({"refs":[{"edge":[5, 0, 10]}]})).unwrap();
+        let link = r["links"][0]["link"].as_str().unwrap().to_string();
+        let refs = crate::tools::projection_preselection(&h.app.session.doc, &[solidcraft_engine::Sel::Feature { id: other }]).unwrap();
+        for (cmd, params) in crate::sketch_link_edit::commands(&h.app, &link, &refs, true).unwrap() {
+            h.app.run(&cmd, params).unwrap();
+        }
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let now = sk.link(&link).unwrap();
+        assert!(matches!(now.source, LinkSource::FeatureBodies { feature } if feature == other), "{:?}", now.source);
+        assert!(!now.lost && !sk.link_curves(&link).is_empty(), "the feature's outline is in the sketch");
     }
 
     /// Edit Link on included 3D geometry, which has no dialog, starts its pick in the model. OK on the Project dialog with

@@ -18,6 +18,22 @@ fn dropped_fields_are_named_and_put_back() {
     assert_eq!(said.notice(), "Saved by a newer App (format 9, this version reads up to 8). If something's missing, update.");
 }
 
+/// Every text kept back is told, a field's name too: a record can stand under a name the user gave.
+#[test]
+fn every_text_kept_back_is_told() {
+    let file = json!({"name": "A", "items": [{"id": 1, "size": 2, "by": {"Box 1": ["red"]}}], "named": [{"name": "Box 6", "new": 1}], "extra": {"Box 2": {"x": 1}}});
+    let mut said = NewerFile::new("App", &newer());
+    said.compare(&file, &json!({"name": "A", "items": [{"id": 1, "size": 2}], "named": [{"name": "Box 6"}]}), "placeholder", &[]);
+    said.keep_section("looks", json!({"Box 3": "blue"}), None, "unread");
+    said.keep_element("saved", json!({"of": "Box 4"}), "one".into());
+    said.keep_record("parts", 0, json!({"id": 5, "Box 5": 1}), "one".into());
+    let mut texts = Vec::new();
+    said.texts(&mut |text| texts.push(text.to_string()));
+    for text in ["Box 1", "red", "Box 2", "Box 3", "blue", "Box 4", "Box 5", "Box 6"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+}
+
 /// #38887: a section this build leaves out while it is empty, holding only fields it doesn't know,
 /// was kept whole. Written here since, it takes those fields in, at any depth.
 #[test]
@@ -603,8 +619,9 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
 }
 
 #[test]
-fn an_equation_records_own_curve_comes_before_a_degrees_field() {
-    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
-    assert_eq!(curve_of(&flat), Some("w1"));
-    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
+fn an_equation_records_own_curve_comes_before_a_degrees_or_polar_field() {
+    for tag in ["degrees", "polar"] {
+        assert_eq!(curve_of(&serde_json::json!({"curve": "w1", tag: {"curve": "w2"}})), Some("w1"), "{tag}");
+        assert_eq!(curve_of(&serde_json::json!({tag: {"curve": "w2"}})), Some("w2"), "{tag}");
+    }
 }

@@ -416,7 +416,7 @@ impl Writer<'_> {
         // whose arc is not worked out) is written as its form.
         let at = |v: u32| b.vertices.get(v as usize).map(|x| x.point);
         let ends = at(edge.vertices[0]).zip(at(edge.vertices[1]));
-        let on_named = match &edge.nurbs {
+        let on_named = match edge.nurbs.as_deref() {
             Some(_) if named => ends.and_then(|(p, q)| named_interval(edge, p, q)),
             _ => None,
         };
@@ -442,7 +442,7 @@ impl Writer<'_> {
             None => (&edge.curve, on_named),
         };
         let conic = matches!(edge.curve, BCurve::Circle { .. } | BCurve::Ellipse { .. });
-        let (carrier, on_form) = match &edge.nurbs {
+        let (carrier, on_form) = match edge.nurbs.as_deref() {
             Some(form) if !named || (conic && on_named.is_none()) => (form, false),
             Some(_) => (named_curve, true),
             None => (&edge.curve, false),
@@ -451,7 +451,7 @@ impl Writer<'_> {
             Some(written) => written,
             // An arc that cannot start within its first turn without moving its ends past the
             // tolerance is written as its form, which has no turns to take.
-            None => match &edge.nurbs {
+            None => match edge.nurbs.as_deref() {
                 Some(form) => self
                     .carried(edge, form, false, None, &what)?
                     .ok_or_else(|| WriteError::Invalid(format!("{what}: its form")))?,
@@ -584,7 +584,7 @@ impl Writer<'_> {
             })?;
             Ok((c, chart.keeps_normal(), Some(chart)))
         };
-        match &face.nurbs {
+        match face.nurbs.as_deref() {
             Some(_) if as_form(face, b.tolerance) => as_nurbs(),
             Some(form) => {
                 // The named surface, its side from its form's normal; the form itself where the
@@ -893,7 +893,7 @@ fn named_interval(
         BCurve::Ellipse { frame, radii } => (frame, *radii),
         _ => return None,
     };
-    let form = edge.nurbs.as_ref()?;
+    let form = edge.nurbs.as_deref()?;
     let o = frame.origin;
     let norm = |a: [f64; 3]| dot(a, a).sqrt();
     // A homogeneous point's image on the conic's plane, scaled so the conic is the unit circle

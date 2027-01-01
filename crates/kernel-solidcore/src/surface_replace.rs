@@ -1,4 +1,6 @@
 //! Shared-face replacement qualified by exact positive-weight support bounds.
+use std::collections::BTreeMap;
+
 use crate::services::tess::EvalSurface;
 use solidcore_ops::form_surface_replace::{self, SupportFace};
 
@@ -23,6 +25,39 @@ fn support_face(geometry: FaceGeometry, check_wall: bool) -> SupportFace {
 /// The sewn result must be one valid closed shell. History is over `[base, skin]`.
 /// This deliberately does not qualify intersecting or unsupported surfaces.
 pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, tolerance: f64) -> Result<Option<Body>> {
+    let trim = |contacts: &BTreeMap<usize, Vec<usize>>| coincident::cut(base, face, skin, contacts, tolerance);
+    replace_matched_face_by(base, face, skin, cut, tolerance, trim, |b| crate::remove_faces(b, &[face]), crate::stitch_split)
+}
+
+/// [`replace_matched_face`], the face taken off by `remove` and the skin sewn in by `sew` (the
+/// router's, for bodies another kernel holds: that kernel makes them). `None` as well where the
+/// skin lies on walls of `base`: solidcore trims those in their own planes, which no kernel is
+/// asked for, and the caller's boolean makes the cut. The proof reads both bodies' exact faces.
+pub fn replace_matched_face_with(
+    base: &Body,
+    face: usize,
+    skin: &Body,
+    cut: bool,
+    tolerance: f64,
+    remove: impl FnOnce(&Body) -> Result<Body>,
+    sew: impl FnOnce(&[&Body], f64) -> Result<Body>,
+) -> Result<Option<Body>> {
+    replace_matched_face_by(base, face, skin, cut, tolerance, |_| Ok(None), remove, sew)
+}
+
+/// [`replace_matched_face`], with `on_walls` for a skin some of whose faces lie on walls of `base`
+/// (by wall, the skin's faces on it).
+#[allow(clippy::too_many_arguments)]
+fn replace_matched_face_by(
+    base: &Body,
+    face: usize,
+    skin: &Body,
+    cut: bool,
+    tolerance: f64,
+    on_walls: impl FnOnce(&BTreeMap<usize, Vec<usize>>) -> Result<Option<Body>>,
+    remove: impl FnOnce(&Body) -> Result<Body>,
+    sew: impl FnOnce(&[&Body], f64) -> Result<Body>,
+) -> Result<Option<Body>> {
     if !tolerance.is_finite()
         || !(1e-9..=0.1).contains(&tolerance)
         || base.is_surface()
@@ -50,10 +85,10 @@ pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, to
         return Ok(None);
     };
     if !coincident.is_empty() {
-        return coincident::cut(base, face, skin, &coincident, tolerance);
+        return on_walls(&coincident);
     }
-    let open = crate::remove_faces(base, &[face])?;
-    let result = crate::stitch_split(&[&open, skin], tolerance)?;
+    let open = remove(base)?;
+    let result = sew(&[&open, skin], tolerance)?;
     if result.is_surface() || result.shell_count() != 1 || !result.validity().is_empty() {
         return Ok(None);
     }

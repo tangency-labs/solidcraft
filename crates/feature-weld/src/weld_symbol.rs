@@ -71,11 +71,11 @@ pub fn weld_contour_mark(face: Vec2, tangent: Vec2, outward: Vec2, size: f64, co
     let (Some(tangent), Some(outward)) = (unit(tangent), unit(outward)) else {
         return Err(Refused { operation: OP, reason: "a direction is zero" });
     };
-    if tangent.dot(outward).abs() > DIRECTION_TOLERANCE {
+    if cad_geom::section_points::leaning(tangent, outward).abs() > DIRECTION_TOLERANCE {
         return Err(Refused { operation: OP, reason: "the directions are not perpendicular" });
     }
     // Which way the outward normal turns from the tangent: +1 counter-clockwise, -1 clockwise.
-    let sign = (tangent.x * outward.y - tangent.y * outward.x).signum();
+    let sign = cad_geom::section_path::cross2(Vec2::ZERO, tangent, outward).signum();
     let radius = 1.5 * size;
     let offset = radius * 3.0_f64.sqrt() / 2.0;
     let middle = face + outward * (0.5 * size + radius - offset);
@@ -108,7 +108,7 @@ pub fn toes_blended_mark(face: Vec2, tangent: Vec2, outward: Vec2, size: f64) ->
     weld_contour_mark(face, tangent, outward, size, WeldContour::Flush)?;
     let unit = |v: Vec2| v * (1.0 / v.len2().sqrt());
     let (tangent, outward) = (unit(tangent), unit(outward));
-    let sign = (tangent.x * outward.y - tangent.y * outward.x).signum();
+    let sign = cad_geom::section_path::cross2(Vec2::ZERO, tangent, outward).signum();
     let radius = 0.25 * size;
     let middle = face + outward * (0.2 * size + radius);
     // each cup from its end behind the tangent, half a turn through its lowest point

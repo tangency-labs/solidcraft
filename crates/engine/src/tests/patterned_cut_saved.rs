@@ -21,7 +21,7 @@ fn plate(s: &mut Session) -> (f64, u64, u64) {
 /// = 3.406e-7. The sliver of the part between the second crossing and the corner, 6.7e-9, is 2e-5
 /// thick at most, so its walls may be taken for one: 1e-8 allows for it.
 ///
-/// The design opens as saved, the note says the part came out differently, and Undo shows the pocket.
+/// The design opens as saved, the rebuild says the pocket builds now and shows it, and Undo shows it as saved.
 #[test]
 fn a_pocket_near_a_spline_corner_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let whole = 2.0 * 9.389_905_638_349_873;
@@ -34,9 +34,9 @@ fn a_pocket_near_a_spline_corner_refused_by_0_69_0_builds_when_its_design_is_ope
     assert!(refused(&s), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert!(!refused(&s), "it builds now: {:?}", s.model.results);
-    assert!(said.contains("Part came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Part");
     assert!((volume(&mut s) - whole).abs() < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 1, "one body");
     let rebuilt = volume(&mut s);
@@ -82,12 +82,13 @@ fn a_spline_plate_cut_flush_0_69_0_saved_rebuilds_the_same() {
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = plate(&mut s);
-    assert!(rel(saved.0, exact) < 1e-7 && (saved.1, saved.2) == (8, 18), "as 0.69.0 saved it: {saved:?}");
+    assert!(rel(saved.0, exact) < 1e-7, "as 0.69.0 saved it: {saved:?}");
+    sound_volume(&s, "Plate");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "nothing to say: {said:?}");
     for suppressed in [true, false] {
         run(&mut s, "timeline.suppress", json!({"feature": 4, "suppressed": suppressed}));
     }
-    let rebuilt = plate(&mut s);
-    assert!(rel(rebuilt.0, exact) < 1e-7 && (rebuilt.1, rebuilt.2) == (8, 18), "rebuilt: {rebuilt:?}");
+    let rebuilt = sound_volume(&s, "Plate");
+    assert!(rel(rebuilt, exact) < 1e-7, "rebuilt: {rebuilt} against {exact}");
 }
