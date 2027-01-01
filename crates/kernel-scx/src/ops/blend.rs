@@ -9,6 +9,7 @@
 //! solidcore builds it ([`options`]), so that a saved design keeps its shape.
 
 mod refusal;
+mod walls;
 mod warned;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +18,7 @@ use scx_blend::{
     BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice, WallFoot,
 };
 use scx_bodyq::{Tangency, edge_middle, tangent_all_along, tight_body_box};
-use scx_brep::op::{NotHonoured, Warning, WarningKind};
+use scx_brep::op::{NotHonoured, WarningKind};
 use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin, VertexId};
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
@@ -298,36 +299,37 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
         two_faces_at_most(what, 0, body, edge)?;
     }
     let run = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
-    // A chamfer wider than the floor it runs on: on solidcore it ends at the floor's far edge where edges are
-    // kept, one wall stands along all of it and no other edge is picked. Otherwise it cuts on under a wall,
-    // and stops at some parts that stand on the floor.
+    let several_sizes = asks.iter().any(|a| matches!(a.size, Size::Chamfer(Chamfer::Distances { .. } | Chamfer::DistanceAngle { .. })));
+    // A chamfer wider than the floor it runs on is built both ways, and the one that solidcore makes is taken.
     let attempt = |opts: &BlendOptions| {
         let stopped = run(opts)?;
         if what != CHAMFER {
             return Ok(stopped);
         }
-        let keeps = opts.edge_overflow != EdgeOverflow::RollPast;
-        if keeps && stopped.is_err() {
+        let asked = walls::Asked { keeps: opts.edge_overflow != EdgeOverflow::RollPast, two_sizes: several_sizes };
+        if asked.keeps && stopped.is_err() {
             return Ok(stopped);
         }
         let under = run(&BlendOptions { wall_foot: WallFoot::CutUnder, ..opts.clone() })?;
-        Ok(match (stopped, under) {
-            (_, Err(e)) if cut_short(&e) => Err(e),
-            (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Ok(stopped),
-            (Ok(stopped), Ok(under)) if keeps && ends_at_the_foot(asks, &stopped, &under) => Ok(stopped),
-            // Which of the two the chamfer reached isn't told, so only a body where nothing stands on a
-            // face is cut under.
-            (_, Ok(under)) if body.brep().faces().all(|f| f.loops().len() < 2) => Ok(under),
-            (Ok(_), _) => {
-                return Err(not_asked(
-                    what,
-                    "the chamfer is wider than the face beside its edge, and it can't be told whether it is to cut on under what stands behind",
-                ));
-            }
-            (Err(e), _) => Err(e),
-        })
+        let right = match (&stopped, &under) {
+            (_, Err(e)) if cut_short(e) => return Ok(under),
+            (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Some(WallFoot::Stop),
+            (Ok(stopped), Ok(under)) => walls::right_of(body.brep(), asks, asked, stopped, under),
+            (Ok(stopped), Err(_)) => walls::takes_the_floor(body.brep(), asks, asked, stopped).then_some(WallFoot::Stop),
+            // Nothing tells what the chamfer reached, so only a body where nothing stands on a face is cut under.
+            (Err(_), Ok(_)) => body.brep().faces().all(|f| f.loops().len() < 2).then_some(WallFoot::CutUnder),
+            (Err(_), Err(_)) => return Ok(stopped),
+        };
+        match right {
+            Some(WallFoot::Stop) => Ok(stopped),
+            Some(WallFoot::CutUnder) => Ok(under),
+            _ if stopped.is_err() => Ok(stopped),
+            _ => Err(not_asked(
+                what,
+                "the chamfer is wider than the face beside its edge, and it can't be told whether it is to cut on under what stands behind",
+            )),
+        }
     };
-    let several_sizes = asks.iter().any(|a| matches!(a.size, Size::Chamfer(Chamfer::Distances { .. } | Chamfer::DistanceAngle { .. })));
     let refused = |e: &InsertError| refusal::of(what, several_sizes, body, e);
     let (blended, gave_up_edge) = match attempt(opts)? {
         Ok(blended) => (blended, false),
@@ -375,11 +377,15 @@ fn cut_short(e: &InsertError) -> bool {
     matches!(e.kind(), ErrorKind::Cancelled | ErrorKind::Exhausted)
 }
 
+/// Whether `p` and `q` are one place.
+fn near(p: Point3, q: Point3) -> bool {
+    [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6)
+}
+
 /// Whether two blends of one body came out as the same shape: as many faces, edges and corners, and every
 /// edge with its ends and its middle in the same places. On curved walls two blends can be one shape and still
 /// not be the same to the bit.
 fn same_shape(a: &Brep, b: &Brep) -> bool {
-    let near = |p: Point3, q: Point3| [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6);
     let places = |body: &Brep, e: EdgeId| {
         let ends = body.edge(e).into_iter().flat_map(|e| e.ends()).map(|v| body.vertex(v).map(|v| v.point()));
         ends.chain([edge_middle(body, e)]).collect::<Option<Vec<Point3>>>()
@@ -391,21 +397,6 @@ fn same_shape(a: &Brep, b: &Brep) -> bool {
     a.same_content(b)
         || ((a.faces().len(), a.edges().len(), a.vertices().len()) == (b.faces().len(), b.edges().len(), b.vertices().len())
             && a.edges().zip(b.edges()).all(|(x, y)| alike(places(a, x.id()), places(b, y.id()))))
-}
-
-/// Whether `asks` is one edge, and its chamfer ends at a far edge in `stopped` that it goes past in `under`:
-/// that edge is the foot of a wall.
-fn ends_at_the_foot(asks: &[BlendAsk], stopped: &Blended, under: &Blended) -> bool {
-    let ends = |made: &Blended| -> BTreeSet<(EdgeId, EdgeId)> {
-        let at = |w: &Warning| match (w.kind, w.entity) {
-            (WarningKind::PickNotHonoured { why: NotHonoured::DistanceStopsAtEdge { edge } }, Entity::Edge(pick)) => Some((pick, edge)),
-            _ => None,
-        };
-        made.done.report.warnings.iter().filter_map(at).collect()
-    };
-    let (stopped, under) = (ends(stopped), ends(under));
-    let picks: BTreeSet<EdgeId> = asks.iter().flat_map(|a| &a.edges).copied().collect();
-    picks.len() == 1 && stopped.difference(&under).any(|(at, _)| picks.contains(at))
 }
 
 impl Made {
