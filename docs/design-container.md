@@ -202,6 +202,16 @@ and the move's matrix, and its rounds are moved again as it is read
 later features pass through unchanged, its face names and a solved sketch are each
 recorded once. Face names are kept as worked out (saving works out any not asked
 for yet), so a body taken from the file is named exactly as when it was saved.
+The finished beads of the design's welds are kept beside the states (`weld_beads`), as
+exact B-rep in the same `cache/bodies.bin`: per weld its solids, what its builder told of
+them, the boxes it is watched by and the parts it touches. Opening with the same evaluation
+source takes them as built; another build's are drawn until this build has built its own.
+Where its own come out differently on the same parts, the saved ones stay, as a saved body
+does: the open says so, and Use Rebuilt Body shows the rebuilt ones. A file saved with such
+beads marks them (`as_saved`), so the next open compares them again. The
+weld records in `document.json` stay what a weld is: its beads follow its parts, and an edit
+builds them again. A weld without finished beads, or with one that does not read back exactly,
+is built on opening, and a cache without room for everything leaves the beads out first.
 A design whose stored names predate format 14 (marked `?`) saves without a model:
 those names find no face or edge, and the features holding them ask for their
 references to be picked again (a sketch names the projections it lost instead).
@@ -323,6 +333,10 @@ as a list of `[feature, body names]` that the states name by runs of places. Ver
 0.76 wrote the entries into every state after the feature, which grew with the square of the
 features (160 of the 182 MB of a 5,484-feature design's records). Caches written that way are
 still read. Those versions discard a cache with the list and evaluate the design.
+What a feature says on its timeline row beside warnings and errors is kept in the same way
+(`feature_notes`, a list of `[feature, notes]`): the pieces a cut split a body into, how the
+bodies touch that a join kept apart, and how far a hole's start moved to the face. The list is
+left out when no feature says any. A cache without it reads as before, with none of the three.
 When the rest of the
 manifest (the bodies' table, the slices) then leaves too little room, the choice
 is made again within that much less, and the final state alone is always tried.

@@ -55,6 +55,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // 127 -> 128 because the X, Y and Z orbit keys (axis_orbit_keys, #5398) are one more portable Navigation preference.
+    // 128 -> 129 because weld_presets (the personal weld presets, #24180) ride along so a company's profile
+    // can bring its own.
+    // 129 -> 130 because navigator_size (#38988) is one more portable Navigation preference.
     // Count against the independent list below so adding two portable settings in separate
     // changes cannot leave the same stale count in both tests.
     assert_eq!(
@@ -75,6 +79,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "ui_scale",
         "ui_font",
         "navigator_position",
+        "navigator_size",
         "navigator_style",
         "navigator_turn_around",
         "nav_bridge_enabled",
@@ -178,6 +183,28 @@ fn switching_profiles_applies_every_setting_at_once() {
     assert_eq!(h.app.toolbar_custom.panels.get("DESIGN/SOLID/CREATE"), Some(&vec!["solid.box".to_string()]));
 
     assert!(error(&mut h, "settings.profile.apply", json!({"name": "Desk"})).contains("no settings profile"));
+}
+
+/// Weld presets (#24180 W61) come with a company's profile: a person's first start gets them all, a later
+/// switch adds the ones missing and never changes or takes away the person's own.
+#[test]
+fn a_profile_brings_weld_presets_and_keeps_the_person_s_own() {
+    let presets = |rows: &[(&str, f64)]| {
+        let rows: Vec<Value> = rows.iter().map(|(name, a)| json!({"name":name,"settings":{"weld_type":"fillet","size":{"a":a}}})).collect();
+        serde_json::from_value(json!(rows)).unwrap()
+    };
+    let mut h = Harness::new();
+    h.app.preferences.weld_presets = presets(&[("Frame", 5.0), ("Lug", 8.0)]);
+    run(&mut h, "settings.profile.save", json!({"name": "Company"}));
+
+    h.app.preferences.weld_presets = Default::default();
+    let out = run(&mut h, "settings.profile.apply", json!({"name": "Company"}));
+    assert_eq!(out["skipped"], json!([]), "{out}");
+    assert_eq!(h.app.preferences.weld_presets, presets(&[("Frame", 5.0), ("Lug", 8.0)]));
+
+    h.app.preferences.weld_presets = presets(&[("Mine", 4.0), ("frame", 3.0)]);
+    run(&mut h, "settings.profile.apply", json!({"name": "Company"}));
+    assert_eq!(h.app.preferences.weld_presets, presets(&[("Mine", 4.0), ("frame", 3.0), ("Lug", 8.0)]));
 }
 
 /// The quick-access bar (#10223) travels with the toolbar: a profile captures it, survives its
@@ -831,6 +858,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
     &[
         "arcball_orbit",
         "arcball_sensitivity",
+        "axis_orbit_keys",
         "browser_bodies_folders",
         "browser_color_tabs",
         "browser_eye_left",
@@ -882,6 +910,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "navigation_bar",
         "navigator_fit",
         "navigator_position",
+        "navigator_size",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
@@ -955,6 +984,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "viewport_status_details",
         "viewport_status_summary",
         "viewport_theme",
+        "weld_presets",
         "wheel_zoom_speed",
         "zoom_reverse",
         "zoom_stop_at_model",
@@ -983,6 +1013,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, radial_tools.
+    // Test change: one more portable key, axis_orbit_keys.
+    // Test change: one more portable key, weld_presets (the personal weld presets, #24180).
+    // Test change: one more portable key, navigator_size (how large the view navigator is drawn, #38988).
     // Test change: the independent inventory also checks the count above. Require every key
     // exactly once, in order, even if a duplicate were added to both lists.
     assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));

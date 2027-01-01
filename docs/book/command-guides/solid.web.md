@@ -21,6 +21,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Root fillet | Radius along the sides where a wall meets the part. Free ends, top edges and crossings stay sharp. Leave blank or enter 0 for sharp roots. Needs Operation on Join. | 0.04 in where a wall meets the floor. |
 | Draft angle | Tilt both sides of each wall. A positive angle narrows the wall along the pull direction. Leave it empty for parallel walls. | With a 2° draft and a 10 mm wall growing down from the sketch, the base is about 0.7 mm thicker than the top. |
 | Pull direction | Leave it empty to pull back toward the sketch. To set a direction parallel to the wall faces, enter X, Y, Z or a vector such as `[0, 0, -1]`. | Enter Z for a mold that opens upward. With Symmetric on, the same pull applies across the full wall. |
+| Thickness at | Available with a Draft angle. **Sketch** keeps the thickness where the wall is drawn. **Supporting face** keeps it where the wall meets the part, so a taller wall gets thinner at its free end instead of thicker at its base. Each wall is measured on its own face. | A 10 mm tall wall with a 2° draft and 2 mm at its base is about 1.3 mm thick at its free end. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
 | Extend ends (In plane only) | Applies to Automatic ends. Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
 
@@ -47,7 +48,8 @@ The handles are there with Direction on **In plane** and **Normal**. For **Axis 
 
 #### Tips and common mistakes
 
-- With Draft angle, the wall keeps its specified thickness in a plane perpendicular to the pull. That plane passes through the sketch origin for Normal, or through the midpoint between the line's ends for In plane.
+- With Draft angle, the wall keeps its specified thickness in a plane perpendicular to the pull. With Thickness at on Sketch, that plane passes through the sketch origin for Normal, or through the midpoint between the line's ends for In plane.
+- With Thickness at on Supporting face, that plane is the flat face the wall grows onto. The face must be perpendicular to the pull. On a step, draw a separate line for each height, because a drafted wall has its thickness at one height only. On a sloped or curved face, set Pull direction to match a flat part of the support or keep Sketch. With Symmetric on, the face on the thicker side counts.
 - **Do** make the walls between machined pockets at least as thick as you can hold without chatter, and check the end mill can reach the corners between them. The corner radius left is the cutter's radius.
 - **Do** use one Web for the whole grid. It's one feature to change when the rib layout changes.
 - **Do** type the unit with the number when the print uses another unit. In a millimetre design, typing 0.1 in enters 2.54 mm.

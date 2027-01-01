@@ -1,0 +1,98 @@
+{
+  "ar": {
+    "ui.weld.notice.said_edge_no_toes": "لا تُدرَّج الحواف هنا: تغطي الدرزة أطراف الصفائح ولا توجد بجانبها صفيحة تنتهي عليها. تُدرَّج حواف لحام الحافة عند وصلة مائلة.",
+    "ui.weld.notice.said_far_is_arrow": "الجانب الآخر هنا هو زاوية جانب السهم نفسها: لا يوجد لهذه الأجزاء جانب آخر للحام هنا",
+    "ui.weld.notice.said_fillet_no_corner": "تُرك اللحام الزاوي العلوي: لا تشكل الأجزاء في هذا الجانب زاوية تتسع له، فيُلحم الأخدود وحده. التشطيب المحدب يرفع وجهه",
+    "ui.weld.notice.said_fillet_on_strip": "لا يوضع اللحام الزاوي المضاف على أخدود بشريط دعم: ضعه كلحام زاوي مستقل",
+    "ui.weld.notice.said_fillet_round_bend": "لا يوضع اللحام الزاوي العلوي على أخدود حول ثنية: ضعه كلحام زاوي مستقل",
+    "ui.weld.notice.said_mitre_sides_apart": "تعذر إنشاء الدرزة قطعة واحدة حول الزوايا الحادة: لكل جانب من المقطع درزة خاصة تنتهي عند الزاوية.",
+    "ui.weld.notice.said_no_inside": "ليس لهذا الجزء داخل يُلحم (قضيب مصمت أو جدار واحد): اختر جانب السهم",
+    "ui.weld.notice.said_slot_no_back": "لا جانب آخر هنا: يُغطى اللسان في الشق من الأعلى؛ الحم جانبه السفلي بلحام زاوي.",
+    "ui.weld.notice.said_third_bend": "تلتقي ثلاث ثنيات في هذه الزاوية، وتعذر إنشاء ملء لها جميعًا: يملأ اللحام ما بين اثنتين منها كأن الثالثة غير موجودة. تحقق من شكله عند الثنية الثالثة.",
+    "ui.weld.notice.said_toes_plain": "لا تتسع الحواف المتدرجة هنا: ينتهي أحد الأجزاء عند حافة اللحام أو يبتعد عنها. تُرسم الحواف عادية"
+  },
+  "de": {
+    "ui.weld.notice.said_edge_no_toes": "Die Übergänge werden hier nicht verschliffen: Die Naht deckt die Blechenden ab, daneben liegt kein Blech zum Auslaufen. An einer Gehrung werden die Übergänge einer Stirnnaht verschliffen.",
+    "ui.weld.notice.said_far_is_arrow": "Die hier gefundene Gegenseite ist wieder die Ecke der Pfeilseite: Diese Teile haben hier keine Gegenseite zum Schweißen",
+    "ui.weld.notice.said_fillet_no_corner": "Die Kehlnaht darüber entfällt: Auf dieser Seite bilden die Teile keine Ecke für sie, deshalb wird nur die Fuge geschweißt. Eine gewölbte Oberfläche hebt die Naht an",
+    "ui.weld.notice.said_fillet_on_strip": "Die zusätzliche Kehlnaht wird auf einer Fuge mit Badsicherung nicht gelegt: als eigene Kehlnaht anlegen",
+    "ui.weld.notice.said_fillet_round_bend": "Die Kehlnaht darüber wird auf einer Fuge um eine Biegung nicht gelegt: als eigene Kehlnaht anlegen",
+    "ui.weld.notice.said_mitre_sides_apart": "Die Naht ließ sich nicht in einem Stück um die scharfen Ecken legen: Jede Seite des Profils hat eine eigene Naht, die an der Ecke endet.",
+    "ui.weld.notice.said_no_inside": "dieses Teil hat kein Inneres zum Schweißen (ein Vollstab oder eine einzelne Wand): die Pfeilseite wählen",
+    "ui.weld.notice.said_slot_no_back": "Keine Gegenseite hier: Eine Lasche im Schlitz wird oben überdeckt; ihre Unterseite mit einer Kehlnaht schweißen.",
+    "ui.weld.notice.said_third_bend": "An dieser Ecke treffen sich drei Biegungen, und eine Füllung für alle drei war nicht möglich: Die Naht füllt sie zwischen zweien, als gäbe es die dritte nicht. Die Form an der dritten Biegung prüfen.",
+    "ui.weld.notice.said_toes_plain": "Verschliffene Übergänge passen hier nicht: Ein Teil endet am Nahtrand oder fällt dort ab. Die Übergänge werden einfach gezeichnet"
+  },
+  "en": {
+    "ui.weld.notice.said_edge_no_toes": "The toes are not blended here: the bead covers the plates' ends, with no plate beside it to run out on. An edge weld's toes are blended on a mitre.",
+    "ui.weld.notice.said_far_is_arrow": "the other side found here is the arrow side's corner again: these parts have no other side to weld here",
+    "ui.weld.notice.said_fillet_no_corner": "the fillet on top is left out: on this side the parts make no corner it can lie in, so the groove is welded alone. A convex finish raises its face",
+    "ui.weld.notice.said_fillet_on_strip": "the added fillet is not laid on a groove with a backing strip: lay it as a fillet weld of its own",
+    "ui.weld.notice.said_fillet_round_bend": "the fillet on top is not laid on a groove round a bend: lay it as a fillet weld of its own",
+    "ui.weld.notice.said_mitre_sides_apart": "The bead could not be made in one piece round the sharp corners: each side of the section has a bead of its own, which ends at the corner.",
+    "ui.weld.notice.said_no_inside": "this part has no inside to weld (a solid bar or a single wall): pick the arrow side",
+    "ui.weld.notice.said_slot_no_back": "No other side here: a tab in a slot is capped on top; weld its underside with a fillet.",
+    "ui.weld.notice.said_third_bend": "Three bends meet at this corner, and a fill for all three could not be made: the weld fills it between two of them, as if the third were not there. Check its shape at the third bend.",
+    "ui.weld.notice.said_toes_plain": "Blended toes do not fit here: a part ends at the weld's edge, or falls away from it. The toes are drawn plain"
+  },
+  "he": {
+    "ui.weld.notice.said_edge_no_toes": "השוליים אינם ממוזגים כאן: התפר מכסה את קצות הלוחות, ואין לידו לוח להסתיים עליו. שולי ריתוך שפה ממוזגים בחיבור גרונג.",
+    "ui.weld.notice.said_far_is_arrow": "הצד האחר שנמצא כאן הוא שוב הפינה של צד החץ: לחלקים אלה אין כאן צד אחר לריתוך",
+    "ui.weld.notice.said_fillet_no_corner": "ריתוך המילאת שמעל הושמט: בצד זה החלקים אינם יוצרים פינה שבה יוכל לשכון, ולכן המדר מרותך לבדו. גימור קמור מגביה את פניו",
+    "ui.weld.notice.said_fillet_on_strip": "ריתוך המילאת הנוסף אינו מונח על מדר עם פס גיבוי: הניחו אותו כריתוך מילאת נפרד",
+    "ui.weld.notice.said_fillet_round_bend": "ריתוך המילאת שמעל אינו מונח על מדר סביב כיפוף: הניחו אותו כריתוך מילאת נפרד",
+    "ui.weld.notice.said_mitre_sides_apart": "לא ניתן היה ליצור את התפר כיחידה אחת סביב הפינות החדות: לכל צד של החתך תפר משלו, שנגמר בפינה.",
+    "ui.weld.notice.said_no_inside": "לחלק זה אין פנים לריתוך (מוט מלא או דופן יחידה): בחרו את צד החץ",
+    "ui.weld.notice.said_slot_no_back": "אין כאן צד אחר: לשונית בחריץ מכוסה מלמעלה; רתכו את צידה התחתון בריתוך מילאת.",
+    "ui.weld.notice.said_third_bend": "שלושה כיפופים נפגשים בפינה זו, ולא ניתן היה ליצור מילוי לשלושתם: הריתוך ממלא אותה בין שניים מהם, כאילו השלישי אינו קיים. בדקו את צורתו בכיפוף השלישי.",
+    "ui.weld.notice.said_toes_plain": "שוליים ממוזגים אינם מתאימים כאן: חלק נגמר בשפת הריתוך או מתרחק ממנה. השוליים משורטטים רגילים"
+  },
+  "ja": {
+    "ui.weld.notice.said_edge_no_toes": "ここでは止端をなだらかにしません。ビードは板の端を覆い、横に続く板がありません。へり溶接の止端は留め継ぎでなだらかになります。",
+    "ui.weld.notice.said_far_is_arrow": "ここで見つかった反対側は、矢の側と同じ角です。これらの部品には、ここで溶接できる反対側がありません",
+    "ui.weld.notice.said_fillet_no_corner": "上のすみ肉は省かれます。この側には部品がすみ肉の入る角を作らないため、開先だけを溶接します。凸形の仕上げにすると表面が高くなります",
+    "ui.weld.notice.said_fillet_on_strip": "裏当て金のある開先には追加のすみ肉を置けません。別のすみ肉溶接として作成してください",
+    "ui.weld.notice.said_fillet_round_bend": "曲げに沿う開先の上にはすみ肉を置けません。別のすみ肉溶接として作成してください",
+    "ui.weld.notice.said_mitre_sides_apart": "鋭い角を回る一体のビードを作れませんでした。断面の各辺に、角で終わる別々のビードがあります。",
+    "ui.weld.notice.said_no_inside": "この部品には溶接できる内側がありません（中実の棒または 1 枚の壁）。矢の側を選択してください",
+    "ui.weld.notice.said_slot_no_back": "ここに反対側はありません。スロット内のタブは上側を盛ります。下側はすみ肉で溶接してください。",
+    "ui.weld.notice.said_third_bend": "この角では 3 つの曲げが出会いますが、3 つすべてを埋める形を作れませんでした。3 つ目がないものとして 2 つの間を埋めます。3 つ目の曲げでの形を確認してください。",
+    "ui.weld.notice.said_toes_plain": "ここではなだらかな止端は収まりません。部品が溶接の縁で終わるか、そこから離れています。止端はそのまま描かれます"
+  },
+  "ko": {
+    "ui.weld.notice.said_edge_no_toes": "여기서는 토우를 매끄럽게 하지 않습니다. 비드가 판의 끝을 덮고 옆에 이어질 판이 없습니다. 변두리 용접의 토우는 연귀 이음에서 매끄럽게 됩니다.",
+    "ui.weld.notice.said_far_is_arrow": "여기서 찾은 반대쪽은 화살표 쪽과 같은 코너입니다. 이 부품들에는 여기에 용접할 반대쪽이 없습니다",
+    "ui.weld.notice.said_fillet_no_corner": "위의 필렛은 생략됩니다. 이쪽에서는 부품들이 필렛이 놓일 코너를 이루지 않아 그루브만 용접합니다. 볼록 마감을 하면 표면이 높아집니다",
+    "ui.weld.notice.said_fillet_on_strip": "받침쇠가 있는 그루브에는 추가 필렛을 놓지 않습니다. 별도의 필렛 용접으로 만드십시오",
+    "ui.weld.notice.said_fillet_round_bend": "굽힘을 따라가는 그루브 위에는 필렛을 놓지 않습니다. 별도의 필렛 용접으로 만드십시오",
+    "ui.weld.notice.said_mitre_sides_apart": "날카로운 코너를 돌아 한 덩어리로 비드를 만들 수 없었습니다. 단면의 각 변에 코너에서 끝나는 별도의 비드가 있습니다.",
+    "ui.weld.notice.said_no_inside": "이 부품에는 용접할 안쪽이 없습니다(속이 찬 봉 또는 벽 하나). 화살표 쪽을 선택하십시오",
+    "ui.weld.notice.said_slot_no_back": "여기에는 반대쪽이 없습니다. 슬롯에 끼운 탭은 위쪽을 덮습니다. 아래쪽은 필렛으로 용접하십시오.",
+    "ui.weld.notice.said_third_bend": "이 코너에서 세 굽힘이 만나며 셋 모두를 채우는 형상을 만들 수 없었습니다. 셋째가 없는 것처럼 두 굽힘 사이를 채웁니다. 셋째 굽힘에서의 형상을 확인하십시오.",
+    "ui.weld.notice.said_toes_plain": "여기에는 매끄러운 토우가 맞지 않습니다. 부품이 용접 가장자리에서 끝나거나 그곳에서 멀어집니다. 토우는 일반 형상으로 그려집니다"
+  },
+  "vi": {
+    "ui.weld.notice.said_edge_no_toes": "chân mối hàn không được làm êm ở đây: đường hàn phủ đầu các tấm, không có tấm nào bên cạnh để thoải ra. Chân của mối hàn mép được làm êm ở mối nối vát góc.",
+    "ui.weld.notice.said_far_is_arrow": "phía kia tìm thấy ở đây lại chính là góc của phía mũi tên: các chi tiết này không có phía kia để hàn ở đây",
+    "ui.weld.notice.said_fillet_no_corner": "mối hàn góc phía trên được bỏ: ở phía này các chi tiết không tạo góc cho nó, nên chỉ hàn rãnh. Bề mặt lồi sẽ nâng mặt mối hàn lên",
+    "ui.weld.notice.said_fillet_on_strip": "mối hàn góc thêm không đặt được lên rãnh có tấm lót: hãy tạo nó thành một mối hàn góc riêng",
+    "ui.weld.notice.said_fillet_round_bend": "mối hàn góc phía trên không đặt được lên rãnh quanh chỗ uốn: hãy tạo nó thành một mối hàn góc riêng",
+    "ui.weld.notice.said_mitre_sides_apart": "không tạo được đường hàn liền một khối quanh các góc nhọn: mỗi cạnh của tiết diện có đường hàn riêng, kết thúc tại góc.",
+    "ui.weld.notice.said_no_inside": "chi tiết này không có mặt trong để hàn (thanh đặc hoặc một vách đơn): hãy chọn phía mũi tên",
+    "ui.weld.notice.said_slot_no_back": "không có phía kia ở đây: tai trong rãnh được phủ ở phía trên; hãy hàn mặt dưới của nó bằng mối hàn góc.",
+    "ui.weld.notice.said_third_bend": "ba chỗ uốn gặp nhau ở góc này và không tạo được phần điền cho cả ba: mối hàn điền giữa hai chỗ uốn, như thể không có chỗ thứ ba. Hãy kiểm tra hình dạng tại chỗ uốn thứ ba.",
+    "ui.weld.notice.said_toes_plain": "chân mối hàn chuyển tiếp êm không vừa ở đây: một chi tiết kết thúc tại mép mối hàn hoặc lùi xa khỏi nó. Chân mối hàn được vẽ thường"
+  },
+  "zh": {
+    "ui.weld.notice.said_edge_no_toes": "此处焊趾不做平滑过渡：焊道覆盖板端，旁边没有可供过渡的板。端边焊缝的焊趾在斜接处才平滑过渡。",
+    "ui.weld.notice.said_far_is_arrow": "此处找到的另一侧仍是箭头侧的同一拐角：这些零件在此处没有可焊接的另一侧",
+    "ui.weld.notice.said_fillet_no_corner": "上方的角焊缝已略去：零件在此侧没有形成可容纳它的拐角，因此仅焊接坡口。选择凸面可使焊缝表面抬高",
+    "ui.weld.notice.said_fillet_on_strip": "带衬垫的坡口上不布置附加的角焊缝：请将其作为单独的角焊缝创建",
+    "ui.weld.notice.said_fillet_round_bend": "绕折弯的坡口上不布置上方的角焊缝：请将其作为单独的角焊缝创建",
+    "ui.weld.notice.said_mitre_sides_apart": "无法绕尖角生成整条焊道：截面的每一侧各有一条在拐角处终止的焊道。",
+    "ui.weld.notice.said_no_inside": "此零件没有可焊接的内侧（实心棒或单面壁）：请选择箭头侧",
+    "ui.weld.notice.said_slot_no_back": "此处没有另一侧：槽中的凸片在顶面封盖；其底面请用角焊缝焊接。",
+    "ui.weld.notice.said_third_bend": "三个折弯在此拐角相交，无法为三者生成填充：焊缝仅填充其中两个折弯之间的部分，视同第三个不存在。请检查第三个折弯处的形状。",
+    "ui.weld.notice.said_toes_plain": "此处无法采用平滑过渡的焊趾：某个零件在焊缝边缘处结束或从该处离开。焊趾按普通形状绘制"
+  }
+}

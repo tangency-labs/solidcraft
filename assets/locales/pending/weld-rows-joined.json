@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.weld.notice.rows_joined": "Now one weld, set as {kept} was: what was set for {gone} is gone."
+  },
+  "ar": {
+    "ui.weld.notice.rows_joined": "أصبحت الآن لحامًا واحدًا بإعدادات {kept}: زال ما كان معيّنًا لـ {gone}."
+  },
+  "he": {
+    "ui.weld.notice.rows_joined": "כעת זהו ריתוך אחד, עם ההגדרות של {kept}: מה שהוגדר עבור {gone} אינו קיים עוד."
+  },
+  "ja": {
+    "ui.weld.notice.rows_joined": "1つの溶接になり、{kept} の設定を使います。{gone} の設定はなくなりました。"
+  },
+  "vi": {
+    "ui.weld.notice.rows_joined": "Nay là một mối hàn, theo thiết lập của {kept}: những gì đã đặt cho {gone} không còn nữa."
+  },
+  "zh": {
+    "ui.weld.notice.rows_joined": "现为一条焊缝，采用 {kept} 的设置：{gone} 的设置已不存在。"
+  }
+}

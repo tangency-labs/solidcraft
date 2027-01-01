@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::{BrowserEntry, FeatureKind, MAX_GROUP_NESTING, PlaneRef};
+use solidcraft_doc::{BodyName, BrowserEntry, FeatureKind, MAX_GROUP_NESTING, PlaneRef};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
@@ -43,9 +43,11 @@ const UNGROUP_CONTRACT: TypedContract<BrowserUngroupParams> = TypedContract::new
 const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
+const NAME_ORDER_CONTRACT: TypedContract<crate::schema::browser::BrowserNameOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
+const SEE_THROUGH_CONTRACT: TypedContract<crate::schema::browser::BrowserSeeThroughParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
 const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
@@ -112,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -179,17 +181,25 @@ pub static COMMANDS: &[CommandSpec] = &[
          The design's standard views, Home and the orbit follow its FRONT and TOP; geometry doesn't move. Saved with the design, an undo step; \
          the viewport turns to the face that was set → front, top (world axes) or null",
     ),
+    CommandSpec::new("browser.name_order", "Sort Placements by Name", crate::checked!("browser.name_order", name_order))
+        .icon("reorder")
+        .noundo()
+        .contract(&NAME_ORDER_CONTRACT)
+        .output(output_schema_for::<BrowserOrdered>)
+        .params("path: [occurrence ids] ([] for the root), direction: ascending|descending|manual. Sorts each folder separately. Saves the Browser order for this placement only, without an Undo step."),
     CommandSpec::new("browser.order", "Order Browser Items", crate::checked!("browser.order", order))
         .icon("reorder")
         .contract(&ORDER_CONTRACT)
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .for_viewing()
         .icon("eye")
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
         .output(output_schema_for::<ShownHiddenBody>)
         .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
+        .for_viewing()
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -199,10 +209,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or every weld's beads: c0/welds, or one weld's: c0/welds/<weld id> (its symbol: weld.symbol.visibility)] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes. With tree_folders of welds' beads: the other welds' beads are hidden and every part stays); \
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does, and every weld's beads; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
          A hidden component, Sketches folder or group hides every sketch in it, used or not. \
@@ -220,6 +230,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          each with everything in it). How opaque they are drawn in the modelling view: their appearances stay as they are, and renders and exports don't use it. \
          A body's percentage, those of the placements above it and its appearance's opacity multiply. Saved with the design and undone like browser.visibility",
     ),
+    CommandSpec::new("browser.see_through", "Toggle See-Through", crate::checked!("browser.see_through", see_through))
+        .icon("style_translucent")
+        .contract(&SEE_THROUGH_CONTRACT)
+        .output(output_schema_for::<BrowserOpacityResult>)
+        .params(
+        "bodies?: [body names] and/or paths?: [[occurrence ids]]; without either, the selection: the selected components' placements and the selected \
+         bodies, also those of the selected faces, edges and vertices (nothing selected is an error). Draws what is opaque of them at 40%, as \
+         browser.opacity does; when all of them are see-through already, puts them back to 100%, with the placements above that made them so. \
+         → percent: what was set, 40 or 100; changed: how many bodies and placements it was set for",
+    ),
     CommandSpec::new("occurrence.enable", "Enable/Disable", crate::checked!("occurrence.enable", enable_occurrences))
         .icon("eye")
         .contract(&ENABLE_CONTRACT)
@@ -231,6 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the design and undone like any other change",
         ),
     CommandSpec::new("browser.isolate", "Isolate", crate::checked!("browser.isolate", isolate_selection))
+        .for_viewing()
         .icon("body")
         .key("Ctrl+I")
         .contract(&ISOLATE_CONTRACT)
@@ -241,18 +262,21 @@ pub static COMMANDS: &[CommandSpec] = &[
          an error. clear:true ends the Isolate in effect instead, as browser.unisolate (the viewport status pill's close)",
     ),
     CommandSpec::new("browser.unisolate", "Exit Isolation", crate::checked!("browser.unisolate", unisolate_all))
+        .for_viewing()
         .icon("unisolate")
         .key("Ctrl+Shift+I")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
     CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+B")
         .contract(&SWAP_CONTRACT)
@@ -272,6 +296,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) hides every body that shows, whatever is selected; run again, it shows exactly those bodies and leaves alone the ones that were hidden before or were made since. Showing one of them another way ends that: the next run hides all bodies again. Refused when no body shows and this command hid none. Folders, placements, sketches and an Isolate keep their state. What it hid is remembered while the design is open; the view is saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -279,6 +304,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise; axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_reference", "Show/Hide Reference Geometry", crate::checked!("browser.toggle_reference", toggle_reference))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -286,6 +312,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+E")
         .noundo()
@@ -299,6 +326,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
     CommandSpec::new("browser.expand_visible", "Expand All Visible", crate::checked!("browser.expand_visible", expand_visible))
+        .for_viewing()
         .icon("folder")
         .noundo()
         .contract(&FOLD_CONTRACT)
@@ -311,6 +339,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default, close",
     ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+C")
         .noundo()
@@ -457,7 +486,7 @@ fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder
 }
 
 /// Take entries out of every list of a component's folder: its groups' and the top level's.
-fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
+pub(super) fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
     for g in d.browser_groups.iter_mut().filter(|g| g.component == component && g.folder == folder) {
         g.items.retain(|e| !gone.contains(e));
     }
@@ -467,6 +496,31 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
             d.browser_order.remove(&format!("{component}/{folder}"));
         }
     }
+}
+
+/// Put the item `key` of a component's folder in the group at `path`, names from the folder's top
+/// level down; a group that is not there is made.
+pub(super) fn file_in(d: &mut solidcraft_doc::Document, component: u64, folder: &str, path: &[&str], key: &str) -> Result<()> {
+    let item = BrowserEntry::item(key);
+    take_out(d, component, folder, std::slice::from_ref(&item));
+    let mut parent = None;
+    for name in path {
+        let there = d.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.parent == parent && g.name == *name);
+        let id = match there.map(|g| g.id) {
+            Some(id) => id,
+            None => {
+                let id = d.new_object_id()?;
+                let (name, folder) = ((*name).to_string(), folder.to_string());
+                d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name, component, folder, parent, items: Vec::new() });
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    if let Some(g) = d.browser_groups.iter_mut().find(|g| Some(g.id) == parent) {
+        g.items.push(item);
+    }
+    Ok(())
 }
 
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
@@ -649,6 +703,19 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
         list.splice(at..at, items.iter().cloned());
     }
     reply(cmd, BrowserMoved { items, group: to, param_warnings: Vec::new() })
+}
+
+fn name_order(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.name_order";
+    let params: crate::schema::browser::BrowserNameOrderParams = crate::schema::read(cmd, p)?;
+    let path = params.path.0;
+    if !path.is_empty() {
+        s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if !s.visibility.placement_orders.set(path, params.direction) {
+        return Err(bad(cmd, "too many Browser order choices"));
+    }
+    reply(cmd, BrowserOrdered { param_warnings: Vec::new() })
 }
 
 fn order(s: &mut Session, p: &Value) -> Result<Value> {
@@ -860,10 +927,11 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature and group".into()),
-        Some(_) => {
-            Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature and group", Kind::ALL.len()))
-        }
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol".into()),
+        Some(_) => Err(format!(
+            "`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol",
+            Kind::ALL.len()
+        )),
     }
 }
 
@@ -872,9 +940,10 @@ pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums"
 
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
 /// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
-/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`; or
+/// `c0/welds`, every weld's beads, and `c0/welds/<weld id>`, one weld's.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
-    if crate::origins::folder_path(k).is_some() {
+    if crate::origins::folder_path(k).is_some() || k == Session::WELDS_FOLDER {
         return true;
     }
     // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;
@@ -883,12 +952,10 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
     if component && parts.next() == Some("annotations") {
         let kind = parts.next();
-        // or one weld's symbol in it (W87): c0/annotations/welds/<weld id>
-        let one = match parts.next() {
-            None => true,
-            Some(id) => kind == Some("welds") && id.parse::<u64>().is_ok() && parts.next().is_none(),
-        };
-        return k.len() <= 2048 && one && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+    }
+    if let Some(weld) = k.strip_prefix("c0/welds/") {
+        return weld.parse::<u64>().is_ok();
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
@@ -909,13 +976,16 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
         return Err(bad(cmd, "isolate requires visible:true"));
     }
     if ["folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
-        return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
+        return Err(bad(cmd, "isolate takes `paths` or `items` (bodies, sketches or construction items)"));
     }
     let keys = item_keys(p, cmd)?;
     if keys.is_empty() {
-        return Err(bad(cmd, "isolate needs `paths` or `items` (bodies)"));
+        return Err(bad(cmd, "isolate needs `paths` or `items` (bodies, sketches or construction items)"));
     }
     let world = s.world_state()?;
+    if let Some((folder, features)) = isolated_features(s, &world, &keys) {
+        return isolate_features(s, folder, &features);
+    }
     let keep: Vec<String> = keys
         .iter()
         .map(|k| match shown_item(s, &world, k) {
@@ -957,12 +1027,83 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
         BrowserVisibilityResult {
             visible: true,
             changed: None,
-            isolated: Some(Isolated::Bodies(keep)),
+            isolated: Some(Isolated::Named(keep)),
             hidden_by_folder: Vec::new(),
             visibility,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The Browser folder and the feature ids of the sketches, or of the construction items, that an
+/// Isolate names; `None` when they are not all of one of these two kinds.
+fn isolated_features(s: &Session, world: &solidcraft_doc::ModelState, keys: &[ItemKey]) -> Option<(&'static str, Vec<u64>)> {
+    let found: Vec<(&'static str, u64)> = keys
+        .iter()
+        .map(|key| match (shown_item(s, world, key)?, key) {
+            (Shown::Sketch(id), _) => Some(("sketches", id)),
+            (Shown::Origin(name), ItemKey::Id(id)) if s.doc.feature(*id).is_some_and(|f| f.name == name) => Some(("construction", *id)),
+            (Shown::Origin(name), _) => s.doc.features.iter().find(|f| f.kind.is_construction() && f.name == name).map(|f| ("construction", f.id)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let folder = found.first()?.0;
+    found.iter().all(|(of, _)| *of == folder).then(|| (folder, found.into_iter().map(|(_, id)| id).collect()))
+}
+
+/// Isolate sketches or construction items (#17864): the picked ones are shown, and the others of
+/// the same Browser folder, those of the same component, are hidden with their own eyes. Bodies,
+/// placements and the other folders stay as they are, so this is no Isolate for Unisolate to end.
+fn isolate_features(s: &mut Session, folder: &'static str, keep: &[u64]) -> Result<Value> {
+    let sketches = folder == "sketches";
+    let components: BTreeSet<u64> = keep.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.component).collect();
+    let kept: Vec<&solidcraft_doc::Feature> = keep.iter().filter_map(|id| s.doc.feature(*id)).collect();
+    let mut shown_folders = BTreeSet::new();
+    for f in &kept {
+        folders_holding_item(s, &Session::folder_scope(&s.feature_path(f.component)), f.component, folder, &f.id.to_string(), &mut shown_folders);
+    }
+    let names: Vec<String> = kept.iter().map(|f| f.name.clone()).collect();
+    let others = s.doc.features.iter().filter(|f| components.contains(&f.component) && !keep.contains(&f.id));
+    // A sketch a feature uses is not drawn anyway: hiding it too would keep it hidden once that
+    // feature is gone. Construction items are hidden by name, so one of a kept name stays.
+    let others: Vec<Shown> = others
+        .filter_map(feature_item)
+        .filter(|item| match item {
+            Shown::Sketch(id) => sketches && crate::view::sketch_drawn_unless_hidden(s, *id),
+            Shown::Origin(name) => !sketches && !names.contains(name),
+            _ => false,
+        })
+        .collect();
+    let items: Vec<Shown> =
+        if sketches { keep.iter().map(|id| Shown::Sketch(*id)).collect() } else { names.iter().cloned().map(Shown::Origin).collect() };
+    s.visibility.hidden_folders.retain(|k| !shown_folders.contains(k));
+    set_items_visible(s, &others, false);
+    set_items_visible(s, &items, true);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        "browser.visibility",
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: Some(if sketches { Isolated::Sketches(keep.to_vec()) } else { Isolated::Named(names) }),
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// Adds the tree keys of the Browser folder `folder` under `scope` and of the groups in it, inner
+/// and outer, that hold `item` of `component`.
+fn folders_holding_item(s: &Session, scope: &str, component: u64, folder: &str, item: &str, keys: &mut BTreeSet<String>) {
+    keys.insert(format!("{scope}/{folder}"));
+    for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder && g.has_item(item)) {
+        for id in std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+        {
+            keys.insert(format!("{scope}/g{id}"));
+        }
+    }
 }
 
 /// Tree keys of every `"components"` browser group (and its ancestor groups) holding any
@@ -1003,14 +1144,7 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
             if !world.contains(&names.name(b, component, &path)) {
                 continue;
             }
-            keys.insert(format!("{scope}/bodies"));
-            for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == "bodies" && g.has_item(b)) {
-                for id in std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent))
-                    .take(solidcraft_doc::MAX_GROUP_NESTING + 1)
-                {
-                    keys.insert(format!("{scope}/g{id}"));
-                }
-            }
+            folders_holding_item(s, &scope, component, "bodies", b, &mut keys);
             component_groups_holding_path(s, &path, &mut keys);
         }
     }
@@ -1023,6 +1157,8 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
 /// Keeps what an Isolate is about to change, with the bodies on screen now, unless an earlier
 /// Isolate is still in effect (#8120).
 fn remember_before_isolate(s: &mut Session) {
+    // (welds alone isolated so far: the parts are kept as they are only now)
+    let welds = s.visibility.before_isolate.take_if(|before| before.only_welds);
     if s.visibility.before_isolate.is_some() {
         return;
     }
@@ -1031,7 +1167,53 @@ fn remember_before_isolate(s: &mut Session) {
     s.visibility.remember_before_isolate();
     if let Some(before) = s.visibility.before_isolate.as_mut() {
         before.shown_bodies = shown;
+        if let Some(welds) = welds {
+            (before.hidden_folders, before.hidden_welds) = (welds.hidden_folders, welds.hidden_welds);
+            before.welds_folder_hidden = welds.welds_folder_hidden;
+        }
     }
+}
+
+/// Isolate welds (#24180 W64): the beads named by `keep` (`c0/welds/<weld id>`) stay, shown where they were
+/// hidden, and every other weld's are hidden. Parts and weld symbols stay as they are, and so do the bodies made
+/// from a weld, which show and hide by their own rows.
+fn isolate_welds(s: &mut Session, keep: Vec<String>) -> Result<Value> {
+    let cmd = "browser.visibility";
+    let converted = s.converted_welds();
+    let beads: Vec<String> = s.doc.welds.iter().filter(|w| !converted.contains(&w.id)).map(|w| Session::weld_bead_key(w.id)).collect();
+    if let Some(key) = keep.iter().find(|key| !beads.contains(key)) {
+        return Err(bad(cmd, format!("no weld's beads are `{key}`: isolate takes `tree_folders` of welds only, `c0/welds/<weld id>`")));
+    }
+    let folder_hidden = s.welds_folder_hidden();
+    let v = &mut s.visibility;
+    if v.before_isolate.is_none() {
+        v.remember_before_isolate();
+        if let Some(before) = v.before_isolate.as_mut() {
+            before.only_welds = true;
+        }
+    }
+    v.hidden_folders.retain(|key| !keep.contains(key));
+    let hide: Vec<String> = beads.into_iter().filter(|key| !keep.contains(key) && !v.hidden_folders.contains(key)).collect();
+    v.hidden_folders.extend(hide.iter().cloned());
+    if let Some(before) = v.before_isolate.as_mut() {
+        before.hidden_welds.extend(hide);
+        before.welds_folder_hidden |= folder_hidden;
+    }
+    // (the whole folder's eye closed would keep them hidden)
+    s.set_welds_folder_hidden(false);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: Some(Isolated::Welds(keep)),
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// `occurrence.enable`: turn exact placements on or off. Every path is checked before anything
@@ -1333,10 +1515,24 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
     // not every sketch, construction item and joint the user hid (#22707).
     let Some(before) = s.visibility.before_isolate.take() else {
-        return visibility(s, &json!({ "folder": "bodies", "visible": true }));
+        // a design saved while a weld was isolated opens with the other beads hidden: they come back too (W64)
+        let folders = s.visibility.hidden_folders.len();
+        s.visibility.hidden_folders.retain(|key| !key.starts_with("c0/welds/"));
+        let beads = folders - s.visibility.hidden_folders.len();
+        let mut shown = visibility(s, &json!({ "folder": "bodies", "visible": true }))?;
+        if let Some(changed) = shown.get_mut("changed") {
+            *changed = json!(changed.as_u64().unwrap_or(0) + beads as u64);
+        }
+        return Ok(shown);
     };
-    s.visibility.hidden_bodies = before.hidden_bodies;
-    s.visibility.hidden_occurrences = before.hidden_occurrences;
+    if before.welds_folder_hidden {
+        s.set_welds_folder_hidden(true);
+    }
+    s.visibility.hidden_folders.retain(|key| !before.hidden_welds.contains(key));
+    if !before.only_welds {
+        s.visibility.hidden_bodies = before.hidden_bodies;
+        s.visibility.hidden_occurrences = before.hidden_occurrences;
+    }
     // Isolate only ever shows folders: hide those again, and keep a folder hidden while isolating.
     for key in before.hidden_folders {
         if !s.visibility.hidden_folders.contains(&key) {
@@ -1399,6 +1595,33 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
     }
 }
 
+/// The browser groups that hold bodies, or components and so the bodies in them.
+fn body_groups(doc: &crate::doc::Document) -> HashSet<ObjectId> {
+    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| g.id).collect()
+}
+
+/// Whether the browser folder or group `key` holds bodies in the placement at `path` or in one inside it: its Bodies
+/// folder, or one of `groups` ([`body_groups`]).
+fn holds_bodies_in(key: &str, path: &[u64], groups: &HashSet<ObjectId>) -> bool {
+    let Some((scope, folder)) = key.strip_prefix("o:").and_then(|key| key.rsplit_once('/')) else { return false };
+    let group = || folder.strip_prefix('g').and_then(|id| id.parse().ok()).is_some_and(|id: u64| groups.contains(&ObjectId::numbered(id)));
+    let mut ids = scope.split('/').map(|id| id.parse::<u64>().ok());
+    path.iter().all(|id| ids.next() == Some(Some(*id))) && (folder == "bodies" || group())
+}
+
+/// Whether something in the placement at `path` is hidden that `browser.visibility` with `folder: bodies` and that path
+/// brings back: a body, a placement in it or itself, or a Bodies folder or group there. The hides of the placements
+/// around it do not count.
+pub fn bodies_hidden_in(s: &Session, path: &[u64]) -> bool {
+    let v = &s.visibility;
+    if v.hidden_occurrences.iter().any(|hidden| hidden.starts_with(path)) {
+        return true;
+    }
+    let groups = body_groups(&s.doc);
+    v.hidden_folders.iter().any(|key| holds_bodies_in(key, path, &groups))
+        || (!v.hidden_bodies.is_empty() && s.occurrence_bodies(path, true).is_ok_and(|bodies| bodies.iter().any(|b| v.hidden_bodies.contains(b))))
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1427,15 +1650,24 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 10_000)
             .ok_or_else(|| bad(cmd, "`tree_folders` must list 1..10000 browser folder or group keys"))?;
+        // A script recorded up to 0.77.0 names one weld's symbol by a folder key.
+        let (symbols, keys): (Vec<&Value>, Vec<&Value>) =
+            keys.iter().partition(|k| !contents && !isolate && k.as_str().and_then(solidcraft_doc::weld_symbol_key).is_some());
         // Every key is checked before anything changes.
         let keys: Vec<String> = keys
-            .iter()
+            .into_iter()
             .map(|k| {
                 k.as_str().filter(|k| tree_folder_key(k)).map(str::to_string).ok_or_else(|| {
                     bad(cmd, "a browser folder or group key is `<c0 | o:ids>/<folder | g<group id>>`, such as `c0/bodies` or `o:4/g7`")
                 })
             })
             .collect::<Result<_>>()?;
+        if bool_(p, "isolate").unwrap_or(false) {
+            if !visible || contents {
+                return Err(bad(cmd, "isolate requires visible:true, and no `contents`"));
+            }
+            return isolate_welds(s, keys);
+        }
         // With `contents`, the groups inside each group and every item in them go too (#26012).
         let (keys, items) = if contents { group_contents(s, &keys, cmd)? } else { (keys, Vec::new()) };
         // A component Origin folder's placement has to exist, and showing one is bounded.
@@ -1447,6 +1679,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             shown.extend(keys.iter().filter_map(|key| crate::origins::folder_path(key)));
             if shown.len() > crate::origins::MAX_SHOWN {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
+            }
+        }
+        for id in symbols.into_iter().filter_map(Value::as_str).filter_map(solidcraft_doc::weld_symbol_key) {
+            s.visibility.hidden_weld_symbols.retain(|h| *h != id);
+            if !visible && s.doc.welds.iter().any(|w| w.id == id) {
+                s.visibility.hidden_weld_symbols.push(id);
             }
         }
         for k in &keys {
@@ -1475,8 +1713,14 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        let every_body = str_(p, "folder") == Some("bodies");
+        if ["items", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || (!every_body && p.get("folder").is_some_and(|v| !v.is_null()))
+        {
             return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
+        }
+        if every_body && (!visible || isolate) {
+            return Err(bad(cmd, "`folder: bodies` goes with `paths` only to show every body in them"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if isolate {
@@ -1534,7 +1778,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
         // A placement that is hidden itself is different (#42537): showing it takes back that hide
         // alone, so hiding and showing leaves each body as it was. Unless every body under it is
-        // hidden one by one: then nothing would appear, and they show too.
+        // hidden one by one: then nothing would appear, and they show too. Asked for every body in
+        // them (#42087), they all show.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
@@ -1542,7 +1787,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
                 let bodies = s.occurrence_bodies(path, true)?;
-                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                if every_body || !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
                     shown.extend(bodies);
                 }
             }
@@ -1557,6 +1802,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
+        // Every body in them (#42087): also in the placements inside, in Bodies folders and in groups.
+        if every_body {
+            let groups = body_groups(&s.doc);
+            s.visibility.hidden_occurrences.retain(|hidden| !paths.iter().any(|path| hidden.starts_with(path)));
+            s.visibility.hidden_folders.retain(|key| !paths.iter().any(|path| holds_bodies_in(key, path, &groups)));
+        }
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -2019,14 +2270,11 @@ fn folder_scope(s: &Session, scope: &str) -> Option<(u64, Vec<u64>)> {
     (spelt == scope).then(|| s.occurrence_placement(&path).ok().map(|p| (p.component, path))).flatten()
 }
 
-/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
-fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "browser.opacity";
-    let percent = p
-        .get("percent")
-        .and_then(crate::schema::browser::opacity_percent)
-        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
-    // Every target is found before anything changes.
+/// The percentage `browser.see_through` gives what is opaque.
+const SEE_THROUGH: u8 = 40;
+
+/// The `bodies` and `paths` a display opacity command names, each of which must exist.
+fn opacity_targets(s: &mut Session, p: &Value, cmd: &str) -> Result<(Vec<String>, Vec<Vec<u64>>)> {
     let bodies = match p.get("bodies") {
         None => Vec::new(),
         Some(list) => crate::schema::browser::opacity_bodies(list).ok_or_else(|| bad(cmd, "`bodies` must list 1..10000 body names"))?,
@@ -2035,9 +2283,6 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
         Some(list) => placement_paths(s, list, cmd)?,
     };
-    if bodies.is_empty() && paths.is_empty() {
-        return Err(bad(cmd, "give `bodies`, `paths` or both"));
-    }
     if !bodies.is_empty() {
         let world = s.world_state()?;
         let known: HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
@@ -2045,11 +2290,16 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("no body `{unknown}`")));
         }
     }
+    Ok((bodies, paths))
+}
+
+/// Draw `bodies` and `paths` at `percent`, and answer for `cmd`.
+fn set_opacity(s: &mut Session, cmd: &str, percent: u8, bodies: &[String], paths: &[Vec<u64>]) -> Result<Value> {
     let mut next = (*s.visibility.opacity).clone();
-    for body in &bodies {
+    for body in bodies {
         next.set_body(body, percent);
     }
-    for path in &paths {
+    for path in paths {
         next.set_placement(path, percent);
     }
     if next.len() > solidcraft_doc::MAX_PLACEMENTS {
@@ -2062,6 +2312,61 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let opacity = OpacityState::from(&*s.visibility.opacity);
     reply(cmd, BrowserOpacityResult { percent, changed: bodies.len().saturating_add(paths.len()), opacity, param_warnings: Vec::new() })
+}
+
+/// `browser.see_through`: the targets, or the selection, see-through, or opaque again once all of
+/// them are see-through (#42624).
+fn see_through(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.see_through";
+    let (mut bodies, mut paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        // Select All's whole-body scope counts as its bodies.
+        for item in s.selected_items()?.iter() {
+            if let crate::Sel::Occurrence { path } = item {
+                paths.push(path.clone());
+            } else if let Some(name) = item.body_name().filter(|name| !bodies.iter().any(|b| b == name)) {
+                bodies.push(name.to_owned());
+            }
+        }
+        // A selected placement stands for the bodies in it.
+        for path in &paths {
+            let held = s.occurrence_bodies_shared(path, true)?;
+            bodies.retain(|b| !held.contains(b));
+        }
+    }
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "select a body or component to make see-through"));
+    }
+    let (clear_bodies, opaque_bodies): (Vec<_>, Vec<_>) = bodies.into_iter().partition(|b| s.display_opacity(b) < 1.0);
+    let (clear_paths, opaque_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| s.visibility.opacity.placement_factor(p) < 1.0);
+    if !opaque_bodies.is_empty() || !opaque_paths.is_empty() {
+        return set_opacity(s, cmd, SEE_THROUGH, &opaque_bodies, &opaque_paths);
+    }
+    // What makes a target see-through can be a placement above it.
+    let mut placements = Vec::new();
+    for set in s.visibility.opacity.placements() {
+        let above = clear_paths.iter().any(|p| p.starts_with(&set.path));
+        if above || (!clear_bodies.is_empty() && s.occurrence_bodies_shared(&set.path, true)?.iter().any(|b| clear_bodies.contains(b))) {
+            placements.push(set.path);
+        }
+    }
+    let own: Vec<String> = clear_bodies.into_iter().filter(|b| s.visibility.opacity.body(b) < solidcraft_doc::display_opacity::OPAQUE).collect();
+    set_opacity(s, cmd, solidcraft_doc::display_opacity::OPAQUE, &own, &placements)
+}
+
+/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
+fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.opacity";
+    let percent = p
+        .get("percent")
+        .and_then(crate::schema::browser::opacity_percent)
+        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
+    // Every target is found before anything changes.
+    let (bodies, paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "give `bodies`, `paths` or both"));
+    }
+    set_opacity(s, cmd, percent, &bodies, &paths)
 }
 
 /// The placements a `paths` parameter lists, each of which must exist.
@@ -2801,7 +3106,8 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
                 .filter(|a| a.len() <= 64)
                 .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| bad(cmd, "`path` must list at most 64 occurrence ids"))?;
-            let placement = s.doc.placements().into_iter().find(|(_, at, _)| *at == path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
+            // A known path can be valid even when the bounded walk stops before this copy.
+            let placement = s.doc.path_placement(&path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
             if ids.iter().any(|id| s.doc.feature(*id).is_some_and(|f| f.component != placement.0)) {
                 return Err(bad(cmd, "`path` must be a placement of the features' component"));
             }
@@ -2823,14 +3129,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -2903,7 +3209,9 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3345,6 +3653,21 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
     }
 }
 
+/// The names [`replace_body_names`] would look at in `v`, added to `names`.
+fn collect_body_names(v: Value, names_body: bool, depth: usize, names: &mut BTreeSet<String>) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            names.insert(s);
+        }
+        Value::Array(a) => a.into_iter().for_each(|x| collect_body_names(x, names_body, depth + 1, names)),
+        Value::Object(o) => o.into_iter().for_each(|(k, x)| collect_body_names(x, BODY_KEYS.contains(&k.as_str()), depth + 1, names)),
+        _ => {}
+    }
+}
+
 /// Like [`replace_body_names`], but compares against the pre-remap JSON `orig` and only updates
 /// strings that `remap_bodies` / anchor remapping left untouched (`orig == curr`). Prevents chained
 /// batch renames (`A -> X`, `B -> A`) from applying a second rename pass to already-remapped refs.
@@ -3617,8 +3940,9 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names `body.rename` gives `bodies` (#12341): each in turn takes the first of `name`,
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
 /// included, as they are renamed one after another), no Remove feature and no settings of a body
-/// that is gone keep, no used-up body had beside them ([`used_up_names`]), and no earlier body of
-/// the list took.
+/// that is gone keep, no used-up body had beside them ([`used_up_names`]), no body that isn't in the
+/// model has where a feature uses it together with this one ([`used_together`]), and no earlier body
+/// of the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
@@ -3632,14 +3956,16 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     }
     taken.extend(kept.iter().map(String::as_str));
     taken.extend(used_up_names(s, olds, |n| n.starts_with(name)).into_keys());
+    let together = used_together(s, olds, |n| n.starts_with(name));
+    let apart: HashSet<(&str, &str)> = together.iter().map(|t| (t.source.as_str(), t.name.as_str())).collect();
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
     for old in olds {
-        // Every body, listed name and Remove target can rule out one candidate at most.
-        let tries = taken.len() + out.len() + 1;
+        // Every body, listed name, Remove target and body used together can rule out one candidate at most.
+        let tries = taken.len() + apart.len() + out.len() + 1;
         let pick = (1..=tries)
             .map(|k| if k == 1 { name.to_string() } else { format!("{name} ({k})") })
-            .find(|c| !given.contains(c) && (c == old || !taken.contains(c.as_str())))
+            .find(|c| !given.contains(c) && (c == old || !taken.contains(c.as_str()) && !apart.contains(&(old.as_str(), c.as_str()))))
             .unwrap_or_else(|| format!("{name} ({})", tries + 1));
         given.insert(pick.clone());
         out.push(pick);
@@ -3699,6 +4025,162 @@ fn used_up_names<'a>(s: &'a Session, sources: &[String], wanted: impl Fn(&str) -
             (!only_own_target).then_some((name, at))
         })
         .collect()
+}
+
+/// A body that isn't in the model, and that a feature uses together with a body to rename.
+struct UsedTogether {
+    source: String,
+    name: String,
+    feature: String,
+}
+
+/// The names `wanted` accepts of bodies that aren't in the model (used up, or the feature that makes
+/// them is suppressed, fails or lies past the history marker) and that a feature uses together with one
+/// of the `sources`: the other targets of a join, the other tools of a Combine, another body a sketch
+/// projects. With the source renamed to such a name the feature would use one body twice and leave out
+/// the other once it is back, or leave no body at all (#41557).
+///
+/// A feature uses a body by its name, or picks a feature that makes it. Of two bodies of one name the
+/// one made first keeps it, so only a body used by its name and made after the other is mistaken
+/// ([`mistaken`]). A Combine of the two, one its target and one a named tool, refuses the name itself
+/// ([`remap_feature_bodies`]).
+fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<UsedTogether> {
+    let st = s.model.state();
+    let combined = |a: &str, b: &str, from: usize| {
+        let of = |f: &solidcraft_doc::Feature, a: &str, b: &str| match &f.kind {
+            FeatureKind::Combine { target, tools, .. } => target.0 == a && tools.iter().any(|tool| tool.0 == b),
+            _ => false,
+        };
+        s.doc.features.iter().skip(from).any(|f| of(f, a, b) || of(f, b, a))
+    };
+    // Per source: the feature that holds its name, where that is, and the first feature whose name for it is
+    // that body.
+    let mut held: std::collections::HashMap<&str, (u64, usize, usize)> = std::collections::HashMap::new();
+    let mut found = Vec::new();
+    for (i, f) in s.doc.features.iter().enumerate() {
+        let picked = features_picked(&s.doc, f);
+        // What a picked feature uses by name, the feature that picks it depends on too.
+        let named: Vec<String> = std::iter::once(f).chain(picked.iter().copied()).flat_map(bodies_used).collect();
+        // Read from the features: one that isn't built has no bodies in the model.
+        let made: HashSet<&str> = picked.iter().copied().flat_map(stored_names).collect();
+        let is_gone = |name: &&str| wanted(name) && st.body(name).is_none();
+        let gone: BTreeSet<&str> = named.iter().map(String::as_str).chain(made.iter().copied()).filter(is_gone).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        let by_feature: HashSet<&str> = picked.iter().flat_map(|g| st.feature_body_names(g.id)).chain(made).collect();
+        for source in sources {
+            let by_name = named.contains(source);
+            if !by_name && !by_feature.contains(source.as_str()) {
+                continue;
+            }
+            let Some(maker) = st.body(source).map(|b| b.feature) else { continue };
+            let (holder, at, from) = *held.entry(source.as_str()).or_insert_with(|| {
+                let holder = join_piece_owner(s, &st, source).unwrap_or(maker);
+                let at = s.doc.features.iter().position(|f| f.id == holder);
+                (holder, at.unwrap_or(0), first_reference(s, at, source, &split_pieces(s, holder)))
+            });
+            if f.id == holder || i < from {
+                continue;
+            }
+            for &name in &gone {
+                let gone_by_name = named.iter().any(|n| n == name);
+                if mistaken(s, name, at, by_name, gone_by_name) && !combined(source, name, from) {
+                    found.push(UsedTogether { source: source.clone(), name: name.to_string(), feature: f.name.clone() });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether a feature that uses two bodies would take one for the other if both were called `name`: the
+/// body to rename, held by the feature at `at` and used by its name or not (`by_name`), and the body that
+/// has the name now (`gone_by_name`). The one made first keeps the name, and what uses the other by its
+/// name finds the first. With both made by one feature, or no feature known to make the second, any use
+/// by name counts. A body used up before the one to rename was made leaves its name free.
+fn mistaken(s: &Session, name: &str, at: usize, by_name: bool, gone_by_name: bool) -> bool {
+    let feature = |i: usize| s.doc.features.get(i).map(|f| f.id);
+    let there = |state: &solidcraft_doc::ModelState| state.body(name).is_some();
+    let used_up_before = |made: usize| {
+        made < at
+            && feature(made).and_then(|id| s.model.result(id)).is_some_and(|r| there(&r.state))
+            && feature(at).is_some_and(|id| !there(&s.model.state_before(id)))
+    };
+    let mut makers = s.doc.features.iter().enumerate().filter(|(_, f)| stored_names(f).any(|n| n == name)).map(|(i, _)| i).peekable();
+    if makers.peek().is_none() {
+        return by_name || gone_by_name;
+    }
+    makers.any(|made| !used_up_before(made) && ((made <= at && by_name) || (made >= at && gone_by_name)))
+}
+
+/// The names stored in feature `f` for the bodies it makes. A Frame Member keeps its members' by line.
+fn stored_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
+    let members = match &f.kind {
+        FeatureKind::FrameMember { names, .. } => Some(names.values()),
+        _ => None,
+    };
+    f.stored_body_names().chain(members.into_iter().flatten()).map(String::as_str).filter(|name| !name.is_empty())
+}
+
+/// The features `f` picks for their bodies, those that these pick, and so on.
+fn features_picked<'a>(doc: &'a solidcraft_doc::Document, f: &solidcraft_doc::Feature) -> Vec<&'a solidcraft_doc::Feature> {
+    let picks = |f: &solidcraft_doc::Feature| {
+        let mut ids: Vec<u64> = f.feature_body_ids().iter().map(|id| id.0).collect();
+        // A sketch can project the bodies of a feature.
+        if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+            ids.extend(sketch.links.iter().filter_map(|link| match &link.source {
+                solidcraft_sketch::LinkSource::FeatureBodies { feature } => Some(*feature),
+                _ => None,
+            }));
+        }
+        ids
+    };
+    let mut seen = BTreeSet::new();
+    let mut next = picks(f);
+    let mut out = Vec::new();
+    while let Some(id) = next.pop() {
+        if seen.insert(id)
+            && let Some(picked) = doc.feature(id)
+        {
+            next.extend(picks(picked));
+            out.push(picked);
+        }
+    }
+    out
+}
+
+/// The targets a feature of this kind names itself.
+fn named_targets(kind: &FeatureKind) -> &[BodyName] {
+    match kind {
+        FeatureKind::Extrude { targets, .. }
+        | FeatureKind::Revolve { targets, .. }
+        | FeatureKind::Loft { targets, .. }
+        | FeatureKind::Sweep { targets, .. }
+        | FeatureKind::Pipe { targets, .. }
+        | FeatureKind::SolidSweep { targets, .. }
+        | FeatureKind::Emboss { targets, .. }
+        | FeatureKind::Coil { targets, .. }
+        | FeatureKind::CellGrid { targets, .. }
+        | FeatureKind::LivingHinge { targets, .. }
+        | FeatureKind::Thicken { targets, .. }
+        | FeatureKind::Form { targets, .. } => targets,
+        _ => &[],
+    }
+}
+
+/// The bodies feature `f` uses by name. Targets of the feature's own, named or picked by feature, stand
+/// in place of its participants, which are then not read.
+fn bodies_used(f: &solidcraft_doc::Feature) -> Vec<String> {
+    let mut names = f.kind.input_bodies();
+    if named_targets(&f.kind).is_empty() && f.kind.target_features().is_empty() {
+        names.extend(f.participants.iter().cloned());
+    }
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+        names.extend(sketch.linked_bodies().into_iter().map(str::to_string));
+    }
+    names.extend(solidcraft_doc::feature_face_anchor_bodies(f));
+    names
 }
 
 /// Whether a feature past the history marker makes a body called `name`: no result shows that body,
@@ -3855,31 +4337,31 @@ fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &
     s.refresh_from(&before, false);
     s.selection = selection;
     s.visibility = visibility;
-    follow_moved_body(s, name, &free);
+    follow_moved_bodies(s, &BTreeMap::from([(name.to_string(), free)]));
     true
 }
 
-/// The display state a removed body has under `old` (hidden, locked, opacity, what an Isolate
-/// put back) follows it to `new`, as a rename's refresh does for a body in the model.
-fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
+/// The display state bodies have under their old names (hidden, locked, opacity, what an Isolate
+/// put back) follows each to its new one (`names`), as a rename's refresh does for a body in the
+/// model.
+pub(in crate::cmd) fn follow_moved_bodies(s: &mut Session, names: &BTreeMap<String, String>) {
+    if names.is_empty() {
+        return;
+    }
     let rename = |b: &mut String| {
-        if b == old {
-            *b = new.to_string();
+        if let Some(new) = names.get(b) {
+            b.clone_from(new);
         }
     };
     let v = &mut s.visibility;
     v.hidden_bodies.iter_mut().chain(v.locked_bodies.iter_mut()).for_each(rename);
     if let Some(before) = v.before_isolate.as_mut() {
         before.hidden_bodies.iter_mut().for_each(rename);
-        if before.shown_bodies.remove(old) {
-            before.shown_bodies.insert(new.to_string());
-        }
+        before.shown_bodies = std::mem::take(&mut before.shown_bodies).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
     }
-    if s.bodies_hidden_together.remove(old) {
-        s.bodies_hidden_together.insert(new.to_string());
-    }
+    s.bodies_hidden_together = std::mem::take(&mut s.bodies_hidden_together).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
     let mut opacity = (*v.opacity).clone();
-    opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
+    opacity.rename_bodies(names, &names.values().cloned().collect());
     if opacity != *v.opacity {
         v.opacity = opacity.into();
     }
@@ -4078,6 +4560,24 @@ fn split_pieces(s: &Session, fid: u64) -> Vec<String> {
     after.bodies.iter().filter(|b| b.split_from.is_some() && !had(&b.name)).map(|b| b.name.clone()).collect()
 }
 
+/// The index of the first feature whose `old` is the body that the feature at `at` made (`split`: the
+/// pieces a join there split off). A name can be freed and used again: Remove History removes the
+/// body its kept features build and gives its base feature the same name, as does opening a design
+/// whose rebuild differs (#30886). The features up to the last one whose result has no body of the
+/// old name refer to an earlier body of that name.
+fn first_reference(s: &Session, at: Option<usize>, old: &str, split: &[String]) -> usize {
+    let Some(at) = at else { return 0 };
+    // A join can use up a body and give a piece its name: before the join, the name is that body's.
+    if split.iter().any(|piece| piece == old) {
+        return at;
+    }
+    // Up to its conversion, the name is the mesh's, which keeps it (#31973).
+    if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
+        return at;
+    }
+    s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
+}
+
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
 /// single document pass: pins later counted/derived bodies, updates `fid`'s stored names
 /// (`FrameMember`, `Pattern`, or default/`Import` slots), remaps every other feature via
@@ -4205,28 +4705,7 @@ fn apply_feature_body_renames(
             .collect();
     }
 
-    // A name can be freed and used again: Remove History removes the body its kept features build
-    // and gives its base feature the same name, as does opening a design whose rebuild differs
-    // (#30886). The features up to the last one whose result has no body of the old name refer
-    // to an earlier body of that name, and keep it.
-    let first_ref: BTreeMap<&str, usize> = pairs
-        .iter()
-        .map(|(old, _)| {
-            let from = at.map_or(0, |at| {
-                // A join can use up a body and give a piece its name: before the join, the name is
-                // that body's.
-                if split.contains(old) {
-                    return at;
-                }
-                // Up to its conversion, the name is the mesh's, which keeps it (#31973).
-                if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
-                    return at;
-                }
-                s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
-            });
-            (old.as_str(), from)
-        })
-        .collect();
+    let first_ref: BTreeMap<&str, usize> = pairs.iter().map(|(old, _)| (old.as_str(), first_reference(s, at, old, &split))).collect();
 
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
@@ -4421,8 +4900,10 @@ fn apply_feature_body_renames(
 
 /// Rename the body `given` (or the body a placed copy's name shows) to `name`. With
 /// `move_removed`, a body a Remove feature removed, or another feature used up, under `name` moves
-/// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. Without it, the
-/// name of a removed body is refused, and that of a used-up body is not looked at.
+/// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. So is the name of a
+/// body that isn't in the model and that a feature uses together with this one ([`used_together`]).
+/// Without `move_removed`, the name of a removed body is refused, and that of a used-up body or one that
+/// isn't in the model is not looked at.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
@@ -4461,6 +4942,14 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
             false
         }
     };
+    if move_removed && let Some(UsedTogether { feature, .. }) = used_together(s, std::slice::from_ref(&old), |n| n == name).first() {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{feature}` uses both `{old}` and a body called `{name}` that isn't in the model now (it is used up, or its feature is suppressed, fails or lies past the history marker), so they can't share that name; choose a different body name"
+            ),
+        ));
+    }
     let previous = s.doc.clone();
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
@@ -4486,8 +4975,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 /// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
 /// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
-/// refreshes once. Returns `true` when at least one body was renamed. `timeline.redefine` renames
-/// the bodies of the feature it edits with it, too.
+/// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
     s: &mut Session,
     cmd: &str,
@@ -4509,6 +4997,10 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    // A name the design keeps settings under for a body that is gone (one a Combine used up) is not
+    // free either: a body renamed to it would take or overwrite them (#42592).
+    let kept = super::clipboard::gone_body_names(s);
+
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
     // name a body renamed before it frees (a source whose names shift along its bodies). Next,
     // any body whose target is genuinely blocked outside the remaining batch (another body outside
@@ -4523,9 +5015,9 @@ pub(super) fn rename_import_bodies_batch(
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()) && !kept.contains(target)
+        }) {
             let (old, _slot, target) = pending.remove(at);
             if let Err(e) =
                 validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
@@ -4543,19 +5035,21 @@ pub(super) fn rename_import_bodies_batch(
         }
 
         let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            remove_targets.contains_key(target.as_str()) || kept.contains(target) || !pending_olds.contains(target.as_str())
+        }) {
             let (old, _slot, target) = pending.remove(at);
             let clash = if live_names.contains(target.as_str()) {
                 Some(format!("another body is called `{target}`"))
             } else {
-                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`")).or_else(|| {
+                    kept.contains(target).then(|| format!("`{target}` still keeps the material or other settings of a body that is gone"))
+                })
             };
             let why = clash.as_deref().unwrap_or("");
-            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !kept.contains(c) && !wanted.contains(c));
             // Every taken name can rule out one candidate at most.
-            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let tries = live_names.len() + remove_targets.len() + kept.len() + wanted.len() + 2;
             let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
                 // Already the numbered name an earlier sync gave it.
                 Some(name) if name == *old => {
@@ -4699,6 +5193,75 @@ pub(super) fn rename_import_bodies_batch(
     true
 }
 
+/// Rename bodies feature `fid` makes, `(old, new)` all at once, for `timeline.redefine`: also those a
+/// later feature takes away, which goes on doing so by the new name (#43075). What is kept under the
+/// names of `gone`, bodies the edit takes away, goes when another body takes the name. The caller
+/// has seen that no other body has any of the names. False, with nothing changed, when a feature
+/// can't follow.
+pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, String)], gone: &BTreeSet<String>) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let Some(made) = s.model.result(fid).map(|r| r.state.clone()) else { return false };
+    // Each body is there in the model shown, or else in what the feature made.
+    let shown = s.model.state();
+    let st = if pairs.iter().all(|(old, _)| shown.body(old).is_some()) { shown } else { made };
+    let before = s.doc.clone();
+    let placed = s.doc.body_frames_with_source(&st);
+    let renames: BTreeMap<String, String> = pairs.iter().cloned().collect();
+    let taken: BTreeSet<String> = pairs.iter().map(|(_, new)| new).filter(|new| gone.contains(*new)).cloned().collect();
+    if !taken.is_empty() {
+        s.doc_mut().forget_bodies(&taken);
+    }
+    if apply_feature_body_renames(s, "timeline.redefine", fid, pairs, &renames, &st).is_err() {
+        s.doc = before;
+        return false;
+    }
+    let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(taken.iter().cloned()).collect());
+    s.follow_body_renames_batch(&before, &st, &renames);
+    s.refresh();
+    if !placed.is_empty() {
+        let state = s.model.state();
+        if super::sketch_project::follow_placed_renames_batch_session(s, &state, &placed, &renames) {
+            s.refresh();
+        }
+    }
+    true
+}
+
+/// The body names that the steps after feature `fid` use.
+pub(super) fn names_later_steps_use(s: &Session, fid: u64) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(at) = s.doc.feature_index(fid) else { return names };
+    for f in s.doc.features.iter().skip(at + 1) {
+        names.extend(f.participants.iter().cloned());
+        // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+        names.extend(f.kind.input_bodies());
+        if let Ok(kind) = serde_json::to_value(&f.kind) {
+            collect_body_names(kind, false, 0, &mut names);
+        }
+    }
+    names
+}
+
+/// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
+pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let placed = s.doc.body_frames_with_source(&s.model.state());
+    s.doc_mut().forget_bodies(names);
+    let copies = placed.iter().filter(|(_, own, ..)| names.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(names.iter().cloned()).collect());
+}
+
+/// A body that takes the name of one that is gone is not hidden, locked, see-through or selected for it.
+fn show_as_new(s: &mut Session, shown: BTreeSet<String>) {
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
+}
+
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
 /// plane is no reason to refuse: a lost projection fails a sketch on any plane, and a name is
 /// looked up on its body, not on the plane, so no plane loses one more. On its old plane (`before`,
@@ -4743,14 +5306,40 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
-    let out = match redefine_in_place(s, id, p, cmd, &target) {
-        Ok(out) => out,
-        // A construction plane made after the sketch may be built from features that come after
-        // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
-        // to just after the plane first, in the same step.
-        Err(error) => match later {
-            Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
-            None => return Err(error),
+    // The construction planes the sketch is on now.
+    let on = match &feature.kind {
+        FeatureKind::Sketch { plane, .. } => FeatureKind::ConstructionPlane { plane: plane.clone() }.referenced_features(),
+        _ => Vec::new(),
+    };
+    let out = match later {
+        // In place, the sketch would stay where the plane was saved instead of following it. One
+        // that is on this plane already, in a saved design, moves too when nothing needs it where
+        // it is. Otherwise it is edited in place, and the reply says why it did not move.
+        Some(plane) if s.doc.later_face_plane(vec![plane], id).is_some() => match redefine_after(s, id, plane, p, cmd, &target) {
+            Err(error) if on.contains(&plane) => {
+                let why = match error {
+                    crate::EngineError::BadParams { msg, .. } => msg,
+                    other => other.to_string(),
+                };
+                let mut out = redefine_in_place(s, id, p, cmd, &target)?;
+                let note = format!("the sketch stays where it is in the timeline: {why}");
+                out.note = Some(match out.note.take() {
+                    Some(frame) => format!("{note}; {frame}"),
+                    None => note,
+                });
+                out
+            }
+            moved => moved?,
+        },
+        later => match redefine_in_place(s, id, p, cmd, &target) {
+            Ok(out) => out,
+            // A construction plane made after the sketch may be built from features that come after
+            // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
+            // to just after the plane first, in the same step.
+            Err(error) => match later {
+                Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
+                None => return Err(error),
+            },
         },
     };
     reply(cmd, out)
@@ -4856,11 +5445,14 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
         }
         // Compare the destination in the author frame that the saved sketch will use.
         solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+        // A plane on a face that comes after the sketch is found where the sketch's build finds it.
+        let model = trial.model.state();
+        let state = trial.doc.state_to_build(&model, feature);
         let flipped = match p.get("flip") {
             None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
-                keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+                keep_facing(&trial, &state, id, evaluated_plane, &plane, p.get("attachment").is_none())
             }
-            _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+            _ => super::sketch::flip_param(&trial, &state, p, &plane, cmd)?,
         };
         if let Some(about_y) = flipped {
             plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
@@ -4958,11 +5550,18 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
 /// way, or when either plane cannot be placed (a lost face: nothing to keep).
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
-/// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef, retain: bool) -> Option<bool> {
+/// face, which may have turned since it was picked); without it, its stored plane. `state`: the
+/// model before the sketch.
+fn keep_facing(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    sketch: u64,
+    evaluated: Option<cad_values::Plane>,
+    next: &PlaneRef,
+    retain: bool,
+) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let vals = s.doc.evaluation_values();
-    let state = s.model.state();
     let FeatureKind::Sketch { plane: stored, .. } = &s.doc.feature(sketch)?.kind else { return None };
     // When retaining a local frame, compare the evaluated sketch with the destination
     // carrying that same frame. A replacement rotation is an explicit change of facing,
@@ -4971,14 +5570,14 @@ fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, n
         && retain
     {
         let candidate = PlaneRef::Attached { base: Box::new(next.clone()), attachment: attachment.clone() };
-        (evaluated?, super::sketch::resolve_attached_frame(s, &candidate).ok()?)
+        (evaluated?, super::sketch::resolve_attached_frame(s, state, &candidate).ok()?)
     } else {
         let now = match (stored, evaluated) {
-            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, &state, &state).ok()?,
+            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, state, state).ok()?,
             (_, Some(plane)) => plane,
-            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(&state)).ok()?,
+            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(state)).ok()?,
         };
-        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?)
+        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(state)).ok()?)
     };
     if now.normal().dot(next.normal()) >= -1e-9 {
         return None;
@@ -7065,6 +7664,34 @@ mod tests {
         assert_eq!(names(&s), ["Joined"]);
     }
 
+    /// The same Combine with one more tool, picked by its feature, and after a sketch that projects
+    /// target and tool: the tool was built and used up, not left out of the model, so the Combine
+    /// still says why, in both forms (#41557).
+    #[test]
+    fn rename_body_to_a_used_up_tool_names_the_combine_also_beside_other_uses() {
+        for sketched in [false, true] {
+            let mut s = Session::default();
+            for (name, x) in [("One", 0), ("Two", 5), ("Three", 10)] {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "name": name}));
+            }
+            let mut combine = json!({"target": "Body1", "tools": ["Body2"], "operation": "join", "name": "JoinBoxes"});
+            if sketched {
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1"}, {"body": "Body2"}]}));
+                run(&mut s, "sketch.finish", json!({}));
+            } else {
+                combine["tool_features"] = json!(["Three"]);
+            }
+            run(&mut s, "solid.combine", combine);
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            for params in [json!({"body": "Body1", "name": "Body2"}), json!({"bodies": ["Body1"], "name": "Body2"})] {
+                let error = s.execute("body.rename", &params).unwrap_err().to_string();
+                assert!(error.contains("would be both target and tool of Combine feature `JoinBoxes`"), "{error}");
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            }
+        }
+    }
+
     /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves
     /// to a free numbered name and the Remove follows it, so it still removes that body and not
     /// the renamed one (#6042), now and after a rebuild from the saved design.
@@ -7259,6 +7886,274 @@ mod tests {
         assert_eq!(names(&s), ["A", "B (2)"]);
         assert_eq!(combined_by(&s, "JoinB").1, ["B"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    /// Boxes `A` and `peg`, 20 x 12 x 8 each, that overlap by 8, made in the order `made`.
+    fn overlapping_a_and_peg(made: [&str; 2]) -> Session {
+        let mut s = Session::default();
+        for name in made {
+            let x = if name == "A" { 0 } else { 12 };
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 12, "height": 8, "corner": [x, 0, 0], "operation": "new", "body_name": name, "name": format!("Box{name}")}),
+            );
+        }
+        s
+    }
+
+    fn suppress_peg(s: &mut Session, suppressed: bool) {
+        run(s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": suppressed}));
+    }
+
+    fn sorted_volumes(s: &mut Session) -> Vec<f64> {
+        let measured = run(s, "inspect.measure", json!({}));
+        let mut volumes: Vec<f64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        volumes.sort_by(f64::total_cmp);
+        volumes
+    }
+
+    /// One feature uses `A` and `peg`, whose box is suppressed (#41557). With A renamed to `peg` it used
+    /// one name twice: a join left no body at all, a cut with both as tools lost one cut, each without a
+    /// message. The rename names the feature and changes nothing; a list takes the next free number.
+    /// Either way the design is whole once `peg` is back. So it is where the name is given: the body made
+    /// first keeps it then, and the other is picked by the feature that makes it.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_used_with_it_is_refused() {
+        let join = json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "name": "Both"});
+        let with = |more: Value| {
+            let mut p = join.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        // 2 x 1,920, less the 768 both hold, and 6 of the third box's 8 above them: 3,360.
+        // With each: the body that, made first, lets A have the name.
+        for (command, params, given, expected) in [
+            ("solid.box", with(json!({"targets": ["A", "peg"]})), vec![], vec![3360.0]),
+            ("solid.box", with(json!({"targets": ["peg"], "target_features": ["BoxA"]})), vec!["peg"], vec![3360.0]),
+            ("solid.box", with(json!({"targets": ["A"], "target_features": ["Boxpeg"]})), vec!["A"], vec![3360.0]),
+            ("solid.box", with(json!({"target_features": ["BoxA", "Boxpeg"]})), vec!["A", "peg"], vec![3360.0]),
+            // Picked by the feature that makes A 2 longer, inside `peg`, and finds it by its name.
+            ("solid.box", with(json!({"targets": ["peg"], "target_features": ["GrowA"]})), vec![], vec![3360.0]),
+            ("solid.box", with(json!({"target_features": ["GrowA", "Boxpeg"]})), vec!["A"], vec![3360.0]),
+            // One less the 768 both hold.
+            (
+                "solid.combine",
+                json!({"target": "peg", "tool_features": ["BoxA"], "operation": "cut", "keep_tools": true, "name": "Both"}),
+                vec!["peg"],
+                vec![1152.0, 1920.0],
+            ),
+            (
+                "solid.combine",
+                json!({"target": "A", "tool_features": ["Boxpeg"], "operation": "cut", "keep_tools": true, "name": "Both"}),
+                vec!["A"],
+                vec![1152.0, 1920.0],
+            ),
+            // The upper 4 of both, 32 x 12 x 4, cut from a 40 x 12 x 8 block: 3,840 - 1,536.
+            (
+                "solid.combine",
+                json!({"target": "Block", "tools": ["A", "peg"], "operation": "cut", "keep_tools": true, "name": "Both"}),
+                vec![],
+                vec![1920.0, 1920.0, 2304.0],
+            ),
+        ] {
+            for (list, made) in [(false, ["A", "peg"]), (true, ["A", "peg"]), (false, ["peg", "A"]), (true, ["peg", "A"])] {
+                let mut s = overlapping_a_and_peg(made);
+                if params["target_features"][0] == "GrowA" {
+                    run(
+                        &mut s,
+                        "solid.box",
+                        json!({"length": 4, "width": 12, "height": 8, "corner": [18, 0, 0], "operation": "join", "targets": ["A"], "name": "GrowA"}),
+                    );
+                }
+                if params["target"] == "Block" {
+                    run(
+                        &mut s,
+                        "solid.box",
+                        json!({"length": 40, "width": 12, "height": 8, "corner": [0, 0, 4], "operation": "new", "body_name": "Block"}),
+                    );
+                }
+                run(&mut s, command, params.clone());
+                let whole = |s: &mut Session| {
+                    let volumes = sorted_volumes(s);
+                    assert_eq!(volumes.len(), expected.len(), "{params}: {volumes:?}");
+                    assert!(volumes.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-6), "{params}: {volumes:?}");
+                };
+                whole(&mut s);
+                suppress_peg(&mut s, true);
+                let before = serde_json::to_value(&*s.doc).unwrap();
+                let rename = if list { json!({"bodies": ["A"], "name": "peg"}) } else { json!({"body": "A", "name": "peg"}) };
+                let is_given = given.contains(&made[0]);
+                if list || is_given {
+                    let renamed = run(&mut s, "body.rename", rename);
+                    let name = if is_given { "peg" } else { "peg (2)" };
+                    assert_eq!(renamed["name"], name, "{params} {made:?}: {renamed}");
+                    assert!(names(&s).iter().any(|n| n == name), "{params} {made:?}: {:?}", names(&s));
+                } else {
+                    let error = s.execute("body.rename", &rename).unwrap_err().to_string();
+                    assert!(error.contains("`Both`") && error.contains("`A`") && error.contains("`peg`"), "{params} {made:?}: {error}");
+                    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+                }
+                suppress_peg(&mut s, false);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{params} {made:?}");
+                whole(&mut s);
+            }
+        }
+    }
+
+    /// The same for a sketch that projects both bodies, by name or by the feature that makes one: each
+    /// keeps its own outline, A from x = 0 to 20 and `peg` from 12 to 32, also once `peg` is back. A has
+    /// the name where the body made later is picked by its feature.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_projected_with_it_is_refused() {
+        use std::collections::BTreeSet;
+        for (refs, named, made, given) in [
+            (json!([{"body": "A"}, {"body": "peg"}]), vec!["peg", "peg (2)"], ["A", "peg"], false),
+            (json!([{"feature": "BoxA"}, {"body": "peg"}]), vec!["peg"], ["A", "peg"], false),
+            (json!([{"feature": "BoxA"}, {"body": "peg"}]), vec!["peg"], ["peg", "A"], true),
+            (json!([{"body": "A"}, {"feature": "Boxpeg"}]), vec!["peg (2)"], ["peg", "A"], false),
+            (json!([{"body": "A"}, {"feature": "Boxpeg"}]), vec!["peg"], ["A", "peg"], true),
+        ] {
+            let mut s = overlapping_a_and_peg(made);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outlines"}));
+            run(&mut s, "sketch.project", json!({"refs": refs}));
+            run(&mut s, "sketch.finish", json!({}));
+            let sides = |s: &Session| -> Vec<BTreeSet<i64>> {
+                let state = s.model.state();
+                let sketch = &state.sketch(s.doc.find_feature("Outlines").unwrap().id).unwrap().sketch;
+                let xs = |link: &solidcraft_sketch::Link| {
+                    assert!(!link.lost, "{refs}: {link:?}");
+                    sketch.link_points(&link.id).into_iter().map(|i| sketch.points[i].pos.x.round() as i64).collect()
+                };
+                sketch.links.iter().map(xs).collect()
+            };
+            let both = [BTreeSet::from([0, 20]), BTreeSet::from([12, 32])];
+            assert_eq!(sides(&s), both, "{refs}");
+            suppress_peg(&mut s, true);
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            if !given {
+                let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+                assert!(error.contains("`Outlines`"), "{refs}: {error}");
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{refs}");
+            }
+            let renamed = run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+            assert_eq!(renamed["name"], if given { "peg" } else { "peg (2)" }, "{refs}: {renamed}");
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &s.doc.find_feature("Outlines").unwrap().kind else { panic!("a sketch") };
+            assert_eq!(sketch.linked_bodies().into_iter().collect::<BTreeSet<_>>(), named.into_iter().collect(), "{refs}");
+            suppress_peg(&mut s, false);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{refs}");
+            assert_eq!(sides(&s), both, "{refs}");
+        }
+    }
+
+    /// The name of a suppressed body stays free for a body that no feature uses together with it, alone
+    /// and in a list, where only the joined body takes the next number.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_nothing_uses_with_it_is_accepted() {
+        for (params, expected) in [
+            (json!({"body": "D", "name": "peg"}), ["A", "peg"]),
+            (json!({"bodies": ["D"], "name": "peg"}), ["A", "peg"]),
+            (json!({"bodies": ["A", "D"], "name": "peg"}), ["peg (2)", "peg"]),
+        ] {
+            let mut s = overlapping_a_and_peg(["A", "peg"]);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "targets": ["A", "peg"], "name": "Both"}),
+            );
+            suppress_peg(&mut s, true);
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}));
+            run(&mut s, "body.rename", params);
+            assert_eq!(names(&s), expected);
+            assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6);
+        }
+    }
+
+    /// A body picked by a feature the history marker leaves out: `ChangeA`, which makes A 2 longer,
+    /// moves it by nothing, or moves by nothing what another such Move moved, is picked by the join,
+    /// whose other target `peg` isn't built yet either (#41557). The two are 32 x 12 x 8 and the join's
+    /// own box adds 8 x 12 x 6 on top: 3,648.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_body_past_the_marker_used_with_it_is_refused() {
+        let grow = json!({"length": 4, "width": 12, "height": 8, "corner": [18, 0, 0], "operation": "join", "targets": ["A"], "name": "ChangeA"});
+        let still = json!({"bodies": ["A"], "translate": [0, 0, 0], "name": "ChangeA"});
+        let again = json!({"body_features": ["StillA"], "translate": [0, 0, 0], "name": "ChangeA"});
+        for (command, change) in [("solid.box", grow), ("solid.move", still), ("solid.move", again)] {
+            let mut s = overlapping_a_and_peg(["A", "peg"]);
+            if change["body_features"].is_array() {
+                run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "name": "StillA"}));
+            }
+            run(&mut s, command, change);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 8, "width": 12, "height": 8, "corner": [10, 0, 6], "operation": "join", "targets": ["peg"], "target_features": ["ChangeA"], "name": "Both"}),
+            );
+            let whole = |s: &mut Session| {
+                let volumes = sorted_volumes(s);
+                assert!(volumes.len() == 1 && (volumes[0] - 3648.0).abs() < 1e-6, "{command}: {volumes:?}");
+            };
+            whole(&mut s);
+            run(&mut s, "timeline.rollback", json!({"position": 1}));
+            assert_eq!(names(&s), ["A"]);
+            let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+            assert!(error.contains("`Both`"), "{command}: {error}");
+            run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+            assert_eq!(names(&s), ["peg (2)"], "{command}");
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+            whole(&mut s);
+        }
+    }
+
+    /// `D` is made after a Combine joined `peg` to A and used it up, and one sketch projects D and what
+    /// that Combine made. The two were never there together, so D can have the name (#41557).
+    #[test]
+    fn renaming_a_body_to_a_name_used_up_before_it_was_made_is_accepted() {
+        for tools in [json!({"tools": ["peg"]}), json!({"tool_features": ["Boxpeg"]})] {
+            for rename in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
+                let mut s = overlapping_a_and_peg(["A", "peg"]);
+                let mut combine = json!({"target": "A", "operation": "join", "name": "Joined"});
+                combine.as_object_mut().unwrap().extend(tools.as_object().unwrap().clone());
+                run(&mut s, "solid.combine", combine);
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.project", json!({"refs": [{"body": "D"}, {"feature": "Joined"}]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "body.rename", rename);
+                assert_eq!(names(&s), ["A", "peg"], "{tools}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{tools}");
+                assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6, "{tools}");
+            }
+        }
+    }
+
+    /// A Combine joined `peg`, picked by its feature, to A and used it up. Made before A, `peg` would keep
+    /// the name and be target and tool: refused, or the next number in a list. Made after, A can have it.
+    #[test]
+    fn renaming_a_combine_target_to_a_used_up_tool_picked_by_feature_keeps_both() {
+        for made in [["peg", "A"], ["A", "peg"]] {
+            for list in [false, true] {
+                let mut s = overlapping_a_and_peg(made);
+                run(&mut s, "solid.combine", json!({"target": "A", "tool_features": ["Boxpeg"], "operation": "join", "name": "Both"}));
+                assert_eq!(names(&s), ["A"]);
+                let rename = if list { json!({"bodies": ["A"], "name": "peg"}) } else { json!({"body": "A", "name": "peg"}) };
+                if made[0] == "peg" && !list {
+                    let error = s.execute("body.rename", &rename).unwrap_err().to_string();
+                    assert!(error.contains("`Both`") && error.contains("used up"), "{error}");
+                } else {
+                    let renamed = run(&mut s, "body.rename", rename);
+                    assert_eq!(renamed["name"], if made[0] == "A" { "peg" } else { "peg (2)" }, "{made:?}: {renamed}");
+                }
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{made:?} {list}");
+                let volumes = sorted_volumes(&mut s);
+                assert!(volumes.len() == 1 && (volumes[0] - 3072.0).abs() < 1e-6, "{made:?} {list}: {volumes:?}");
+            }
+        }
     }
 
     /// #28147 as users meet it: a body is split, one piece removed, and the kept piece takes the
@@ -10199,6 +11094,46 @@ mod tests {
         assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
     }
 
+    /// A path is valid even when a full walk of a repeated module stops before reaching it.
+    #[test]
+    fn feature_visibility_finds_one_path_beyond_the_placement_walk() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name":"Part"}));
+        let feature = run(&mut s, "solid.box", json!({"length":5, "width":5, "height":5, "body_name":"Block"}))["feature"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        let first = part["occurrence"].as_u64().unwrap();
+        let component = part["component"].as_u64().unwrap();
+        let doc = s.doc_mut();
+        let mut path = Vec::new();
+        let mut parent = 0;
+        // The walk descends into the last sibling first. Follow the first child at every level.
+        for _ in 0..5 {
+            let group = doc.add_component(None, parent).unwrap();
+            path.push(doc.occurrences.last().unwrap().id);
+            for _ in 1..10 {
+                doc.add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+            }
+            parent = group;
+        }
+        doc.components.iter_mut().find(|c| c.id == component).unwrap().parent = parent;
+        doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+        for _ in 1..10 {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        path.push(first);
+        assert!(!doc.placements_complete());
+        let hide = json!({"visible":false, "features":[feature], "path":path});
+        let show = json!({"visible":true, "features":[feature], "path":path});
+        assert_eq!(run(&mut s, "browser.visibility", hide)["changed"], 1);
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        let mut invalid = path;
+        invalid[0] = first;
+        assert!(s.execute("browser.visibility", &json!({"visible":true, "features":[feature], "path":invalid})).is_err());
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        assert_eq!(run(&mut s, "browser.visibility", show)["changed"], 1);
+        assert!(s.visibility.hidden_bodies.is_empty());
+    }
+
     /// #5099: a feature's bodies show and hide by the feature, in every placement or one.
     #[test]
     fn a_feature_shows_and_hides_the_bodies_it_made() {
@@ -10511,6 +11446,141 @@ mod tests {
         (s, vec![outer, first], vec![outer, second])
     }
 
+    #[test]
+    fn browser_name_order_live_changes_win_even_after_returning_to_the_same_direction() {
+        use solidcraft_doc::placement_order::{Order, Orders};
+        for initial in [Order::Ascending, Order::Manual] {
+            for also_edit_another in [false, true] {
+                let mut start = Orders::default();
+                start.set(vec![1], initial);
+                let mut worker = start.clone();
+                worker.set(vec![1], Order::Descending);
+                worker.set(vec![2], Order::Ascending);
+                let mut live = start.clone();
+                live.set(vec![1], Order::Descending);
+                live.set(vec![1], initial);
+                assert_eq!(live, start);
+                assert_eq!(serde_json::to_value(&live).unwrap(), serde_json::to_value(&start).unwrap());
+                if also_edit_another {
+                    live.set(vec![3], Order::Descending);
+                }
+                live.merge(&start, worker);
+                assert_eq!(live.get(&[1]), initial);
+                assert_eq!(live.get(&[2]), Order::Ascending);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_name_order_undo_restores_only_the_returning_assembly() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, mut parent, _) = placed_twice();
+        parent.pop();
+        let component = s.occurrence_placement(&parent).unwrap().component;
+        run(&mut s, "browser.name_order", json!({"path":parent,"direction":"ascending"}));
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"descending"}));
+        run(&mut s, "component.delete", json!({"component":component}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Manual);
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"manual"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+        assert_eq!(s.visibility.placement_orders.get(&[]), Order::Manual);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Manual);
+        assert_eq!(s.visibility.placement_orders.get(&[]), Order::Manual);
+    }
+
+    #[test]
+    fn browser_name_order_follows_a_reparented_branch() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, path, _) = placed_twice();
+        let (outer, child) = (path[0], path[1]);
+        let target = run(&mut s, "component.create", json!({"name":"Holder"}));
+        let into = target["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "browser.name_order", json!({"path":[outer],"direction":"ascending"}));
+        run(&mut s, "browser.name_order", json!({"path":path,"direction":"descending"}));
+        run(&mut s, "occurrence.reparent", json!({"occurrence":outer,"parent":target["component"]}));
+        assert_eq!(s.visibility.placement_orders.get(&[into, outer]), Order::Ascending);
+        assert_eq!(s.visibility.placement_orders.get(&[into, outer, child]), Order::Descending);
+        assert_eq!(s.visibility.placement_orders.get(&[outer]), Order::Manual);
+        assert_eq!(s.visibility.placement_orders.get(&path), Order::Manual);
+    }
+
+    #[test]
+    fn browser_name_order_survives_save_without_changing_the_model_or_undo() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, mut parent, other) = placed_twice();
+        let a = parent.pop().unwrap().to_string();
+        let b = other.last().unwrap().to_string();
+        let component = s.occurrence_placement(&parent).unwrap().component;
+        let group = run(&mut s, "browser.group", json!({"component": component, "folder":"components", "name":"Hardware"}));
+        run(&mut s, "browser.group", json!({"parent":group["group"], "name":"Fasteners", "items":[b,a]}));
+        s.mark_saved();
+        let doc = s.doc.clone();
+        let steps = (s.undo.len(), s.redo.len());
+        let selection = s.selection.clone();
+        run(&mut s, "browser.name_order", json!({"path":parent,"direction":"ascending"}));
+        assert!(s.is_dirty());
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+        assert_eq!(steps, (s.undo.len(), s.redo.len()));
+        assert_eq!(s.selection, selection);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assembly.sc");
+        run(&mut s, "file.save_as", json!({"path":path}));
+        assert!(!s.is_dirty());
+        drop(s);
+        let open = || {
+            let mut t = Session::default();
+            run(&mut t, "doc.open", json!({"path":path}));
+            assert!(!t.is_dirty());
+            t
+        };
+        let mut opened = open();
+        assert_eq!(opened.visibility.placement_orders.get(&parent), Order::Ascending);
+        assert_eq!(opened.visibility.placement_orders.get(&[]), Order::Manual);
+        assert_eq!(opened.doc.browser_order, doc.browser_order);
+        assert_eq!(opened.doc.browser_groups, doc.browser_groups);
+        assert_eq!(opened.doc.assembly.joints, doc.assembly.joints);
+        assert_eq!(opened.doc.occurrences, doc.occurrences);
+        run(&mut opened, "browser.name_order", json!({"path":parent,"direction":"descending"}));
+        assert!(opened.is_dirty());
+        run(&mut opened, "file.save", json!({}));
+        drop(opened);
+        let mut opened = open();
+        assert_eq!(opened.visibility.placement_orders.get(&parent), Order::Descending);
+        run(&mut opened, "browser.name_order", json!({"path":parent,"direction":"manual"}));
+        run(&mut opened, "file.save", json!({}));
+        drop(opened);
+        let manual = open();
+        assert!(manual.visibility.placement_orders.is_empty());
+        assert_eq!(manual.doc.browser_groups, doc.browser_groups);
+    }
+
+    #[test]
+    fn browser_name_order_rejects_bad_choices_without_disturbing_the_saved_view() {
+        use solidcraft_doc::placement_order::Order;
+        let mut s = Session::default();
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"descending"}));
+        s.mark_saved();
+        for p in [
+            json!({"direction":"manual"}),
+            json!({"path":[],"direction":"unknown"}),
+            json!({"path":[-1],"direction":"ascending"}),
+            json!({"path":vec![1; 65],"direction":"ascending"}),
+            json!({"path":[42],"direction":"ascending"}),
+        ] {
+            assert!(s.execute("browser.name_order", &p).is_err(), "{p}");
+            assert!(!s.is_dirty());
+            assert_eq!(s.visibility.placement_orders.get(&[]), Order::Descending);
+        }
+    }
+
     fn opacities(s: &Session) -> Vec<(String, f64)> {
         s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), (s.display_opacity(&b.name) * 1e6).round() / 1e6)).collect()
     }
@@ -10570,6 +11640,40 @@ mod tests {
         // Show All is about what is hidden.
         run(&mut s, "browser.visibility", json!({"folder": "all", "visible": true}));
         assert_eq!(opacity_of(&s, "Root"), 0.0);
+    }
+
+    /// #42624: the key makes what is opaque of the selection see-through, and all of it opaque again
+    /// once all of it is see-through.
+    #[test]
+    fn see_through_goes_on_and_off_for_the_selection() {
+        let (mut s, first, second) = placed_twice();
+        let body = |name: &str| crate::Sel::Face { body: name.into(), index: 0, point: Default::default() };
+        s.clear_selection();
+        assert!(s.execute("browser.see_through", &json!({})).is_err(), "nothing selected");
+        let steps = s.undo.len();
+        s.selection = vec![crate::Sel::Occurrence { path: second.clone() }, body("Root"), body(COPY)];
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(40), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 0.4]);
+        assert_eq!(s.undo.len(), steps + 1);
+        // One that is opaque joins the others, which stay as they are.
+        run(&mut s, "browser.opacity", json!({"percent": 70, "bodies": ["Root"]}));
+        s.selection = vec![crate::Sel::Occurrence { path: first }, body("Root")];
+        run(&mut s, "browser.see_through", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 0.7]);
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(100), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 1.0]);
+        // A body that is see-through through its component comes back with it, not fainter still.
+        s.selection = vec![body(COPY)];
+        run(&mut s, "browser.see_through", json!({}));
+        assert!(s.visibility.opacity.is_empty());
+        // The targets can be named, whatever is selected; so can a component around them.
+        run(&mut s, "browser.see_through", json!({"paths": [[second[0]]]}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 1.0]);
+        run(&mut s, "browser.see_through", json!({"paths": [second]}));
+        assert!(s.visibility.opacity.is_empty());
+        assert!(s.execute("browser.see_through", &json!({"bodies": ["Nope"]})).is_err());
     }
 
     #[test]
