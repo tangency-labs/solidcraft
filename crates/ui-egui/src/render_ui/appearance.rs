@@ -38,8 +38,8 @@ pub(super) struct Targets {
     components: Vec<u64>,
 }
 impl Targets {
-    fn params(&self, look: &Look) -> Option<Value> {
-        let mut params = dialogs_appearance::apply_params(&self.items, look.color, look.opacity, Some(&look.name), look.pbr)
+    fn params(&self, doc: &Document, look: &Look) -> Option<Value> {
+        let mut params = dialogs_appearance::apply_params(doc, &self.items, look.color, look.opacity, Some(&look.name), look.pbr)
             .or_else(|| (!self.components.is_empty()).then(|| look_params(look)))?;
         if !self.components.is_empty() {
             // Assignment's existing target form accepts component names or string IDs.
@@ -145,9 +145,19 @@ pub(super) fn chains(app: &mut SolveApp, targets: &Targets) -> Result<Vec<[Optio
         .map(|target| {
             let reply = app.session.execute("appearance.chain", &json!({"target":target})).map_err(|e| e.to_string())?;
             let mut chain = [None, None, None, None];
-            if let Some(steps) = reply.get("steps").and_then(Value::as_array) {
-                for (slot, step) in chain.iter_mut().zip(steps) {
-                    *slot = step.get("look").and_then(decode_look);
+            // By name: a face can also have a look from the feature that made it, or one carried to
+            // it, between its own and its body's.
+            let steps = reply.get("steps").and_then(Value::as_array).into_iter().flatten();
+            for (step, look) in steps.filter_map(|step| Some((step.get("step")?.as_str()?, step.get("look").and_then(decode_look)?))) {
+                let at = match step {
+                    "face" | "feature" | "transferred" => LookStep::Face,
+                    "body" => LookStep::Body,
+                    "component" => LookStep::Component,
+                    "material" => LookStep::Material,
+                    _ => continue,
+                };
+                if let Some(slot) = chain.get_mut(step_index(at)) {
+                    slot.get_or_insert(look);
                 }
             }
             Ok(chain)
@@ -165,18 +175,19 @@ pub(super) fn users(app: &SolveApp, look: &Look) -> usize {
 }
 fn assigned_looks(app: &SolveApp) -> impl Iterator<Item = &Look> {
     let appearances = &app.session.doc.appearances;
-    appearances.bodies.values().chain(appearances.components.values()).chain(appearances.faces.iter().map(|f| &f.look))
+    let on_parts = appearances.bodies.values().chain(appearances.components.values()).chain(appearances.features.values());
+    on_parts.chain(appearances.faces.iter().map(|f| &f.look))
 }
 pub(super) fn assign(app: &mut SolveApp, targets: &Targets, from: &Look, to: &Look, all_users: bool) -> Result<(), String> {
     if all_users {
         app.run("appearance.replace", json!({"from":look_params(from),"to":look_params(to)}))?;
-    } else if let Some(params) = targets.params(to) {
+    } else if let Some(params) = targets.params(&app.session.doc, to) {
         app.run("appearance.assign", params)?;
     }
     Ok(())
 }
 pub(super) fn clear(app: &mut SolveApp, targets: &Targets, look: &Look) -> Result<(), String> {
-    if let Some(params) = targets.params(look) {
+    if let Some(params) = targets.params(&app.session.doc, look) {
         app.run("appearance.assign", dialogs_appearance::without_look(params))?;
     }
     Ok(())

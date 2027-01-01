@@ -532,6 +532,44 @@ fn feature_colours_follow_the_cut_in_the_view_and_on_hover() {
     assert_eq!(colours(&app), [[51, 85, 119, 255]; 2]);
 }
 
+/// #45714: a finish given to a feature shows in the view without the geometry changing, and an
+/// identification colour on the same faces stays apart from it: it shows with Component Colors only.
+#[test]
+fn a_features_finish_and_its_identification_colour_stay_apart_in_the_view() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#335577"})).unwrap();
+    let cut = app.run("solid.cylinder", json!({"base":[10,10,-1],"radius":3,"height":12,"operation":"cut"})).unwrap()["feature"].clone();
+    app.run("select.clear", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let wall = doc::appearance::one_face_at(plate, Vec3::new(10.0, 13.0, 5.0)).unwrap();
+    let top = doc::appearance::one_face_at(plate, Vec3::new(3.0, 3.0, 10.0)).unwrap();
+    let colours = |app: &SolveApp| {
+        let scene = build_scene(app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Plate").unwrap();
+        [wall, top].map(|face| scene.palette.get(slots.face(face)).unwrap())
+    };
+    let own = [51, 85, 119, 255];
+    let finish = [32, 64, 192, 255];
+    assert_eq!(colours(&app), [own; 2]);
+    app.run("appearance.assign", json!({"features":[cut],"color":"#2040c0"})).unwrap();
+    assert_eq!(colours(&app), [finish, own]);
+    let finished = app.session.doc.appearances.clone();
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();
+    assert_eq!(app.session.doc.appearances, finished, "the mark gives no finish");
+    app.run("inspect.colored_components", json!({"enabled":true})).unwrap();
+    assert_eq!(colours(&app)[0], [200, 20, 20, 255]);
+    app.run("inspect.colored_components", json!({"enabled":false})).unwrap();
+    assert_eq!(colours(&app), [finish, own]);
+    let marks = app.session.doc.identification.clone();
+    app.run("appearance.assign", json!({"features":[cut],"color":"#20a040"})).unwrap();
+    assert_eq!(colours(&app), [[32, 160, 64, 255], own]);
+    app.run("appearance.assign", json!({"features":[cut],"color":null})).unwrap();
+    assert_eq!(colours(&app), [own; 2]);
+    assert_eq!(app.session.doc.identification, marks, "a finish changes no mark");
+}
+
 #[test]
 fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
     let mut app = SolveApp::new(Session::default(), Services::default());

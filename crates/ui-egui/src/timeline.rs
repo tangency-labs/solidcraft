@@ -359,7 +359,8 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(body.clone()),
         _ => None,
     });
-    let whole_feature = matches!(app.viewport.hover, Some(crate::viewport::Hit::Face { .. })) && crate::selection_mode::lights_features(app);
+    let whole_feature = matches!(app.viewport.hover, Some(crate::viewport::Hit::Face { .. }))
+        && (crate::selection_mode::lights_features(app) || crate::appearance_targets::takes_features(app));
     let world = if whole_feature { crate::open_meshing::shown_world(app) } else { crate::open_meshing::still_world(app) };
     let missing = |name: &String| world.body(name).is_some_and(|b| names_missing(app, b));
     let mut cold: Vec<String> = [picked, crate::feature_dims::waiting_body(), hovered].into_iter().flatten().filter(missing).collect();
@@ -1004,6 +1005,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.extend(crate::context_menu::feature_appearance_item(app, id));
     v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
     // The folders, for the selected features, or for this one when it isn't selected.
     v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));

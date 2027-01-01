@@ -2255,6 +2255,16 @@ fn appearance_inspector_targets_and_chain_follow_body_face_and_component() {
         assert_eq!(inspected_look(&inherited, Some(ui_kit::LookStep::Body)).unwrap().name, "Steel");
     }
     assert_eq!(h.app.session.doc.to_json(), before);
+    // A look of the feature that made the face shows under the face's own, as the face's.
+    h.app.run("appearance.assign", json!({"features":["Box1"],"color":"#2040c0","name":"Blue pocket"})).unwrap();
+    let target = targets(&h.app, ui_kit::LookStep::Face);
+    let names = |h: &mut Harness| {
+        let chain = chains(&mut h.app, &target).unwrap().remove(0);
+        chain.map(|look| look.unwrap().name)
+    };
+    assert_eq!(names(&mut h), ["Copper", "ABS - Red", "ABS - Blue", "Steel"]);
+    h.app.run("appearance.assign", json!({"body":"Subject","faces":[[10,7,10]],"color":null})).unwrap();
+    assert_eq!(names(&mut h), ["Blue pocket", "ABS - Red", "ABS - Blue", "Steel"]);
 }
 
 #[test]

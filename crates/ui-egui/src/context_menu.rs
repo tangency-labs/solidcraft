@@ -1298,7 +1298,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             params
         };
         item.children.push(original);
-        if ["bodies", "components", "faces"].iter().any(|key| targets.get(key).and_then(Value::as_array).is_some_and(|v| !v.is_empty())) {
+        if ["bodies", "components", "faces", "features"].iter().any(|key| targets.get(key).and_then(Value::as_array).is_some_and(|v| !v.is_empty())) {
             for look in crate::dialogs_appearance::builtin() {
                 let mut params = targets.clone();
                 params["appearance"] = json!(look.name);
@@ -1408,6 +1408,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
+    items.extend(feature_appearance_item(app, id));
     items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
     // The timeline folders, as in the History's feature menu (#7221).
     if exists {
@@ -2337,6 +2338,17 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
     }
     let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
     item.off_because(none)
+}
+
+/// Appearance in a feature's menu, in the Browser and both History layouts: for the selected
+/// features when `id` is one of them. Off when one of those has no faces to show it on.
+pub(crate) fn feature_appearance_item(app: &SolveApp, id: u64) -> Option<Item> {
+    let makes_faces = |id: &u64| crate::appearance_targets::makes_faces(&app.session.doc, *id);
+    makes_faces(&id).then(|| {
+        let features = crate::timeline::menu_targets(app, id);
+        let refused = (!features.iter().all(makes_faces)).then(|| tr!(app, "appearance.feature_without_faces").to_string());
+        act("ui.appearance", "Appearance", "appearance").with(json!({ "features": features })).off_because(refused)
+    })
 }
 
 /// The Browser and both History layouts offer the same choices for a feature that can make faces.

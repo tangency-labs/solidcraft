@@ -302,6 +302,7 @@ mod status_tests {
 }
 mod app_bar_custom;
 mod app_plugins;
+mod appearance_targets;
 #[cfg(test)]
 mod apply_off_thread_tests;
 #[cfg(test)]

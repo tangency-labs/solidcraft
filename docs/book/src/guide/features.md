@@ -42,6 +42,32 @@ take priority. You can repaint or clear a transferred appearance just like any o
 face appearance. Opening or rebuilding a design does not apply the paint again.
 The physical material stays the same.
 
+## Appearance of a feature
+
+Give an earlier feature a finish of its own without going back in the timeline. Right-click the
+feature on the timeline or in the Browser and choose **Appearance**, or open **Appearance** (A)
+and set **Apply To** to **Features**. Pick features on the timeline, in the Browser, or by clicking a
+face they made. The faces that will show the finish light up, and the window counts them before
+you choose a look.
+
+- The finish covers the faces the feature made. Later cuts may split or trim them. The new
+  walls of a later cut and the round of a later fillet keep their own finish.
+- Pattern, mirror and pasted copies of the feature show its finish. Give the pattern a finish
+  of its own to change only the copies.
+- A face merged from the work of several features takes no feature's finish. The window says
+  how many faces it left out.
+- The finish follows the feature when you edit, move or suppress it, and goes when you delete it.
+
+When several looks meet on a face, the first of these shows: a finish given to the face itself,
+the feature's, one carried over by **Transfer appearance**, the body's, the component's, and
+last the physical material's. **Remove override** clears one and shows the next.
+
+**Apply To** also takes **Components**: click a part or its Browser row. Every placement of that
+component shows the finish.
+
+Scripts pass `features` (ids or names) to `appearance.assign`, `appearance.paste` and
+`appearance.list`.
+
 ## Step by step
 
 The sketch from [Sketching step by step](sketching.md#step-by-step) becomes an open box: extruded,

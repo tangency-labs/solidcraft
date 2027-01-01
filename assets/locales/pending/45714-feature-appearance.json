@@ -1,0 +1,380 @@
+{
+  "en": {
+    "appearance.component_placements": "Every placement of the component will show the appearance.",
+    "appearance.feature_without_faces": "Only a feature that creates or changes a body can have an appearance.",
+    "appearance.features_covered": "Faces that keep an appearance of their own: {count}",
+    "appearance.features_faces": "Faces that will show the appearance: {count}",
+    "appearance.features_no_faces": "No face of the model will show the appearance.",
+    "appearance.features_unsure": "Faces left out because another feature may have made them too: {count}",
+    "appearance.pick_features": "Click a feature in the History or the Browser, or a face to pick the feature that made it. A face picks nothing when several features may have made it."
+  },
+  "ar": {
+    "appearance.component_placements": "سيظهر المظهر على كل موضع للمكوّن.",
+    "appearance.feature_without_faces": "لا يمكن إعطاء مظهر إلا لميزة تُنشئ جسمًا أو تغيّره.",
+    "appearance.features_covered": "الأوجه التي تحتفظ بمظهرها الخاص: {count}",
+    "appearance.features_faces": "الأوجه التي سيظهر عليها المظهر: {count}",
+    "appearance.features_no_faces": "لن يظهر المظهر على أي وجه في النموذج.",
+    "appearance.features_unsure": "أوجه مستبعدة لأن ميزة أخرى ربما أنشأتها أيضًا: {count}",
+    "appearance.pick_features": "انقر ميزة في السجل أو المستعرض، أو انقر وجهًا لاختيار الميزة التي أنشأته. لا يختار الوجه شيئًا إذا أمكن أن تكون عدة ميزات قد أنشأته."
+  },
+  "bg": {
+    "appearance.component_placements": "Видът ще се показва на всяко разположение на компонента.",
+    "appearance.feature_without_faces": "Само операция, която създава или променя тяло, може да има външен вид.",
+    "appearance.features_covered": "Повърхности, които запазват собствения си вид: {count}",
+    "appearance.features_faces": "Повърхности, които ще показват вида: {count}",
+    "appearance.features_no_faces": "Нито една повърхност на модела няма да показва вида.",
+    "appearance.features_unsure": "Пропуснати повърхности, защото може да са създадени и от друга операция: {count}",
+    "appearance.pick_features": "Щракнете върху операция в историята или браузъра, или върху повърхност, за да изберете операцията, която я е създала. Повърхност не избира нищо, ако може да е създадена от няколко операции."
+  },
+  "bs": {
+    "appearance.component_placements": "Izgled će se vidjeti na svakom postavljanju komponente.",
+    "appearance.feature_without_faces": "Izgled može imati samo operacija koja stvara ili mijenja tijelo.",
+    "appearance.features_covered": "Lica koja zadržavaju vlastiti izgled: {count}",
+    "appearance.features_faces": "Lica koja će pokazati izgled: {count}",
+    "appearance.features_no_faces": "Nijedno lice modela neće pokazati izgled.",
+    "appearance.features_unsure": "Izostavljena lica jer ih je možda napravila i druga operacija: {count}",
+    "appearance.pick_features": "Kliknite operaciju u historiji ili stablu modela, ili lice da izaberete operaciju koja ga je napravila. Lice ne bira ništa ako ga je moglo napraviti više operacija."
+  },
+  "ca": {
+    "appearance.component_placements": "L'aparença es veurà en cada col·locació del component.",
+    "appearance.feature_without_faces": "Només una operació que crea o modifica un cos pot tenir aparença.",
+    "appearance.features_covered": "Cares que conserven una aparença pròpia: {count}",
+    "appearance.features_faces": "Cares que mostraran l'aparença: {count}",
+    "appearance.features_no_faces": "Cap cara del model no mostrarà l'aparença.",
+    "appearance.features_unsure": "Cares excloses perquè també les pot haver fet una altra operació: {count}",
+    "appearance.pick_features": "Feu clic en una operació de l'historial o de l'explorador, o en una cara per triar l'operació que l'ha fet. Una cara no tria res si la poden haver fet diverses operacions."
+  },
+  "cs": {
+    "appearance.component_placements": "Vzhled se ukáže na každém umístění komponenty.",
+    "appearance.feature_without_faces": "Vzhled může mít jen prvek, který vytváří nebo mění těleso.",
+    "appearance.features_covered": "Plochy, které si ponechají vlastní vzhled: {count}",
+    "appearance.features_faces": "Plochy, které vzhled ukážou: {count}",
+    "appearance.features_no_faces": "Vzhled neukáže žádná plocha modelu.",
+    "appearance.features_unsure": "Vynechané plochy, protože je mohl vytvořit i jiný prvek: {count}",
+    "appearance.pick_features": "Klikněte na prvek v historii nebo v prohlížeči, nebo na plochu, a vyberete prvek, který ji vytvořil. Plocha nevybere nic, pokud ji mohlo vytvořit více prvků."
+  },
+  "da": {
+    "appearance.component_placements": "Udseendet vises på alle placeringer af komponenten.",
+    "appearance.feature_without_faces": "Kun en feature, der opretter eller ændrer et emne, kan have et udseende.",
+    "appearance.features_covered": "Flader, der beholder deres eget udseende: {count}",
+    "appearance.features_faces": "Flader, der får udseendet: {count}",
+    "appearance.features_no_faces": "Ingen flade på modellen får udseendet.",
+    "appearance.features_unsure": "Udeladte flader, fordi en anden feature også kan have lavet dem: {count}",
+    "appearance.pick_features": "Klik på en feature i historikken eller modeltræet, eller på en flade for at vælge den feature, der har lavet den. En flade vælger intet, hvis flere features kan have lavet den."
+  },
+  "de": {
+    "appearance.component_placements": "Das Erscheinungsbild ist an jeder Platzierung der Komponente zu sehen.",
+    "appearance.feature_without_faces": "Nur ein Merkmal, das einen Körper erzeugt oder ändert, kann ein Erscheinungsbild haben.",
+    "appearance.features_covered": "Flächen, die ihr eigenes Erscheinungsbild behalten: {count}",
+    "appearance.features_faces": "Flächen, die das Erscheinungsbild zeigen werden: {count}",
+    "appearance.features_no_faces": "Keine Fläche des Modells wird das Erscheinungsbild zeigen.",
+    "appearance.features_unsure": "Ausgelassene Flächen, weil auch ein anderes Merkmal sie erzeugt haben kann: {count}",
+    "appearance.pick_features": "Klicken Sie auf ein Merkmal im Verlauf oder im Browser, oder auf eine Fläche, um das Merkmal zu wählen, das sie erzeugt hat. Eine Fläche wählt nichts, wenn mehrere Merkmale sie erzeugt haben können."
+  },
+  "el": {
+    "appearance.component_placements": "Το οπτικό στυλ θα φαίνεται σε κάθε τοποθέτηση του εξαρτήματος.",
+    "appearance.feature_without_faces": "Μόνο ένα χαρακτηριστικό που δημιουργεί ή αλλάζει σώμα μπορεί να έχει οπτικό στυλ.",
+    "appearance.features_covered": "Έδρες που διατηρούν δικό τους οπτικό στυλ: {count}",
+    "appearance.features_faces": "Έδρες που θα δείξουν το οπτικό στυλ: {count}",
+    "appearance.features_no_faces": "Καμία έδρα του μοντέλου δεν θα δείξει το οπτικό στυλ.",
+    "appearance.features_unsure": "Έδρες που παραλείπονται, επειδή ίσως τις δημιούργησε και άλλο χαρακτηριστικό: {count}",
+    "appearance.pick_features": "Κάντε κλικ σε ένα χαρακτηριστικό στο ιστορικό ή στο δέντρο μοντέλου, ή σε μια έδρα για να επιλέξετε το χαρακτηριστικό που τη δημιούργησε. Μια έδρα δεν επιλέγει τίποτα όταν ίσως τη δημιούργησαν περισσότερα χαρακτηριστικά."
+  },
+  "es": {
+    "appearance.component_placements": "La apariencia se verá en cada colocación del componente.",
+    "appearance.feature_without_faces": "Solo una operación que crea o modifica un cuerpo puede tener apariencia.",
+    "appearance.features_covered": "Caras que conservan una apariencia propia: {count}",
+    "appearance.features_faces": "Caras que mostrarán la apariencia: {count}",
+    "appearance.features_no_faces": "Ninguna cara del modelo mostrará la apariencia.",
+    "appearance.features_unsure": "Caras excluidas porque también puede haberlas creado otra operación: {count}",
+    "appearance.pick_features": "Haga clic en una operación del historial o del explorador, o en una cara para elegir la operación que la creó. Una cara no elige nada si pueden haberla creado varias operaciones."
+  },
+  "eu": {
+    "appearance.component_placements": "Itxura osagaiaren kokapen guztietan ikusiko da.",
+    "appearance.feature_without_faces": "Gorputz bat sortzen edo aldatzen duen eragiketa batek bakarrik izan dezake itxura.",
+    "appearance.features_covered": "Beren itxura gordetzen duten aurpegiak: {count}",
+    "appearance.features_faces": "Itxura erakutsiko duten aurpegiak: {count}",
+    "appearance.features_no_faces": "Ereduaren aurpegi batek ere ez du itxura erakutsiko.",
+    "appearance.features_unsure": "Kanpoan utzitako aurpegiak, beste eragiketa batek ere sortu izan ditzakeelako: {count}",
+    "appearance.pick_features": "Egin klik historiako edo nabigatzaileko eragiketa batean, edo aurpegi batean hura sortu duen eragiketa hautatzeko. Aurpegi batek ez du ezer hautatzen hainbat eragiketak sortu izan badezakete."
+  },
+  "fa": {
+    "appearance.component_placements": "ظاهر در همهٔ جای‌گذاری‌های مؤلفه دیده می‌شود.",
+    "appearance.feature_without_faces": "فقط عملیاتی که بدنه‌ای می‌سازد یا تغییر می‌دهد می‌تواند ظاهر داشته باشد.",
+    "appearance.features_covered": "وجه‌هایی که ظاهر خودشان را نگه می‌دارند: {count}",
+    "appearance.features_faces": "وجه‌هایی که این ظاهر را نشان خواهند داد: {count}",
+    "appearance.features_no_faces": "هیچ وجهی از مدل این ظاهر را نشان نخواهد داد.",
+    "appearance.features_unsure": "وجه‌های کنار گذاشته‌شده، چون شاید عملیات دیگری هم آن‌ها را ساخته باشد: {count}",
+    "appearance.pick_features": "روی عملیاتی در تاریخچه یا درخت مدل کلیک کنید، یا روی وجهی تا عملیات سازندهٔ آن انتخاب شود. اگر شاید چند عملیات وجه را ساخته باشند، چیزی انتخاب نمی‌شود."
+  },
+  "fi": {
+    "appearance.component_placements": "Ulkoasu näkyy komponentin jokaisessa sijoituksessa.",
+    "appearance.feature_without_faces": "Vain kappaleen luovalla tai sitä muuttavalla piirteellä voi olla ulkoasu.",
+    "appearance.features_covered": "Pinnat, jotka säilyttävät oman ulkoasunsa: {count}",
+    "appearance.features_faces": "Pinnat, joissa ulkoasu näkyy: {count}",
+    "appearance.features_no_faces": "Ulkoasu ei näy millään mallin pinnalla.",
+    "appearance.features_unsure": "Pois jätetyt pinnat, koska myös toinen piirre on voinut tehdä ne: {count}",
+    "appearance.pick_features": "Napsauta piirrettä historiassa tai selaimessa, tai pintaa, niin valitset sen tehneen piirteen. Pinta ei valitse mitään, jos useampi piirre on voinut tehdä sen."
+  },
+  "fr": {
+    "appearance.component_placements": "L’apparence sera visible sur chaque placement du composant.",
+    "appearance.feature_without_faces": "Seule une fonction qui crée ou modifie un corps peut avoir une apparence.",
+    "appearance.features_covered": "Faces qui gardent leur propre apparence : {count}",
+    "appearance.features_faces": "Faces qui montreront l’apparence : {count}",
+    "appearance.features_no_faces": "Aucune face du modèle ne montrera l’apparence.",
+    "appearance.features_unsure": "Faces exclues, car une autre fonction a pu les créer aussi : {count}",
+    "appearance.pick_features": "Cliquez sur une fonction dans l’historique ou le navigateur, ou sur une face pour choisir la fonction qui l’a créée. Une face ne choisit rien si plusieurs fonctions ont pu la créer."
+  },
+  "gl": {
+    "appearance.component_placements": "A aparencia verase en cada colocación do compoñente.",
+    "appearance.feature_without_faces": "Só unha operación que crea ou modifica un corpo pode ter aparencia.",
+    "appearance.features_covered": "Caras que conservan unha aparencia propia: {count}",
+    "appearance.features_faces": "Caras que amosarán a aparencia: {count}",
+    "appearance.features_no_faces": "Ningunha cara do modelo amosará a aparencia.",
+    "appearance.features_unsure": "Caras excluídas porque tamén as puido crear outra operación: {count}",
+    "appearance.pick_features": "Prema nunha operación do historial ou do navegador, ou nunha cara para escoller a operación que a creou. Unha cara non escolle nada se a puideron crear varias operacións."
+  },
+  "he": {
+    "appearance.component_placements": "המראה יוצג בכל מיקום של הרכיב.",
+    "appearance.feature_without_faces": "רק לפיצ'ר שיוצר או משנה גוף יכול להיות מראה.",
+    "appearance.features_covered": "פאות ששומרות על מראה משלהן: {count}",
+    "appearance.features_faces": "פאות שיציגו את המראה: {count}",
+    "appearance.features_no_faces": "אף פאה במודל לא תציג את המראה.",
+    "appearance.features_unsure": "פאות שהושמטו כי ייתכן שגם פיצ'ר אחר יצר אותן: {count}",
+    "appearance.pick_features": "יש ללחוץ על פיצ'ר בציר הזמן או בעץ התכן, או על פאה כדי לבחור את הפיצ'ר שיצר אותה. פאה לא בוחרת דבר אם ייתכן שכמה פיצ'רים יצרו אותה."
+  },
+  "hi": {
+    "appearance.component_placements": "घटक के हर स्थान पर यह रूप दिखेगा।",
+    "appearance.feature_without_faces": "केवल वही फ़ीचर रूप ले सकता है जो कोई बॉडी बनाता या बदलता है।",
+    "appearance.features_covered": "अपना रूप बनाए रखने वाले फलक: {count}",
+    "appearance.features_faces": "यह रूप दिखाने वाले फलक: {count}",
+    "appearance.features_no_faces": "मॉडल का कोई फलक यह रूप नहीं दिखाएगा।",
+    "appearance.features_unsure": "छोड़े गए फलक, क्योंकि इन्हें किसी दूसरे फ़ीचर ने भी बनाया हो सकता है: {count}",
+    "appearance.pick_features": "इतिहास या ब्राउज़र में किसी फ़ीचर पर क्लिक करें, या किसी फलक पर, ताकि उसे बनाने वाला फ़ीचर चुना जाए। यदि फलक को कई फ़ीचर ने बनाया हो सकता है, तो कुछ नहीं चुना जाता।"
+  },
+  "hr": {
+    "appearance.component_placements": "Izgled će se vidjeti na svakom smještaju komponente.",
+    "appearance.feature_without_faces": "Izgled može imati samo operacija koja stvara ili mijenja tijelo.",
+    "appearance.features_covered": "Lica koja zadržavaju vlastiti izgled: {count}",
+    "appearance.features_faces": "Lica koja će pokazati izgled: {count}",
+    "appearance.features_no_faces": "Nijedno lice modela neće pokazati izgled.",
+    "appearance.features_unsure": "Izostavljena lica jer ih je možda stvorila i druga operacija: {count}",
+    "appearance.pick_features": "Kliknite operaciju u povijesti ili stablu modela, ili lice da odaberete operaciju koja ga je stvorila. Lice ne odabire ništa ako ga je moglo stvoriti više operacija."
+  },
+  "hu": {
+    "appearance.component_placements": "A megjelenés a komponens minden elhelyezésén látszik majd.",
+    "appearance.feature_without_faces": "Csak olyan műveletnek lehet megjelenése, amely testet hoz létre vagy módosít.",
+    "appearance.features_covered": "Saját megjelenésüket megtartó lapok: {count}",
+    "appearance.features_faces": "A megjelenést mutató lapok: {count}",
+    "appearance.features_no_faces": "A modell egyetlen lapja sem mutatja majd a megjelenést.",
+    "appearance.features_unsure": "Kihagyott lapok, mert más művelet is létrehozhatta őket: {count}",
+    "appearance.pick_features": "Kattintson egy műveletre az előzményekben vagy a böngészőben, vagy egy lapra az azt létrehozó művelet kijelöléséhez. A lap semmit sem jelöl ki, ha több művelet is létrehozhatta."
+  },
+  "id": {
+    "appearance.component_placements": "Tampilan akan terlihat pada setiap penempatan komponen.",
+    "appearance.feature_without_faces": "Hanya fitur yang membuat atau mengubah bodi yang dapat memiliki tampilan.",
+    "appearance.features_covered": "Muka yang mempertahankan tampilannya sendiri: {count}",
+    "appearance.features_faces": "Muka yang akan menunjukkan tampilan: {count}",
+    "appearance.features_no_faces": "Tidak ada muka model yang akan menunjukkan tampilan.",
+    "appearance.features_unsure": "Muka yang dilewati karena mungkin juga dibuat fitur lain: {count}",
+    "appearance.pick_features": "Klik fitur di Riwayat atau Penjelajah, atau klik muka untuk memilih fitur yang membuatnya. Muka tidak memilih apa pun jika mungkin dibuat oleh beberapa fitur."
+  },
+  "it": {
+    "appearance.component_placements": "L'aspetto sarà visibile in ogni posizionamento del componente.",
+    "appearance.feature_without_faces": "Solo una lavorazione che crea o modifica un corpo può avere un aspetto.",
+    "appearance.features_covered": "Facce che mantengono un aspetto proprio: {count}",
+    "appearance.features_faces": "Facce che mostreranno l'aspetto: {count}",
+    "appearance.features_no_faces": "Nessuna faccia del modello mostrerà l'aspetto.",
+    "appearance.features_unsure": "Facce escluse perché potrebbe averle create anche un'altra lavorazione: {count}",
+    "appearance.pick_features": "Fai clic su una lavorazione nella cronologia o nella struttura, o su una faccia per scegliere la lavorazione che l'ha creata. Una faccia non sceglie nulla se potrebbero averla creata più lavorazioni."
+  },
+  "ja": {
+    "appearance.component_placements": "外観はコンポーネントのすべての配置に表示されます。",
+    "appearance.feature_without_faces": "外観を設定できるのは、ボディを作成または変更するフィーチャーだけです。",
+    "appearance.features_covered": "独自の外観を保つ面: {count}",
+    "appearance.features_faces": "外観が表示される面: {count}",
+    "appearance.features_no_faces": "外観が表示される面はモデルにありません。",
+    "appearance.features_unsure": "別のフィーチャーが作成した可能性もあるため除外した面: {count}",
+    "appearance.pick_features": "履歴またはブラウザでフィーチャーをクリックするか、面をクリックしてその面を作成したフィーチャーを選択します。複数のフィーチャーが作成した可能性がある面では何も選択されません。"
+  },
+  "ka": {
+    "appearance.component_placements": "იერსახე გამოჩნდება კომპონენტის ყველა განთავსებაზე.",
+    "appearance.feature_without_faces": "იერსახე შეიძლება ჰქონდეს მხოლოდ ოპერაციას, რომელიც სხეულს ქმნის ან ცვლის.",
+    "appearance.features_covered": "წახნაგები, რომლებიც საკუთარ იერსახეს ინარჩუნებენ: {count}",
+    "appearance.features_faces": "წახნაგები, რომლებიც იერსახეს აჩვენებენ: {count}",
+    "appearance.features_no_faces": "მოდელის არც ერთი წახნაგი არ აჩვენებს იერსახეს.",
+    "appearance.features_unsure": "გამოტოვებული წახნაგები, რადგან შესაძლოა სხვა ოპერაციამაც შექმნა: {count}",
+    "appearance.pick_features": "დააწკაპუნეთ ოპერაციაზე ქრონოლოგიაში ან მოდელის ხეში, ან წახნაგზე, რომ აირჩეს მისი შემქმნელი ოპერაცია. წახნაგი არაფერს ირჩევს, თუ შესაძლოა რამდენიმე ოპერაციამ შექმნა."
+  },
+  "ko": {
+    "appearance.component_placements": "외관은 구성 요소의 모든 배치에 표시됩니다.",
+    "appearance.feature_without_faces": "바디를 만들거나 변경하는 피처에만 외관을 지정할 수 있습니다.",
+    "appearance.features_covered": "자체 외관을 유지하는 면: {count}",
+    "appearance.features_faces": "외관이 표시될 면: {count}",
+    "appearance.features_no_faces": "모델에서 외관이 표시될 면이 없습니다.",
+    "appearance.features_unsure": "다른 피처가 만들었을 수도 있어 제외한 면: {count}",
+    "appearance.pick_features": "기록 또는 브라우저에서 피처를 클릭하거나, 면을 클릭하여 그 면을 만든 피처를 선택하세요. 여러 피처가 만들었을 수 있는 면은 아무것도 선택하지 않습니다."
+  },
+  "lo": {
+    "appearance.component_placements": "ລັກສະນະຈະສະແດງຢູ່ທຸກຕຳແໜ່ງວາງຂອງຊິ້ນສ່ວນ.",
+    "appearance.feature_without_faces": "ມີແຕ່ຄຳສັ່ງສ້າງທີ່ສ້າງ ຫຼື ປ່ຽນວັດຖຸເທົ່ານັ້ນ ທີ່ມີລັກສະນະໄດ້.",
+    "appearance.features_covered": "ໜ້າທີ່ຮັກສາລັກສະນະຂອງຕົນເອງ: {count}",
+    "appearance.features_faces": "ໜ້າທີ່ຈະສະແດງລັກສະນະ: {count}",
+    "appearance.features_no_faces": "ບໍ່ມີໜ້າໃດຂອງແບບຈຳລອງທີ່ຈະສະແດງລັກສະນະ.",
+    "appearance.features_unsure": "ໜ້າທີ່ຖືກຂ້າມ ເພາະຄຳສັ່ງອື່ນອາດສ້າງມັນເຊັ່ນກັນ: {count}",
+    "appearance.pick_features": "ຄລິກຄຳສັ່ງສ້າງໃນປະຫວັດ ຫຼື ຕົວທ່ອງ, ຫຼື ຄລິກໜ້າເພື່ອເລືອກຄຳສັ່ງທີ່ສ້າງມັນ. ໜ້າຈະບໍ່ເລືອກຫຍັງ ຖ້າຫຼາຍຄຳສັ່ງອາດສ້າງມັນ."
+  },
+  "lv": {
+    "appearance.component_placements": "Izskats būs redzams katrā komponentes novietojumā.",
+    "appearance.feature_without_faces": "Izskats var būt tikai operācijai, kas izveido vai maina ķermeni.",
+    "appearance.features_covered": "Skaldnes, kas saglabā savu izskatu: {count}",
+    "appearance.features_faces": "Skaldnes, kas rādīs izskatu: {count}",
+    "appearance.features_no_faces": "Neviena modeļa skaldne nerādīs izskatu.",
+    "appearance.features_unsure": "Izlaistās skaldnes, jo tās, iespējams, izveidojusi arī cita operācija: {count}",
+    "appearance.pick_features": "Noklikšķiniet uz operācijas vēsturē vai struktūras kokā vai uz skaldnes, lai atlasītu operāciju, kas to izveidojusi. Skaldne neatlasa neko, ja to varēja izveidot vairākas operācijas."
+  },
+  "ms": {
+    "appearance.component_placements": "Penampilan akan kelihatan pada setiap penempatan komponen.",
+    "appearance.feature_without_faces": "Hanya ciri yang mencipta atau mengubah jasad boleh mempunyai penampilan.",
+    "appearance.features_covered": "Muka yang mengekalkan penampilan sendiri: {count}",
+    "appearance.features_faces": "Muka yang akan menunjukkan penampilan: {count}",
+    "appearance.features_no_faces": "Tiada muka model yang akan menunjukkan penampilan.",
+    "appearance.features_unsure": "Muka yang ditinggalkan kerana mungkin turut dibuat oleh ciri lain: {count}",
+    "appearance.pick_features": "Klik ciri dalam Sejarah atau Pelayar, atau klik muka untuk memilih ciri yang membuatnya. Muka tidak memilih apa-apa jika mungkin dibuat oleh beberapa ciri."
+  },
+  "nb": {
+    "appearance.component_placements": "Utseendet vises på alle plasseringer av komponenten.",
+    "appearance.feature_without_faces": "Bare en operasjon som oppretter eller endrer en kropp, kan ha et utseende.",
+    "appearance.features_covered": "Flater som beholder sitt eget utseende: {count}",
+    "appearance.features_faces": "Flater som får utseendet: {count}",
+    "appearance.features_no_faces": "Ingen flate på modellen får utseendet.",
+    "appearance.features_unsure": "Utelatte flater fordi en annen operasjon også kan ha laget dem: {count}",
+    "appearance.pick_features": "Klikk på en operasjon i historikken eller modelltreet, eller på en flate for å velge operasjonen som laget den. En flate velger ingenting når flere operasjoner kan ha laget den."
+  },
+  "nl": {
+    "appearance.component_placements": "Het uiterlijk is te zien op elke plaatsing van het onderdeel.",
+    "appearance.feature_without_faces": "Alleen een feature die een lichaam maakt of wijzigt, kan een uiterlijk hebben.",
+    "appearance.features_covered": "Vlakken die hun eigen uiterlijk houden: {count}",
+    "appearance.features_faces": "Vlakken die het uiterlijk tonen: {count}",
+    "appearance.features_no_faces": "Geen enkel vlak van het model toont het uiterlijk.",
+    "appearance.features_unsure": "Weggelaten vlakken omdat een andere feature ze ook kan hebben gemaakt: {count}",
+    "appearance.pick_features": "Klik op een feature in de geschiedenis of de browser, of op een vlak om de feature te kiezen die het heeft gemaakt. Een vlak kiest niets als meerdere features het kunnen hebben gemaakt."
+  },
+  "pl": {
+    "appearance.component_placements": "Wygląd będzie widoczny na każdym umieszczeniu komponentu.",
+    "appearance.feature_without_faces": "Wygląd może mieć tylko operacja, która tworzy lub zmienia bryłę.",
+    "appearance.features_covered": "Ściany, które zachowują własny wygląd: {count}",
+    "appearance.features_faces": "Ściany, które pokażą wygląd: {count}",
+    "appearance.features_no_faces": "Żadna ściana modelu nie pokaże wyglądu.",
+    "appearance.features_unsure": "Pominięte ściany, bo mogła je utworzyć także inna operacja: {count}",
+    "appearance.pick_features": "Kliknij operację w historii lub przeglądarce albo ścianę, aby wybrać operację, która ją utworzyła. Ściana niczego nie wybiera, jeśli mogło ją utworzyć kilka operacji."
+  },
+  "pt-BR": {
+    "appearance.component_placements": "A aparência aparecerá em cada posicionamento do componente.",
+    "appearance.feature_without_faces": "Somente um recurso que cria ou altera um corpo pode ter aparência.",
+    "appearance.features_covered": "Faces que mantêm uma aparência própria: {count}",
+    "appearance.features_faces": "Faces que mostrarão a aparência: {count}",
+    "appearance.features_no_faces": "Nenhuma face do modelo mostrará a aparência.",
+    "appearance.features_unsure": "Faces deixadas de fora porque outro recurso também pode tê-las criado: {count}",
+    "appearance.pick_features": "Clique em um recurso no histórico ou no navegador, ou em uma face para escolher o recurso que a criou. Uma face não escolhe nada quando vários recursos podem tê-la criado."
+  },
+  "pt-PT": {
+    "appearance.component_placements": "A aparência será visível em cada colocação do componente.",
+    "appearance.feature_without_faces": "Só uma operação que cria ou altera um corpo pode ter aparência.",
+    "appearance.features_covered": "Faces que mantêm uma aparência própria: {count}",
+    "appearance.features_faces": "Faces que vão mostrar a aparência: {count}",
+    "appearance.features_no_faces": "Nenhuma face do modelo vai mostrar a aparência.",
+    "appearance.features_unsure": "Faces excluídas porque outra operação também as pode ter criado: {count}",
+    "appearance.pick_features": "Clique numa operação no histórico ou no navegador, ou numa face para escolher a operação que a criou. Uma face não escolhe nada quando várias operações a podem ter criado."
+  },
+  "ro": {
+    "appearance.component_placements": "Aspectul va fi vizibil pe fiecare amplasare a componentei.",
+    "appearance.feature_without_faces": "Doar o operație care creează sau modifică un corp poate avea un aspect.",
+    "appearance.features_covered": "Fețe care își păstrează propriul aspect: {count}",
+    "appearance.features_faces": "Fețe care vor arăta aspectul: {count}",
+    "appearance.features_no_faces": "Nicio față a modelului nu va arăta aspectul.",
+    "appearance.features_unsure": "Fețe omise, deoarece le poate fi creat și altă operație: {count}",
+    "appearance.pick_features": "Faceți clic pe o operație din istoric sau din navigator, ori pe o față pentru a alege operația care a creat-o. O față nu alege nimic dacă este posibil să o fi creat mai multe operații."
+  },
+  "ru": {
+    "appearance.component_placements": "Внешний вид будет показан на каждом размещении компонента.",
+    "appearance.feature_without_faces": "Внешний вид может быть только у операции, которая создаёт или изменяет тело.",
+    "appearance.features_covered": "Грани, сохраняющие собственный внешний вид: {count}",
+    "appearance.features_faces": "Грани, на которых будет показан внешний вид: {count}",
+    "appearance.features_no_faces": "Ни одна грань модели не покажет внешний вид.",
+    "appearance.features_unsure": "Пропущенные грани, которые могла создать и другая операция: {count}",
+    "appearance.pick_features": "Щёлкните операцию в истории или браузере либо грань, чтобы выбрать создавшую её операцию. Грань ничего не выбирает, если её могли создать несколько операций."
+  },
+  "sk": {
+    "appearance.component_placements": "Vzhľad sa ukáže na každom umiestnení komponentu.",
+    "appearance.feature_without_faces": "Vzhľad môže mať len prvok, ktorý vytvára alebo mení teleso.",
+    "appearance.features_covered": "Steny, ktoré si ponechajú vlastný vzhľad: {count}",
+    "appearance.features_faces": "Steny, ktoré vzhľad ukážu: {count}",
+    "appearance.features_no_faces": "Vzhľad neukáže žiadna stena modelu.",
+    "appearance.features_unsure": "Vynechané steny, pretože ich mohol vytvoriť aj iný prvok: {count}",
+    "appearance.pick_features": "Kliknite na prvok v histórii alebo v prehliadači modelu, alebo na stenu, a vyberiete prvok, ktorý ju vytvoril. Stena nevyberie nič, ak ju mohlo vytvoriť viac prvkov."
+  },
+  "sr": {
+    "appearance.component_placements": "Изглед ће се видети на сваком постављању компоненте.",
+    "appearance.feature_without_faces": "Изглед може имати само операција која прави или мења тело.",
+    "appearance.features_covered": "Лица која задржавају сопствени изглед: {count}",
+    "appearance.features_faces": "Лица која ће приказати изглед: {count}",
+    "appearance.features_no_faces": "Ниједно лице модела неће приказати изглед.",
+    "appearance.features_unsure": "Изостављена лица јер их је можда направила и друга операција: {count}",
+    "appearance.pick_features": "Кликните на операцију у историји или стаблу модела, или на лице да изаберете операцију која га је направила. Лице не бира ништа ако га је могло направити више операција."
+  },
+  "sv": {
+    "appearance.component_placements": "Utseendet visas på varje placering av komponenten.",
+    "appearance.feature_without_faces": "Bara en funktion som skapar eller ändrar en kropp kan ha ett utseende.",
+    "appearance.features_covered": "Ytor som behåller sitt eget utseende: {count}",
+    "appearance.features_faces": "Ytor som får utseendet: {count}",
+    "appearance.features_no_faces": "Ingen yta på modellen får utseendet.",
+    "appearance.features_unsure": "Utelämnade ytor eftersom en annan funktion också kan ha skapat dem: {count}",
+    "appearance.pick_features": "Klicka på en funktion i historiken eller modellträdet, eller på en yta för att välja funktionen som skapade den. En yta väljer inget när flera funktioner kan ha skapat den."
+  },
+  "tr": {
+    "appearance.component_placements": "Görünüm, bileşenin her yerleşiminde görünecek.",
+    "appearance.feature_without_faces": "Yalnızca bir gövde oluşturan veya değiştiren bir özelliğin görünümü olabilir.",
+    "appearance.features_covered": "Kendi görünümünü koruyan yüzler: {count}",
+    "appearance.features_faces": "Görünümü gösterecek yüzler: {count}",
+    "appearance.features_no_faces": "Modelin hiçbir yüzü görünümü göstermeyecek.",
+    "appearance.features_unsure": "Başka bir özellik de oluşturmuş olabileceği için dışarıda bırakılan yüzler: {count}",
+    "appearance.pick_features": "Geçmişte veya tarayıcıda bir özelliğe ya da bir yüzü oluşturan özelliği seçmek için o yüze tıklayın. Bir yüzü birkaç özellik oluşturmuş olabilirse hiçbir şey seçilmez."
+  },
+  "uk": {
+    "appearance.component_placements": "Вигляд буде видно на кожному розміщенні компонента.",
+    "appearance.feature_without_faces": "Вигляд може мати лише операція, яка створює або змінює тіло.",
+    "appearance.features_covered": "Грані, що зберігають власний вигляд: {count}",
+    "appearance.features_faces": "Грані, на яких буде показано вигляд: {count}",
+    "appearance.features_no_faces": "Жодна грань моделі не покаже вигляд.",
+    "appearance.features_unsure": "Пропущені грані, які могла створити й інша операція: {count}",
+    "appearance.pick_features": "Клацніть операцію в історії або браузері чи грань, щоб вибрати операцію, яка її створила. Грань нічого не вибирає, якщо її могли створити кілька операцій."
+  },
+  "vi": {
+    "appearance.component_placements": "Vẻ ngoài sẽ hiện trên mọi vị trí đặt của thành phần.",
+    "appearance.feature_without_faces": "Chỉ tính năng tạo hoặc thay đổi một khối mới có thể có vẻ ngoài.",
+    "appearance.features_covered": "Số bề mặt giữ vẻ ngoài riêng: {count}",
+    "appearance.features_faces": "Số bề mặt sẽ hiện vẻ ngoài: {count}",
+    "appearance.features_no_faces": "Không có bề mặt nào của mô hình sẽ hiện vẻ ngoài.",
+    "appearance.features_unsure": "Số bề mặt bị bỏ qua vì có thể một tính năng khác cũng tạo ra chúng: {count}",
+    "appearance.pick_features": "Nhấp vào một tính năng trong lịch sử hoặc cây đối tượng, hoặc nhấp vào một bề mặt để chọn tính năng đã tạo ra nó. Bề mặt không chọn gì khi có thể nhiều tính năng đã tạo ra nó."
+  },
+  "zh": {
+    "appearance.component_placements": "外观会显示在该组件的每个放置位置上。",
+    "appearance.feature_without_faces": "只有创建或更改实体的特征才能设置外观。",
+    "appearance.features_covered": "保留自身外观的面：{count}",
+    "appearance.features_faces": "将显示该外观的面：{count}",
+    "appearance.features_no_faces": "模型中没有面会显示该外观。",
+    "appearance.features_unsure": "因可能也由其他特征创建而略过的面：{count}",
+    "appearance.pick_features": "在历史或浏览器中点击特征，或点击面以选择创建该面的特征。如果面可能由多个特征创建，则不会选择任何内容。"
+  },
+  "zh-TW": {
+    "appearance.component_placements": "外觀會顯示在該元件的每個放置位置上。",
+    "appearance.feature_without_faces": "只有建立或變更實體的特徵才能設定外觀。",
+    "appearance.features_covered": "保留自身外觀的面：{count}",
+    "appearance.features_faces": "將顯示該外觀的面：{count}",
+    "appearance.features_no_faces": "模型中沒有面會顯示該外觀。",
+    "appearance.features_unsure": "因可能也由其他特徵建立而略過的面：{count}",
+    "appearance.pick_features": "在歷史或瀏覽器中點擊特徵，或點擊面以選擇建立該面的特徵。若面可能由多個特徵建立，則不會選擇任何項目。"
+  }
+}

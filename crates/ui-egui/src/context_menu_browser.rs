@@ -371,12 +371,26 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.appearance" => {
+            // The dialog opens on what is selected: a component as its first placement. One that is
+            // placed nowhere is handed over by name.
+            let component = id_of(p, "component").filter(|id| *id != 0);
+            let placed = component
+                .map(|id| (id, app.session.doc.first_path(id)))
+                .filter(|(id, path)| crate::appearance_targets::component_at(&app.session.doc, path) == Some(*id))
+                .map(|(_, path)| path);
             if item.params.is_some() {
-                let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
+                let features = p.get("features").and_then(Value::as_array).into_iter().flatten();
+                let items: Vec<Value> = bodies
+                    .iter()
+                    .map(|b| json!({"type": "body", "name": b}))
+                    .chain(features.map(|id| json!({"type": "feature", "id": id})))
+                    .chain(placed.iter().map(|path| json!({"type": "occurrence", "path": path})))
+                    .collect();
                 let _ = app.run("select.set", json!({ "items": items }));
             }
             app.start("appearance.assign");
-            if let Some(name) = id_of(p, "component").and_then(|id| app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()))
+            if placed.is_none()
+                && let Some(name) = component.and_then(|id| app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()))
                 && let Some(d) = app.dialog.as_mut()
                 && let crate::dialogs::Kind::Appearance(k) = &mut d.kind
             {
