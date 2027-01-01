@@ -102,25 +102,6 @@ fn a_shell_open_at_a_split_dome_saved_by_0_70_0_gets_its_rim_back() {
     holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
 }
 
-/// #36820: `shell-split-dome-four-rim-pieces-0.78.0.sc`, saved by SolidCraft 0.78.0, is the same
-/// part split at 135 degrees. The seam of its side, the ball's and the split's two ends cut the
-/// edge below the dome in four, and 0.78.0 cut the rim flat at z = 10, `128 pi`.
-///
-/// The design opens as saved, the note names the part, and Undo shows it with its rim.
-#[test]
-fn a_shell_open_at_a_dome_with_its_rim_in_four_saved_by_0_78_0_gets_its_rim_back() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-split-dome-four-rim-pieces-0.78.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    holds(&mut s, "shown as saved", &[("P", 128.0 * PI, 5)]);
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("P came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &[("P", 128.0 * PI, 5)]);
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
-}
-
 /// #46125: `shell-half-of-a-split-dome-0.79.0.sc`, saved by SolidCraft 0.79.0, is the same part
 /// split at 45 degrees and open at one half of the dome only. Closed, the hollow is the pin moved
 /// in by 2, which leaves `pi (160 + 128 / 3 - 32 - 16 / 3)`. The open half takes away half the wall of
@@ -141,6 +122,25 @@ fn a_shell_open_at_one_half_of_a_dome_saved_by_0_79_0_gets_its_rim_back() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("P", flat + PI * 4.0 * 12f64.sqrt(), 8)]);
+}
+
+/// #36820: `shell-split-dome-four-rim-pieces-0.78.0.sc`, saved by SolidCraft 0.78.0, is the same
+/// part split at 135 degrees. The seam of its side, the ball's and the split's two ends cut the
+/// edge below the dome in four, and 0.78.0 cut the rim flat at z = 10, `128 pi`.
+///
+/// The design opens as saved, the note names the part, and Undo shows it with its rim.
+#[test]
+fn a_shell_open_at_a_dome_with_its_rim_in_four_saved_by_0_78_0_gets_its_rim_back() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-split-dome-four-rim-pieces-0.78.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, "shown as saved", &[("P", 128.0 * PI, 5)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("P", 128.0 * PI, 5)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
 }
 
 /// #38184: `shell-loft-seam-at-start-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a loft
