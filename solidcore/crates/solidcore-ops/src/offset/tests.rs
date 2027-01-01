@@ -517,6 +517,56 @@ fn a_notched_ball_shells_at_any_wall_size_and_place() {
     }
 }
 
+/// solidcraft#46038: a hole r 1 over the corner of an L-shaped pocket, shelled 6 with the top open.
+/// The part has no corner there, so the wall follows the hole, 7 round its axis. With the hole
+/// filled, the pocket has its square corner, whose wall reaches 2.396 mm² past that round: it
+/// stayed solid beside the hollow, without a word. A hole that ends 13 up leaves the corner, and
+/// its wall, below its floor only. The shell is right or refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn a_hole_over_a_pockets_corner_leaves_no_wall_round_that_corner() {
+    all_fixes();
+    // the pocket with 6 round it: its two boxes grown
+    let grown = 20.0 * 15.0 + 14.0 * 7.0;
+    // the round 7 past the grown pocket: on its left side, and half as much past its upper one (the
+    // other half lies in the second box); and the square corner past the round
+    let past = 49.0 * (6.0_f64 / 7.0).acos() - 6.0 * 13.0_f64.sqrt();
+    let corner = 36.0 - (49.0 * PI / 4.0 - past);
+    let (round, both) = (grown - corner + 1.5 * past, grown + 1.5 * past);
+    // (the height, the hole's floor, the wall's area over each stretch of the hollow's height)
+    for (height, floor, walls) in [
+        (10.0, -1.0, vec![(4.0, round)]),
+        (20.0, 13.0, vec![(1.0, grown), (6.0, both), (7.0, round)]),
+    ] {
+        let mut b = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, height]).unwrap();
+        for tool in [
+            make_box([0.0, 0.0, -1.0], [8.0, 3.0, height + 2.0]).unwrap(),
+            make_box([6.0, 2.0, -1.0], [2.0, 8.0, height + 2.0]).unwrap(),
+            make_cylinder([0.0, 3.0, floor], 1.0, height + 1.0 - floor).unwrap(),
+        ] {
+            b = less(b, tool);
+        }
+        let before = volume(&b);
+        let deep = height - f64::max(floor, 0.0);
+        let plate = height * (3600.0 - 24.0 - 14.0) - deep * 0.75 * PI;
+        assert!(rel(before, plate) < 1e-9, "{before}, not {plate}");
+        let hollow: f64 = walls
+            .iter()
+            .map(|(up, wall)| up * (48.0 * 48.0 - wall))
+            .sum();
+        let top = face(&b, &order(&b), |x| {
+            (x.min().z - height).abs() < 1e-6 && (x.max().z - height).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -6.0).is_ok() {
+            let made = volume(&b);
+            assert!(rel(made, plate - hollow) < 1e-7, "{height}: {made}");
+            assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        } else {
+            assert!(rel(volume(&b), before) < 1e-12);
+        }
+    }
+}
+
 /// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
 /// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
 /// by a map that is longer one way than another, be it by a last digit, is no thread any more.
