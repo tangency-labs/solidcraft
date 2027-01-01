@@ -697,7 +697,7 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
 }
 
 /// The lines of a local check of a moved edge whose owner is an edge use end with the edge's
-/// `[edge N]`, N the index the body gives that edge.
+/// `[edge N]`, N the edge's place in the body's own order ([`Body::own_order`]).
 #[test]
 fn a_local_check_names_the_edge_of_an_edge_use_owner() {
     use solidcore::geom::axis2_placement::Axis2Placement;
@@ -721,7 +721,9 @@ fn a_local_check_names_the_edge_of_an_edge_use_owner() {
     })
     .unwrap();
     let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
-    let tag = format!("[edge {}]", moved.index());
+    let own = b.own_order().edges;
+    let place = own.iter().position(|e| *e == moved).unwrap();
+    let tag = format!("[edge {place}]");
     let lines: Vec<&str> = local
         .text
         .lines()

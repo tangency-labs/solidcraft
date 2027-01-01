@@ -302,7 +302,8 @@ impl BrepCheck {
                 .filter(|r| is_failure(r))
                 .map(|r| (FailureClass::of(r), Some(r))),
         );
-        if pointer_failures {
+        // (run past tolerances alone, `AssertValid` has its own reports: they follow)
+        if pointer_failures && self.assert_valid.is_none() {
             out.push((FailureClass::AssertValidSkipped, None));
             return out;
         }
@@ -413,7 +414,40 @@ pub fn check_brep_scoped(
     level: CheckLevel,
     scope: ValidityScope,
 ) -> Result<BrepCheck> {
-    Ok(check_brep_counted(k, b, level, scope)?.0)
+    Ok(check_brep_counted(k, b, level, scope, Past::Nothing)?.0)
+}
+
+/// (not upstream) [`check_brep_scoped`], running `AssertValid` too where all the pointer check
+/// refused is how wide an edge or a vertex is held for the body's tolerance (`SmBrep` tests 59
+/// and 82). Those say nothing of the topology `AssertValid` walks, but upstream skips it after
+/// any failed pointer report, and so hides every other fault of the body behind them. Both
+/// lists of the answer are then full: `pointer_reports` holds the tolerance failures, `reports`
+/// what `AssertValid` found. The body is as refused as [`check_brep_scoped`] finds it.
+///
+/// # Errors
+///
+/// As [`check_brep`].
+pub fn check_brep_past_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    scope: ValidityScope,
+) -> Result<BrepCheck> {
+    Ok(check_brep_counted(k, b, level, scope, Past::Tolerances)?.0)
+}
+
+/// What of a failed pointer check `AssertValid` still runs after.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Past {
+    /// Nothing, as upstream.
+    Nothing,
+    /// Edge and vertex tolerances too wide for the body's ([`check_brep_past_tolerances`]).
+    Tolerances,
+}
+
+/// Whether `r` is the test of an edge's or a vertex's tolerance against the body's.
+fn is_width(r: &AssertReport) -> bool {
+    r.reporting_type == super::BREP_TYPE && matches!(r.test_index, 59 | 82)
 }
 
 /// (not upstream) [`check_brep_scoped`] in full, the verify mode: with every memo and
@@ -628,6 +662,7 @@ fn check_brep_counted(
     b: &mut Brep,
     level: CheckLevel,
     scope: ValidityScope,
+    past: Past,
 ) -> Result<(BrepCheck, usize)> {
     let naming = b.naming();
     if naming == NamingScheme::Unknown {
@@ -640,7 +675,7 @@ fn check_brep_counted(
     let recorded = b.geometry_owner_keys().clone();
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
-    check_with_keys_counted(k, b, level, &keys, scope)
+    check_with_keys_counted(k, b, level, &keys, scope, past)
 }
 
 /// The capi `smlib_brep_check(brep, level)`: [`validate_pointers`](super::validate_pointers) at `level` (its
@@ -685,7 +720,7 @@ pub fn check_brep_with_keys_scoped(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
 ) -> Result<BrepCheck> {
-    Ok(check_with_keys_counted(k, b, level, keys, scope)?.0)
+    Ok(check_with_keys_counted(k, b, level, keys, scope, Past::Nothing)?.0)
 }
 
 /// [`check_brep_with_keys_scoped`], also saying how many `ValidatePointers` passes its
@@ -696,6 +731,7 @@ fn check_with_keys_counted(
     level: CheckLevel,
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
+    past: Past,
 ) -> Result<(BrepCheck, usize)> {
     use crate::geom::check_memo;
     let mut standing = standing_where_trims_lack(b)?;
@@ -732,6 +768,7 @@ fn check_with_keys_counted(
             keys,
             scope,
             &given,
+            past,
         ),
         Err(e) => Err(e),
     };
@@ -756,6 +793,7 @@ fn check_with_keys_counted(
 /// One run of [`check_with_keys_counted`] on the body it checks, also saying whether the
 /// pointer check found every face whole. `given` names the faces [`give_face_trims`] built
 /// trims for.
+#[allow(clippy::too_many_arguments)]
 fn check_once(
     k: &mut Kernel,
     b: &mut Brep,
@@ -763,6 +801,7 @@ fn check_once(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
     given: &BTreeSet<FaceId>,
+    past: Past,
 ) -> Result<(BrepCheck, usize, bool)> {
     let mut pointer_reports = AssertArray::new();
     let before = b.write_stamps();
@@ -785,7 +824,18 @@ fn check_once(
         && !pointer_reports.reports().iter().any(is_failure)
         && b.write_stamps() == before);
     let mut reports = AssertArray::new();
-    let assert_valid = if pointer_reports.reports().iter().any(is_failure) {
+    let mut failed = pointer_reports
+        .reports()
+        .iter()
+        .filter(|r| is_failure(r))
+        .peekable();
+    let widths_only = failed.peek().is_some() && failed.all(is_width);
+    // (the pointer pass went to its end and over every face: a second one would only say the
+    // widths again)
+    let past_widths =
+        past == Past::Tolerances && widths_only && pointers.is_passed() && faces_whole;
+    let pointers_repeat = pointers_repeat && !past_widths;
+    let assert_valid = if !past_widths && pointer_reports.reports().iter().any(is_failure) {
         None
     } else {
         Some(assert_valid_with(
@@ -1585,7 +1635,7 @@ mod tests {
 
     /// `check_brep` of `b`, with how many `ValidatePointers` passes `AssertValid` ran.
     fn check_counting(k: &mut Kernel, b: &mut Brep) -> (BrepCheck, usize) {
-        check_brep_counted(k, b, CheckLevel::Level2, ValidityScope::Body).unwrap()
+        check_brep_counted(k, b, CheckLevel::Level2, ValidityScope::Body, Past::Nothing).unwrap()
     }
 
     /// The whole check, as the reports and statuses print.
@@ -2350,6 +2400,73 @@ mod tests {
         }
     }
 
+    /// The vertex of the key the check gives a vertex is read back, and of no other key.
+    #[test]
+    fn vertex_of_report_key_reads_back_the_key_the_check_gives_a_vertex() {
+        use crate::topology::brep::validation::vertex_of_report_key;
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let key_of = |object| object_info(&b, object).unwrap().0;
+        for &v in b.vertex_list() {
+            let key = key_of(Object::Topology(EntityRef::Vertex(v)));
+            assert_eq!(vertex_of_report_key(&b, key), Some(v));
+            let none = ObjectKey(key.0 | u64::from(u32::MAX));
+            assert_eq!(vertex_of_report_key(&b, none), None);
+        }
+        for other in [
+            EntityRef::Edge(b.edge_list()[0]),
+            EntityRef::Face(b.face_list()[0]),
+        ] {
+            let key = key_of(Object::Topology(other));
+            assert_eq!(vertex_of_report_key(&b, key), None);
+        }
+    }
+
+    /// A corner held too wide for the body stops the check before `AssertValid`, as it does
+    /// upstream; the check past tolerances runs that too, and refuses the body just the same.
+    #[test]
+    fn a_check_past_tolerances_runs_assert_valid_behind_a_wide_vertex() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let level = CheckLevel::Level2;
+        let past = |k: &mut Kernel, b: &mut Brep| {
+            check_brep_past_tolerances(k, b, level, ValidityScope::Body).unwrap()
+        };
+        let sound = past(&mut k, &mut b);
+        assert!(sound.failures().next().is_none());
+        assert_eq!(sound.assert_valid, Some(true));
+
+        let tests = |c: &BrepCheck| -> Vec<u64> { c.failures().map(|r| r.test_index).collect() };
+        let v = b.vertex_list()[7];
+        let wide = 3.0 * crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        b.vertex_mut(v).unwrap().tolerance = wide;
+        let plain = check_brep_scoped(&mut k, &mut b, level, ValidityScope::Body).unwrap();
+        assert_eq!((tests(&plain), plain.assert_valid), (vec![82], None));
+        let skipped = |c: &BrepCheck| {
+            c.lines()
+                .iter()
+                .any(|l| l.starts_with("AssertValid skipped"))
+        };
+        assert_eq!((plain.failure_count(), skipped(&plain)), (2, true));
+        let full = past(&mut k, &mut b);
+        assert_eq!((tests(&full), full.assert_valid), (vec![82], Some(true)));
+        assert_eq!((full.failure_count(), skipped(&full)), (1, false));
+    }
+
     /// Step 6 validation fast paths (planar Test 12, planar vertexuse Test 5, lazy `edge_ends`,
     /// borrowed UV-trim length, `FaceSurfaceCache`, skip `is_tangent_sector`, certified polyline
     /// loop orientation, indexed face37/face38) must match `check_brep_full` (`memoize_curve_caches = false`)
@@ -2614,6 +2731,7 @@ mod tests {
             &keys,
             ValidityScope::Body,
             &BTreeSet::new(),
+            Past::Nothing,
         )
         .unwrap();
         assert!(check.is_valid(), "lines: {:?}", check.lines());

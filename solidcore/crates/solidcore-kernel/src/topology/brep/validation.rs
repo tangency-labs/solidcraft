@@ -32,9 +32,10 @@ mod wide_vertices;
 pub(crate) use assert_valid::{assert_test_face34, edge_ends, edges_read_in_radial_order};
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
-    check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
-    edge_curve_assert_valid, validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass,
-    ToleranceGaps, ValidityScope,
+    check_brep_past_tolerances, check_brep_scoped, check_brep_with_keys,
+    check_brep_with_keys_scoped, curve_assert_valid, edge_curve_assert_valid,
+    validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
+    ValidityScope,
 };
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
@@ -49,12 +50,12 @@ pub use wide_vertices::update_tolerances_after_boolean;
 
 use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result, SolidError};
-use crate::geom::assert_array::labels::{EDGEUSE_TYPE, EDGE_TYPE};
+use crate::geom::assert_array::labels::{EDGEUSE_TYPE, EDGE_TYPE, VERTEX_TYPE};
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
-use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "topology::brep::validation";
 const BREP_TYPE: i64 = 16011;
@@ -89,6 +90,15 @@ pub fn edge_of_report_key(b: &Brep, key: ObjectKey) -> Option<EdgeId> {
         return b.edgeuse(EdgeuseId::from_index(index)).ok()?.edge;
     }
     None
+}
+
+/// (not upstream) The vertex a check report's key names, `None` for any other key and for a
+/// vertex `b` does not have. `b` is the B-rep the check ran on.
+#[must_use]
+pub fn vertex_of_report_key(b: &Brep, key: ObjectKey) -> Option<VertexId> {
+    let index = u32::try_from(key.0 & u64::from(u32::MAX)).ok()?;
+    let vertex = VertexId::from_index(index);
+    (key.0 >> 32 == VERTEX_TYPE as u64 && b.vertex(vertex).is_ok()).then_some(vertex)
 }
 
 /// (not upstream, tangency-labs/solidcraft#37500) Whether a UV trim of `b` has a span that

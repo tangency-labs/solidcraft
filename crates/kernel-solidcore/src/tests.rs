@@ -6455,9 +6455,8 @@ fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
     assert!(!crate::blend::crease_candidates(&elbow).is_empty());
 }
 
-/// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
-/// each as `upright` and `level` give them, joined.
-pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+/// All there is of [`mitred_elbow`]'s tubes past their mitre, x + z = 80.
+pub(crate) fn beyond_the_mitre() -> Body {
     let outline = Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
@@ -6466,7 +6465,13 @@ pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
         ],
     };
     let plane = Plane { y: Vec3::Z, ..Plane::XZ };
-    let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
+    extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap()
+}
+
+/// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
+/// each as `upright` and `level` give them, joined.
+pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+    let beyond = beyond_the_mitre();
     let low = boolean(upright, &beyond, BoolOp::Cut).unwrap().unwrap();
     let high = boolean(level, &beyond, BoolOp::Intersect).unwrap().unwrap();
     boolean(&low, &high, BoolOp::Union).unwrap().unwrap()

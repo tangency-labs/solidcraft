@@ -6,12 +6,13 @@ use std::fmt::Write as _;
 
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
+use solidcore::math::Point3;
 use solidcore::query::self_intersection::{
     find_non_adjacent_crossing, SelfIntersectionProbeOptions,
 };
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
-    CheckLevel as KernelCheckLevel, FailureClass,
+    check_brep_local, check_brep_past_tolerances, check_brep_scoped, edge_of_report_key,
+    reported_face, vertex_of_report_key, BrepCheck, CheckLevel as KernelCheckLevel, FailureClass,
 };
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
@@ -47,8 +48,10 @@ pub struct CheckReport {
     pub failures: usize,
     /// One line per failed test, such as
     /// `SmBrep::Test #82 Tolerance: Vertex tolerance relative to brep tolerance (offset=2, tolerance=0.01) [owner SmVertex]`.
-    /// A line about an edge, its uses, trims or curve ends with `[edge N]`, N the edge's index in the
-    /// body's edge order (the `EdgeId` index, which an import's [`Order`] gives a record edge).
+    /// A line about a face names it as `[face N]`, one about an edge, its uses, trims or curve
+    /// ends with `[edge N]`, and one about a vertex with `[vertex N at X Y Z]`: N is its place in
+    /// the body's own face, edge or vertex order ([`Body::own_order`]), and X Y Z the vertex's
+    /// point, digits enough to read the same numbers back.
     pub text: String,
 }
 
@@ -214,20 +217,20 @@ impl Body {
             .collect())
     }
 
-    /// The kernel's check of a copy of the body, or why it was refused, and the edges its failures
-    /// are about.
+    /// The kernel's check of a copy of the body, or why it was refused, and the faces and edges
+    /// its failures are about.
     fn kernel_check(
         &self,
         level: CheckLevel,
         scope: ValidityScope,
-    ) -> Result<(std::result::Result<BrepCheck, Refusal>, EdgeOwners)> {
+    ) -> Result<(std::result::Result<BrepCheck, Refusal>, Owners)> {
         let lv = kernel_level(level);
         // the body's own naming scheme: the copy the check runs on is named afresh
         let guard = self.lock();
         let unknown = guard.naming() == NamingScheme::Unknown;
         let trusted_record = guard.trusted_record();
         drop(guard);
-        let mut owners = EdgeOwners::default();
+        let mut owners = Owners::default();
         let checked = measure_body_mapped("check", self, |k, b, map| {
             if trusted_record {
                 b.set_validate_only(true);
@@ -238,8 +241,7 @@ impl Body {
             let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
-                    let originals = self.lock().edge_list().to_vec();
-                    owners = EdgeOwners::of(b, map, &originals, c);
+                    owners = Owners::of(b, map, &self.own_order(), c);
                 }
             }
             Ok(checked)
@@ -451,12 +453,40 @@ impl Body {
         level: CheckLevel,
         scope: ValidityScope,
     ) -> Result<CheckReport> {
+        self.checked_taken(level, scope, check_brep_scoped, report)
+    }
+
+    /// [`Body::check_scoped_taken`] that does not stop at an edge or a vertex held too wide for
+    /// the body's tolerance (`SmBrep` tests 59 and 82): the pointer check reports those and
+    /// skips `AssertValid`, so every other fault of the body stays hidden behind them. Where
+    /// they are all it found, the report has their lines and then `AssertValid`'s, without the
+    /// "skipped" line. For any other body it is the report of [`Body::check_scoped_taken`].
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn check_past_tolerances_taken(self, level: CheckLevel) -> Result<CheckReport> {
+        self.checked_taken(
+            level,
+            ValidityScope::Body,
+            check_brep_past_tolerances,
+            report_past_tolerances,
+        )
+    }
+
+    /// `check` run on this body's own B-rep, said by `said`.
+    fn checked_taken(
+        self,
+        level: CheckLevel,
+        scope: ValidityScope,
+        check: KernelCheck,
+        said: Said,
+    ) -> Result<CheckReport> {
         let lv = kernel_level(level);
         let guard = self.lock();
         let unknown = guard.naming() == NamingScheme::Unknown;
         let trusted_record = guard.trusted_record();
         drop(guard);
-        let mut owners = EdgeOwners::default();
+        let mut owners = Owners::default();
         let checked = measure_body_taken("check", self, |k, b| {
             if trusted_record {
                 b.set_validate_only(true);
@@ -464,15 +494,15 @@ impl Body {
             if !unknown && lv.code() > 0 {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
-            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            let checked = answer(unknown, || check(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
-                    owners = EdgeOwners::own(b, c);
+                    owners = Owners::own(b, c);
                 }
             }
             Ok(checked)
         })?;
-        report(checked, &owners)
+        said(checked, &owners)
     }
 
     /// Diagnose a tight UV trim on a result whose ordinary full check already
@@ -546,7 +576,7 @@ impl Body {
             (fs, es)
         };
         let unknown = self.lock().naming() == NamingScheme::Unknown;
-        let mut owners = EdgeOwners::default();
+        let mut owners = Owners::default();
         let checked = measure_body_mapped("check local", self, |k, b, map| {
             // the copy's ids are its own: the entities are mapped to their copies
             let faces = crate::split::copies_of(map, &picked_faces, EntityRef::Face, |e| match e {
@@ -563,8 +593,7 @@ impl Body {
             let checked = answer(unknown, || check_brep_local(k, b, lv, &faces, &edges))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
-                    let originals = self.lock().edge_list().to_vec();
-                    owners = EdgeOwners::of(b, map, &originals, c);
+                    owners = Owners::of(b, map, &self.own_order(), c);
                 }
             }
             Ok(checked)
@@ -719,64 +748,115 @@ fn answer(
     }
 }
 
-/// The edge, by its arena index (`EdgeId::index`), that each object a check names stands
-/// for: the edge itself, its uses and their trims, and the curve the edge owns.
-#[derive(Default)]
-struct EdgeOwners(BTreeMap<ObjectKey, u32>);
+/// One of the kernel's checks of a B-rep.
+type KernelCheck = fn(
+    &mut solidcore::Kernel,
+    &mut Brep,
+    KernelCheckLevel,
+    ValidityScope,
+) -> solidcore::Result<BrepCheck>;
 
-impl EdgeOwners {
+/// How a check's answer is said ([`report`]).
+type Said = fn(std::result::Result<BrepCheck, Refusal>, &Owners) -> Result<CheckReport>;
+
+/// The places of a checked body's entities in the order the check's reports name them by.
+type Places = BTreeMap<EntityRef, usize>;
+
+/// The place of each of `entities` in turn, `None` for one the checked body does not have.
+fn places(entities: impl Iterator<Item = Option<EntityRef>>) -> Places {
+    let placed = entities.enumerate();
+    placed.filter_map(|(i, e)| Some((e?, i))).collect()
+}
+
+/// The face, the edge and the vertex, by their places in the body's own order, that the objects
+/// a check names stand for: a face itself, an edge, its uses and their trims, and the curve
+/// the edge owns, and a vertex itself.
+#[derive(Default)]
+struct Owners {
+    faces: BTreeMap<ObjectKey, usize>,
+    edges: BTreeMap<ObjectKey, usize>,
+    vertices: BTreeMap<ObjectKey, (usize, Point3)>,
+}
+
+impl Owners {
     /// The owners of the keys `check`'s failed reports name, by the identities the check ran on
-    /// `b`, a copy of the body that `map` maps `originals`' edges to, gives them.
-    fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId], check: &BrepCheck) -> Self {
-        let mut index_of = BTreeMap::new();
-        for &original in originals {
-            let Some(EntityRef::Edge(copy)) =
-                map.get_at(Some(EntityRef::Edge(original))).ok().flatten()
-            else {
-                continue;
-            };
-            index_of.insert(copy, original.index());
-        }
-        let mut owners = BTreeMap::new();
-        for r in check.failures() {
-            for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
-                let Some(index) = edge_of_report_key(b, key)
-                    .and_then(|e| index_of.get(&e))
-                    .copied()
-                else {
-                    continue;
-                };
-                owners.insert(key, index);
-            }
-        }
-        Self(owners)
+    /// `b`, a copy of the body that `map` maps the faces, edges and vertices of `originals` to,
+    /// gives them.
+    fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &Order, check: &BrepCheck) -> Self {
+        let copy = |original| map.get_at(Some(original)).ok().flatten();
+        let faces = originals.faces.iter().map(|f| copy(EntityRef::Face(*f)));
+        let edges = originals.edges.iter().map(|e| copy(EntityRef::Edge(*e)));
+        let vertices = originals
+            .vertices
+            .iter()
+            .map(|v| copy(EntityRef::Vertex(*v)));
+        Self::named(b, check, &places(faces), &places(edges), &places(vertices))
     }
 
-    /// [`EdgeOwners::of`] for a check that ran on the body itself ([`Body::check_scoped_taken`]):
-    /// each edge is its own original, named by its own index.
+    /// [`Owners::of`] for a check that ran on the body itself ([`Body::check_scoped_taken`]):
+    /// each face, edge and vertex is its own original.
     fn own(b: &Brep, check: &BrepCheck) -> Self {
-        let mut owners = BTreeMap::new();
+        let faces = b.face_list().iter().map(|f| Some(EntityRef::Face(*f)));
+        let edges = b.edge_list().iter().map(|e| Some(EntityRef::Edge(*e)));
+        let vertices = b.vertex_list().iter().map(|v| Some(EntityRef::Vertex(*v)));
+        Self::named(b, check, &places(faces), &places(edges), &places(vertices))
+    }
+
+    /// The owners in `check`'s failed reports, `faces`, `edges` and `vertices` giving the places
+    /// of `b`'s.
+    fn named(
+        b: &Brep,
+        check: &BrepCheck,
+        faces: &Places,
+        edges: &Places,
+        vertices: &Places,
+    ) -> Self {
+        let mut owners = Self::default();
         for r in check.failures() {
+            if let (Some(key), Some(face)) = (r.owner, reported_face(r)) {
+                if let Some(place) = faces.get(&EntityRef::Face(face)) {
+                    owners.faces.insert(key, *place);
+                }
+            }
+            if let Some(key) = r.owner {
+                let vertex = vertex_of_report_key(b, key).map(EntityRef::Vertex);
+                let point = vertex_of_report_key(b, key).and_then(|v| b.vertex(v).ok());
+                let place = vertex.and_then(|v| vertices.get(&v));
+                if let (Some(place), Some(v)) = (place, point) {
+                    owners.vertices.insert(key, (*place, v.point));
+                }
+            }
             for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
-                if let Some(e) = edge_of_report_key(b, key) {
-                    owners.insert(key, e.index());
+                let edge = edge_of_report_key(b, key).map(EntityRef::Edge);
+                if let Some(place) = edge.and_then(|e| edges.get(&e)) {
+                    owners.edges.insert(key, *place);
                 }
             }
         }
-        Self(owners)
+        owners
+    }
+
+    /// The face `r` is about: its owner, where that is one.
+    fn face_of(&self, r: &AssertReport) -> Option<usize> {
+        self.faces.get(&r.owner?).copied()
     }
 
     /// The edge `r` is about: the first of its owner, other and reporter object that is one.
-    fn of_report(&self, r: &AssertReport) -> Option<u32> {
+    fn edge_of(&self, r: &AssertReport) -> Option<usize> {
         [r.owner, r.other, r.reporter]
             .into_iter()
             .flatten()
-            .find_map(|key| self.0.get(&key).copied())
+            .find_map(|key| self.edges.get(&key).copied())
+    }
+
+    /// The vertex `r` is about and its point: its owner, where that is one.
+    fn vertex_of(&self, r: &AssertReport) -> Option<(usize, Point3)> {
+        self.vertices.get(&r.owner?).copied()
     }
 }
 
 /// The kernel's check `c` as the capi reports it.
-fn report(c: std::result::Result<BrepCheck, Refusal>, owners: &EdgeOwners) -> Result<CheckReport> {
+fn report(c: std::result::Result<BrepCheck, Refusal>, owners: &Owners) -> Result<CheckReport> {
     let c = match c {
         Ok(c) => c,
         Err(r) => return Err(r.error()),
@@ -805,6 +885,29 @@ fn report(c: std::result::Result<BrepCheck, Refusal>, owners: &EdgeOwners) -> Re
         }
     }
     Ok(CheckReport { failures, text })
+}
+
+/// [`report`] of [`check_brep_past_tolerances`]: where `AssertValid` ran although the pointer
+/// check reported failures, its lines follow theirs.
+fn report_past_tolerances(
+    c: std::result::Result<BrepCheck, Refusal>,
+    owners: &Owners,
+) -> Result<CheckReport> {
+    match c {
+        Ok(c) if c.assert_valid.is_some() && c.pointers.is_passed() => {
+            let mut text = String::new();
+            let mut failures = 0usize;
+            collect(&c.pointer_reports, owners, &mut text, &mut failures);
+            let widths = failures;
+            collect(&c.reports, owners, &mut text, &mut failures);
+            if c.assert_valid == Some(false) && failures == widths {
+                failures += 1;
+                text.push_str("SmBrep::AssertValid failed without a report\n");
+            }
+            Ok(CheckReport { failures, text })
+        }
+        c => report(c, owners),
+    }
 }
 
 /// A failure class of `check` by the kernel's name for its test, without the values it found.
@@ -844,7 +947,7 @@ fn text(s: &str) -> &str {
 
 /// The capi's `line()`: `<reporting type>::Test #<n> <name>: <message> [owner <type>]`, the owner
 /// tag only when the report names the owner's type.
-fn report_line(r: &AssertReport, owners: &EdgeOwners) -> String {
+fn report_line(r: &AssertReport, owners: &Owners) -> String {
     let msg = r.format_log_message();
     let mut s = format!(
         "{}::Test #{} {}: {}",
@@ -858,8 +961,14 @@ fn report_line(r: &AssertReport, owners: &EdgeOwners) -> String {
         s.push_str(owner);
         s.push(']');
     }
-    if let Some(edge) = owners.of_report(r) {
+    if let Some(face) = owners.face_of(r) {
+        let _ = write!(s, " [face {face}]");
+    }
+    if let Some(edge) = owners.edge_of(r) {
         let _ = write!(s, " [edge {edge}]");
+    }
+    if let Some((vertex, p)) = owners.vertex_of(r) {
+        let _ = write!(s, " [vertex {vertex} at {} {} {}]", p.x, p.y, p.z);
     }
     s
 }
@@ -867,7 +976,7 @@ fn report_line(r: &AssertReport, owners: &EdgeOwners) -> String {
 /// The capi's `collect()`: appends the failed reports of `list`, one line each, and counts them;
 /// SMLib's warnings ([`AssertReport::is_warning`]: `SmBrep` test 21, "Suspicious Shell Count", a
 /// body of several faces with one shell each, is one) are neither.
-fn collect(list: &AssertArray, owners: &EdgeOwners, out: &mut String, failures: &mut usize) {
+fn collect(list: &AssertArray, owners: &Owners, out: &mut String, failures: &mut usize) {
     for r in list.reports().iter().filter(|r| !r.ok && !r.is_warning()) {
         *failures += 1;
         out.push_str(&report_line(r, owners));

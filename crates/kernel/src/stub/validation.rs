@@ -46,6 +46,12 @@ pub fn kept_check_intact(body: &Body) -> bool {
     true
 }
 
+/// What a step left alone of the faults a part came in with: the stub checks no body, so nothing.
+#[must_use]
+pub fn left_alone_note(body: &Body) -> Option<std::sync::Arc<str>> {
+    None
+}
+
 /// The sweeps among a feature's tools that may fold back through themselves: the stub sweeps
 /// nothing, so there are none.
 #[derive(Debug)]

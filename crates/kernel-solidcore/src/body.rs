@@ -1429,10 +1429,29 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// [`Body::left_unchecked`] for the result of the boolean `op`.
+    pub(crate) fn left_combined_unchecked(self, op: crate::BoolOp, operands: &[&Body]) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, crate::validation::BOOLEAN, operands);
+        unchecked.op = Some(op);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
+    /// This body as one of the separate pieces of `whole`, its faults judged as those of `whole`
+    /// are ([`crate::validation::pieces_judged_so`]); as it is where `whole` has no such verdict.
+    fn piece_of(self, whole: &Body) -> Body {
+        if !crate::validation::pieces_judged_so(whole) {
+            return self;
+        }
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, "SMLib", &[whole]);
+        unchecked.piece = true;
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// Leave the subtract's check for the feature, preserving its target identity.
     pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
         let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
         unchecked.cut_target = Some(target_id);
+        unchecked.op = Some(crate::BoolOp::Cut);
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
@@ -7510,7 +7529,7 @@ impl Body {
                 let unchecked = crate::rigor::unchecked_from(&history, &[self]);
                 let piece =
                     Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
-                Ok(piece.with_checked_history(Some(history), &counts))
+                Ok(piece.with_checked_history(Some(history), &counts).piece_of(self))
             })
             .collect()
     }

@@ -34,7 +34,8 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
                 _ => None,
             });
         }
-        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
+        let r =
+            guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b, op)));
         with_operand_roles(a, b, op, r)
     })
 }
@@ -53,10 +54,21 @@ pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> R
 /// A boolean's result with each edge cut where its crease turns over
 /// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
 /// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
-/// (it only adds vertices on edges, which the result is whole without).
-fn crease_flips_cut(body: Body, a: &Body, b: &Body) -> Body {
+/// (it only adds vertices on edges, which the result is whole without). A check still to come
+/// comes to the cut result as the boolean's own, and a result already taken with faults left alone
+/// stays as it was judged ([`crate::validation::left_alone_note`]).
+fn crease_flips_cut(body: Body, a: &Body, b: &Body, op: BoolOp) -> Body {
+    if crate::validation::left_alone_note(&body).is_some() {
+        return body;
+    }
     match crate::blend::split_crease_flips(&body, &[a, b]) {
-        Ok(Some(cut)) => cut,
+        Ok(Some(cut)) => match crate::validation::unjudged(&body) {
+            Some(left) if left.op.is_some() => match left.cut_target {
+                Some(target) => cut.left_cut_unchecked(crate::validation::BOOLEAN, &[a, b], target),
+                None => cut.left_combined_unchecked(op, &[a, b]),
+            },
+            _ => cut,
+        },
         Ok(None) => body,
         Err(e) => {
             log::debug!("boolean: edges left whole where their crease turns over: {e}");

@@ -1,0 +1,1 @@
+boolean: a join, a cut or a plane split of an imported body with faults the kernel's check refuses is made where the faults are away from it, instead of being refused (#17689)
