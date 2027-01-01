@@ -28,6 +28,7 @@ use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
+use super::optional_flag;
 use super::{export_curves, print_face};
 use crate::params::{bad, bool_, num, str_, string_list};
 use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, SendToAppResult};
@@ -5688,7 +5689,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5742,7 +5743,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5760,7 +5761,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?.to_string();
     let format = str_(p, "format").unwrap_or(default_design_format(&path));
     let compression = str_(p, "compression").unwrap_or("compact");
-    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let keep_history = optional_flag(p, "keep_history", true, cmd)?;
     let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
@@ -8255,7 +8256,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: how.side_by_side,
                 name: None,
                 copy: None,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait: send::Wait::Block,
                 design: false,
                 wait_ms: 0,
@@ -8312,7 +8313,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: false,
                 name,
                 copy,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait,
                 design: false,
                 wait_ms: 0,

@@ -9,6 +9,7 @@ use solidcraft_doc::{FeatureKind, MeshConvertMethod};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::mesh_fit::MeshRepairReport;
 
+use super::optional_flag;
 use super::{
     CommandSpec,
     features::{add_feature, check_expr},
@@ -634,7 +635,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
+    let keep_mesh = !optional_flag(p, "replace_source", true, cmd)?;
     let result = add_feature(
         s,
         p,
