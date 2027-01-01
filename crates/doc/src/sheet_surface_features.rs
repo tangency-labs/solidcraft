@@ -1004,9 +1004,9 @@ impl SurfaceSheet {
                 let (length, sharp) = bend?;
                 let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
                 let (oa, ob) = (off(a), off(b));
-                // An edge runs with its panel's material on its left, a bend's anchor `a` the other
-                // way: on the edge across the panel both are turned round.
-                if (oa - ob).abs() > 1e-6 || side * an.dir.dot(d) > 0.0 {
+                // The `a` anchor's material lies on its left, as an edge's does, the `b` anchor's on
+                // its right: on the edge across the panel each runs the other way.
+                if (oa - ob).abs() > 1e-6 || side * an.dir.dot(d) < 0.0 {
                     return None;
                 }
                 let (mut before, mut after) = (false, false);
