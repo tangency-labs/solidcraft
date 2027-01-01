@@ -3153,7 +3153,9 @@ impl Body {
     }
 
     /// The body's hollows, and whether a ball of diameter `width` gets out of each along some way,
-    /// on its exact faces ([`solidcore_ops::Body::cavities`]). Stops with the work over this thread.
+    /// on its exact faces ([`solidcore_ops::Body::cavities`]). On a copy of the body, as the kernel
+    /// holds a body for a whole call: a pick on the body meanwhile does not wait for the search.
+    /// Stops with the work over this thread.
     ///
     /// # Errors
     /// [`KernelError::Invalid`] for a `width` that is not finite and above 0;
@@ -3165,7 +3167,11 @@ impl Body {
         const WHAT: &str = "cavities";
         let form = self.exact_form(WHAT)?;
         let (body, order) = &*form;
-        let found = crate::watch::under_stop(|| body.cavities(order, width)).map_err(|e| ops_failure(WHAT, e))?;
+        let found = crate::watch::under_stop(|| {
+            let (own, order) = body.copy_with_order(order)?;
+            own.cavities(&order, width)
+        })
+        .map_err(|e| ops_failure(WHAT, e))?;
         let line = |points: Vec<[f64; 3]>| points.into_iter().map(v3).collect::<Vec<Vec3>>();
         let cavity = |c: solidcore_ops::cavity::Cavity| Cavity {
             verdict: match c.verdict {

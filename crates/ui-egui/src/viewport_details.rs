@@ -606,8 +606,12 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
             fit_points(app, &points);
         }
         DetailEvent::Target(id) if effect.command == "inspect.overhang" => {
-            if let Some(points) = crate::cavity_job::target(app, &id) {
-                fit_points(app, &points);
+            let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+            for point in crate::cavity_job::target(app, &id).unwrap_or_default() {
+                bounds.add(point);
+            }
+            if !bounds.is_empty() {
+                app.frame_bounds(bounds);
             }
         }
         DetailEvent::Action(id) if id == "copy" && effect.command == "inspect.continuity" => {

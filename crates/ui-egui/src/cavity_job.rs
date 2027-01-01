@@ -56,7 +56,17 @@ fn drop_job(app: &mut SolveApp) {
         job.cancel();
     }
     if !told {
-        crate::operations::ended(app, &key(serial), if job.found().is_some() { Outcome::Done } else { Outcome::Cancelled });
+        crate::operations::ended(app, &key(serial), outcome(job.found().is_some(), job.progress.is_cancelled()));
+    }
+}
+
+/// How a check ended that `found` something or not, and was `cancelled` or not: one that was not and
+/// has nothing to show failed.
+fn outcome(found: bool, cancelled: bool) -> Outcome {
+    match (found, cancelled) {
+        (true, _) => Outcome::Done,
+        (false, true) => Outcome::Cancelled,
+        (false, false) => Outcome::Failed(tr!("ui.cavities_unchecked").to_owned()),
     }
 }
 
@@ -80,10 +90,10 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         Some((_, job)) if !job.finished() => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-        Some((serial, _)) if !on.told => {
+        Some((serial, job)) if !on.told => {
             on.told = true;
-            let key = key(*serial);
-            crate::operations::ended(app, &key, Outcome::Done);
+            let (key, outcome) = (key(*serial), outcome(job.found().is_some(), job.progress.is_cancelled()));
+            crate::operations::ended(app, &key, outcome);
             ctx.request_repaint();
         }
         Some(_) => {}
@@ -246,9 +256,20 @@ mod tests {
         // it is shown: the cavity and its throat are brought into view
         let points = super::target(&h.app, "0").unwrap();
         assert!(points.iter().any(|p| p.z < 6.0) && points.iter().any(|p| p.z > 24.0), "{points:?}");
-        h.app.session.camera = None;
+        // (whole, also in a view much taller than it is wide)
+        h.call("ui.resize", json!({"width": 600, "height": 1400}));
+        h.frames(3);
         send(&mut h, DetailEvent::Target("0".into()));
-        assert!(h.app.session.camera.is_some());
+        h.frames(2);
+        while h.app.cam_anim.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let rect = h.app.viewport.rect.unwrap();
+        assert!(rect.height() > 2.0 * rect.width(), "{rect:?}");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let off: Vec<_> = points.iter().filter_map(|p| proj.to_screen(*p)).filter(|p| !rect.contains(*p)).collect();
+        assert!(off.is_empty(), "{off:?} outside {rect:?}");
 
         let length = |mm| DetailValue::Length { value: mm, units: "mm".into(), decimals: 2 };
         send(&mut h, DetailEvent::Change("min_opening".into(), length(1.5)));
@@ -262,6 +283,25 @@ mod tests {
         h.app.run("inspect.overhang", json!({"clear": true})).unwrap();
         h.frames(1);
         assert!(h.app.cavity_check.is_none());
+    }
+
+    /// A check that ended without a result is not told as done: it was cancelled, or it failed.
+    #[test]
+    fn a_check_without_a_result_is_not_done() {
+        use crate::operations::Outcome;
+        assert_eq!(super::outcome(true, false), Outcome::Done);
+        assert_eq!(super::outcome(false, true), Outcome::Cancelled);
+        assert!(matches!(super::outcome(false, false), Outcome::Failed(_)));
+        // the row of one whose work was stopped says so
+        let mut h = part();
+        send(&mut h, DetailEvent::Change("cavities".into(), DetailValue::Check(true)));
+        h.frames(1);
+        let (serial, job) = h.app.cavity_check.as_ref().unwrap().job.as_ref().unwrap();
+        let key = super::key(*serial);
+        job.cancel();
+        settle(&mut h);
+        assert!(h.app.cavity_check.as_ref().unwrap().found().is_none());
+        assert_eq!(h.app.operations.how(&key), Some(&Outcome::Cancelled));
     }
 
     /// Esc stops the check and turns it off; it does not start again by itself.

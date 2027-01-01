@@ -727,6 +727,12 @@ impl Default for Panel {
 }
 
 impl Panel {
+    /// How the operation `key` ended, where it did lately.
+    #[cfg(test)]
+    pub(crate) fn how(&self, key: &str) -> Option<&Outcome> {
+        self.finished.iter().rev().find(|f| f.key == key).map(|f| &f.outcome)
+    }
+
     /// Take in the operations under way `now` (ms on [`frame_ms`]'s clock), oldest first: a new one goes on top, one
     /// still running is brought up to date where it is, and one gone starts fading; rows that
     /// faded out go.

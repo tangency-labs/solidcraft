@@ -5254,6 +5254,42 @@ fn surface_distances_of_many_points_keep_their_order() {
     assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
 }
 
+/// A search for hollows ([`Body::cavities`]) leaves the body free: a pick on it meanwhile is answered
+/// while the search goes on. The ray down the middle of the cube meets its top 5 off, the hollow's
+/// at 10 and 30, and its bottom at 35. The search, for a width that keeps it busy for many seconds,
+/// is stopped then.
+#[test]
+fn a_pick_does_not_wait_for_a_search_for_hollows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cube = box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 30.0)).unwrap();
+    let hollow = box_solid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(25.0, 25.0, 25.0)).unwrap();
+    let hole = box_solid(Vec3::new(3.0, 3.0, -1.0), Vec3::new(7.0, 7.0, 6.0)).unwrap();
+    let body = [hollow, hole].iter().fold(cube, |b, tool| boolean(&b, tool, BoolOp::Cut).unwrap().unwrap());
+    let (stop, begun, ended) = (Stop::new(), AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|threads| {
+        let search = threads.spawn(|| {
+            begun.store(true, Ordering::Release);
+            let found = stop.within(|| body.cavities(0.3));
+            ended.store(true, Ordering::Release);
+            found
+        });
+        while !begun.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let hits = body.face_hits_by_ray([15.0, 15.0, 35.0], [0.0, 0.0, -1.0]);
+        // (time for a search that the pick waited for to say that it is over)
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let waited = ended.load(Ordering::Acquire);
+        stop.stop();
+        let found = search.join().unwrap();
+        assert!(!waited, "the pick waited for the search");
+        assert!(matches!(found, Err(KernelError::Stopped(_))), "{found:?}");
+        let far: Vec<f64> = hits.unwrap().iter().map(|h| h.distance).collect();
+        assert!(far.len() == 4 && far.iter().zip([5.0, 10.0, 30.0, 35.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{far:?}");
+    });
+}
+
 /// Which side many points lie on ([`Body::material_at_points`]), more than one part of them: every
 /// third 5 inside a 40 × 30 × 10 block, the others 3 above it, each clear of faces by its own
 /// distance; the same with none given. A mesh body and a clear distance too few are refused.

@@ -86,7 +86,12 @@ pub struct CavityMark {
 fn check(bodies: &[&ModelBody], min_opening: f64, done: &AtomicUsize) -> Option<CavityCheck> {
     let (mut cavities, mut unchecked, mut marks) = (Vec::new(), Vec::new(), Vec::new());
     let mut smallest = None;
+    // (a mesh or a sheet is passed over without a kernel call to stop at)
+    let stopped = || kernel::stop_token().is_some_and(|stop| stop.is_cancelled());
     for (i, b) in bodies.iter().enumerate() {
+        if stopped() {
+            return None;
+        }
         let mut leave = |reason: String| unchecked.push(UncheckedBody { body: b.name.clone(), reason });
         if i >= MAX_BODIES {
             leave(format!("only the first {MAX_BODIES} bodies are checked"));
@@ -111,6 +116,9 @@ fn check(bodies: &[&ModelBody], min_opening: f64, done: &AtomicUsize) -> Option<
             }
         }
         done.fetch_add(1, Ordering::Relaxed);
+    }
+    if stopped() {
+        return None;
     }
     let complete = unchecked.is_empty();
     let passes = complete && cavities.iter().all(|c| c.status == CavityStatus::WideEnough);
@@ -168,7 +176,7 @@ impl Session {
         }
         let world = self.world_state().ok()?;
         let bodies: Vec<ModelBody> = self.cavity_bodies(&world).cloned().collect();
-        (!bodies.is_empty()).then(|| CavityJob::start(bodies, min_opening))
+        (!bodies.is_empty()).then(|| CavityJob::start(bodies, min_opening, || {}))
     }
 
     /// Whether the visible bodies are still those `job` checks or checked, where they were.
@@ -193,11 +201,13 @@ pub struct CavityJob {
 }
 
 impl CavityJob {
-    fn start(bodies: Vec<ModelBody>, min_opening: f64) -> CavityJob {
+    /// `begin` runs on the thread before the first body.
+    fn start(bodies: Vec<ModelBody>, min_opening: f64, begin: impl FnOnce() + Send + 'static) -> CavityJob {
         let job = CavityJob { progress: Arc::default(), bodies: Arc::new(bodies), done: Arc::default(), found: Arc::default() };
         let (progress, bodies, done, found) = (job.progress.clone(), job.bodies.clone(), job.done.clone(), job.found.clone());
         let work = move || {
-            let run = std::panic::AssertUnwindSafe(|| {
+            let run = std::panic::AssertUnwindSafe(move || {
+                begin();
                 let bodies: Vec<&ModelBody> = bodies.iter().collect();
                 solidcraft_doc::progress::watch_nested(Some(progress.clone()), || check(&bodies, min_opening, &done))
             });
@@ -234,5 +244,44 @@ impl CavityJob {
     /// Stop at the next check: nothing is found then.
     pub fn cancel(&self) {
         self.progress.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use solidcraft_doc::ModelBody;
+
+    use super::CavityJob;
+    use crate::Session;
+
+    /// A job cancelled before it is done finds nothing, also where no body of it is the kernel's to
+    /// check, as a mesh: its thread is held until it is cancelled.
+    #[test]
+    fn a_cancelled_job_finds_nothing() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-cavity-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("block.stl");
+        let (mut solid, mut mesh) = (Session::default(), Session::default());
+        solid.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        solid.execute("file.export", &json!({"path": stl.to_string_lossy()})).unwrap();
+        mesh.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy()})).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (s, cancelled) in [(&solid, true), (&mesh, true), (&mesh, false)] {
+            let world = s.world_state().unwrap();
+            let bodies: Vec<ModelBody> = s.cavity_bodies(&world).cloned().collect();
+            assert_eq!(bodies.len(), 1);
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            let job = CavityJob::start(bodies, 4.0, move || held.recv().unwrap());
+            if cancelled {
+                job.cancel();
+            }
+            assert!(!job.finished() && job.found().is_none());
+            go.send(()).unwrap();
+            while !job.finished() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(job.found().is_none(), cancelled);
+        }
     }
 }

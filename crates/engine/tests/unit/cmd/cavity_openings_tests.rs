@@ -185,9 +185,5 @@ fn a_job_finds_what_the_command_finds() {
     hole(&mut s, [15.0, 15.0, -1.0], 3.0, 3.0);
     assert!(!s.cavity_job_current(&job));
 
-    let job = s.start_cavity_job(4.0).unwrap();
-    job.cancel();
-    wait(&job);
-    assert!(job.found().is_none());
     assert!(crate::session().start_cavity_job(4.0).is_none(), "nothing to check");
 }
