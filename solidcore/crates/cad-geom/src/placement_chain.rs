@@ -31,6 +31,8 @@ use crate::path::rotate_about;
 use crate::rigid::Rigid3;
 use crate::values::UnitVec3;
 
+pub mod round_pin;
+
 /// The most links a chain may have.
 pub const MAX_LINKS: usize = 256;
 /// The most inputs a chain may have.
@@ -756,6 +758,136 @@ mod tests {
     const X: UnitVec3 = UnitVec3::X;
     const Y: UnitVec3 = UnitVec3::Y;
     const Z: UnitVec3 = UnitVec3::Z;
+
+    #[test]
+    fn round_pin_seating_selects_a_position_without_narrowing_the_travel() {
+        use round_pin::{Location, Seating, locate};
+
+        let limits = Ivl::new(-0.05, 0.05);
+        for (rule, expected) in [
+            (Seating::Free, None),
+            (Seating::Centered, Some(0.0)),
+            (Seating::PositiveStop, Some(0.1)),
+            (Seating::NegativeStop, Some(-0.1)),
+        ] {
+            let Location::Fits { travel, seated } = locate(9.8, 10.0, rule, limits).unwrap() else {
+                panic!("the pin fits with 0.2 mm diametral clearance");
+            };
+            // Half a rounding step of the 9.8 mm input is less than 1e-15 mm.
+            assert!((travel.range.lo + 0.1).abs() < 1e-15);
+            assert!((travel.range.hi - 0.1).abs() < 1e-15);
+            assert!(!travel.within_limits);
+            match expected {
+                None => assert_eq!(seated, None),
+                Some(x) => {
+                    let at = seated.expect("the rule selects a position");
+                    assert!((at.range.lo - x).abs() < 1e-15 && (at.range.hi - x).abs() < 1e-15);
+                    assert_eq!(at.within_limits, rule == Seating::Centered);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_pin_offsets_feed_the_same_shift_in_a_placement_chain() {
+        use round_pin::{Location, Seating, locate};
+
+        // A feature 20 mm from the pin must lie at least 20 mm from the bore centre.
+        let limits = Ivl::new(0.0, f64::INFINITY);
+        let Location::Fits {
+            travel,
+            seated: Some(stop),
+        } = locate(9.75, 10.0, Seating::PositiveStop, limits).unwrap()
+        else {
+            panic!("the pin can reach its positive stop");
+        };
+        assert!(stop.within_limits && !travel.within_limits);
+        let feature = chain(&[shift(X, 0), shift(X, 1)], 2);
+        let check = |offset| {
+            feature.verdict(
+                Measure::Along(X),
+                &[offset, Ivl::from(20.0)],
+                Ivl::new(20.0, f64::INFINITY),
+                Search::default(),
+            )
+        };
+        assert!(matches!(check(stop.range), Ok(Verdict::Within(_))));
+        assert!(matches!(check(travel.range), Ok(Verdict::Outside { .. })));
+    }
+
+    #[test]
+    fn round_pin_distinguishes_zero_clearance_from_interference_and_bad_input() {
+        use round_pin::{Location, Offset, Refusal, Seating, locate};
+
+        let zero = Ivl::from(0.0);
+        let fixed = Offset {
+            range: zero,
+            within_limits: true,
+        };
+        assert_eq!(
+            locate(10.0, 10.0, Seating::PositiveStop, zero),
+            Ok(Location::Fits {
+                travel: fixed,
+                seated: Some(fixed)
+            })
+        );
+        assert_eq!(
+            locate(10.1, 10.0, Seating::Centered, zero),
+            Ok(Location::Interference)
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                locate(bad, 10.0, Seating::Free, zero),
+                Err(Refusal::Diameter)
+            );
+            assert_eq!(
+                locate(9.8, bad, Seating::Free, zero),
+                Err(Refusal::Diameter)
+            );
+        }
+        for bad in [Ivl::new(1.0, 0.0), Ivl::from(f64::NAN)] {
+            assert_eq!(locate(9.8, 10.0, Seating::Free, bad), Err(Refusal::Limits));
+        }
+    }
+
+    #[test]
+    fn round_pin_checks_inclusive_limits_without_rounding_away_clearance() {
+        use round_pin::{Location, Seating, locate};
+
+        let limits = Ivl::new(-0.125, 0.125);
+        let Location::Fits { travel, .. } = locate(9.75, 10.0, Seating::Free, limits).unwrap()
+        else {
+            panic!("both stops are on the limits");
+        };
+        assert_eq!(travel.range, limits);
+        assert!(travel.within_limits);
+
+        // 1 - 2^-55 rounds to 1. The positive stop falls just short of 0.5 mm.
+        let Location::Fits {
+            seated: Some(at), ..
+        } = locate(
+            f64::EPSILON / 8.0,
+            1.0,
+            Seating::PositiveStop,
+            Ivl::from(0.5),
+        )
+        .unwrap()
+        else {
+            panic!("the pin can reach its positive stop");
+        };
+        assert_eq!(at.range, Ivl::new(crate::interval::next_down(0.5), 0.5));
+        assert!(!at.within_limits);
+
+        // The smallest positive diametral clearance halves to less than one f64 step.
+        let step = f64::from_bits(1);
+        let Location::Fits { travel, .. } =
+            locate(step, 2.0 * step, Seating::Free, Ivl::from(0.0)).unwrap()
+        else {
+            panic!("a smaller pin fits");
+        };
+        assert_eq!(travel.range, Ivl::new(-step, step));
+        assert!(!travel.within_limits);
+    }
 
     fn shift(axis: UnitVec3, input: usize) -> Link {
         Link::Shift { axis, input }
