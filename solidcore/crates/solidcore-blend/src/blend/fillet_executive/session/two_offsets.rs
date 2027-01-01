@@ -1581,6 +1581,75 @@ fn held_strip_folds(
     Ok(false)
 }
 
+/// How far a section's direction on a cylinder may be from the cylinder's line, as a sine, for
+/// [`no_ball_at_widest`] to read the section as that line.
+const ALONG_RULING: f64 = 1e-2;
+
+/// How far past the cylinder's radius the ball must be, as a factor, for [`no_ball_at_widest`] to
+/// say there is none. Off the line by [`ALONG_RULING`] the section bends by 1e-4 of the cylinder's
+/// curvature, which moves the ball's radius by far less than this.
+const PAST_RADIUS: f64 = 1.01;
+
+/// Whether no ball lies inside a cylinder and touches it and a plane at `setback` from their edge
+/// `id`, each in the section square to the edge at its widest station.
+///
+/// On a shaft's slanted end that station is the rim's lowest or highest point, and the section
+/// there runs along the shaft: a line on both faces, so the ball that touches both at `setback`
+/// has the radius `setback tan(wedge / 2)`. Inside the shaft a ball can't be larger than the shaft.
+/// A chamfer held at every station then has no section there (solidcraft#40576), which its trace
+/// takes many seconds to find, creeping towards the shaft's radius. False for faces of other
+/// kinds, for a widest section that does not run along the cylinder, for a ball outside it, and
+/// where the station can't be read.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn no_ball_at_widest(k: &Kernel, b: &mut crate::Brep, id: EdgeId, setback: f64) -> Result<bool> {
+    let size = ChamferSize::Distances([setback; 2]);
+    let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(false);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(false);
+    };
+    let (wall, flat) = if on_plane(b, u1)? { (u0, u1) } else { (u1, u0) };
+    let Some(Symmetry::Axis {
+        origin,
+        axis,
+        cylinder: true,
+    }) = symmetry(b, wall)?
+    else {
+        return Ok(false);
+    };
+    if !on_plane(b, flat)? || !(gap.is_finite() && gap > 0.0) {
+        return Ok(false);
+    }
+    let o = BinormalOptions::default();
+    let read = widest_wedge_station(k, b, id, gap).and_then(|t| {
+        let on_wall = evaluate_binormal(k, b, wall, t, false, &o)?;
+        let on_flat = evaluate_binormal(k, b, flat, t, false, &o)?;
+        Ok((
+            on_wall.point,
+            on_wall.binormal.unitize()?,
+            on_flat.binormal.unitize()?,
+        ))
+    });
+    let (at, into_wall, into_flat) = match read {
+        Ok(read) => read,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let from_axis = (at - origin) - axis * (at - origin).dot(axis);
+    let inside = from_axis.dot(into_flat - into_wall * into_flat.dot(into_wall)) < 0.0;
+    if !inside || into_wall.cross(axis).length() > ALONG_RULING {
+        return Ok(false);
+    }
+    // clamp: constant bounds, the lower below the upper (cannot panic)
+    let half = 0.5 * det::acos(into_wall.dot(into_flat).clamp(-1.0, 1.0));
+    Ok(setback * det::sin(half) > PAST_RADIUS * off_line(at, origin, axis) * det::cos(half))
+}
+
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
 pub(super) fn wedge_at(
     k: &Kernel,
@@ -2642,6 +2711,8 @@ impl FilletSession<'_> {
                 };
             // an angle's two offsets vary apart: either may be the same all along
             let angled = matches!(size, ChamferSize::DistanceAngle { .. });
+            // held at every station, and built with one offset where that is refused
+            let mut one_offset_left = false;
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer
@@ -2674,6 +2745,7 @@ impl FilletSession<'_> {
                 let creased = walls_meet_in_creases(k, target, edges, &on_chain)?;
                 if creased {
                     super::note_open_chain_stationwise();
+                    one_offset_left = true;
                 }
                 if !(creased && super::open_chains_one_offset()) {
                     varying_chain = true;
@@ -2804,6 +2876,7 @@ impl FilletSession<'_> {
                     )?
                 {
                     super::note_open_chain_stationwise();
+                    one_offset_left = true;
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
                         if let Some(&e) = edges.get(other) {
@@ -2864,6 +2937,24 @@ impl FilletSession<'_> {
                             }
                             .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
                         }
+                    }
+                }
+            }
+            if let ChamferSize::Distances([setback, other]) = size {
+                // refused before its trace, which would take many seconds to fail: it is built
+                // with one offset, as after the trace
+                if stationwise && one_offset_left && setback == other {
+                    let id = edges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                    if no_ball_at_widest(k, target, id, setback)? {
+                        use crate::blend::fillet_executive::NoRoomReason;
+                        return Err(SolidError::blend_at(
+                            OP_ALONG,
+                            crate::error::blend::BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+                            EntityRef::Edge(id),
+                        ));
                     }
                 }
             }
