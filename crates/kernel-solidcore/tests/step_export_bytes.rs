@@ -210,6 +210,19 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+/// On this branch, `ball_hole_by_the_pole_with_its_seam.step` moved first with `main` d1638ba19a,
+/// which brought #39353 (where a sphere's seam is put, #38757 and #39482): the sphere's frame is
+/// turned and its seam runs to a new vertex on the hole's rim. The ball still comes in closed with
+/// 5 faces and 3958.933362 mm³, and no longer needs repair (SMLib's check had failed it with
+/// partly coincident edges). With the change above, it and `ball_drilled_off_centre_rims_only.step`
+/// then move in 2 `DIRECTION` lines each, by at most 3.4e-16 a number.
+/// Both moved once more when `main` came in, measured as the exports' text of the two builds. In
+/// `ball_drilled_off_centre_rims_only.step` an arc's axis and reference direction are now worked out
+/// from the sphere's frame (solidcore#3780): 2 `DIRECTION` lines, by at most 3.4e-16 a number.
+/// `ball_hole_by_the_pole_with_its_seam.step` is written with a point at the pole and one boundary
+/// for each hole (#38427), where one boundary ran to the pole and back along a seam circle; every
+/// point, circle and surface that is left is the same. Both still read back closed, with their 3
+/// and 5 faces and the same volume, 3734.179955 mm³ and 3958.933362 mm³.
 ///
 /// On this branch, `ring_arc_spline_10_digits.step` moves the same way with that change: 3
 /// `DIRECTION` lines, by at most 3.4e-16 a number.
@@ -305,6 +318,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/tiny_pin.step", "d1f6bfc23f66e54d"),
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
+    ("tests/step-regressions/ball_drilled_off_centre_rims_only.step", "8958b84a842084df"),
+    ("tests/step-regressions/ball_hole_by_the_pole_with_its_seam.step", "f53d4c74a556e89f"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
     ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "8fa9511808789055"),
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "70d1d86a6bbc4119"),
