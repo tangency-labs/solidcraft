@@ -2185,18 +2185,42 @@ fn components_read(app: &SolveApp, d: &Dialog) -> Option<crate::length_input::Re
     if twice { Some(crate::length_input::eval_bare_mm) } else { None }
 }
 
+/// The bodies [`one_part_twice`] was last asked about, in which design, and its answer.
+struct PartTwice {
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    revision: u64,
+    bodies: Vec<String>,
+    twice: bool,
+}
+
+thread_local! {
+    static PART_TWICE: std::cell::RefCell<Option<PartTwice>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Whether `bodies` name one part's body in two places: the move of such a list moves the
-/// components placed there, since a Move feature in the part would move it twice.
+/// components placed there, since a Move feature in the part would move it twice. Found once per
+/// design revision and picks: a window asks for each of its distances, on every frame.
 pub(crate) fn one_part_twice(s: &solidcraft_engine::Session, bodies: &[String]) -> bool {
     if bodies.len() < 2 || s.doc.occurrences.is_empty() {
         return false;
     }
+    let known = PART_TWICE.with_borrow(|last| {
+        let last = last.as_ref()?;
+        let same = std::ptr::eq(last.doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc)) && last.revision == s.revision && last.bodies == bodies;
+        same.then_some(last.twice)
+    });
+    if let Some(twice) = known {
+        return twice;
+    }
     let mut parts = std::collections::HashMap::new();
-    s.placed_document()
+    let twice = s
+        .placed_document()
         .body_frames_with_source(&s.model.state())
         .into_iter()
         .filter(|(name, ..)| bodies.contains(name))
-        .any(|(_, source, component, path, _)| *parts.entry((source, component)).or_insert_with(|| path.clone()) != path)
+        .any(|(_, source, component, path, _)| *parts.entry((source, component)).or_insert_with(|| path.clone()) != path);
+    PART_TWICE.set(Some(PartTwice { doc: std::sync::Arc::downgrade(&s.doc), revision: s.revision, bodies: bodies.to_vec(), twice }));
+    twice
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
