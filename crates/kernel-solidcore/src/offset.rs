@@ -33,7 +33,8 @@ pub(crate) fn record_face_sense(b: &Brep, face: usize) -> Option<bool> {
 pub use solidcraft_kernel_api::brep_values::face_edges;
 
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
-/// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.
+/// wall, the pieces a slot and its seam leave of a round), as face indices. Pieces of a face split
+/// on purpose (Split Face) stay apart.
 pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
     if b.is_mesh() {
         return chosen.to_vec();
@@ -100,6 +101,26 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
             }
         }
     };
+    // Two pieces of one surface kept by its definition or as a spline (a fillet's round, the side
+    // of an extruded ellipse): the very same surface, used on the same side.
+    let one_surface = |i: usize, j: usize| -> bool {
+        let same = match b.held_body() {
+            Some(_) => matches!((b.face_exact(i), b.face_exact(j)), (Some(x), Some(y)) if x.surface == y.surface),
+            None => matches!((b.record().faces.get(i), b.record().faces.get(j)), (Some(x), Some(y)) if x.surface == y.surface),
+        };
+        same && b.face_sense(i).is_some_and(|side| b.face_sense(j) == Some(side))
+    };
+    let on_split_line = |e: u32| !keep.is_empty() && crate::heal::on_split_line(&points(e), keep);
+    // A split that runs along the seam of a face makes no edge there, so no line says that it did
+    // (#45901). The line where it leaves the face on the other side does: a plane's two lines lie
+    // in that plane. Points on one line, which have no plane of their own, count as in one.
+    let in_plane_of_split_line = |e: u32| {
+        let seam = points(e);
+        keep.iter().any(|line| {
+            let both: Vec<[f64; 3]> = seam.iter().chain(line).map(|&p| p.into()).collect();
+            !matches!(solidcore_ops::datum::plane_nearest_points(&both), Ok((_, _, farthest)) if farthest > tol)
+        })
+    };
     let mut out: Vec<usize> = chosen.to_vec();
     let mut grew = true;
     while grew {
@@ -109,10 +130,11 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
                 continue;
             }
             let mine = edges.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let joins = out.iter().any(|j| {
-                edges.get(*j).is_some_and(|theirs| {
-                    theirs.iter().any(|e| mine.binary_search(e).is_ok() && (keep.is_empty() || !crate::heal::on_split_line(&points(*e), keep)))
-                }) && same_pair(i, *j)
+            let joins = out.iter().any(|&j| {
+                let shared: Vec<u32> = edges.get(j).into_iter().flatten().copied().filter(|e| mine.binary_search(e).is_ok()).collect();
+                // Pieces that meet along a split line too were cut apart, whatever their other edge.
+                shared.iter().any(|&e| !on_split_line(e))
+                    && (same_pair(i, j) || one_surface(i, j) && !shared.iter().any(|&e| on_split_line(e) || in_plane_of_split_line(e)))
             });
             if joins {
                 out.push(i);
@@ -121,4 +143,117 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_same_surface;
+    use crate::splitface::split_faces_where_crossed;
+    use crate::{Body, BoolOp, SplitTool, boolean, box_solid, extrude, fillet};
+    use cad_geom::det::DetMath;
+    use solidcore_record::brep::Surface;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    /// `rho` from the Z axis towards `angle` degrees, at height `z`.
+    fn at(rho: f64, angle: f64, z: f64) -> Vec3 {
+        let (sin, cos) = (angle.to_radians().det_sin(), angle.to_radians().det_cos());
+        Vec3::new(rho * cos, rho * sin, z)
+    }
+
+    /// A pin of radius 10 about `x` on the X axis, 14 high, its top edge rounded 2. The seam of its
+    /// round is at 0 degrees, as an extruded circle's is.
+    fn pin(x: f64) -> Body {
+        let circle = Region2 { outer: Loop2::circle_from(Vec2::new(x, 0.0), 10.0, 0.0), holes: vec![] };
+        let pin = extrude(&Plane::XY, &[circle], 0.0, 14.0).unwrap().pop().unwrap();
+        fillet(&pin, &[Vec3::new(x, 10.0, 14.0)], 2.0).unwrap()
+    }
+
+    /// The face of the round of [`pin`]`(0.0)` at `angle` degrees.
+    fn round(b: &Body, angle: f64) -> usize {
+        let face = b.face_at(at(8.0 + 2f64.sqrt(), angle, 12.0 + 2f64.sqrt()), 1e-6).unwrap();
+        assert!(matches!(b.record().faces[face].surface, Surface::Blend { .. }), "the round keeps its definition at {angle}");
+        face
+    }
+
+    /// `b` with every piece of its round split by the upright plane through the axis at `angle`.
+    fn split(b: &Body, angle: f64) -> Body {
+        let rounds: Vec<usize> = (0..b.face_count()).filter(|&f| matches!(b.record().faces[f].surface, Surface::Blend { .. })).collect();
+        let plane = Plane::new(Vec3::ZERO, at(1.0, angle, 0.0), Vec3::Z).unwrap();
+        split_faces_where_crossed(b, &rounds, &SplitTool::Plane(plane)).unwrap().0
+    }
+
+    /// The degrees, of those asked, at which the round is taken with its piece at `angle`.
+    fn taken(b: &Body, angle: f64) -> Vec<u32> {
+        let all = with_same_surface(b, &[round(b, angle)]);
+        (0..12).map(|k| 7 + 30 * k).filter(|&a| all.contains(&round(b, f64::from(a)))).collect()
+    }
+
+    /// #46083: a slot across the round leaves it in two pieces that meet at its seam, and one of
+    /// them brought only itself.
+    #[test]
+    fn the_pieces_a_slot_and_the_seam_leave_of_a_round_go_together() {
+        let slot = box_solid(Vec3::new(-12.0, -1.0, 10.0), Vec3::new(-4.0, 1.0, 16.0)).unwrap();
+        let slotted = boolean(&pin(0.0), &slot, BoolOp::Cut).unwrap().unwrap();
+        let (up, down) = (round(&slotted, 90.0), round(&slotted, 270.0));
+        assert_ne!(up, down, "the slot and the seam part the round");
+        for (picked, other) in [(up, down), (down, up)] {
+            assert_eq!(with_same_surface(&slotted, &[picked]), [picked, other]);
+        }
+    }
+
+    /// #46083: each half of a split round goes with the piece its seam cuts off it, and stays
+    /// apart from the other half.
+    #[test]
+    fn a_half_of_a_split_round_goes_with_the_piece_beyond_its_seam() {
+        let whole = pin(0.0);
+        for (angle, low, high) in [(20.0, 1, 7), (90.0, 3, 9), (135.0, 5, 11)] {
+            let halves = split(&whole, angle);
+            let side = |a: u32| (low..high).contains(&(a / 30));
+            let (one, other): (Vec<u32>, Vec<u32>) = (0..12).map(|k| 7 + 30 * k).partition(|&a| side(a));
+            // Asked from every piece of it.
+            for &a in &one {
+                assert_eq!(taken(&halves, f64::from(a)), one, "split at {angle}, asked at {a}");
+            }
+            for &a in &other {
+                assert_eq!(taken(&halves, f64::from(a)), other, "split at {angle}, asked at {a}");
+            }
+        }
+        let quarters = split(&split(&whole, 20.0), 110.0);
+        assert_eq!(taken(&quarters, 67.0), [37, 67, 97]);
+        assert_eq!(taken(&quarters, 7.0), [7, 307, 337]);
+        assert_eq!(taken(&quarters, 307.0), [7, 307, 337]);
+    }
+
+    /// A split that runs along the seam keeps no line there (#45901), so only the line on the far
+    /// side says that the halves were cut apart. They stay so, and their quarters too, whichever
+    /// split came first.
+    #[test]
+    fn the_halves_of_a_round_split_along_its_seam_stay_apart() {
+        let whole = pin(0.0);
+        let halves = split(&whole, 0.0);
+        assert_eq!(taken(&halves, 67.0), [7, 37, 67, 97, 127, 157]);
+        assert_eq!(taken(&halves, 307.0), [187, 217, 247, 277, 307, 337]);
+        for quarters in [split(&halves, 90.0), split(&split(&whole, 90.0), 0.0)] {
+            assert_eq!(taken(&quarters, 37.0), [7, 37, 67]);
+            assert_eq!(taken(&quarters, 307.0), [277, 307, 337]);
+        }
+        // Only the half at +Y split again: its pieces, and the half at -Y, are still three.
+        let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let three = split_faces_where_crossed(&halves, &[round(&halves, 37.0)], &SplitTool::Plane(plane)).unwrap().0;
+        assert_eq!(taken(&three, 37.0), [7, 37, 67]);
+        assert_eq!(taken(&three, 307.0), [187, 217, 247, 277, 307, 337]);
+    }
+
+    /// Two equal rounds that do not touch are two faces.
+    #[test]
+    fn an_equal_round_elsewhere_is_not_taken() {
+        let plate = box_solid(Vec3::new(-12.0, -12.0, -3.0), Vec3::new(42.0, 12.0, 0.0)).unwrap();
+        let one = boolean(&plate, &pin(0.0), BoolOp::Union).unwrap().unwrap();
+        let both = boolean(&one, &pin(30.0), BoolOp::Union).unwrap().unwrap();
+        let first = round(&both, 90.0);
+        let second = both.face_at(Vec3::new(30.0, 8.0 + 2f64.sqrt(), 12.0 + 2f64.sqrt()), 1e-6).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(with_same_surface(&both, &[first]), [first]);
+        assert_eq!(with_same_surface(&both, &[second]), [second]);
+    }
 }
