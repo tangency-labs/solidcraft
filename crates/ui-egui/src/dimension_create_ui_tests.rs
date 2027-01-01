@@ -2,6 +2,7 @@
 use crate::scenario::Harness;
 use cad_geom::det::DetMath;
 use serde_json::json;
+use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
 fn line(end: [f64; 2]) -> Harness {
@@ -534,6 +535,96 @@ fn automatic_placement_takes_a_typed_value_or_keeps_the_measured_one() {
         crate::dim_view::cancel();
     }
     crate::dim_view::set_auto_place(false);
+}
+
+/// #26661: with Values in the middle on, a new length's value goes halfway along its dimension
+/// line, at the pointer's distance, whether Enter or a click places it; an angle's goes on its
+/// bisector. Off, both stay at the pointer, and a value dragged afterwards is never moved back.
+#[test]
+fn values_in_the_middle_centres_new_dimensions_only() {
+    for centred in [true, false] {
+        for click in [true, false] {
+            let mut h = line([25., 0.]);
+            h.app.preferences.dimension_values_centred = centred;
+            h.step(&json!({"key":"D"})).unwrap();
+            h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+            h.step(&json!({"move":{"world":[20.0, 6.0, 0.0]}})).unwrap();
+            h.frames(2);
+            if click {
+                h.frames(40);
+                h.step(&json!({"click":{"world":[21.0, 9.0, 0.0]}})).unwrap();
+            }
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(3);
+            let text = added(&h, 0)[0].text.unwrap();
+            let (along, out) = if click { (8.5, 9.0) } else { (7.5, 6.0) };
+            let along = if centred { 0.0 } else { along };
+            assert!((text.x - along).abs() < 0.1 && (text.y - out).abs() < 0.1, "centred {centred}, click {click}: {text:?}");
+            // Moved by hand it stays there, the option on or not.
+            h.app.run("sketch.dimension_text", json!({"dimension":"d1","at":[16.0, 5.0]})).unwrap();
+            h.frames(3);
+            assert!((added(&h, 0)[0].text.unwrap().x - 3.5).abs() < 1e-6);
+            crate::dim_view::cancel();
+        }
+        // One that only measures has no value to accept: the click adds it, where it is centred too.
+        let mut h = line([25., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":25,"text_at":[12.5,-8]})).unwrap();
+        h.app.preferences.dimension_values_centred = centred;
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        for at in [[0.0, 0.0], [25.0, 0.0], [20.0, 9.0]] {
+            h.step(&json!({"click":{"world":[at[0], at[1], 0]}})).unwrap();
+        }
+        h.frames(3);
+        let made = added(&h, 1);
+        let text = made[0].text.unwrap();
+        let along = if centred { 0.0 } else { 7.5 };
+        assert!(made[0].driven && (text.x - along).abs() < 0.1 && (text.y - 9.0).abs() < 0.1, "centred {centred}: {text:?}");
+        crate::dim_view::cancel();
+        // An ellipse's half-axis has a middle; with Draw ellipses with their axes off it is drawn
+        // as a radius, which has none, so a click adds the value at the pointer, where it showed.
+        for axes in [true, false] {
+            let mut h = line([25., 0.]);
+            h.app.preferences.dimension_values_centred = centred;
+            h.app.preferences.ellipse_axes = axes;
+            h.app.run("sketch.ellipse", json!({"center":[12,0],"major":[22,0],"minor_radius":8,"axes":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":["l1"],"value":25,"text_at":[12.5,-12]})).unwrap();
+            for (axis, y) in [("minor", -16), ("major", -20)] {
+                h.app.run("sketch.dimension", json!({"entities":["e1"],"type":axis,"text_at":[12,y]})).unwrap();
+            }
+            h.settle();
+            h.step(&json!({"start":"sketch.dimension"})).unwrap();
+            h.step(&json!({"click":{"world":[12.0 + 50f64.sqrt(), 32f64.sqrt(), 0]}})).unwrap();
+            h.step(&json!({"move":{"world":[28.0, 1.5, 0]}})).unwrap();
+            h.frames(40);
+            h.step(&json!({"click":{"world":[29.0, 2.0, 0]}})).unwrap();
+            h.frames(3);
+            let made = added(&h, 3);
+            let text = made[0].text.unwrap();
+            let expected = if centred && axes { [17.0, 4.0] } else { [17.0, 2.0] };
+            assert!(made[0].driven, "{made:?}");
+            assert!((text.x - expected[0]).abs() < 0.1 && (text.y - expected[1]).abs() < 0.1, "centred {centred}, axes {axes}: {text:?}");
+            crate::dim_view::cancel();
+        }
+        let mut h = line([25., 0.]);
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,25]]})).unwrap();
+        h.app.cam.target = cad_values::Vec3::new(12.0, 12.0, 0.0);
+        h.app.preferences.dimension_values_centred = centred;
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        for at in [[15.0, 0.0], [0.0, 15.0]] {
+            h.step(&json!({"click":{"world":[at[0], at[1], 0]}})).unwrap();
+        }
+        h.step(&json!({"move":{"world":[16.0, 6.0, 0.0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        let text = added(&h, 0).first().and_then(|c| c.text).unwrap();
+        // On the bisector at the pointer's distance, or at the pointer.
+        let expected = if centred { [146f64.sqrt(); 2] } else { [16.0, 6.0] };
+        assert!((text.x - expected[0]).abs() < 0.2 && (text.y - expected[1]).abs() < 0.2, "centred {centred}: {text:?}");
+        crate::dim_view::cancel();
+    }
 }
 
 /// With the Dimension tool on, one click on an existing dimension edits its value, as a
@@ -1292,6 +1383,38 @@ fn escape_during_a_value_drag_ends_it_with_the_tool() {
     crate::dim_view::cancel();
 }
 
+/// Escape during a drag of several values leaves each where it was then, as for one value, and one
+/// undo puts them all back.
+#[test]
+fn escape_during_a_drag_of_selected_dimensions_leaves_them_together() {
+    let mut h = three_values();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    h.app.session.selection = selected_values(&h, &["d1", "d2", "d3"]);
+    let before = h.app.session.doc.to_json();
+    let places = |h: &mut Harness| ["d1", "d2", "d3"].map(|n| h.at(&json!({ "dimension": n })).unwrap());
+    let from = places(&mut h);
+    let p = |dx: f32| egui::pos2(from[0][0] as f32 + dx, from[0][1] as f32);
+    let primary = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0))]);
+    h.frame_with(vec![primary(p(0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * k as f32))]);
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(crate::dim_view::dragged().is_none(), "Escape ended the drag");
+    h.frame_with(vec![egui::Event::PointerMoved(p(90.0))]);
+    h.frame_with(vec![primary(p(90.0), false)]);
+    h.frames(5);
+    let to = places(&mut h);
+    for i in 0..3 {
+        assert!(went([to[i][0] - from[i][0], to[i][1] - from[i][1]], [40.0, 0.0]), "{from:?} -> {to:?}");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    crate::dim_view::cancel();
+}
+
 /// #29994 (review): cancelling the Dimension tool ends a value drag under way at once, so no
 /// drag state outlives the tool. The Escape test above cannot show it, since the viewport stops
 /// feeding moves once the tool is gone; this one calls `cancel()` in the middle of a drag.
@@ -1352,12 +1475,174 @@ fn dimension_tool_drag_is_undone_in_one_step() {
     crate::dim_view::cancel();
 }
 
-/// #37132: with the undo history full, which drops its oldest step for each new one, a drag is still
-/// one undo step.
-#[test]
-fn a_dimension_drag_is_one_undo_step_with_a_full_history() {
+/// Three lines l1, l2 and l3 apart from each other, each with its length dimension (d1, d2 and d3),
+/// and no tool on.
+fn three_values() -> Harness {
     let mut h = line([20., 0.]);
     h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    for (points, value, at) in [([[0, -10], [12, -10]], 12, [6, -16]), ([[-8, -10], [-8, 0]], 10, [-14, -5])] {
+        let made = h.app.run("sketch.line", json!({"points": points, "infer": false})).unwrap();
+        let id = made["created"]["curves"][0].as_str().unwrap().to_string();
+        h.app.run("sketch.dimension", json!({"entities": [id], "value": value, "text_at": at})).unwrap();
+    }
+    h.settle();
+    h
+}
+
+/// The selection that holds the dimensions `names`.
+fn selected_values(h: &Harness, names: &[&str]) -> Vec<Sel> {
+    let sk = h.app.session.doc.sketch(1).unwrap();
+    let id = |name: &str| sk.constraints.iter().find(|c| c.param.as_deref() == Some(name)).unwrap().id.clone();
+    names.iter().map(|name| Sel::SketchConstraint { id: id(name) }).collect()
+}
+
+/// Drags the value of `name` by (40, -30) screen points; returns how far each of d1, d2 and d3
+/// went on screen.
+fn drag_among_three(h: &mut Harness, name: &str) -> [[f64; 2]; 3] {
+    let places = |h: &mut Harness| ["d1", "d2", "d3"].map(|n| h.at(&json!({ "dimension": n })).unwrap());
+    // Past a double-click on the value that was pressed last.
+    h.frames(40);
+    let from = places(h);
+    drag_value(h, name);
+    let to = places(h);
+    [0, 1, 2].map(|i| [to[i][0] - from[i][0], to[i][1] - from[i][1]])
+}
+
+fn went(way: [f64; 2], by: [f64; 2]) -> bool {
+    (way[0] - by[0]).abs() < 1.5 && (way[1] - by[1]).abs() < 1.5
+}
+
+/// A drag on one of several selected dimensions moves them all by the pointer's way, each from its
+/// own place, with no tool and with the Dimension tool: one undo step, and the selection holds, so
+/// they can be dragged again. Before, only the pressed one moved.
+#[test]
+fn a_drag_on_a_selected_dimension_moves_every_selected_one() {
+    for tool in [false, true] {
+        let mut h = three_values();
+        if tool {
+            h.step(&json!({"start":"sketch.dimension"})).unwrap();
+            h.frames(5);
+        }
+        let picked = selected_values(&h, &["d1", "d2", "d3"]);
+        h.app.session.selection = picked.clone();
+        let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let ways = drag_among_three(&mut h, "d2");
+        assert!(ways.iter().all(|way| went(*way, [40.0, -30.0])), "tool {tool}: {ways:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "tool {tool}: one undo step");
+        assert_eq!(h.app.session.selection, picked, "tool {tool}: the selection holds");
+        let once = h.app.session.doc.to_json();
+        let again = drag_among_three(&mut h, "d1");
+        assert!(again.iter().all(|way| went(*way, [40.0, -30.0])), "tool {tool}: dragged again: {again:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), once, "tool {tool}: the second drag undone");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "tool {tool}: one undo puts them all back");
+        crate::dim_view::cancel();
+    }
+}
+
+/// A drag on a dimension outside the selection moves that one alone.
+#[test]
+fn a_drag_on_an_unselected_dimension_moves_only_it() {
+    let mut h = three_values();
+    h.app.session.selection = selected_values(&h, &["d1", "d3"]);
+    let ways = drag_among_three(&mut h, "d2");
+    assert!(went(ways[1], [40.0, -30.0]), "{ways:?}");
+    assert!(went(ways[0], [0.0, 0.0]) && went(ways[2], [0.0, 0.0]), "the selected ones stay: {ways:?}");
+}
+
+/// Geometry and a constraint badge selected with the dimensions neither move nor stop the drag,
+/// and no value changes.
+#[test]
+fn a_drag_of_selected_dimensions_leaves_the_selected_geometry_where_it_is() {
+    let mut h = three_values();
+    h.app.run("sketch.constraint.horizontal_vertical", json!({"line": "l1"})).unwrap();
+    let sketch = |h: &Harness| h.app.session.doc.sketch(1).unwrap().clone();
+    let start = sketch(&h);
+    let badge = start.constraints.iter().find(|c| !c.kind.is_dimension()).expect("the horizontal constraint").id.clone();
+    let mut picked = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, Sel::SketchPoint { id: start.points[1].id.clone() }];
+    picked.push(Sel::SketchConstraint { id: badge });
+    picked.extend(selected_values(&h, &["d1", "d2"]));
+    h.app.session.selection = picked.clone();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    let ways = drag_among_three(&mut h, "d1");
+    assert!(went(ways[0], [40.0, -30.0]) && went(ways[1], [40.0, -30.0]), "{ways:?}");
+    assert!(went(ways[2], [0.0, 0.0]), "the unselected one stays: {ways:?}");
+    let end = sketch(&h);
+    for (a, b) in start.points.iter().zip(&end.points) {
+        assert!(a.pos.dist(b.pos) < 1e-9, "{} moved", a.id);
+    }
+    for (a, b) in start.constraints.iter().zip(&end.constraints) {
+        assert_eq!((&a.id, a.kind.value()), (&b.id, b.kind.value()));
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.selection, picked);
+}
+
+/// A dimension a closed group holds keeps its rule in a selection too: with the Dimension tool on
+/// it stays while the others move, and with no tool it moves with them.
+#[test]
+fn a_group_held_dimension_in_a_dragged_selection_moves_only_with_no_tool() {
+    for tool in [false, true] {
+        let mut h = three_values();
+        let group = h.app.run("sketch.group.make", json!({"curves": ["l1"]})).unwrap()["group"].clone();
+        h.app.run("sketch.group.properties", json!({"group": group, "show_constraints": true})).unwrap();
+        let picked = selected_values(&h, &["d1", "d2"]);
+        let held = h.app.session.doc.sketch(1).unwrap().is_held(match &picked[0] {
+            Sel::SketchConstraint { id } => id,
+            other => panic!("{other:?}"),
+        });
+        assert!(held, "the closed group holds d1");
+        if tool {
+            h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        }
+        h.app.session.selection = picked;
+        let ways = drag_among_three(&mut h, "d2");
+        assert!(went(ways[1], [40.0, -30.0]), "tool {tool}: {ways:?}");
+        assert!(went(ways[0], if tool { [0.0, 0.0] } else { [40.0, -30.0] }), "tool {tool}: {ways:?}");
+        crate::dim_view::cancel();
+    }
+}
+
+/// A view panned under a drag of several values leaves each where it was in the sketch, and they
+/// all follow the pointer from there.
+#[test]
+fn a_pan_during_a_drag_of_selected_dimensions_keeps_them_together() {
+    let mut h = three_values();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    h.app.session.selection = selected_values(&h, &["d1", "d2", "d3"]);
+    let places = |h: &mut Harness| ["d1", "d2", "d3"].map(|n| h.at(&json!({ "dimension": n })).unwrap());
+    let from = places(&mut h);
+    let shift = screen(&mut h, [0.0, 0.0]) - screen(&mut h, [5.0, 0.0]);
+    let p = |dx: f32| egui::pos2(from[0][0] as f32 + dx, from[0][1] as f32);
+    let primary = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0))]);
+    h.frame_with(vec![primary(p(0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * k as f32))]);
+    }
+    h.app.cam.target.x += 5.0;
+    h.frames(2);
+    for k in 5..=8 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * k as f32))]);
+    }
+    h.frame_with(vec![primary(p(40.0), false)]);
+    h.frames(5);
+    let to = places(&mut h);
+    let by = [40.0 + f64::from(shift.x), f64::from(shift.y)];
+    for i in 0..3 {
+        assert!(went([to[i][0] - from[i][0], to[i][1] - from[i][1]], by), "{from:?} -> {to:?}, by {by:?}");
+    }
+    crate::dim_view::cancel();
+}
+
+/// #37132: with the undo history full, which drops its oldest step for each new one, a drag is still
+/// one undo step, and several dimensions dragged together drop no more old steps than one does.
+#[test]
+fn a_dimension_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = three_values();
     let mut len = 0;
     for i in 0.. {
         h.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
@@ -1370,6 +1655,7 @@ fn a_dimension_drag_is_one_undo_step_with_a_full_history() {
     h.settle();
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     h.frames(5);
+    h.app.session.selection = selected_values(&h, &["d1", "d2", "d3"]);
     let last = h.app.session.undo.last().unwrap().doc.clone();
     let (from, to) = drag_d1(&mut h);
     assert!((to[0] - from[0]).abs() > 20.0, "the drag moved the value: {from:?} -> {to:?}");
@@ -1583,6 +1869,31 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     assert!((dimension.kind.value().unwrap() - 23.).abs() < 1e-6);
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.picks.len())), Some(("sketch.dimension", 0)), "the tool stays on for the next one");
     crate::dim_view::cancel();
+}
+
+/// The key chosen for fine steps works in the dimension window's field (#37117): from 20 mm, Up
+/// with it held gives 20.1 and a click on the up arrow with it held 20.2. Its field reads the key
+/// in every frame it has the keyboard, which must not wait for the input it is reading. macOS's
+/// Control+click stays a click on the arrows only where Ctrl makes the fine steps.
+#[test]
+fn the_dimension_window_steps_finely_with_the_chosen_key() {
+    for key in ["alt", "shift", "ctrl"] {
+        let mut h = windowed([20., 0.]);
+        h.call("ui.prefs", json!({"fine_step_key": key}));
+        place(&mut h, &[[10., 0.]], [10., 6.]);
+        h.frames(3);
+        assert_eq!(draft_value(), "20 mm", "{key}");
+        h.step(&json!({"key": "ArrowUp", (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.1 mm", "{key} and Up");
+        h.step(&json!({"click": {"handle": "dimwin:up"}, (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.2 mm", "{key} and a click on the arrow");
+        let up = crate::scenario::handle_at("dimwin:up").unwrap();
+        let kept = crate::value_step::control_click_steps(&h.ctx).iter().any(|r| r.contains(up));
+        assert_eq!(kept, key == "ctrl", "{key}");
+        crate::dim_view::cancel();
+    }
 }
 
 /// #25905: the window keeps its value selected until the person takes the field over, so the
@@ -2379,6 +2690,86 @@ fn an_over_constraining_dimension_is_placed_as_a_driven_one() {
     assert_eq!(dims.iter().filter(|c| c.driven && c.param.is_none()).count(), 1, "{dims:?}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.to_json(), original);
+}
+
+/// The parallel relation carries the angle across to the second line. The distance
+/// between the lines is a separate dimension and must keep driving.
+#[test]
+fn a_new_angle_can_drive_both_parallel_lines() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"type":"angle","value":"45 deg","text_at":[14,4]})).unwrap();
+    // A horizontal shift of 3√2 gives the 45° lines a perpendicular gap of 3 mm.
+    let dx = 3. * std::f64::consts::SQRT_2;
+    h.app.run("sketch.line", json!({"points":[[5. + dx,5],[20. + dx,20]],"infer":false})).unwrap();
+    h.app.run("sketch.constraint.parallel", json!({"a":"l1","b":"l2"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1","l2"],"type":"distance","value":"3 mm","text_at":[15,23]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[9. + dx, 9., 0.], [3., 0., 0.], [25., 6., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    let placed = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+    let module = modules.iter().find(|m| m["role"] == "notices").unwrap();
+    let switch = module["root"]["kind"]["feed"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+        .find(|a| a["id"].as_str().unwrap().ends_with("/make_driving"))
+        .expect("offer to switch from d1");
+    let activate = |h: &mut Harness| {
+        h.call_queued("ui.intent", json!({"node":switch["id"],"instance":module["instance"],"act":"activate","phase":"commit"}))
+            .0["result"]["results"][0]["outcome"].clone()
+    };
+    assert_eq!(activate(&mut h), "handled");
+    assert!(crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    type_value(&mut h, "30 deg");
+    h.step(&json!({"key":"Enter"})).unwrap();
+
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let solved = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(solved.report.ok());
+    let dims: Vec<_> = solved.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).collect();
+    let [old, gap, new] = dims.as_slice() else { panic!("{dims:?}") };
+    assert!(old.driven && old.driven_param.as_deref() == Some("d1"));
+    assert!(!gap.driven && (gap.kind.value().unwrap() - 3.).abs() < 1e-6);
+    assert!(!new.driven && new.param.is_some());
+    for angle in [old, new] {
+        assert!((angle.kind.value().unwrap().to_degrees() - 30.).abs() < 1e-6, "{angle:?}");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), placed);
+    // The same notice cannot act again, even after undo restores the sketch.
+    assert_eq!(activate(&mut h), "unroutable");
+    assert_eq!(h.app.session.doc.to_json(), placed);
+}
+
+#[test]
+fn a_duplicate_dimension_cannot_replace_a_formula_or_a_shared_parameter() {
+    for shared in [false, true] {
+        let mut h = line([20., 0.]);
+        let value = if shared { "20 mm" } else { "2 * 10 mm" };
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":value})).unwrap();
+        if shared {
+            h.app.run("sketch.line", json!({"points":[[0,-10],[20,-10]],"infer":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":["l2"],"value":"d1"})).unwrap();
+        }
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+        h.step(&json!({"move":{"world":[10,6,0]}})).unwrap();
+        h.settle();
+        h.step(&json!({"click":{"world":[10,6,0]}})).unwrap();
+        assert!(h.app.status.as_ref().unwrap().0.contains("driven"));
+        assert!(crate::dim_view::DrivingOffer::current(&h.app).is_none());
+    }
 }
 
 /// A dimension placed while a constraint fixed what it measures is driven; once that constraint
@@ -4876,6 +5267,48 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     }
 }
 
+#[test]
+fn create_variable_keeps_the_diameter_taper_label() {
+    let mut h = line([20., 1.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1","x"],"value":"1:10"})).unwrap();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    type_value(&mut h, "slope");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("slope").unwrap().expr, "atan2((1) / 2; (10))");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+}
+
+#[test]
+fn a_diameter_taper_is_drawn_and_edited_as_a_ratio() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[5., 5., 0.], [3., 0., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    h.step(&json!({"move":{"world":[15,7,0]}})).unwrap();
+    keys(&mut h, "1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    h.frames(5);
+    assert!(h.widget("1:10").is_some());
+    type_value(&mut h, "-1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper -1:10")));
+}
+
 /// #3320: after a line or a line's end, the X axis is the second pick: an angle from the axis,
 /// and a distance from it. The line is picked off its midpoint, which is a point pick (#4872).
 #[test]
@@ -6454,4 +6887,238 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     crate::documents::switch(&mut h.app, first);
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
+}
+
+/// The names of the driven dimensions of the sketch being edited, in order.
+fn driven_names(h: &Harness) -> Vec<Option<String>> {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    sk.constraints.iter().filter(|c| c.driven).map(|c| c.driven_param.clone()).collect()
+}
+
+/// The Dimension tool places a driven dimension on `l1`, whose length is dimensioned already, with
+/// its text at (10, `y`).
+fn place_driven(h: &mut Harness, y: f64) {
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+    h.step(&json!({"move":{"world":[10,y,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[10,y,0]}})).unwrap();
+    assert!(!crate::dim_view::editing(), "a driven dimension has no value to edit");
+}
+
+/// A 20 mm line with its length, and a 12 mm one with `d2`.
+fn two_lines() -> Harness {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"20 mm","text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    h.settle();
+    h
+}
+
+/// Click the driven dimension `id` while `2 * ` is typed as the value of `d2`.
+fn use_in_d2(h: &mut Harness, id: &str) {
+    h.app.tool = None;
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":id}})).unwrap();
+    h.frames(40);
+}
+
+fn driven_id(h: &Harness) -> String {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    sk.constraints.iter().find(|c| c.driven).unwrap().id.clone()
+}
+
+/// #37434: with the Dimension tool's "Auto-name driven dimensions" on (off by default), a
+/// dimension it places driven has the name the prompt suggests at once: hovering shows it, a click
+/// while another value is typed inserts it without asking, and one undo takes it away with its
+/// dimension. Off, the dimension has no name and the click asks, as before.
+#[test]
+fn a_new_driven_dimension_gets_a_readable_name_when_the_tool_says_so() {
+    for on in [false, true] {
+        let mut h = two_lines();
+        assert!(!h.app.preferences.driven_dimension_auto_names, "off by default");
+        h.app.preferences.driven_dimension_auto_names = on;
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        place_driven(&mut h, 16.);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(driven_names(&h), [on.then(|| "sketch1_length".to_string())], "on: {on}");
+        let placed = h.app.session.doc.to_json();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), original, "on: {on}");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), placed);
+
+        h.app.tool = None;
+        h.settle();
+        let driven = driven_id(&h);
+        h.step(&json!({"move":{"dimension":driven}})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::dim_view::hover_tip().as_deref(), on.then_some("Parameter sketch1_length = 20 mm"));
+        use_in_d2(&mut h, &driven);
+        assert_eq!(h.widget("Name the driven dimension").is_some(), !on, "only an unnamed one asks for a name");
+        // Off, Enter takes the name the prompt suggests: the same one.
+        h.step(&json!({"key":"Enter"})).unwrap();
+        if !on {
+            h.frames(3);
+            h.step(&json!({"key":"Enter"})).unwrap();
+        }
+        assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "2 * sketch1_length", "on: {on}");
+        crate::dim_view::cancel();
+    }
+}
+
+/// With the option on, a driven dimension made without a name is named by the click that uses it,
+/// with no prompt, and by nothing else: turning the option on renames nothing. The value being
+/// typed goes on, for a dimension there is and for a new one.
+#[test]
+fn a_click_names_an_unnamed_driven_dimension_without_asking() {
+    for new in [false, true] {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+        if !new {
+            h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+        }
+        let before = h.app.session.doc.to_json();
+        h.app.preferences.driven_dimension_auto_names = true;
+        h.settle();
+        assert_eq!(h.app.session.doc.to_json(), before, "turning it on changes no design");
+        let driven = driven_id(&h);
+        if new {
+            place(&mut h, &[[6., -10.]], [6., -16.]);
+            type_value(&mut h, "2 * ");
+            h.frames(40);
+            h.step(&json!({"click":{"dimension":driven}})).unwrap();
+            h.frames(40);
+        } else {
+            use_in_d2(&mut h, &driven);
+        }
+        assert!(h.widget("Name the driven dimension").is_none(), "no prompt");
+        assert_eq!(driven_names(&h), [Some("sketch1_distance".to_string())], "{:?}", h.app.status);
+        assert!(crate::dim_view::editing(), "the value stays open for more typing: {:?}", h.app.status);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "2 * sketch1_distance", "new: {new}");
+        assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+        crate::dim_view::cancel();
+    }
+}
+
+/// An automatic name is not one an expression still uses though its dimension is deleted: that
+/// expression goes on failing, and does not take what the new dimension measures.
+#[test]
+fn an_automatic_name_is_not_a_deleted_one_that_is_still_used() {
+    let mut h = two_lines();
+    h.app.preferences.driven_dimension_auto_names = true;
+    place_driven(&mut h, 16.);
+    h.app.run("parameters.add", json!({"name":"half","expression":"sketch1_length / 2"})).unwrap();
+    let driven = driven_id(&h);
+    h.app.run("sketch.delete", json!({"entities":[driven]})).unwrap();
+    place_driven(&mut h, 18.);
+    assert_eq!(driven_names(&h), [Some("sketch1_length2".to_string())], "{:?}", h.app.status);
+    assert!(h.app.session.doc.eval("half", solidcraft_engine::doc::expr::Kind::Length).is_err(), "it still names what is missing");
+    crate::dim_view::cancel();
+}
+
+/// "Start names with sketch_" puts it in front of a name that has no `sketch` of its own, and only
+/// while names are automatic.
+#[test]
+fn sketch_goes_in_front_of_a_name_from_a_renamed_sketch() {
+    for (sketch, auto, prefix, expected) in [
+        ("Base plate", true, false, Some("base_plate_length")),
+        ("Base plate", true, true, Some("sketch_base_plate_length")),
+        ("Base plate", false, true, None),
+        ("Sketch1", true, true, Some("sketch1_length")),
+        ("2024", true, true, Some("sketch_length")),
+    ] {
+        let mut h = two_lines();
+        let id = h.app.session.active_sketch.unwrap();
+        if sketch != "Sketch1" {
+            h.app.run("timeline.rename", json!({"feature":id,"name":sketch})).unwrap();
+        }
+        assert!(!h.app.preferences.driven_dimension_name_prefix, "off by default");
+        h.app.preferences.driven_dimension_auto_names = auto;
+        h.app.preferences.driven_dimension_name_prefix = prefix;
+        place_driven(&mut h, 16.);
+        assert_eq!(driven_names(&h), [expected.map(str::to_string)], "{sketch}, {auto}, {prefix}: {:?}", h.app.status);
+        crate::dim_view::cancel();
+    }
+}
+
+/// The two options are rows of the Sketch panel while the Dimension tool runs, the second only
+/// while the first is on, and in no other tool. A click on one keeps a value being typed.
+#[test]
+fn the_dimension_tool_offers_the_naming_options_in_the_sketch_panel() {
+    const NAMES: &str = "sketch_palette:toggle:driven_dimension_auto_names";
+    const PREFIX: &str = "sketch_palette:toggle:driven_dimension_name_prefix";
+    let row = |name: &str| crate::scenario::rect_of(name).map(|r| r.center());
+    // In view as the panel opens, with no scrolling.
+    let click = |h: &mut Harness, name: &str| {
+        let shown = crate::scenario::rect_of("sketch_palette:options").expect("the panel's rows");
+        let row = crate::scenario::rect_of(name).expect("the row shows");
+        assert!(row.top() >= shown.top() - 1.0 && row.bottom() <= shown.bottom() + 1.0, "{name}: {row:?} in {shown:?}");
+        let at = row.center();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+    };
+    let mut h = line([20., 0.]);
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.settle();
+    h.step(&json!({"start":"sketch.line"})).unwrap();
+    h.frames(3);
+    assert!(row(NAMES).is_none() && row(PREFIX).is_none(), "not a mode of the Line tool");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    place(&mut h, &[[10., 0.]], [10., 8.]);
+    type_value(&mut h, "25");
+    h.frames(3);
+    assert!(row(PREFIX).is_none(), "only with automatic names");
+    click(&mut h, NAMES);
+    assert!(h.app.preferences.driven_dimension_auto_names);
+    assert!(crate::dim_view::editing(), "the value being typed stays");
+    click(&mut h, PREFIX);
+    assert!(h.app.preferences.driven_dimension_name_prefix);
+    assert!(crate::dim_view::editing(), "the value being typed stays");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "25", "{:?}", h.app.status);
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(3);
+    click(&mut h, NAMES);
+    assert!(!h.app.preferences.driven_dimension_auto_names);
+    assert!(row(PREFIX).is_none());
+    crate::dim_view::cancel();
+}
+
+/// A value typed in a millimetre design is saved as a bare number. After a change to inches,
+/// opening it and pressing Enter keeps its size, also when the dimension has a unit of its own.
+#[test]
+fn enter_on_a_saved_millimetre_value_keeps_its_size_in_an_inch_design() {
+    // (typed in the millimetre design, the dimension's own unit set in the inch design, size)
+    for (typed, unit, mm) in [("20", None, 20.0), ("12 + 8", None, 20.0), ("=20", None, 20.0), ("2", Some("cm"), 20.0), ("20", Some("in"), 508.0)] {
+        let mut h = line([20., 0.]);
+        place(&mut h, &[[10., 0.]], [10., 8.]);
+        type_value(&mut h, typed);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, typed, "{:?}", h.app.status);
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        if let Some(unit) = unit {
+            h.app.run("parameters.change", json!({"name":"d1","expression":typed,"unit":unit})).unwrap();
+        }
+        h.frames(4);
+        let at = crate::dim_view::text_at("d1").expect("drawn");
+        assert!(crate::dim_view::double_click(&mut h.app, at), "the value opens");
+        h.frames(4);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing(), "{typed}: the value is taken, {:?}", h.app.status);
+        let doc = &h.app.session.doc;
+        let value = doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((value - mm).abs() < 1e-9, "{typed}: {value} mm, saved as `{}`", doc.param("d1").unwrap().expr);
+        crate::dim_view::cancel();
+    }
 }

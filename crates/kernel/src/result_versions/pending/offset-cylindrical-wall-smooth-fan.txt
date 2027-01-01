@@ -1,1 +1,0 @@
-offset: a moved face can carry a round wider than its upright corner between a flat wall and a cylindrical wall

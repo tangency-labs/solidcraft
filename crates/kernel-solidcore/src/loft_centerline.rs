@@ -91,7 +91,16 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
 /// two ends.
 pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sheet_along_centerline");
-    let solid = loft_along_centerline(sections, centerline, homogeneous_spacing)?;
+    walls_of_loft(&loft_along_centerline(sections, centerline, homogeneous_spacing)?, crate::surfaces::remove_faces)
+}
+
+/// The walls of the loft `solid` as a surface, its two ends (told by its history) taken off by
+/// `remove_faces` (the router's, for a loft another kernel holds): the step of
+/// [`loft_sheet_along_centerline`] after the loft.
+///
+/// # Errors
+/// A loft whose history does not say which faces are its two ends; what `remove_faces` refuses.
+pub fn walls_of_loft(solid: &Body, remove_faces: impl FnOnce(&Body, &[usize]) -> Result<Body>) -> Result<Body> {
     let ends: Vec<usize> = solid
         .history()
         .filter(|h| h.faces.len() == solid.face_count())
@@ -100,7 +109,7 @@ pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[Pa
     if ends.len() != 2 {
         return Err(KernelError::Failed("a surface loft along a centerline: the loft's two end faces could not be told from its walls".into()));
     }
-    let sheet = crate::surfaces::remove_faces(&solid, &ends)?;
+    let sheet = remove_faces(solid, &ends)?;
     // The walls' history over the loft's sections, not over the solid they were taken from.
     let history = crate::boolean_record::through(&sheet, 0, solid.history());
     Ok(sheet.with_checked_history(history, &[]))

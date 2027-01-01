@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::surface_analysis::{ZebraLight, ZebraPattern};
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
@@ -35,6 +36,12 @@ pub enum StatusKind {
 pub enum StatusSetting {
     Zebra {
         stripes: f64,
+        /// Left out for the reflection.
+        #[serde(default, skip_serializing_if = "ZebraPattern::is_reflection")]
+        pattern: ZebraPattern,
+        /// The light of the isophotes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light: Option<ZebraLight>,
     },
     Draft {
         /// Normalised pull direction.
@@ -233,7 +240,10 @@ impl Session {
         let analysis = self
             .analysis
             .map(|a| match a {
-                SurfaceAnalysis::Zebra { stripes } => ("inspect.zebra", StatusSetting::Zebra { stripes }, false),
+                SurfaceAnalysis::Zebra { stripes, light } => {
+                    let (pattern, light) = ZebraLight::shown(light);
+                    ("inspect.zebra", StatusSetting::Zebra { stripes, pattern, light }, false)
+                }
                 SurfaceAnalysis::Draft { pull, angle } => ("inspect.draft", StatusSetting::Draft { pull: pull.into(), angle_deg: angle }, true),
                 SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
                     ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle, angle_tolerance_deg }, true)
@@ -264,8 +274,9 @@ impl Session {
             )
         });
         // Ended by browser.isolate {clear: true}, as the analyses end by their own command (#8120).
-        let isolate = self.visibility.before_isolate.as_ref().map(|_| {
-            let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len();
+        let isolate = self.visibility.before_isolate.as_ref().map(|before| {
+            let beads = before.hidden_welds.iter().filter(|key| self.folder_hidden(key)).count();
+            let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len() + beads;
             item(StatusId::Isolate, "browser.isolate", StatusSetting::Isolate { hidden }, false)
         });
         // Ended by inspect.control_net {clear: true}.

@@ -159,13 +159,19 @@ fn run() -> Result<(), String> {
         return Err("ribbon_only panel visibility is incorrect".into());
     }
     results.insert("ribbon_only", measure(&mut h, |_, _| Ok(Vec::new()))?);
+    h.app.start("solid.box");
+    h.settle();
+    if rect_of("dialog:outer").is_none() {
+        return Err("box tool panel is hidden".into());
+    }
+    results.insert("box_panel", measure(&mut h, |_, _| Ok(Vec::new()))?);
 
     if cfg!(feature = "bench-allocs") {
         println!("{:<18} {:>14} {:>14}", "scenario", "allocs/frame", "bytes/frame");
     } else {
         println!("{:<18} {:>10} {:>10} {:>10}", "scenario", "median us", "p90 us", "min us");
     }
-    for name in ["warm_idle", "warm_scroll", "selection_change", "cold_rebuild", "ribbon_only"] {
+    for name in ["warm_idle", "warm_scroll", "selection_change", "cold_rebuild", "ribbon_only", "box_panel"] {
         let s = &results[name];
         if let (Some(calls), Some(bytes)) = (s.allocations_per_frame, s.bytes_per_frame) {
             println!("{name:<18} {calls:>14.1} {bytes:>14.1}");
@@ -198,6 +204,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
+    // Every command family, before the first command lookup: a bench is a program of its own, and
+    // the UI crate no longer installs them.
+    solidcraft_engine_app::install();
     // The scenario harness constructs a large SolveApp. Windows' main thread stack is small.
     std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(run).map_err(|e| e.to_string())?.join().map_err(|_| "benchmark thread failed")?
 }

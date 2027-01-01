@@ -22,7 +22,8 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, Direction3, DomeShapeParam,
     EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, RibThicknessSideParam, SketchRef, StringList, TouchingParam, feature_common,
+    present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -65,6 +66,37 @@ fn curves_required(schema: &mut Schema) {
     require(schema, "curves");
 }
 
+/// A wall end can follow Extend ends (auto), stay at its sketch endpoint (sketch),
+/// trim along the path (distance) or stop at the nearest support (support).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RibEndParam {
+    Auto,
+    Sketch,
+    Distance,
+    Support,
+}
+
+/// Where a drafted wall has its thickness: where it is drawn (sketch), or on the face it grows onto
+/// (support), which must be flat and square to the pull. Without a draft both are the same.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessAtParam {
+    Sketch,
+    Support,
+}
+
+fn rib_thickness_at<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibThicknessAtParam>, D::Error> {
+    let Some(keyword) = Option::<String>::deserialize(d)? else { return Ok(None) };
+    RibThicknessAtParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
+}
+
+// Limit the wire format to a keyword. Serde also accepts objects for enum variants.
+fn rib_end_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibEndParam>, D::Error> {
+    let keyword = String::deserialize(d)?;
+    RibEndParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
+}
+
 /// A unitless vector, or a construction reference whose straightness is checked
 /// against the current model when the feature evaluates.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -77,7 +109,7 @@ pub enum RibGrowthParam {
 pub(crate) const RIB_PULL_MESSAGE: &str = "`pull` must be X, Y, Z or a non-zero [x, y, z]";
 
 /// Read an axis with the same error message for `pull` as the command.
-fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
+pub(super) fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
     Option::<Value>::deserialize(d)?
         .as_ref()
         .map(crate::cmd::axis_dir_form)
@@ -120,6 +152,9 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_pull")]
     #[schemars(with = "Option<AxisDir>")]
     pub pull: Option<AxisDir>,
+    /// Default: sketch.
+    #[serde(default, deserialize_with = "rib_thickness_at")]
+    pub thickness_at: Option<RibThicknessAtParam>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -135,6 +170,22 @@ pub struct RibParams {
     /// the wall reaches the face beyond them. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// Start of the chain (each Web curve). Default: auto.
+    #[serde(default, deserialize_with = "rib_end_mode")]
+    #[schemars(with = "RibEndParam")]
+    pub start_mode: Option<RibEndParam>,
+    /// Distance mode trims inward (negative extends). Support mode takes a nonnegative gap, default zero.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub start_offset: Option<LengthExpr>,
+    /// End of the chain (each Web curve). Default: auto.
+    #[serde(default, deserialize_with = "rib_end_mode")]
+    #[schemars(with = "RibEndParam")]
+    pub end_mode: Option<RibEndParam>,
+    /// Distance mode trims inward (negative extends). Support mode takes a nonnegative gap, default zero.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub end_offset: Option<LengthExpr>,
     /// Default true: across the plane, the wall's side along its curves follows them exactly,
     /// one face per spline or ellipse (and the far side too with a depth the part does not cut
     /// short). False: both sides follow samples of the curves, as ribs saved before it keep.
@@ -144,6 +195,10 @@ pub struct RibParams {
     /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
     #[serde(default)]
     pub symmetric: Option<bool>,
+    /// Which side of the sketch line (`direction: normal`) or sketch plane (`direction: in_plane`)
+    /// the wall places its thickness on: `center` (default), `side1`, or `side2` (#31936).
+    #[serde(default)]
+    pub thickness_side: Option<RibThicknessSideParam>,
     /// Default true: with `direction: normal`, a mirrored or patterned copy of a one-sided wall
     /// grows to the side of the sketch the wall itself took. False: each copy decides again, as
     /// ribs saved before it keep.
@@ -271,9 +326,7 @@ fn fill_tools_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The tool bodies whose surfaces bound the cells, by name: 1 to 64.", MAX_TOOLS)
 }
 
-/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill. The handler skips an
-/// item that isn't a point and refuses the call only when none is left; the contract refuses
-/// any such item.
+/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FillCells(pub Vec<Value>);
 

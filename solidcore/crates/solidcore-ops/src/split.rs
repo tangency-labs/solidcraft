@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use solidcore::boolean::api_brep::boolean_with_options;
+use solidcore::boolean::api_brep::{boolean_with_options, glue_touching_edges};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent2d::Extent2d;
@@ -57,7 +57,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::session::{run_on, with_body};
+use crate::session::{run_on, run_parallel, with_body};
 use crate::{Error, Result};
 
 /// The most faces one call splits.
@@ -394,7 +394,7 @@ struct Sliced {
 /// A copy of `body` sliced by `sheet` (the slice reads the side from the surfaces, not the
 /// faces' uses). `None` when nothing is left.
 fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<Option<Sliced>>> {
-    let (a, own, copies) = {
+    let (mut a, own, copies) = {
         let g = body.lock();
         let own = brep_p1::faces(&g, None)?;
         let (a, map) = brep_copy_mapped(k, &g)?;
@@ -406,6 +406,9 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
         };
         (a, own, copies)
     };
+    // a line the body touches itself along is one edge, not a copy for each pair of its faces: the
+    // sheet can part the solid there (#41061)
+    glue_touching_edges(k, &mut a)?;
     let (shells, solids) = (joined_faces(&a)?, solid_faces(&a)?);
     let options = MergeOptions::new(false, false, false, false, false);
     let part = match boolean_with_options(k, a, sheet, BooleanOperation::Slice, options) {
@@ -609,23 +612,21 @@ fn both_sides(
     k: &mut Kernel,
     body: &Body,
     whole: bool,
-    mut side: impl FnMut(&mut Kernel, bool) -> solidcore::Result<Result<Brep>>,
+    side: impl Fn(&mut Kernel, bool) -> solidcore::Result<Result<Brep>> + Sync,
 ) -> solidcore::Result<Result<Option<(Brep, Brep)>>> {
     if !is_manifold_solid(&body.lock())? {
         return Ok(Err(Error::NotSolid));
     }
-    let mut parts = [None, None];
-    for (part, flip) in parts.iter_mut().zip([true, false]) {
-        let sheet = match side(k, flip)? {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(e)),
-        };
-        *part = match slice(k, body, sheet)? {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-    }
-    let [Some(back), Some(front)] = parts else {
+    // each slice is a whole boolean of its own on copies: both at once, where there are cores for it
+    let sliced = run_parallel(k, vec![true, false], |k, flip| match side(k, flip)? {
+        Ok(sheet) => slice(k, body, sheet),
+        Err(e) => Ok(Err(e)),
+    })?;
+    let parts = match sliced.into_iter().collect::<Result<Vec<_>>>() {
+        Ok(parts) => <[Option<Sliced>; 2]>::try_from(parts),
+        Err(e) => return Ok(Err(e)),
+    };
+    let Ok([Some(back), Some(front)]) = parts else {
         return Ok(Ok(None));
     };
     let [from_back, from_front] = left_over(&back, &front);
@@ -937,24 +938,13 @@ pub fn face_tool(
         if c.reach.iter().all(Option::is_none) {
             return Ok(Ok(Reached::AsItIs));
         }
-        let record = |k: &Kernel, s: &Surface| -> solidcore::Result<Result<Tool>> {
-            let dom = s.natural_uv_domain_with_nurb(k)?;
-            let rf = solidcore::surface::face_surface::record_face(k, s, &dom)?;
-            Ok(match solidcore_convert::record_surface(rf.surface) {
-                Ok(surface) => Ok(Tool {
-                    surface,
-                    domain: rf.domain,
-                }),
-                Err(_) => Err(Error::Argument),
-            })
-        };
-        let whole = match record(k, &c.surface)? {
+        let whole = match tool_on(k, &c.surface)? {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
         let mut pieces = vec![tool.clone()];
         for p in &c.pieces {
-            match record(k, p)? {
+            match tool_on(k, p)? {
                 Ok(t) => pieces.push(t),
                 Err(e) => return Ok(Err(e)),
             }
@@ -965,6 +955,46 @@ pub fn face_tool(
             reach: c.reach,
             source: c.source,
         }))))
+    })?
+}
+
+/// `surface` over its own box as a tool; [`Error::Argument`] where a record can't carry it.
+fn tool_on(k: &Kernel, surface: &Surface) -> solidcore::Result<Result<Tool>> {
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    let rf = solidcore::surface::face_surface::record_face(k, surface, &dom)?;
+    Ok(match solidcore_convert::record_surface(rf.surface) {
+        Ok(surface) => Ok(Tool {
+            surface,
+            domain: rf.domain,
+        }),
+        Err(_) => Err(Error::Argument),
+    })
+}
+
+/// `tool` put onto the solid `target` where it lies a hair off it: each side of its box that runs
+/// along the solid's edges put on them, and the tool kept behind the planes of the solid that such
+/// a side lies in and it passes by a hair ([`solidcore::query::tool_fit::onto_solid`]). Nothing
+/// moves farther than `within` at each step. For a tool that was fitted to the solid's own edges,
+/// so it is off them by its fit's error, more than a cut takes for touching. `None` where nothing
+/// of the tool moves, and for a tool the kernel does not hold as a polynomial spline over its
+/// whole box, or that covers only a part of that box. `target` is unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for a `within` that is negative or not finite; the kernel's errors.
+pub fn fitted_tool(tool: &Tool, target: &Body, within: f64) -> Result<Option<Tool>> {
+    use solidcore::query::tool_fit::onto_solid;
+    if !(within.is_finite() && within >= 0.0) {
+        return Err(Error::Argument);
+    }
+    if !matches!(tool.surface, RecordSurface::Spline { .. }) {
+        return Ok(None);
+    }
+    run_on("fitted_tool", &[("brep", target)], |k| {
+        let m = made(k, tool)?;
+        match onto_solid(k, &m.surface, &m.domain, &target.lock(), within)? {
+            Some(surface) => Ok(tool_on(k, &surface)?.map(Some)),
+            None => Ok(Ok(None)),
+        }
     })?
 }
 
