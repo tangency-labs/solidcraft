@@ -190,6 +190,10 @@ back.
    - A tool that adds metal to a panel marks the edge between that metal and the panel as joined.
 3. **A relief beside one bend** is a slot. It is for an end that stops where the metal continues.
    - The sheet rule or the vertex gives its width, and how far it goes into the panel past the start line.
+   - The end of a slot is a rectangle or a full half circle, never a part of a circle. A full half circle starts on
+     the start line or past it, so a round slot goes at least half its width past the start line. If a smaller depth
+     is typed, cut it to half the width and show a message. The depth is measured along the panel, in the middle of
+     the metal, on every kind of surface.
    - Cut the slot from the panel, never from the bend. The rest of that panel does not change.
 4. **A relief where two or more bends meet** is round or square.
    - Its center is where the two bend lines cross. A bend line is the middle of the bend on the blank. It is half of the
@@ -315,6 +319,11 @@ These lines all follow from the rules. They are tests. If you change one of thes
    later step moves the metal, the hole moves with it.
 6. **Names.** The parts of a panel keep the name of the panel. The naming engine of the app tells them apart. The sheet
    engine only reports which panel, edge or vertex each face and rim came from. It never reports a number or a position.
+
+   Nothing is found, kept or chosen by a number or a place. That means no index, count, order or ordinal, also not one
+   that a step defines. It also means no position, distance, direction, ray, nearest, first or largest. This holds for
+   tie-breaks too. If the names do not find one thing, the step asks which one. The place of a tool in space (7.5) is
+   its geometry. It is never used to find a panel or an edge.
 7. **Warnings.** A warning never changes the part. If a shop cannot cut or bend it, build it and give a warning.
    Examples are:
    - a slot that is narrower than the laser can cut;
