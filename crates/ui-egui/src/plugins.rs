@@ -726,8 +726,9 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
             } else {
                 app.session.plugin_state.packages.remove(id);
             }
-            // The window keeps a plugin's last failed run itself; it was of the package before.
-            app.session.plugin_state.run_failures.clear(id);
+            // The window keeps a plugin's failures and listener results itself; they were of the
+            // package before.
+            app.session.plugin_state.forget_package_results(id);
             // Take in grants another program changed or revoked in the shared store since the job
             // started: a revoked record must not come back with this job's grant.
             sync_policy(app);
@@ -1827,11 +1828,13 @@ mod tests {
         hand_install(&path, &root, "workshop-helper");
         for plugin in ["workshop-helper", "another"] {
             h.app.session.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+            h.app.session.plugin_state.listener_failures.insert(plugin.into(), "watch: an earlier trap".into());
         }
         start_package(&mut h.app, "plugin.remove", json!({"id":"workshop-helper","remove_user_data":false}), PackageAction::Remove).unwrap();
         tick(&mut h.app, &h.ctx, true);
         assert!(h.app.session.plugin_state.run_failures.get("workshop-helper").is_none());
         assert!(h.app.session.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
+        assert_eq!(h.app.session.plugin_state.listener_failures.keys().collect::<Vec<_>>(), ["another"], "its listener's failure goes too");
     }
 
     #[test]

@@ -63,3 +63,37 @@ fn a_surface_sweep_0_75_0_into_a_tight_arc_says_it_no_longer_builds() {
     assert_eq!(m["body_count"], 0, "{m}");
     assert!(s.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("the path turns back"))), "{:?}", s.model.results);
 }
+
+/// #43185: `surface-sweep-closed-d-0.76.0.sc` is a line from (-a, 0) to (a, h) on XZ, a =
+/// 0.5545930341504695, h = 3.2124335885456263, swept round a closed D: a line up y to (0, L),
+/// L = 3.810085582209034, and a half circle of radius R = L/2 back down through (R, R), two
+/// right-angle corners. 0.76.0 cut away the half circle's walls behind the planes halving the
+/// two corners, round its middle too, 13.830. Opened, it is shown as saved and said to come out
+/// differently; Undo shows the rebuild. A point of the profile d = u in from the path runs
+/// L - 2d tan 45° along the line, and on a circle of radius R - d round the half circle, carried
+/// on -2d tan 45° past the corners where d < 0, and less asin(R sin 45° / (R - d)) - π/4 at each
+/// end where d > 0: 33.058 summed along the profile.
+#[test]
+fn a_surface_sweep_0_76_0_round_a_closed_d_is_rebuilt_with_its_walls() {
+    let mut s = opened("surface-sweep-closed-d-0.76.0.sc");
+    let saved = area(&mut s, "D");
+    assert!((saved - 13.8298).abs() < 1e-3, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("D came out differently"), "{said}");
+    assert!(rel(area(&mut s, "D"), saved) < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (l, a, h): (f64, f64, f64) = (3.810_085_582_209_034, 0.554_593_034_150_469_5, 3.212_433_588_545_626_3);
+    let r = 0.5 * l;
+    let n = 100_000;
+    let length = (4.0 * a * a + h * h).sqrt();
+    let want: f64 = (0..n)
+        .map(|i| {
+            let d = a * (2.0 * (f64::from(i) + 0.5) / f64::from(n) - 1.0);
+            let arc =
+                if d > 0.0 { (r - d) * (PI - 2.0 * ((r * FRAC_PI_4.det_sin() / (r - d)).det_asin() - FRAC_PI_4)) } else { -2.0 * d + (r - d) * PI };
+            (l - 2.0 * d + arc) * length / f64::from(n)
+        })
+        .sum();
+    let rebuilt = area(&mut s, "D");
+    assert!(rel(rebuilt, want) < 1e-6, "{rebuilt} vs {want}");
+}

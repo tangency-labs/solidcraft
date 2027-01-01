@@ -373,7 +373,11 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
         assert_eq!((mesh.doc.runs_on.name(), mesh.model.state().bodies.len()), (Some("probe"), 1));
         let mut step = Session::default();
         match step.execute("doc.open", &json!({"path": path("block.step")})) {
-            Ok(_) => assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results),
+            Ok(_) => {
+                assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results);
+                let refused = |r: &solidcraft_doc::FeatureResult| r.error.as_ref().is_some_and(|e| e.to_string().contains("probe"));
+                assert!(step.model.results.iter().any(refused), "the import is refused, not passed over: {:?}", step.model.results);
+            }
             Err(e) => assert!(e.to_string().contains("probe"), "{e}"),
         }
     });
@@ -556,6 +560,22 @@ fn a_recovered_design_opens_on_the_kernel_it_ran_on() {
         assert_eq!((kept.doc.runs_on.name(), kept.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(false)));
         let back = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&kept).unwrap(), None).unwrap();
         assert_eq!((back.doc.runs_on.name(), back.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(true)));
+    });
+}
+
+/// A linked design is built on the kernels of the design that asks for it: the program's, where that one
+/// runs on them, though designs opened by themselves have a kernel of their own.
+#[test]
+fn a_linked_design_goes_with_the_program_where_its_assembly_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.sc").to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path}));
+    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        let mut assembly = Session::default();
+        run(&mut assembly, "component.insert_design", json!({"path": path}));
+        assert_eq!((assembly.doc.runs_on.name(), assembly.model.state().bodies.len(), not_the_probes(&assembly).len()), (None, 1, 1));
     });
 }
 

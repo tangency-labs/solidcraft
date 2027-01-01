@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{
-    Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, for_designs, held_to, noted,
-    noting, offered, on_the_programs, register, route, route_for_a_cache, set_for_designs, switch, switch_to_start, thread_kernels, with,
+    Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, for_designs, held_to, instead,
+    noted, noting, offered, on_the_programs, register, route, route_for_a_cache, set_for_designs, switch, switch_to_start, thread_kernels, with,
     with_fallback, with_for_designs, work,
 };
 /// What a composition root hears of each operation asked of a registered kernel, by feature.
@@ -286,7 +286,8 @@ fn stopped(e: &crate::KernelError) -> bool {
 fn as_a_stop(e: crate::KernelError) -> crate::KernelError {
     match e {
         e @ crate::KernelError::Stopped(_) => e,
-        e => crate::KernelError::Stopped(e.to_string()),
+        // Its words alone: the stop says itself that the operation failed.
+        e => crate::KernelError::Stopped(e.failed_words().unwrap_or_else(|| e.to_string())),
     }
 }
 
@@ -656,6 +657,7 @@ mod tests {
         };
         for made in in_every_run(&says_so).into_iter().chain(watching(Arc::new(Stop), || in_every_run(&other_words))) {
             assert!(matches!(&made, Err(KernelError::Stopped(_))), "{made:?}");
+            assert_eq!(made.unwrap_err().to_string().matches("the operation failed").count(), 1);
         }
     }
 }
