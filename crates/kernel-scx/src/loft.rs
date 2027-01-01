@@ -1,9 +1,16 @@
 //! Solid lofts through closed sections, and from one to a point.
 //!
 //! Each wall is named by every segment it runs over, the segments numbered through the sections in
-//! order, and the caps by their end. Sections with holes and two rails are not asked of scx: it takes no
-//! holes here, and scx 0.10.0 draws a loft in between two rails that turn round it, and turns it over
-//! between two that pass each other, without a word.
+//! order, and the caps by their end. What scx 0.10.0 builds in another shape than was drawn, without a
+//! word, is not asked of it:
+//!
+//! - between two rails: it draws the loft in where they turn round it, and turns it over where they pass
+//!   each other;
+//! - along a rail with a corner, which the sections don't say how to go round (scx issues 3674 and 4397);
+//! - through three or more sections with curves: it spaces them by their control points, and solidcore by
+//!   points on the curves.
+//!
+//! Nor are sections with holes, as it takes none here.
 
 mod words;
 
@@ -17,7 +24,7 @@ use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_surface::certificate::SpanBound;
 use solidcraft_kernel_api::fit::trimmed_mm;
 use solidcraft_kernel_api::history::FaceOrigin;
-use solidcraft_kernel_api::{BackendError, Loop2, Note, Plane, RailFit, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{BackendError, Loop2, Note, PathSpan, Plane, RailFit, Region2, Seg2, Vec2, Vec3};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -25,7 +32,7 @@ use crate::drawn::{invalid, segment};
 use crate::frame::{frame, point};
 use crate::primitive::{cap, side};
 use crate::refusal::{fault, not_asked};
-use crate::sweep::{fit, solid};
+use crate::sweep::{corner, fit, solid};
 use crate::warned;
 
 const WHAT: &str = "loft";
@@ -33,12 +40,20 @@ const WHAT: &str = "loft";
 const NEAR_RAIL: f64 = 1e-2;
 /// How far a rail may miss a section and still be on it, as a part of the loft's size: solidcore's.
 const RAIL_REACH: f64 = 1e-4;
+/// How far apart the unit directions of two chords of a rail may be that is a curve drawn in chords: 10°.
+const CHORDS_TURN: f64 = 0.1743;
 
 /// The loft through the closed `sections`, along `rails` if any.
 ///
 /// # Errors
 /// scx refuses the loft, or the work was cancelled.
 pub(crate) fn through(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], how: RailFit) -> Result<ScxBody, BackendError> {
+    if sections.len() > 2 && sections.iter().any(|(_, lp)| lp.segs.iter().any(|s| !matches!(s, Seg2::Line { .. }))) {
+        return Err(not_asked(WHAT, "scx spaces three or more sections with curves in another way"));
+    }
+    if rails.iter().any(|rail| has_corner(rail)) {
+        return Err(not_asked(WHAT, "scx can't tell from the sections how to go round a corner of a guide rail"));
+    }
     let given: Vec<(&Plane, &Loop2)> = sections.iter().map(|(plane, lp)| (plane, lp)).collect();
     let read = given.iter().map(|(plane, lp)| section(plane, lp)).collect::<Result<Vec<_>, _>>()?;
     let (made, notes) = if rails.is_empty() {
@@ -113,6 +128,16 @@ fn guides(sections: &[(&Plane, &Loop2)], rails: &[Vec<Vec3>]) -> Result<Vec<Nurb
             _ => rail_curve(WHAT, rail),
         })
         .collect()
+}
+
+/// Whether the chords of `rail` turn a corner anywhere.
+fn has_corner(rail: &[Vec3]) -> bool {
+    let chord = |w: &[Vec3]| match *w {
+        [a, b] if a != b => Some(PathSpan::Line { a, b }),
+        _ => None,
+    };
+    let chords: Vec<PathSpan> = rail.windows(2).filter_map(chord).collect();
+    corner(&chords, CHORDS_TURN)
 }
 
 /// The polyline through `points` as a curve of degree 1, by its length.

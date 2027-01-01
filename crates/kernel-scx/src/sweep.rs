@@ -13,6 +13,7 @@ use cad_geom::numbered::{NumberedLoop, NumberedRegion};
 use cad_geom::plane_geom::normal_towards;
 use cad_geom::prelude::*;
 use cad_geom::profile::ArcMap;
+use cad_geom::sketch::outline_turns;
 use scx_brep::op::Outcome as _;
 use scx_brep::{Brep, Document, FaceId, Region};
 use scx_make::{LawPoint, Made, Orientation, PathFrame, Piece, Rail, Rails, Screw, ScrewAxis, Shape, SweepFaces};
@@ -25,10 +26,10 @@ use solidcraft_kernel_api::{
 use crate::body::ScxBody;
 use crate::call::with_cx;
 use crate::drawn::{Profile, invalid, numbered};
-use crate::frame::{frame, point, vector};
+use crate::frame::{direction, frame, point, vector};
 use crate::loft::rail_curve;
 use crate::primitive::cap;
-use crate::refusal::{not_asked, sorted};
+use crate::refusal::{fault, not_asked, sorted};
 use crate::warned;
 
 const WHAT: &str = "sweep";
@@ -49,14 +50,17 @@ pub(crate) fn along(plane: &Plane, region: &Region2, path: &[PathSpan], options:
     let pieces = path.iter().map(piece).collect::<Result<Vec<_>, _>>()?;
     let law = path_frame(options)?;
     let first = path.first().ok_or_else(|| invalid("the path has no segment"))?;
-    let (direction, _) = first.tangents().ok_or_else(|| invalid("the path has no direction at its start"))?;
+    let (ahead, _) = first.tangents().ok_or_else(|| invalid("the path has no direction at its start"))?;
     let upright = options.orientation == SweepOrientation::Parallel;
     // A profile faces along the path, or as it was drawn where it is kept upright.
-    let (_, back) = normal_towards(plane.normal(), direction, 0.0, false);
+    let (_, back) = normal_towards(plane.normal(), ahead, 0.0, false);
     let (on, profile) = seen_from(plane, &numbered(region)?, first.start(), back && !upright);
     let profile = Profile::read(WHAT, &profile)?;
     let joins = profile.joins(&[]);
     let frame = frame(on.origin, on.normal(), on.x)?;
+    if curves_in_pieces(region) {
+        return Err(not_asked(WHAT, "scx isn't told which pieces of the profile are one curve, and would make a wall of each"));
+    }
     if long_arc_and_corner(path, &pieces) {
         return Err(not_asked(WHAT, "scx can cut a corner wrong, or sweep through the start, where the path also turns more than half a circle"));
     }
@@ -75,7 +79,29 @@ pub(crate) fn along(plane: &Plane, region: &Region2, path: &[PathSpan], options:
         }
         scx_make::sweep_joined(region, &joins, &frame, &route, &law, cx).map_err(|e| words::refused(&e, path, &options.rails))
     })?;
+    // scx gives back an empty body for a closed path listed from the corner before the profile's (scx issue 4373).
+    let closed = path.last().is_some_and(|last| last.end().dist(first.start()) <= Document::default().resolution().zone().mm());
+    if closed && !has_solid(&made.body) {
+        return Err(not_asked(WHAT, "scx makes an empty body of this closed path"));
+    }
     named(made, &profile)
+}
+
+/// Whether a curve of `region` is drawn in pieces that run smoothly on into each other, as a spline through
+/// several points, an ellipse or a line drawn on is. solidcore may make one wall of them, as it is told which
+/// are one curve.
+fn curves_in_pieces(region: &Region2) -> bool {
+    std::iter::once(&region.outer).chain(&region.holes).any(|l| {
+        let smooth = outline_turns(&l.segs).into_iter().map(|(turn, _)| turn.abs() <= SMOOTH);
+        let before = l.segs.iter().cycle().skip(l.segs.len().saturating_sub(1));
+        l.segs.len() > 1 && before.zip(&l.segs).zip(smooth).any(|((a, b), smooth)| smooth && goes_on(a, b))
+    })
+}
+
+/// Whether `b` can be a piece of the curve that `a` is one of.
+fn goes_on(a: &Seg2, b: &Seg2) -> bool {
+    use Seg2::{Bezier, Conic, Cubic, Line};
+    matches!((a, b), (Line { .. }, Line { .. }) | (Conic { .. }, Conic { .. }) | (Cubic { .. } | Bezier { .. }, Cubic { .. } | Bezier { .. }))
 }
 
 /// Whether `path` has a corner and its arcs, about whatever centres, turn by more than half a circle
@@ -88,11 +114,16 @@ fn long_arc_and_corner(path: &[PathSpan], pieces: &[Piece]) -> bool {
             _ => 0.0,
         })
         .sum();
-    let corner = |w: &[PathSpan]| match w {
-        [a, b] => matches!((a.tangents(), b.tangents()), (Some((_, out)), Some((into, _))) if out.dist(into) > SMOOTH),
+    turned > std::f64::consts::PI && corner(path, SMOOTH)
+}
+
+/// Whether the unit directions of two neighbours in `path` are more than `apart` from each other where
+/// they meet.
+pub(crate) fn corner(path: &[PathSpan], apart: f64) -> bool {
+    path.windows(2).any(|w| match w {
+        [a, b] => matches!((a.tangents(), b.tangents()), (Some((_, out)), Some((into, _))) if out.dist(into) > apart),
         _ => false,
-    };
-    turned > std::f64::consts::PI && path.windows(2).any(corner)
+    })
 }
 
 /// Whether a straight side of `region` sweeps a flat wall that leans: a profile that only changes size
@@ -136,7 +167,7 @@ fn piece(span: &PathSpan) -> Result<Piece, BackendError> {
     match *span {
         PathSpan::Line { a, b } => Ok(Piece::Line { from: point(a), to: point(b) }),
         PathSpan::Arc { a, center, axis, angle } => {
-            let axis = vector(if angle < 0.0 { -axis } else { axis }).normalized().ok_or_else(|| invalid("an arc of the path has no axis"))?;
+            let axis = direction(if angle < 0.0 { -axis } else { axis }).ok_or_else(|| invalid("an arc of the path has no axis"))?;
             Ok(Piece::Arc { centre: point(center), axis, start: point(a), angle: angle.abs() })
         }
         PathSpan::Curve { ref plane, ref seg } => match PathSpan::of_sketch(plane, seg) {
@@ -177,10 +208,9 @@ fn path_frame(options: &SweepOptions) -> Result<PathFrame, BackendError> {
     let orientation = match &options.orientation {
         SweepOrientation::Perpendicular => Orientation::Perpendicular,
         SweepOrientation::Parallel => Orientation::Parallel { least_crossing: LEAST_CROSSING },
-        SweepOrientation::Direction(d) => Orientation::Direction {
-            along: vector(*d).normalized().ok_or_else(|| invalid("the sweep's direction has no length"))?,
-            least_sine: LEAST_SINE,
-        },
+        SweepOrientation::Direction(d) => {
+            Orientation::Direction { along: direction(*d).ok_or_else(|| invalid("the sweep's direction has no length"))?, least_sine: LEAST_SINE }
+        }
         SweepOrientation::Stations(_) => return Err(not_asked(WHAT, "the profile is kept at an angle to the faces the path lies on")),
     };
     Ok(PathFrame::Shaped(Shape { orientation, twist: options.twist, end_scale: options.scale }))
@@ -223,9 +253,13 @@ fn named(made: Made<SweepFaces>, profile: &Profile) -> Result<ScxBody, BackendEr
     Ok(ScxBody::from_nothing_and(made.body, &roles, &mitres)?.with_notes(notes))
 }
 
-/// Nothing if `body` has a solid in it: scx can give back an empty one without an error.
+fn has_solid(body: &Brep) -> bool {
+    body.regions().any(Region::is_solid)
+}
+
+/// Nothing if `body` has a solid in it: one without is no result.
 pub(crate) fn solid(what: &str, body: &Brep) -> Result<(), BackendError> {
-    if body.regions().any(Region::is_solid) { Ok(()) } else { Err(not_asked(what, "scx makes an empty body of it")) }
+    if has_solid(body) { Ok(()) } else { Err(fault(what, "it made an empty body")) }
 }
 
 /// Adds to `roles` the segments that each of `walls`, the faces by loop and segment, was swept from.

@@ -322,12 +322,12 @@ fn swept_and_lofted_faces_are_named_as_solidcore_names_them() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A loft through four circles of very different sizes within 5.1 mm of height, whose shape between them
-/// has no closed form: both kernels make the same solid, and its caps are the discs drawn.
+/// A loft through four squares of very different sizes within 5.1 mm of height, whose shape between them
+/// has no closed form: both kernels make the same solid, and its caps are the squares drawn.
 #[test]
-fn both_kernels_loft_the_same_solid_through_very_different_circles() {
+fn both_kernels_loft_the_same_solid_through_very_different_squares() {
     const DRAWN: [(f64, f64); 4] = [(0.0, 8.471_436), (1.184_637, 26.839_209), (2.395_514, 4.137_695), (5.098_547, 7.776_229)];
-    let build = || loft(&DRAWN.map(|(z, r)| (at(z), circle(r))));
+    let build = || loft(&DRAWN.map(|(z, half)| (at(z), square(half))));
     let (theirs, own) = (by_scx(build).unwrap(), WorkKernel::solidcore().run(build).unwrap());
     let (a, b) = (measure_mass(&theirs).unwrap(), measure_mass(&own).unwrap());
     assert!((a.volume - b.volume).abs() <= 1e-5 * b.volume, "volume {} for solidcore's {}", a.volume, b.volume);
@@ -340,7 +340,7 @@ fn both_kernels_loft_the_same_solid_through_very_different_circles() {
 /// What this adapter doesn't ask of scx says so by name, and where solidcore may step in it makes it.
 #[test]
 fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
-    let cases: [(&str, &str, Build); 11] = [
+    let cases: [(&str, &str, Build); 15] = [
         ("flat walls that lean", "as nets, and not as planes", || {
             sweep_with(&TOP, &full(square(5.0)), &[line(Vec3::ZERO, v(0.0, 0.0, 50.0))], &half())
         }),
@@ -358,6 +358,34 @@ fn what_is_not_asked_of_scx_says_why_and_solidcore_makes_it() {
             let rails = vec![vec![v(5.0, 0.0, 0.0), v(5.0, 0.0, 50.0)]];
             let railed = SweepOptions { rails, ..SweepOptions::default() };
             sweep_with(&at(10.0), &full(square(5.0)), &[line(Vec3::ZERO, v(0.0, 0.0, 50.0))], &railed)
+        }),
+        ("a side drawn as one spline in two pieces", "one curve", || {
+            let wave = |x: f64| Vec2::new(x, 0.0);
+            let bow = |a: f64, b: f64, up: [f64; 2]| Seg2::Cubic {
+                p0: wave(a),
+                p1: Vec2::new(a + (b - a) / 3.0, up[0]),
+                p2: Vec2::new(b - (b - a) / 3.0, up[1]),
+                p3: wave(b),
+            };
+            let (far, near) = (Vec2::new(12.0, 8.0), Vec2::new(0.0, 8.0));
+            let side = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+            let segs = vec![bow(0.0, 6.0, [-1.0, -1.0]), bow(6.0, 12.0, [1.0, 1.0]), side(wave(12.0), far), side(far, near), side(near, wave(0.0))];
+            sweep(&TOP, &full(Loop2 { segs }), &[line(Vec3::ZERO, v(0.0, 0.0, 20.0))])
+        }),
+        ("a side drawn as two lines in a row", "one curve", || {
+            let halves = polygon(&[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+            sweep(&TOP, &full(halves), &[line(Vec3::ZERO, v(0.0, 0.0, 20.0))])
+        }),
+        ("a loft through three circles", "three or more sections with curves", || {
+            loft(&[(TOP, circle(20.0)), (at(5.0), circle(10.0)), (at(40.0), circle(20.0))])
+        }),
+        // A bar whose rail turns by 30 degrees and back (scx issue 3674).
+        ("a loft along a rail with corners", "a corner of a guide rail", || {
+            let (c, s) = (30.0_f64.to_radians().cos(), 30.0_f64.to_radians().sin());
+            let end = v(20.0 * s, 0.0, 60.0 + 20.0 * c);
+            let rail =
+                vec![Vec3::ZERO, v(0.0, 0.0, 30.0), v(20.0 * s, 0.0, 30.0 + 20.0 * c), end].into_iter().map(|p| p + v(5.0, 0.0, 0.0)).collect();
+            loft_with_rails(&[(TOP, square(5.0)), (Plane { origin: end, ..TOP }, square(5.0))], &[rail], RailFit::Scale)
         }),
         ("a loft of rings", "a section has holes", || {
             let ring = Region2 { outer: circle(10.0), holes: vec![circle(5.0)] };
