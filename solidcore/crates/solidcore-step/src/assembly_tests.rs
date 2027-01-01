@@ -2262,11 +2262,7 @@ fn sphere_between_rims(rims: &[([f64; 3], f64, bool)]) -> Assembly<'static> {
 /// round z already, and the existing seam and frame must stay.
 #[test]
 fn a_seam_attached_to_one_rim_still_has_to_close_the_written_frame() {
-    for (case, direction, completed) in [
-        ("x flat", [1.0, 0.0, 0.0], 1),
-        ("-x flat", [-1.0, 0.0, 0.0], 1),
-        ("-z flat", [0.0, 0.0, -1.0], 0),
-    ] {
+    for (case, direction, completed) in [("x flat", [1.0, 0.0, 0.0], 1), ("-x flat", [-1.0, 0.0, 0.0], 1), ("-z flat", [0.0, 0.0, -1.0], 0)] {
         let mut asm = sphere_between_rims(&[(direction, 2.5, true)]);
         let rim = asm.faces[0].loops[0].clone();
         let start = asm.edges[0].vertices[0];
