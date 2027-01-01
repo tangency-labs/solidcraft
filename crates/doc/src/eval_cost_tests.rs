@@ -714,7 +714,8 @@ fn joints_to_bodies_given_away_find_their_faces_once_and_again_when_a_body_chang
     let origins: Vec<_> = (0..JOINTS).map(|k| on_top(&model, Vec3::new(20.0 * k as f64 + 5.0, 5.0, 10.0))).collect();
     let stays = on_top(&model, Vec3::new(5.0, 55.0, 10.0));
     let bodies = names.iter().map(|n| crate::BodyName(n.as_str().into())).collect();
-    let transfer = doc.add_feature(FeatureKind::BodyTransfer { bodies, from: 0, to: part, transform: crate::IDENTITY }, None).unwrap();
+    let transfer =
+        doc.add_feature(FeatureKind::BodyTransfer { bodies, from: 0, to: part, transform: crate::IDENTITY, pieces_left: None }, None).unwrap();
     doc.feature_mut(transfer).unwrap().component = part;
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
@@ -13362,7 +13363,7 @@ fn beside_a_plane_joint(what: &str) {
         });
         doc.weld_touches.lock().unwrap().insert(900, ["X", "Y"].map(String::from).into());
     } else {
-        let moved = FeatureKind::BodyTransfer { bodies: vec!["X".into()], from: a, to: b, transform: IDENTITY };
+        let moved = FeatureKind::BodyTransfer { bodies: vec!["X".into()], from: a, to: b, transform: IDENTITY, pieces_left: None };
         let id = doc.add_feature(moved, None).unwrap();
         doc.feature_mut(id).unwrap().component = b;
     }
@@ -13988,7 +13989,13 @@ fn body_transfer_cache_invalidates_when_destination_component_is_added() {
     let dest = doc.add_component(Some("Dest"), 0).unwrap();
     let transfer = doc
         .add_feature(
-            FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Plate".into())], from: 0, to: dest, transform: crate::IDENTITY },
+            FeatureKind::BodyTransfer {
+                bodies: vec![crate::BodyName("Plate".into())],
+                from: 0,
+                to: dest,
+                transform: crate::IDENTITY,
+                pieces_left: None,
+            },
             Some("MovePlate"),
         )
         .unwrap();
@@ -17080,7 +17087,13 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     let transfer = |doc: &mut Document, name: &str| {
         let id = doc
             .add_feature(
-                FeatureKind::BodyTransfer { bodies: vec![crate::BodyName(name.into())], from: 0, to: part, transform: crate::IDENTITY },
+                FeatureKind::BodyTransfer {
+                    bodies: vec![crate::BodyName(name.into())],
+                    from: 0,
+                    to: part,
+                    transform: crate::IDENTITY,
+                    pieces_left: None,
+                },
                 None,
             )
             .unwrap();
@@ -17104,6 +17117,56 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     model.evaluate(&doc);
     // A length not evaluated before, so the box is built again, not taken from the cache.
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
+}
+
+/// #46122: a Body Transfer also reads the pieces it takes along with its bodies. An edit of such a
+/// piece alone builds it again, an edit of another body does not, and both end as a fresh
+/// evaluation does, as does a cut that makes the piece or joins it up again.
+#[test]
+fn a_body_transfer_is_built_again_when_a_piece_it_takes_along_changes() {
+    let mut doc = Document::new("a transfer of a bar cut in two");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    block(&mut doc, "Bar", Vec3::ZERO, [60.0, 20.0, 10.0]);
+    let mut cut = |at: Vec3, size: [f64; 3], body: &str| {
+        block(&mut doc, "", at, size);
+        let f = doc.features.last_mut().unwrap();
+        f.body_names.clear();
+        f.participants = vec![body.into()];
+        // The largest piece keeps the name, as with a cut made in the program now.
+        f.name_kept_by = Some(Vec::new());
+        let FeatureKind::Box { operation, .. } = &mut f.kind else { panic!("box") };
+        *operation = Operation::Cut;
+        f.id
+    };
+    let slot = cut(Vec3::new(30.0, -5.0, 0.0), [10.0, 30.0, 10.0], "Bar");
+    let notch = cut(Vec3::new(50.0, -5.0, 5.0), [5.0, 30.0, 5.0], "Bar (1)");
+    block(&mut doc, "Other", Vec3::new(0.0, 50.0, 0.0), [10.0, 10.0, 10.0]);
+    let other = doc.features.last().unwrap().id;
+    let transfer = FeatureKind::BodyTransfer {
+        bodies: vec![crate::BodyName("Bar".into())],
+        from: 0,
+        to: part,
+        transform: crate::IDENTITY,
+        pieces_left: Some(Vec::new()),
+    };
+    doc.add_feature(transfer, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_as_fresh(&model, &doc, "first evaluation");
+    edit_and_undo(&mut model, &doc, "another body", 1, |doc| reshape(doc, other, Vec3::new(0.0, 50.0, 0.0), [14.0, 10.0, 10.0]));
+    edit_and_undo(&mut model, &doc, "the piece alone", 2, |doc| reshape(doc, notch, Vec3::new(50.0, -5.0, 6.0), [5.0, 30.0, 4.0]));
+
+    // Without the notch, which needs the piece: the slot joins the bar up again, and cuts it again.
+    doc.feature_mut(notch).unwrap().suppressed = true;
+    model.evaluate(&doc);
+    assert_as_fresh(&model, &doc, "without the notch");
+    let mut shallow = doc.clone();
+    reshape(&mut shallow, slot, Vec3::new(30.0, -5.0, 5.0), [10.0, 30.0, 5.0]);
+    for (doc, bodies) in [(&shallow, 2), (&doc, 3), (&shallow, 2)] {
+        model.evaluate(doc);
+        assert_as_fresh(&model, doc, "the slot's depth");
+        assert_eq!(model.state().bodies.len(), bodies);
+    }
 }
 
 /// Inserted, converted and reduced meshes read the mesh and the bodies standing in its box.
@@ -17207,7 +17270,8 @@ fn a_body_moved_to_a_component_stays_there_after_opening_and_an_edit() {
     };
     let edited = make_box(&mut doc, 0.0, "Edited");
     make_box(&mut doc, 30.0, "Moved");
-    let transfer = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY };
+    let transfer =
+        FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY, pieces_left: None };
     let transfer = doc.add_feature(transfer, None).unwrap();
     doc.feature_mut(transfer).unwrap().component = part;
 
@@ -17251,7 +17315,16 @@ fn a_body_transfer_of_a_threaded_body_is_built_again() {
         doc.feature_mut(id).unwrap().body_names = vec![name.into()];
     }
     let transfer = doc
-        .add_feature(FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY }, None)
+        .add_feature(
+            FeatureKind::BodyTransfer {
+                bodies: vec![crate::BodyName("Moved".into())],
+                from: 0,
+                to: part,
+                transform: crate::IDENTITY,
+                pieces_left: None,
+            },
+            None,
+        )
         .unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -17329,18 +17402,36 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
 
         let shift = rigid(Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.2);
         let t0 = doc
-            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("B0".into())], from: 0, to: static_comp, transform: shift }, None)
+            .add_feature(
+                FeatureKind::BodyTransfer { bodies: vec![BodyName("B0".into())], from: 0, to: static_comp, transform: shift, pieces_left: None },
+                None,
+            )
             .unwrap();
         doc.feature_mut(t0).unwrap().component = static_comp;
 
         // Chained transfer: root -> Staging -> Rotor.
         let t1 = doc
-            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: 0, to: staging, transform: crate::IDENTITY }, None)
+            .add_feature(
+                FeatureKind::BodyTransfer {
+                    bodies: vec![BodyName("Arm".into())],
+                    from: 0,
+                    to: staging,
+                    transform: crate::IDENTITY,
+                    pieces_left: None,
+                },
+                None,
+            )
             .unwrap();
         doc.feature_mut(t1).unwrap().component = staging;
         let t2 = doc
             .add_feature(
-                FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: staging, to: rotor, transform: crate::IDENTITY },
+                FeatureKind::BodyTransfer {
+                    bodies: vec![BodyName("Arm".into())],
+                    from: staging,
+                    to: rotor,
+                    transform: crate::IDENTITY,
+                    pieces_left: None,
+                },
                 None,
             )
             .unwrap();
@@ -17444,7 +17535,16 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             .unwrap();
         doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
         let tr = doc
-            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .add_feature(
+                FeatureKind::BodyTransfer {
+                    bodies: vec![BodyName("Plate".into())],
+                    from: 0,
+                    to: rotor,
+                    transform: crate::IDENTITY,
+                    pieces_left: None,
+                },
+                None,
+            )
             .unwrap();
         doc.feature_mut(tr).unwrap().component = rotor;
         // Cut stays in root (0) while targeting Plate (now in Rotor).
@@ -17530,7 +17630,16 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             )
             .unwrap();
         let tr = doc
-            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .add_feature(
+                FeatureKind::BodyTransfer {
+                    bodies: vec![BodyName("Plate".into())],
+                    from: 0,
+                    to: rotor,
+                    transform: crate::IDENTITY,
+                    pieces_left: None,
+                },
+                None,
+            )
             .unwrap();
         doc.feature_mut(tr).unwrap().component = rotor;
         let pat = doc

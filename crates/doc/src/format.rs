@@ -3246,7 +3246,11 @@ mod tests {
     #[test]
     fn recorded_transfer_roundtrips_and_unknown_component_is_refused() {
         let mut doc = Document::new("recorded ownership boundary");
-        doc.add_feature(crate::FeatureKind::BodyTransfer { bodies: vec!["Body1".into()], from: 0, to: 0, transform: crate::IDENTITY }, None).unwrap();
+        doc.add_feature(
+            crate::FeatureKind::BodyTransfer { bodies: vec!["Body1".into()], from: 0, to: 0, transform: crate::IDENTITY, pieces_left: None },
+            None,
+        )
+        .unwrap();
         assert_eq!(read(&doc.to_json()).unwrap(), doc);
         let mut json: Value = serde_json::from_str(&doc.to_json()).unwrap();
         assert_eq!(json["features"][0]["type"], "body_transfer");

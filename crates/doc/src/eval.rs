@@ -5435,6 +5435,32 @@ impl ModelState {
         self.bodies.iter().find(|b| b.name == name)
     }
 
+    /// The name of the body that `body`, one of this state, was split off by a cut or a join. A
+    /// later step that changes the piece takes `split_from` off it; the cut still says it.
+    pub(crate) fn split_off_from<'a>(&'a self, body: &'a ModelBody) -> Option<&'a str> {
+        match &body.split_from {
+            Some(from) => Some(from.as_str()),
+            None => self.cut_splits.get(&body.feature)?.split_off().remove(body.name.as_str()),
+        }
+    }
+
+    /// Every body that was split off another ([`Self::split_off_from`]), by its place, with that
+    /// body's name.
+    pub(crate) fn split_pieces(&self) -> Vec<(usize, &str)> {
+        // Each cut's record is read once, however many pieces it made.
+        let mut cuts: std::collections::HashMap<u64, std::collections::HashMap<&str, &str>> = std::collections::HashMap::new();
+        let mut found = Vec::new();
+        for (i, b) in self.bodies.iter().enumerate() {
+            let from = match (&b.split_from, self.cut_splits.get(&b.feature)) {
+                (Some(from), _) => Some(from.as_str()),
+                (None, Some(cut)) => cuts.entry(b.feature).or_insert_with(|| cut.split_off()).get(b.name.as_str()).copied(),
+                (None, None) => None,
+            };
+            found.extend(from.map(|from| (i, from)));
+        }
+        found
+    }
+
     /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
     pub fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
         let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
@@ -10409,21 +10435,24 @@ impl Feature {
             // ([`crate::body_transfer_sheet::remap_sheet_metadata`]) also reads the whole state's
             // count of surface sheets and threads against a budget, and moves the moved bodies'
             // own sheets and threads: a transfer near that budget, or moving a body that has any,
-            // is built again as before.
-            FeatureKind::BodyTransfer { bodies: moved, .. } => {
+            // is built again as before. The pieces it takes along are bodies it moves too.
+            FeatureKind::BodyTransfer { bodies: moved, from, pieces_left, .. } => {
                 if moved.len() > 1000 || st.surface_sheets.len().saturating_add(st.threads.len()) > 100_000 {
                     return None;
                 }
-                let names = crate::plain::<String, _>(moved);
+                let mut names = crate::plain::<String, _>(moved);
+                let later = crate::body_transfer::later_pieces(doc, st, &names, *from, pieces_left.as_deref());
+                names.extend(later.iter().filter_map(|&i| st.bodies.get(i)).map(|b| b.name.clone()));
                 if st.surface_sheets.iter().any(|s| names.contains(&s.body)) || st.threads.iter().any(|t| names.contains(&t.body)) {
                     return None;
                 }
-                let mut read = Vec::with_capacity(moved.len());
+                let mut read = Vec::with_capacity(names.len());
                 for name in moved {
                     let mut at = st.bodies.iter().enumerate().filter(|(_, b)| b.name == name.as_ref()).map(|(i, _)| i);
                     let (Some(i), None) = (at.next(), at.next()) else { return None };
                     read.push(i);
                 }
+                read.extend(later);
                 bodies(read)
             }
             FeatureKind::Scale { bodies: scaled, about: None | Some(crate::ScaleAbout::Centre), .. } => {
@@ -12999,9 +13028,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     // Placement hashing only needs the possible targets. Replay checks the hole's
                     // face history to pick the body that actually carries it.
                     for step in steps.iter().filter(|step| !step.suppressed) {
-                        if let FeatureKind::BodyTransfer { bodies, .. } = &step.kind {
+                        if let FeatureKind::BodyTransfer { bodies, pieces_left, .. } = &step.kind {
                             for body in bodies.iter().filter(|b| targets.first().is_none_or(|target| target == b.as_ref())) {
                                 reads.placed_body(st, body.as_ref());
+                            }
+                            if let Some(now) = st.filter(|_| pieces_left.is_some()) {
+                                let target = |b: &&ModelBody| targets.first().is_none_or(|target| *target == b.name);
+                                for piece in now.bodies.iter().filter(target).filter(|b| crate::body_transfer::took_along(doc, now, step, b)) {
+                                    reads.placed_body(st, &piece.name);
+                                }
                             }
                         }
                     }
@@ -16359,6 +16394,7 @@ impl Model {
         self.results = out;
         self.settle_cavity_notes();
         note_left_behind(doc, &mut self.results);
+        note_pieces_left(doc, &mut self.results);
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
         }
@@ -17410,6 +17446,7 @@ impl Model {
         }
         note_loose_letters(doc, &mut self.results);
         note_left_behind(doc, &mut self.results);
+        note_pieces_left(doc, &mut self.results);
         self.refingerprint(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
@@ -23511,7 +23548,7 @@ fn resolve_saved_picks(
     let single_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
     for (ti, idx) in &groups {
         let Some(mb) = st.bodies.get(*ti) else { continue };
-        let placed = bodies_placed_before(doc, f, mb);
+        let placed = bodies_placed_before(doc, st, f, mb);
         let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?;
         lost.extend(res.lost);
         found.push((*ti, res.points));
@@ -23600,7 +23637,8 @@ pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
 /// A half turn can preserve the saved box while moving the picked edge (#22230).
 /// Follow recorded output names back to their participants, never unrelated timeline bodies.
-pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) -> bool {
+/// `st`, the state `mb` is of, tells whether a transfer took it along as a piece.
+pub(crate) fn bodies_placed_before(doc: &Document, st: &ModelState, f: &Feature, mb: &ModelBody) -> bool {
     let Some(end) = doc.feature_index(f.id) else { return true };
     let mut names = std::collections::BTreeSet::from([mb.definition_name().to_string()]);
     for g in doc.features.iter().take(end).rev().filter(|g| !g.suppressed) {
@@ -23614,7 +23652,7 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
             }
             _ => (None, false),
         };
-        if has_dynamic {
+        if has_dynamic || crate::body_transfer::took_along(doc, st, g, mb) {
             return true;
         }
         if let Some(bodies) = bodies
@@ -27768,7 +27806,7 @@ pub fn turned_profile_frame(doc: &Document, st: &ModelState, f: &Feature) -> Opt
     let made = |m: &&Feature| makers.iter().any(|id| id.0 == m.id);
     let (maker, sketch) = doc.features.iter().rev().filter(made).find_map(|m| Some((m, m.kind.constructor_profile_sketch()?)))?;
     // The body is where its maker put it, or where a transfer took it from there.
-    let (carried, owner) = crate::carried_between(doc, maker.id, f.id, &[body.to_string()]);
+    let (carried, owner) = crate::carried_between(doc, st, maker.id, f.id, &[body.to_string()]);
     let placed = crate::mat_mul(&doc.component_transform(owner.unwrap_or(maker.component)), &carried);
     let into = crate::mat_mul(&crate::mat_inverse(&doc.component_transform(f.component))?, &placed);
     Some(crate::mat_mul(&into, &seen_by(sketch, maker)?))
@@ -38924,8 +38962,12 @@ fn motion_of(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: usi
     // A body transfer of one of those bodies carries the copies itself
     // ([`crate::body_transfer::carried_between`]); one of other bodies leaves their Moves to carry
     // them (#32379 review).
+    let by_name = st.bodies_by_name();
     let transferred = |g: &Feature| match &g.kind {
-        FeatureKind::BodyTransfer { bodies, .. } => bodies.iter().any(|m| names.iter().any(|n| *n == m.as_ref() as &str)),
+        FeatureKind::BodyTransfer { bodies, .. } => {
+            bodies.iter().any(|m| names.iter().any(|n| *n == m.as_ref() as &str))
+                || names.iter().filter_map(|n| by_name.get(n)).any(|b| crate::body_transfer::took_along(doc, st, g, b))
+        }
         _ => false,
     };
     if doc.features.iter().enumerate().any(|(i, g)| after(i) && !g.suppressed && transferred(g)) {
@@ -39085,7 +39127,7 @@ fn replay_planned(
                 let aimed: &[String] = if aimed.iter().any(|b| b == "*") { &[] } else { aimed };
                 // A mirrored hole carried by a body transfer is aimed at the body carrying it.
                 let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
-                crate::body_transfer::carried_between(doc, src.id, f.id, aimed)
+                crate::body_transfer::carried_between(doc, st, src.id, f.id, aimed)
             };
             let (spots, dir, carried_to) = if crate::is_identity(&carry) {
                 (spots, dir, None)
@@ -41138,7 +41180,7 @@ fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, 
             .any(|(i, name)| names.verified(i) && name.starts_with(&original) && !crate::naming::strip_piece(name).contains("@F"))
     };
     let found = st.bodies.iter().filter(|b| b.transferred && !b.envelope && targets.first().is_none_or(|target| target == &b.name)).find(|b| {
-        let (_, landed_in) = crate::body_transfer::carried_between(doc, src.id, f.id, std::slice::from_ref(&b.name));
+        let (_, landed_in) = crate::body_transfer::carried_between(doc, st, src.id, f.id, std::slice::from_ref(&b.name));
         landed_in == Some(doc.model_body_component(b)) && carries_original(b)
     })?;
     // An unnamed hole may have cut more than one body: keep the ordinary target selection when
@@ -44608,6 +44650,22 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
 pub(crate) struct CutSplit(Arc<Vec<(String, Vec<String>)>>);
 
 impl CutSplit {
+    /// The body each piece was split off, by the piece's name. A later cut of `Bar (1)` names its
+    /// piece `Bar (1) (1)`, which [`cut_split_note`] lists under `Bar` as well: the longer name is
+    /// the body that was cut.
+    fn split_off(&self) -> std::collections::HashMap<&str, &str> {
+        let mut from: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (base, pieces) in self.0.iter() {
+            for piece in pieces.iter().filter(|piece| *piece != base) {
+                let of = from.entry(piece).or_insert(base);
+                if base.len() > of.len() {
+                    *of = base;
+                }
+            }
+        }
+        from
+    }
+
     /// Follow a rename of body `old` to `new`, as the bodies of the cut's result do.
     fn rename(&mut self, old: &str, new: &str) {
         let names_it = |(base, pieces): &(String, Vec<String>)| base == old || pieces.iter().any(|piece| piece == old);
@@ -44772,10 +44830,7 @@ fn loose_letters_note(active: &[&Feature], f: &Feature, st: &ModelState) -> Opti
         if loose.is_empty() {
             continue;
         }
-        let mut names = loose.iter().take(MAX_LOOSE_LETTERS_NAMED).map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
-        if let Some(more) = loose.len().checked_sub(MAX_LOOSE_LETTERS_NAMED).filter(|n| *n > 0) {
-            names.push_str(&format!(", \u{2026} (+{more})"));
-        }
+        let names = quoted_bodies(&loose);
         let mut of = format!("\"{}\"", texts.first()?.chars().take(20).collect::<String>().replace(['\n', '\r'], " "));
         if texts.len() > 1 {
             of.push_str(", \u{2026}");
@@ -44783,6 +44838,15 @@ fn loose_letters_note(active: &[&Feature], f: &Feature, st: &ModelState) -> Opti
         return Some(format!("{LOOSE_LETTERS_START}{names}{LOOSE_LETTERS_OF}{of}{LOOSE_LETTERS_END}"));
     }
     None
+}
+
+/// `names` in backticks, the first [`MAX_LOOSE_LETTERS_NAMED`] of them, and how many more there are.
+fn quoted_bodies(names: &[&str]) -> String {
+    let mut quoted = names.iter().take(MAX_LOOSE_LETTERS_NAMED).map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
+    if let Some(more) = names.len().checked_sub(MAX_LOOSE_LETTERS_NAMED).filter(|n| *n > 0) {
+        quoted.push_str(&format!(", \u{2026} (+{more})"));
+    }
+    quoted
 }
 
 /// The loose-letter note of a Combine's warning, read back from its English wording so the
@@ -44818,6 +44882,39 @@ pub(crate) fn note_loose_letters(doc: &Document, results: &mut [FeatureResult]) 
         r.warning = without_loose_letters(r.warning.take());
         if let Some(note) = loose_letters_note(&active, f, &last) {
             append_warning(&mut r.warning, note);
+        }
+    }
+}
+
+/// The first and last words of the note of a transfer that leaves pieces of its bodies behind.
+const PIECES_LEFT_START: &str = "pieces of the moved bodies left where they were: ";
+const PIECES_LEFT_END: &str =
+    " (saved before a transfer took such pieces along: to take them, set `pieces_left` of this step to [] with timeline.edit)";
+
+/// Give each transfer saved without `pieces_left` ([`FeatureKind::BodyTransfer`]) a note naming the
+/// pieces of its bodies that stay in the component it moved those from, in place of any it held
+/// (#46122). Whether they were meant to stay isn't known, so nothing is moved. A later step may
+/// move or use up a piece, so it is worked out over all `results` once they are complete.
+pub(crate) fn note_pieces_left(doc: &Document, results: &mut [FeatureResult]) {
+    for r in results.iter_mut().filter(|r| r.warning.as_deref().is_some_and(|w| w.contains(PIECES_LEFT_START))) {
+        r.warning = without_pieces_left(r.warning.take());
+    }
+    if !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { pieces_left: None, .. })) {
+        return;
+    }
+    // Nothing is known of where the pieces are while the model's last state is only stood in for.
+    let Some(last) = results.iter().rev().find(|r| !r.skipped).filter(|r| !r.unkept && !r.stale).map(|r| r.state.clone()) else { return };
+    let Some(pieces) = crate::body_transfer::Pieces::of(&last) else { return };
+    let made_at: std::collections::HashMap<u64, usize> = doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    for (i, (f, r)) in doc.features.iter().zip(results.iter_mut()).enumerate() {
+        let FeatureKind::BodyTransfer { bodies, from, pieces_left: None, .. } = &f.kind else { continue };
+        if r.skipped || r.error.is_some() {
+            continue;
+        }
+        let stayed = |piece: &ModelBody| doc.model_body_component(piece) == *from && made_at.get(&piece.feature).is_some_and(|at| *at < i);
+        let left: Vec<&str> = pieces.along(bodies, stayed).into_iter().filter_map(|at| last.bodies.get(at)).map(|b| b.name.as_str()).collect();
+        if !left.is_empty() {
+            append_warning(&mut r.warning, format!("{PIECES_LEFT_START}{}{PIECES_LEFT_END}", quoted_bodies(&left)));
         }
     }
 }
@@ -44901,15 +44998,21 @@ fn without_left_behind(warning: Option<String>) -> Option<String> {
     Some(without_notes(warning?, LEFT_BEHIND_START, LEFT_BEHIND_END)).filter(|kept| !kept.is_empty())
 }
 
+fn without_pieces_left(warning: Option<String>) -> Option<String> {
+    Some(without_notes(warning?, PIECES_LEFT_START, PIECES_LEFT_END)).filter(|kept| !kept.is_empty())
+}
+
 fn without_loose_letters(warning: Option<String>) -> Option<String> {
     Some(without_notes(warning?, LOOSE_LETTERS_START, LOOSE_LETTERS_END)).filter(|kept| !kept.is_empty())
 }
 
 /// `warning` without the notes worked out again for every result: the retained-outline notes,
-/// the loose letters of a text and the planes that moved on. They are never kept in a cached
-/// result, since they follow the sketches' names and links, and the timeline, as they are now.
+/// the loose letters of a text, the planes that moved on and the pieces a transfer left. They are
+/// never kept in a cached result, since they follow the sketches' names and links, and the
+/// timeline, as they are now.
 pub(crate) fn without_retained_notes(warning: Option<String>) -> Option<String> {
-    let kept = without_notes(without_loose_letters(without_left_behind(warning))?, RETAINED_NOTE_START, RETAINED_NOTE_END);
+    let kept = without_loose_letters(without_left_behind(without_pieces_left(warning)))?;
+    let kept = without_notes(kept, RETAINED_NOTE_START, RETAINED_NOTE_END);
     (!kept.is_empty()).then_some(kept)
 }
 
@@ -45106,8 +45209,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
+        FeatureKind::BodyTransfer { bodies, from, to, transform, pieces_left } => {
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, pieces_left.as_deref(), warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
@@ -46944,7 +47047,7 @@ fn eval_feature_kind(
             let mut unnamed_lost = lost_at_body;
             for (ti, idx) in &groups {
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
-                let placed = bodies_placed_before(doc, f, mb);
+                let placed = bodies_placed_before(doc, st, f, mb);
                 let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), false)?;
                 suppressed_count += res.suppressed_count;
                 unnamed_lost += res.unnamed_lost;
@@ -50748,7 +50851,13 @@ mod world_placement_cache_tests {
                 expected = crate::rigid(Vec3::new(3.0, -2.0, 1.0), Vec3::ZERO, Vec3::Z, 0.3);
                 transfer = expected;
                 doc.add_feature(
-                    FeatureKind::BodyTransfer { bodies: vec!["Support".into()], from: component, to: component, transform: expected },
+                    FeatureKind::BodyTransfer {
+                        bodies: vec!["Support".into()],
+                        from: component,
+                        to: component,
+                        transform: expected,
+                        pieces_left: None,
+                    },
                     None,
                 )
                 .unwrap();

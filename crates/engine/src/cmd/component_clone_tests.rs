@@ -753,7 +753,13 @@ fn suppressed_external_entry_does_not_supply_clone_baseline() {
     let skipped = s
         .doc_mut()
         .add_feature(
-            solidcraft_doc::FeatureKind::BodyTransfer { bodies: vec!["Foreign".into()], from: 0, to: part, transform: solidcraft_doc::IDENTITY },
+            solidcraft_doc::FeatureKind::BodyTransfer {
+                bodies: vec!["Foreign".into()],
+                from: 0,
+                to: part,
+                transform: solidcraft_doc::IDENTITY,
+                pieces_left: None,
+            },
             None,
         )
         .unwrap();
@@ -4134,4 +4140,42 @@ fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
             near(body["center_of_mass"][1].as_f64().unwrap(), beside + moved);
         }
     }
+}
+
+/// A bar cut in two after it was moved into the component (#46122): its transfer names one piece and
+/// takes the other along. Paste New, and a paste into another design, copy both where they are.
+#[test]
+fn a_copied_component_has_the_piece_its_transfer_took_along() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"depth","expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":20,"height":10,"body_name":"Bar"}));
+    let slot = json!({"corner":[30,-5,"10 - depth"],"length":10,"width":30,"height":"depth","operation":"cut","targets":["Bar"]});
+    run(&mut s, "solid.box", slot);
+    let part = component(&mut s, "Part");
+    let occurrence = s.doc.occurrence_of(part).unwrap().id;
+    // The component stands 25 mm up, so its bodies are at other coordinates than in the design.
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,25],"capture":true}));
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Bar"]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "parameters.change", json!({"name":"depth","expression":"10 mm"}));
+    let spans = |s: &Session, component: u64| -> Vec<[i64; 3]> {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let state = s.world_state().unwrap();
+        let boxes = state.bodies.iter().filter(|b| b.component == component).map(|b| b.body.exact_bounds().unwrap());
+        let mut spans: Vec<_> = boxes.map(|b| [b.min.x, b.max.x, b.min.z].map(|v| (v * 1e3).round() as i64)).collect();
+        spans.sort_unstable();
+        spans
+    };
+    assert_eq!(spans(&s, part), [[0, 30_000, 0], [40_000, 60_000, 0]]);
+
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(spans(&s, copied), [[20_000, 50_000, 0], [60_000, 80_000, 0]], "20 mm beside");
+    assert_eq!(spans(&s, part), [[0, 30_000, 0], [40_000, 60_000, 0]]);
+
+    let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
+    let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[20,0,0]}));
+    let placed = pasted["paths"][0][0].as_u64().unwrap();
+    let there = target.doc.occurrences.iter().find(|o| o.id == placed).unwrap().component;
+    assert_eq!(spans(&target, there), [[20_000, 50_000, 0], [60_000, 80_000, 0]], "{pasted}");
 }

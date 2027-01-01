@@ -3123,6 +3123,7 @@ impl Model {
         // Last, with the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
         crate::eval::note_left_behind(doc, &mut model.results);
+        crate::eval::note_pieces_left(doc, &mut model.results);
         Ok(model)
     }
 }

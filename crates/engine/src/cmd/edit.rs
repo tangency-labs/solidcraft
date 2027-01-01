@@ -3416,7 +3416,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         false,
         s.doc.feature_index(id),
     )?;
-    if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &nf.kind {
+    if let FeatureKind::BodyTransfer { bodies, from, to, transform, .. } = &nf.kind {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
         nf.component = *to;
     }

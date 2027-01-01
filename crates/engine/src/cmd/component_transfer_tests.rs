@@ -365,7 +365,10 @@ fn ownership_only_boundary_invalidates_old_boolean_cache() {
     let c = s.doc_mut().add_component(Some("Destination"), 0).unwrap();
     let id = s
         .doc_mut()
-        .add_feature(FeatureKind::BodyTransfer { bodies: vec!["Block".into()], from: 0, to: c, transform: solidcraft_doc::IDENTITY }, None)
+        .add_feature(
+            FeatureKind::BodyTransfer { bodies: vec!["Block".into()], from: 0, to: c, transform: solidcraft_doc::IDENTITY, pieces_left: None },
+            None,
+        )
         .unwrap();
     let index = s.doc.feature_index(id).unwrap();
     let transfer = s.doc_mut().features.remove(index);
@@ -386,7 +389,10 @@ fn failed_transfer_cannot_change_evaluated_world_owner() {
     let c = s.doc_mut().add_component(Some("Destination"), 0).unwrap();
     let id = s
         .doc_mut()
-        .add_feature(FeatureKind::BodyTransfer { bodies: vec!["Block".into()], from: c, to: c, transform: solidcraft_doc::IDENTITY }, None)
+        .add_feature(
+            FeatureKind::BodyTransfer { bodies: vec!["Block".into()], from: c, to: c, transform: solidcraft_doc::IDENTITY, pieces_left: None },
+            None,
+        )
         .unwrap();
     s.refresh();
     assert!(s.model.result(id).unwrap().error.is_some());
@@ -2691,4 +2697,156 @@ fn kept_measurements_go_with_a_bodys_history_into_another_frame() {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.measurements, was);
     }
+}
+
+/// A bar of 60 x 20 x 10 mm with a slot 10 mm wide at x = 30 to 40, `depth` deep, put into a
+/// component by Create Components from Bodies, or by the Combine with New Component that cuts the
+/// slot, and moved up by 100 mm (#46122). Returned with the component.
+fn raised_bar(combined: bool, depth: &str) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": depth}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
+    let slot = json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "name": "Slot"});
+    let mut slot = slot.as_object().unwrap().clone();
+    let component = if combined {
+        slot.extend([("operation".into(), "new".into()), ("body_name".into(), "Tool".into())]);
+        run(&mut s, "solid.box", slot.into());
+        let combine = json!({"target": "Bar", "tools": ["Tool"], "operation": "cut", "new_component": true, "component_name": "Part"});
+        run(&mut s, "solid.combine", combine)["component"].as_u64().unwrap()
+    } else {
+        slot.extend([("operation".into(), "cut".into()), ("targets".into(), json!(["Bar"]))]);
+        run(&mut s, "solid.box", slot.into());
+        run(&mut s, "component.from_bodies", json!({"bodies": ["Bar"]}))["components"][0]["component"].as_u64().unwrap()
+    };
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 100]}));
+    (s, component)
+}
+
+/// Each body where the design shows it: its name, component, height above the ground and volume.
+fn shown(s: &Session) -> Vec<(String, u64, i64, i64)> {
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+    }
+    let round = |v: f64| {
+        assert!((v - v.round()).abs() < 1e-4, "{v}");
+        v.round() as i64
+    };
+    let state = s.world_state().unwrap();
+    let mut shown: Vec<_> = state
+        .bodies
+        .iter()
+        .map(|b| {
+            let measured = solidcraft_kernel::measure(&b.body).unwrap();
+            (b.name.clone(), b.component, round(b.body.exact_bounds().unwrap().min.z), round(measured.volume))
+        })
+        .collect();
+    shown.sort();
+    shown
+}
+
+fn is_shown(s: &Session, expected: &[(&str, u64, i64, i64)], what: &str) {
+    let expected: Vec<_> = expected.iter().map(|(name, component, z, volume)| (name.to_string(), *component, *z, *volume)).collect();
+    assert_eq!(shown(s), expected, "{what}");
+}
+
+fn reopened(s: &Session) -> Session {
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    reopened
+}
+
+fn transfer_id(s: &Session) -> u64 {
+    s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).unwrap().id
+}
+
+fn pieces_left(s: &Session) -> Option<Vec<String>> {
+    let FeatureKind::BodyTransfer { pieces_left, .. } = &s.doc.feature(transfer_id(s)).unwrap().kind else { panic!("a transfer") };
+    pieces_left.clone()
+}
+
+/// The two scripts of #46122: made deeper, the slot cuts the bar into 30 x 20 x 10 = 6000 and
+/// 20 x 20 x 10 = 4000 mm³, and both are in the component, 100 mm up. Made shallow again it is the
+/// one body of 11000 mm³.
+#[test]
+fn a_piece_split_off_later_goes_into_the_component_too() {
+    for combined in [false, true] {
+        let (mut s, part) = raised_bar(combined, "5 mm");
+        let whole = [("Bar", part, 100, 11_000)];
+        let both = [("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)];
+        is_shown(&s, &whole, "as made");
+        assert_eq!(pieces_left(&s), Some(Vec::new()));
+        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+        is_shown(&s, &both, "made deeper");
+        let properties = run(&mut s, "component.properties", json!({"component": part}));
+        let volume = properties["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 10_000.0).abs() < 1e-6, "the component has both pieces: {properties}");
+        is_shown(&reopened(&s), &both, "saved and opened");
+        assert_eq!(s.model.result(transfer_id(&s)).unwrap().warning, None);
+        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "5 mm"}));
+        is_shown(&s, &whole, "made shallow again");
+        run(&mut s, "edit.undo", json!({}));
+        is_shown(&s, &both, "undone");
+    }
+}
+
+/// With two pieces there, a component made of one of them has only that one, whatever the slot does
+/// afterwards. The step records the piece it was not given.
+#[test]
+fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
+    for command in ["component.from_bodies", "component.move_bodies"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "depth", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
+        let slot = json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "operation": "cut", "targets": ["Bar"]});
+        run(&mut s, "solid.box", slot);
+        let part = if command == "component.from_bodies" {
+            run(&mut s, command, json!({"bodies": ["Bar"]}))["components"][0]["component"].as_u64().unwrap()
+        } else {
+            let part = run(&mut s, "component.create", json!({"name": "Holder"}))["component"].as_u64().unwrap();
+            run(&mut s, command, json!({"bodies": ["Bar"], "component": part}));
+            part
+        };
+        let apart = [("Bar", part, 0, 6_000), ("Bar (1)", 0, 0, 4_000)];
+        is_shown(&s, &apart, command);
+        assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]), "{command}");
+        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "5 mm"}));
+        is_shown(&s, &[("Bar", part, 0, 11_000)], command);
+        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+        is_shown(&s, &apart, command);
+        is_shown(&reopened(&s), &apart, command);
+        assert_eq!(s.model.result(transfer_id(&s)).unwrap().warning, None, "{command}: it was meant");
+
+        // Renamed, the piece is still the one that was left.
+        run(&mut s, "body.rename", json!({"body": "Bar (1)", "name": "Stub"}));
+        assert_eq!(pieces_left(&s), Some(vec!["Stub".to_string()]), "{command}");
+        is_shown(&s, &[("Bar", part, 0, 6_000), ("Stub", 0, 0, 4_000)], command);
+    }
+}
+
+/// A design saved without the list of pieces opens as it was, with the piece where it was left. Its
+/// step names the piece, and the edit it gives takes the piece along.
+#[test]
+fn a_saved_transfer_says_which_piece_it_leaves() {
+    let (mut s, part) = raised_bar(false, "5 mm");
+    let step = transfer_id(&s);
+    if let FeatureKind::BodyTransfer { pieces_left, .. } = &mut s.doc_mut().feature_mut(step).unwrap().kind {
+        *pieces_left = None;
+    }
+    assert!(!s.doc.to_json().contains("pieces_left"));
+    let mut s = reopened(&s);
+    assert_eq!(s.model.result(step).unwrap().warning, None, "there is no piece yet");
+    run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+    let apart = [("Bar", part, 100, 6_000), ("Bar (1)", 0, 0, 4_000)];
+    is_shown(&s, &apart, "made deeper");
+    for s in [&s, &reopened(&s)] {
+        is_shown(s, &apart, "nothing is moved");
+        let said = s.model.result(step).unwrap().warning.clone().unwrap();
+        assert!(said.starts_with("pieces of the moved bodies left where they were: `Bar (1)` ("), "{said}");
+        assert!(said.contains("set `pieces_left` of this step to [] with timeline.edit"), "{said}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": step, "set": {"pieces_left": []}}));
+    is_shown(&s, &[("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)], "with the edit the step names");
+    assert_eq!(s.model.result(step).unwrap().warning, None);
 }

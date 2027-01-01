@@ -1,6 +1,6 @@
 //! Recorded ownership changes are evaluated at their timeline position.
 use crate::{DocError, Document, Mat, ModelBody, ModelState, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A profile and references from its component are read through the recorded transfer frame
 /// when that component receives the profile's body. Reading live placements would move the
@@ -25,7 +25,7 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
         feature.body_names.iter().map(|name| (name.as_str(), (feature.component, crate::IDENTITY))).collect();
     let start = doc.feature_index(feature.id)?.saturating_add(1);
     for step in doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).skip(start).filter(|step| !step.suppressed) {
-        let crate::FeatureKind::BodyTransfer { bodies, from, to, transform } = &step.kind else { continue };
+        let crate::FeatureKind::BodyTransfer { bodies, from, to, transform, .. } = &step.kind else { continue };
         for name in bodies {
             if let Some((component, frame)) = frames.get_mut(name.as_ref()) {
                 if *component != *from || !valid_transfer_matrix(transform) {
@@ -47,19 +47,111 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
 /// product of the transforms of the body transfers in between that move one of `bodies` (every
 /// transfer when `bodies` is empty), and the component the last of them moved into. A pattern
 /// placed after a transfer finds the hole it copies in the carried frame, not at its authored
-/// spot.
-pub fn carried_between(doc: &Document, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
+/// spot. `st`, a state after the transfers, tells which of `bodies` are pieces that a transfer
+/// took along ([`took_along`]).
+pub fn carried_between(doc: &Document, st: &ModelState, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
     let (Some(from), Some(to)) = (doc.feature_index(source), doc.feature_index(until)) else { return (crate::IDENTITY, None) };
     let mut carried = crate::IDENTITY;
     let mut component = None;
+    let pieces: Vec<&ModelBody> = bodies.iter().filter_map(|name| st.body(name)).filter(|b| st.split_off_from(b).is_some()).collect();
     for step in doc.features.iter().take(to).skip(from.saturating_add(1)).filter(|step| !step.suppressed) {
         let crate::FeatureKind::BodyTransfer { bodies: moved, to, transform, .. } = &step.kind else { continue };
-        if valid_transfer_matrix(transform) && (bodies.is_empty() || moved.iter().any(|m| bodies.iter().any(|b| b == m.as_ref()))) {
+        let named = || moved.iter().any(|m| bodies.iter().any(|b| b == m.as_ref()));
+        let piece = || pieces.iter().any(|b| took_along(doc, st, step, b));
+        if valid_transfer_matrix(transform) && (bodies.is_empty() || named() || piece()) {
             carried = crate::mat_mul(transform, &carried);
             component = Some(*to);
         }
     }
     (carried, component)
+}
+
+/// The bodies of a state that a cut or a join split off others, under the name of the body each was
+/// split off.
+pub(crate) struct Pieces<'a> {
+    st: &'a ModelState,
+    split_off: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Pieces<'a> {
+    /// `None` in the many designs where no body is a piece of another.
+    pub(crate) fn of(st: &'a ModelState) -> Option<Self> {
+        let mut split_off: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, from) in st.split_pieces() {
+            split_off.entry(from).or_default().push(i);
+        }
+        (!split_off.is_empty()).then_some(Self { st, split_off })
+    }
+
+    /// The pieces split off `bodies`, and off those pieces in turn, by their place in the state.
+    /// One that does not `go` keeps its own pieces with it. A piece that is itself one of `bodies`
+    /// is not listed.
+    pub(crate) fn along(&self, bodies: &[impl AsRef<str>], go: impl Fn(&ModelBody) -> bool) -> Vec<usize> {
+        let mut from: Vec<&str> = bodies.iter().map(AsRef::as_ref).collect();
+        let mut seen: HashSet<&str> = from.iter().copied().collect();
+        let mut found = Vec::new();
+        while let Some(name) = from.pop() {
+            for &i in self.split_off.get(name).into_iter().flatten() {
+                let Some(piece) = self.st.bodies.get(i) else { continue };
+                if !seen.contains(piece.name.as_str()) && go(piece) {
+                    seen.insert(&piece.name);
+                    from.push(&piece.name);
+                    found.push(i);
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+}
+
+/// The pieces split off body `name` in `st`, and off those pieces, which a transfer made there
+/// keeps as the ones it leaves ([`crate::FeatureKind::BodyTransfer`]).
+pub fn pieces_split_off(st: &ModelState, name: &str) -> Vec<String> {
+    let Some(pieces) = Pieces::of(st) else { return Vec::new() };
+    pieces.along(&[name], |_| true).into_iter().filter_map(|i| st.bodies.get(i)).map(|b| b.name.clone()).collect()
+}
+
+/// The pieces that a transfer of `bodies` from component `from` takes along in `st`, the state
+/// before it, by their place there: those split off them that were not there when it was made. They
+/// were part of the body it moved, so leaving them would take the part apart when a value changes
+/// (#46122). None for a transfer saved without `pieces_left`.
+pub(crate) fn later_pieces(doc: &Document, st: &ModelState, bodies: &[impl AsRef<str>], from: u64, pieces_left: Option<&[String]>) -> Vec<usize> {
+    let Some(left) = pieces_left else { return Vec::new() };
+    let Some(pieces) = Pieces::of(st) else { return Vec::new() };
+    let left: HashSet<&str> = left.iter().map(String::as_str).collect();
+    pieces.along(bodies, |piece| !left.contains(piece.name.as_str()) && doc.model_body_component(piece) == from)
+}
+
+/// Whether transfer `step` moved `body` of `st`, a state after it, without naming it: a piece that
+/// it took along ([`later_pieces`]). (A piece that a later Join separates has the feature of the
+/// body it was part of, and was moved as part of it.)
+pub fn took_along(doc: &Document, st: &ModelState, step: &crate::Feature, body: &ModelBody) -> bool {
+    let crate::FeatureKind::BodyTransfer { bodies, from: source, pieces_left: Some(left), .. } = &step.kind else { return false };
+    let named = |name: &str| bodies.iter().any(|b| b.0 == name);
+    if named(&body.name) {
+        return false;
+    }
+    let mut at = Some(body);
+    // No body is split off itself, so there are no more steps up than there are bodies.
+    for _ in &st.bodies {
+        let Some(piece) = at.filter(|piece| !left.contains(&piece.name)) else { return false };
+        let Some(from) = st.split_off_from(piece) else { return false };
+        if named(from) {
+            // A cut after the transfer splits the body where it is by then, and a transfer before it
+            // that names the piece may have put it in another component.
+            let between = doc.feature_index(body.feature).zip(doc.feature_index(step.id)).and_then(|(made, moved)| doc.features.get(made..moved));
+            return between.is_some_and(|steps| {
+                let put = steps.iter().rev().filter(|g| !g.suppressed).find_map(|g| match &g.kind {
+                    crate::FeatureKind::BodyTransfer { bodies, to, .. } if bodies.iter().any(|b| b.0 == body.name) => Some(to),
+                    _ => None,
+                });
+                put.is_none_or(|to| to == source)
+            });
+        }
+        at = st.body(from);
+    }
+    false
 }
 
 pub fn valid_transfer_matrix(m: &Mat) -> bool {
@@ -99,7 +191,8 @@ pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = 
 /// Moves the bodies in `st`, which the evaluator discards when this fails (so it is changed in
 /// place rather than copied: a copy of every body for each moved one was most of the cost). A body
 /// whose maker before `feature` is suppressed is left out with a warning, as Combine leaves out
-/// such a tool (#13474).
+/// such a tool (#13474). The pieces split off the bodies since the transfer was made go with them
+/// ([`later_pieces`]).
 pub(crate) fn evaluate(
     doc: &Document,
     st: &mut ModelState,
@@ -108,21 +201,12 @@ pub(crate) fn evaluate(
     from: u64,
     to: u64,
     transform: Mat,
+    pieces_left: Option<&[String]>,
     warning: &mut Option<String>,
 ) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
-    let mut moved = Vec::with_capacity(bodies.len());
-    for name in bodies {
-        let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
-            if crate::eval::body_made_by_suppressed_feature(doc, feature, name) {
-                crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
-                continue;
-            }
-            return Err(DocError::Unknown(format!("transferred body `{name}`")));
-        };
-        if doc.model_body_component(old) != from {
-            return Err(DocError::Invalid(format!("body `{name}` no longer belongs to transfer source component {from}")));
-        }
+    let later = later_pieces(doc, st, bodies, from, pieces_left);
+    let carried = |old: &ModelBody| -> Result<ModelBody> {
         let shape = if crate::is_identity(&transform) { old.body.clone() } else { solidcraft_kernel::transform_matrix(&old.body, transform)? };
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
@@ -135,6 +219,29 @@ pub(crate) fn evaluate(
         body.repair_issue = old.repair_issue.clone();
         body.names = crate::naming::NameCell::same(old).moved_by(&transform);
         body.drawn_as_moved(old, &transform);
+        Ok(body)
+    };
+    let mut names = bodies.to_vec();
+    let mut moved = Vec::with_capacity(bodies.len() + later.len());
+    for name in bodies {
+        let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
+            if crate::eval::body_made_by_suppressed_feature(doc, feature, name) {
+                crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
+                continue;
+            }
+            return Err(DocError::Unknown(format!("transferred body `{name}`")));
+        };
+        if doc.model_body_component(old) != from {
+            return Err(DocError::Invalid(format!("body `{name}` no longer belongs to transfer source component {from}")));
+        }
+        moved.push((slot, carried(old)?));
+    }
+    for slot in later {
+        let Some(old) = st.bodies.get(slot) else { continue };
+        let mut body = carried(old)?;
+        // The piece still takes its material and look from the body it was split off.
+        body.split_from.clone_from(&old.split_from);
+        names.push(body.name.clone());
         moved.push((slot, body));
     }
     for (slot, body) in moved {
@@ -142,8 +249,13 @@ pub(crate) fn evaluate(
             *b = body;
         }
     }
-    crate::body_transfer_sheet::remap_sheet_metadata(st, bodies, &transform)
+    // (it takes 1000 names at a time, the most a transfer has)
+    names.chunks(1000).try_for_each(|names| crate::body_transfer_sheet::remap_sheet_metadata(st, names, &transform))
 }
+
+#[cfg(test)]
+#[path = "body_transfer_pieces_tests.rs"]
+mod pieces_tests;
 
 #[cfg(test)]
 mod tests {
@@ -173,7 +285,13 @@ mod tests {
             doc.feature_mut(coil).unwrap().body_names = vec!["Coil".into()];
             let transfer = doc
                 .add_feature(
-                    FeatureKind::BodyTransfer { bodies: vec![BodyName("Coil".into())], from: 0, to: destination, transform: placement(0., -7.) },
+                    FeatureKind::BodyTransfer {
+                        bodies: vec![BodyName("Coil".into())],
+                        from: 0,
+                        to: destination,
+                        transform: placement(0., -7.),
+                        pieces_left: None,
+                    },
                     None,
                 )
                 .unwrap();
@@ -230,7 +348,13 @@ mod tests {
             .unwrap();
             let coil = doc.add_feature(coil, Some("Coil")).unwrap();
             doc.feature_mut(coil).unwrap().body_names = vec!["Coil".into()];
-            let transfer = |from, to| FeatureKind::BodyTransfer { bodies: vec![BodyName("Coil".into())], from, to, transform: crate::IDENTITY };
+            let transfer = |from, to| FeatureKind::BodyTransfer {
+                bodies: vec![BodyName("Coil".into())],
+                from,
+                to,
+                transform: crate::IDENTITY,
+                pieces_left: None,
+            };
             doc.add_feature(transfer(0, profile_owner), None).unwrap();
             if independent_axis {
                 doc.add_feature(transfer(profile_owner, axis_owner), None).unwrap();
@@ -287,7 +411,13 @@ mod tests {
             let coil = doc.add_feature(coil, Some("Coil")).unwrap();
             doc.feature_mut(coil).unwrap().body_names = vec!["Coil".into()];
             doc.add_feature(
-                FeatureKind::BodyTransfer { bodies: vec![BodyName("Coil".into())], from: 0, to: destination, transform: placement(-7.) },
+                FeatureKind::BodyTransfer {
+                    bodies: vec![BodyName("Coil".into())],
+                    from: 0,
+                    to: destination,
+                    transform: placement(-7.),
+                    pieces_left: None,
+                },
                 None,
             )
             .unwrap();
@@ -331,7 +461,13 @@ mod tests {
         ] {
             assert!(
                 doc.add_feature(
-                    crate::FeatureKind::BodyTransfer { bodies: bodies.into_iter().map(crate::BodyName).collect(), from, to: 0, transform },
+                    crate::FeatureKind::BodyTransfer {
+                        bodies: bodies.into_iter().map(crate::BodyName).collect(),
+                        from,
+                        to: 0,
+                        transform,
+                        pieces_left: None
+                    },
                     None
                 )
                 .is_err()

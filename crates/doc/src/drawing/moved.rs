@@ -33,7 +33,7 @@ struct Moved<'a> {
 fn moved_bodies(doc: &Document) -> HashMap<&str, (u64, u64, Mat)> {
     let mut found: HashMap<&str, (u64, u64, Mat)> = HashMap::new();
     for f in &doc.features {
-        if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &f.kind {
+        if let FeatureKind::BodyTransfer { bodies, from, to, transform, .. } = &f.kind {
             for body in bodies {
                 let moved = found.entry(body.0.as_str()).or_insert((*from, *from, IDENTITY));
                 (moved.1, moved.2) = (*to, mat_mul(transform, &moved.2));

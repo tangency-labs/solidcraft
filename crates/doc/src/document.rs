@@ -1841,6 +1841,13 @@ pub enum FeatureKind {
         from: u64,
         to: u64,
         transform: crate::Mat,
+        /// The pieces split off `bodies` that were there when the transfer was made and stay where
+        /// they are. A piece split off them since (a slot made deeper cuts a bar in two) was part
+        /// of what was moved, and goes along (#46122). Plain names: the transfer does not work on
+        /// these bodies. `None` in a design saved before this was kept: pieces stay behind, as they
+        /// did, and the step says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pieces_left: Option<Vec<String>>,
     },
     Sketch {
         plane: PlaneRef,
@@ -11768,6 +11775,13 @@ impl Document {
             .unwrap_or_else(|| self.legacy_body_component(body, feature))
     }
 
+    /// [`Document::body_component`] with the design's model `st` at hand. A body it has where a
+    /// transfer put it says its component itself, also a piece of a moved body, which no transfer
+    /// names ([`crate::FeatureKind::BodyTransfer`]).
+    pub fn body_component_in(&self, st: &crate::ModelState, body: &str, feature: u64) -> u64 {
+        st.body(body).filter(|b| b.transferred).map_or_else(|| self.body_component(body, feature), |b| b.component)
+    }
+
     pub fn legacy_body_component(&self, body: &str, feature: u64) -> u64 {
         self.legacy_body_component_with(body, feature, |f| self.feature(f).map(|f| f.component))
     }
@@ -12291,7 +12305,7 @@ impl Document {
         }
         self.check_form_pattern_order(&kind)?;
         crate::normalise_box_turn(&mut kind)?;
-        let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
+        let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform, .. } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
         } else {
@@ -12405,7 +12419,7 @@ impl Document {
         if f.component != 0 && !self.components.iter().any(|c| c.id == f.component) {
             return Err(DocError::Invalid(format!("feature `{}` belongs to an unknown component", f.name)));
         }
-        if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &f.kind {
+        if let FeatureKind::BodyTransfer { bodies, from, to, transform, .. } = &f.kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             if f.component != *to {
                 return Err(DocError::Invalid("a body transfer belongs to its destination component".into()));

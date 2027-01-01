@@ -20,6 +20,8 @@ pub mod newer_file;
 pub mod pbr_appearance;
 pub mod placement_order;
 pub use body_transfer::carried_between;
+pub use body_transfer::pieces_split_off;
+pub use body_transfer::took_along;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;

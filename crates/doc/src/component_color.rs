@@ -291,7 +291,8 @@ mod tests {
         };
         let ball = doc.add_feature_in(sphere, None, source).unwrap();
         doc.feature_mut(ball).unwrap().body_names = vec!["Ball".into()];
-        let transfer = crate::FeatureKind::BodyTransfer { bodies: vec!["Ball".into()], from: source, to: 0, transform: crate::IDENTITY };
+        let transfer =
+            crate::FeatureKind::BodyTransfer { bodies: vec!["Ball".into()], from: source, to: 0, transform: crate::IDENTITY, pieces_left: None };
         let moved = doc.add_feature(transfer, None).unwrap();
         let before = doc.to_json();
         assert!(doc.remove_component_tree(source).is_err());

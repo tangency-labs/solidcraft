@@ -786,6 +786,14 @@ impl CopiedModel {
                     for name in bodies {
                         external_body_names.insert(name.as_ref().to_string());
                     }
+                    if let Some(r) = session.model.result(f.id) {
+                        external_body_names.extend(cmd::component_clone::pieces_moved(
+                            &f.kind,
+                            &session.model.state_before(f.id),
+                            &r.state,
+                            &body_comp,
+                        ));
+                    }
                 }
             }
         }
