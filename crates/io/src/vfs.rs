@@ -16,6 +16,22 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// Kind of entry returned by [`list_dir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirEntryKind {
+    Folder,
+    File,
+}
+
+/// Metadata for a regular file or folder directly inside a directory listed by [`list_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: DirEntryKind,
+    pub size: Option<u64>,
+    pub modified_secs: Option<u64>,
+}
+
 /// Preserve the measured length for callers that know which limit applies.
 #[derive(Debug, thiserror::Error)]
 #[error("file too large")]
@@ -37,20 +53,20 @@ mod imp {
         check(path)?;
         touched();
         // Cheap and non-blocking: refuse before opening, in case the open itself would block.
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::metadata(path).inspect_err(unread)?;
         if !meta.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         if meta.len() > max as u64 {
             return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(meta.len())));
         }
-        let mut f = std::fs::File::open(path)?;
+        let mut f = std::fs::File::open(path).inspect_err(unread)?;
         // The path may have been swapped between the two calls; the handle decides.
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out).inspect_err(unread)?;
         if out.len() > max {
             // The file grew or was replaced. The buffer only holds max + 1 bytes.
             let size = f.metadata()?.len().max(out.len() as u64);
@@ -90,8 +106,8 @@ mod imp {
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
         check(path)?;
         touched();
-        let mut file = std::fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
+        let mut file = NotedFile(std::fs::File::open(path).inspect_err(unread)?);
+        if !file.0.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         Ok(f(&mut file))
@@ -211,6 +227,46 @@ mod imp {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+    /// Direct regular-file and folder children of `dir`, sorted folders-first then case-insensitively
+    /// by name. Symbolic links and hidden entries disallowed by the active [`PathScope`] are skipped.
+    /// Stops after scanning `max_scan` matching-kind entries (`truncated = true`).
+    pub fn list_dir(dir: &str, max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        check(dir)?;
+        touched();
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a folder"));
+        }
+        let canonical = std::fs::canonicalize(dir)?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for (examined, entry) in std::fs::read_dir(dir)?.enumerate() {
+            let entry = entry?;
+            if examined >= max_scan {
+                truncated = true;
+                break;
+            }
+            let ft = entry.file_type()?;
+            let kind = if ft.is_dir() {
+                DirEntryKind::Folder
+            } else if ft.is_file() {
+                DirEntryKind::File
+            } else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            if SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.hides_name(&canonical, &file_name))) {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let size = (kind == DirEntryKind::File).then(|| meta.as_ref().map(|m| m.len())).flatten();
+            let modified_secs = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            out.push(DirEntry { name: file_name.to_string_lossy().into_owned(), kind, size, modified_secs });
+        }
+        out.sort_by(|a, b| {
+            a.kind.cmp(&b.kind).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok((out, truncated))
     }
 }
 
@@ -390,6 +446,9 @@ mod imp {
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
+    pub fn list_dir(_dir: &str, _max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        Err(Error::new(ErrorKind::Unsupported, "Listing local folders requires the desktop app"))
+    }
 }
 
 pub use imp::*;
@@ -416,6 +475,10 @@ pub struct Stamped {
 pub struct PathScope {
     roots: Vec<std::path::PathBuf>,
     design_roots: Vec<std::path::PathBuf>,
+    /// Folders on a network share that two scopes met in as a design folder does, though the user named
+    /// a folder on that share in both ([`PathScope::intersect`]). They open the share (#28204), which
+    /// a folder that joined with a design never does.
+    share_roots: Vec<std::path::PathBuf>,
     /// Folders named on purpose that could not be resolved (#16662), kept to explain a refusal.
     rejected: Vec<RejectedRoot>,
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
@@ -429,8 +492,33 @@ pub struct PathScope {
     /// folder of the scope that is not one of these.
     read_only: Vec<std::path::PathBuf>,
     /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
-    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
+    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names those (#34299).
     assistant: bool,
+    /// Whether the scope holds a plugin's approved folders in a run no agent asked for
+    /// ([`PathScope::for_plugin`]): a refusal then speaks of the plugin (#43666).
+    plugin: bool,
+}
+
+/// Whether `error` refuses a path for lying outside a scope's folders, an agent's or a plugin's.
+pub fn outside_scope(error: &Error) -> bool {
+    let text = error.to_string();
+    error.kind() == ErrorKind::PermissionDenied
+        && ["agent", "plugin"].iter().any(|who| text.contains(&format!("outside the folders this {who} may use")))
+}
+
+/// Whether `error` is an [`outside_scope`] refusal to a plugin a person runs, so that advice about
+/// an agent's folders does not fit.
+pub fn outside_plugin_scope(error: &Error) -> bool {
+    outside_scope(error) && error.to_string().contains("outside the folders this plugin may use")
+}
+
+/// A resolved folder as a person writes it: without the `\\?\` Windows puts before a drive.
+fn plain(folder: &std::path::Path) -> String {
+    let text = folder.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && !rest.starts_with(r"UNC\") => rest.to_string(),
+        _ => text,
+    }
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -457,7 +545,75 @@ thread_local! {
 
 /// `dir` resolved, if it exists.
 fn canonical(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    std::fs::canonicalize(dir).ok()
+    one_spelling(dir).ok()
+}
+
+/// `std::fs::canonicalize`, with one spelling for a network share: Windows keeps the server and
+/// the share as they were typed, whatever their case, and compares them exactly.
+fn one_spelling(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    std::fs::canonicalize(path).map(system_spelling)
+}
+
+/// [`one_share_spelling`] on Windows. Elsewhere `/\nas/cad` is a folder like any other, and its
+/// name is left alone.
+fn system_spelling(p: std::path::PathBuf) -> std::path::PathBuf {
+    if cfg!(windows) { one_share_spelling(p) } else { p }
+}
+
+/// Whether the folder `given`, resolved before (Windows then writes it with `\\?\`), has become
+/// another one, `now`, with a network share on either side. On local drives a folder that was moved
+/// is followed, as ever, and so is a mapped drive given by its letter.
+fn leads_elsewhere(given: &std::path::Path, now: &std::path::Path) -> bool {
+    let on_share = |p: &std::path::Path| p.to_str().and_then(share_of).is_some();
+    given.to_str().is_some_and(|g| g.starts_with(r"\\?\")) && (on_share(given) || on_share(now)) && one_share_spelling(given.to_path_buf()) != now
+}
+
+/// Whether `given`, a folder as it was typed or picked, leads by a link to `now` on a network share it
+/// does not say, `root` being where the drive `given` starts at resolves to. A mapped drive is on its
+/// share itself, so a folder on it leads there as it should; a link on another drive says nothing of a
+/// share. A folder named by its share stays on that one: a link on the share is its server's to make,
+/// and leads to another share, or to a local drive, against what the person wrote.
+fn links_to_a_share(given: &std::path::Path, root: Option<&std::path::Path>, now: &std::path::Path) -> bool {
+    let share = |p: &std::path::Path| p.to_str().and_then(share_of).map(|(server, share, _)| (folded(&server), folded(&share)));
+    let there = share(now);
+    match share(given) {
+        Some(named) => there != Some(named),
+        None => there.is_some() && root.and_then(share) != there,
+    }
+}
+
+/// The name of a server or a share with its letters' case taken off, as Windows compares such names:
+/// letter by letter. A letter with no single partner in the other case stays as it is (`İ`, the
+/// Kelvin sign): two names a server tells apart must never be one here.
+fn folded(name: &str) -> String {
+    fn only(mut of: impl Iterator<Item = char>) -> Option<char> {
+        let first = of.next()?;
+        of.next().is_none().then_some(first)
+    }
+    name.chars().map(|c| only(c.to_lowercase()).filter(|l| only(l.to_uppercase()) == Some(c)).unwrap_or(c)).collect()
+}
+
+/// `p` with its server and share [`folded`], when it is on a network share.
+fn one_share_spelling(p: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = p.to_str() else { return p };
+    match share_of(text) {
+        Some((server, share, rest)) => std::path::PathBuf::from(format!(r"\\?\UNC\{}\{}\{rest}", folded(&server), folded(&share))),
+        None => p,
+    }
+}
+
+/// The server, the share and the path below it of a network path (`\\server\share\x` or
+/// `\\?\UNC\server\share\x`), from its text alone; `None` for any other path and for one that
+/// names no server or share.
+fn share_of(path: &str) -> Option<(String, String, String)> {
+    let norm = path.replace('/', "\\");
+    let body = match norm.get(..8) {
+        Some(start) if start.eq_ignore_ascii_case(r"\\?\UNC\") => norm.get(8..)?,
+        _ => norm.strip_prefix(r"\\")?,
+    };
+    let mut parts = body.splitn(3, '\\');
+    let named = |s: Option<&str>| s.filter(|s| !matches!(*s, "" | "." | ".." | "?")).map(str::to_string);
+    Some((named(parts.next())?, named(parts.next())?, parts.next().unwrap_or("").to_string()))
 }
 
 /// The user's home folder, resolved.
@@ -643,10 +799,11 @@ impl PathScope {
             .roots
             .capacity()
             .checked_add(self.design_roots.capacity())
+            .and_then(|n| n.checked_add(self.share_roots.capacity()))
             .and_then(|n| n.checked_add(self.read_only.capacity()))
             .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots).chain(&self.read_only) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.share_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -659,9 +816,9 @@ impl PathScope {
 
     /// Confine file access to `roots` (resolved now). A folder that can't be resolved is left out
     /// but remembered ([`PathScope::rejected`]), so a refusal under it names it. Callers that
-    /// take folders from a person or an agent's configuration use [`PathScope::new_reporting`] and
-    /// tell them; this form is for folders the program itself chose, where an empty scope
-    /// refusing everything is the right answer.
+    /// take folders from a person or an agent's configuration use [`PathScope::of_agent`] (or
+    /// [`PathScope::new_reporting`] and tell them); this form is for folders the program itself chose,
+    /// where an empty scope refusing everything is the right answer.
     pub fn new(roots: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
         PathScope::new_reporting(roots).0
     }
@@ -671,9 +828,51 @@ impl PathScope {
     /// resolved once, and trusting the name of a folder that isn't there would let whatever later
     /// appears under it (a link included) be reached. Create the folder, then name it.
     pub fn new_reporting(roots: impl IntoIterator<Item = std::path::PathBuf>) -> (PathScope, Vec<RejectedRoot>) {
+        PathScope::resolving(roots, |_, _| false)
+    }
+
+    /// The scope of an agent: the folders `own`, which the program chose itself, and those a person
+    /// `named`. Only a named one opens the network share it is on: a recovery folder on a share is no
+    /// word of the user's about that share, and is out of reach there, also when a named folder opens
+    /// the share (#42449 review). A named folder that leads to
+    /// a share it does not say, by a link or because it has moved since another program resolved it,
+    /// is left out: that is not the folder the person meant.
+    pub fn of_agent(own: impl IntoIterator<Item = std::path::PathBuf>, named: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        let elsewhere = |given: &std::path::Path, now: &std::path::Path| {
+            let root = || given.ancestors().last().and_then(canonical);
+            cfg!(windows) && (leads_elsewhere(given, now) || links_to_a_share(given, root().as_deref(), now))
+        };
+        PathScope::new(own).and_named(PathScope::resolving(named, elsewhere).0)
+    }
+
+    /// This scope's folders as the program's own, and those of `named` as they are. One of the program's
+    /// own on a network share is left out.
+    fn and_named(mut self, named: PathScope) -> PathScope {
+        self.roots.retain(|r| !(cfg!(windows) && r.to_str().and_then(share_of).is_some()));
+        for root in named.roots {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+        for rejected in named.rejected {
+            if !self.rejected.contains(&rejected) {
+                self.rejected.push(rejected);
+            }
+        }
+        self
+    }
+
+    fn resolving(
+        roots: impl IntoIterator<Item = std::path::PathBuf>,
+        elsewhere: impl Fn(&std::path::Path, &std::path::Path) -> bool,
+    ) -> (PathScope, Vec<RejectedRoot>) {
         let mut out = PathScope::default();
         for r in roots {
-            match std::fs::canonicalize(&r) {
+            match one_spelling(&r) {
+                Ok(now) if elsewhere(&r, &now) => {
+                    out.rejected
+                        .push(RejectedRoot { path: r, reason: "it leads to a network folder it does not name: name that folder itself".into() });
+                }
                 Ok(c) => {
                     if !out.roots.contains(&c) {
                         out.roots.push(c);
@@ -723,6 +922,26 @@ impl PathScope {
         self
     }
 
+    /// The same scope with `folders`, named by a person as in [`PathScope::of_agent`], to read but
+    /// never to write. Each is looked up once, so the folder let in is the one held read-only: looked
+    /// up a second time for the mark, a share that changed or did not answer would leave the folder in
+    /// the scope without it. One that is a folder of this scope already stays as it is there.
+    pub fn and_read_only(mut self, folders: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        let named = PathScope::of_agent([], folders);
+        for root in named.roots {
+            if !self.roots.contains(&root) {
+                self.read_only.push(root.clone());
+                self.roots.push(root);
+            }
+        }
+        for rejected in named.rejected {
+            if !self.rejected.contains(&rejected) {
+                self.rejected.push(rejected);
+            }
+        }
+        self
+    }
+
     /// The folders of the scope that may be read but not written.
     pub fn read_only(&self) -> &[std::path::PathBuf] {
         &self.read_only
@@ -740,11 +959,29 @@ impl PathScope {
         self.follow_open_design
     }
 
-    /// The same scope, serving the in-app Assistant: a refusal also names Preferences >
-    /// Assistant > Allowed folders, where the Assistant's user adds a folder (#34299). It
+    /// The same scope, serving the in-app Assistant: a refusal names Preferences > Assistant >
+    /// Allowed folders, where the Assistant's user adds a folder (#34299), not a server's flag. It
     /// changes nothing about which folders count.
     pub fn for_assistant(mut self) -> PathScope {
         self.assistant = true;
+        self
+    }
+
+    /// How the user of this scope lets the agent into another folder, in words for a refusal.
+    pub fn how_to_allow(&self) -> &'static str {
+        if self.assistant {
+            "add the folder in Preferences > Assistant > Allowed folders"
+        } else {
+            "allow another folder with `--allow-path DIR` (a server started without any `--allow-path` has no limit)"
+        }
+    }
+
+    /// The same scope, of a plugin a person runs: a refusal speaks of the plugin and says how to
+    /// choose another folder for it, not of an agent and `--allow-path` (#43666). It changes
+    /// nothing about which folders count. [`PathScope::intersect`] with an agent's scope is the
+    /// agent's again.
+    pub fn for_plugin(mut self) -> PathScope {
+        self.plugin = true;
         self
     }
 
@@ -754,7 +991,8 @@ impl PathScope {
     }
 
     /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
-    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
+    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach. A network
+    /// share stays open only where the user named a folder on it in both.
     pub fn intersect(&self, other: &PathScope) -> PathScope {
         let mut out = PathScope { assistant: self.assistant || other.assistant, ..PathScope::default() };
         // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
@@ -768,6 +1006,15 @@ impl PathScope {
             let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
             if !roots.contains(root) {
                 roots.push(root.clone());
+            }
+            // Its share stays open only where both open it.
+            if !explicit
+                && let Some((s, h, _)) = root.to_str().and_then(share_of)
+                && self.opens_share(&s, &h)
+                && other.opens_share(&s, &h)
+                && !out.share_roots.contains(root)
+            {
+                out.share_roots.push(root.clone());
             }
             // Writable only where both scopes may write.
             if !(self.writes_reach(root) && other.writes_reach(root)) && !out.read_only.contains(root) {
@@ -902,8 +1149,25 @@ impl PathScope {
         judged
     }
 
+    /// The refusal of a path outside a plugin's folders: which they are, what became of one that is
+    /// gone, and how to choose another.
+    fn plugin_refusal(&self, path: &str) -> Error {
+        let folders: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| plain(r)).collect();
+        let folders = if folders.is_empty() { "none".into() } else { folders.join(", ") };
+        let gone: String = self.rejected.iter().map(|r| format!("; the folder {} was approved but {}", plain(&r.path), r.reason)).collect();
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{path}: outside the folders this plugin may use ({folders}){gone}; to choose another folder, install the plugin again in Preferences > Plugins"
+            ),
+        )
+    }
+
     fn judge_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
         let refused = || {
+            if self.plugin {
+                return self.plugin_refusal(path);
+            }
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
             // `exports` given relative also matches a request for `/work/exports/x.sc`.
@@ -914,8 +1178,7 @@ impl PathScope {
             };
             let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                let named =
-                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
+                let named = if self.assistant { "in Preferences > Assistant > Allowed folders" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
                     format!(
@@ -925,18 +1188,16 @@ impl PathScope {
                     ),
                 );
             }
-            let allow = if self.assistant {
-                "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
-            } else {
-                "allow another folder with `--allow-path DIR`"
-            };
+            let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
-        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
+        let who = if self.plugin { "plugin" } else { "agent" };
+        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this {who}: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
-        // make Windows connect out, and a device name opens the device.
+        // make Windows connect out, and a device name opens the device. Only a share that holds a
+        // folder of the scope is connected to: the user named it.
         if cfg!(windows)
-            && let Some(why) = windows_refusal(path)
+            && let Some(why) = self.text_refusal(path)
         {
             return Err(windows(why));
         }
@@ -944,6 +1205,12 @@ impl PathScope {
             return Err(windows("trailing dots or spaces in a future path"));
         }
         touched();
+        // A link that leads to a share is known by what it says, before that server is asked.
+        if cfg!(windows)
+            && let Some(why) = link_refusal(std::path::Path::new(path), |place| self.text_refusal(place))
+        {
+            return Err(windows(why));
+        }
         let resolved = match if new { resolve_new(std::path::Path::new(path)) } else { resolve(std::path::Path::new(path)) } {
             Ok(r) => r,
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(self.missing_folder(path).unwrap_or_else(refused)),
@@ -951,8 +1218,8 @@ impl PathScope {
         };
         // Judged again once resolved: a link or junction inside an allowed folder may lead to a
         // network share or a device even though the path given looked local.
-        if cfg!(windows) && !local_drive_path(&resolved) {
-            return Err(windows("only paths on a local drive"));
+        if cfg!(windows) && !local_drive_path(&resolved) && self.text_refusal(&resolved.to_string_lossy()).is_some() {
+            return Err(windows(OTHER_SHARE));
         }
         if !self.contains(&resolved) {
             return Err(refused());
@@ -961,6 +1228,39 @@ impl PathScope {
             return Err(self.read_only_refusal(path, &resolved));
         }
         Ok(())
+    }
+
+    /// [`windows_refusal`], but for a path on a network share that holds a folder of the scope only
+    /// its names are judged (#28204). Text only: which folder of that share it is in is asked once
+    /// it is resolved.
+    fn text_refusal(&self, path: &str) -> Option<&'static str> {
+        let why = windows_refusal(path)?;
+        let Some((server, share, rest)) = share_of(path) else { return Some(why) };
+        if !self.opens_share(&server, &share) {
+            return Some(OTHER_SHARE);
+        }
+        // The rule [`windows_refusal`] has for a verbatim path on a drive.
+        let verbatim = path.replace('/', "\\").starts_with(r"\\?\");
+        if verbatim && dots_in_verbatim(&rest) { Some(DOTS_IN_VERBATIM) } else { names_refusal(&rest) }
+    }
+
+    /// Why nothing may be asked of `place`, one off this computer's drives: a share no folder of the
+    /// scope is on, or a device. The names below a share are not judged, as [`PathScope::text_refusal`]
+    /// judges them. Text only.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn place_refusal(&self, place: &str) -> Option<&'static str> {
+        match share_of(place) {
+            Some((server, share, _)) => (!self.opens_share(&server, &share)).then_some(OTHER_SHARE),
+            None => windows_refusal(place),
+        }
+    }
+
+    /// Whether the user named a folder on this network share, in any case of its letters (the ones
+    /// [`one_share_spelling`] folds).
+    fn opens_share(&self, server: &str, share: &str) -> bool {
+        let key = |server: &str, share: &str| (folded(server), folded(share));
+        let asked = key(server, share);
+        self.roots.iter().chain(&self.share_roots).filter_map(|r| share_of(r.to_str()?)).any(|(s, h, _)| key(&s, &h) == asked)
     }
 
     /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
@@ -983,6 +1283,12 @@ impl PathScope {
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
     }
 
+    /// Whether a direct child `name` under the already-authorized `dir_canonical` would be rejected
+    /// as hidden by [`Self::contains`].
+    fn hides_name(&self, dir_canonical: &std::path::Path, name: &std::ffi::OsStr) -> bool {
+        hidden(name) && !self.roots.iter().any(|r| !self.roots_skip_hidden && dir_canonical.strip_prefix(r).is_ok())
+    }
+
     /// The "folder does not exist" error for a path whose folder is missing, but only when the
     /// nearest folder that does exist is one of the scope's own: telling the user which folder is
     /// missing must not become a way to probe the disk outside it.
@@ -993,7 +1299,7 @@ impl PathScope {
         let mut missing = given.parent()?;
         let existing = loop {
             let here = if missing.as_os_str().is_empty() { std::path::Path::new(".") } else { missing };
-            if let Ok(c) = std::fs::canonicalize(here) {
+            if let Ok(c) = one_spelling(here) {
                 break c;
             }
             if std::fs::symlink_metadata(here).is_ok() {
@@ -1013,6 +1319,9 @@ impl PathScope {
     }
 }
 
+/// Why a path on a network share no folder of the scope is on is refused.
+const OTHER_SHARE: &str = "a network share is reached only through a folder on it that the user allowed, by the same server name";
+
 /// Whether a resolved path is on a local drive (`C:\…` or `\\?\C:\…`) with no `:` or device
 /// name in it. Always true off Windows, where these rules don't apply.
 fn local_drive_path(p: &std::path::Path) -> bool {
@@ -1031,11 +1340,68 @@ fn local_drive_path(p: &std::path::Path) -> bool {
     }
 }
 
+/// Why a place a link on the way to `path` leads to may not be reached: one off this computer's
+/// drives that `refusal` refuses from its text, such as a network share nobody named. Every link is
+/// read where it stands and none is followed, so no other server is asked. A drive letter counts as
+/// a drive of this computer, whatever is mapped to it.
+fn link_refusal(path: &std::path::Path, refusal: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    // A link that can't be read could lead anywhere.
+    along_links(path, |place| place.map_or(Some(OTHER_SHARE), &refusal))
+}
+
+/// Where a link on the way to `path`, a path on this computer, leads on Windows when that is not to
+/// a file of this computer, read as [`link_refusal`] reads links. A drive mounted in a folder is
+/// this computer's. `None` also where a link can't be read: there is no place to name.
+fn linked_place(path: &str) -> Option<Remote> {
+    let path = std::path::Path::new(path);
+    if !cfg!(windows) || !path.is_absolute() {
+        return None;
+    }
+    along_links(path, |place| Some(place.and_then(remote))).flatten()
+}
+
+/// Walk `path` one name at a time, reading each link where it stands and going on where it leads,
+/// and give each place off this computer's drives to `judge` before anything there is asked: its
+/// answer ends the walk. `None` stands for a link that can't be read, or links without an end.
+fn along_links<T>(path: &std::path::Path, judge: impl Fn(Option<&str>) -> Option<T>) -> Option<T> {
+    use std::path::{Component, Prefix};
+    // As many links as Windows follows in one path.
+    const LINKS: usize = 63;
+    let Ok(mut way) = std::path::absolute(path) else { return None };
+    for _ in 0..=LINKS {
+        let mut at = std::path::PathBuf::new();
+        let mut parts = way.components();
+        let next = loop {
+            let part = parts.next()?;
+            at.push(part);
+            if let Component::Prefix(prefix) = part {
+                let here = match prefix.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                    // A drive mounted in a folder has no letter there.
+                    Prefix::Verbatim(name) => name.to_string_lossy().to_ascii_lowercase().starts_with("volume{"),
+                    _ => false,
+                };
+                if !here && let Some(found) = judge(Some(&way.to_string_lossy())) {
+                    return Some(found);
+                }
+            }
+            let link = matches!(part, Component::Normal(_)) && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
+            if link {
+                let Ok(to) = std::fs::read_link(&at) else { return judge(None) };
+                break at.parent().unwrap_or(&at).join(to).join(parts.as_path());
+            }
+        };
+        let Ok(next) = std::path::absolute(next) else { return None };
+        way = next;
+    }
+    judge(None)
+}
+
 /// Why Windows would not treat `path` as a plain file on a local drive, judged by Windows rules
 /// from the text alone (so it is tested on every platform): UNC, device (`\\.\`), NT (`\??\`) and
 /// verbatim paths other than a verbatim drive (`\\?\C:\`), drive-relative paths (`C:file`), a `:`
-/// inside a name (alternate data streams), reserved device names (`NUL`, `COM1.txt`, …) and
-/// short (8.3) names.
+/// inside a name (alternate data streams), reserved device names (`NUL`, `COM1.txt`, …),
+/// short (8.3) names, and `.` or `..` in a verbatim path ([`dots_in_verbatim`]).
 pub fn windows_refusal(path: &str) -> Option<&'static str> {
     let norm = path.replace('/', "\\");
     let drive = |s: &str| matches!(s.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
@@ -1043,6 +1409,9 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     let body = if let Some(v) = norm.strip_prefix("\\\\?\\") {
         if !drive_abs(v) {
             return Some("only paths on a local drive (no UNC, device or volume paths)");
+        }
+        if dots_in_verbatim(v) {
+            return Some(DOTS_IN_VERBATIM);
         }
         v.get(2..).unwrap_or("")
     } else if norm.starts_with("\\\\") || norm.starts_with("\\??\\") {
@@ -1055,6 +1424,12 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     } else {
         &norm
     };
+    names_refusal(body)
+}
+
+/// Why Windows would not treat one of the names of `body` (a path below its drive or share, with
+/// `\` between them) as a plain file or folder.
+fn names_refusal(body: &str) -> Option<&'static str> {
     for name in body.split('\\').filter(|n| !n.is_empty()) {
         if name.contains(':') {
             return Some("`:` in a file name (alternate data streams)");
@@ -1072,9 +1447,19 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     None
 }
 
-/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
+/// Why a path [`dots_in_verbatim`] finds is refused.
+const DOTS_IN_VERBATIM: &str = "`.` or `..` in a path that starts with `\\\\?\\`";
+
+/// Whether `rest`, a path after its `\\?\` with every slash a `\`, has a part of only dots and
+/// spaces, such as `.` or `..`: the text does not say which file is meant.
+fn dots_in_verbatim(rest: &str) -> bool {
+    rest.split('\\').any(|name| !name.is_empty() && name.trim_end_matches(['.', ' ']).is_empty())
+}
+
+/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `NUL:`, `com1.txt`,
+/// `Con .x`).
 pub(crate) fn device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
+    let stem = name.split(['.', ':']).next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
@@ -1101,8 +1486,8 @@ pub fn name_key(name: &str) -> String {
 pub enum Remote {
     /// A file on another computer (`\\host\share\…`, `\\?\UNC\host\…`): the host as written.
     Network(String),
-    /// A device or NT namespace path (`\\.\pipe\x`, `\\?\Volume{…}`, `\??\…`) or a reserved
-    /// device name (`NUL`, `COM1.txt`).
+    /// A device or NT namespace path (`\\.\pipe\x`, `\\?\Volume{…}`, `\??\…`), a reserved
+    /// device name (`NUL`, `COM1.txt`), or a path after `\\?\` with `.` or `..` in it.
     Device,
 }
 
@@ -1118,7 +1503,7 @@ pub fn remote(path: &str) -> Option<Remote> {
     let body = if starts("\\\\?\\UNC\\") || starts("\\??\\UNC\\") {
         return Some(host(norm.get(8..).unwrap_or("")));
     } else if let Some(v) = norm.strip_prefix("\\\\?\\") {
-        if !matches!(v.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) {
+        if !matches!(v.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) || dots_in_verbatim(v) {
             return Some(Remote::Device);
         }
         v
@@ -1164,13 +1549,14 @@ static NETWORK: std::sync::RwLock<NetworkPolicy> = std::sync::RwLock::new(Networ
 thread_local! {
     static ONCE_HOSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The count [`refused_paths`] reads. A worker thread that runs for a caller (the evaluation
     /// carrier, [`ThreadContext`]) counts into the caller's.
     static REFUSED_PATHS: std::cell::RefCell<Arc<AtomicUsize>> = std::cell::RefCell::new(Arc::default());
 }
 
 /// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] or
-/// [`check_new_design_path`] while a scope is active) has refused on this thread so far, and on
+/// [`check_new_named_path`] while a scope is active) has refused on this thread so far, and on
 /// the worker threads it started. A caller compares the count before and after a call to tell a
 /// refused path from the call's own error.
 pub fn refused_paths() -> usize {
@@ -1239,19 +1625,28 @@ pub fn current_allowed_hosts() -> Vec<String> {
     ONCE_HOSTS.with(|h| h.borrow().clone())
 }
 
-/// The network host of a path, when it names one (`\\host\share\x` → `host`).
+/// The network host reading `path` reaches: the one it names, or the one a link on its way leads
+/// to (on Windows).
 pub fn network_host(path: &str) -> Option<String> {
-    match remote(path) {
-        Some(Remote::Network(h)) => Some(h),
-        _ => None,
+    match remote(path).or_else(|| linked_place(path))? {
+        Remote::Network(host) => Some(host),
+        Remote::Device => None,
     }
 }
 
 /// Why a path a design names may not be reached, or `None` when it may: a device path never; a
 /// network path when its host is allowed (the preferences, [`allowing_hosts`], or the host the
-/// design itself was opened from, `design`, which the user already connected to).
+/// design itself was opened from, `design`, which the user already connected to). A path on this
+/// computer follows the rule of the place a link in it leads to; under an agent's scope [`check`]
+/// judges such links, by the folders the scope opens. With no scope, a link that can't be read
+/// names no place, and its path counts as one on this computer.
 pub fn design_path_refusal(path: &str, design: Option<&str>) -> Option<Remote> {
-    let r = remote(path)?;
+    let linked = || if SCOPE.with(|s| s.borrow().is_some()) { None } else { linked_place(path) };
+    refused_place(remote(path).or_else(linked)?, design)
+}
+
+/// `place`, unless it is a host the design saved at `design` may reach.
+fn refused_place(r: Remote, design: Option<&str>) -> Option<Remote> {
     let Remote::Network(host) = &r else { return Some(r) };
     let own = design.and_then(network_host).is_some_and(|d| host_key(&d) == host_key(host));
     let once = || ONCE_HOSTS.with(|h| h.borrow().iter().any(|x| host_key(x) == host_key(host)));
@@ -1265,36 +1660,53 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
             "{path}: on the network location \\\\{host}, which designs may not reach until you allow that server \
              (Update Links, Open Linked Design or Reload from file asks; or Preferences › Design › Network locations)"
         ),
-        Remote::Device => format!("{path}: names a device, not a file"),
+        Remote::Device => format!("{path}: names a device, or has `.` or `..` after `\\\\?\\`; give the plain path of a file"),
     };
     Error::new(ErrorKind::PermissionDenied, text)
 }
 
 /// Check a path a design names (a linked design, a font file, a point cloud's file) before anything reads it, judged
 /// from its text first: a network path whose host isn't allowed, or a device path, is refused
-/// without a filesystem call. An agent's scope ([`check`]) applies on top.
+/// without a filesystem call. An agent's scope ([`check`]) applies on top. A path in a folder the
+/// person names goes through [`check_named_path`] instead.
 pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
-    if let Some(why) = design_path_refusal(path, design) {
-        // For an agent this is a path outside what it may reach, as a refusal of its scope is.
-        if SCOPE.with(|s| s.borrow().is_some()) {
-            note_refused_path();
-        }
-        return Err(design_path_error(path, &why));
-    }
+    unless_refused(path, design_path_refusal(path, design))?;
     check(path)
 }
 
-/// [`check_design_path`] for a file or folder about to be made: judged from its text the same
+/// Whether [`check_design_path`] allows a path that is only compared with another: one it refuses
+/// is no path the agent asked for, so [`refused_paths`] does not count it.
+pub fn may_compare_design_path(path: &str, design: Option<&str>) -> bool {
+    counting_into(&Arc::default(), || check_design_path(path, design)).is_ok()
+}
+
+/// [`check_design_path`] for a path in a folder the person or caller names, such as a library's
+/// place: judged from its text and the agent's scope. A link in that folder is theirs, not a
+/// design's, so where it leads is not asked about.
+pub fn check_named_path(path: &str) -> Result<()> {
+    unless_refused(path, named_path_refusal(path))?;
+    check(path)
+}
+
+/// [`check_named_path`] for a file or folder about to be made: judged from its text the same
 /// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
-pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
-    if let Some(why) = design_path_refusal(path, design) {
-        // Counted while a scope is active, as [`check_design_path`] counts it.
-        if SCOPE.with(|s| s.borrow().is_some()) {
-            note_refused_path();
-        }
-        return Err(design_path_error(path, &why));
-    }
+pub fn check_new_named_path(path: &str) -> Result<()> {
+    unless_refused(path, named_path_refusal(path))?;
     check_new(path)
+}
+
+fn named_path_refusal(path: &str) -> Option<Remote> {
+    refused_place(remote(path)?, None)
+}
+
+/// The error for `path` when `why` refuses it. For an agent that is a path outside what it may
+/// reach, as a refusal of its scope is, so it is counted while a scope is active.
+fn unless_refused(path: &str, why: Option<Remote>) -> Result<()> {
+    let Some(why) = why else { return Ok(()) };
+    if SCOPE.with(|s| s.borrow().is_some()) {
+        note_refused_path();
+    }
+    Err(design_path_error(path, &why))
 }
 
 /// [`read`] of a path a design names ([`check_design_path`] first).
@@ -1341,8 +1753,9 @@ fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) => {
             // PathScope resolves both roots and the file, so a link or .. cannot
-            // turn the font-folder grant into access to another folder.
-            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
+            // turn the font-folder grant into access to another folder. The folders are the
+            // program's own: one on a network share opens nothing there, as nobody named that share.
+            if !dirs.is_empty() && PathScope::of_agent(dirs, []).check(path).is_ok() { Ok(()) } else { Err(error) }
         }
     }
 }
@@ -1385,6 +1798,59 @@ fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
 #[doc(hidden)]
 pub fn file_calls() -> usize {
     FILE_CALLS.with(|c| c.get())
+}
+
+/// Runs `f`, and says whether the system failed to give it a file, or a part of one, on this thread: the file is
+/// gone, another program holds it, its drive is away. The error `f` ends with is words by then, and the file may be
+/// readable again a moment later, so asking for it afterwards tells nothing (#36829). What was read and is no good, too
+/// large or not allowed does not count.
+pub fn noting_unread<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let outer = UNREAD.replace(false);
+    let made = f();
+    let unread = UNREAD.get();
+    UNREAD.set(outer || unread);
+    (made, unread)
+}
+
+/// Runs `f`, which reads what its caller does well without: a file it did not get is not noted ([`noting_unread`]).
+pub fn optional<T>(f: impl FnOnce() -> T) -> T {
+    let before = UNREAD.get();
+    let made = f();
+    UNREAD.set(before);
+    made
+}
+
+/// The system failed to give a file, or a part of it ([`noting_unread`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unread(_: &Error) {
+    UNREAD.set(true);
+}
+
+/// An open file whose failed reads are noted ([`noting_unread`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct NotedFile(pub(crate) std::fs::File);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Read for NotedFile {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.0.read(buf).inspect_err(unread)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for NotedFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> Result<u64> {
+        self.0.seek(to).inspect_err(unread)
+    }
+}
+
+/// Whether the open file `held` is the one at `path`, and not one deleted or replaced since. A drive that can't tell
+/// files apart is taken at its word; without another handle to ask with, nothing is known, and it is not.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_at(held: &std::fs::File, path: &std::path::Path) -> bool {
+    let Ok(there) = same_file::Handle::from_path(path) else { return false };
+    let Ok(held) = held.try_clone() else { return false };
+    same_file::Handle::from_file(held).map_or(true, |held| held == there)
 }
 
 /// Count one file system call (native).
@@ -1457,24 +1923,35 @@ pub fn same_path_text(a: &str, b: &str) -> bool {
 /// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
 /// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
 /// not allowed, other than the host the other path is on, or a device) is never resolved: on
-/// Windows that connects to the host before any "network location" question. When either path
-/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
-/// file still matches its open editing session. In the browser it is [`same_path_text`].
+/// Windows that connects to the host before any "network location" question. Nor is one that is on
+/// a share an active scope doesn't open, or behind a link to one. When either path can't be resolved,
+/// a file that is gone included, the answer is [`same_path_text`]'s, so a deleted file still matches
+/// its open editing session. In the browser it is [`same_path_text`].
 pub fn same_file(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(p);
         if reachable(a, b)
             && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+            && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
         {
             return a == b;
         }
     }
     same_path_text(a, b)
+}
+
+/// Whether `path` is on a network share, or a link on its way leads to one, that the scope active on
+/// this thread doesn't open ([`link_refusal`]). Only that: the scope's other rules are for paths an
+/// agent reads or writes, and a file is compared with the open design wherever that is and however
+/// it is spelled, by a short name too. `false` without a scope, and off Windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn leaves_the_scope_by_a_share(path: &str) -> bool {
+    let refused = |scope: &PathScope| link_refusal(std::path::Path::new(path), |place| scope.place_refusal(place)).is_some();
+    cfg!(windows) && SCOPE.with(|s| s.borrow().as_ref().is_some_and(refused))
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -1514,12 +1991,12 @@ pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
 fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
-    match std::fs::canonicalize(path) {
+    match one_spelling(path) {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(e) };
             let parent = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
-            Ok(std::fs::canonicalize(parent)?.join(name))
+            Ok(one_spelling(parent)?.join(name))
         }
         Err(e) => Err(e),
     }
@@ -1529,7 +2006,10 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
 /// new one in a folder that exists. `None` for a relative path, one Windows refuses to an agent,
 /// or one that leads nowhere. It says nothing about whether the caller may read or write there.
 pub fn destination(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+    if cfg!(target_arch = "wasm32")
+        || (cfg!(windows) && (windows_refusal(path).is_some() || link_refusal(std::path::Path::new(path), windows_refusal).is_some()))
+        || !std::path::Path::new(path).is_absolute()
+    {
         return None;
     }
     resolve(std::path::Path::new(path)).ok()
@@ -1540,7 +2020,7 @@ fn resolve_new(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let mut at = path;
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(at) {
+        match one_spelling(at) {
             Ok(root) => return Ok(missing.iter().rev().fold(root, |root, name| root.join(name))),
             Err(error) if error.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(at).is_err() => {
                 let (Some(parent), Some(std::path::Component::Normal(name))) = (at.parent(), at.components().next_back()) else {
@@ -1891,8 +2371,12 @@ mod tests {
         let scope = super::PathScope::new([dir.clone()]).with_read_only(vec![dir.clone()]);
         super::scoped(Some(scope), || {
             let before = super::refused_paths();
-            assert!(super::check_new_design_path(r"\\.\pipe\part.solidcraft", None).is_err());
+            assert!(super::check_new_named_path(r"\\.\pipe\part.solidcraft").is_err());
             assert_eq!(super::refused_paths(), before + 1, "a device path");
+            assert!(
+                !super::may_compare_design_path(r"\\server\share\part.solidcraft", None) && !super::may_compare_design_path("/elsewhere/a", None)
+            );
+            assert_eq!(super::refused_paths(), before + 1, "a path only compared with another");
             assert!(super::check_not_read_only(&inside).is_err());
             assert_eq!(super::refused_paths(), before + 2, "a write into a read-only folder");
         });
@@ -2062,14 +2546,24 @@ mod tests {
         assert!(scope.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = scope.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
         assert!(err.contains("--allow-path") && err.contains("doesn't exist") && err.contains("nonexistent"), "{err}");
-        // #34299: the in-app Assistant's scope also names the Preferences setting, and reaches the same folders.
+        // #34299: the in-app Assistant's scope names the Preferences setting instead, and reaches the same folders.
         let assistant = scope.clone().for_assistant();
         assert!(assistant.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = assistant.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
         let err = assistant.check(&s(out.join("secret.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path DIR"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path"), "{err}");
         assert!(!scope.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("Preferences"));
+        // #43666: a plugin's scope reaches the same folders and speaks of the plugin.
+        let plugin = scope.clone().for_plugin();
+        assert!(plugin.check(&s(root.join("sub/a.txt"))).is_ok());
+        let refusal = plugin.check(&s(out.join("secret.txt"))).unwrap_err();
+        assert!(super::outside_scope(&refusal) && super::outside_scope(&scope.check(&s(out.join("secret.txt"))).unwrap_err()));
+        let err = refusal.to_string();
+        assert!(err.contains("this plugin may use") && err.contains("Preferences > Plugins") && err.contains("doesn't exist"), "{err}");
+        assert!(!err.contains("agent") && !err.contains("--allow-path"), "{err}");
+        let agents = plugin.intersect(&PathScope::new([root.clone()]));
+        assert!(agents.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("this agent may use"));
         // A relative rejected folder is also named for an absolute request under it.
         let cwd = std::env::current_dir().unwrap();
         let rel = PathScope::new_reporting([std::path::PathBuf::from("no-such-exports-16662")]).0;
@@ -2121,6 +2615,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn list_dir_respects_scope_hidden_symlinks_and_scan_limit() {
+        use super::{DirEntryKind, PathScope, list_dir, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-vfs-listdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(root.join("Zeta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("Beta.sc"), b"12345").unwrap();
+        std::fs::write(root.join("alpha.step"), b"step").unwrap();
+        std::fs::write(root.join(".hidden_file"), b"secret").unwrap();
+        std::fs::write(out.join("outside.sc"), b"out").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(out.join("outside.sc"), root.join("link.sc")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&out, root.join("link_dir")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+        let scope = PathScope::new([root.clone()]).without_hidden();
+        scoped(Some(scope), || {
+            let (entries, truncated) = list_dir(&s(root.clone()), 100).unwrap();
+            assert!(!truncated);
+            let names: Vec<(&str, DirEntryKind, Option<u64>)> = entries.iter().map(|e| (e.name.as_str(), e.kind, e.size)).collect();
+            assert_eq!(
+                names,
+                vec![
+                    ("alpha", DirEntryKind::Folder, None),
+                    ("Zeta", DirEntryKind::Folder, None),
+                    ("alpha.step", DirEntryKind::File, Some(4)),
+                    ("Beta.sc", DirEntryKind::File, Some(5)),
+                ]
+            );
+            let (capped, cap_trunc) = list_dir(&s(root.clone()), 2).unwrap();
+            assert!(capped.len() <= 2);
+            assert!(cap_trunc);
+            let out_err = list_dir(&s(out.clone()), 100).unwrap_err();
+            assert_eq!(out_err.kind(), std::io::ErrorKind::PermissionDenied);
+            let file_err = list_dir(&s(root.join("Beta.sc")), 100).unwrap_err();
+            assert_eq!(file_err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let cap_dir = root.join("alpha");
+            for i in 0..4 {
+                std::fs::write(cap_dir.join(format!("vis_{i}.sc")), b"v").unwrap();
+            }
+            let (vis_capped, vis_trunc) = list_dir(&s(cap_dir), 2).unwrap();
+            assert_eq!(vis_capped.len(), 2);
+            assert!(vis_trunc);
+
+            let hidden_only = root.join("Zeta");
+            for i in 0..4 {
+                std::fs::write(hidden_only.join(format!(".hidden_{i}")), b"h").unwrap();
+            }
+            let (hid_capped, hid_trunc) = list_dir(&s(hidden_only), 2).unwrap();
+            assert!(hid_capped.is_empty());
+            assert!(hid_trunc);
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Review of #205: a root is a folder, not a string prefix (`a` doesn't admit `ab`); a new
     /// file needs an existing folder, and one whose folder is a symlink that leads out is refused.
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -2168,6 +2723,12 @@ mod tests {
             r"C:\console.txt",
             r"\\?\c:\work\part.step",
             r"C:\work\draft~v2.step",
+            // `.` and `..` in an ordinary path, and names that only start or end with dots.
+            r"C:\work\..\part.step",
+            "C:/work/./sub/../part.step",
+            r"..\work\part.step",
+            r"\\?\C:\work\..part\.a\b..step",
+            "//?/C:/work/part.step",
         ] {
             assert_eq!(w(ok), None, "{ok}");
         }
@@ -2209,6 +2770,18 @@ mod tests {
             r"C:\work\a.step::$DATA",
             r"C:\Users\me\SSH~1\id_ed25519",
             r"C:\PROGRA~1\x.step",
+            // `.` and `..` after `\\?\`, in every mix of slashes.
+            r"\\?\C:\work\..\x.step",
+            r"\\?\C:\work\.\x.step",
+            r"\\?\C:\..",
+            r"\\?\C:/work/../x.step",
+            "//?/C:/work/../x.step",
+            "//?/C:/work/./x.step",
+            "//?/C:/../x.step",
+            r"\\?/C:\work/..\x.step",
+            r"/\?/C:/work\../x.step",
+            "//?/C:/work/.. /x.step",
+            "//?/C:/work/.../x.step",
         ] {
             assert!(w(bad).is_some(), "{bad}");
         }
@@ -2223,6 +2796,13 @@ mod tests {
         let scope = super::PathScope::new([root.clone()]);
         let inside = |f: &str| root.join(f).to_string_lossy().to_string();
         assert!(scope.check(&inside("ok.step")).is_ok());
+        // `..` is allowed in an ordinary path and refused in a verbatim one.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("ok.step"), "x").unwrap();
+        assert!(scope.check(&inside(r"sub\..\ok.step")).is_ok());
+        let verbatim = |f: &str| format!("//?/{}", inside(f).replace('\\', "/"));
+        assert!(scope.check(&verbatim("ok.step")).is_ok());
+        assert!(scope.check(&verbatim("sub/../ok.step")).is_err());
         for bad in [
             r"\\server\share\x.step".to_string(),
             r"\\?\UNC\server\share\x.step".to_string(),
@@ -2238,6 +2818,233 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{bad}: {e}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #28204: a folder on a network share that the user named lets paths on that share through to
+    /// the check of the folder, in any spelling of the server's and share's case. Any other share is
+    /// refused from the text, so nothing connects to it. Text only, so tested on every system.
+    #[test]
+    fn a_share_is_reached_only_through_a_folder_on_it() {
+        let scope = super::PathScope { roots: vec![r"\\?\UNC\nas\cad\jobs".into(), r"\\?\C:\work".into()], ..Default::default() };
+        for on_it in [r"\\nas\cad\jobs\x.sc", r"\\NAS\Cad\jobs\deep\x.sc", "//nas/cad/jobs/x.sc", r"\\?\UNC\nas\cad\jobs\x.sc", r"C:\work\x.sc"] {
+            assert_eq!(scope.text_refusal(on_it), None, "{on_it}");
+        }
+        for elsewhere in [
+            r"\\nas\private\x.sc",
+            r"\\nas.evil.example\cad\jobs\x.sc",
+            r"\\evil.example\cad\jobs\x.sc",
+            r"\\nas@80\cad\jobs\x.sc",
+            r"\\nas \cad\jobs\x.sc",
+            r"\\nas\..\cad\jobs\x.sc",
+            r"\\nas\\cad\jobs\x.sc",
+            r"\\nas",
+            r"\\.\UNC\nas\cad\jobs\x.sc",
+            r"\??\UNC\nas\cad\jobs\x.sc",
+            r"\\nas\cad\jobs\NUL",
+            r"\\nas\cad\jobs\x.sc:stream",
+            r"\\nas\cad\JOBS~1\x.sc",
+            r"\\?\UNC\nas\cad\jobs\..\x.sc",
+            "//?/UNC/nas/cad/jobs/./x.sc",
+        ] {
+            assert!(scope.text_refusal(elsewhere).is_some(), "{elsewhere}");
+        }
+        // To compare two paths, only which share it is counts, not how a name on it is spelled.
+        for (place, asked) in [
+            (r"\\nas\cad\jobs\x.sc", true),
+            (r"\\NAS\Cad\JOBS~1\x.sc", true),
+            (r"\\?\UNC\nas\cad\jobs\..\x.sc", true),
+            (r"\\nas\private\x.sc", false),
+            (r"\\other\cad\jobs\x.sc", false),
+            (r"\\nas", false),
+            (r"\\.\UNC\nas\cad\jobs\x.sc", false),
+            (r"\\.\pipe\x", false),
+            (r"\\?\GLOBALROOT\Device\Null", false),
+        ] {
+            assert_eq!(scope.place_refusal(place).is_none(), asked, "{place}");
+        }
+        // Without a folder on a share, no share at all.
+        let local = super::PathScope { roots: vec![r"\\?\C:\work".into()], ..Default::default() };
+        assert!(local.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
+        // A folder of a design joins on its own and opens no share.
+        let design = super::PathScope { design_roots: vec![r"\\?\UNC\nas\cad\jobs".into()], ..Default::default() };
+        assert!(design.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
+        // Letters outside ASCII are folded as the spelling of a resolved share folds them.
+        let accents = super::PathScope { roots: vec![super::one_share_spelling(r"\\nas\CADÉ\jobs".into())], ..Default::default() };
+        assert_eq!(accents.text_refusal(r"\\NAS\CADÉ\jobs\x.sc"), None);
+        assert!(accents.text_refusal(r"\\nas\CADE\jobs\x.sc").is_some());
+        // Names that only a looser rule for letters makes one are two shares: a dotted capital I and
+        // an i with a dot put over it, the Kelvin sign and a k.
+        for (named, other) in [("\u{130}", "i\u{307}"), ("\u{212a}", "k"), ("i\u{307}", "\u{130}"), ("K", "\u{212a}")] {
+            let scope = super::PathScope { roots: vec![super::one_share_spelling(format!(r"\\nas\{named}\jobs").into())], ..Default::default() };
+            assert_eq!(scope.text_refusal(&format!(r"\\nas\{named}\jobs\x.sc")), None, "{named:?}");
+            assert!(scope.text_refusal(&format!(r"\\nas\{other}\jobs\x.sc")).is_some(), "{named:?} opened {other:?}");
+        }
+    }
+
+    /// The program's own folders (recovery, scratch) are out of reach on a share: nobody named one
+    /// there, and a folder the user names beside them on that share does not bring them back. A folder
+    /// that is named and the program's own at once is named. Windows only: elsewhere there are no shares.
+    #[cfg(windows)]
+    #[test]
+    fn the_programs_own_folder_opens_no_share() {
+        let on = |root: &str| super::PathScope { roots: vec![root.into()], ..Default::default() };
+        let (own, file) = (r"\\?\UNC\nas\home\recovery", r"\\nas\home\recovery\a.sc");
+        let reached = |scope: &super::PathScope| scope.text_refusal(file).is_none() && scope.contains(&std::path::Path::new(own).join("a.sc"));
+        let agent = on(own).and_named(on(r"\\?\C:\work"));
+        assert!(!reached(&agent) && agent.text_refusal(r"C:\work\a.sc").is_none());
+        let beside = on(own).and_named(on(r"\\?\UNC\nas\home\jobs"));
+        assert!(!reached(&beside), "{beside:?}");
+        assert!(beside.text_refusal(r"\\nas\home\jobs\a.sc").is_none() && beside.contains(std::path::Path::new(r"\\?\UNC\nas\home\jobs\a.sc")));
+        assert!(reached(&on(own).and_named(on(own))));
+        assert!(!reached(&agent.intersect(&on(own))) && reached(&on(own).intersect(&on(own))));
+        // On a local drive it is the agent's as before.
+        let local = on(r"\\?\C:\recovery").and_named(on(r"\\?\UNC\nas\home\jobs"));
+        assert!(local.contains(std::path::Path::new(r"\\?\C:\recovery\a.sc")));
+    }
+
+    /// A folder that was resolved when it was named, and leads to another network folder now, is not
+    /// taken for the one that was named. One on a local drive is followed as before.
+    #[test]
+    fn a_folder_that_moved_to_another_share_is_not_the_one_named() {
+        let moved = |given: &str, now: &str| super::leads_elsewhere(given.as_ref(), now.as_ref());
+        assert!(!moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\nas\cad\jobs"));
+        assert!(!moved(r"\\NAS\CAD\jobs", r"\\?\UNC\nas\cad\jobs"), "another spelling of it");
+        assert!(moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\nas\cad\private"));
+        assert!(moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\other\cad\jobs"));
+        assert!(moved(r"\\?\C:\work", r"\\?\UNC\nas\cad\jobs"));
+        assert!(!moved(r"\\?\C:\work", r"\\?\C:\moved"));
+        // Given as typed, not resolved: a mapped drive leads to its share, as it should.
+        assert!(!moved(r"Z:\jobs", r"\\?\UNC\nas\cad\jobs"));
+    }
+
+    /// A folder is picked once and resolved with every request, so a link put in its place later must
+    /// not open a share nobody named. A mapped drive (`Z:\` is the share) does what it says, unless a
+    /// link on it leads to another share.
+    #[test]
+    fn a_link_on_a_drive_opens_no_share() {
+        let links = |given: &str, root: &str, now: &str| super::links_to_a_share(given.as_ref(), Some(root.as_ref()), now.as_ref());
+        assert!(links(r"C:\approved", r"\\?\C:\", r"\\?\UNC\nas\private"));
+        assert!(!links(r"C:\approved", r"\\?\C:\", r"\\?\D:\approved"));
+        assert!(!links(r"Z:\jobs", r"\\?\UNC\NAS\cad\", r"\\?\UNC\nas\cad\jobs"));
+        assert!(links(r"Z:\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\other\cad\jobs"));
+        assert!(!links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\cad\jobs"), "named by its share");
+        assert!(!links(r"\\NAS\Cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\cad\moved"), "moved on the share it names");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\other\private\jobs"), "a link on the share to another one");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\private\jobs"), "another share of the server");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\C:\jobs"), "a link on the share to a local drive");
+        assert!(super::links_to_a_share(r"C:\approved".as_ref(), None, r"\\?\UNC\nas\private".as_ref()), "a drive that is gone");
+    }
+
+    /// Only Windows has shares in its paths: elsewhere a folder whose name starts with a backslash
+    /// keeps it, and what lies in it is reached.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_folder_named_with_a_backslash_is_left_alone() {
+        let folder: std::path::PathBuf = "/\\nas/cad/jobs".into();
+        assert_eq!(super::system_spelling(folder.clone()), folder);
+    }
+
+    /// A plugin's granted folder keeps hidden names out, so where it meets the caller's scope it is
+    /// kept as a design folder is. The user named the share in both, so it stays open, also when
+    /// that scope is confined once more. Named in one of them only, it does not. Windows only, as a path's
+    /// folders are told apart by the system's own rules.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_named_in_both_scopes_stays_open_where_they_meet() {
+        let on = |root: &str| super::PathScope { roots: vec![root.into()], ..Default::default() };
+        let (jobs, file) = (r"\\?\UNC\nas\cad\jobs", r"\\nas\cad\jobs\a.sc");
+        let met = on(jobs).without_hidden().intersect(&on(r"\\?\UNC\nas\cad\"));
+        assert!(met.roots().is_empty() && met.design_roots() == [std::path::PathBuf::from(jobs)], "{met:?}");
+        for scope in [met.intersect(&on(jobs)), met] {
+            assert_eq!(scope.text_refusal(file), None, "{scope:?}");
+            assert!(scope.text_refusal(r"\\nas\private\a.sc").is_some());
+            assert!(scope.contains(std::path::Path::new(r"\\?\UNC\nas\cad\jobs\a.sc")));
+            assert!(!scope.contains(std::path::Path::new(r"\\?\UNC\nas\cad\jobs\.git\a.sc")));
+        }
+        let joined = super::PathScope { design_roots: vec![jobs.into()], ..Default::default() };
+        for met in [on(jobs).without_hidden().intersect(&joined), joined.intersect(&on(jobs))] {
+            assert!(!met.design_roots().is_empty() && met.text_refusal(file).is_some(), "{met:?}");
+        }
+    }
+
+    /// #28204 on a real share, this computer's own: a folder named in the scope is read and written
+    /// by its share name in any case, while its neighbour and the same file by the server's
+    /// other name are refused. Skipped where the drive's share can't be reached.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_named_on_a_network_share_is_read_and_written() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-share-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("jobs")).unwrap();
+        std::fs::create_dir_all(base.join("private")).unwrap();
+        std::fs::write(base.join("jobs").join("a.sc"), "a").unwrap();
+        std::fs::write(base.join("private").join("b.sc"), "b").unwrap();
+        let text = base.to_string_lossy().to_string();
+        let (drive, below) = (&text[..1], &text[3..]);
+        let share = |server: &str, drive: &str, rest: &str| format!(r"\\{server}\{drive}$\{below}\{rest}");
+        let jobs = share("localhost", drive, "jobs");
+        if std::fs::read_dir(&jobs).is_err() {
+            eprintln!("skipped: {jobs} can't be reached");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let scope = super::PathScope::new([jobs.clone().into()]);
+        assert!(scope.rejected().is_empty(), "{:?}", scope.rejected());
+        let other_case = share("LOCALHOST", &drive.to_lowercase(), "jobs");
+        for path in [format!(r"{jobs}\a.sc"), format!(r"{other_case}\a.sc"), format!(r"{jobs}\new.sc")] {
+            scope.check(&path).and_then(|()| scope.check_write(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+        scope.check_new(&format!(r"{jobs}\new\deep.sc")).unwrap();
+        super::scoped(Some(scope.clone()), || {
+            super::write(&format!(r"{jobs}\new.sc"), b"new").unwrap();
+            assert_eq!(super::read(&format!(r"{jobs}\new.sc"), 100).unwrap(), b"new");
+        });
+        let outside = [
+            share("localhost", drive, r"private\b.sc"),
+            format!(r"{jobs}\..\private\b.sc"),
+            format!(r"\\127.0.0.1\{drive}$\{below}\jobs\a.sc"),
+            base.join("private").join("b.sc").to_string_lossy().to_string(),
+        ];
+        for path in outside {
+            assert_eq!(scope.check(&path).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder named for an agent or granted to a plugin that a link takes to a share it does not
+    /// name opens nothing there: neither a local folder nor one named on another share. The links are
+    /// real ones; skipped where this account may not make them or the drive's share can't be reached.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_a_link_takes_to_a_share_opens_nothing_there() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-links-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("private")).unwrap();
+        std::fs::write(base.join("private").join("b.sc"), "b").unwrap();
+        let text = base.to_string_lossy().to_string();
+        let on = |server: &str, rest: &str| format!(r"\\{server}\{}$\{}\{rest}", &text[..1], &text[3..]);
+        let private = on("localhost", "private");
+        let link = base.join("approved");
+        if std::fs::read_dir(&private).is_err() || std::os::windows::fs::symlink_dir(&private, &link).is_err() {
+            eprintln!("skipped: no link to {private} can be made");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let file = format!(r"{private}\b.sc");
+        // The local folder that became a link, and the same link named through the share under the
+        // server's other name. Windows follows a link that lies on a share itself only where it is
+        // set to; elsewhere that folder is not there at all, and is turned down for that.
+        for given in [link.clone(), on("127.0.0.1", "approved").into()] {
+            let scope = super::PathScope::of_agent([], [given.clone()]);
+            assert!(scope.roots().is_empty(), "{given:?}: {scope:?}");
+            let why = &scope.rejected().first().unwrap_or_else(|| panic!("{given:?}: nothing says why")).reason;
+            let followed = std::fs::read_dir(&given).is_ok();
+            assert!(followed || given != link, "{given:?} is a link to a folder that can be read");
+            assert_eq!(why.contains("leads to a network folder"), followed, "{given:?}: {why}");
+            assert!(scope.check(&file).is_err(), "{given:?}");
+        }
+        let named = super::PathScope::of_agent([], [private.into()]);
+        named.check(&file).expect("the folder named by its share");
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A plugin names a file in a granted folder by the grant's name, judged from the text alone.
@@ -2351,6 +3158,202 @@ mod tests {
         let e = scope.check(&short.join("part.step").to_string_lossy()).unwrap_err();
         assert!(e.to_string().contains("short (8.3) names"), "{e}");
         let _ = std::fs::remove_dir_all(&long);
+    }
+
+    /// A folder an agent may use reaches files on this computer, also through links and junctions
+    /// in it. A link to a network share is refused by where it says it leads, for a file that is
+    /// there, a new one and a file's destination, however many links lead to it.
+    #[cfg(windows)]
+    #[test]
+    fn links_in_an_allowed_folder_lead_to_local_files_and_not_to_a_share() {
+        use super::{OTHER_SHARE, PathScope, destination, link_refusal, windows_refusal};
+        use std::os::windows::{
+            fs::{symlink_dir, symlink_file},
+            process::CommandExt,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        // As a person writes it, without the `\\?\` in front.
+        let dir = std::path::PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        std::fs::create_dir_all(dir.join(r"parts\deep")).unwrap();
+        std::fs::write(dir.join(r"parts\a.step"), b"a").unwrap();
+        // Junctions need no special rights.
+        let junction =
+            std::process::Command::new("cmd").raw_arg(format!("/d /c mklink /J \"{0}\\joined\" \"{0}\\parts\"", dir.display())).output().unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        let scope = PathScope::new([dir.clone()]);
+        let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let stays = |name: &str| {
+            assert_eq!(link_refusal(&dir.join(name), windows_refusal), None, "{name}");
+            scope.check(&text(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(destination(&text(name)).is_some(), "{name}");
+        };
+        stays(r"parts\a.step");
+        stays(r"joined\a.step");
+        scope.check_new(&text(r"joined\new.step")).unwrap();
+
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir("parts", dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(dir.join("parts"), dir.join("full")).unwrap();
+        symlink_file(r"..\a.step", dir.join(r"parts\deep\up.step")).unwrap();
+        for name in [r"near\a.step", r"full\a.step", r"near\deep\up.step", r"joined\deep\up.step"] {
+            stays(name);
+        }
+        scope.check_new(&text(r"near\new.step")).unwrap();
+
+        // No such share: a check that asked for it would find nothing and say something else.
+        let share = r"\\localhost\solidcraft-test-no-such-share";
+        symlink_dir(share, dir.join("far")).unwrap();
+        symlink_file(format!(r"{share}\a.step"), dir.join("far.step")).unwrap();
+        symlink_dir("far", dir.join("to-far")).unwrap();
+        symlink_dir(r"\\?\UNC\localhost\solidcraft-test-no-such-share", dir.join("far-long")).unwrap();
+        // Two links that lead to each other lead nowhere.
+        symlink_dir("round-b", dir.join("round-a")).unwrap();
+        symlink_dir("round-a", dir.join("round-b")).unwrap();
+        for name in ["far", r"far\a.step", "far.step", r"to-far\a.step", r"far-long\a.step", r"joined\..\far\a.step", r"round-a\a.step"] {
+            for judged in
+                [scope.check(&text(name)), scope.check_new(&text(name)), scope.check(&format!(r"\\?\{}", text(name).replace(r"joined\..\", "")))]
+            {
+                let e = judged.unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{name}: {e}");
+                assert!(e.to_string().contains(OTHER_SHARE), "{name}: {e}");
+            }
+            assert!(destination(&text(name)).is_none(), "{name}");
+        }
+        // Where the share is one the scope opens, a link to it is followed.
+        let named = |place: &str| windows_refusal(place).filter(|_| !place.contains("no-such-share"));
+        for name in ["far", r"far\a.step", "far.step", r"to-far\a.step", r"far-long\a.step"] {
+            assert_eq!(link_refusal(&dir.join(name), named), None, "{name}");
+        }
+        assert_eq!(link_refusal(std::path::Path::new(&format!(r"{share}\a.step")), named), None);
+        assert!(link_refusal(&dir.join(r"round-a\a.step"), named).is_some());
+    }
+
+    /// With no folder limit (the person's own window), a file a design names behind a link to a
+    /// share follows the rule of the place the link leads to: that server is named, allowed once
+    /// or by the design's own place, and local links stay files of this computer. A folder the
+    /// person names, such as a library's, is theirs.
+    #[cfg(windows)]
+    #[test]
+    fn a_design_path_behind_a_link_to_a_share_waits_for_that_server() {
+        use super::{Remote, allowing_hosts, check_design_path, check_named_path, design_path_is_file, design_path_refusal, network_host, same_file};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = super::long_names(temp.path());
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::write(dir.join(r"parts\a.sc"), b"a").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir("parts", dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let share = r"\\files.invalid\cad";
+        symlink_dir(share, dir.join("far")).unwrap();
+        symlink_dir("far", dir.join("to-far")).unwrap();
+        symlink_dir(r"\\?\UNC\files.invalid\cad", dir.join("far-long")).unwrap();
+        symlink_file(format!(r"{share}\a.sc"), dir.join("far.sc")).unwrap();
+        symlink_dir("round-b", dir.join("round-a")).unwrap();
+        symlink_dir("round-a", dir.join("round-b")).unwrap();
+        let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let own = text("host.sc");
+        for name in [r"parts\a.sc", r"near\a.sc", "missing.sc", r"missing\a.sc", r"round-a\a.sc"] {
+            assert_eq!(network_host(&text(name)), None, "{name}");
+            assert_eq!(design_path_refusal(&text(name), Some(&own)), None, "{name}");
+        }
+        assert_eq!(design_path_refusal(r"far\a.sc", None), None, "a relative path is judged where it is resolved");
+        for name in [r"far\a.sc", r"to-far\a.sc", r"far-long\a.sc", "far.sc", r"near\..\far\a.sc"] {
+            let path = text(name);
+            assert_eq!(network_host(&path).as_deref(), Some("files.invalid"), "{name}");
+            for design in [None, Some(own.as_str()), Some(r"\\other.invalid\cad\host.sc")] {
+                assert_eq!(design_path_refusal(&path, design), Some(Remote::Network("files.invalid".into())), "{name}");
+            }
+            let e = check_design_path(&path, Some(&own)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{name}");
+            assert!(e.to_string().starts_with(&path) && e.to_string().contains(r"\\files.invalid"), "{e}");
+            assert_eq!(design_path_is_file(&path, Some(&own)), None, "{name}: unknown, not missing");
+            assert!(!same_file(&path, &own), "{name}");
+            // Allowed once, or the design is opened from that server, named or behind a link.
+            allowing_hosts(&["FILES.invalid".to_string()], || assert_eq!(design_path_refusal(&path, None), None, "{name}"));
+            for design in [format!(r"{share}\host.sc"), text(r"to-far\host.sc")] {
+                assert_eq!(design_path_refusal(&path, Some(&design)), None, "{name} from {design}");
+            }
+            assert!(check_named_path(&path).is_ok(), "{name}: a folder the person named");
+        }
+        // A device stays out of reach through a link too, whatever is allowed.
+        symlink_file(r"\\.\pipe\solidcraft-test", dir.join("pipe.sc")).unwrap();
+        symlink_dir(r"\\?\GLOBALROOT\Device\Null", dir.join("device")).unwrap();
+        for name in ["pipe.sc", r"device\a.sc"] {
+            let path = text(name);
+            assert_eq!(network_host(&path), None, "{name}");
+            for design in [None, Some(own.as_str()), Some(path.as_str())] {
+                assert_eq!(design_path_refusal(&path, design), Some(Remote::Device), "{name}");
+            }
+            allowing_hosts(&["files.invalid".to_string()], || assert_eq!(design_path_refusal(&path, None), Some(Remote::Device), "{name}"));
+            assert_eq!(check_design_path(&path, Some(&own)).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{name}");
+        }
+        // The same server named straight, for a design opened through the link.
+        assert_eq!(design_path_refusal(&format!(r"{share}\a.sc"), Some(&text(r"far\host.sc"))), None);
+    }
+
+    /// Under a folder limit, two paths are compared on the disk only where the limit lets the disk be
+    /// asked: not on a share it doesn't open, nor behind a link to one. Files of this computer are
+    /// compared as without a limit, outside its folders and by a short name too, so the open design is
+    /// known however it is spelled. Comparing is no refusal of a path the agent asked for.
+    #[cfg(windows)]
+    #[test]
+    fn same_file_under_a_scope_follows_no_link_to_a_share() {
+        use super::{PathScope, file_calls, refused_paths, same_file, scoped};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = super::long_names(temp.path());
+        let (mine, other) = (dir.join("the folder of the agent"), dir.join("the folder beside it"));
+        for folder in [&mine, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("a.sc"), b"a").unwrap();
+        }
+        let text = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let own = text(mine.join("a.sc"));
+        let scope = PathScope::new([mine.clone()]);
+        let refused = refused_paths();
+        scoped(Some(scope.clone()), || {
+            for folder in [&mine, &other] {
+                let file = text(folder.join("a.sc"));
+                assert!(same_file(&file, &text(folder.join("A.SC"))), "{file}");
+                if let Some(short) = short_spelling(folder) {
+                    assert!(same_file(&file, &text(short.join("a.sc"))), "{file} by its short name");
+                }
+            }
+            assert!(!same_file(&own, &text(other.join("a.sc"))));
+        });
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(&mine, other.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let share = r"\\files.invalid\cad";
+        for folder in [&mine, &other] {
+            symlink_dir(share, folder.join("far")).unwrap();
+            symlink_dir("far", folder.join("to-far")).unwrap();
+            symlink_file(format!(r"{share}\a.sc"), folder.join("far.sc")).unwrap();
+        }
+        scoped(Some(scope), || {
+            assert!(same_file(&own, &text(other.join(r"near\a.sc"))), "a link to a folder of this computer is followed");
+            let calls = file_calls();
+            for folder in [&mine, &other] {
+                for name in [r"far\a.sc", r"to-far\a.sc", "far.sc"] {
+                    let path = text(folder.join(name));
+                    assert!(!same_file(&path, &own) && !same_file(&own, &path), "{path}");
+                    assert!(same_file(&path, &text(folder.join(".").join(name))), "{path}: its text is still compared");
+                }
+            }
+            // Allowed to designs, the server is still none of the scope's.
+            super::allowing_hosts(&["files.invalid".to_string()], || assert!(!same_file(&format!(r"{share}\a.sc"), &own)));
+            assert_eq!(file_calls(), calls, "a path to a share was resolved");
+        });
+        assert_eq!(refused_paths(), refused);
     }
 
     /// The open design's folder counts only when it is safe (#205): strictly inside home (or the
@@ -2707,9 +3710,15 @@ mod tests {
             ("COM1", Some(Remote::Device)),
             ("com1.txt.solidcraft", Some(Remote::Device)),
             ("LPT9.ttf", Some(Remote::Device)),
+            ("NUL:", Some(Remote::Device)),
+            ("com1:.solidcraft", Some(Remote::Device)),
+            (r"C:\work\Con :x.step", Some(Remote::Device)),
             (r"C:\work\aux.step", Some(Remote::Device)),
             ("parts/Con .solidcraft", Some(Remote::Device)),
             (r"\\?\C:\work\prn", Some(Remote::Device)),
+            (r"\\?\C:\work\..\part.solidcraft", Some(Remote::Device)),
+            ("//?/C:/work/../part.solidcraft", Some(Remote::Device)),
+            (r"\\?/C:/work\.\part.solidcraft", Some(Remote::Device)),
             // Local: unchanged.
             (r"C:\work\part.solidcraft", None),
             ("C:/work/part.solidcraft", None),
@@ -2718,7 +3727,11 @@ mod tests {
             ("parts/plate.solidcraft", None),
             ("../parts/plate.solidcraft", None),
             ("console.solidcraft", None),
+            ("console:x.solidcraft", None),
             (r"C:\com10\x.solidcraft", None),
+            (r"C:\work\..\part.solidcraft", None),
+            ("C:/work/./part.solidcraft", None),
+            ("//?/C:/work/part.solidcraft", None),
         ] {
             assert_eq!(remote(path), want, "{path}");
             assert_eq!(design_path_refusal(path, None), want, "{path}");
@@ -2795,6 +3808,45 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An installed-font folder on a network share, or linked to one, opens no font there: it is the
+    /// program's own folder, and nobody named the share for the agent. Named, it opens (#42449
+    /// review). Skipped where the drive's share can't be reached; the link only where this account
+    /// may make one.
+    #[cfg(windows)]
+    #[test]
+    fn an_installed_font_folder_on_a_share_opens_no_font_there() {
+        let base = super::temp_dir().join(format!("solidcraft-font-share-{}", std::process::id()));
+        let fonts = base.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("Bold.ttf"), b"font").unwrap();
+        let text = fonts.to_string_lossy().to_string();
+        let shared = std::path::PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+        if std::fs::read_dir(&shared).is_err() {
+            eprintln!("skipped: {} can't be reached", shared.display());
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let link = base.join("Linked");
+        let mut folders = vec![shared.clone()];
+        if std::os::windows::fs::symlink_dir(&shared, &link).is_ok() {
+            folders.push(link.clone());
+        }
+        // The server itself is allowed, so that only the folders decide.
+        super::allowing_hosts(&["localhost".into()], || {
+            let asked = |scope: super::PathScope, folder: &std::path::Path| {
+                super::scoped(Some(scope), || super::check_font_path(&folder.join("Bold.ttf").to_string_lossy(), vec![folder.into()]))
+            };
+            for folder in &folders {
+                let refused = asked(super::PathScope::new([]), folder).expect_err("nobody named the share");
+                assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{folder:?}: {refused}");
+            }
+            asked(super::PathScope::of_agent([], [shared.clone()]), &shared).expect("the share is named for the agent");
+            asked(super::PathScope::new([]), &fonts).expect("the same folder on this computer");
+        });
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An agent reads the fonts of the font folders, on every system (#29975). The folder is
@@ -2904,11 +3956,13 @@ mod tests {
         let scope = super::PathScope {
             roots,
             design_roots,
+            share_roots: Vec::new(),
             rejected: Vec::new(),
             roots_skip_hidden: false,
             follow_open_design: false,
             read_only: Vec::new(),
             assistant: false,
+            plugin: false,
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
@@ -3029,6 +4083,24 @@ mod tests {
                 assert!(super::scoped(Some(swapped), || super::read(&shot, 16)).is_err());
             }
         }
+    }
+
+    /// A folder named for reading is let in and held read-only from one look at it (#42449 review), and
+    /// one that is also named for writing stays writable.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_folder_let_in_for_reading_is_held_read_only() {
+        let base = super::temp_dir().join(format!("sc-read-only-once-{}", std::process::id()));
+        let (rw, ro) = (base.join("rw"), base.join("ro"));
+        for folder in [&rw, &ro] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let scope = super::PathScope::of_agent([], [rw.clone()]).and_read_only([ro.clone(), rw.clone(), base.join("missing")]);
+        let (rw, ro) = (super::canonical(&rw).unwrap(), super::canonical(&ro).unwrap());
+        assert_eq!(scope.roots, [rw, ro.clone()]);
+        assert_eq!(scope.read_only, [ro], "the folder also granted for writing stays writable");
+        assert_eq!(scope.rejected.len(), 1, "{:?}", scope.rejected);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,

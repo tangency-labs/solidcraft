@@ -432,27 +432,37 @@ fn wall_turned(wall: [[f64; 2]; 4], x: f64) -> Session {
     beside_a_flat_end("XZ", wall, x, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}))
 }
 
+/// What Offset Face by `d` on the face at `at` of `s` gives, where its volume is not `want` to 0.005 or the move is refused: for a list of every
+/// case that fails.
+fn not_as_by_hand(case: &str, mut s: Session, at: [f64; 3], d: f64, want: f64) -> Option<String> {
+    if let Err(e) = s.execute("solid.offset_face", &json!({"faces": [at], "distance": d})) {
+        return Some(format!("{case} by {d}: {e}"));
+    }
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| format!("{e:?}")).collect();
+    let v = volume(&mut s);
+    (!errors.is_empty() || (v - want).abs() >= 5e-3).then(|| format!("{case} by {d}: {v} against {want} {errors:?}"))
+}
+
 /// #40027: a wall moved in beside a groove ends on the groove's inner side, where the end's plane
 /// meets it on the way from the old edge. From 0.15 on the far side is nearer that edge, and Offset
-/// Face took it: the groove was filled, 8532.933, 8129.042 and 7642.432 for the last three.
+/// Face took it: the groove was filled, 8532.933, 8129.042, 8065.006 and 7642.432 for the last four.
+/// From 0.55 on the crest's far side is nearer than the inner side too (7624.543 by 0.9).
 ///
 /// By hand: pi times the integral of the radius squared along the spline's normal offset, run on
-/// straight at its ends, from where it meets the end's plane on the inner side.
+/// straight at its ends, from where it meets the end's plane on the inner side: at radius 9.2434,
+/// 8.4867, 6.2168, 5.8385 and 3.1903. A volume within 0.005 has the edge there: the next meeting,
+/// at radius 10.9 to 12.5, gives 7 to 259 more.
 #[test]
 fn a_wall_moved_in_beside_a_groove_keeps_the_groove() {
-    for (d, want) in [(-0.1, 8667.970), (-0.2, 8511.726), (-0.5, 8032.803), (-0.9, 7383.539)] {
-        let mut s = wall_turned(GROOVED, 0.0);
-        run(&mut s, "solid.offset_face", json!({"faces": [[-15.970, 0, 3.144]], "distance": d}));
-        let v = volume(&mut s);
-        assert!((v - want).abs() < 5e-3, "{d}: {v} against {want}");
+    let mut wrong = Vec::new();
+    for (d, want) in [(-0.1, 8667.970), (-0.2, 8511.726), (-0.5, 8032.803), (-0.55, 7951.956), (-0.9, 7383.539)] {
+        wrong.extend(not_as_by_hand("the end", wall_turned(GROOVED, 0.0), [-15.970, 0.0, 3.144], d, want));
     }
     // twice 0.1 is 0.2
     let mut s = wall_turned(GROOVED, 0.0);
-    for at in [[-15.970, 0.0, 3.144], [-15.876, 0.0, 3.177]] {
-        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": -0.1}));
-    }
-    let v = volume(&mut s);
-    assert!((v - 8511.726).abs() < 5e-3, "0.1 twice: {v}");
+    run(&mut s, "solid.offset_face", json!({"faces": [[-15.970, 0.0, 3.144]], "distance": -0.1}));
+    wrong.extend(not_as_by_hand("0.1 and then", s, [-15.876, 0.0, 3.177], -0.1, 8511.726));
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #40027: the same groove at the other end, in a bore and beside the side of an extruded part, by
@@ -468,11 +478,11 @@ fn a_groove_is_kept_at_either_end_in_a_bore_and_in_an_extruded_part() {
         ("bore", wall_turned(bore, 30.0), [-14.030, 0.0, 3.144], 22518.867),
         ("extruded", extruded, [15.970, -3.144, 2.5], 823.112),
     ];
-    for (part, mut s, at, want) in parts {
-        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": -0.2}));
-        let v = volume(&mut s);
-        assert!((v - want).abs() < 5e-3, "{part}: {v} against {want}");
+    let mut wrong = Vec::new();
+    for (part, s, at, want) in parts {
+        wrong.extend(not_as_by_hand(part, s, at, -0.2, want));
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Walls that end where they did before #40027: the groove away from the end, a groove whose inner

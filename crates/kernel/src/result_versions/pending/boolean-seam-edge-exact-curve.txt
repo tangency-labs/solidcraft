@@ -1,0 +1,1 @@
+boolean: a seam edge put in where two pieces of a round face merge is its exact curve, not a fit (tangency-labs/solidcore#3780)

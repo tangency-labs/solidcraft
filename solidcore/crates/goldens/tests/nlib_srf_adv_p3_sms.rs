@@ -14,7 +14,7 @@ const PATH: &str = "fixture.sms";
 fn error(text: &str) -> String {
     let result = parse_sms(text, PATH);
     assert!(result.is_err(), "expected rejection: {text}");
-    result.err().map(|e| e.to_string()).unwrap_or_default()
+    result.err().map_or_default(|e| e.to_string())
 }
 
 fn tiny(flag: &str) -> String {

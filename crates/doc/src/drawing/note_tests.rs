@@ -54,8 +54,10 @@ fn noted() -> (Drawing, [u64; 3]) {
             cap_mm: None,
             wrap_mm: None,
             align: None,
+            rotation: 0.0,
             branches: Vec::new(),
             hardware: None,
+            joint: None,
             format: false,
         })]);
     }
@@ -112,6 +114,20 @@ fn notes_save_what_they_say_and_read_back_as_saved() {
         "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
     });
     assert!(Drawing::from_json(&older.to_string()).unwrap().notes.is_empty());
+}
+
+/// A file cannot attach a joint to the sheet or claim a process without a designation.
+#[test]
+fn joint_callout_is_checked_when_reading_a_drawing() {
+    let (d, [sheet, _, edge]) = noted();
+    let no_edge = refused(&d, |v| note(v, &ids::encode(sheet))["joint"] = json!("pressed"));
+    assert!(no_edge.contains("edge anchor"), "{no_edge}");
+    let blank = refused(&d, |v| {
+        let n = note(v, &ids::encode(edge));
+        n["joint"] = json!("folded");
+        n["content"] = json!([{"text": " "}]);
+    });
+    assert!(blank.contains("designation"), "{blank}");
 }
 
 /// An edge branch as a file saves it.
@@ -405,5 +421,32 @@ fn a_notes_wrap_width_saves_and_an_older_note_has_none() {
     assert_eq!([width(json!(0.99)), width(json!(5000.5)), width(json!(-60.0))], [rule.clone(), rule.clone(), rule]);
     for hostile in [json!("60"), json!([60.0]), json!({})] {
         assert!(width(hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
+    }
+}
+
+/// A note's rotation saves when it is turned and reads back; a level note saves no key, so an older
+/// drawing is the same bytes again; a turn that isn't 0 up to 360 degrees to 0.01°, or not a number,
+/// is refused (#34834).
+#[test]
+fn a_notes_rotation_saves_and_an_older_note_is_level() {
+    let (mut d, [on_sheet, _, on_edge]) = noted();
+    let at = d.notes.index_of(on_sheet).unwrap();
+    Arc::make_mut(d.notes.get_mut(at).unwrap()).rotation = 37.5;
+    let mut v = file(&d);
+    assert_eq!(note(&mut v, &ids::encode(on_sheet))["rotation"], json!(37.5));
+    assert_eq!(note(&mut v, &ids::encode(on_edge)).get("rotation"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.notes.by_id(on_edge).unwrap().rotation, 0.0);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    let id = ids::encode(on_sheet);
+    let turned = |degrees: Value| refused(&d, |v| note(v, &id)["rotation"] = degrees);
+    assert_eq!([0.0, 90.0, 359.99].map(|degrees| turned(json!(degrees))), ["read"; 3]);
+    let rule = format!("damaged drawing: note {id}: its rotation is 0 up to 360 degrees, kept to 0.01°");
+    for bad in [-30.0, 360.0, 12.345, 4000.0] {
+        assert_eq!(turned(json!(bad)), rule, "{bad}");
+    }
+    for hostile in [json!("30"), json!([30.0]), json!({}), json!(null)] {
+        assert!(turned(hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
     }
 }

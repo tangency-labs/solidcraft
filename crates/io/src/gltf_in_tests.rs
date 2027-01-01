@@ -601,6 +601,7 @@ fn component_key_budget_refuses_incomplete_keys() {
     let mut load = no_files;
     let mut reader = Reader {
         doc: &doc,
+        instancing: HashMap::new(),
         buffers: Buffers { blob: Some(&f.bin), data: HashMap::new(), total: 0, load: &mut load },
         meshes: Vec::new(),
         looks: Vec::new(),
@@ -613,6 +614,7 @@ fn component_key_budget_refuses_incomplete_keys() {
         key_work: MAX_KEY_WORK - 3,
         vertices: 0,
         triangles: 0,
+        sparse_zero_bytes: 0,
         skipped: Vec::new(),
         non_triangles: 0,
         degenerate: 0,
@@ -628,6 +630,289 @@ fn component_key_budget_refuses_incomplete_keys() {
     let error = reader.key(root, &scale(1.0), 0).unwrap_err();
     assert!(error.to_string().contains("component key work limit"));
     assert_eq!(reader.key_work, MAX_KEY_WORK);
+}
+
+#[test]
+fn sparse_accessor_overrides_base_buffer_view() {
+    let mut f = Fixture::default();
+    let m = f.cube_mesh("SparseCube", 0.01);
+    let n = f.node(json!({"mesh": m}));
+    f.roots = vec![n];
+
+    // Override vertices 1 and 3 (both at x = 0.01 m) to x = 0.05 m using U16 sparse indices.
+    let idx_bytes: Vec<u8> = [1u16, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let val_bytes: Vec<u8> = [[0.05f32, 0.0, 0.0], [0.05, 0.01, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let iv = f.view(&idx_bytes);
+    let vv = f.view(&val_bytes);
+    f.accessors[0]["sparse"] = json!({
+        "count": 2,
+        "indices": {"bufferView": iv, "componentType": 5123},
+        "values": {"bufferView": vv},
+    });
+    f.accessors[0]["max"] = json!([0.05, 0.01, 0.01]);
+
+    let g = read(&f.glb()).unwrap();
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    let ms = meshes(&g);
+    assert_eq!(ms.len(), 1);
+    let (lo, hi) = bounds(&ms[0]);
+    assert!(lo.iter().all(|v| close(*v, 0.0)), "{lo:?}");
+    assert!(close(hi[0], 50.0) && close(hi[1], 10.0) && close(hi[2], 10.0), "{hi:?}");
+}
+
+#[test]
+fn sparse_accessor_without_buffer_view_zero_initializes() {
+    let mut f = Fixture::default();
+    // Triangle: vertex 0 stays at (0, 0, 0) from zero-init; vertices 1 and 2 come from sparse U8 indices.
+    let idx_bytes = vec![1u8, 2u8];
+    let val_bytes: Vec<u8> = [[0.02f32, 0.0, 0.0], [0.0, 0.03, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let iv = f.view(&idx_bytes);
+    let vv = f.view(&val_bytes);
+    let pa = f.accessors.len();
+    f.accessors.push(json!({
+        "componentType": 5126,
+        "count": 3,
+        "type": "VEC3",
+        "min": [0.0, 0.0, 0.0],
+        "max": [0.02, 0.03, 0.0],
+        "sparse": {
+            "count": 2,
+            "indices": {"bufferView": iv, "componentType": 5121},
+            "values": {"bufferView": vv},
+        },
+    }));
+    let tri_bytes: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tv = f.view(&tri_bytes);
+    let ia = f.accessors.len();
+    f.accessors.push(json!({"bufferView": tv, "componentType": 5123, "count": 3, "type": "SCALAR"}));
+    f.meshes.push(json!({"name": "ZeroInit", "primitives": [{"attributes": {"POSITION": pa}, "indices": ia}]}));
+    let n = f.node(json!({"mesh": 0}));
+    f.roots = vec![n];
+
+    let g = read(&f.glb()).unwrap();
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    let ms = meshes(&g);
+    assert_eq!(ms.len(), 1);
+    let (lo, hi) = bounds(&ms[0]);
+    assert!(close(lo[0], 0.0) && close(lo[1], 0.0) && close(lo[2], 0.0), "{lo:?}");
+    assert!(close(hi[0], 20.0) && close(hi[1], 30.0) && close(hi[2], 0.0), "{hi:?}");
+    assert_eq!(ms[0].positions.len(), 9);
+    assert!(close(ms[0].positions[0], 0.0) && close(ms[0].positions[1], 0.0) && close(ms[0].positions[2], 0.0));
+}
+
+#[test]
+fn sparse_accessor_u32_indices_normalized_i16_and_sparse_index_accessor() {
+    let mut f = Fixture::default();
+    // POSITION: zero-init with U32 sparse indices and normalized I16 values (32767 -> 1.0 m = 1000 mm).
+    let pos_idx_bytes: Vec<u8> = [1u32, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let pos_val_bytes: Vec<u8> = [[32767i16, 0, 0], [0, 16384, 0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let piv = f.view(&pos_idx_bytes);
+    let pvv = f.view(&pos_val_bytes);
+    let pa = f.accessors.len();
+    f.accessors.push(json!({
+        "componentType": 5122,
+        "normalized": true,
+        "count": 3,
+        "type": "VEC3",
+        "min": [0, 0, 0],
+        "max": [32767, 16384, 0],
+        "sparse": {
+            "count": 2,
+            "indices": {"bufferView": piv, "componentType": 5125},
+            "values": {"bufferView": pvv},
+        },
+    }));
+
+    // INDICES: zero-init SCALAR U16 with sparse U8 indices overriding slots [1, 2] -> [1, 2] (leaving slot 0 as 0).
+    let idx_idx_bytes = vec![1u8, 2u8];
+    let idx_val_bytes: Vec<u8> = [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let iiv = f.view(&idx_idx_bytes);
+    let ivv = f.view(&idx_val_bytes);
+    let ia = f.accessors.len();
+    f.accessors.push(json!({
+        "componentType": 5123,
+        "count": 3,
+        "type": "SCALAR",
+        "sparse": {
+            "count": 2,
+            "indices": {"bufferView": iiv, "componentType": 5121},
+            "values": {"bufferView": ivv},
+        },
+    }));
+
+    f.meshes.push(json!({"name": "SparseAll", "primitives": [{"attributes": {"POSITION": pa}, "indices": ia}]}));
+    let n = f.node(json!({"mesh": 0}));
+    f.roots = vec![n];
+
+    let g = read(&f.glb()).unwrap();
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    let ms = meshes(&g);
+    assert_eq!(ms.len(), 1);
+    let (lo, hi) = bounds(&ms[0]);
+    assert!(lo.iter().all(|v| close(*v, 0.0)), "{lo:?}");
+    assert!(close(hi[0], 1000.0) && close(hi[1], (16384.0 / 32767.0) * 1000.0) && close(hi[2], 0.0), "{hi:?}");
+}
+
+#[test]
+fn sparse_accessor_zero_init_oom_budget_rejected() {
+    // Single accessor exceeding MAX_SPARSE_ZERO_BYTES (3_000_000 * 3 * 8 = 72 MiB > 64 MiB).
+    let mut f = Fixture::default();
+    let iv = f.view(&0u32.to_le_bytes());
+    let vv = f.view(&[0.01f32, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let pa = f.accessors.len();
+    f.accessors.push(json!({
+        "componentType": 5126,
+        "count": 3_000_000,
+        "type": "VEC3",
+        "min": [0.0, 0.0, 0.0],
+        "max": [0.01, 0.0, 0.0],
+        "sparse": {
+            "count": 1,
+            "indices": {"bufferView": iv, "componentType": 5125},
+            "values": {"bufferView": vv},
+        },
+    }));
+    let tv = f.view(&[0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let ia = f.accessors.len();
+    f.accessors.push(json!({"bufferView": tv, "componentType": 5123, "count": 3, "type": "SCALAR"}));
+    f.meshes.push(json!({"name": "Bomb", "primitives": [{"attributes": {"POSITION": pa}, "indices": ia}]}));
+    let n = f.node(json!({"mesh": 0}));
+    f.roots = vec![n];
+
+    let glb = f.glb();
+    assert!(glb.len() < 1024, "tiny hostile glb: {} bytes", glb.len());
+    let err = read(&glb).err().unwrap().to_string();
+    assert!(err.contains("memory limit"), "{err}");
+
+    // Cumulative budget across two nodes: each 1_500_000 * 3 * 8 = 36 MiB (72 MiB > 64 MiB).
+    let mut f2 = Fixture::default();
+    let iv2 = f2.view(&[1u32, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let vv2 = f2.view(&[[0.01f32, 0.0, 0.0], [0.0, 0.01, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let pa2 = f2.accessors.len();
+    f2.accessors.push(json!({
+        "componentType": 5126,
+        "count": 1_500_000,
+        "type": "VEC3",
+        "min": [0.0, 0.0, 0.0],
+        "max": [0.01, 0.01, 0.0],
+        "sparse": {
+            "count": 2,
+            "indices": {"bufferView": iv2, "componentType": 5125},
+            "values": {"bufferView": vv2},
+        },
+    }));
+    let tv2 = f2.view(&[0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let ia2 = f2.accessors.len();
+    f2.accessors.push(json!({"bufferView": tv2, "componentType": 5123, "count": 3, "type": "SCALAR"}));
+    f2.meshes.push(json!({"name": "A", "primitives": [{"attributes": {"POSITION": pa2}, "indices": ia2}]}));
+    f2.meshes.push(json!({"name": "B", "primitives": [{"attributes": {"POSITION": pa2}, "indices": ia2}]}));
+    let n0 = f2.node(json!({"mesh": 0}));
+    let n1 = f2.node(json!({"mesh": 1}));
+    f2.roots = vec![n0, n1];
+    let g2 = read(&f2.glb()).unwrap();
+    assert_eq!(meshes(&g2).len(), 1, "first mesh succeeds within 64 MiB, second exceeds cumulative budget");
+    assert!(g2.feature.warnings.iter().any(|w| w.contains("memory limit")), "{:?}", g2.feature.warnings);
+}
+
+#[test]
+fn sparse_accessor_rejects_malformed_inputs_and_non_sparse_null_control() {
+    let make_valid_sparse = || {
+        let mut f = Fixture::default();
+        let m = f.cube_mesh("Cube", 0.01);
+        let n = f.node(json!({"mesh": m}));
+        f.roots = vec![n];
+        let iv = f.view(&[1u16, 3].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let vv = f.view(&[[0.02f32, 0.0, 0.0], [0.02, 0.01, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        f.accessors[0]["sparse"] = json!({
+            "count": 2,
+            "indices": {"bufferView": iv, "componentType": 5123},
+            "values": {"bufferView": vv},
+        });
+        (f, iv, vv)
+    };
+
+    // 1. sparse.count == 0
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        f.accessors[0]["sparse"]["count"] = json!(0);
+        assert!(read(&f.glb()).is_err(), "sparse.count == 0 must fail");
+    }
+    // 2. sparse.count > accessor.count
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        f.accessors[0]["sparse"]["count"] = json!(9);
+        assert!(read(&f.glb()).is_err(), "sparse.count > count must fail");
+    }
+    // 3. out-of-bounds sparse index (>= accessor.count)
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        let bad_iv = f.view(&[1u16, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        f.accessors[0]["sparse"]["indices"]["bufferView"] = json!(bad_iv);
+        assert!(read(&f.glb()).is_err(), "out-of-bounds sparse index must fail");
+    }
+    // 4. duplicate sparse indices [1, 1]
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        let dup_iv = f.view(&[1u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        f.accessors[0]["sparse"]["indices"]["bufferView"] = json!(dup_iv);
+        assert!(read(&f.glb()).is_err(), "duplicate sparse indices must fail");
+    }
+    // 5. decreasing sparse indices [3, 1]
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        let dec_iv = f.view(&[3u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        f.accessors[0]["sparse"]["indices"]["bufferView"] = json!(dec_iv);
+        assert!(read(&f.glb()).is_err(), "decreasing sparse indices must fail");
+    }
+    // 6. byteStride on sparse indices bufferView
+    {
+        let (mut f, iv, _) = make_valid_sparse();
+        f.views[iv]["byteStride"] = json!(4);
+        assert!(read(&f.glb()).is_err(), "byteStride on sparse indices must fail");
+    }
+    // 7. byteStride on sparse values bufferView
+    {
+        let (mut f, _, vv) = make_valid_sparse();
+        f.views[vv]["byteStride"] = json!(12);
+        assert!(read(&f.glb()).is_err(), "byteStride on sparse values must fail");
+    }
+    // 8. byteOffset != 0 when bufferView is omitted
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        f.accessors[0].as_object_mut().unwrap().remove("bufferView");
+        f.accessors[0]["byteOffset"] = json!(4);
+        assert!(read(&f.glb()).is_err(), "byteOffset != 0 without bufferView must fail");
+    }
+    // 9. NaN in sparse values
+    {
+        let (mut f, _, _) = make_valid_sparse();
+        let nan_vv = f.view(&[[f32::NAN, 0.0, 0.0], [0.02, 0.01, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        f.accessors[0]["sparse"]["values"]["bufferView"] = json!(nan_vv);
+        assert!(read(&f.glb()).is_err(), "NaN in sparse values must fail");
+    }
+    // 10. Truncated sparse indices view
+    {
+        let (mut f, iv, _) = make_valid_sparse();
+        f.views[iv]["byteLength"] = json!(2);
+        assert!(read(&f.glb()).is_err(), "truncated sparse indices view must fail");
+    }
+    // 11. Truncated sparse values view
+    {
+        let (mut f, _, vv) = make_valid_sparse();
+        f.views[vv]["byteLength"] = json!(12);
+        assert!(read(&f.glb()).is_err(), "truncated sparse values view must fail");
+    }
+    // 12. Non-sparse null control: accessor with neither bufferView nor sparse must still fail.
+    {
+        let mut f = Fixture::default();
+        let m = f.cube_mesh("Cube", 0.01);
+        let n = f.node(json!({"mesh": m}));
+        f.roots = vec![n];
+        let baseline = read(&f.glb()).unwrap();
+        assert!(close(volume(&meshes(&baseline)[0]), 1000.0));
+        f.accessors[0].as_object_mut().unwrap().remove("bufferView");
+        assert!(read(&f.glb()).is_err(), "accessor without bufferView or sparse must fail");
+    }
 }
 
 fn corner_normals(m: &MeshData) -> Vec<Vec3> {
@@ -879,4 +1164,186 @@ fn invalid_and_mismatched_normals_fall_back_without_panicking() {
     g_scalar.flatten();
     assert_eq!(meshes(&g_scalar).len(), 1);
     assert!(meshes(&g_scalar)[0].corner_normals.is_empty());
+}
+
+#[test]
+fn gpu_instancing_places_rigid_instances_as_shared_component_occurrences() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Bolt", 0.01);
+    let translations: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.04, 0.0, 0.0], [0.06, 0.0, 0.0]];
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let rotations: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, s, s], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&rotations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 4, "type": "VEC3"}));
+    let r_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5126, "count": 4, "type": "VEC4"}));
+    let root = f.node(json!({
+        "name": "Bolts",
+        "mesh": mesh,
+        "extensions": {
+            "EXT_mesh_gpu_instancing": {
+                "attributes": { "TRANSLATION": t_acc, "ROTATION": r_acc }
+            }
+        }
+    }));
+    f.roots = vec![root];
+    let mut j = f.json(None);
+    j["extensionsUsed"] = json!(["EXT_mesh_gpu_instancing"]);
+    j["extensionsRequired"] = json!(["EXT_mesh_gpu_instancing"]);
+    let g = read(&glb_container(j.to_string().as_bytes(), &f.bin)).unwrap();
+    assert_eq!(meshes(&g).len(), 1);
+    assert_eq!(g.plan.slots.len(), 1);
+    assert_eq!(g.plan.places.len(), 4);
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    for (k, expected_x) in [0.0, 20.0, 40.0, 60.0].into_iter().enumerate() {
+        let m = g.plan.places[k].transform;
+        assert!((m[3][0] - expected_x).abs() < 1e-4, "instance {k} x={}", m[3][0]);
+    }
+    // Instance 1 has a 90° Z rotation: +X maps to +Y.
+    let m1 = g.plan.places[1].transform;
+    assert!(m1[0][0].abs() < 1e-5 && (m1[0][1] - 1.0).abs() < 1e-5, "{m1:?}");
+}
+
+#[test]
+fn gpu_instancing_keeps_slot_meshes_aligned_and_walks_children_once() {
+    let mut f = Fixture::default();
+    let bolt = f.cube_mesh("Bolt", 0.01);
+    let pin = f.cube_mesh("Pin", 0.01);
+    let cap = f.cube_mesh("Cap", 0.005);
+    let translations: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.04, 0.0, 0.0]];
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 3, "type": "VEC3"}));
+
+    let child_cap = f.node(json!({"name": "CapNode", "mesh": cap, "translation": [0.0, 0.05, 0.0]}));
+    let inst_root = f.node(json!({
+        "name": "BoltArray",
+        "mesh": bolt,
+        "children": [child_cap],
+        "extensions": { "EXT_mesh_gpu_instancing": { "attributes": { "TRANSLATION": t_acc } } }
+    }));
+    let pin0 = f.node(json!({"name": "Pin.0", "mesh": pin, "translation": [0.1, 0.0, 0.0]}));
+    let pin1 = f.node(json!({"name": "Pin.1", "mesh": pin, "translation": [0.2, 0.0, 0.0]}));
+    f.roots = vec![inst_root, pin0, pin1];
+    let g = read(&f.glb()).unwrap();
+    // BoltArray slot + Bolt instance slot + Cap slot + shared Pin slot = 4 slots.
+    assert_eq!(g.plan.slots.len(), 4, "{:?}", g.plan.slots);
+    // Repeated Pin nodes with different node names rename the shared slot to its mesh name "Pin".
+    assert!(g.plan.slots.iter().any(|s| s == "Pin"), "{:?}", g.plan.slots);
+    // Child Cap is placed ONCE (not multiplied by the 3 GPU instances).
+    let cap_slot = g.plan.slots.iter().position(|s| s == "CapNode").unwrap();
+    assert_eq!(g.plan.places.iter().filter(|p| p.slot == cap_slot).count(), 1);
+    let bolt_slot = g.plan.slots.iter().position(|s| s == "Bolt").unwrap();
+    assert_eq!(g.plan.places.iter().filter(|p| p.slot == bolt_slot).count(), 3);
+}
+
+#[test]
+fn gpu_instancing_handles_mixed_scales_normalized_i16_rotation_and_custom_attributes() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Block", 0.01);
+    let translations: [[f32; 3]; 5] = [[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.1, 0.0, 0.0], [0.15, 0.0, 0.0], [0.2, 0.0, 0.0]];
+    let scales: [[f32; 3]; 5] = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [0.0, 0.0, 0.0]];
+    let rotations: [[i16; 4]; 5] = [[0, 0, 0, 32767]; 5];
+    let custom: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let s_view = f.view(&scales.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&rotations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let c_view = f.view(&custom.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 5, "type": "VEC3"}));
+    let s_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": s_view, "componentType": 5126, "count": 5, "type": "VEC3"}));
+    let r_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5122, "normalized": true, "count": 5, "type": "VEC4"}));
+    let c_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": c_view, "componentType": 5126, "count": 5, "type": "SCALAR"}));
+
+    let root = f.node(json!({
+        "mesh": mesh,
+        "extensions": {
+            "EXT_mesh_gpu_instancing": {
+                "attributes": { "TRANSLATION": t_acc, "SCALE": s_acc, "ROTATION": r_acc, "_COLOR_0": c_acc }
+            }
+        }
+    }));
+    f.roots = vec![root];
+    let g = read(&f.glb()).unwrap();
+    // 4 valid placements: instances 0 & 1 share 1 slot, instance 2 (non-uniform) gets its own slot,
+    // instance 3 (mirror) gets its own slot, instance 4 (zero scale) is skipped cleanly.
+    assert_eq!(g.plan.slots.len(), 3);
+    assert_eq!(g.plan.places.len(), 4);
+    assert_eq!(meshes(&g).len(), 3);
+    assert!(g.feature.warnings.iter().any(|w| w.contains("1 instance(s) scaled to nothing")), "{:?}", g.feature.warnings);
+}
+
+#[test]
+fn gpu_instancing_rejects_malformed_and_caps_huge_counts_without_spurious_warnings() {
+    // Malformed extension JSON variants fail cleanly before Document::from_json.
+    for bad in [
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":42}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":null}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":-1}}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":"bad"}}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"_COLOR_0":999}}}}]}"#,
+    ] {
+        let err = parse_document(bad.as_bytes()).err().unwrap().to_string();
+        assert!(err.contains("EXT_mesh_gpu_instancing"), "{bad} -> {err}");
+    }
+
+    // Mismatched custom attribute count, empty attributes, and invalid ROTATION type are refused cleanly.
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Cube", 0.01);
+    let t_view = f.view(&[[0.0f32, 0.0, 0.0]; 3].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let c_view = f.view(&[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&[[0i16, 0, 0, 1]; 3].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 3, "type": "VEC3"}));
+    let c_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": c_view, "componentType": 5126, "count": 2, "type": "SCALAR"}));
+    let r_unnorm_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5122, "count": 3, "type": "VEC4"}));
+
+    // Mismatched custom attribute count.
+    f.nodes = vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc, "_COLOR_0": c_acc}}}})];
+    f.roots = vec![0];
+    assert!(read(&f.glb()).is_err());
+
+    // Unnormalized I16 ROTATION.
+    f.nodes =
+        vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc, "ROTATION": r_unnorm_acc}}}})];
+    assert!(read(&f.glb()).is_err());
+
+    // Empty attributes.
+    f.nodes = vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {}}}})];
+    assert!(read(&f.glb()).is_err());
+
+    // Truncated TRANSLATION buffer with huge count: decode fails cleanly and does NOT set cut_off warning.
+    let mut f_trunc = Fixture::default();
+    let mesh = f_trunc.cube_mesh("Big", 0.01);
+    let ok_mesh = f_trunc.cube_mesh("Keep", 0.01);
+    let tiny_view = f_trunc.view(&[0u8; 12]);
+    let big_acc = f_trunc.accessors.len();
+    f_trunc.accessors.push(json!({"bufferView": tiny_view, "componentType": 5126, "count": MAX_PLACEMENTS + 50, "type": "VEC3"}));
+    let bad_node = f_trunc.node(json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": big_acc}}}}));
+    let ok_node = f_trunc.node(json!({"mesh": ok_mesh}));
+    f_trunc.roots = vec![bad_node, ok_node];
+    let g = read(&f_trunc.glb()).unwrap();
+    assert!(!g.feature.warnings.iter().any(|w| w.contains("only the first")), "spurious cut_off warning: {:?}", g.feature.warnings);
+    assert!(g.feature.warnings.iter().any(|w| w.contains("TRANSLATION")), "{:?}", g.feature.warnings);
+
+    // Valid huge count (> MAX_PLACEMENTS) caps placements cleanly and emits cut_off warning.
+    let mut f_cap = Fixture::default();
+    let mesh = f_cap.cube_mesh("Many", 0.01);
+    let many_count = MAX_PLACEMENTS + 5;
+    let t_view = f_cap.view(&vec![0u8; many_count * 12]);
+    let t_acc = f_cap.accessors.len();
+    f_cap.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": many_count, "type": "VEC3"}));
+    f_cap.roots = vec![f_cap.node(json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc}}}}))];
+    let g_cap = read(&f_cap.glb()).unwrap();
+    assert!(g_cap.plan.places.len() <= MAX_PLACEMENTS);
+    assert!(g_cap.feature.warnings.iter().any(|w| w.contains("only the first")), "{:?}", g_cap.feature.warnings);
 }

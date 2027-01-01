@@ -145,7 +145,7 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
+use crate::geom::tol::{coincidence_reach_3d, xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{
@@ -1692,6 +1692,46 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 (&faces1, paired1, &mut boxes1),
                 (&faces2, paired2, &mut boxes2),
             ] {
+                // A missing trim needs one mutable scratch copy. Keep that case on
+                // the serial path and share only fully prepared faces across workers.
+                if !crate::beside::declines(k) {
+                    let jobs: Vec<_> = faces
+                        .iter()
+                        .zip(&paired)
+                        .enumerate()
+                        .filter_map(|(i, (&f, &paired))| {
+                            if !paired {
+                                return None;
+                            }
+                            let (body, EntityRef::Face(face)) = brep.topology_entity(f)? else {
+                                return None;
+                            };
+                            Some((i, body, face))
+                        })
+                        .collect();
+                    if jobs.len() >= 2
+                        && jobs.iter().all(|&(_, body, face)| {
+                            crate::topology::trimming_tools::face_uv_curves_present(body, face)
+                                .unwrap_or(false)
+                        })
+                    {
+                        if let Some(results) = crate::beside::work_beside(k, jobs.len(), |wk, i| {
+                            let &(_, body, face) = jobs
+                                .get(i)
+                                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "missing face box job"))?;
+                            crate::query::face::p1::proved_bounding_box(wk, body, face, &mut None)
+                        }) {
+                            for ((i, _, _), (proved, counted)) in jobs.into_iter().zip(results) {
+                                k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+                                k.work_counters.add_counted(&counted);
+                                if let (Some(b), Some(proved)) = (boxes.get_mut(i), proved?) {
+                                    *b = b.intersect(&proved).unwrap_or(proved);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut scratch = None;
                 for ((&f, paired), b) in faces.iter().zip(paired).zip(boxes.iter_mut()) {
                     k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
@@ -1895,27 +1935,63 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         }
                     }
                 }
-                // Not upstream: two parallel planar faces that already share a pre-mated
+                // Not upstream: two parallel planar faces are one place within the coincidence
+                // rule (`coincidence_reach_3d`, the larger of their zone tolerances), whatever
+                // the shape of their edges. At `tol` alone, two discs farther apart than `tol`
+                // but within the rule were two faces here while their rims were one, and a union
+                // left two solids (tangency-labs/solidcraft#39797). Faces that share a pre-mated
                 // coincident line edge pair (`coincident_line_edges`) check plane coincidence at
-                // the same threshold that mated their edges, so parallel faces within
-                // `[tol, edge_tol]` imprint their remaining edges rather than disagreeing with
-                // their mated edges. Guarding on parallel normals keeps `Plane::coincidence_check`
-                // from widening its angular tolerance on tilted planar faces.
+                // the threshold that mated their edges, where that is larger, so they imprint
+                // their remaining edges rather than disagreeing with their mated edges. Guarding
+                // on parallel normals keeps `Plane::coincidence_check` from widening its angular
+                // tolerance on tilted planar faces.
                 let coinc_tol = match (
-                    coincident_face_pairs.get(&(f1, f2)).copied(),
                     brep.surface(surf1).and_then(plane_of),
                     brep.surface(surf2).and_then(plane_of),
                 ) {
-                    (Some(edge_tol), Some(p1), Some(p2))
-                        if edge_tol.is_finite()
-                            && p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO =>
-                    {
-                        max2(tol, edge_tol)
+                    (Some(p1), Some(p2)) if p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO => {
+                        let size = [boxes1.get(ii), boxes2.get(jj)]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|b| [b.min(), b.max()])
+                            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+                            .fold(0.0, max2);
+                        let one_place = coincidence_reach_3d(
+                            k,
+                            object_zone_tol_3d(k, brep, Some(f1))?,
+                            object_zone_tol_3d(k, brep, Some(f2))?,
+                            size,
+                        );
+                        let mated = coincident_face_pairs.get(&(f1, f2)).copied();
+                        [Some(one_place), mated]
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.is_finite())
+                            .fold(tol, max2)
                     }
                     _ => tol,
                 };
-                let (are_coincident, _coincident_distance) =
+                let (mut are_coincident, _coincident_distance) =
                     surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
+                // Not upstream (#36787): the check above compares whole surfaces, and two round
+                // walls whose axes lean apart by a hair part beyond the tolerance far from
+                // where the faces meet. The faces meet only where both their boxes reach: walls
+                // that are one within the tolerance there are a coincident pair, and the
+                // crossing the surfaces have in that band is no event (docs/booleans.md §5).
+                if !are_coincident && !k.caches.leaning_walls_apart.get() {
+                    if let (Some(box1), Some(box2), Some(t1), Some(t2), Some(s1), Some(s2)) = (
+                        boxes1.get(ii),
+                        boxes2.get(jj),
+                        ProtoBrep::topology_tolerance(&*brep, f1),
+                        ProtoBrep::topology_tolerance(&*brep, f2),
+                        brep.surface(surf1),
+                        brep.surface(surf2),
+                    ) {
+                        let reach = xsect_tol_3d_from_zones(k, t1, t2);
+                        are_coincident =
+                            crate::query::face::p1::walls_are_one(s1, s2, reach, box1, box2);
+                    }
+                }
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,
@@ -2470,10 +2546,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(false);
         }
         let within = |p: (f64, f64)| p.0 <= p.1;
-        if (within(ac) && within(bd)) || (within(ad) && within(bc)) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!((within(ac) && within(bd)) || (within(ad) && within(bc))))
     }
 
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the

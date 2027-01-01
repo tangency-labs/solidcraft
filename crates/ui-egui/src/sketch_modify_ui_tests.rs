@@ -1371,6 +1371,32 @@ fn rect(h: &mut crate::scenario::Harness, count: &str, spacing: &str, count2: &s
     }
 }
 
+/// The Offset window's Ends choice closes the offset, and starts open each time (#14925).
+#[test]
+fn offset_ends_choice_closes_the_offset() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let params = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    for (pick, shape) in [(1, "line"), (2, "arc")] {
+        h.app.run("sketch.line", json!({"points": [[0, 20 * pick], [20, 20 * pick]], "ids": [shape]})).unwrap();
+        h.step(&json!({"start": "sketch.offset"})).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: shape.into(), sketch: None }];
+        h.settle();
+        assert!(params(&h).get("ends").is_none());
+        let Kind::SketchModify(Mod::Offset { ends, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Offset window") };
+        *ends = pick;
+        h.settle();
+        assert_eq!(params(&h)["ends"], shape);
+        let before = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let after = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        assert_eq!(after, before + 3, "the copy and its two ends");
+    }
+}
+
 #[test]
 fn offset_free_ends_is_opt_in_for_each_use() {
     let mut h = Harness::new();
@@ -1632,6 +1658,101 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     assert_eq!(commands[0].1["reversed"], true);
     assert_eq!(commands[0].1["alignment2"], "center");
     assert_eq!(commands[0].1["reversed2"], true);
+}
+
+/// #44106: in an inch design a spacing saved without a unit is in mm. The window shows it with the
+/// unit, so OK leaves the copy where it was; `p + 1/8` typed there is in inches.
+#[test]
+fn a_pattern_spacing_saved_without_a_unit_keeps_its_length_through_the_window() {
+    let copy = |h: &crate::scenario::Harness| {
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let id = format!("{}.center", sk.patterns[0].instances[0].curves[0]);
+        sk.point(sk.resolve_point(&id).unwrap()).unwrap().x
+    };
+    let (mut h, id) = open("sketch.pattern.rectangular");
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1"})).unwrap();
+    let out = h.app.run("sketch.pattern.rectangular", json!({"entities": [id], "count": 2, "spacing": "9 mm"})).unwrap();
+    let pattern = out["pattern"].as_str().unwrap().to_owned();
+    let old = [("1/4", "(1/4) * 1 mm", 0.25), ("p + 1/8", "p + 1/8 mm", 25.525), ("max(p, 30)", "(max((p / 1 mm), 30)) * 1 mm", 30.0)];
+    for (text, shown, x) in old {
+        h.app.session.doc_mut().params.iter_mut().find(|p| p.model && p.name != "p").unwrap().expr = text.into();
+        h.app.run("parameters.change", json!({"name": "p", "expression": "1 in"})).unwrap();
+        assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+        let d = h.app.dialog.take().unwrap();
+        assert!(matches!(&d.kind, Kind::SketchModify(Mod::PatternRect { spacing, .. }) if spacing == shown), "{:?}", d.kind);
+        let commands = apply_commands(&h.app, &d).unwrap();
+        h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+        assert!((copy(&h) - x).abs() < 1e-6, "{text}: {}", copy(&h));
+    }
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+    rect(&mut h, "2", "p + 1/8", "1", "10 mm");
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!((copy(&h) - 28.575).abs() < 1e-6, "typed in the window: {}", copy(&h));
+}
+
+/// #44106: every length typed in the window in an inch design is in inches, `p + 1/8` too: both
+/// spacings, both extents and both lists. One in which the unit has no place is refused, unless the
+/// distance type doesn't use it. The command itself reads a formula's numbers in mm, as scripts rely on.
+#[test]
+fn pattern_lengths_typed_in_the_window_are_in_the_designs_unit() {
+    use solidcraft_engine::sketch::PatternDistance;
+    let (mut h, id) = open("sketch.pattern.rectangular");
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1"})).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: id.clone(), sketch: None }];
+    let start = h.app.dialog.clone().unwrap();
+    // The dialog with `text` as the first direction's length, or the second's.
+    let sent = |h: &Harness, how: PatternDistance, second: bool, text: &str| {
+        let mut d = start.clone();
+        let Kind::SketchModify(Mod::PatternRect { distance, distance2, count, count2, spacing, spacing2, extent, extent2, list, list2, .. }) =
+            &mut d.kind
+        else {
+            panic!("the pattern window")
+        };
+        (*count, *count2) = if second { ("1".into(), "2".into()) } else { ("2".into(), "1".into()) };
+        let (distance, spacing, extent, list) = if second { (distance2, spacing2, extent2, list2) } else { (distance, spacing, extent, list) };
+        *distance = how;
+        match how {
+            PatternDistance::CountExtent => (*extent, *spacing) = (text.into(), "max(p, 1/4)".into()),
+            PatternDistance::CountList => *list = text.into(),
+            _ => *spacing = text.into(),
+        }
+        apply_commands(&h.app, &d)
+    };
+    for how in [PatternDistance::CountSpacing, PatternDistance::CountExtent, PatternDistance::CountList] {
+        for second in [false, true] {
+            for (text, mm) in [("0.25", 6.35), ("1/4", 6.35), ("p + 1/8", 28.575), ("p / 4", 6.35), ("3 mm", 3.0)] {
+                let what = format!("{how:?} {second} {text}");
+                let commands = sent(&h, how, second, text).unwrap();
+                h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+                let sid = h.app.session.active_sketch.unwrap();
+                let at = {
+                    let state = h.app.session.world_state().unwrap();
+                    let sk = &state.sketch(sid).unwrap().sketch;
+                    let copy = &sk.patterns[0].instances[0].curves[0];
+                    sk.point(sk.resolve_point(&format!("{copy}.center")).unwrap()).unwrap()
+                };
+                assert!((at.len() - mm).abs() < 1e-6, "{what}: {at:?}");
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            let e = sent(&h, how, second, "max(p, 1/4)").unwrap_err();
+            assert!(e.contains("write the unit of each length in `max(p, 1/4)`"), "{how:?} {second}: {e}");
+        }
+    }
+    let script = json!({"entities": [id], "count": 2, "spacing": "p + 1/8"});
+    let out = h.app.run("sketch.pattern.rectangular", script).unwrap();
+    let copy = out["curves"][0].as_str().unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(sid).unwrap().sketch;
+    let at = sk.point(sk.resolve_point(&format!("{copy}.center")).unwrap()).unwrap();
+    assert!((at.x - 25.525).abs() < 1e-6, "a script: {at:?}");
 }
 
 #[test]
@@ -2984,4 +3105,296 @@ fn shift_down_over_group_rows_selects_the_members_of_every_group_in_the_range() 
     h.step(&json!({"key":"ArrowUp"})).unwrap();
     h.frames(3);
     assert_eq!(curves(&h), ["g1"], "a plain key selects the one group's members");
+}
+
+/// Patterns inside a closed sketch group (#38115): selecting a standalone pattern curve offers
+/// Make Group alongside Edit Sketch Pattern; grouping via a single copy pulls in the whole
+/// pattern, hides its spacing dimensions and pattern badge while closed (until shown), hides Edit
+/// Sketch Pattern in favour of Edit Group Contents on context menu and double-click, restores Edit
+/// Sketch Pattern while open, and makes its Browser row select the whole group and open Edit Group
+/// Contents on double-click.
+#[test]
+fn grouped_pattern_offers_make_group_hides_pattern_edits_and_glyphs_while_closed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"PatternGroup"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[20,18]})).unwrap();
+    let rect = curve_ids(&h);
+    let pat = h.app.run("sketch.pattern.rectangular", json!({"entities":rect,"count":2,"spacing":25,"count2":2,"spacing2":20})).unwrap();
+    let pat_id = pat["pattern"].as_str().unwrap().to_string();
+    let copy_curves: Vec<String> = pat["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let copy_curve = copy_curves[0].clone();
+    let pat_dims: Vec<String> = pat["dimensions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(pat_dims.len(), 2, "2x2 rectangular pattern creates two spacing dimensions");
+    let pat_glyph = pat["constraints"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.frames(3);
+
+    let text_of = |id: &str| crate::dim_view::text_rects().into_iter().find(|(d, _)| d == id).map(|(_, r)| r.center());
+    let glyph_of = |id: &str| crate::sketch_tools::glyph_positions().into_iter().find(|(g, _)| g == id).map(|(_, p)| p);
+    let dim_centers: Vec<(String, egui::Pos2)> =
+        pat_dims.iter().map(|d| (d.clone(), text_of(d).expect("pattern spacing dimension shows before grouping"))).collect();
+    let glyph_pos = glyph_of(&pat_glyph).expect("pattern badge shows before grouping");
+
+    // Selecting a single curve of the standalone pattern offers Make Group alongside Edit Sketch Pattern.
+    h.app.session.selection = vec![Sel::SketchCurve { id: copy_curve.clone(), sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "sketch.group.make" && i.enabled), "standalone pattern offers Make Group");
+    assert!(menu.iter().any(|i| i.id == "ui.editSketchPattern" && i.enabled), "standalone pattern offers Edit Sketch Pattern");
+
+    // Grouping via a single copy curve pulls the entire pattern into the closed group.
+    let made = h.app.run("sketch.group.make", json!({"curves":[&copy_curve]})).unwrap();
+    let group = made["group"].as_str().unwrap().to_string();
+    let expected_group_curves = {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let grp = sk.groups.iter().find(|g| g.id == group).expect("closed group exists");
+        assert!(!grp.is_open() && !grp.show_held);
+        assert!(grp.patterns.iter().any(|gp| gp.pattern == pat_id), "group carries the pattern");
+        let mut expected: Vec<String> = rect.iter().chain(&copy_curves).cloned().collect();
+        expected.sort();
+        let mut actual = grp.curves.clone();
+        actual.sort();
+        assert_eq!(actual, expected, "making a group from one copy curve pulls in the whole pattern");
+        actual
+    };
+    h.app.session.selection.clear();
+    h.settle();
+
+    // While closed (show_held: false), pattern spacing dimensions and the pattern badge are hidden.
+    let hidden = |h: &mut Harness| {
+        h.frames(3);
+        for (dim_id, pos) in &dim_centers {
+            assert!(
+                text_of(dim_id).is_none() && crate::dim_view::hit(*pos) != Some(dim_id.clone()),
+                "pattern spacing dimension {dim_id} is hidden while closed"
+            );
+        }
+        assert!(
+            glyph_of(&pat_glyph).is_none() && crate::sketch_tools::glyph_at(glyph_pos) != Some(pat_glyph.clone()),
+            "pattern badge is hidden while closed"
+        );
+    };
+    let shown = |h: &mut Harness| {
+        h.frames(3);
+        for (dim_id, _) in &dim_centers {
+            assert!(text_of(dim_id).is_some(), "pattern spacing dimension {dim_id} shows");
+        }
+        assert!(glyph_of(&pat_glyph).is_some(), "pattern badge shows");
+    };
+    hidden(&mut h);
+
+    // Toggling show_constraints draws them again; toggling back hides them.
+    h.app.run("sketch.group.properties", json!({"group":group,"show_constraints":true})).unwrap();
+    shown(&mut h);
+    h.app.run("sketch.group.properties", json!({"group":group,"show_constraints":false})).unwrap();
+    hidden(&mut h);
+
+    // Context menu on a curve of the grouped pattern offers Edit Group Contents and hides Edit Sketch Pattern.
+    h.app.session.selection = vec![Sel::SketchCurve { id: copy_curve.clone(), sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "ui.editContents" && i.enabled), "closed grouped pattern offers Edit Group Contents");
+    assert!(!menu.iter().any(|i| i.id == "ui.editSketchPattern"), "closed grouped pattern hides Edit Sketch Pattern");
+
+    // Double-clicking a curve of the grouped pattern opens Edit Group Contents (not Edit Sketch Pattern).
+    let click_world = {
+        let state = h.app.session.model.state();
+        let ss = state.sketch(sid).unwrap();
+        let ci = ss.sketch.curve_index(&copy_curve).unwrap();
+        let p = ss.sketch.curves[ci].kind.point_ids()[0];
+        let w = ss.plane.to_world(ss.sketch.point(p).unwrap());
+        [w.x, w.y, w.z]
+    };
+    let is_open = |h: &Harness| h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|g| g.id == group).is_some_and(|g| g.is_open());
+    h.app.session.selection.clear();
+    h.frames(30);
+    h.step(&json!({"click":{"world":click_world},"double":true})).unwrap();
+    assert!(is_open(&h), "double-click on closed grouped pattern opens Edit Group Contents: {:?}", h.app.status);
+    assert!(h.app.dialog.is_none(), "double-click on closed grouped pattern does not open Edit Sketch Pattern");
+
+    // While open (Edit Group Contents), selecting a curve of the pattern restores Edit Sketch Pattern.
+    h.app.session.selection = vec![Sel::SketchCurve { id: copy_curve, sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "ui.editSketchPattern" && i.enabled), "open group restores Edit Sketch Pattern");
+
+    // Close the group again: clicking the pattern's Browser row selects the whole group, and
+    // double-clicking it opens Edit Group Contents.
+    h.app.run("sketch.group.close", json!({})).unwrap();
+    assert!(!is_open(&h));
+    h.app.session.selection.clear();
+    h.frames(6);
+    let pat_handle = format!("browser:sketch-pattern:{sid}:{pat_id}");
+    assert!(crate::scenario::handle_at(&pat_handle).is_some(), "pattern row is published in the Browser");
+    h.step(&json!({"click":{"handle":pat_handle}})).unwrap();
+    h.frames(3);
+    let mut selected_curves: Vec<String> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchCurve { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    selected_curves.sort();
+    assert_eq!(selected_curves, expected_group_curves, "clicking grouped pattern's Browser row selects the whole group");
+    h.frames(40);
+    h.step(&json!({"click":{"handle":pat_handle},"double":true})).unwrap();
+    h.frames(3);
+    assert!(is_open(&h), "double-clicking grouped pattern's Browser row opens Edit Group Contents: {:?}", h.app.status);
+    assert!(h.app.dialog.is_none(), "double-clicking grouped pattern's Browser row does not open Edit Sketch Pattern");
+    h.app.run("sketch.group.close", json!({})).unwrap();
+}
+
+/// Patterning a closed sketch group (#38115): clicking a single curve of a closed group while the
+/// Rectangular Pattern dialog awaits Entities expands to all curves of the group, submitting makes
+/// copy groups driven by the seed group, and both the Browser group menu and viewport selection
+/// menu keep Group Properties and Edit Group Contents enabled on the seed group while disabling
+/// them on every copy group (leaving Ungroup and Edit Sketch Pattern enabled on both).
+#[test]
+fn patterned_group_expands_in_pattern_dialog_and_disables_copy_group_edits() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"PatternedGroups"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[22,20]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[16,15],"radius":2.5})).unwrap();
+    let mut lug_curves = curve_ids(&h);
+    lug_curves.sort();
+    assert_eq!(lug_curves.len(), 5, "Lug has a rectangle and a circle");
+    let made = h.app.run("sketch.group.make", json!({"curves":&lug_curves,"name":"Lug"})).unwrap();
+    let seed_group = made["group"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.frames(3);
+
+    // Start Rectangular Pattern and click ONE curve of the closed group: Entities expands to all curves of Lug.
+    h.app.session.selection.clear();
+    h.step(&json!({"start":"sketch.pattern.rectangular"})).unwrap();
+    assert!(h.app.dialog.as_ref().expect("Rectangular Pattern dialog").inputs[0].items.is_empty());
+    h.step(&json!({"click":{"sketch":[13,10]}})).unwrap();
+    let d = h.app.dialog.clone().expect("Rectangular Pattern dialog stays open");
+    let mut picked: Vec<String> = d.inputs[0]
+        .items
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchCurve { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    picked.sort();
+    assert_eq!(picked, lug_curves, "clicking one curve of closed group Lug expands Entities to all its curves");
+    assert_eq!(d.inputs[0].items.len(), lug_curves.len(), "no extraneous picks: {:?}", d.inputs[0].items);
+
+    // Submit the dialog (default Count 3) to create 1 seed group + 2 copy groups.
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.pattern.rectangular");
+    let out = h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    h.app.dialog = None;
+    h.settle();
+
+    let pat_id = out["pattern"].as_str().unwrap().to_string();
+    let copy_groups: Vec<String> = out["groups"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(copy_groups.len(), 2, "3-instance rectangular pattern of Lug creates 2 copy groups: {out}");
+    let (seed_curve, copy_curves): (String, Vec<(String, String)>) = {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert_eq!(sk.groups.len(), 3, "1 seed group + 2 copy groups");
+        let seed_c = sk.groups.iter().find(|g| g.id == seed_group).unwrap().curves[0].clone();
+        let copy_cs = copy_groups.iter().map(|cg| (cg.clone(), sk.groups.iter().find(|g| g.id == *cg).unwrap().curves[0].clone())).collect();
+        (seed_c, copy_cs)
+    };
+
+    let has = |menu: &[crate::ui_kit::Item], id: &str, enabled: bool| menu.iter().any(|i| i.id == id && i.enabled == enabled);
+
+    // Seed group: Target::SketchGroup and viewport curve selection offer Group Properties,
+    // Edit Group Contents, Ungroup, and Edit Sketch Pattern, all enabled.
+    h.app.session.selection = vec![Sel::SketchCurve { id: seed_curve, sketch: None }];
+    let seed_target = crate::context_menu::Target::SketchGroup { sketch: sid, group: seed_group };
+    for (where_, menu) in [
+        ("seed Target::SketchGroup", crate::context_menu::items(&h.app, &seed_target)),
+        ("seed Viewport", crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)),
+    ] {
+        assert!(has(&menu, "ui.groupProperties", true), "{where_} enables Group Properties: {menu:?}");
+        assert!(has(&menu, "ui.editContents", true), "{where_} enables Edit Group Contents: {menu:?}");
+        assert!(has(&menu, "sketch.group.ungroup", true), "{where_} enables Ungroup: {menu:?}");
+        assert!(
+            menu.iter().any(|i| i.id == "ui.editSketchPattern" && i.enabled && i.params == Some(json!({"pattern":pat_id}))),
+            "{where_} enables Edit Sketch Pattern: {menu:?}"
+        );
+    }
+
+    // Copy groups: Group Properties and Edit Group Contents are disabled, while Ungroup and
+    // Edit Sketch Pattern stay enabled in both Target::SketchGroup and viewport selection menus.
+    for (copy_group, copy_curve) in copy_curves {
+        h.app.session.selection = vec![Sel::SketchCurve { id: copy_curve, sketch: None }];
+        let copy_target = crate::context_menu::Target::SketchGroup { sketch: sid, group: copy_group };
+        for (where_, menu) in [
+            ("copy Target::SketchGroup", crate::context_menu::items(&h.app, &copy_target)),
+            ("copy Viewport", crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)),
+        ] {
+            assert!(has(&menu, "ui.groupProperties", false), "{where_} disables Group Properties: {menu:?}");
+            assert!(has(&menu, "ui.editContents", false), "{where_} disables Edit Group Contents: {menu:?}");
+            assert!(has(&menu, "sketch.group.ungroup", true), "{where_} enables Ungroup: {menu:?}");
+            assert!(
+                menu.iter().any(|i| i.id == "ui.editSketchPattern" && i.enabled && i.params == Some(json!({"pattern":pat_id}))),
+                "{where_} enables Edit Sketch Pattern: {menu:?}"
+            );
+        }
+    }
+}
+
+/// Group Properties on a group carrying a sketch pattern must honor removing one member of that
+/// pattern (rather than re-expanding the remaining pattern member and dropping the removal), while
+/// still expanding a newly added member of an external pattern to the whole external pattern.
+#[test]
+fn group_properties_preserves_carried_pattern_removals_while_expanding_added_patterns() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"GroupPropsPatternRemoval"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["p1"]})).unwrap();
+    let pat1 = h.app.run("sketch.pattern.rectangular", json!({"entities":["p1"],"count":2,"spacing":20})).unwrap();
+    let p1_copy = pat1["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[0,20],[10,20]],"ids":["plain"]})).unwrap();
+    // Second external pattern (not in the group yet).
+    h.app.run("sketch.line", json!({"points":[[0,40],[10,40]],"ids":["q1"]})).unwrap();
+    let pat2 = h.app.run("sketch.pattern.rectangular", json!({"entities":["q1"],"count":2,"spacing":20})).unwrap();
+    let q1_copy = pat2["curves"][0].as_str().unwrap().to_string();
+
+    let made = h.app.run("sketch.group.make", json!({"curves":["p1",&p1_copy,"plain"],"name":"Carrier"})).unwrap();
+    let group = made["group"].as_str().unwrap().to_string();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "plain".into(), sketch: None }];
+    h.settle();
+
+    // Open Group Properties for Carrier.
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let edit = menu.iter().find(|item| item.id == "ui.groupProperties").unwrap();
+    crate::context_menu::run_item(&mut h.app, edit, egui::pos2(0.0, 0.0));
+    let d = h.app.dialog.as_mut().expect("Group Properties dialog opened");
+    // Remove `p1_copy` (keeping `p1` and `plain`) AND add only `q1_copy` from the external pattern.
+    d.inputs[0].items.retain(|sel| !matches!(sel, Sel::SketchCurve { id, .. } if id == &p1_copy));
+    d.inputs[0].items.push(Sel::SketchCurve { id: q1_copy.clone(), sketch: None });
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.group.properties");
+    let remove: Vec<&str> = cmds[0].1["remove"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut add: Vec<&str> = cmds[0].1["add"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    add.sort();
+    let mut want_add = vec!["q1", q1_copy.as_str()];
+    want_add.sort();
+    assert_eq!(remove, vec![p1_copy.as_str()], "removed carried-pattern member must stay in `remove`");
+    assert_eq!(add, want_add, "newly added external pattern member must expand to whole pattern");
+
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    let b = sk.groups.iter().find(|b| b.id == group).unwrap();
+    assert!(!b.curves.iter().any(|c| c == &p1_copy), "removed pattern copy left the group: {:?}", b.curves);
+    assert!(b.curves.iter().any(|c| c == "q1") && b.curves.iter().any(|c| c == &q1_copy), "external pattern joined whole: {:?}", b.curves);
+    assert_eq!(b.patterns.len(), 1, "only the newly added external pattern is carried now: {:?}", b.patterns);
+    assert_eq!(b.patterns[0].pattern, pat2["pattern"].as_str().unwrap());
 }

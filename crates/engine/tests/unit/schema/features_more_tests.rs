@@ -30,6 +30,20 @@ fn bracket(level: ParamCheck) -> Session {
     )
 }
 
+/// A straight path clear of its support. The diagonal on the L bracket
+/// starts against the wall, so a tilted cap can start inside the part.
+fn above_plate(level: ParamCheck) -> Session {
+    session(
+        level,
+        &[
+            ("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})),
+            ("sketch.create", json!({"plane":"XY","offset":10,"name":"RibSketch"})),
+            ("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
 /// Two 20 mm cubes, `A` and `B`, overlapping where 10 ≤ x ≤ 20.
 fn boxes(level: ParamCheck) -> Session {
     session(
@@ -97,16 +111,23 @@ fn schemas_and_the_key_check_agree() {
             "depth",
             "direction",
             "draft",
+            "end_mode",
+            "end_offset",
             "extend",
             "fillet",
             "flip",
+            "growth",
             "name",
             "operation",
             "participants",
             "pull",
             "sketch",
+            "start_mode",
+            "start_offset",
             "symmetric",
             "thickness",
+            "thickness_at",
+            "thickness_side",
             "touching",
             "whole_curves",
         ],
@@ -364,6 +385,7 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "draft", json!("2 mm"))),
             ("solid.web", with(&with(&rib(), "draft", json!("2 deg")), "pull", json!([0, 0, 0]))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
+            ("solid.rib", with(&rib(), "thickness_side", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
     );
@@ -381,16 +403,15 @@ fn strict_keeps_todays_errors() {
     );
 }
 
-/// #12655: keys of the wrong type that the handlers ignore today (an item of `cells` that isn't a
-/// point is skipped; a `flip` or `remove_tools` that isn't true or false is read as false) are
-/// refused by the contracts: in Warn the call still works, with a warning naming the key.
+/// #12655: keys of the wrong type that the handlers ignore today (a `flip` or `remove_tools` that
+/// isn't true or false is read as false) are refused by the contracts: in Warn the call still
+/// works, with a warning naming the key.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
     let fill = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]});
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
         (bracket, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
         (bracket, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
-        (boxes, "solid.boundary_fill", with(&fill, "cells", json!([[15, 10, 10], "x"])), "cells"),
         (boxes, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
         (boxes, "solid.boundary_fill", with(&fill, "operation", json!(5)), "operation"),
     ];
@@ -406,6 +427,50 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("`depth`"), "{p}: {error}");
+    }
+}
+
+#[test]
+fn rib_path_end_contract_checks_both_modes_and_lengths() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        let valid = with(&with(&rib(), "start_mode", json!("distance")), "start_offset", json!("1 mm"));
+        assert!(conforms(schema, schema, &valid));
+        assert!(crate::schema::issues(id, &valid).is_empty());
+        for (key, v) in [
+            ("start_mode", json!("nearest")),
+            ("end_mode", json!({"auto":null})),
+            ("end_mode", json!(false)),
+            ("start_offset", json!(true)),
+            ("end_offset", json!(1e10)),
+        ] {
+            let p = with(&valid, key, v);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            assert!(bracket(ParamCheck::Strict).execute(id, &p).is_err(), "{p}");
+        }
+    }
+}
+
+#[test]
+fn rib_thickness_reference_contract_takes_its_two_keywords() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!("sketch"), json!("support"), json!(null)] {
+            let p = with(&rib(), "thickness_at", value);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            assert!(crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            bracket(ParamCheck::Strict).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        for value in [json!("root"), json!(""), json!(false), json!({"support": null})] {
+            let p = with(&rib(), "thickness_at", value);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            let error = bracket(ParamCheck::Strict).execute(id, &p).unwrap_err();
+            assert!(error.to_string().contains("`thickness_at`"), "{id} {p}: {error}");
+        }
     }
 }
 
@@ -485,6 +550,21 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "sketch", json!([1])),
         ],
     );
+    let custom = with(&rib(), "direction", json!("custom"));
+    // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
+    let down = with(&custom, "flip", json!(true));
+    for command in ["solid.rib", "solid.web"] {
+        agree(
+            above_plate,
+            command,
+            input_schema_for::<RibParams>(),
+            &[
+                with(&custom, "growth", json!([0, 3, -4])),
+                with(&down, "growth", json!({"axis":"Z"})),
+                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+            ],
+        );
+    }
     agree(
         boxes,
         "solid.boundary_fill",

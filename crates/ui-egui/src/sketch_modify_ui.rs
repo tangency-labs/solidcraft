@@ -33,7 +33,8 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
+use solidcraft_engine::kernel::Continuity;
+use solidcraft_engine::sketch::{Coordinates, PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -70,6 +71,44 @@ pub const MODIFIERS: &[ToolModifiers] = &[
 /// The equation curve's two forms: x(t) and y(t), or y = f(x).
 pub(crate) const EQUATION_FORMS: [&str; 2] = ["Parametric", "Explicit"];
 
+/// How a sketch fillet meets its lines, as the Corner window's `ctype`: tangent (an arc, the
+/// default, not sent) or curvature continuous (`type: curvature`).
+pub(crate) const ROUND_TANGENT: usize = 0;
+pub(crate) const ROUND_CURVATURE: usize = 1;
+
+/// A curvature-continuous round's lead-in when nothing else is said (`lead_in` left out).
+const USUAL_LEAD_IN: &str = "1";
+
+/// The parametric form's coordinates (#35574), in the order of [`EQUATION_COORDINATES`]. On the
+/// sketch plane cylindrical coordinates are polar ones, and there are no spherical ones.
+const EQUATION_COORDINATE_NAMES: [&str; 3] = ["Cartesian", "Cylindrical", "Spherical"];
+const PLANE_COORDINATE_NAMES: [&str; 2] = ["Cartesian", "Polar"];
+const EQUATION_COORDINATES: [Coordinates; 3] = [Coordinates::Cartesian, Coordinates::Cylindrical, Coordinates::Spherical];
+
+/// The coordinates the window's `index` stands for.
+fn equation_coordinates(index: usize) -> Coordinates {
+    EQUATION_COORDINATES.get(index).copied().unwrap_or_default()
+}
+
+/// The rows' labels for the three formulas of these coordinates.
+fn formula_labels(coordinates: Coordinates) -> [&'static str; 3] {
+    match coordinates {
+        Coordinates::Cartesian => ["x(t)", "y(t)", "z(t)"],
+        Coordinates::Cylindrical => ["rho(t)", "phi(t)", "z(t)"],
+        Coordinates::Spherical => ["r(t)", "theta(t)", "phi(t)"],
+    }
+}
+
+/// The formulas a new curve starts with, for t from 0 to 360: a sine wave, a spiral of one turn,
+/// or a line round a ball from its top to its bottom.
+fn first_formulas(coordinates: Coordinates) -> [&'static str; 3] {
+    match coordinates {
+        Coordinates::Cartesian => ["t / 9", "5 * sin(t)", ""],
+        Coordinates::Cylindrical => ["t / 9", "t", ""],
+        Coordinates::Spherical => ["20", "t / 2", "t"],
+    }
+}
+
 /// The three chamfer types, drawn as the cut each one makes, in `CHAMFER_TYPES` order.
 const CHAMFER_TYPE_ICONS: [&str; 3] = ["sketch_chamfer_equal", "sketch_chamfer_two", "sketch_chamfer_angle"];
 
@@ -86,6 +125,10 @@ const MAX_OFFSET_INSTANCES: i64 = 100;
 /// other way. Symmetric applies the one distance each way.
 pub(crate) const OFFSET_MODES: [&str; 3] = ["One Side", "Two Sides", "Symmetric"];
 const OFFSET_MODE_ICONS: [&str; 3] = ["offset_one_side", "offset_two_sides", "offset_symmetric"];
+/// What closes the ends of an open offset (#14925), in the order of [`OFFSET_END_SHAPES`].
+const OFFSET_ENDS: [&str; 3] = ["Open", "Line", "Arc"];
+/// `sketch.offset`'s `ends` for each of [`OFFSET_ENDS`]; open is what it does when left out.
+const OFFSET_END_SHAPES: [Option<&str>; 3] = [None, Some("line"), Some("arc")];
 /// Index of Two Sides in [`OFFSET_MODES`] (the mode with a second distance).
 const TWO_SIDES: usize = 1;
 /// Index of Symmetric in [`OFFSET_MODES`].
@@ -114,7 +157,7 @@ pub enum Mod {
     /// `distance2` is the other side's distance that Two Sides asks for. `instances` is how many
     /// offsets stand one behind the other, each the same distance again from the one before it:
     /// one, the offset by itself, by default.
-    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool, free_ends: bool },
+    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool, free_ends: bool, ends: usize },
     /// `sketch.mirror`: the entities and the line they reflect in. The command has no number of
     /// its own, so the window's whole job is to show what is picked and let a pick be changed
     /// before anything is committed.
@@ -163,15 +206,19 @@ pub enum Mod {
     /// angle). `size` is the radius or the first distance, `distance2` the second distance and
     /// `angle` the angle from the first line. `flip` names the two lines in the other order, so
     /// the first distance lands on the other leg of the corner. For a fillet of two parallel
-    /// lines, `flip` joins them at the other end (the half circle's side).
-    Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool },
+    /// lines, `flip` joins them at the other end (the half circle's side), and `ctype` is the
+    /// round's continuity, [`ROUND_TANGENT`] or [`ROUND_CURVATURE`]; `lead_in` is how long the
+    /// lead-in of a curvature-continuous one is.
+    Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool, lead_in: String },
     /// `sketch.equation_curve` (or `.edit` on the curve the window's `curve` extra names): the
-    /// form (an index into [`EQUATION_FORMS`]), x(t) and y(t) (or y(x)), z(t), the variable's
+    /// form (an index into [`EQUATION_FORMS`]), the parametric form's `coordinates` (an index into
+    /// [`EQUATION_COORDINATES`], which says what `x`, `y` and `z` give), x(t) and y(t) (or y(x)), z(t), the variable's
     /// range and how far the curve may stray from the formulas. `three_d` is the 3D Sketch
     /// option of the sketch being edited: only then is z(t) offered, and a formula there makes
     /// the curve a 3D one (#12662). `radians_trig` keeps an older curve's radians convention.
     Equation {
         form: usize,
+        coordinates: usize,
         x: String,
         y: String,
         explicit_y: String,
@@ -301,8 +348,8 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // default, the way the engine reads it.
         Mod::PatternRect { .. } => vec![
             SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
-            SelInput::new("Direction", AXES, false),
-            SelInput::new("Direction 2", AXES, false),
+            SelInput { accept: AXES, ..SelInput::direction("Direction") },
+            SelInput { accept: AXES, ..SelInput::direction("Direction 2") },
         ],
         // The centre is required: `sketch.pattern.circular` has no default for it.
         Mod::PatternCirc { .. } => {
@@ -329,6 +376,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         distance2: crate::dialogs::length_default(&app.session, "2"),
         angle: "45 deg".into(),
         flip: false,
+        lead_in: USUAL_LEAD_IN.into(),
     };
     let k = match id {
         "sketch.scale" => Mod::Scale { factor: "2".into() },
@@ -340,6 +388,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             chain: true,
             flip: false,
             free_ends: false,
+            ends: 0,
         },
         "sketch.mirror" => Mod::Mirror,
         "sketch.transform" => Mod::Transform {
@@ -385,6 +434,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         // A sine wave to start from: one period, 40 wide and 10 high in the design's unit.
         "sketch.equation_curve" => Mod::Equation {
             form: 0,
+            coordinates: 0,
             x: "t / 9".into(),
             y: "5 * sin(t)".into(),
             explicit_y: "5 * sin(x)".into(),
@@ -453,6 +503,7 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     let three_d = state.sketch(sid).is_some_and(|s| s.sketch.view.three_d);
     let kind = Mod::Equation {
         form: usize::from(eq.x.is_none()),
+        coordinates: EQUATION_COORDINATES.iter().position(|c| *c == eq.coordinates).unwrap_or_default(),
         x: eq.x.clone().unwrap_or_else(|| "t".into()),
         y: if eq.x.is_some() { eq.y.clone() } else { "5 * sin(t)".into() },
         explicit_y: if eq.x.is_none() { eq.y } else { "5 * sin(x)".into() },
@@ -592,8 +643,14 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
     let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
+    if sk.is_closed_group_pattern(id) {
+        return false;
+    }
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
+    // A length saved without a unit is in mm: in another design it shows it, so OK keeps its size.
+    let kept = |text: &str| app.session.kept_length_text(text, "mm");
+    let gaps = |list: &[String]| list.iter().map(|gap| kept(gap)).collect::<Vec<_>>().join("; ");
     let spacing_text = |second: bool, key: &str, value: f64| {
         sk.constraints
             .iter()
@@ -602,12 +659,12 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
                     c.param
                         .as_deref()
                         .and_then(|p| app.session.doc.param(p))
-                        .map(|p| p.expr.clone())
+                        .map(|p| app.session.kept_length_text(&p.expr, &p.unit))
                         .unwrap_or_else(|| app.session.doc.design_length(value).1),
                 ),
                 _ => None,
             })
-            .unwrap_or_else(|| input(key, format!("{value} mm")))
+            .unwrap_or_else(|| kept(&input(key, format!("{value} mm"))))
     };
     let kind = match &pattern.kind {
         SketchPatternKind::Circular { count, angle, alignment, reversed, .. } => Mod::PatternCirc {
@@ -620,10 +677,10 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
             Mod::PatternRect {
                 distance: row.distance,
                 distance2: row2.distance,
-                extent: row.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                extent2: row2.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                list: row.spacing_list.join("; "),
-                list2: row2.spacing_list.join("; "),
+                extent: row.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                extent2: row2.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                list: gaps(&row.spacing_list),
+                list2: gaps(&row2.spacing_list),
                 copy_at_end: row.copy_at_end,
                 copy_at_end2: row2.copy_at_end,
                 count: input("count", count.to_string()),
@@ -684,9 +741,11 @@ fn group_members(app: &SolveApp, id: &str) -> Option<Vec<String>> {
 pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
-    let Some(group) = state.sketch(sid).and_then(|s| s.sketch.groups.iter().find(|b| b.id == id)) else { return false };
-    // An open group is changed in place; Group Properties waits for Close Group.
-    if group.is_open() {
+    let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
+    let Some(group) = sk.groups.iter().find(|b| b.id == id) else { return false };
+    // An open group is changed in place; Group Properties waits for Close Group. A pattern copy
+    // group is driven by its original group.
+    if group.is_open() || sk.pattern_copy_group(id).is_some() {
         return true;
     }
     let kind = Mod::Group {
@@ -710,9 +769,13 @@ pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
 pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
     let Some(glyph) = crate::sketch_tools::glyph_at(pos) else { return false };
     let Some(sid) = app.session.active_sketch else { return false };
-    let id = crate::open_meshing::session_world(&app.session)
-        .sketch(sid)
-        .and_then(|ss| ss.sketch.patterns.iter().find(|p| p.instances.iter().any(|i| i.constraints.contains(&glyph))).map(|p| p.id.clone()));
+    let id = crate::open_meshing::session_world(&app.session).sketch(sid).and_then(|ss| {
+        ss.sketch
+            .patterns
+            .iter()
+            .find(|p| !ss.sketch.is_closed_group_pattern(&p.id) && p.instances.iter().any(|i| i.constraints.contains(&glyph)))
+            .map(|p| p.id.clone())
+    });
     id.is_some_and(|id| edit_pattern(app, &id))
 }
 
@@ -791,16 +854,23 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     if !entities || dialog.active != 0 {
         return false;
     }
-    let Ok(v) = app.session.execute("sketch.chain", &json!({ "curve": id })) else {
-        return false;
+    let items: Vec<Sel> = if matches!(&dialog.kind, Kind::SketchModify(Mod::PatternRect { .. } | Mod::PatternCirc { .. }))
+        && let Ok(sk) = app.session.doc.sketch(sketch)
+        && let Some(group) = sk.closed_group_with(&id)
+    {
+        group.curves.iter().map(|cid| Sel::SketchCurve { id: cid.clone(), sketch: None }).collect()
+    } else {
+        let Ok(v) = app.session.execute("sketch.chain", &json!({ "curve": id })) else {
+            return false;
+        };
+        v["curves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .map(|id| Sel::SketchCurve { id: id.to_string(), sketch: None })
+            .collect()
     };
-    let items: Vec<Sel> = v["curves"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_str())
-        .map(|id| Sel::SketchCurve { id: id.to_string(), sketch: None })
-        .collect();
     if items.is_empty() {
         return false;
     }
@@ -963,7 +1033,7 @@ pub fn rows(
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
-        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends, ends } => {
             let two_sides = *mode == TWO_SIDES;
             let mut options = Vec::new();
             if *mode != SYMMETRIC {
@@ -982,6 +1052,7 @@ pub fn rows(
                 fields.push(Field::expr("distance_2", "Distance 2", distance2, ""));
             }
             fields.push(quantity("instances", "Instances", instances, 1, MAX_OFFSET_INSTANCES, &evaluate));
+            fields.push(Field::choice("ends", "ui.offset_ends", ends, &OFFSET_ENDS).with_help(tr!("ui.offset_ends_tip")));
             fields.push(Field::section("offset_options", "Options", true, options));
             render(host, fields)
         }
@@ -1135,6 +1206,7 @@ pub fn rows(
         }
         Mod::Equation {
             form,
+            coordinates,
             x,
             y,
             z,
@@ -1163,11 +1235,24 @@ pub fn rows(
                 fields.push(Field::hint("number_units", unit_note));
             }
             fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
+            let before = equation_coordinates(*coordinates);
+            // A spherical curve keeps its rows in a sketch whose 3D option was turned off since.
+            let space = *three_d || before == Coordinates::Spherical;
             if parametric {
-                fields.push(Field::text("parametric_x", "x(t)", x, ""));
-                fields.push(Field::text("parametric_y", "y(t)", y, ""));
-                if *three_d {
-                    fields.push(Field::text("parametric_z", "z(t)", z, ""));
+                let names: &[&str] = if space { &EQUATION_COORDINATE_NAMES } else { &PLANE_COORDINATE_NAMES };
+                fields.push(Field::choice("equation_coordinates", "Coordinates", coordinates, names));
+                match before {
+                    Coordinates::Cartesian => {}
+                    Coordinates::Cylindrical if space => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_cylindrical"))),
+                    Coordinates::Cylindrical => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_polar"))),
+                    Coordinates::Spherical => fields.push(Field::hint("equation_axes", tr!("ui.equation_note_spherical"))),
+                }
+                let [first, second, third] = formula_labels(before);
+                fields.push(Field::text("parametric_x", first, x, ""));
+                fields.push(Field::text("parametric_y", second, y, ""));
+                // Also on the plane while something is in it: OK sends it, so it must be there to clear.
+                if space || !z.trim().is_empty() {
+                    fields.push(Field::text("parametric_z", third, z, ""));
                 }
             } else {
                 fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
@@ -1181,35 +1266,45 @@ pub fn rows(
             if uses_range_unit {
                 fields.push(Field::hint("equation_range", tr!("ui.equation_note_range")));
             }
-            render(host, fields)
-        }
-        Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
-            let mode = *ctype;
-            let mut fields = Vec::new();
-            if *chamfer {
-                fields.push(Field::control(
-                    "chamfer_type",
-                    Control::Icons {
-                        leading: None,
-                        label: "Chamfer Type",
-                        selected: ctype,
-                        labels: &CHAMFER_TYPES,
-                        icons: &CHAMFER_TYPE_ICONS,
-                        off: None,
-                    },
-                ));
+            let entered = render(host, fields);
+            // Formulas nobody has changed yet mean little in other coordinates: start with theirs.
+            let after = equation_coordinates(*coordinates);
+            if after != before && [x.as_str(), y.as_str(), z.as_str()] == first_formulas(before) {
+                [*x, *y, *z] = first_formulas(after).map(String::from);
             }
-            fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
-            if *chamfer && mode == 1 {
+            entered
+        }
+        Mod::Corner { chamfer: false, ctype, size, flip, lead_in, .. } => {
+            let mut entered = render(host, [Field::expr("radius", size_label(false, *ctype), size, "")]);
+            entered |= round_rows(host, ctype, lead_in);
+            if two_parallel_lines && *ctype == ROUND_TANGENT {
+                let other = Field::toggle("other_end", "Other end", flip);
+                return render(host, [Field::section("corner_options", "Options", true, vec![other])]) | entered;
+            }
+            entered
+        }
+        Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
+            let mode = *ctype;
+            let mut fields = vec![Field::control(
+                "chamfer_type",
+                Control::Icons {
+                    leading: None,
+                    label: "Chamfer Type",
+                    selected: ctype,
+                    labels: &CHAMFER_TYPES,
+                    icons: &CHAMFER_TYPE_ICONS,
+                    off: None,
+                },
+            )];
+            fields.push(Field::expr("first_distance", size_label(true, mode), size, ""));
+            if mode == 1 {
                 fields.push(Field::expr("second_distance", "Distance 2", distance2, ""));
             }
-            if *chamfer && mode == 2 {
+            if mode == 2 {
                 fields.push(Field::expr("angle", "Angle", angle, ""));
             }
-            if *chamfer && mode > 0 {
+            if mode > 0 {
                 fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)]));
-            } else if !*chamfer && two_parallel_lines {
-                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("other_end", "Other end", flip)]));
             }
             render(host, fields)
         }
@@ -1256,7 +1351,11 @@ pub(crate) fn corner_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
     let sk = &solved.sketch;
     let picked = match corner_ids(app, &d.inputs, 0).into_iter().next() {
         Some(point) => PickedCorner::Point(point),
-        None => picked_corners(app, &curve_ids(&app.session, &d.inputs, 0), !*chamfer).ok()?.into_iter().next()?,
+        // Two lines name their corner in the order they were picked, as the command takes them.
+        None => match line_ids(&app.session, &d.inputs, 0).as_slice() {
+            [a, b] => PickedCorner::Lines(a.clone(), b.clone()),
+            lines => picked_corners(app, lines, !*chamfer).ok()?.into_iter().next()?,
+        },
     };
     let (point, sides) = match picked {
         PickedCorner::Point(id) => {
@@ -1295,6 +1394,28 @@ pub fn arrow2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         },
     };
     Some(plane.dir_to_world(if (*alignment2 == PatternAlignment::Left) ^ *reversed2 { -dir } else { dir }))
+}
+
+/// How a sketch round meets its lines, in the row Fillet has for a solid's edge: an arc, or the round
+/// whose curvature climbs from the lines to its middle; and for that one how long its lead-in is.
+fn round_rows(host: &mut impl ToolBody, ctype: &mut usize, lead_in: &mut String) -> bool {
+    let mut meets = if *ctype == ROUND_CURVATURE { Continuity::G2 } else { Continuity::G1 };
+    crate::dialogs_surface::continuity_row(host, "Continuity", "sketch_fillet_continuity", &mut meets, &[Continuity::G1, Continuity::G2]);
+    *ctype = if meets == Continuity::G2 { ROUND_CURVATURE } else { ROUND_TANGENT };
+    *ctype == ROUND_CURVATURE
+        && render(host, [Field::positive("fi_lead_in", "ui.fillet_lead_in", lead_in, "").with_help(tr!("ui.fillet_lead_in_tip"))])
+}
+
+/// The `type` and `lead_in` a round's rows ask for: neither for an arc, the default, and no
+/// `lead_in` for the usual one.
+fn round_params(p: &mut Value, ctype: usize, lead_in: &str) {
+    if ctype == ROUND_CURVATURE {
+        p["type"] = json!("curvature");
+        let lead_in = lead_in.trim();
+        if !lead_in.is_empty() && lead_in != USUAL_LEAD_IN {
+            p["lead_in"] = json!(lead_in);
+        }
+    }
 }
 
 /// What the first value means for this corner type.
@@ -1446,8 +1567,10 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
 
 /// Sketch curve ids of the active sketch picked in input `i`, expanding picked profiles (such as
 /// text letters) to their outer curves and expanding any selected text curve to all curves of its
-/// text link so Group Properties never drops counter loops.
-fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
+/// text link so Group Properties never drops counter loops. When editing an existing group
+/// (`shown` is `Some`), a pattern whose members were partially removed from `shown` is not
+/// re-expanded so Group Properties passes the removal to the engine (which releases that pattern).
+fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize, shown: Option<&std::collections::HashSet<&str>>) -> Vec<String> {
     let session = &app.session;
     let mut out = Vec::new();
     for x in items(inputs, i) {
@@ -1477,23 +1600,51 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
     if let Some(sid) = session.active_sketch
         && let Ok(sk) = session.doc.sketch(sid)
     {
-        let mut links: Vec<String> = Vec::new();
-        for id in &out {
-            if let Some(ci) = sk.curve_index(id)
-                && sk.is_text_curve(ci)
-                && let Some(link) = sk.curves[ci].link.as_ref()
-                && !links.contains(link)
-            {
-                links.push(link.clone());
-            }
-        }
-        for link in links {
-            for ci in sk.link_curves(&link) {
-                if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
-                    && !out.contains(cid)
+        let expand_texts = |out: &mut Vec<String>| {
+            let mut links: Vec<String> = Vec::new();
+            for id in out.iter() {
+                if let Some(ci) = sk.curve_index(id)
+                    && sk.is_text_curve(ci)
+                    && let Some(link) = sk.curves[ci].link.as_ref()
+                    && !links.contains(link)
                 {
-                    out.push(cid.clone());
+                    links.push(link.clone());
                 }
+            }
+            for link in links {
+                for ci in sk.link_curves(&link) {
+                    if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
+                        && !out.contains(cid)
+                    {
+                        out.push(cid.clone());
+                    }
+                }
+            }
+        };
+        expand_texts(&mut out);
+        let picked_before_patterns: std::collections::HashSet<String> = out.iter().cloned().collect();
+        loop {
+            let before = out.len();
+            for pat in sk.patterns.iter().filter(|p| !p.patterns_groups()) {
+                let removed_member = shown.is_some_and(|s| s.iter().any(|id| pat.owns_curve(id) && !picked_before_patterns.contains(*id)));
+                if !removed_member && out.iter().any(|id| pat.owns_curve(id)) {
+                    for eid in pat.entities.iter().filter(|e| sk.curve_index(e).is_some()) {
+                        if !out.contains(eid) {
+                            out.push(eid.clone());
+                        }
+                    }
+                    for inst in &pat.instances {
+                        for cid in &inst.curves {
+                            if !out.contains(cid) {
+                                out.push(cid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            expand_texts(&mut out);
+            if out.len() == before {
+                break;
             }
         }
     }
@@ -1807,7 +1958,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             let center = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)).map_or_else(|| json!(middle), |id| json!(id));
             ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
-        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends, ends } => {
             let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to offset first".into());
@@ -1822,6 +1973,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if let Value::Object(m) = &mut params {
                 if *free_ends {
                     m.insert("free_ends".into(), json!(true));
+                }
+                if let Some(shape) = OFFSET_END_SHAPES.get(*ends).copied().flatten() {
+                    m.insert("ends".into(), json!(shape));
                 }
                 if *mode == SYMMETRIC {
                     m.insert("symmetric".into(), json!(true));
@@ -1941,6 +2095,21 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
+            // The command reads a formula's bare numbers in mm; typed here they are in the design's unit.
+            // A direction's values that its distance type doesn't use are not sent, so not checked.
+            let paper = app.session.sheet_sketching();
+            let in_unit = |label: &str, text: &str| -> Result<String, String> {
+                let text = text.trim();
+                if paper {
+                    return Ok(text.to_string());
+                }
+                app.session.typed_length_text(text).ok_or_else(|| {
+                    let unit = crate::length_input::unit(&app.session.doc);
+                    format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
+                })
+            };
+            let spacing = if distance.uses_spacing() { in_unit("Spacing", spacing)? } else { spacing.clone() };
+            let spacing2 = if distance2.uses_spacing() { in_unit("Spacing 2", spacing2)? } else { spacing2.clone() };
             let mut p = json!({"entities": entities, "count": count, "spacing": spacing, "count2": count2, "spacing2": spacing2, "alignment": alignment, "alignment2": alignment2, "reversed": reversed, "reversed2": reversed2});
             // The distance types go with the pattern only when one is chosen, or when an edited
             // pattern has to learn it is back to Quantity and Spacing (a key left out keeps its
@@ -1963,11 +2132,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
                 p[format!("distance{k}")] = json!(distance.as_str());
                 if distance.uses_extent() {
-                    p[format!("extent{k}")] = json!(extent.trim());
+                    p[format!("extent{k}")] = json!(in_unit(if k == "1" { "Extent" } else { "Extent 2" }, extent)?);
                 }
                 if distance.uses_list() {
                     // Each gap with the design's unit made explicit, as the other lengths are sent.
-                    p[format!("spacing_list{k}")] = json!(crate::dialogs::spacing_list_values(&app.session.doc, list));
+                    let gaps = crate::dialogs::spacing_list_values(&app.session.doc, list);
+                    let gaps = gaps.iter().map(|gap| in_unit("Spacing", gap)).collect::<Result<Vec<_>, _>>()?;
+                    p[format!("spacing_list{k}")] = json!(gaps);
                 }
                 p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
             }
@@ -1988,12 +2159,12 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = group_curve_ids(app, inputs, 0);
-            if curves.is_empty() {
-                return Err("Select the sketch curves of the group first".into());
-            }
             let scale = if *free { "free" } else { "fixed" };
             if !*editing {
+                let curves = group_curve_ids(app, inputs, 0, None);
+                if curves.is_empty() {
+                    return Err("Select the sketch curves of the group first".into());
+                }
                 let mut p = json!({"curves": curves, "scale": scale});
                 if !name.trim().is_empty() {
                     p["name"] = json!(name.trim());
@@ -2010,11 +2181,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 let live = group_members(app, group).ok_or("That group is no longer in the sketch")?;
                 // Changes against the members the dialog showed: a member added since stays.
                 let shown: Vec<String> = extra.get("members").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
-                let (live, shown_set, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (
-                    live.iter().map(String::as_str).collect(),
-                    shown.iter().map(String::as_str).collect(),
-                    curves.iter().map(String::as_str).collect(),
-                );
+                let shown_set: std::collections::HashSet<&str> = shown.iter().map(String::as_str).collect();
+                let curves = group_curve_ids(app, inputs, 0, Some(&shown_set));
+                if curves.is_empty() {
+                    return Err("Select the sketch curves of the group first".into());
+                }
+                let (live, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) =
+                    (live.iter().map(String::as_str).collect(), curves.iter().map(String::as_str).collect());
                 let add: Vec<&String> = curves.iter().filter(|c| !shown_set.contains(c.as_str()) && !live.contains(c.as_str())).collect();
                 let remove: Vec<&String> = shown.iter().filter(|m| !picked.contains(m.as_str()) && live.contains(m.as_str())).collect();
                 ("sketch.group.properties", json!({"scale": scale, "name": name.trim(), "add": add, "remove": remove, "show_constraints": show}))
@@ -2057,13 +2230,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 json!({"entities": entities, "center": center, "count": count, "angle": angle, "alignment": alignment, "reversed": reversed}),
             )
         }
-        Mod::Corner { chamfer: false, size, flip, .. } => {
+        Mod::Corner { chamfer: false, ctype, size, flip, lead_in, .. } => {
             let corners = corner_ids(app, inputs, 0);
             let lines = line_ids(&app.session, inputs, 0);
             // The engine keeps its millimetre API; bare UI values use the design unit.
             // Keep expressions intact so the radius remains a driving dimension.
             let radius = crate::length_input::expression(&app.session.doc, size, ValueKind::Length);
-            match (corners.is_empty(), lines.as_slice()) {
+            let (command, mut p) = match (corners.is_empty(), lines.as_slice()) {
                 (true, []) => return Err("select the corners to round first".into()),
                 (false, []) => ("sketch.fillet", json!({"points": corners, "radius": radius})),
                 // Two lines name their corner even where other lines end at its point (#1824).
@@ -2082,7 +2255,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                     ("sketch.fillet", json!({"points": points, "radius": radius}))
                 }
                 _ => return Err("select corner points, or the lines that meet at the corners".into()),
-            }
+            };
+            round_params(&mut p, *ctype, lead_in);
+            (command, p)
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
             let flipped = *flip && *ctype > 0;
@@ -2123,7 +2298,19 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
         }
         Mod::Equation {
-            form, x, y, z, explicit_y, explicit_range: [x_start, x_end], explicit_range_unit, start, end, tolerance, range_unit, ..
+            form,
+            coordinates,
+            x,
+            y,
+            z,
+            explicit_y,
+            explicit_range: [x_start, x_end],
+            explicit_range_unit,
+            start,
+            end,
+            tolerance,
+            range_unit,
+            ..
         } => {
             let (start, end, range_unit) = if *form == 0 { (start, end, range_unit) } else { (x_start, x_end, explicit_range_unit) };
             let filled = |label: &str, text: &str| -> Result<String, String> {
@@ -2134,13 +2321,17 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if !(tol.is_finite() && (1e-4..=10.0).contains(&tol)) {
                 return Err("Tolerance must be from 0.0001 mm to 10 mm".into());
             }
-            let mut p = json!({"y": if *form == 0 { filled("y(t)", y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
+            let system = equation_coordinates(*coordinates);
+            let [first, second, third] = formula_labels(system);
+            let mut p = json!({"y": if *form == 0 { filled(second, y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
             if *form == 0 {
-                p["x"] = json!(filled("x(t)", x)?);
+                p["x"] = json!(filled(first, x)?);
+                p["coordinates"] = json!(system);
                 // Empty leaves a new curve on the plane; on an edit it takes the formula away and
                 // the curve is a plane curve again, where leaving `z` out would keep it (#12662).
-                if !z.trim().is_empty() {
-                    p["z"] = json!(filled("z(t)", z)?);
+                // Spherical coordinates always take the third formula.
+                if !z.trim().is_empty() || system == Coordinates::Spherical {
+                    p["z"] = json!(filled(third, z)?);
                 } else if extra.contains_key("curve") {
                     p["z"] = json!(null);
                 }

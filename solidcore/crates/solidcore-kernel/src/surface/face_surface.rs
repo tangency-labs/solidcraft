@@ -54,7 +54,8 @@ pub struct FaceSurface {
     /// whose trims the kernel builds from the edges.
     pub trims: bool,
     /// The kernel's (u, v) of the record's, `[su u, sv v]`: a plane's parameters run along its
-    /// axes made unit, so they are the record's times the axes' lengths; `[1, 1]` elsewhere.
+    /// axes made unit, so they are the record's times the axes' lengths; `[1, 1]` elsewhere, a
+    /// plane with skew axes (read as its spline) included.
     pub scale: [f64; 2],
 }
 
@@ -385,9 +386,12 @@ pub fn spline_piece(
     spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?).map(Some)
 }
 
-/// A plane label's surface ([`from_parameters`]), its record pcurves its trims scaled by its
-/// axes' scales ([`axis_scale`](crate::surface::from_parameters::axis_scale)): the axes `du`, `dv`, or `u_point - origin`, `v_point - origin` for a plane
-/// through three points.
+/// A plane label's surface ([`from_parameters`]), its record pcurves its trims. The kernel's
+/// plane runs along its axes made unit, so they are scaled by the axes' scales
+/// ([`axis_scale`](crate::surface::from_parameters::axis_scale)): of `du`, `dv`, or of
+/// `u_point - origin`, `v_point - origin` for a plane through three points. A plane whose axes
+/// are skew (a sheared part's) is its bilinear spline at the record's own parameters, and its
+/// pcurves stay as they are.
 fn plane(
     k: &Kernel,
     label: &Record,
@@ -403,11 +407,15 @@ fn plane(
             Point3::new(a[0], a[1], a[2]) - Point3::new(o[0], o[1], o[2]),
         )
     };
+    let scale = match surface.kind() {
+        SurfaceKind::Plane(_) => [length(du), length(dv)],
+        _ => [1.0, 1.0],
+    };
     Ok(FaceSurface {
         surface,
         uv_domain,
         trims: true,
-        scale: [length(du), length(dv)],
+        scale,
     })
 }
 
@@ -703,7 +711,8 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
 }
 
 /// The record's label of an analytic support: its own numbers, frame copied (no cross
-/// product), angles in radians.
+/// product), angles in radians. The recognizers have no cylinder of their own: they give one
+/// back as a cone of no angle, and here it gets its name.
 fn support_record(support: AnalyticSupport) -> Result<Record> {
     use crate::geom::axis2_placement::Axis2Placement;
     let frame = |p: &Axis2Placement| {
@@ -715,7 +724,12 @@ fn support_record(support: AnalyticSupport) -> Result<Record> {
         }
     };
     Ok(match support {
-        AnalyticSupport::Cylinder { placement, radius } => Record::Cylinder {
+        AnalyticSupport::Cylinder { placement, radius }
+        | AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            semi_angle_deg: 0.0,
+        } => Record::Cylinder {
             frame: frame(&placement),
             radius,
         },
