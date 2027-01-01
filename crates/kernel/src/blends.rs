@@ -48,8 +48,8 @@ pub(crate) fn only_by_the_older_rule(body: &Body, picks: &[Vec3]) -> Option<Back
     };
     edges.into_iter().any(folds_back).then(|| {
         BackendError::Failed(
-            "this chamfer is from an older version, and where two faces run out into each other only solidcore builds it as it was; \
-             this edge is such a place, or can't be read. Delete the chamfer and make it again to build it the new way"
+            "this chamfer is from an older version. Where two faces run out into each other, only solidcore builds it as it was, \
+             and one of its edges is such a place or can't be read. To build it the new way, delete the chamfer and make it again"
                 .into(),
         )
     })
