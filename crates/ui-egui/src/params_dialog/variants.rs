@@ -9,7 +9,7 @@ use solidcraft_engine::schema::parameter_sweep::{MAX_VARIANT_PARAMETERS, MAX_VAR
 use solidcraft_engine::{ComputedCommands, Session};
 
 use super::{ParamsDialog, Row, has_draft, is_text_param, show_value};
-use crate::ui_kit::{self, BackingTooltipExt as _};
+use crate::ui_kit;
 use crate::{SolveApp, scenario};
 
 fn busy(app: &SolveApp) -> bool {
@@ -270,7 +270,7 @@ impl Comparison {
 
     // Match the name and numeric cell fonts. Leave room for a trial even with a
     // very long parameter name or a text parameter in the current design.
-    fn column_widths(&self, ui: &egui::Ui, values: &[String], metrics: &[(&str, &str)]) -> (f32, f32) {
+    fn column_widths(&self, app: &SolveApp, ui: &egui::Ui, values: &[String], metrics: &[(&str, &str)]) -> (f32, f32) {
         let t = solidcraft_theme::Tokens::get();
         let measure = |text: &str, font| ui.painter().layout_no_wrap(text.to_owned(), font, t.form_ink).size().x.ceil() + t.space_2;
         let mono = |text: &str| measure(text, egui::FontId::monospace(t.font_body));
@@ -280,7 +280,7 @@ impl Comparison {
         let mut current = values.iter().map(|v| mono(v)).fold(t.form_label_width, f32::max).min(limit);
         for &(key, label) in metrics {
             names = names.max(mono(label));
-            current = current.max(mono(&metric_text(self.baseline.as_ref(), key)));
+            current = current.max(mono(&metric_text(app, self.baseline.as_ref(), key)));
         }
         names = names.max(mono(tr!("variants.result"))).max(mono(tr!("variants.problem")));
         if self.baseline.as_ref().is_some_and(incomplete) {
@@ -317,7 +317,7 @@ impl Comparison {
         let metrics = [("volume_mm3", tr!("variants.volume")), ("mass_g", tr!("variants.mass")), ("bodies", tr!("variants.bodies"))];
         let values: Vec<_> = self.rows.iter().map(show_value).collect();
         let width = solidcraft_theme::Tokens::get().form_label_width;
-        let (names, current) = self.column_widths(ui, &values, &metrics);
+        let (names, current) = self.column_widths(app, ui, &values, &metrics);
         let leading = [parameter_column(ui, names), ui_kit::Column::new(tr!("variants.baseline"), 1.0).min_content_width(current)];
         // The table unpins every column if the frozen group takes over half the viewport.
         // Include headings and card margins so long values yield to the row labels first.
@@ -343,7 +343,7 @@ impl Comparison {
             for (index, (r, value)) in self.rows.iter().zip(&values).enumerate() {
                 table.row(ui, &format!("input_{index}"), false, |row| {
                     row.cell(|ui| ui_kit::name_cell_with_hint(ui, &r.name, false, &r.name));
-                    row.cell(|ui| ui_kit::text(ui, value, ui_kit::Text::MonoCell).backing_on_hover_text(&r.expression));
+                    row.cell(|ui| ui_kit::value_cell_with_tooltip(ui, value, &format!("variants:current:{}", r.name), false, &r.expression));
                     for trial in &mut self.trials {
                         row.cell(|ui| {
                             let Some(input) = trial.inputs.get_mut(index) else { return };
@@ -363,9 +363,9 @@ impl Comparison {
             for (key, label) in metrics {
                 table.row(ui, key, false, |row| {
                     row.cell(|ui| ui_kit::text(ui, label, ui_kit::Text::MonoCell));
-                    row.cell(|ui| metric(ui, self.baseline.as_ref(), key));
+                    row.cell(|ui| metric(app, ui, self.baseline.as_ref(), key));
                     for t in &self.trials {
-                        row.cell(|ui| metric(ui, t.result.as_ref().and_then(|r| r.get("metrics")), key));
+                        row.cell(|ui| metric(app, ui, t.result.as_ref().and_then(|r| r.get("metrics")), key));
                     }
                 });
             }
@@ -379,7 +379,7 @@ impl Comparison {
                 for t in &self.trials {
                     row.cell(|ui| {
                         let label = t.status(&self.rows);
-                        ui_kit::text(ui, label, ui_kit::Text::MonoCell).backing_on_hover_text(label);
+                        ui_kit::text(ui, label, ui_kit::Text::MonoCell);
                     });
                 }
             });
@@ -390,7 +390,7 @@ impl Comparison {
                     for t in &self.trials {
                         row.cell(|ui| {
                             if let Some(problem) = t.problem(&self.rows) {
-                                ui_kit::text(ui, &problem, ui_kit::Text::MonoCell).backing_on_hover_text(&problem);
+                                ui_kit::text(ui, &problem, ui_kit::Text::MonoCell);
                             }
                         });
                     }
@@ -447,7 +447,7 @@ fn incomplete(m: &Value) -> bool {
     m["open_bodies_skipped"].as_u64().unwrap_or_default() > 0 || m["unmeasured_bodies"].as_u64().unwrap_or_default() > 0
 }
 
-fn metric_text(metrics: Option<&Value>, key: &str) -> String {
+fn metric_text(app: &SolveApp, metrics: Option<&Value>, key: &str) -> String {
     metrics
         .and_then(|m| {
             if key == "bodies" {
@@ -456,14 +456,19 @@ fn metric_text(metrics: Option<&Value>, key: &str) -> String {
             if incomplete(m) {
                 return None;
             }
-            m[key].as_f64().filter(|v| v.is_finite()).map(|v| format!("{v:.3}"))
+            let value = m[key].as_f64().filter(|v| v.is_finite())?;
+            match key {
+                "volume_mm3" => Some(crate::prefs::show_mm(app, value, 3)),
+                "mass_g" => Some(crate::prefs::show_mass(app, value)),
+                _ => None,
+            }
         })
         .unwrap_or_else(|| "—".to_owned())
 }
 
-fn metric(ui: &mut egui::Ui, metrics: Option<&Value>, key: &str) {
-    let text = metric_text(metrics, key);
-    ui_kit::text(ui, &text, ui_kit::Text::MonoCell).backing_on_hover_text(text);
+fn metric(app: &SolveApp, ui: &mut egui::Ui, metrics: Option<&Value>, key: &str) {
+    let text = metric_text(app, metrics, key);
+    ui_kit::text(ui, &text, ui_kit::Text::MonoCell);
 }
 
 impl Trial {

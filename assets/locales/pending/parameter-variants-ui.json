@@ -13,7 +13,7 @@
     "variants.hint": "وحدة الأطوال المجردة هي {unit}. لا يتغير التصميم إلا عند التطبيق.",
     "variants.invalid": "إدخال غير صالح",
     "variants.limit": "أدخل تعبيراً غير فارغ بحد أقصى 1000 بايت.",
-    "variants.mass": "الكتلة (غ)",
+    "variants.mass": "الكتلة",
     "variants.ok": "جاهز",
     "variants.parameter": "المعلمة",
     "variants.partial": "مجاميع غير مكتملة",
@@ -23,7 +23,7 @@
     "variants.select": "حدّد من 1 إلى 16 معلمة قابلة للتحرير بالاسم.",
     "variants.stale": "إعادة التقييم",
     "variants.trial": "تجربة {n}",
-    "variants.volume": "الحجم (مم³)"
+    "variants.volume": "الحجم"
   },
   "de": {
     "variants.add": "Variante hinzufügen",
@@ -39,7 +39,7 @@
     "variants.hint": "Längen ohne Einheit gelten in {unit}. Erst Übernehmen ändert die Konstruktion.",
     "variants.invalid": "Ungültige Eingabe",
     "variants.limit": "Nicht leeren Ausdruck mit höchstens 1.000 Byte eingeben.",
-    "variants.mass": "Masse (g)",
+    "variants.mass": "Masse",
     "variants.ok": "Bereit",
     "variants.parameter": "Parameter",
     "variants.partial": "Unvollständige Summen",
@@ -49,7 +49,7 @@
     "variants.select": "1 bis 16 bearbeitbare Parameter am Namen auswählen.",
     "variants.stale": "Neu berechnen",
     "variants.trial": "Variante {n}",
-    "variants.volume": "Volumen (mm³)"
+    "variants.volume": "Volumen"
   },
   "en": {
     "variants.add": "Add trial",
@@ -65,7 +65,7 @@
     "variants.hint": "Bare lengths use {unit}. Only Apply changes the design.",
     "variants.invalid": "Invalid input",
     "variants.limit": "Enter a nonblank expression of up to 1,000 bytes.",
-    "variants.mass": "Mass (g)",
+    "variants.mass": "Mass",
     "variants.ok": "Ready",
     "variants.parameter": "Parameter",
     "variants.partial": "Incomplete totals",
@@ -75,7 +75,7 @@
     "variants.select": "Select 1 to 16 editable parameters by name.",
     "variants.stale": "Re-evaluate",
     "variants.trial": "Trial {n}",
-    "variants.volume": "Volume (mm³)"
+    "variants.volume": "Volume"
   },
   "he": {
     "variants.add": "הוספת חלופה",
@@ -91,7 +91,7 @@
     "variants.hint": "אורכים ללא יחידה נמדדים ב־{unit}. רק החלה משנה את התכנון.",
     "variants.invalid": "קלט לא תקין",
     "variants.limit": "יש להזין ביטוי שאינו ריק עד 1,000 בתים.",
-    "variants.mass": "מסה (גרם)",
+    "variants.mass": "מסה",
     "variants.ok": "מוכן",
     "variants.parameter": "פרמטר",
     "variants.partial": "סכומים חלקיים",
@@ -101,7 +101,7 @@
     "variants.select": "יש לבחור לפי שם בין פרמטר אחד ל־16 פרמטרים הניתנים לעריכה.",
     "variants.stale": "חישוב מחדש",
     "variants.trial": "חלופה {n}",
-    "variants.volume": "נפח (מ״מ³)"
+    "variants.volume": "נפח"
   },
   "ja": {
     "variants.add": "試行を追加",
@@ -117,7 +117,7 @@
     "variants.hint": "単位のない長さは {unit} です。適用するまで設計は変わりません。",
     "variants.invalid": "入力エラー",
     "variants.limit": "式は空欄にせず、1,000 バイト以内で入力してください。",
-    "variants.mass": "質量 (g)",
+    "variants.mass": "質量",
     "variants.ok": "適用可能",
     "variants.parameter": "パラメータ",
     "variants.partial": "合計が不完全",
@@ -127,7 +127,7 @@
     "variants.select": "編集可能なパラメータを名前で 1～16 個選択してください。",
     "variants.stale": "再計算",
     "variants.trial": "試行 {n}",
-    "variants.volume": "体積 (mm³)"
+    "variants.volume": "体積"
   },
   "ko": {
     "variants.add": "시안 추가",
@@ -143,7 +143,7 @@
     "variants.hint": "단위가 없는 길이에는 {unit} 단위가 사용됩니다. 적용해야 설계가 변경됩니다.",
     "variants.invalid": "잘못된 입력",
     "variants.limit": "1,000바이트 이내의 비어 있지 않은 수식을 입력하세요.",
-    "variants.mass": "질량 (g)",
+    "variants.mass": "질량",
     "variants.ok": "준비됨",
     "variants.parameter": "매개변수",
     "variants.partial": "불완전한 합계",
@@ -153,7 +153,7 @@
     "variants.select": "이름으로 편집 가능한 매개변수를 1~16개 선택하세요.",
     "variants.stale": "다시 계산",
     "variants.trial": "시안 {n}",
-    "variants.volume": "부피 (mm³)"
+    "variants.volume": "부피"
   },
   "vi": {
     "variants.add": "Thêm phương án",
@@ -169,7 +169,7 @@
     "variants.hint": "Chiều dài không ghi đơn vị dùng {unit}. Chỉ khi áp dụng mới thay đổi thiết kế.",
     "variants.invalid": "Dữ liệu không hợp lệ",
     "variants.limit": "Nhập biểu thức không rỗng tối đa 1.000 byte.",
-    "variants.mass": "Khối lượng (g)",
+    "variants.mass": "Khối lượng",
     "variants.ok": "Sẵn sàng",
     "variants.parameter": "Tham số",
     "variants.partial": "Tổng chưa đầy đủ",
@@ -179,7 +179,7 @@
     "variants.select": "Chọn từ 1 đến 16 tham số có thể sửa theo tên.",
     "variants.stale": "Tính lại",
     "variants.trial": "Phương án {n}",
-    "variants.volume": "Thể tích (mm³)"
+    "variants.volume": "Thể tích"
   },
   "zh": {
     "variants.add": "添加方案",
@@ -195,7 +195,7 @@
     "variants.hint": "未标明单位的长度使用 {unit}。仅应用时才会更改设计。",
     "variants.invalid": "输入无效",
     "variants.limit": "请输入不超过 1000 字节的非空表达式。",
-    "variants.mass": "质量 (g)",
+    "variants.mass": "质量",
     "variants.ok": "就绪",
     "variants.parameter": "参数",
     "variants.partial": "总计不完整",
@@ -205,6 +205,6 @@
     "variants.select": "请按名称选择 1 到 16 个可编辑参数。",
     "variants.stale": "重新计算",
     "variants.trial": "方案 {n}",
-    "variants.volume": "体积 (mm³)"
+    "variants.volume": "体积"
   }
 }

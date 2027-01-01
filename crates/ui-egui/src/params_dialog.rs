@@ -3609,7 +3609,7 @@ mod tests {
                 .find_map(|shape| {
                     let egui::Shape::Text(text) = &shape.shape else { return None };
                     let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
-                    (text.galley.text() == "Volume (mm³)" && shape.clip_rect.expand(0.5).contains_rect(rect)).then_some(rect)
+                    (text.galley.text() == "Volume" && shape.clip_rect.expand(0.5).contains_rect(rect)).then_some(rect)
                 })
                 .unwrap()
         };
@@ -3638,7 +3638,8 @@ mod tests {
             h.frames(2);
             h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
             h.frames(3);
-            for expected in ["Volume (mm³)", "24.0000 mm", "1728.000"] {
+            let volume = crate::prefs::show_mm(&h.app, 1728.0, 3);
+            for expected in ["Volume", "24.0000 mm", volume.as_str()] {
                 let visible = h.shapes.iter().any(|shape| {
                     let egui::Shape::Text(text) = &shape.shape else { return false };
                     let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
@@ -3646,6 +3647,58 @@ mod tests {
                 });
                 assert!(visible, "{width}: missing or clipped {expected}");
             }
+        }
+    }
+
+    #[test]
+    fn variants_show_the_same_volume_and_mass_as_properties() {
+        let mut h = variants_in_units(1280, 720, "in");
+        h.app.preferences.mass_unit = "lb".into();
+        h.app.preferences.mass_decimals = 4;
+        h.app.params.as_mut().unwrap().comparison.as_mut().unwrap().fill_first_row(&["32 mm"]);
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
+        h.frames(3);
+        let (baseline, trials) = h.app.params.as_ref().unwrap().comparison.as_ref().unwrap().reports();
+        for (m, mm3) in [(baseline.unwrap(), 1728.0), (&trials[0].unwrap()["metrics"], 2304.0)] {
+            assert!((m["volume_mm3"].as_f64().unwrap() - mm3).abs() < 0.01);
+            let volume = crate::prefs::show_mm(&h.app, mm3, 3);
+            let mass = crate::prefs::show_mass(&h.app, m["mass_g"].as_f64().unwrap());
+            assert!(volume.ends_with(" in³") && mass.ends_with(" lb"));
+            for value in [volume, mass] {
+                assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == value && !t.galley.elided)), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn variants_show_one_tooltip_per_cell_and_keep_the_current_expression() {
+        let mut h = variants_dialog(1280, 800);
+        h.app.params.as_mut().unwrap().comparison.as_mut().unwrap().fill_first_row(&["32 mm", "0 mm"]);
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
+        h.frames(3);
+        let volume = crate::prefs::show_mm(&h.app, 1728.0, 3);
+        for (prefix, hint) in [("24.0000 mm", "24 mm"), ("Ready", "Ready"), (volume.as_str(), volume.as_str()), ("Box1 · ", "Box1 · ")] {
+            let at = h
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else { return None };
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    (t.galley.text().starts_with(prefix) && s.clip_rect.contains(rect.center())).then_some(rect.center())
+                })
+                .unwrap_or_else(|| panic!("missing cell {prefix}"));
+            h.step(&json!({"move":[at.x,at.y]})).unwrap();
+            h.frames(90);
+            let tips: Vec<_> = h.ctx.memory(|m| {
+                m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).filter_map(|l| m.area_rect(l.id)).collect()
+            });
+            assert_eq!(tips.len(), 1, "{prefix}");
+            assert!(
+                h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if tips[0].contains(t.pos) && t.galley.text().starts_with(hint))),
+                "{hint}"
+            );
         }
     }
 
