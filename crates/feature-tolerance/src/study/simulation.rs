@@ -113,7 +113,7 @@ pub struct Values {
 impl Values {
     fn of(mut values: Vec<f64>) -> Option<Self> {
         let (mean, sigma) = mean_and_std_dev(&values);
-        values.sort_by(f64::total_cmp);
+        values.sort_unstable_by(f64::total_cmp);
         let seen = Range { min: *values.first()?, max: *values.last()? };
         Some(Self { mean, sigma, seen, quantiles: QUANTILES.map(|q| quantile(&values, q)) })
     }
@@ -126,6 +126,9 @@ pub struct Simulation {
     /// one that failed for certain counts as failed even if another of its dimensions is unsolved.
     pub assembly: TrialCounts,
     pub closing_dimensions: Vec<ClosingTrials>,
+    /// Cumulative assembly outcomes at up to sixteen fixed fractions of the trial budget.
+    /// Descriptive only: these are not sixteen chances to stop at a favourable confidence limit.
+    pub convergence: Vec<TrialCounts>,
 }
 
 /// How one attempt at a closing dimension ended.
@@ -139,52 +142,148 @@ enum Attempt {
 /// Runs `plan` on `study`. `stop` is asked before each batch and after each closing dimension's values
 /// are summed up.
 pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<Simulation, SimulationRefusal> {
-    if !(1..=MAX_TRIALS).contains(&plan.trials) {
-        return Err(SimulationRefusal::Trials);
-    }
-    if !CONFIDENCE.contains(&plan.confidence) {
-        return Err(SimulationRefusal::Confidence);
-    }
-    super::check(study)?;
-    let closings = study
-        .closing_dimensions
-        .iter()
-        .enumerate()
-        .map(|(index, d)| d.equation.closing(&study.variables).map_err(|why| StudyRefusal::Closing { index, name: d.name.clone(), why }))
-        .collect::<Result<Vec<_>, _>>()?;
-    let drawn = drawn(study, &closings)?;
-    let causes = causes(study, &drawn)?;
-
-    let build_steps: u64 = study.closing_dimensions.iter().map(|d| d.equation.steps() as u64).sum();
-    let steps = (drawn.len() as u64 * DRAW_STEPS)
-        .saturating_add(causes.iter().map(|c| DRAW_STEPS + c.moves.len() as u64).sum())
-        .saturating_add(build_steps)
-        .max(1);
-    // Counts are bounded by the study's own limits, so there is always at least one.
-    let most = (MAX_STEPS / steps).min(MAX_VALUES / closings.len().max(1) as u64);
-    if plan.trials > most {
-        return Err(SimulationRefusal::TooMuchWork { most });
-    }
-
-    // A size is its mean plus its own part plus one of each shared effect.
-    let shared = |variable: usize| causes.iter().filter(|cause| cause.moves.iter().any(|(moved, _)| *moved == variable)).count();
-    let roundings: Vec<_> = closings.iter().map(|closing| Rounding::of(closing, |variable| 1 + shared(variable))).collect();
-    let result = run(plan, &drawn, &causes, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|parts, attempts| {
-        for (((attempt, dimension), closing), rounding) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings).zip(&roundings) {
-            *attempt = match dimension.equation.value(closing, &parts.sizes) {
-                Ok(value) => judge(value, dimension.requirement, || rounding.at(&parts.addends)),
-                Err(why) => Attempt::Unbuilt(why),
-            };
+    let mut run = Run::new(study, plan)?;
+    loop {
+        if run.advance(plan.batch, stop)? {
+            return Ok(run.samples.result);
         }
-    })?;
-    // The sum of many large values, or of their squares, can pass a double although each one does not.
-    let overflowed = |trials: &ClosingTrials| trials.values.is_some_and(|v| !(v.mean.is_finite() && v.sigma.is_finite()));
-    if let Some((index, dimension)) =
-        result.closing_dimensions.iter().zip(&study.closing_dimensions).enumerate().find_map(|(i, (t, d))| overflowed(t).then_some((i, d)))
-    {
-        return Err(StudyRefusal::Closing { index, name: dimension.name.clone(), why: ClosingRefusal::Overflow }.into());
     }
-    Ok(result)
+}
+
+/// A checked, fixed-budget run. Keeping the samples here makes a pause independent of the client:
+/// no generator state, counters or observed values are accepted from the wire.
+pub struct Run {
+    study: Study,
+    plan: Plan,
+    closings: Vec<Closing>,
+    roundings: Vec<Rounding>,
+    drawn: Vec<Drawn>,
+    causes: Vec<Cause>,
+    samples: Samples,
+    slice: usize,
+    aborted: bool,
+}
+
+impl Run {
+    pub fn new(study: &Study, plan: &Plan) -> Result<Self, SimulationRefusal> {
+        if !(1..=MAX_TRIALS).contains(&plan.trials) {
+            return Err(SimulationRefusal::Trials);
+        }
+        if !CONFIDENCE.contains(&plan.confidence) {
+            return Err(SimulationRefusal::Confidence);
+        }
+        super::check(study)?;
+        let closings = study
+            .closing_dimensions
+            .iter()
+            .enumerate()
+            .map(|(index, d)| d.equation.closing(&study.variables).map_err(|why| StudyRefusal::Closing { index, name: d.name.clone(), why }))
+            .collect::<Result<Vec<_>, _>>()?;
+        let drawn = drawn(study, &closings)?;
+        let causes = causes(study, &drawn)?;
+
+        let build_steps: u64 = study.closing_dimensions.iter().map(|d| d.equation.steps() as u64).sum();
+        let steps = (drawn.len() as u64 * DRAW_STEPS)
+            .saturating_add(causes.iter().map(|c| DRAW_STEPS + c.moves.len() as u64).sum())
+            .saturating_add(build_steps)
+            .max(1);
+        // Counts are bounded by the study's own limits, so there is always at least one.
+        let most = (MAX_STEPS / steps).min(MAX_VALUES / closings.len().max(1) as u64);
+        if plan.trials > most {
+            return Err(SimulationRefusal::TooMuchWork { most });
+        }
+
+        // A size is its mean plus its own part plus one of each shared effect.
+        let shared = |variable: usize| causes.iter().filter(|cause| cause.moves.iter().any(|(moved, _)| *moved == variable)).count();
+        let roundings: Vec<_> = closings.iter().map(|closing| Rounding::of(closing, |variable| 1 + shared(variable))).collect();
+        let sizes = study.variables.iter().map(|v| v.nominal).collect();
+        let samples = Samples::new(sizes, closings.len(), plan.trials);
+        Ok(Self {
+            aborted: false,
+            study: study.clone(),
+            plan: *plan,
+            closings,
+            roundings,
+            drawn,
+            causes,
+            samples,
+            // Also bound the work between yields for a study with many variables or long sums.
+            slice: (100_000 / steps).clamp(1, MAX_BATCH as u64) as usize,
+        })
+    }
+
+    /// The resolved input, including the processes and the draw numbers.
+    #[must_use]
+    pub fn study(&self) -> &Study {
+        &self.study
+    }
+
+    /// A snapshot before the next batch or before reducing the next measure.
+    #[must_use]
+    pub fn progress(&self) -> Progress {
+        Progress { assembly: self.samples.result.assembly, reduced: self.samples.reduced }
+    }
+
+    /// A cooperative slice also takes the study's cost into account.
+    #[must_use]
+    pub fn slice(&self) -> usize {
+        self.slice
+    }
+
+    /// Draw at most one batch, or finish one measure. Stop discards the run at the caller.
+    /// The batch size affects neither the fixed trial budget nor the order of summation.
+    pub fn advance(&mut self, batch: usize, stop: &dyn Fn() -> bool) -> Result<bool, SimulationRefusal> {
+        if self.aborted {
+            return Err(SimulationRefusal::Cancelled);
+        }
+        let step = self.step(batch, stop);
+        self.aborted = step.is_err();
+        step
+    }
+
+    fn step(&mut self, batch: usize, stop: &dyn Fn() -> bool) -> Result<bool, SimulationRefusal> {
+        if self.samples.result.assembly.trials() < self.plan.trials {
+            if stop() {
+                return Err(SimulationRefusal::Cancelled);
+            }
+            self.samples.batch(&self.plan, batch, &self.drawn, &self.causes, &|parts, attempts| {
+                for (((attempt, dimension), closing), rounding) in
+                    attempts.iter_mut().zip(&self.study.closing_dimensions).zip(&self.closings).zip(&self.roundings)
+                {
+                    *attempt = match dimension.equation.value(closing, &parts.sizes) {
+                        Ok(value) => judge(value, dimension.requirement, || rounding.at(&parts.addends)),
+                        Err(why) => Attempt::Unbuilt(why),
+                    };
+                }
+            });
+            return Ok(false);
+        }
+        let index = self.samples.reduced;
+        if let Some(dimension) = self.study.closing_dimensions.get(index) {
+            let values = self.samples.reduce();
+            if stop() {
+                return Err(SimulationRefusal::Cancelled);
+            }
+            // Even when every observation fits, their sum or sum of squares can overflow.
+            if values.is_some_and(|v| !(v.mean.is_finite() && v.sigma.is_finite())) {
+                return Err(StudyRefusal::Closing { index, name: dimension.name.clone(), why: ClosingRefusal::Overflow }.into());
+            }
+        }
+        Ok(self.samples.reduced == self.closings.len())
+    }
+
+    /// Incomplete runs never yield a report.
+    #[must_use]
+    pub fn finish(self) -> Option<Simulation> {
+        (!self.aborted && self.samples.reduced == self.closings.len()).then_some(self.samples.result)
+    }
+}
+
+/// Progress is descriptive. It has no confidence limits or verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub assembly: TrialCounts,
+    pub reduced: usize,
 }
 
 /// A variable to draw.
@@ -280,69 +379,80 @@ impl Parts {
     }
 }
 
-/// Draws the parts of each attempt, starting from `sizes` for those that are not drawn, has `build` say
-/// how each closing dimension ended, and counts.
-fn run(
-    plan: &Plan,
-    drawn: &[Drawn],
-    causes: &[Cause],
-    sizes: Vec<f64>,
-    closing_dimensions: usize,
-    stop: &dyn Fn() -> bool,
-    build: &dyn Fn(&Parts, &mut [Attempt]),
-) -> Result<Simulation, SimulationRefusal> {
-    let draws = Draws::new(plan.seed);
-    let batch = plan.batch.clamp(1, MAX_BATCH);
-    let mut columns = vec![vec![0.0; batch]; drawn.len()];
-    let mut cause_columns = vec![vec![0.0; batch]; causes.len()];
-    let mut attempts = vec![Attempt::Unbuilt(Unbuilt::Unsolved); closing_dimensions];
-    let mut values = vec![Vec::new(); closing_dimensions];
-    let mut result = Simulation { assembly: TrialCounts::default(), closing_dimensions: vec![ClosingTrials::default(); closing_dimensions] };
-    let mut parts = Parts { addends: vec![0.0; sizes.len()], sizes };
-    let mut first = 0;
-    while first < plan.trials {
-        if stop() {
-            return Err(SimulationRefusal::Cancelled);
+struct Samples {
+    result: Simulation,
+    parts: Parts,
+    attempts: Vec<Attempt>,
+    columns: Vec<Vec<f64>>,
+    cause_columns: Vec<Vec<f64>>,
+    values: Vec<Vec<f64>>,
+    reduced: usize,
+}
+
+impl Samples {
+    fn new(sizes: Vec<f64>, dimensions: usize, trials: u64) -> Self {
+        Self {
+            result: Simulation {
+                assembly: TrialCounts::default(),
+                closing_dimensions: vec![ClosingTrials::default(); dimensions],
+                convergence: Vec::new(),
+            },
+            parts: Parts { addends: vec![0.0; sizes.len()], sizes },
+            attempts: vec![Attempt::Unbuilt(Unbuilt::Unsolved); dimensions],
+            columns: Vec::new(),
+            cause_columns: Vec::new(),
+            // The product is checked against MAX_VALUES before reserving. Avoid capacity doubling.
+            values: (0..dimensions).map(|_| Vec::with_capacity(trials as usize)).collect(),
+            reduced: 0,
         }
-        // At most `batch`, so it fits a usize.
-        let count = (plan.trials - first).min(batch as u64) as usize;
-        for (one, column) in drawn.iter().zip(&mut columns) {
+    }
+
+    fn batch(&mut self, plan: &Plan, batch: usize, drawn: &[Drawn], causes: &[Cause], build: &dyn Fn(&Parts, &mut [Attempt])) {
+        let first = self.result.assembly.trials();
+        let count = (plan.trials - first).min(batch.clamp(1, MAX_BATCH) as u64) as usize;
+        let draws = Draws::new(plan.seed);
+        self.columns.resize_with(drawn.len(), Vec::new);
+        self.cause_columns.resize_with(causes.len(), Vec::new);
+        for (one, column) in drawn.iter().zip(&mut self.columns) {
+            column.resize(count, 0.0);
             draws.fill(one.spread.kind, one.column, first, column);
         }
-        for (cause, column) in causes.iter().zip(&mut cause_columns) {
+        for (cause, column) in causes.iter().zip(&mut self.cause_columns) {
+            column.resize(count, 0.0);
             draws.fill(ProcessKind::Normal, cause.column, first, column);
         }
         for trial in 0..count {
-            for (one, column) in drawn.iter().zip(&columns) {
-                if let (Some((size, addends)), Some(draw)) = (parts.of(one.variable), column.get(trial)) {
+            for (one, column) in drawn.iter().zip(&self.columns) {
+                if let (Some((size, addends)), Some(draw)) = (self.parts.of(one.variable), column.get(trial)) {
                     let own = one.spread.sigma * draw;
                     *size = one.spread.mean + own;
                     *addends = one.addends + own.abs();
                 }
             }
-            for (cause, column) in causes.iter().zip(&cause_columns) {
+            for (cause, column) in causes.iter().zip(&self.cause_columns) {
                 for (variable, by) in &cause.moves {
-                    if let (Some((size, addends)), Some(draw)) = (parts.of(*variable), column.get(trial)) {
+                    if let (Some((size, addends)), Some(draw)) = (self.parts.of(*variable), column.get(trial)) {
                         let shared = by * draw;
                         *size += shared;
                         *addends += shared.abs();
                     }
                 }
             }
-            build(&parts, &mut attempts);
-            count_attempts(&attempts, &mut result, &mut values);
-        }
-        first += count as u64;
-    }
-    // Whoever stopped a run gets no result, also when the stop came in during the last batch or while
-    // the values, up to MAX_VALUES of them, are sorted. A study has at least one closing dimension.
-    for (trials, values) in result.closing_dimensions.iter_mut().zip(values) {
-        trials.values = Values::of(values);
-        if stop() {
-            return Err(SimulationRefusal::Cancelled);
+            build(&self.parts, &mut self.attempts);
+            count_attempts(&self.attempts, &mut self.result, &mut self.values);
+            let completed = self.result.assembly.trials();
+            if completed.is_multiple_of(plan.trials.div_ceil(16)) || completed == plan.trials {
+                self.result.convergence.push(self.result.assembly);
+            }
         }
     }
-    Ok(result)
+
+    fn reduce(&mut self) -> Option<Values> {
+        let trials = self.result.closing_dimensions.get_mut(self.reduced)?;
+        trials.values = Values::of(std::mem::take(self.values.get_mut(self.reduced)?));
+        self.reduced += 1;
+        trials.values
+    }
 }
 
 fn count_attempts(attempts: &[Attempt], result: &mut Simulation, values: &mut [Vec<f64>]) {

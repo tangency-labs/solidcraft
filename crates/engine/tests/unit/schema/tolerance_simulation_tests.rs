@@ -22,7 +22,7 @@ fn request() -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceSimulationParams>(), &["confidence", "definition", "seed", "trials"]);
+    assert_keys(input_schema_for::<ToleranceSimulationParams>(), &["batch", "cancel", "confidence", "definition", "resume", "seed", "trials"]);
 }
 
 #[test]
@@ -38,6 +38,12 @@ fn tolerance_simulation_replies_with_its_schema() {
     for p in [request(), judged] {
         let r = session_at(ParamCheck::Strict).execute("tolerance.study.simulate", &p).unwrap();
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        for counts in [&r["assembly"], &r["measures"][0]["counts"]] {
+            assert_eq!(counts["attempts"], 100);
+            assert_eq!(counts["solved"], 100);
+            assert_eq!(counts["confidence"], r["confidence"]);
+        }
+        assert_eq!(r["measures"][0]["value_count"], 100);
     }
     // As in `tolerance.study.evaluate`, a field nobody reads is refused at every level.
     let mut misspelt = request();
@@ -45,4 +51,23 @@ fn tolerance_simulation_replies_with_its_schema() {
     for level in ParamCheck::ALL {
         assert!(session_at(level).execute("tolerance.study.simulate", &misspelt).unwrap_err().to_string().contains("trails"));
     }
+}
+
+#[test]
+fn running_and_cancelled_replies_also_match_the_contract() {
+    let schema = output_schema_for::<ToleranceSimulationReply>();
+    let root = schema.as_value();
+    let mut p = request();
+    p["batch"] = json!(5);
+    let mut s = session_at(ParamCheck::Strict);
+    let running = s.execute("tolerance.study.simulate", &p).unwrap();
+    assert!(conforms(root, root, &running), "{running}");
+    assert_eq!(running["status"], "running");
+    p["resume"] = running["resume"].clone();
+    p["cancel"] = json!(true);
+    let cancelled = s.execute("tolerance.study.simulate", &p).unwrap();
+    assert!(conforms(root, root, &cancelled), "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["cancelled"], 95);
+    assert!(cancelled.get("assembly").is_none());
 }

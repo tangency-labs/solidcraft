@@ -619,7 +619,7 @@ mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
-mod tolerance_simulation;
+pub(crate) mod tolerance_simulation;
 mod tolerance_stack;
 mod tolerance_study;
 mod undercuts;
