@@ -59,25 +59,36 @@ impl Loops {
             .iter()
             .map(|c| c.ends(k).map(|e| [e.start, e.end]))
             .collect::<Result<Vec<_>>>()?;
-        let mut left: Vec<usize> = (0..curves.len()).rev().collect();
+        let mut used = vec![false; curves.len()];
         let (mut of, mut areas) = (vec![None; curves.len()], Vec::new());
-        while let Some(first) = left.pop() {
+        for first in 0..curves.len() {
+            if used.get(first).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(slot) = used.get_mut(first) {
+                *slot = true;
+            }
             let Some(&[start, mut at]) = ends.get(first) else {
                 continue;
             };
             let mut chain = vec![(first, true)];
             while at.distance(start) > tol {
-                let next = left.iter().enumerate().find_map(|(place, &i)| {
+                let next = (0..curves.len()).rev().find_map(|i| {
+                    if used.get(i).copied().unwrap_or(true) {
+                        return None;
+                    }
                     let &[from, to] = ends.get(i)?;
                     if from.distance(at) <= tol {
-                        return Some((place, i, true, to));
+                        return Some((i, true, to));
                     }
-                    (to.distance(at) <= tol).then_some((place, i, false, from))
+                    (to.distance(at) <= tol).then_some((i, false, from))
                 });
-                let Some((place, i, forward, to)) = next else {
+                let Some((i, forward, to)) = next else {
                     break;
                 };
-                left.remove(place);
+                if let Some(slot) = used.get_mut(i) {
+                    *slot = true;
+                }
                 chain.push((i, forward));
                 at = to;
             }
