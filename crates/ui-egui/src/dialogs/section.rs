@@ -85,7 +85,32 @@ pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
     d.extra.insert("saved_id".into(), json!(saved.map_or(0, |x| x.id)));
     if let Some(saved) = saved.filter(|x| x.id == 0) {
         d.extra.insert("saved_as".into(), json!(saved.planes));
+        let twins = json!(twins(s, d, name));
+        d.extra.insert("saved_twins".into(), twins);
     }
+}
+
+/// The names of the saved sections without an id that are as the dialog's own was when it opened, without
+/// the one named `but`.
+fn twins<'a>(s: &'a Session, d: &Dialog, but: &str) -> Vec<&'a str> {
+    let same = |x: &&solidcraft_engine::doc::SavedSection| x.id == 0 && x.name != but && d.extra.get("saved_as") == Some(&json!(x.planes));
+    s.doc.saved_sections.iter().filter(same).map(|x| x.name.as_str()).collect()
+}
+
+/// Save keeps the section the dialog was opened on, and only as it was opened: with the plane it edits, or
+/// the same box, still in it. Undo, or saving the section again, can have put other planes in its place, and
+/// one of an older design, which has no id, can't be told from another like it once their names changed.
+/// Save then says so and changes nothing (#46082).
+pub(super) fn still_opened(s: &Session, d: &Dialog) -> Result<(), String> {
+    use serde_json::Value;
+    let Some(saved) = saved_now(s, d) else { return Ok(()) };
+    let boxed = d.extra.get("saved_box").and_then(Value::as_array);
+    let mut kept = ["edited_plane", "saved_plane"].into_iter().filter_map(|key| d.extra.get(key)).chain(boxed.into_iter().flatten());
+    let known = saved.id != 0 || d.extra.get("saved_twins").is_none_or(|before| *before == json!(twins(s, d, &saved.name)));
+    if known && boxed.is_none_or(|planes| planes.len() == saved.planes.len()) && kept.all(|plane| plane_now(saved, plane).is_some()) {
+        return Ok(());
+    }
+    Err(tr!("section.saved_changed", name = &saved.name))
 }
 
 /// The saved section the dialog is on was renamed to `name` in its list. One of an older design has no
@@ -93,7 +118,7 @@ pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
 pub(crate) fn renamed_without_id(s: &Session, d: &mut Dialog, name: &str) {
     let mut before = d.extra.remove("saved_before").and_then(|x| x.as_array().cloned()).unwrap_or_default();
     before.extend(d.extra.get("saved").cloned());
-    let plane = ["saved_plane", "edited_plane"].map(|key| d.extra.remove_entry(key));
+    let plane = ["saved_plane", "edited_plane", "saved_box"].map(|key| d.extra.remove_entry(key));
     open_saved(s, d, name);
     d.extra.extend(plane.into_iter().flatten());
     d.extra.insert("saved_before".into(), json!(before));
@@ -106,20 +131,19 @@ pub(super) fn picked_saved(s: &Session, d: &mut Dialog, name: &str) {
 }
 
 fn forget_saved(d: &mut Dialog) {
-    for key in ["saved", "saved_id", "saved_as", "saved_before", "saved_plane", "edited_plane"] {
+    for key in ["saved", "saved_id", "saved_as", "saved_twins", "saved_before", "saved_plane", "edited_plane", "saved_box"] {
         d.extra.remove(key);
     }
 }
 
-/// The saved section the dialog was opened on, as the design has it now. `None` where it is gone (or,
-/// opened while it was not on show, the plane it was opened on): Save then makes a new one, and never
-/// puts one plane in place of several.
+/// The saved section the dialog was opened on, as the design has it now. `None` where it is gone: Save
+/// then makes a new one. Whether it still is what was opened, [`still_opened`] says.
 pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft_engine::doc::SavedSection> {
     use serde_json::Value;
     use solidcraft_engine::doc::SavedSection;
     let name = d.extra.get("saved").and_then(Value::as_str)?;
     let sections = &s.doc.saved_sections;
-    let found = match d.extra.get("saved_id").and_then(Value::as_u64).filter(|id| *id != 0) {
+    match d.extra.get("saved_id").and_then(Value::as_u64).filter(|id| *id != 0) {
         Some(id) => sections.iter().find(|x| x.id == id),
         // A section of an older design has no id. It goes by its planes and its name: the last one it
         // had here that the design has now. Another section can have got that name since.
@@ -128,22 +152,25 @@ pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft
             let same = |x: &&SavedSection| x.id == 0 && d.extra.get("saved_as") == Some(&json!(x.planes));
             std::iter::once(name).chain(before).find_map(|name| sections.iter().filter(same).find(|x| x.name == name))
         }
-    }?;
-    let opened = d.extra.get("saved_plane").is_none_or(|kept| plane_now(found, kept).is_some());
-    (opened || !matches!(d.kind, Kind::Section { edit: None, .. })).then_some(found)
+    }
 }
 
 /// The number that `kept`, a plane of the saved section as the dialog was opened on it, has in the section
 /// now. Saving the section again gives its planes new numbers and Undo the old ones, so it is known by what
-/// it cuts, or by what it follows, which a changed design moves. `None` where the section has it no more.
+/// it cuts, or by what it follows, which a changed design moves, to a rounding: the Section card works a
+/// plane out again when only its hatch changes. `None` where the section has it no more.
 fn plane_now(saved: &solidcraft_engine::doc::SavedSection, kept: &serde_json::Value) -> Option<u64> {
     use solidcraft_engine::doc::SavedSectionPlane;
     let kept: SavedSectionPlane = serde_json::from_value(kept.clone()).ok()?;
+    let same_cut = cad_geom::plane_geom::same_half_space;
     let same = |p: &&SavedSectionPlane| {
         p.slice == kept.slice
             && match (&p.attachment, &kept.attachment) {
-                (None, None) => cad_geom::plane_geom::same_half_space((p.origin, p.normal), (kept.origin, kept.normal)),
-                (Some(a), Some(b)) => a.support == b.support && a.local == b.local && a.pivot == b.pivot && a.offset == b.offset && a.flip == b.flip,
+                (None, None) => same_cut((p.origin, p.normal), (kept.origin, kept.normal)),
+                (Some(a), Some(b)) => {
+                    let local = |a: &solidcraft_engine::doc::saved_sections::SectionAttachment| (a.local.origin, a.local.normal());
+                    a.support == b.support && a.offset == b.offset && a.flip == b.flip && same_cut(local(a), local(b))
+                }
                 _ => false,
             }
     };

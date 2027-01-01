@@ -2223,6 +2223,72 @@ fn a_dialog_on_a_section_that_has_no_id_spares_another_of_its_old_name() {
     assert_eq!(planes_of(&h, "Old"), spare);
 }
 
+/// The saved section is no longer what the dialog was opened on: Undo put a box, or one other plane, back
+/// in its place, or it has no id and another just like it got its name. Save put the dialog's plane or box
+/// over it. It says that the section changed, and saves nothing (#46082).
+#[test]
+fn a_dialog_whose_saved_section_changed_says_so_and_leaves_it() {
+    for case in ["a box back", "a plane back for a box", "another plane back", "another plane back, off show", "its plane gone", "a twin's name"] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        let cut_box = json!({"box":{"min":[5,5,5],"max":[25,20,15]},"save":"Cut"});
+        let mut name = "Cut";
+        match case {
+            "a box back" => {
+                h.app.run("inspect.section", cut_box).unwrap();
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+            }
+            "a plane back for a box" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", cut_box).unwrap();
+            }
+            "another plane back" | "another plane back, off show" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Cut"})).unwrap();
+                if case.ends_with("off show") {
+                    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+                }
+            }
+            "its plane gone" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+                h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+            }
+            _ => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section.save", json!({"name":"Twin"})).unwrap();
+                for saved in &mut h.app.session.doc_mut().saved_sections {
+                    saved.id = 0;
+                }
+            }
+        }
+        if case == "its plane gone" {
+            crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+        } else {
+            crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        }
+        h.frames(3);
+        if case == "a twin's name" {
+            rename_in_browser(&mut h, "Cut", "Mine");
+            rename_in_browser(&mut h, "Twin", "Cut");
+            name = "Mine";
+        } else {
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(3);
+        }
+        let before = h.app.session.doc.saved_sections.clone();
+        assert!(before.iter().any(|x| x.name == name), "{case}: {before:?}");
+        if case != "a plane back for a box" {
+            set_offset(&mut h, "6 mm");
+        }
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(3);
+        let said = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{case}: the dialog stays open")).error.clone().unwrap_or_default();
+        assert!(said.contains("“Cut” was changed"), "{case}: {said:?}");
+        assert_eq!(h.app.session.doc.saved_sections, before, "{case}");
+    }
+}
+
 /// Undo brings a section deleted in the browser back, under the dialog opened on it: Save is that
 /// section's again, not a second one's.
 #[test]

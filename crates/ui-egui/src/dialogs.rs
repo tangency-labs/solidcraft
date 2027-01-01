@@ -12424,9 +12424,14 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     keep_saved_plane(app, d);
 }
 
-/// Keeps which plane of its saved section the dialog edits, as it is saved: the numbers that plane has on
-/// show and in the saved section can go to others while the dialog is open.
+/// Keeps which plane of its saved section the dialog edits, or the whole box, as it is saved: the numbers
+/// that plane has on show and in the saved section can go to others while the dialog is open.
 fn keep_saved_plane(app: &SolveApp, d: &mut Dialog) {
+    if section_box::on(&d.kind)
+        && let Some(planes) = section::saved_now(&app.session, d).map(|saved| json!(saved.planes))
+    {
+        d.extra.insert("saved_box".into(), planes);
+    }
     let Kind::Section { edit: Some(edit), .. } = d.kind else { return };
     let plane = section::saved_now(&app.session, d).and_then(|saved| match &saved.planes[..] {
         [only] => Some(json!(only)),
@@ -12793,6 +12798,10 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             // As the design keeps it, not as it is shown.
             let kept = app.session.saved_section_plane(saved.id, p.id).unwrap_or(p);
             d.extra.insert("saved_plane".into(), json!(kept));
+        } else if let [only] = &saved.planes[..] {
+            d.extra.insert("edited_plane".into(), json!(app.session.saved_section_plane(saved.id, only.id).unwrap_or(only)));
+        } else {
+            keep_saved_plane(app, &mut d);
         }
     }
     app.dialog = Some(d);
@@ -14748,6 +14757,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("material.assign", json!({"bodies": bodies, "material": name}))
         }
         Kind::Section { .. } if section_box::on(&d.kind) => {
+            if !preview {
+                section::still_opened(s, d)?;
+            }
             let mut p = section_box::params(s, d, preview)?;
             p["save"] = json!(section_save_name(s, d));
             ("inspect.section", p)
@@ -14777,6 +14789,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             let mut p = json!({"plane": plane, "offset": length("Distance", offset)?, "flip": flip, "hatch": hatch, "save": name});
             if !preview {
+                section::still_opened(s, d)?;
                 section::follow::params(app, d, cut, &mut p)?;
             }
             if *slice {
