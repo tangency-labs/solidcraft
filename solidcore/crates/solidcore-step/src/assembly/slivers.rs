@@ -235,7 +235,10 @@ impl Assembly<'_> {
         }
         // Build the baseline tolerance log once on demand so `read_takes` can replay only the
         // faces affected by the collapse while preserving exact earlier-face tolerance writes.
-        let log = tol_log.get_or_insert_with(|| BaselineTolLog::build(self));
+        let log = match tol_log {
+            Some(log) => log,
+            None => tol_log.insert(BaselineTolLog::build(self)?),
+        };
         // Each edge as the one kept, on a copy: the tolerance the read holds it to, where the
         // read's pcurves take the collapse.
         let mut best: Option<(f64, u32, Collapse)> = None;
@@ -613,11 +616,12 @@ struct BaselineTolLog {
 }
 
 impl BaselineTolLog {
-    fn build(asm: &Assembly<'_>) -> Self {
+    fn build(asm: &Assembly<'_>) -> R<Self> {
         let mut copy = asm.clone();
         let mut raises = Vec::new();
         let mut failed = HashSet::new();
         for fi in 0..copy.faces.len() {
+            super::go_on()?;
             let mut touched_edges = Vec::new();
             let mut touched_verts = Vec::new();
             if let Some(f) = copy.faces.get(fi) {
@@ -670,6 +674,6 @@ impl BaselineTolLog {
             }
             raises.push((v_raises, e_raises));
         }
-        Self { raises, failed }
+        Ok(Self { raises, failed })
     }
 }

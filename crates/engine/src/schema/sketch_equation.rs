@@ -95,6 +95,33 @@ impl JsonSchema for VariableUnitParam {
     }
 }
 
+/// What the curve's three formulas give (#35574).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoordinatesParam(pub solidcraft_sketch::Coordinates);
+
+impl<'de> Deserialize<'de> for CoordinatesParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_str()
+            .and_then(solidcraft_sketch::Coordinates::parse)
+            .map(CoordinatesParam)
+            .ok_or_else(|| D::Error::custom("must be \"cartesian\", \"cylindrical\" or \"spherical\""))
+    }
+}
+
+impl JsonSchema for CoordinatesParam {
+    fn schema_name() -> Cow<'static, str> {
+        "EquationCoordinates".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "What the formulas give. \"cartesian\": x, y and z. \"cylindrical\": `x` is rho, the distance from the z axis; `y` is phi, the angle about it from x; `z` is the height, or left out for a plane curve in polar coordinates. \"spherical\": `x` is r, the distance from the origin; `y` is theta, the angle from the z axis; `z` is phi, the angle about it from x. A plain angle is in degrees. Default \"cartesian\".",
+            "type": "string",
+            "enum": ["cartesian", "cylindrical", "spherical"]
+        })
+    }
+}
+
 /// An equation curve's id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveId(pub String);
@@ -135,6 +162,10 @@ pub struct EquationCurveParams {
     /// needs the sketch's 3D Sketch option. The explicit form takes no `z`.
     #[serde(default)]
     pub z: Option<Formula>,
+    /// What `x`, `y` and `z` give: x, y and z themselves, or distances and angles. The explicit
+    /// form takes only "cartesian". Default "cartesian".
+    #[serde(default)]
+    pub coordinates: Option<CoordinatesParam>,
     /// The explicit form, y = f(x): `y` is a formula of x and `x` is left out. Default false.
     #[serde(default)]
     pub explicit: Option<bool>,
@@ -177,6 +208,9 @@ pub struct EquationEditParams {
     /// true` drops it, the explicit form being a plane curve.
     #[serde(default)]
     pub z: Option<Formula>,
+    /// What `x`, `y` and `z` give. Kept when left out; `explicit: true` makes it "cartesian".
+    #[serde(default)]
+    pub coordinates: Option<CoordinatesParam>,
     /// The explicit form, y = f(x). Kept when left out; false needs `x` (given or kept).
     #[serde(default)]
     pub explicit: Option<bool>,

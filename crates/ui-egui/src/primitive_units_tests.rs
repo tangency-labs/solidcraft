@@ -64,6 +64,186 @@ fn type_into(h: &mut Harness, key: &str, text: &str) {
     h.step(&json!({"text": text})).unwrap();
 }
 
+fn tool_form_tree(h: &Harness) -> Value {
+    let view = h
+        .app
+        .describe_modules(&h.ctx, crate::module_host::Describe { module: Some(crate::ui_intent::ModuleId::new("tool").unwrap()), all: false })
+        .unwrap();
+    let panel = &view["modules"][0];
+    assert_eq!(panel["role"], "tool_panel", "{view}");
+    assert_eq!(panel["visible"], true);
+    panel.clone()
+}
+
+// Check every text slot, including nested groups, choice labels and deferred placeholders.
+fn assert_resolved_tool_text(cmd: &str, value: &Value) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| assert_resolved_tool_text(cmd, item)),
+        Value::Object(object) => {
+            if let Some(text) = object.get("user").and_then(Value::as_str) {
+                assert!(!text.starts_with("ui."), "{cmd} exposed a message id: {text}");
+            }
+            object.values().for_each(|item| assert_resolved_tool_text(cmd, item));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn tool_form_describes_open_tool_families() {
+    for cmd in ["solid.box", "solid.fillet", "solid.hole", "weld.create", "sketch.mirror"] {
+        let mut h = design("mm");
+        if cmd.starts_with("sketch.") {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        }
+        h.app.start(cmd);
+        h.frames(3);
+        let view = tool_form_tree(&h);
+        let root = &view["root"];
+        assert_eq!(root["id"], "tool", "{cmd}");
+        assert!(
+            root["kind"]["group"]["children"].as_array().unwrap().iter().any(|n| !n["id"].as_str().unwrap().contains("footer:")),
+            "{cmd}: {view}"
+        );
+        assert_resolved_tool_text(cmd, root);
+        let node: crate::ui_intent::Node = serde_json::from_value(root.clone()).unwrap();
+        // Tree validation checks ID uniqueness, including nested groups.
+        if let Err(errors) = crate::ui_intent::validate(&node) {
+            panic!("{cmd}: {errors:?}");
+        }
+        let children = root["kind"]["group"]["children"].as_array().unwrap();
+        if cmd == "solid.box" {
+            for name in ["length", "width", "height", "body_name"] {
+                let id = format!("tool/{name}");
+                let field = children.iter().find(|n| n["id"] == id).unwrap();
+                assert_eq!(field["kind"]["value"]["label"]["user"], solidcraft_ui_text::tr_by_id(&format!("ui.{name}")));
+            }
+        }
+        let expected: &[&str] = match cmd {
+            "solid.box" => &["Point"],
+            "solid.fillet" => &["Edges"],
+            "solid.hole" => &["Face", "Reference 1", "Reference 2", "Target Bodies"],
+            _ => continue,
+        };
+        let picks: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("tool/pick")).collect();
+        assert_eq!(picks.len(), expected.len(), "{cmd}: {picks:?}");
+        for (i, label) in expected.iter().enumerate() {
+            assert_eq!(picks[i]["id"], format!("tool/pick_{i}"));
+            assert_eq!(picks[i]["kind"]["deferred"]["placeholder"]["user"], solidcraft_ui_text::tr_label(label));
+        }
+    }
+}
+
+fn tool_form_set(h: &mut Harness, instance: &Value, phase: &str, set: Value) -> Value {
+    tool_form_set_field(h, instance, "width", phase, set)
+}
+
+fn tool_form_set_field(h: &mut Harness, instance: &Value, field: &str, phase: &str, set: Value) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":format!("tool/{field}"),"instance":instance,"act":{"set":set},"phase":phase});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    h.app.finish_module_replies();
+    rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+}
+
+#[test]
+fn tool_form_whole_value_edit_matches_typing_and_cancel_restores() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let before = fields(&h);
+    for value in [json!({"expression":"NaN"}), json!({"expression":"1e300"}), json!({"expression":"1".repeat(65537)}), json!({"bool":true})] {
+        assert_eq!(tool_form_set(&mut h, &instance, "commit", value), "invalid");
+    }
+    assert_eq!(fields(&h), before);
+    let set = json!({"expression":"32 mm"});
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(fields(&h)[1].1, "32 mm");
+    assert_eq!(tool_form_set(&mut h, &instance, "cancel", set.clone()), "handled");
+    assert_eq!(fields(&h), before);
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set.clone()), "handled");
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h), before);
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.app.start("solid.box");
+    h.frames(3);
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set), "stale");
+    assert_eq!(fields(&h), before);
+    type_into(&mut h, "width", "32 mm");
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), command);
+}
+
+#[test]
+fn tool_form_applies_each_set_in_one_request() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Width draws after length, so the second Set must wait for another pass.
+    let p = json!({"intents":[
+        {"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"},
+        {"node":"tool/length","instance":instance,"act":{"set":{"expression":"30 mm"}},"phase":"commit"}
+    ]});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    // These can occur during logic-only ticks, before the next panel presentation.
+    for _ in 0..4 {
+        h.app.finish_module_replies();
+    }
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    h.frames(3);
+    let result = rx.try_recv().unwrap();
+    assert_eq!(
+        result["result"]["results"],
+        json!([
+            {"node":"tool/width","outcome":"handled"}, {"node":"tool/length","outcome":"handled"}
+        ])
+    );
+    assert_eq!(fields(&h)[0].1, "30 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h)[0].1, "20 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+}
+
+#[test]
+fn tool_form_queued_set_expires_when_panel_stops_drawing() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.app.dialog = None;
+    h.frames(2);
+    assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "stale");
+}
+
+#[test]
+fn tool_form_cancel_keeps_other_live_undo_baseline() {
+    for order in [[("width", "40 mm"), ("length", "30 mm")], [("length", "30 mm"), ("width", "40 mm")]] {
+        let mut h = design("mm");
+        h.app.start("solid.box");
+        h.frames(3);
+        let instance = tool_form_tree(&h)["instance"].clone();
+        let before = fields(&h);
+        for (field, value) in order {
+            assert_eq!(tool_form_set_field(&mut h, &instance, field, "live", json!({"expression":value})), "handled");
+        }
+        assert_eq!(tool_form_set_field(&mut h, &instance, "length", "cancel", json!({"expression":"30 mm"})), "handled");
+        assert_eq!(fields(&h)[0].1, before[0].1);
+        assert_eq!(fields(&h)[1].1, "40 mm");
+        assert_eq!(tool_form_set_field(&mut h, &instance, "width", "commit", json!({"expression":"40 mm"})), "handled");
+        h.step(&json!({"key":"Z","cmd":true})).unwrap();
+        assert_eq!(fields(&h), before);
+    }
+}
+
 fn ok(h: &mut Harness) {
     // The preview computes off the window thread and the window's height changes while it says
     // so: wait for it, as a person does, so the click lands where OK now is.
@@ -643,12 +823,14 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
+        // The blank before the two walls is the Profile Offset (#36512).
+        ("solid.extrude", &["10", "10", "", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
-        ("solid.rib", &["2", "", ""]),
-        ("solid.web", &["2", "", ""]),
+        // The last field is the Allowance, blank until the user gives one (#36051).
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
+        ("solid.rib", &["2", "", "", "", ""]),
+        ("solid.web", &["2", "", "", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
@@ -658,7 +840,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.move", &["0", "0", "0"]),
         ("construct.plane.offset", &["0"]),
         ("inspect.section", &["0"]),
-        ("surface.extrude", &["10", ""]),
+        // The distance, the second distance and the start offset.
+        ("surface.extrude", &["10", "", ""]),
         ("surface.offset", &["2"]),
         ("surface.ruled", &["10"]),
         ("surface.thicken", &["2"]),
@@ -1556,6 +1739,31 @@ fn a_point_kept_from_a_finished_sketch_is_not_taken_for_the_open_sketchs() {
 }
 
 #[test]
+fn a_selected_point_with_a_colon_in_its_id_places_box_sphere_torus_and_wedge() {
+    // The open sketch's own point is taken, though its id reads like a point of the first sketch,
+    // which has one of that name. A box and a wedge are 20 mm wide with their middle on the point.
+    use solidcraft_engine::Sel;
+    for (cmd, key, want) in [
+        ("solid.sphere", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.torus", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.box", "corner", json!([2.0, -3.0, 10.0])),
+        ("solid.wedge", "corner", json!([2.0, -3.0, 10.0])),
+    ] {
+        let mut h = design("mm");
+        let first = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point": [40, 40], "id": "centre"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+        let id = format!("{first}:centre");
+        h.app.run("sketch.point", json!({"point": [12, 7], "id": id})).unwrap();
+        h.app.session.selection = vec![Sel::SketchPoint { id }];
+        h.app.start(cmd);
+        h.frames(3);
+        assert_eq!(sent(&h)[key], want, "{cmd}");
+    }
+}
+
+#[test]
 fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
     // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
     // the selected sketch point is kept to place the started primitive.
@@ -1987,4 +2195,80 @@ fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
         let after = volume(&mut h.app.session);
         assert!((after - before).abs() <= 1e-9 * before, "{name}: {after} mm³, was {before} mm³");
     }
+}
+
+/// "Last used" keeps the size of a distance typed without a unit: 2 in an inch design is 2 in,
+/// not the preference's own 2 mm.
+#[test]
+fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
+    let mut h = design("in");
+    h.call("ui.prefs", json!({"extrude_start": "last_used"}));
+    h.app.run("sketch.create", json!({"plane":"XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[2,1]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    if let Kind::Extrude { distance, .. } = &mut d.kind {
+        *distance = "2".into();
+    }
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(h.app.preferences.extrude_last_distance, "50.8 mm");
+}
+
+/// The radius a new Fillet starts at, with no preference set, keeps its size in a design with
+/// another unit.
+#[test]
+fn the_last_fillet_radius_typed_without_a_unit_keeps_its_size_in_an_inch_design() {
+    let mut h = design("mm");
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("solid.fillet");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Edge { body: "Body1".into(), index: 0, point: cad_values::Vec3::new(20.0, 0.0, 20.0) }];
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "3".into();
+    }
+    h.frames(3);
+    ok(&mut h);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let next = crate::dialogs::Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    let Kind::Fillet { radius, .. } = &next.kind else { panic!("a fillet dialog") };
+    assert_eq!(radius, "3 mm");
+}
+
+/// Remember command dialog values: a length typed without a unit comes back as the same length
+/// in the other design's unit, and as typed where the unit is the same.
+#[test]
+fn remembered_dialog_lengths_typed_without_a_unit_keep_their_size() {
+    use crate::dialogs::Dialog;
+    use solidcraft_engine::doc::expr::Kind as K;
+    let dialog = |h: &Harness, id| Dialog::for_command(&h.app, id).unwrap();
+    let mut h = design("mm");
+    h.app.preferences.remember_dialog_values = true;
+    let mut shell = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &mut shell.kind else { panic!("a shell dialog") };
+    *thickness = "2".into();
+    crate::dialogs::remember(&mut h.app, &shell);
+    let mut fillet = dialog(&h, "solid.fillet");
+    fillet.extra.insert("type".into(), json!("variable"));
+    fillet.extra.insert("radius2".into(), json!("4"));
+    fillet.extra.insert("mid".into(), json!([[0.5, "5"]]));
+    crate::dialogs::remember(&mut h.app, &fillet);
+    let next = dialog(&h, "solid.shell");
+    assert!(matches!(&next.kind, Kind::Shell { thickness } if thickness == "2"), "{:?}", next.kind);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let mm = |h: &Harness, text: &str| crate::length_input::eval(&h.app.session.doc, text, K::Length).unwrap();
+    let next = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &next.kind else { panic!("a shell dialog") };
+    assert!((mm(&h, thickness) - 2.0).abs() < 1e-6, "{thickness}");
+    let next = dialog(&h, "solid.fillet");
+    let end = next.extra["radius2"].as_str().unwrap();
+    assert!((mm(&h, end) - 4.0).abs() < 1e-6, "{end}");
+    let mid = &next.extra["mid"][0];
+    assert_eq!(mid[0], 0.5, "the position is not a length");
+    assert!((mm(&h, mid[1].as_str().unwrap()) - 5.0).abs() < 1e-6, "{mid}");
 }

@@ -82,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<TableResult>)
         .params(
             "table: its id; set: {sheet?, list?: {component?, levels?, group_by?, group_children?, show_purchased_contents?, press_in_hardware?: a row for each kind of press-in hardware, true on a new list, mass?: \
-             {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, cap_mm?, filter?, overrides?, place?: \
+             {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, padding_horizontal_mm? and padding_vertical_mm?: from a cell's text to its lines, 1 on a new table, cap_mm?, filter?, overrides?, place?: \
              {anchor: {corner, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
              a balloon there reads, text?}) and overrides ([{row, column, text}]: row, a row's key or its part number, saved \
              as the key) as a drawing saves them → as drawing.table.add, warnings naming any override that names no row. \
@@ -311,6 +311,24 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The size a new parts list on `sheet` of the open drawing would have, as
+/// `drawing.table.add` makes it with nothing `set`: its first columns and the rows it would read, laid out
+/// in the drawing's font. The placing tool sizes the outline it snaps by this, once when it starts (#32740).
+/// None while a word's font is still being looked for: the tool asks again on a later frame.
+pub fn new_size(s: &Session, sheet: u64) -> Result<Option<Vec2>> {
+    let d = s.drawing(ADD)?.clone();
+    let on = d.sheets.iter().find(|one| one.id == sheet).ok_or_else(|| bad(ADD, format!("the drawing has no sheet {}", ids::encode(sheet))))?;
+    let on = d.resolved_sheet(on).map_err(|error| bad(ADD, error.to_string()))?;
+    let kind = Kind::PartsList(new_list(s, &d, sheet)?);
+    // Not saved, so it needs no id of its own.
+    let table = SheetTable { id: 0, sheet, table: kind.default_table(), place: kind.default_place(), kind };
+    match place(s, &d, &table, drawing_space(&on), &PaperFonts::new(&d.font, &d.language, false)) {
+        Ok(placed) => Ok(Some(placed.layout.outline.size())),
+        Err(Unplaced::Pending) => Ok(None),
+        Err(Unplaced::Failed(why)) => Err(bad(ADD, why)),
+    }
+}
+
 fn corners(rect: Aabb2) -> [f64; 4] {
     [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
 }
@@ -406,6 +424,8 @@ fn apply(s: &Session, d: &Drawing, table: &mut SheetTable, set: TableSet, cmd: &
             ("columns", set.columns),
             ("heading", set.heading),
             ("row_height_mm", set.row_height_mm),
+            ("padding_horizontal_mm", set.padding_horizontal_mm),
+            ("padding_vertical_mm", set.padding_vertical_mm),
             ("cap_mm", set.cap_mm),
             ("filter", set.filter),
             ("overrides", set.overrides),

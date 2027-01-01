@@ -14,19 +14,33 @@ use std::sync::{Arc, Mutex};
 
 use cad_values::Vec3;
 use solidcraft_viewport::hatch::Hatch;
-use solidcraft_viewport::surface::OpaqueSurface;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
+use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, Turn, UpAxis};
 
 use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
 use crate::{GpuError, Result, caught, error_scopes};
 
 /// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
 /// takes the same entry and another one takes an entry of its own.
-type FinishKey = (u64, u64, u64);
+type FinishKey = ([u64; 3], Option<([u64; 6], bool)>);
 
-/// The key a surface's finish is matched by.
-fn finish_key(surface: &OpaqueSurface) -> FinishKey {
-    (surface.metallic().to_bits(), surface.roughness().to_bits(), surface.dielectric_ior().to_bits())
+/// A face's finish and, where it is brushed, the axis it is turned about.
+type Finish<'a> = (&'a OpaqueSurface, Option<Turn>);
+
+/// The key a finish is matched by.
+fn finish_key((surface, turn): Finish) -> FinishKey {
+    let turn = turn.map(|t| ([t.at.x, t.at.y, t.at.z, t.along.x, t.along.y, t.along.z].map(f64::to_bits), t.sphere));
+    ([surface.metallic(), surface.roughness(), surface.dielectric_ior()].map(f64::to_bits), turn)
+}
+
+/// The finish as a palette entry carries it.
+fn material((surface, turn): Finish) -> Material {
+    Material { turn: turn.map(|t| [t.at.to_f32(), t.along.to_f32()]), sphere: turn.is_some_and(|t| t.sphere), ..Material::of(surface) }
+}
+
+/// The axis `m`'s face `face` is turned about, when its finish `surface` is a brushed one.
+fn turn_of(turns: &HashMap<u32, Turn>, face: Option<u32>, surface: &OpaqueSurface) -> Option<Turn> {
+    is_brushed(surface.metallic(), surface.roughness()).then(|| turns.get(&face?).copied()).flatten()
 }
 
 /// The colour format pictures are drawn in: sRGB bytes as they are, like the viewport's usual
@@ -740,10 +754,15 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
     [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8]
 }
 
-/// The slots a body is drawn in: its own colour and finish, and each of its faces' own.
-fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
-    std::iter::once((palette_colour(m, m.color), m.finish.as_ref()))
-        .chain(m.face_colors.iter().map(|(_, c, s)| (palette_colour(m, *c), s.as_ref())))
+/// The slots a body is drawn in: its own colour and finish, each of its faces' own, and each
+/// turned face's with its axis.
+fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
+    let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
+    let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))));
+    std::iter::once(slot(None, m.color, m.finish.as_ref()))
+        .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
+        .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
         .collect()
 }
 
@@ -753,7 +772,9 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
     frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene)))), access)
 }
 
-fn frame_with_slot(
+/// Build a camera frame using the caller's upload slot so a model view can navigate
+/// a captured scene without rebuilding its geometry each time.
+pub fn frame_with_slot(
     scene: &Scene,
     cam: &Camera,
     [width, height]: [u32; 2],
@@ -773,6 +794,8 @@ fn frame_with_slot(
         slot,
         sketch_key: 0,
         sketch_slot: empty(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: key,
         hl_slot: Arc::new(Mutex::new(Some(Default::default()))),
         pv_key: 0,
@@ -834,7 +857,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
     // The finishes the stable entries carry.
-    let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
+    let mut finishes: Vec<(PaletteIndex, Finish)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
             let slot = slot_of(m.motion_slot);
@@ -863,7 +886,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     for (i, surface) in finishes {
-        palette.set_material(i, Material::of(surface));
+        palette.set_material(i, material(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
@@ -873,9 +896,12 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+        let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
-            let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let face = mesh.tri_face.get(ti).copied();
+            let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
@@ -890,7 +916,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             let i = palette.own_entry(rgba);
                             match i {
                                 Some(i) => {
-                                    palette.set_material(i, Material::of(surface));
+                                    palette.set_material(i, material(surface));
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -942,6 +968,15 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         let slot = slot_of(l.motion_slot);
         let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
         let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
+        // An edge of a solid body: left out where the body hides it.
+        if let Some(sides) = &l.sides {
+            Arc::make_mut(&mut sc.palette).set_solid(col, true);
+            let word = crate::view::sided_width(sides, true);
+            for w in l.points.windows(2) {
+                sc.lifted_line_word(w[0].to_f32(), w[1].to_f32(), col, word);
+            }
+            continue;
+        }
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
@@ -1104,6 +1139,7 @@ mod tests {
             color: Rgb(200, 30, 30),
             face_colors: Vec::new(),
             finish: None,
+            turns: Vec::new(),
             opacity,
             shown: 1.0,
             closed: true,
@@ -1144,6 +1180,46 @@ mod tests {
         assert_eq!(best_samples(true, only(&[1])), 1);
     }
 
+    /// A brushed face's palette entry carries the axis it is turned about (#29067), also when the
+    /// section is hatched by part; faces about one axis share an entry, and a finish that is not
+    /// brushed has no axis.
+    #[test]
+    fn a_brushed_face_is_drawn_about_its_turn_axis() {
+        let mut mesh = Mesh::default();
+        for f in 0..4u32 {
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([Vec3::ZERO, Vec3::X, Vec3::Y]);
+            mesh.normals.extend([Vec3::Z; 3]);
+            mesh.triangles.push([at, at + 1, at + 2]);
+            mesh.tri_face.push(f);
+        }
+        let mesh = Arc::new(mesh);
+        let steel = |roughness: f64| OpaqueSurface::new(Vec3::new(0.5, 0.5, 0.5), 1.0, roughness, 1.5).unwrap();
+        let ball = Turn { at: Vec3::new(1.0, 2.0, 3.0), along: Vec3::Z, sphere: true };
+        let lug = Turn { at: Vec3::ZERO, along: Vec3::X, sphere: false };
+        let body = |roughness: f64| SceneMesh {
+            finish: Some(steel(roughness)),
+            turns: vec![(0, ball), (1, lug), (2, lug)],
+            ..SceneMesh::solid(mesh.clone(), Rgb(90, 90, 90))
+        };
+        let turns = |m: SceneMesh, by_part: bool| {
+            let mut scene = Scene { meshes: vec![m], ..Default::default() };
+            if by_part {
+                scene.part_hatch = Some([Rgb(0, 0, 0); solidcraft_viewport::hatch::HATCH_COLOURS]);
+                scene.clip = vec![(Vec3::X, 10.0)];
+            }
+            let palette = scene_geometry(&scene).palette;
+            palette.materials().iter().filter(|m| m.pbr).map(|m| (m.turn, m.sphere)).collect::<Vec<_>>()
+        };
+        for by_part in [false, true] {
+            let mut drawn = turns(body(0.4), by_part);
+            drawn.sort_by_key(|(turn, sphere)| (turn.is_none(), !sphere));
+            let want = [(Some([[1.0, 2.0, 3.0], [0.0, 0.0, 1.0]]), true), (Some([[0.0; 3], [1.0, 0.0, 0.0]]), false), (None, false)];
+            assert_eq!(drawn, want, "hatched by part: {by_part}");
+            assert_eq!(turns(body(0.1), by_part), [(None, false)], "a polished body has no grooves");
+        }
+    }
+
     /// Pictures are supersampled 2x on a hardware adapter and not on a software one, unless the
     /// scene says (kept within 1 to 2); a supersampled picture comes back at the size asked for,
     /// its edges blended.
@@ -1171,6 +1247,7 @@ mod tests {
                     color: Rgb(30, 30, 200),
                     face_colors: Vec::new(),
                     finish: None,
+                    turns: Vec::new(),
                     opacity: 1.0,
                     shown: 1.0,
                     closed: false,
@@ -1190,6 +1267,59 @@ mod tests {
         let shades = |rgba: &[u8]| rgba.chunks(4).map(|p| (p[0], p[1], p[2])).collect::<std::collections::HashSet<_>>().len();
         assert_ne!(one, two, "supersampling changes the picture");
         assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
+    }
+
+    /// Screen-space stripes (a section's hatch, a draft face's) keep their spacing in the
+    /// picture's own pixels when it is drawn larger and filtered down: at 2x they came twice as
+    /// dense.
+    #[test]
+    fn supersampling_keeps_the_spacing_of_screen_stripes() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        // A square at height `z` filling the middle of a top view, facing up or down.
+        let square = |z: f64, up: bool| {
+            let corners = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)].map(|(x, y)| Vec3::new(x, y, z));
+            Arc::new(Mesh {
+                positions: corners.to_vec(),
+                normals: vec![Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }); 4],
+                triangles: if up { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+                tri_face: vec![0, 0],
+                ..Default::default()
+            })
+        };
+        let mut cam = Camera { distance: 20.0, ..Camera::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Top);
+        // The far wall of a body seen through its cut, and a face that fails a draft analysis.
+        let cap = Scene {
+            meshes: vec![SceneMesh::solid(square(-1.0, false), Rgb(150, 160, 175))],
+            radius: 8.0,
+            clip: vec![(Vec3::new(0.0, 0.0, 1.0), 0.0)],
+            ..Default::default()
+        };
+        let mut colors = solidcraft_color::AnalysisColors::DEFAULT;
+        colors.hatch = true;
+        let draft = Scene {
+            meshes: vec![SceneMesh::solid(square(0.0, true), Rgb(150, 160, 175))],
+            radius: 8.0,
+            analysis: Some(solidcraft_viewport::SceneAnalysis { mode: AnalysisMode::Draft { pull: Vec3::new(0.0, 0.0, -1.0), angle: 3.0 }, colors }),
+            ..Default::default()
+        };
+        for (name, mut scene) in [("section", cap), ("draft", draft)] {
+            // How often the middle row turns from light to dark and back.
+            let mut turns = |factor: u32| {
+                scene.supersample = Some(factor);
+                let rgba = capturer.rgba(&scene, &cam, 96, 96).unwrap();
+                let row: Vec<u32> = (32..64).map(|x| rgba[(48 * 96 + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum()).collect();
+                let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+                assert!(hi - lo > 40, "{name} at {factor}x shows stripes: {lo}..{hi}");
+                row.windows(2).filter(|w| (w[0] * 2 < lo + hi) != (w[1] * 2 < lo + hi)).count()
+            };
+            let (one, two) = (turns(1), turns(2));
+            assert!(one.abs_diff(two) <= 2, "{name}: {one} light-dark turns at 1x, {two} at 2x");
+        }
     }
 
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
@@ -1329,6 +1459,68 @@ mod tests {
             let lifted = sample(&picture(face, &cam, level - 0.25), &cam, cam.target);
             assert!(unchanged(resting), "the face at bed height {level}: {resting:?}");
             assert!(warning(lifted), "the face 0.25 mm above bed height {level}: {lifted:?}");
+        }
+    }
+
+    /// A flat face lit by the studio and seen square on, from the top or from below, shows a smooth
+    /// gradient: on circles round the middle of the view, where its reflection points at a pole of
+    /// the studio's maps, the light evens out as they shrink. It used to differ as much right beside
+    /// the middle as far from it, a point with rays (#40301). The finishes read every specular mip.
+    #[test]
+    fn a_flat_face_seen_square_on_has_no_rays_in_the_middle_of_the_view() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            assert!(crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter"));
+            return;
+        };
+        let size = [800u32, 600u32];
+        // The largest difference of a channel on the circle of `radius` pixels round the middle.
+        let ring = |rgba: &[u8], radius: f64| {
+            let pixels = (0..720).map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 360.0).sin_cos();
+                let (x, y) = ((399.5 + radius * cos).round() as usize, (299.5 + radius * sin).round() as usize);
+                let at = 4 * (y * size[0] as usize + x);
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            });
+            let (mut lo, mut hi) = ([u8::MAX; 3], [0u8; 3]);
+            for p in pixels {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            (0..3).map(|c| hi[c] - lo[c]).max().unwrap_or(0)
+        };
+        // Half metal takes no brushing; roughness 0.1 to 0.9 reads halfway between each two mips.
+        let finish = |roughness| OpaqueSurface::new(Vec3::new(0.35, 0.37, 0.4), 0.5, roughness, 1.5).unwrap();
+        let finishes = std::iter::once(None).chain([0.1, 0.3, 0.5, 0.7, 0.9].map(|r| Some(finish(r))));
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut key = 0;
+        for finish in finishes {
+            for side in [1.0, -1.0] {
+                let corner = |x: f64, y: f64| Vec3::new(100.0 * x, 100.0 * y * side, 0.0);
+                let face = Mesh {
+                    positions: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+                    normals: vec![Vec3::new(0.0, 0.0, side); 4],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    tri_face: vec![0, 0],
+                    ..Default::default()
+                };
+                let scene =
+                    Scene { meshes: vec![SceneMesh { finish, ..SceneMesh::solid(Arc::new(face), Rgb(160, 165, 172)) }], ..Default::default() };
+                for fov in [0.0, 0.6] {
+                    let cam = Camera { yaw: 0.0, pitch: side * std::f64::consts::FRAC_PI_2, distance: 80.0, fov, ..Camera::default() };
+                    key += 1;
+                    let mut f = frame(&scene, &cam, size, key, None);
+                    f.sky[3] = 2.0;
+                    let rgba = capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0;
+                    let rings = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].map(|r| (r, ring(&rgba, r)));
+                    let far = f64::from(rings[6].1);
+                    for (r, got) in rings {
+                        // In step with the radius, and one level of rounding.
+                        assert!(f64::from(got) <= 1.5 * far * r / 64.0 + 1.0, "{finish:?} from side {side}, fov {fov}, {r} px: {got}, 64 px: {far}");
+                    }
+                }
+            }
         }
     }
 
@@ -1766,6 +1958,7 @@ mod tests {
             color: Rgb(200, 30, 30),
             face_colors: vec![(0, Rgb(0, 255, 0), None)],
             finish: None,
+            turns: Vec::new(),
             opacity: 0.5,
             shown: 1.0,
             closed: true,

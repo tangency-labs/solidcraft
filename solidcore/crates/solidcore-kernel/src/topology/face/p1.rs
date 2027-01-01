@@ -217,6 +217,7 @@ use crate::topology::brep::p3 as brep_p3;
 use crate::topology::brep::p4 as brep_p4;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::face::p4::BrepSeamObjects;
@@ -683,6 +684,36 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     want_2nd_max_gap: bool,
     out: &mut UvDomainFromTrim,
 ) -> Result<()> {
+    uv_domain_from_uv_trim_curves_keeping(
+        k,
+        b,
+        f,
+        limit_domain,
+        want_max_gap,
+        want_2nd_max_gap,
+        out,
+        None,
+    )
+}
+
+/// Not upstream: [`calculate_uv_domain_from_uv_trim_curves_into`], which with `kept` does not
+/// evaluate the loops it remembers and nothing has written since, and remembers the others in
+/// it ([`KeptLoops`]). The outputs are the same with and without it.
+///
+/// # Errors
+///
+/// As [`calculate_uv_domain_from_uv_trim_curves`].
+#[allow(clippy::too_many_arguments)] // upstream's, and what is remembered
+pub(crate) fn uv_domain_from_uv_trim_curves_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    limit_domain: bool,
+    want_max_gap: bool,
+    want_2nd_max_gap: bool,
+    out: &mut UvDomainFromTrim,
+    mut kept: Option<&mut KeptLoops>,
+) -> Result<()> {
     // Init output
     *out = UvDomainFromTrim {
         domain: fp2::uv_domain(b, f)?,
@@ -704,7 +735,8 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
         .unwrap_or_else(|_| Extent2d::new());
 
     // place a UVTrimCurve on each Face->Edgeuse
-    match create_uv_trim_curves(k, b, f) {
+    let made = fp3::create_uv_trim_curves_keeping(k, b, f, kept.as_deref_mut());
+    match made {
         Ok(()) => {}
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         // Return the default from above.
@@ -717,7 +749,21 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     let mut face_domain = Extent2d::new();
     let mut box_set = false;
     for (ii, &lu) in loopuses.iter().enumerate() {
+        if !want_max_gap {
+            if let Some(boxes) = kept.as_deref().and_then(|kept| kept.boxes(b, lu)) {
+                for (jj, uv_crv_box) in boxes.enumerate() {
+                    face_domain = if ii == 0 && jj == 0 {
+                        *uv_crv_box
+                    } else {
+                        face_domain.union(uv_crv_box)
+                    };
+                    box_set = true;
+                }
+                continue;
+            }
+        }
         let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
+        let mut boxes = Vec::new();
         let mut this_max = 0.0;
         let mut this_2nd_max = 0.0;
 
@@ -740,6 +786,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
 
             // convert 3d Extent to 2d
             let uv_crv_box = Extent2d::from_extent3d(&uv_box);
+            if kept.is_some() {
+                boxes.push(uv_crv_box);
+            }
 
             // get union of Edgeuse UVTrimCurve BoundingBoxes
             face_domain = if ii == 0 && jj == 0 {
@@ -750,6 +799,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
             box_set = true;
         }
 
+        if let Some(kept) = kept.as_deref_mut() {
+            kept.set_boxes(b, lu, boxes);
+        }
         if want_max_gap && out.max_uv_loop_gap < this_max {
             out.max_uv_loop_gap = this_max;
         }
@@ -2960,7 +3012,8 @@ pub fn split_at_seam_notified<O: LoopObject>(
 /// and
 /// `SmBrep::RemoveTopologicalEdgesAndVertices`
 /// ([`crate::topology::brep::p5::remove_topological_edges_and_vertices`]) after each one
-/// (#16866).
+/// (#16866). Returns the seam problem `HasSeamProblem` found, before any split (#40674: a
+/// near miss is left as it is here).
 ///
 /// # Errors
 ///
@@ -2971,7 +3024,7 @@ pub fn complete_merged_face_seam(
     b: &mut Brep,
     env: Option<&mut crate::topology::edge::NotifyEnv<'_>>,
     f: FaceId,
-) -> Result<()> {
+) -> Result<SeamProblem> {
     use crate::topology::brep::p1::HealLoopHandle;
     let check = crate::topology::face::p4::has_seam_problem_in_brep_mut::<HealLoopHandle>(
         k,
@@ -2981,7 +3034,7 @@ pub fn complete_merged_face_seam(
     )?;
     let problem = check.problem;
     if problem.crossed == SurfParamType::Neither && problem.missing == SurfParamType::Neither {
-        return Ok(());
+        return Ok(problem);
     }
     let (mut class_u, mut class_v) = (check.class_u, check.class_v);
     split_at_seam_notified(
@@ -2995,7 +3048,7 @@ pub fn complete_merged_face_seam(
         None,
         &|o: HealLoopHandle| o.as_topology(),
     )?;
-    Ok(())
+    Ok(problem)
 }
 
 /// Test-only fault injection for [`complete_imported_face_seams`], compiled out of every
@@ -3519,7 +3572,6 @@ pub(crate) fn store_imported_seam_curve(
     e: EdgeId,
     env: &mut crate::topology::edge::NotifyEnv<'_>,
 ) -> Result<()> {
-    let interval = b.edge(e)?.interval;
     let no_form = || {
         SolidError::topology(
             OP,
@@ -3528,23 +3580,70 @@ pub(crate) fn store_imported_seam_curve(
             },
         )
     };
-    let curve = crate::topology::brep::p5::exact_bspline_of_edge(k, b, e, interval, 0.0)?
-        .ok_or_else(no_form)?;
+    let stored = exact_iso_form(k, b, e, 0.0, false)?.ok_or_else(no_form)?;
+    store_iso_form(b, e, stored, env)
+}
+
+/// An edge's curve on a surface as the iso curve it is, and the edge uses' UV trims as they
+/// were with it ([`exact_iso_form`]).
+#[derive(Clone)]
+pub(crate) struct IsoForm {
+    pub(crate) curve: Curve,
+    pub(crate) trims: Vec<(EdgeuseId, Curve)>,
+}
+
+/// The B-spline an edge's curve is on the edge's own interval, where it is one: a B-spline
+/// kind, or a curve on a surface along a constant-u or constant-v UV line
+/// ([`crate::topology::brep::p5::exact_bspline_of_edge`], a procedural blend's only while its
+/// net's bound is within `tolerance`), with the UV trims of its uses, made where missing.
+/// `None` for any other curve. The edge is not edited. With `keep_conic` a circle or an ellipse
+/// is kept as one, its NURBS mapped onto the interval: its drop onto its own surface is exact at
+/// the seam, where the drop of the bare B-spline can change sides.
+///
+/// # Errors
+/// Those of the iso curve, its parameterisation and the trims.
+pub(crate) fn exact_iso_form(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tolerance: f64,
+    keep_conic: bool,
+) -> Result<Option<IsoForm>> {
+    let interval = b.edge(e)?.interval;
+    let Some(mut curve) =
+        crate::topology::brep::p5::exact_bspline_of_edge(k, b, e, interval, tolerance)?
+    else {
+        return Ok(None);
+    };
     // An exact iso curve may still be an analytic Line or Ellipse with a NURBS
     // base. Store that base explicitly: exporting the analytic kind can omit the
     // form (Line) or convert the edge interval to its analytic parameter.
-    let mut curve = Curve::from(
-        crate::curve::from_parameters::b_spline_part(k, &curve)?
-            .ok_or_else(no_form)?
-            .into_owned(),
-    );
+    if !(keep_conic && matches!(curve.kind(), CurveKind::Ellipse(_))) {
+        let Some(base) = crate::curve::from_parameters::b_spline_part(k, &curve)? else {
+            return Ok(None);
+        };
+        curve = Curve::from(base.into_owned());
+    }
     curve.edit_parameterization_exactly(k, &interval)?;
     let mut trims = Vec::new();
     for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
         trims.push((eu, get_or_create_uv_trim_curve(k, b, eu)?));
     }
-    crate::topology::edge::replace_3d_curve(b, e, Some(curve), env)?;
-    for (eu, trim) in trims {
+    Ok(Some(IsoForm { curve, trims }))
+}
+
+/// Gives edge `e` the curve and trims of `form` ([`exact_iso_form`] of the same edge).
+///
+/// # Errors
+/// Those of the notified replacement and of the trims' binding.
+pub(crate) fn store_iso_form(
+    b: &mut Brep,
+    e: EdgeId,
+    form: IsoForm,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+) -> Result<()> {
+    crate::topology::edge::replace_3d_curve(b, e, Some(form.curve), env)?;
+    for (eu, trim) in form.trims {
         eu1::set_uv_trim_curve(
             b,
             eu,
@@ -5321,6 +5420,9 @@ mod seam_completion_fault_tests {
         let surface = surface_deref(&b, face).unwrap().clone();
         let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
         let u_period = natural.u_interval().length();
+        // (made after the vertex is moved, the surface cache would raise the vertex's tolerance
+        // over the move, and no seam would be found missing)
+        crate::query::face::p2::note_face_surface_cache(&k, &mut b, face).unwrap();
         // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
         // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
         // an oblique meridian seam.

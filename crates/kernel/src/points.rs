@@ -7,7 +7,6 @@
 use solidcraft_kernel_api::OpKind;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Points;
-use solidcraft_kernel_api::record::brep::Brep;
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
@@ -164,16 +163,24 @@ pub fn stored_edge(body: &Body, edge: usize, point: [f64; 3]) -> Result<bool, Po
 }
 
 /// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
-/// within `tolerance` of an edge of `record`: the one face at the edge that can end the
-/// extrusion, both of two flat faces at an angle (a ridge or a valley), or no edge pick.
+/// within `tolerance` of an edge of `body`: the one face that can end the extrusion, several
+/// that do not meet smoothly, or no edge pick. Ask the kernel holding the body first and
+/// read the record only when it gives no answer. A mesh has no exact edge pick.
 ///
 /// # Errors
 /// The kernel's refusal, in its words: a coordinate not finite, a direction of no length, a
 /// tolerance not positive, a record it cannot read.
-pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+#[track_caller]
+pub fn edge_end(body: &Body, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+    if body.is_mesh() {
+        return Ok(EdgeEnd::NotEdge);
+    }
     match which(OpKind::Points) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
+        Which::Solidcore => match body.held_edge_end(point, direction, tolerance) {
+            Some(held) => held.map_err(|e| PointsRefused(e.to_string())),
+            None => Solidcore.edge_end(body.record(), point, direction, tolerance),
+        },
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
@@ -236,6 +243,63 @@ pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edge_pick_numbers_the_held_face_and_only_reads_a_record_for_no_answer() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldFace, HeldRegion, HeldShell, HeldTopology};
+
+        #[derive(Debug)]
+        struct Pick {
+            answer: Option<Result<EdgeEnd, BackendError>>,
+            with_topology: bool,
+        }
+        impl HeldBody for Pick {
+            fn backend(&self) -> BackendId {
+                BackendId("edge pick")
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+                Ok(Exported { record: body.record().clone(), history: None })
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                if !self.with_topology {
+                    return None;
+                }
+                let shell = HeldShell::Faces { faces: vec![(80, true), (20, true)], wires: vec![] };
+                Some(Ok(HeldTopology {
+                    regions: vec![HeldRegion { shells: vec![shell], void: false }],
+                    faces: vec![HeldFace { id: 20, loops: vec![] }, HeldFace { id: 80, loops: vec![] }],
+                    edges: vec![],
+                }))
+            }
+            fn edge_end(&self, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Option<Result<EdgeEnd, BackendError>> {
+                assert_eq!((point, direction, tolerance), ([5.0, 0.0, 10.0], [0.0, 0.0, 2.0], 0.001));
+                self.answer.clone()
+            }
+        }
+
+        let ask = |body: &Body| edge_end(body, [5.0, 0.0, 10.0], [0.0, 0.0, 2.0], 0.001);
+        for (answer, expected) in [
+            (Ok(EdgeEnd::Face(20)), Some(EdgeEnd::Face(1))),
+            (Ok(EdgeEnd::Both), Some(EdgeEnd::Both)),
+            (Ok(EdgeEnd::NotEdge), Some(EdgeEnd::NotEdge)),
+            (Ok(EdgeEnd::Face(1)), None), // a valid index, but no such id
+            (Err(BackendError::Unsupported("no pick".into())), None),
+        ] {
+            let body = Body::held(std::sync::Arc::new(Pick { answer: Some(answer), with_topology: true }));
+            assert_eq!(ask(&body).ok(), expected);
+            assert_eq!(body.held_record_reads(), Some((false, 0)));
+        }
+        let body = Body::held(std::sync::Arc::new(Pick { answer: Some(Ok(EdgeEnd::Face(1))), with_topology: false }));
+        assert_eq!(ask(&body), Ok(EdgeEnd::Face(1)));
+        assert_eq!(body.held_record_reads(), Some((false, 0)));
+        let body = Body::held(std::sync::Arc::new(Pick { answer: None, with_topology: false }));
+        assert!(matches!(ask(&body), Ok(EdgeEnd::Face(_))));
+        assert_eq!(body.held_record_reads(), Some((true, 1)));
+    }
 
     /// Two directions are the same when they point one way, whatever their length: [0, 0, 5] and
     /// [0, 0, 1] are, [0, 0, 1] and [0.3, 0, 1] (16.7 degrees apart) or [0, 0, -1] are not.

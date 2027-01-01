@@ -591,10 +591,7 @@ impl ButtonGuard {
                 self.suppressed[slot] = false;
                 return false;
             }
-            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
-                return false;
-            }
-            true
+            !(recent && !ctx.input(|i| i.pointer.button_down(*button)))
         });
     }
 }
@@ -2880,6 +2877,40 @@ mod tests {
         assert_eq!(level.roll, 0.0, "the horizon lock keeps the view level");
         let off = moved(&|app| app.preferences.space_mouse_enabled = false, [40.0, 10.0], [30.0, 0.0], 2.0, 40.0);
         assert_eq!(off, app().cam, "Navigate with the 3D mouse off: a device app doesn't move it either");
+    }
+
+    /// A device app orbits in the 3D mouse's own style, not the mouse's, by its drag-like messages and
+    /// by its cap's motion alike.
+    #[test]
+    fn a_device_app_orbits_in_the_3d_mouses_own_style() {
+        use crate::prefs::SpaceMouseOrbit;
+        let ctx = window(true);
+        for (style, mouse_free, over) in [
+            (SpaceMouseOrbit::SameAsMouse, false, false),
+            (SpaceMouseOrbit::SameAsMouse, true, true),
+            (SpaceMouseOrbit::Free, false, true),
+            (SpaceMouseOrbit::Turntable, true, false),
+        ] {
+            let setup = || {
+                let mut app = app();
+                app.preferences.space_mouse_orbit_style = style;
+                app.preferences.navigation.free_orbit = mouse_free;
+                app.cam = Camera { yaw: 0.0, pitch: 1.4, roll: 0.0, ..Default::default() };
+                app
+            };
+            // Both turn the view 0.64 rad, from 0.17 rad below the top view.
+            let mut dragged = setup();
+            drag(&mut dragged, &ctx, [0.0, 80.0], [0.0; 2], 0.0, 0.0);
+            let mut turned = setup();
+            let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            for _ in 0..20 {
+                cap_shares_frame(&mut turned, &ctx, bridge_device("Rotatrix"), [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], true, 0.016);
+                crate::navigation::device(&mut turned, page, crate::navigation::NavCaps::MODEL);
+            }
+            for (what, cam) in [("axis", dragged.cam), ("motion", turned.cam)] {
+                assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, over, "{what}, {style:?}, mouse free {mouse_free}: {cam:?}");
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,65 @@ use crate::ui_kit::Item;
 use crate::viewport::Hit;
 use crate::{Services, SolveApp};
 
+/// W71: a weld's menu enters a test's result with a day on it, and takes the last one away.
+#[test]
+fn a_weld_s_menu_enters_a_test_result_w71() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let target = Target::Weld { id: app.session.doc.welds[0].id };
+    let items = |app: &SolveApp| context_menu::entries(app, &target).into_iter().filter(|i| i.id == "weld.inspection").collect::<Vec<_>>();
+    // five methods with three results each, and nothing to take away yet
+    let take = |app: &SolveApp| find(&items(app), "Take Away the Last").enabled;
+    assert_eq!((items(&app).len(), take(&app)), (16, false));
+    act(&mut app, &target, "Rejected");
+    let kept = app.session.doc.welds[0].tests.clone();
+    assert_eq!((kept.len(), kept[0].method.as_str(), kept[0].result.name()), (1, "VT", "rejected"));
+    assert!(kept[0].date.is_some() && kept[0].validate().is_ok(), "{kept:?}");
+    assert!(take(&app));
+    act(&mut app, &target, "Take Away the Last");
+    assert!(app.session.doc.welds[0].tests.is_empty());
+}
+
+/// T283: a weld's menu marks how far its review is and ticks the mark it has.
+#[test]
+fn a_weld_s_menu_marks_its_review_t283() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let target = Target::Weld { id: app.session.doc.welds[0].id };
+    let ticked = |app: &SolveApp| -> Vec<String> {
+        let marks = context_menu::entries(app, &target).into_iter().filter(|i| i.id == "weld.review");
+        marks.filter(|i| i.checked == Some(true)).map(|i| i.label).collect()
+    };
+    assert_eq!(ticked(&app), ["None"]);
+    act(&mut app, &target, "Approved");
+    assert_eq!(ticked(&app), ["Approved"]);
+    assert_eq!(app.session.doc.welds[0].review.map(|r| r.name()), Some("approved"));
+}
+
+/// W43: the Welds folder's menu sets the design's execution class and ticks the one it has; None takes it away, in one
+/// undo step. Started from the command search it says the class.
+#[test]
+fn the_welds_folder_sets_the_execution_class_w43() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let menu = |folder: &str| Target::Folder { component: 0, folder: folder.into(), scope: "c0".into() };
+    let ticked = |app: &SolveApp| -> Vec<String> {
+        let classes = context_menu::entries(app, &menu("welds")).into_iter().filter(|i| i.id == "weld.execution_class");
+        classes.filter(|i| i.checked == Some(true)).map(|i| i.label).collect()
+    };
+    let class = |app: &SolveApp| app.session.doc.weld_execution_class.map(|c| c.name());
+    assert_eq!((ticked(&app), class(&app)), (vec!["None".to_owned()], None));
+    act(&mut app, &menu("welds"), "EXC3");
+    assert_eq!((ticked(&app), class(&app)), (vec!["EXC3".to_owned()], Some("EXC3")));
+    act(&mut app, &menu("welds"), "None");
+    assert_eq!((ticked(&app), class(&app)), (vec!["None".to_owned()], None));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(class(&app), Some("EXC3"), "one undo step");
+    app.start("weld.execution_class");
+    assert!(app.status.as_ref().is_some_and(|(said, ..)| said.contains("EXC3")), "{:?}", app.status);
+    assert!(context_menu::entries(&app, &menu("weld_symbols")).iter().all(|i| i.id != "weld.execution_class"));
+}
+
 #[test]
 fn properties_leave_with_the_document_but_survive_a_failed_open() {
     let mut app = sample_app();
@@ -917,7 +976,7 @@ fn component_menu_activates_grounds_and_pastes() {
     assert_eq!(ids.get(movement + 1), Some(&"ui.group.placement"), "Placement follows Move/Copy");
     assert!(find(&rows, "Placement").children.iter().any(|i| i.id == "occurrence.ground"), "Ground sits in the Placement flyout");
     let own: Vec<_> = find(&rows, "Component").children.iter().map(|i| i.id.clone()).collect();
-    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties"] {
+    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties", "ui.partProperties"] {
         assert!(own.iter().any(|o| o == id) && !ids.contains(&id), "{id} sits in the Component flyout only");
     }
     assert!(find(&rows, "Organize").children.iter().any(|i| i.id == "ui.newGroup"), "New Group sits with the browser tree's entries");
@@ -3177,6 +3236,57 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
     check(&context_menu::radial_items(&app));
 }
 
+/// W862: Rename in a weld's menu (F2, the command search) takes a number or a label; a number another weld has leaves
+/// the box open; several picked welds have no Rename. The menu of its symbol's row has the same Rename (W898). Renumber
+/// in the Welds folder's menu gives W1 to Wn.
+#[test]
+fn a_weld_is_renamed_and_the_folder_renumbers_w862() {
+    use context_menu::{RenameWhat, finish_rename, rename_selection};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    let renumber = |app: &SolveApp| context_menu::items(app, &folder).into_iter().find(|i| i.id == "weld.renumber").unwrap();
+    let names = |app: &SolveApp| app.session.doc.welds.iter().map(|w| w.name()).collect::<Vec<_>>();
+    assert_eq!(names(&app), ["W1", "W2"]);
+    assert!(!renumber(&app).enabled, "in order already");
+
+    let item = find(&context_menu::items(&app, &Target::Weld { id: ids[0] }), "Rename");
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone())), Some((RenameWhat::Weld(ids[0]), "W1".into())));
+    let told = finish_rename(&mut app, Some("W2"), true).unwrap_err();
+    assert!(told.contains("another weld has the number W2 already") && app.menu.rename.is_some(), "{told}");
+    finish_rename(&mut app, Some("W7"), true).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"]);
+
+    crate::browser::pick_weld(&mut app, ids[1], false);
+    assert!(rename_selection(&mut app, pos2(0.0, 0.0)), "F2");
+    finish_rename(&mut app, Some("Rib left"), true).unwrap();
+    assert_eq!(names(&app), ["W7", "Rib left"]);
+    app.start("weld.rename");
+    finish_rename(&mut app, Some(""), true).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"], "nothing typed: the number again");
+
+    let item = renumber(&app);
+    assert!(item.enabled);
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(names(&app), ["W1", "W2"]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"], "one undo step");
+
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    let item = find(&context_menu::items(&app, &Target::WeldSymbol { id: ids[0] }), "Rename");
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone())), Some((RenameWhat::Weld(ids[0]), "W7".into())));
+    finish_rename(&mut app, Some("Rib"), true).unwrap();
+    assert_eq!(names(&app), ["Rib", "W2"], "from the symbol's row");
+
+    crate::browser::pick_weld(&mut app, ids[1], true);
+    for target in [Target::Weld { id: ids[0] }, Target::WeldSymbol { id: ids[0] }] {
+        assert!(!find(&context_menu::items(&app, &target), "Rename").enabled, "{target:?}");
+    }
+    assert!(!rename_selection(&mut app, pos2(0.0, 0.0)));
+}
+
 /// W87: Ctrl clicks pick several welds; the menu of one of them suppresses, hides and deletes them
 /// all in one step each, a symbol's menu deletes the symbols only (Add Symbol brings them back),
 /// and a menu on a weld outside the picks acts on it alone.
@@ -3204,6 +3314,459 @@ fn a_weld_menu_acts_on_every_picked_weld() {
     assert_eq!(flags(&app), [(false, false); 3]);
     run(&mut app, Target::Weld { id: ids[1] }, "Delete");
     assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [ids[0], ids[2]], "only the weld the menu was opened on");
+}
+
+/// Convert Welds to Bodies and Weld Symbol Look picked in the command search act on the selected
+/// weld; with none selected they say so and change nothing.
+#[test]
+fn weld_commands_from_search_act_on_the_selected_weld_only() {
+    crate::i18n::install();
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    app.run("weld.symbol.look", json!({"look": {"font_size": 20}})).unwrap();
+    crate::browser::let_go_of_welds(&mut app);
+    let steps = app.session.undo.len();
+    for command in ["weld.to_bodies", "weld.symbol.look"] {
+        app.status = None;
+        app.start(command);
+        let (text, _, error) = app.status.clone().expect("it says why nothing happens");
+        assert!(error && text == crate::i18n::tr_dyn("ui.weld.select_first"), "{command}: {text}");
+    }
+    assert_eq!(app.session.undo.len(), steps, "nothing changed");
+    assert!(app.session.converted_welds().is_empty() && app.session.doc.weld_symbol_look.is_some());
+    crate::browser::pick_weld(&mut app, ids[1], false);
+    app.start("weld.to_bodies");
+    let converted = app.session.converted_welds();
+    assert!(converted.contains(&ids[1]) && !converted.contains(&ids[0]), "the selected one alone");
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    app.start("weld.symbol.look");
+    assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Weld(state)) if state.editing == Some(ids[0])));
+    assert!(app.session.doc.weld_symbol_look.is_some(), "the design's look stays");
+}
+
+/// W66: a weld converted to a body has no bead of its own: Next Weld frames that body, and leaves the
+/// view where it is while the body is hidden.
+#[test]
+fn next_weld_frames_the_body_a_weld_was_converted_to() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let made = app.run("weld.to_bodies", json!({"ids": [ids[1]]})).unwrap();
+    let body = made["converted"][0]["body"].as_str().unwrap().to_string();
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    app.pending_fit = None;
+    app.start("weld.next");
+    assert_eq!(crate::browser::selected_welds(&app), [ids[1]]);
+    // T joint 1 runs along y from 80 to 120, so the body made of its bead is centred on 100
+    let framed = app.pending_fit.as_ref().expect("the body is framed").1.center();
+    assert!((framed.y - 100.0).abs() < 1.0, "{framed:?}");
+    app.run("browser.visibility", json!({"items": [body], "visible": false})).unwrap();
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    app.pending_fit = None;
+    app.start("weld.next");
+    assert_eq!(crate::browser::selected_welds(&app), [ids[1]]);
+    assert!(app.pending_fit.is_none(), "a hidden body is not framed");
+}
+
+/// W66: a failed weld that has no bead: Next Weld frames the edge or face picked for it. With the picked part or the
+/// weld hidden, the weld suppressed or put aside with its base, in an exploded view, and with the picked part gone, the
+/// weld is selected, the view stays and nothing is told as an error.
+#[test]
+fn next_weld_frames_the_picks_of_a_failed_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let world = app.session.world_state().unwrap();
+    let [web, base] = ["Web1", "Base1"].map(|name| world.body(name).unwrap().feature);
+    // the web of T joint 1 is set 15 mm up, off its base, and the design opened so: no last good bead
+    let lift = |app: &mut SolveApp, z: i32| app.run("timeline.edit", json!({"feature": web, "set": {"corner": [-4, 80, z]}})).unwrap();
+    lift(&mut app, 15);
+    let doc = (*app.session.doc).clone();
+    app.session = Session::new(doc);
+    let framed = |app: &mut SolveApp| {
+        crate::browser::pick_weld(app, ids[0], false);
+        app.pending_fit = None;
+        app.start("weld.next");
+        assert_eq!(crate::browser::selected_welds(app), [ids[1]]);
+        assert!(app.status.as_ref().is_some_and(|s| !s.2), "{:?}", app.status);
+        app.pending_fit.as_ref().map(|fit| fit.1.center())
+    };
+    // the web's foot on its +x side (x = 4) runs along y from 80 to 120, now at z = 15
+    let at = framed(&mut app).expect("the picked edge is framed");
+    assert!(app.session.weld_problem(ids[1]).is_some() && app.session.weld_bead_names(&[ids[1]]).is_empty());
+    assert!((at.x - 4.0).abs() < 1e-3 && (at.y - 100.0).abs() < 1e-3 && (at.z - 15.0).abs() < 1e-3, "{at:?}");
+
+    for on in [false, true] {
+        app.run("browser.visibility", json!({"items": ["Web1"], "visible": on})).unwrap();
+        assert_eq!(framed(&mut app).is_some(), on, "the web shown: {on}");
+    }
+    for on in [false, true] {
+        app.run("weld.suppress", json!({"ids": [ids[1]], "suppressed": !on})).unwrap();
+        assert_eq!(framed(&mut app).is_some(), on, "the weld not suppressed: {on}");
+    }
+    for on in [false, true] {
+        crate::browser::set_welds_shown(&mut app, "welds", &[ids[1]], on);
+        assert_eq!(framed(&mut app).is_some(), on, "the weld's eye: {on}");
+    }
+    // no part moves: that the view is an exploded one is enough
+    app.session.exploded.insert(0, solidcraft_engine::doc::IDENTITY);
+    assert!(framed(&mut app).is_none(), "an exploded view shows no welds");
+    app.session.exploded.clear();
+    app.run("timeline.delete", json!({"feature": web})).unwrap();
+    assert!(framed(&mut app).is_none(), "the picked part is gone");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(framed(&mut app).is_some());
+
+    // back on its base the weld builds; the base suppressed, it is put aside, though its picked web still shows
+    lift(&mut app, 0);
+    assert!(framed(&mut app).is_some() && app.session.weld_problem(ids[1]).is_none());
+    app.run("timeline.suppress", json!({"feature": base, "suppressed": true})).unwrap();
+    assert!(framed(&mut app).is_none(), "put aside with its base");
+    assert!(app.session.weld_put_aside(ids[1]).is_some() && app.body_visible("Web1"));
+}
+
+/// W66: Next Weld and Previous Weld in a weld's menu step from the weld it was opened on, also where several are
+/// picked, and frame the one they select; with one weld in the design there is none to step to.
+#[test]
+fn a_welds_menu_steps_to_the_next_and_previous_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let mut ids = vec![crate::dialogs_weld::tests::tee_weld(&mut app, 0)];
+    for label in ["Next Weld", "Previous Weld"] {
+        assert!(!find(&context_menu::items(&app, &Target::Weld { id: ids[0] }), label).enabled, "{label}");
+    }
+    ids.extend((1..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)));
+    // the first and the last picked, the last one last
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    for (from, label, to) in [(0, "Next Weld", 1), (1, "Next Weld", 2), (2, "Previous Weld", 1)] {
+        app.pending_fit = None;
+        act(&mut app, &Target::Weld { id: ids[from] }, label);
+        assert_eq!(crate::browser::selected_welds(&app), [ids[to]], "{label} from {from}");
+        // T joint n runs along y from 100 n - 20 to 100 n + 20, so its bead is centred on 100 n
+        let framed = app.pending_fit.as_ref().expect("the bead is framed").1.center();
+        assert!((framed.y - 100.0 * to as f64).abs() < 1.0, "{label} from {from}: {framed:?}");
+    }
+}
+
+/// W66: Next Weld and Previous Weld go round the welds from the selected one and frame the bead
+/// of the one they select; a suppressed one leaves the view, and with a dialog open nothing is picked.
+#[test]
+fn next_and_previous_weld_select_and_frame_each_weld_in_turn() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    // nothing selected: the first; then on, back past the first to the last, and on to the first
+    for (command, want) in [("weld.next", 0), ("weld.next", 1), ("weld.previous", 0), ("weld.previous", 2), ("weld.next", 0)] {
+        app.start(command);
+        assert_eq!(crate::browser::selected_welds(&app), [ids[want]], "{command}");
+        // T joint n runs along y from 100 n - 20 to 100 n + 20, so its bead is centred on 100 n
+        let framed = app.pending_fit.as_ref().expect("the bead is framed").1.center();
+        assert!((framed.y - 100.0 * want as f64).abs() < 1.0, "{command}: {framed:?}");
+    }
+    app.run("weld.suppress", json!({"ids": [ids[1]], "suppressed": true})).unwrap();
+    app.pending_fit = None;
+    app.start("weld.next");
+    assert_eq!(crate::browser::selected_welds(&app), [ids[1]]);
+    assert!(app.pending_fit.is_none(), "no bead to frame");
+    app.start("weld.create");
+    assert!(app.dialog.is_some());
+    let before = app.tree.selected_weld;
+    app.start("weld.next");
+    assert!(app.dialog.is_some());
+    assert_eq!(app.tree.selected_weld, before, "the open panel keeps its picks");
+}
+
+/// W64: Isolate on a weld hides the other welds' beads and no part. Exit Isolation shows them again, but for the one
+/// hidden by its eye before, and leaves a part hidden meanwhile as it is. Isolate's key does the same for the
+/// picked welds, one undo step.
+#[test]
+fn isolate_on_a_weld_hides_the_other_beads_alone() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let hidden = |app: &SolveApp| ids.iter().map(|id| app.session.weld_hidden(*id)).collect::<Vec<_>>();
+    crate::browser::set_welds_shown(&mut app, "welds", &[ids[2]], false);
+    let first = Target::Weld { id: ids[0] };
+    act(&mut app, &first, "Isolate");
+    assert_eq!(hidden(&app), [false, true, true]);
+    assert!(app.session.visibility.hidden_bodies.is_empty(), "every part stays");
+    let labels = |app: &SolveApp, t: &Target| context_menu::items(app, t).iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    let offered = |app: &SolveApp, t: &Target| ["Isolate", "Exit Isolation"].map(|label| labels(app, t).iter().any(|l| l == label));
+    assert_eq!(offered(&app, &first), [false, true], "the weld alone in view can only be let go");
+    assert_eq!(offered(&app, &Target::Weld { id: ids[1] }), [true, true]);
+    app.run("browser.visibility", json!({"items": ["Web1"], "visible": false})).unwrap();
+    act(&mut app, &first, "Exit Isolation");
+    assert_eq!(hidden(&app), [false, false, true], "the third was hidden before");
+    assert_eq!(app.session.visibility.hidden_bodies, ["Web1"]);
+
+    crate::browser::pick_weld(&mut app, ids[1], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    assert!(crate::modules::view_navigation::can_isolate(&app), "the navigation bar's button is live too");
+    app.start("browser.isolate");
+    assert_eq!(hidden(&app), [true, false, false]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&app), [false, false, true]);
+    assert!(app.session.visibility.before_isolate.is_none());
+}
+
+/// N7: a weld isolated, then a body: the other parts are hidden too, and one Exit Isolation shows every part and every bead again,
+/// but for the bead and the part hidden before either.
+#[test]
+fn a_body_isolated_after_a_weld_leaves_with_it_in_one_step_n7() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let hidden = |app: &SolveApp| ids.iter().map(|id| app.session.weld_hidden(*id)).collect::<Vec<_>>();
+    crate::browser::set_welds_shown(&mut app, "welds", &[ids[2]], false);
+    app.run("browser.visibility", json!({"items": ["Base2"], "visible": false})).unwrap();
+    let first = Target::Weld { id: ids[0] };
+    act(&mut app, &first, "Isolate");
+    app.run("browser.visibility", json!({"items": ["Web1"], "visible": true, "isolate": true})).unwrap();
+    let parts = |app: &SolveApp| ["Base0", "Web1", "Base2"].map(|name| app.session.visibility.hidden_bodies.iter().any(|own| own == name));
+    assert_eq!(parts(&app), [true, false, true]);
+    act(&mut app, &Target::Viewport, "Exit Isolation");
+    assert_eq!((parts(&app), hidden(&app)), ([false, false, true], vec![false, false, true]));
+    assert!(app.session.visibility.before_isolate.is_none());
+}
+
+/// W64: a weld that is bodies now has no bead for Isolate to hide: its row stays as it is and the status pill, which
+/// counts the one bead hidden, leaves it out.
+#[test]
+fn isolate_on_a_weld_leaves_a_converted_one_alone() {
+    use solidcraft_engine::status_items::{StatusId, StatusSetting};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    app.run("weld.to_bodies", json!({"ids": [ids[2]]})).unwrap();
+    act(&mut app, &Target::Weld { id: ids[0] }, "Isolate");
+    assert_eq!(ids.iter().map(|id| app.session.weld_hidden(*id)).collect::<Vec<_>>(), [false, true, false]);
+    let pill = app.session.status_items().into_iter().find(|item| item.id == StatusId::Isolate).map(|item| item.setting);
+    assert_eq!(pill, Some(StatusSetting::Isolate { hidden: 1 }));
+    let menu = context_menu::items(&app, &Target::Weld { id: ids[0] });
+    assert!(menu.iter().all(|i| i.label != "Isolate"), "its bead alone shows: only Exit Isolation is left");
+}
+
+/// W64: a design saved while a weld is isolated opens with the other beads hidden and no Isolate in effect: Exit
+/// Isolation in the empty space's menu shows them.
+#[test]
+fn a_design_saved_with_a_weld_isolated_can_leave_it() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    act(&mut app, &Target::Weld { id: ids[0] }, "Isolate");
+    // as opened: the hidden beads are saved, the Isolate is not
+    app.session.visibility.before_isolate = None;
+    app.session.clear_selection();
+    let exit = |app: &SolveApp| find(&context_menu::items(app, &Target::Viewport), "Exit Isolation").enabled;
+    assert!(app.session.weld_hidden(ids[1]) && exit(&app));
+    act(&mut app, &Target::Viewport, "Exit Isolation");
+    assert!(!app.session.weld_hidden(ids[1]) && !exit(&app));
+}
+
+/// W64: the Welds folder's eye, closed before Isolate on a weld, opens for it and is closed again by Exit Isolation.
+#[test]
+fn exit_isolation_closes_the_welds_folder_s_eye_again() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    app.session.set_welds_folder_hidden(true);
+    let first = Target::Weld { id: ids[0] };
+    act(&mut app, &first, "Isolate");
+    assert!(!app.session.welds_folder_hidden());
+    act(&mut app, &first, "Exit Isolation");
+    assert!(app.session.welds_folder_hidden() && !app.session.weld_hidden(ids[1]));
+}
+
+/// W124: V hides what the weld was picked by, its bead or its symbol, and shows it again; each
+/// one's menu also names the other; a right-click on a bead in the view opens its weld's menu; and
+/// undo brings a hidden bead or symbol back.
+#[test]
+fn v_and_the_menus_hide_a_welds_bead_or_its_symbol() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let id = crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    // (bead hidden, symbol hidden)
+    let hidden = |app: &SolveApp| (app.session.weld_hidden(id), app.session.visibility.hidden_weld_symbols.contains(&id));
+    for (symbol, after) in [(false, (true, false)), (true, (false, true))] {
+        crate::browser::right_click_weld(&mut app, id, symbol);
+        context_menu::toggle_visibility(&mut app);
+        assert_eq!(hidden(&app), after, "V, picked by its symbol: {symbol}");
+        context_menu::toggle_visibility(&mut app);
+        assert_eq!(hidden(&app), (false, false), "V again");
+        context_menu::toggle_visibility(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(hidden(&app), (false, false), "undone");
+    }
+    let (bead, sign) = (Target::Weld { id }, Target::WeldSymbol { id });
+    for (target, label, after) in [
+        (&bead, "Hide Symbol", (false, true)),
+        (&bead, "Show Symbol", (false, false)),
+        (&sign, "Hide Bead", (true, false)),
+        (&sign, "Show Bead", (false, false)),
+        (&sign, "Show/Hide", (false, true)),
+        (&sign, "Show/Hide", (false, false)),
+    ] {
+        let item = find(&context_menu::items(&app, target), label);
+        context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+        assert_eq!(hidden(&app), after, "{label} on {target:?}");
+    }
+    assert!(!app.session.weld_beads().is_empty(), "the bead is built");
+    let body = app.session.weld_bead_names(&[id])[0].clone();
+    app.viewport.hover = Some(Hit::Face { body, index: 0, point: Vec3::new(9.0, 9.0, 9.0) });
+    context_menu::open(&mut app, pos2(400.0, 300.0), Default::default());
+    assert_eq!(app.menu.target, bead, "a right-click on the bead in the view");
+}
+
+/// A right-click on a bead in the view opens the menu of its weld's row, with Select Other for what
+/// lies behind the bead, which puts back the selection the click replaced; a right-click on a part
+/// opens the view's own menu.
+#[test]
+fn a_beads_menu_in_the_view_is_its_rows_with_select_other() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let id = crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let labels = |app: &SolveApp| -> Vec<String> {
+        context_menu::items(app, &app.menu.target).iter().map(|i| i.label.to_string()).filter(|l| !l.is_empty()).collect()
+    };
+    app.run("select.set", json!({"items": [{"type": "body", "name": "Base0"}]})).unwrap();
+    let before = app.session.selection.clone();
+    assert_eq!(before.len(), 1);
+    let (at, point) = (pos2(400.0, 300.0), Vec3::new(9.0, 9.0, 9.0));
+    assert!(!app.session.weld_beads().is_empty(), "the bead is built");
+    let body = app.session.weld_bead_names(&[id])[0].clone();
+    app.viewport.hover = Some(Hit::Face { body, index: 0, point });
+    context_menu::open(&mut app, at, Default::default());
+    assert_eq!(app.menu.target, Target::Weld { id });
+    assert_eq!(crate::browser::selected_welds(&app), [id]);
+    let in_view = labels(&app);
+    context_menu::restore_picked(&mut app, at);
+    assert_eq!(app.session.selection, before, "Select Other starts from what was selected");
+    context_menu::open_for(&mut app, pos2(20.0, 20.0), Target::Weld { id });
+    let row = labels(&app);
+    for offered in ["Edit Weld", "Suppress", "Delete"] {
+        assert!(row.iter().any(|l| l == offered), "{offered}: {row:?}");
+    }
+    assert_eq!(in_view[0], "Select Other…");
+    assert_eq!(in_view[1..], row[..]);
+    app.viewport.hover = Some(Hit::Face { body: "Base0".into(), index: 0, point });
+    context_menu::open(&mut app, at, Default::default());
+    assert_eq!(app.menu.target, Target::Viewport);
+}
+
+/// Select Other starts from what was picked in the Browser as well, whether the right-click fell on
+/// a bead or on a part: two welds picked there, then a component.
+#[test]
+fn select_other_starts_from_what_was_picked_in_the_browser() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids = [0, 1, 2].map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n));
+    assert!(!app.session.weld_beads().is_empty(), "the beads are built");
+    let bead = app.session.weld_bead_names(&[ids[2]])[0].clone();
+    let at = pos2(400.0, 300.0);
+    let right_click = |app: &mut SolveApp, body: &str| {
+        app.viewport.hover = Some(Hit::Face { body: body.into(), index: 0, point: Vec3::new(9.0, 9.0, 9.0) });
+        context_menu::open(app, at, Default::default());
+    };
+    crate::browser::set_picked_welds(&mut app, vec![ids[0], ids[1]], ids[1]);
+    for body in [bead.as_str(), "Base0"] {
+        right_click(&mut app, body);
+        assert_ne!(crate::browser::selected_welds(&app), ids[..2], "{body}: the click picks what it is on");
+        context_menu::restore_picked(&mut app, at);
+        assert_eq!(crate::browser::selected_welds(&app), ids[..2], "{body}");
+    }
+    app.tree.picked_components = vec![7];
+    right_click(&mut app, &bead);
+    assert!(app.tree.picked_components.is_empty());
+    context_menu::restore_picked(&mut app, at);
+    assert_eq!(app.tree.picked_components, [7]);
+    assert!(crate::browser::selected_welds(&app).is_empty());
+}
+
+/// W64: the Welds folder grouped by process and by review mark, one grouping at a time, each off again by the item
+/// that is ticked.
+#[test]
+fn the_welds_folder_groups_by_process_and_by_review_mark_w940() {
+    use crate::browser::{WeldGroupsBy, weld_group_label, welds_grouped_by};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    app.run("weld.review", json!({"ids": [ids[1]], "review": "checked"})).unwrap();
+    let doc = app.session.doc_mut();
+    doc.welds[0].settings.process = Some("135".into());
+    doc.welds[1].settings.process = None;
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    let labels = |app: &SolveApp| app.session.doc.welds.iter().map(|w| weld_group_label(app, "welds", w)).collect::<Vec<_>>();
+    let text = crate::i18n::tr_dyn;
+    let (by_process, by_review) = (text("ui.weld.group_by_process"), text("ui.weld.group_by_review"));
+    act(&mut app, &folder, &by_process);
+    assert_eq!(welds_grouped_by(&app, "welds"), Some(WeldGroupsBy::Process));
+    let names = crate::weld_panel::processes_of("fillet");
+    let mag = names.iter().find(|(number, _)| *number == "135").unwrap().1;
+    assert_eq!(labels(&app), [mag.to_owned(), text("ui.weld.process_group.none")]);
+    act(&mut app, &folder, &by_review);
+    assert_eq!(labels(&app), [text("ui.weld.review_group.none"), text("ui.weld.review.checked")]);
+    let ticked: Vec<bool> = context_menu::items(&app, &folder).iter().filter(|i| i.id == "ui.weldsByKind").map(|i| i.checked == Some(true)).collect();
+    assert_eq!(ticked, [false, false, true]);
+    act(&mut app, &folder, &by_review);
+    assert_eq!(welds_grouped_by(&app, "welds"), None, "the user's groups again");
+}
+
+/// W64: the Welds folder's menu lists the welds by status, the ones that do not build first, or by type and size: one
+/// of the two at a time.
+#[test]
+fn the_welds_folder_lists_the_failed_welds_first() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let listed = |app: &SolveApp| {
+        app.session.with_weld_beads(app.session.world_state().unwrap());
+        crate::browser::welds_by_status(app, &ids, &app.session.converted_welds())
+    };
+    assert_eq!(listed(&app), [("Built".to_owned(), ids.clone())]);
+    // the part one was picked on goes, another weld is suppressed
+    app.run("selection.delete", json!({"items": [{"type": "body", "name": "Web1"}]})).unwrap();
+    app.run("weld.suppress", json!({"ids": [ids[0]], "suppressed": true})).unwrap();
+    let groups = [("Failed", ids[1]), ("Built", ids[2]), ("Suppressed", ids[0])].map(|(name, id)| (name.to_owned(), vec![id]));
+    assert_eq!(listed(&app), groups);
+    // the part the third was picked on is suppressed: the weld is hidden with it (w529), not failed
+    let web = app.session.world_state().unwrap().body("Web2").unwrap().feature;
+    app.run("timeline.suppress", json!({"feature": web, "suppressed": true})).unwrap();
+    assert_eq!(listed(&app), [("Failed".to_owned(), vec![ids[1]]), ("Suppressed".to_owned(), vec![ids[0], ids[2]])]);
+
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    let views = |app: &SolveApp| (app.tree.welds_by_status, app.tree.weld_kind_folders.contains("welds"));
+    let status = crate::i18n::tr_dyn("ui.weld.group_by_status");
+    for (label, after) in [(status.as_str(), (true, false)), ("Group by Type and Size", (false, true)), (status.as_str(), (true, false))] {
+        act(&mut app, &folder, label);
+        assert_eq!(views(&app), after, "{label}");
+    }
+    act(&mut app, &folder, &status);
+    assert_eq!(views(&app), (false, false), "the user's groups again");
+    let symbols = Target::Folder { component: 0, folder: "weld_symbols".into(), scope: "c0".into() };
+    assert!(context_menu::items(&app, &symbols).iter().all(|i| i.id != "ui.weldsByStatus"), "symbols have no status");
+}
+
+/// W64: a weld on a sheet unfolded flat is hidden until the refold (WS1) and did not fail: it stays under Built, though
+/// its lug stands off the flange, which lies down in the flat.
+#[test]
+fn a_weld_on_a_sheet_unfolded_flat_is_not_listed_as_failed() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let s = &mut app.session;
+    // a tray 120 x 90 of 2 mm sheet with a 30 mm flange up along y = 0
+    for (command, params) in [
+        ("sheet.manage_rules", json!({"name":"S2","thickness":"2 mm","k_factor":0.5,"bend_radius":"2 mm","active":true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [120, 90]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges":[[60,0,2]],"height":"30 mm","angle":"90 deg"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let tray = s.model.state().bodies[0].name.clone();
+    // a lug on the flange's outer face, its foot's top edge at z 21, clear of the bend
+    let y = s.world_state().unwrap().body(&tray).unwrap().body.exact_bounds().unwrap().min.y;
+    let lug = json!({"corner":[40,y - 20.0,15],"length":30,"width":20,"height":6,"operation":"new","touching":"separate","body_name":"Lug"});
+    s.execute("solid.box", &lug).unwrap();
+    let foot = s.world_state().unwrap().body("Lug").unwrap().body.nearest_edge([55.0, y, 21.0].into(), 1e-6).unwrap().unwrap().0;
+    let line = json!([{"body":"Lug","index":foot,"edge":[55.0, y, 21.0]}]);
+    s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":2},"picks":{"line":line}})).unwrap();
+    let id = s.doc.welds[0].id;
+    let listed = |app: &SolveApp| {
+        app.session.with_weld_beads(app.session.world_state().unwrap());
+        crate::browser::welds_by_status(app, &[id], &app.session.converted_welds())
+    };
+    assert_eq!(listed(&app), [("Built".to_owned(), vec![id])]);
+    app.session.execute("sheet.unfold", &json!({"body": tray})).unwrap();
+    assert_eq!(listed(&app), [("Built".to_owned(), vec![id])]);
+    assert!(app.session.weld_shows_last_good(id), "it does not build in the flat, or this tests nothing");
 }
 
 /// W41: New Group on picked welds groups them in the Welds folder, a symbol's menu groups the
@@ -3240,6 +3803,11 @@ fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
     w.settings.size.insert("a".into(), 4.0);
     w.settings.size.insert("z".into(), 5.7);
     assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4"));
+    // W62: a weld with its own other side names both sizes
+    let mut other = solidcraft_engine::doc::weld::WeldOtherSide::of(&w.settings);
+    other.size = [("a".to_owned(), 3.0)].into_iter().collect();
+    (w.settings.both_sides, w.settings.other_side) = (true, Some(other));
+    assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4 + {fillet} a3"));
 }
 
 #[test]
@@ -3707,6 +4275,8 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of("menu:appearance.assign:Aluminum - Satin").is_some(), "hover opens quick choices");
@@ -3716,6 +4286,11 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     let dialog = h.app.dialog.as_ref().expect("parent click opens the full editor");
     assert!(matches!(dialog.kind, crate::dialogs::Kind::Appearance(_)));
     assert_eq!(dialog.inputs[0].items, vec![solidcraft_engine::Sel::Body { name }]);
+}
+
+/// The rows of a body menu's Modify submenu, where Appearance is.
+fn modify_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
+    context_menu::shown(app, target).into_iter().find(|item| item.id == "ui.menu.modify").expect("the menu has Modify").children
 }
 
 #[test]
@@ -3731,6 +4306,8 @@ fn appearance_hovered_quick_choice_applies_without_opening_editor() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     h.step(&json!({"click":{"handle":format!("menu:{}:{}", swatch.id, swatch.label)}})).unwrap();
@@ -3746,10 +4323,14 @@ fn appearance_submenu_keyboard_opens_beside_parent_and_left_returns_to_it() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = context_menu::shown(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
-    let index = rows.iter().position(|i| i.id == "ui.appearance").unwrap();
-    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(index));
+    let modify = rows.iter().position(|i| i.id == "ui.menu.modify").unwrap();
+    let index = rows[modify].children.iter().position(|i| i.id == "ui.appearance").unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(modify));
+    h.frames(2);
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 1, Some(index));
     h.frames(2);
     h.step(&json!({"key":"ArrowRight"})).unwrap();
     let parent = rect_of("menu:ui.appearance").unwrap();
@@ -3772,11 +4353,13 @@ fn appearance_submenu_closes_when_the_pointer_moves_to_another_row() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     let flyout = "menu:appearance.assign:Aluminum - Satin";
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of(flyout).is_some(), "hovering Appearance opens its flyout");
@@ -3821,10 +4404,12 @@ fn only_one_row_is_lit_while_a_flyout_is_closing() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert_eq!(lit_rows(&h, &rows), vec!["Appearance".to_string()], "the hovered parent of the open flyout is lit");
@@ -3980,8 +4565,8 @@ fn a_flyout_opened_after_a_shorter_one_shows_all_its_entries() {
     h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.group.component"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":"menu:ui.properties:Properties"}})).unwrap();
-    assert!(h.app.menu.props.is_some(), "the last entry of the Component flyout is reachable");
+    h.step(&json!({"click":{"handle":"menu:ui.partProperties:ui.part_properties"}})).unwrap();
+    assert!(h.app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "the last entry of the Component flyout is reachable");
 }
 
 /// A flyout taller than egui's default area size (the quick choices) is measured whole, so it
@@ -4737,6 +5322,25 @@ fn opacity_of_a_selected_row_sets_the_selection_and_of_another_row_only_itself()
     let undo = app.session.undo.len();
     act(&mut app, &Target::Body { name: "A".into() }, "100%");
     assert_eq!((set(&app), app.session.undo.len()), ([100, 20, 100], undo + 1), "one undo step");
+}
+
+/// #42624: a key given to Toggle See-Through switches the selected bodies and Browser rows.
+#[test]
+fn toggle_see_through_switches_what_is_selected() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("A", 0), ("B", 20)] {
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    let set = |app: &SolveApp| ["A", "B"].map(|b| app.session.visibility.opacity.body(b));
+    app.session.clear_selection();
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [100, 100], "nothing selected");
+    app.run("select.set", json!({"items": [{"type": "edge", "body": "A", "point": [2, 0, 5]}]})).unwrap();
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [40, 100]);
+    assert!(app.dialog.is_none() && !crate::opacity_menu::asking(&app), "it asks nothing");
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [100, 100]);
 }
 
 /// The check is on the percentage's own row, or on Custom Opacity when it has none; choosing

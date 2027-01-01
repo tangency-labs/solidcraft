@@ -422,7 +422,9 @@ pub(super) fn follow_selection(app: &SolveApp, d: &mut ParamsDialog, sections: &
         app.session.selection.iter().rev().find_map(|selection| match selection {
             Sel::Profile { sketch, .. } | Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } => Some(*sketch),
             Sel::SketchCurve { sketch, .. } => sketch.or(app.session.active_sketch),
-            Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchMidpoint { .. } => app.session.active_sketch,
+            Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchPattern { .. } => {
+                app.session.active_sketch
+            }
             _ => None,
         })
     });
@@ -1258,12 +1260,18 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
     }
     if let Some((revision, message)) = d.redesign.toast.clone() {
         if revision == app.session.revision {
-            ui.horizontal(|ui| {
-                ui_kit::text(ui, &message, ui_kit::Text::Hint("named_toast"));
-                if ui_kit::button(ui, solidcraft_ui_text::tr_label("Undo"), ui_kit::Button::Normal).clicked() {
+            // Undo first, on the right; the words wrap in the room left, so the line never
+            // widens the window (#42085). The row gets a height of its own: placed straight in
+            // the body it would take all the height left and centre its content in it.
+            let room = egui::vec2(ui.available_width(), 0.0);
+            ui.allocate_ui_with_layout(room, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let undo = ui_kit::button(ui, solidcraft_ui_text::tr_label("Undo"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("params:named_toast:undo", undo.rect);
+                if undo.clicked() {
                     d.error = app.run("edit.undo", json!({})).err();
                     d.redesign.toast = None;
                 }
+                ui_kit::text(ui, &message, ui_kit::Text::Hint("named_toast"));
             });
         } else {
             d.redesign.toast = None;

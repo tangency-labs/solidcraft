@@ -724,3 +724,216 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
         assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
     }
 }
+
+/// `plate-side-off-its-disc-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the
+/// 32 x 32 x 6 plate of #39040 with a disc of radius 9 about its corner, in one outline, and its side
+/// y = 32 moved in by 9. The plate would touch the disc along a line only; 0.73.0 left the disc out,
+/// 32 x 23 x 6 without a word. This build refuses the move. Opened, the plate is shown as saved, the
+/// move is said not to build, and the plate is kept; Undo shows it with its disc, not moved.
+#[test]
+fn a_side_moved_off_its_disc_by_0_73_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-off-its-disc-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 32.0 * 23.0 * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("OffsetFace1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let whole = (32.0 * 32.0 + 0.75 * std::f64::consts::PI * 81.0) * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, whole) < 1e-9, "not moved: {got}, by hand {whole}");
+}
+
+/// #41831: a plate's side at a disc of radius 14 about the plate's corner, moved in past the 4 mm bevel at
+/// its other end. By hand: the plate cut off at the moved side, and the disc but for the part on the
+/// plate, `49 π` less the strip from the side as drawn to the moved one. The disc's wall ran on
+/// straight past its arc: 57.332 mm³ too large at 12 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
+    use std::f64::consts::PI;
+    for d in [3.0_f64, 6.0, 8.0, 10.0, 12.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [4, -44], [50, -44], [50, 0]], "closed": true}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, -30, 5]], "distance": -d}));
+        let strip = 0.5 * (d * (196.0 - d * d).sqrt() + 196.0 * cad_geom::det::asin(d / 14.0));
+        let bevel = 0.5 * cad_geom::det::powi((4.0 - d).max(0.0), 2);
+        let want = 10.0 * ((50.0 - d) * 44.0 - bevel + 196.0 * PI - (49.0 * PI - strip));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "by {d}: {got} against {want}");
+    }
+}
+
+/// #41816: the flat side of a D-shaped bar with 3 degrees of draft, moved out in several steps, makes the
+/// body one move makes. The bar's cone ran on straight after the first: 1.837 mm³ too large by 0.5
+/// and then 2 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
+    let (tan, cos) = (cad_geom::det::tan(3f64.to_radians()), cad_geom::det::cos(3f64.to_radians()));
+    let bar = |steps: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[7.794228634059948, 4.5], [-7.794228634059948, 4.5]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-7.794228634059948, 4.5], "through": [0, -9], "end": [7.794228634059948, 4.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "profiles": "all", "distance": 6, "operation": "new", "body_name": "B", "taper": "3 deg"}),
+        );
+        let mut at = 4.5 + 3.0 * tan;
+        for d in steps {
+            run(&mut s, "solid.offset_face", json!({"faces": [[0, at, 3]], "distance": d}));
+            at += d / cos;
+        }
+        volume(&mut s)
+    };
+    for steps in [&[1.5, 1.5][..], &[1.0, 1.0, 1.0], &[0.5, 2.0], &[-2.0, -2.0]] {
+        let (got, want) = (bar(steps), bar(&[steps.iter().sum()]));
+        assert!((got - want).abs() < 1e-3, "{steps:?}: {got} against {want}");
+    }
+}
+
+/// #41650: moving a raised pad's top face down level with the plate (`distance: -3` on a 3 mm
+/// pad) must succeed both when a through-hole passes through the pad and when the pad runs along
+/// one edge of the plate. Previously the inward room check bounded the plate's top face by its
+/// untrimmed UV domain, which sealed off the pad's footprint at `z = 5` and refused both with
+/// NoRoom.
+#[test]
+fn a_pad_moved_down_level_with_its_plate_builds_with_a_hole_or_along_an_edge() {
+    // 1. 30 x 40 x 5 plate + 8 x 10 x 3 pad + r=1.5 through-hole, pad top moved by -3.
+    let mut s1 = Session::default();
+    run(&mut s1, "sketch.create", json!({"name": "S1", "plane": "XY", "offset": 0}));
+    run(&mut s1, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[30, 0], [30, 40]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[30, 40], [0, 40]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[0, 40], [0, 0]]}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E1", "sketch": "S1", "profiles": [{"point": [15, 20]}], "distance": 5, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s1, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 5}));
+    run(&mut s1, "sketch.line", json!({"points": [[10, 15], [18, 15]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[18, 15], [18, 25]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[18, 25], [10, 25]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[10, 25], [10, 15]]}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E2", "sketch": "S2", "profiles": [{"point": [14.0, 20.0]}], "distance": 3, "operation": "join", "targets": ["B"]}),
+    );
+    run(&mut s1, "sketch.create", json!({"name": "S3", "plane": "XY", "offset": 0}));
+    run(&mut s1, "sketch.circle.center", json!({"center": [14, 20], "radius": 1.5}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E3", "sketch": "S3", "profiles": [{"point": [14, 20]}], "distance": 8, "operation": "cut", "targets": ["B"]}),
+    );
+    run(&mut s1, "solid.offset_face", json!({"faces": [[11, 16, 8]], "distance": -3}));
+    let body1 = s1.world_state().unwrap().body("B").unwrap().body.clone();
+    assert_eq!(body1.face_count(), 7, "pad with hole moved flush: 7 faces");
+    let want1 = 30.0 * 40.0 * 5.0 - PI * 1.5 * 1.5 * 5.0;
+    let got1 = volume(&mut s1);
+    assert!((got1 - want1).abs() < 1e-2, "pad with hole volume {got1} vs {want1}");
+
+    // 2. 30 x 40 x 5 plate + 30 x 6 x 3 pad along y = 0..6, pad top moved by -3.
+    let mut s2 = Session::default();
+    run(&mut s2, "sketch.create", json!({"name": "S1", "plane": "XY", "offset": 0}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 0], [30, 40]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 40], [0, 40]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 40], [0, 0]]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(
+        &mut s2,
+        "solid.extrude",
+        json!({"name": "E1", "sketch": "S1", "profiles": [{"point": [15, 20]}], "distance": 5, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s2, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 5}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 0], [30, 6]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 6], [0, 6]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 6], [0, 0]]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(
+        &mut s2,
+        "solid.extrude",
+        json!({"name": "E2", "sketch": "S2", "profiles": [{"point": [15.0, 3.0]}], "distance": 3, "operation": "join", "targets": ["B"]}),
+    );
+    run(&mut s2, "solid.offset_face", json!({"faces": [[1, 1, 8]], "distance": -3}));
+    let body2 = s2.world_state().unwrap().body("B").unwrap().body.clone();
+    assert_eq!(body2.face_count(), 6, "edge pad moved flush: 6 faces");
+    let got2 = volume(&mut s2);
+    assert!((got2 - 6000.0).abs() < 1e-2, "edge pad volume {got2} vs 6000.0");
+}
+
+/// #41831: a plate with a disc about one corner, sketched in one outline, whose side ending on the
+/// disc moves in past the whole of the short bevel at its other end. The disc stays whole. 0.78.0
+/// refused these moves where the side goes far round the disc ("meet nowhere near their edge").
+/// Tests run with "Certify geometry" on, where 13.9 is refused, as in 0.77.0.
+///
+/// The first plate is 50 x 44 x 10, its disc of radius 14 about the origin and its bevel 4 wide. With
+/// its side x = 0 at `d` the plate holds `(50 - d) 44`, and a quarter of the disc less its strip up
+/// to `d` lies in both. The second is the fourth part of the report: its six-sided plate cut along
+/// the moved side, with the disc of radius 12.6506 less what lies in both, 6.7498 thick.
+#[test]
+fn a_side_moves_in_along_a_disc_past_the_bevel_beside_it() {
+    let plate = |d: f64| {
+        let r = 14.0f64;
+        let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).det_asin());
+        10.0 * (0.75 * PI * r * r + strip + (50.0 - d) * 44.0)
+    };
+    let first = json!([[0, -14], [0, -40], [4, -44], [50, -44], [50, 0], [14, 0]]);
+    let through = -14.0 * 0.5f64.sqrt();
+    let first_arc = json!({"start": [14, 0], "through": [through, -through], "end": [0, -14]});
+    let second = json!([
+        [-14.707077156, -37.772854681],
+        [46.1272, -10.5096],
+        [47.0908, -4.5415],
+        [18.7087, 43.4529],
+        [-22.0211, 41.8717],
+        [-22.705034427, -26.608231335]
+    ]);
+    let second_arc = json!({
+        "start": [-22.705034427, -26.608231335],
+        "through": [-37.627287888, -45.745071551],
+        "end": [-14.707077156, -37.772854681]
+    });
+    let mut cases: Vec<_> = [4.5, 8.0, 12.0, 13.0, 13.5].map(|d| (&first, &first_arc, 10.0, json!([0, -27, 5]), d, plate(d))).to_vec();
+    cases.push((&second, &second_arc, 6.7498, json!([15.710061422, -24.141227341, 3.3749]), 12.2333, 24_775.770_773));
+    let mut wrong = Vec::new();
+    for (points, arc, high, side, d, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.arc.three_point", arc.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": high, "operation": "new", "body_name": "B"}));
+        match s.execute("solid.offset_face", &json!({"faces": [side], "distance": -d})) {
+            Err(e) => wrong.push(format!("in by {d}: {e}")),
+            Ok(_) => {
+                let got = volume(&mut s);
+                if (got - want).abs() > 1e-5 {
+                    wrong.push(format!("in by {d}: {got} against {want}"));
+                }
+                let check = run(&mut s, "inspect.check_body", json!({}));
+                let body = &check["bodies"][0];
+                assert!(body["closed"] == true && body["errors"] == 0, "in by {d}: {check}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

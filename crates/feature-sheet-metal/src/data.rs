@@ -228,6 +228,15 @@ pub enum Relief {
     /// line on to the sharp, carried into the zone square through the sheet (the kernel's
     /// `develop::Relief::Outline`).
     Outline,
+    /// A free end, as [`Relief::Outline`], where the `b` panel's side is drawn leaning across the
+    /// bend: past the end both panels stop at their tangent lines, and the zone's end runs straight
+    /// in the flat from its given end on the `a` panel's tangent line to its given end on the `b`
+    /// panel's, so that the side tapers evenly round the bend whichever way it turns.
+    Taper,
+    /// The end of [`Relief::Taper`] where the `a` panel runs on past it: the zone's end runs
+    /// straight in the same way, and the `a` panel alone is cut the bend relief `width` by
+    /// `depth`, its inner end round where `round` (nothing where `width` is 0).
+    Lean { width: f64, depth: f64, round: bool },
     /// A bend relief in each panel that runs on past the end: a slot `width` along past the
     /// end, cut from `depth` inside the panel's tangent line out through its edge. None is cut
     /// in a panel that runs on less far than that.
@@ -294,6 +303,11 @@ pub struct Development {
     /// tangent line and a bend's anchor, along the zone and, where its tail is trimmed, beyond
     /// it. A rip's cut is no trim: it is in its panels' outlines (see [`FlatPanel`]).
     pub trims: Vec<Trim>,
+    /// The corners among `trims`: what a bend's band takes past the bend's end where the panel runs
+    /// on there by no more than the bend relief's width, too little for a slot. `line` is the stretch
+    /// of the bend's tangent line the corner lies along, and `slot` the panel's own material beside it
+    /// there: with none of that left, nothing holds the corner.
+    pub corners: Vec<Trim>,
     /// Bends and seams that close a loop, where the layout reached both panels another way.
     pub loops: Vec<Mismatch>,
     /// What is cut from the flat, from every piece it reaches: the corners' reliefs, then the
@@ -350,6 +364,10 @@ pub struct Trim {
     pub joint: usize,
     pub region: Region2,
     pub line: [Vec2; 2],
+    /// For the slot of a bend's relief: the stretch of the bend's band past the slot. The slot is
+    /// cut only while the panel runs on there. For one of [`Development::corners`]: the stretch of
+    /// the panel that holds it. `None` for the band under the bend and a rip's cut.
+    pub slot: Option<Region2>,
 }
 
 /// How far a joint that closes a loop is from fitting: laid out through the rest of the loop,

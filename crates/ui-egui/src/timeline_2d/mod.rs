@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(state.focused_joint(), None);
     }
 
-    /// Group Features asks for the new group's name, as in the 1D timeline.
+    /// New Folder asks for the new folder's name, as in the 1D timeline.
     #[test]
     fn grouping_from_the_2d_timeline_asks_for_the_name() {
         let mut h = Harness::new();
@@ -124,7 +124,7 @@ mod tests {
         h.frames(30);
         h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
         h.frames(2);
-        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         h.frames(2);
         let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
         let rename = h.app.menu.rename.as_ref().expect("the name box opens");
@@ -527,7 +527,8 @@ mod tests {
 
         // Simulate folder deletion with confirmation dialog (ConfirmDelete with group id attached)
         let contents = crate::timeline_left::folder_features(&h.app, &[gid]);
-        h.app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(contents.clone(), vec![gid], vec!["Box1".into()], vec!["Fillet1".into()]));
+        h.app.dialog =
+            Some(crate::dialogs::Dialog::confirm_delete_many(contents.clone(), vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
         h.frames(2);
 
         // A confirmation dialog must be open
@@ -543,7 +544,8 @@ mod tests {
         assert!(h.app.dialog.is_none());
 
         // Now test confirming deletion: both group and features are deleted atomically
-        h.app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(contents, vec![gid], vec!["Box1".into()], vec!["Fillet1".into()]));
+        h.app.dialog =
+            Some(crate::dialogs::Dialog::confirm_delete_many(contents, vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
         h.frames(2);
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.frames(2);

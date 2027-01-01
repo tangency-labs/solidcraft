@@ -262,6 +262,9 @@ fn move_cursor_towards(
     if max_abs(&system(&best, &lay, &blocks, &mut x, false).0) >= ACCEPT {
         return false;
     }
+    if !best.sync_group_sources() {
+        return false;
+    }
     super::refresh_driven_dimensions(&mut best);
     *sk = best;
     true

@@ -14,10 +14,10 @@ use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
     loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, section_frames,
-    section_positions, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
+    section_positions, skin_rail_stations, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
-use solidcore_ops::sweep::Curve;
-use solidcore_ops::Error;
+use solidcore_ops::sweep::{Curve, LoftCurve, LoftLeave};
+use solidcore_ops::{Error, PointClass};
 
 fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
@@ -52,6 +52,73 @@ fn a_straight_rail_lofts_the_square_frustum() {
     let v = body.volume(1e-10).unwrap();
     let want = 10.0 / 3.0 * 28.0;
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// Squares at seven heights skinned in three pieces, split at the third and the fifth: each piece
+/// has a wall along each of the four columns, so the skin has twelve and says the column of each.
+/// The squares are apart in size at every height, and a wall along column `k` has its corners at
+/// the ends of the squares' side `k` and nowhere else, whatever its height. That holds where the
+/// sizes fall evenly, whose walls are planes, and where they don't; as a sheet and capped, the
+/// caps along no column.
+#[test]
+fn a_skin_in_pieces_names_the_column_of_every_wall() {
+    let even = [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0];
+    let bent = [10.0, 9.5, 8.0, 7.5, 5.0, 4.5, 4.0];
+    for (sizes, cap) in [(even, false), (even, true), (bent, false), (bent, true)] {
+        let heights = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let corners = |s: f64, z: f64| [[s, -s, z], [s, s, z], [-s, s, z], [-s, -s, z]];
+        let rows: Vec<Vec<LoftCurve>> = sizes
+            .into_iter()
+            .zip(heights)
+            .map(|(s, z)| {
+                let c = corners(s, z);
+                let side = |i: usize| [c[i], c[(i + 1) % 4]].map(|[x, y, z]| [x, y, z, 1.0]);
+                (0..4)
+                    .map(|i| LoftCurve {
+                        degree: 1,
+                        knots: vec![0.0, 0.0, 1.0, 1.0],
+                        points: side(i).to_vec(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let how = RailLoft {
+            cap,
+            ..RailLoft::new(1e-6)
+        };
+        let (body, columns) =
+            skin_rail_stations(&rows, &[2, 4], &how, [LoftLeave::default(); 2]).unwrap();
+        let columns = columns.expect("the skin's own account");
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(columns.len(), record.faces.len());
+        assert_eq!(columns.len(), if cap { 14 } else { 12 });
+        for k in 0..4 {
+            let along = columns.iter().filter(|c| c.as_slice() == [k]).count();
+            assert_eq!(along, 3, "column {k}: {columns:?}");
+        }
+        let caps = columns.iter().filter(|c| c.is_empty()).count();
+        assert_eq!(caps, if cap { 2 } else { 0 });
+        for e in &record.edges {
+            for u in &e.uses {
+                let [k] = columns[u.face as usize][..] else {
+                    continue;
+                };
+                for v in e.vertices {
+                    let [x, y, _] = record.vertices[v as usize].point;
+                    let corner = match (x > 0.0, y > 0.0) {
+                        (true, false) => 0,
+                        (true, true) => 1,
+                        (false, true) => 2,
+                        (false, false) => 3,
+                    };
+                    assert!(
+                        corner == k || corner == (k + 1) % 4,
+                        "a wall along column {k} at corner {corner}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Stretched instead of scaled, the loft along the same rail builds (the station stretched
@@ -479,4 +546,51 @@ fn a_section_held_by_position_sits_on_its_frames_stations() {
         section_positions(&lower, &[99_999], [0.0, 0.0, 1.0], 5).err(),
         Some(Error::Argument)
     );
+}
+
+/// Three sections, the middle one twice as deep, with four rails bent at it: two straight
+/// runs each. The walls between the rails' corners have to follow the rails in both halves,
+/// though the flat walls beside them hold each rail whatever the curved walls do.
+#[test]
+fn four_bent_rails_hold_the_curved_walls_between_the_flat_ones() {
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let levels = [(1.0, 0.0), (2.0, 10.0), (1.0, 20.0)];
+    let sections: Vec<RailSection> = levels
+        .iter()
+        .map(|&(y, z)| {
+            let c = corners.map(|[a, b]| [a, b * y, z]);
+            RailSection {
+                origin: [0.0, 0.0, z],
+                normal: [0.0, 0.0, 1.0],
+                curves: (0..4).map(|i| line(c[i], c[(i + 1) % 4])).collect(),
+            }
+        })
+        .collect();
+    let rails: Vec<Curve> = corners
+        .iter()
+        .map(|&[a, b]| polyline_rail(&levels.map(|(y, z)| [a, b * y, z])).unwrap())
+        .collect();
+    let body = loft_rails(&sections, &rails, &RailLoft::relative(1e-4)).unwrap();
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - 120.0).abs() <= 1e-4 * 120.0, "{v} against 120");
+    for z in [2.0, 5.0, 8.0, 12.0, 15.0, 18.0] {
+        let wall = if z < 10.0 {
+            1.0 + z / 10.0
+        } else {
+            3.0 - z / 10.0
+        };
+        for side in [-1.0, 1.0] {
+            let at = |y: f64| [0.0, side * y, z];
+            assert_eq!(
+                body.classify_point(at(wall - 0.02)).unwrap(),
+                PointClass::Inside,
+                "inside the wall at z {z}"
+            );
+            assert_eq!(
+                body.classify_point(at(wall + 0.02)).unwrap(),
+                PointClass::Outside,
+                "outside the wall at z {z}"
+            );
+        }
+    }
 }

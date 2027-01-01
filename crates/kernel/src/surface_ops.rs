@@ -5,9 +5,10 @@
 //!
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`unstitch_edges`], [`remove_faces`],
 //! [`reverse_faces`].
-//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
+//! Faces added or grown: [`patch_edges`], [`patch_edges_report`], [`patch_edges_across`],
+//! [`patch_edges_on_face`], [`extend`],
 //! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
-//! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
+//! Bodies joined or reshaped: [`stitch`], [`stitch_sheets`], [`morph_surface`].
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 
 use crate::{Body, Continuity, Result};
-use solidcraft_kernel_api::op_values::MorphOptions;
+use solidcraft_kernel_api::op_values::{MorphOptions, PatchReport, PatchSpec};
 use solidcraft_kernel_solidcore as adapter;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
@@ -26,7 +27,7 @@ type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
 /// holds (or imports) every body and `check` takes the inputs, with what the operation also gives back (`T`),
 /// adopted by `adopt`. `None` when no kernel is asked, it does not hold a body (counted), or it
 /// does not take the operation: solidcore runs it then, checking the inputs itself.
-fn held_as<M, T>(
+pub(crate) fn held_as<M, T>(
     bodies: &[&Body],
     what: &str,
     check: impl FnOnce() -> Result<()>,
@@ -93,6 +94,57 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
         return made;
     }
     crate::held_kernel::reran("patch", || adapter::patch_edges(body, at))
+}
+
+/// [`patch_edges`] as `spec` asks (how the patch meets the faces beside the loop, the points it
+/// passes through, its crown), and what the fill achieved ([`adapter::patch_edges_report`]).
+///
+/// # Errors
+/// The kernel's refusal (no loop picked, a value out of range, a loop it cannot fill so).
+pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| k.patch_edges_with(*held.first()?, at, spec);
+    let adopt = |(made, report)| Ok((adopt::made_from(made, body)?, report));
+    if let Some(made) = held_as(&[body], "patch", || checks::patch_edges_with(at, spec), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran("patch", || adapter::patch_edges_report(body, at, spec))
+}
+
+/// [`patch_edges_report`] on a loop that may run over several of the surfaces `bodies`, the first
+/// among them: those it runs over are sewn together for it ([`adapter::patch_edges_across`]), each
+/// step by the kernel that holds them. The others are not touched, whoever holds them.
+///
+/// # Errors
+/// As [`patch_edges_report`], the stitch's refusal, and surfaces of two kernels.
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
+    let parts = adapter::patch_parts(bodies, at)?;
+    if let [one] = parts[..] {
+        return patch_edges_report(one, at, spec);
+    }
+    if parts.iter().any(|b| b.held_body().is_some()) {
+        crate::held_kernel::one_kernel(&parts, "patch")?;
+        return patch_edges_report(&stitch(&parts, 0.0)?, at, spec);
+    }
+    crate::held_kernel::only_solidcore(&parts, "patch")?;
+    patch_edges_report(&adapter::stitch(&parts, 0.0)?, at, spec)
+}
+
+/// [`patch_edges_across`] on picks that may lie on several closed loops apart from each other, a
+/// patch for each ([`adapter::patch_loops_across_with`]), each step by the kernel that holds the
+/// surfaces.
+///
+/// # Errors
+/// As [`patch_edges_across`], and points to pass through with several loops.
+pub fn patch_loops_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Vec<(Body, PatchReport)>> {
+    let sew = |parts: &[&Body]| {
+        if parts.iter().any(|b| b.held_body().is_some()) {
+            crate::held_kernel::one_kernel(parts, "patch")?;
+            return stitch(parts, 0.0);
+        }
+        crate::held_kernel::only_solidcore(parts, "patch")?;
+        adapter::stitch(parts, 0.0)
+    };
+    adapter::patch_loops_across_with(bodies, at, spec, patch_edges_across, sew)
 }
 
 /// One rim of `body` closed on `support`'s face `face`, to `tolerance`
@@ -216,6 +268,16 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// [`stitch`] for sheets a user sees each side of ([`adapter::surfaces::stitch_sheets`]).
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
+}
+
 /// [`stitch`], the faces numbered by the `rank` of the body each came from
 /// ([`adapter::surfaces::stitch_ranked`]).
 ///
@@ -248,16 +310,27 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
 }
 
-/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
-/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
-/// inside ([`adapter::surfaces::stitch_as_surface`]).
+/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
 ///
 /// # Errors
 /// The kernel's refusal when the bodies cannot be sewn.
-pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
-    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested))
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets_at_requested_tolerance(bodies, tol))
+}
+
+/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
+/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_as_surface`]). With `one_way`, sheets are joined at a seam as
+/// [`stitch_sheets`] does.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested, one_way))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
@@ -301,7 +374,8 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::E
 /// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
 /// where it could not be met all along the edge; a tangent extension that follows the surface,
 /// bending, where it could not run off flat; one that could not be checked for running back
-/// through the face it extends).
+/// through the face it extends; a face back on its bounds left apart from the faces beside it; one
+/// up to a whole body that ends past it).
 ///
 /// # Errors
 /// Those of [`extend_surface`].
@@ -360,6 +434,161 @@ pub fn blend_between(
 #[cfg(all(test, feature = "backend-loopback"))]
 mod tests {
     use super::*;
+
+    /// A 40 mm square sheet on z = 0 with a 10 mm square hole in its middle, and the hole's rim: the
+    /// middle of each side.
+    fn holed_sheet() -> (Body, [Vec3; 4]) {
+        let plate = crate::box_solid(Vec3::new(-20.0, -20.0, -5.0), Vec3::new(20.0, 20.0, 0.0)).unwrap();
+        let cutter = crate::box_solid(Vec3::new(-5.0, -5.0, -10.0), Vec3::new(5.0, 5.0, 10.0)).unwrap();
+        let sheet = copy_faces(&crate::boolean(&plate, &cutter, crate::BoolOp::Cut).unwrap().unwrap(), &[Vec3::new(15.0, 0.0, 0.0)]).unwrap();
+        (sheet, [Vec3::new(0.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(-5.0, 0.0, 0.0)])
+    }
+
+    /// The round side of a cylinder of radius 20 along x with a hole of radius 5 drilled down into it
+    /// from above, and four points of the hole's rim, which isn't flat.
+    fn holed_cylinder() -> (Body, [Vec3; 4]) {
+        let round = crate::cylinder(Vec3::new(-30.0, 0.0, 0.0), Vec3::X, 20.0, 60.0).unwrap();
+        let drill = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = crate::boolean(&round, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let low = (400.0f64 - 25.0).sqrt();
+        let rim = [Vec3::new(5.0, 0.0, 20.0), Vec3::new(0.0, 5.0, low), Vec3::new(-5.0, 0.0, 20.0), Vec3::new(0.0, -5.0, low)];
+        (copy_faces(&drilled, &[Vec3::new(20.0, 0.0, 20.0)]).unwrap(), rim)
+    }
+
+    /// Two L-shaped walls 5 high whose top edges close the square 0..10 at z = 5, and the middle of
+    /// each top edge: two on the first wall, two on the second.
+    fn two_walls() -> ([Body; 2], [Vec3; 4]) {
+        use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
+        let wall = |c: [[f64; 2]; 3]| {
+            let at = |k: usize| Vec2::new(c[k][0], c[k][1]);
+            crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: at(0), b: at(1) }, Seg2::Line { a: at(1), b: at(2) }]], 0.0, 5.0).unwrap()
+        };
+        let walls = [wall([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), wall([[10.0, 10.0], [0.0, 10.0], [0.0, 0.0]])];
+        (walls, [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)])
+    }
+
+    /// Patches of the holes of [`holed_sheet`] (`sheet`) and [`holed_cylinder`] (`round`) and across [`two_walls`] (`walls`), each with
+    /// its area where that is known by hand: the hole's 100 mm² where nothing lifts the patch out of
+    /// the sheet's plane, and the square between the walls.
+    #[allow(clippy::type_complexity)]
+    fn patches(sheet: &Body, round: &Body, walls: &[Body; 2]) -> Vec<(&'static str, Option<f64>, Result<(Body, PatchReport)>)> {
+        let ((_, rim), (_, saddle), (_, tops)) = (holed_sheet(), holed_cylinder(), two_walls());
+        let g1 = PatchSpec { continuity: Continuity::G1, ..Default::default() };
+        let hole = |spec: &PatchSpec| patch_edges_report(sheet, &rim, spec);
+        vec![
+            ("plain", Some(100.0), hole(&PatchSpec::default())),
+            ("tangent", Some(100.0), hole(&g1)),
+            ("tangent but for one edge", Some(100.0), hole(&PatchSpec { edges: vec![(rim[0], Continuity::G0)], ..g1.clone() })),
+            ("through a point 1 above", None, hole(&PatchSpec { points: vec![Vec3::new(0.0, 0.0, 1.0)], ..g1.clone() })),
+            ("crowned", None, patch_edges_report(round, &saddle, &PatchSpec { crown: 0.2, ..Default::default() })),
+            ("across two walls", Some(100.0), patch_edges_across(&[&walls[0], &walls[1]], &tops, &PatchSpec::default())),
+            ("the hole, beside a wall", Some(100.0), patch_edges_across(&[sheet, &walls[0]], &rim, &PatchSpec::default())),
+        ]
+    }
+
+    /// The patches come out as asked: flat ones with the area by hand, the others higher than their
+    /// loops are (0 for the flat hole, 20 - √(20² - 5²) = 0.635 for the one in the cylinder).
+    fn patched_as_asked(made: &[(&'static str, Option<f64>, Result<(Body, PatchReport)>)]) {
+        for (what, area, made) in made {
+            let (patch, report) = made.as_ref().unwrap_or_else(|e| panic!("{what}: {e}"));
+            let m = crate::measure(patch).unwrap();
+            assert!(patch.is_surface(), "{what}: the patch alone");
+            match area {
+                Some(area) => assert!((m.area / area - 1.0).abs() < 1e-6, "{what}: {} for {area}", m.area),
+                None => assert!(m.bbox.max.z - m.bbox.min.z > 0.99, "{what}: {m:?}"),
+            }
+            assert!(report.farthest().is_some_and(|d| d < 1e-3), "{what}: {report:?}");
+        }
+    }
+
+    /// A report that doesn't know one of its two distances has no farthest one: what isn't known
+    /// can't pass for 0.
+    #[test]
+    fn a_patch_report_that_does_not_know_a_distance_has_no_farthest() {
+        let known = PatchReport { gap: Some(0.25), point_gap: Some(0.5), ..Default::default() };
+        assert_eq!(known.farthest(), Some(0.5));
+        for unknown in [PatchReport { gap: None, ..known }, PatchReport { point_gap: None, ..known }, PatchReport::default()] {
+            assert_eq!(unknown.farthest(), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_on_edges_is_filled_as_asked() {
+        patched_as_asked(&patches(&holed_sheet().0, &holed_cylinder().0, &two_walls().0));
+    }
+
+    /// In work on the kernel that holds the surfaces, that kernel makes each patch and the sewing
+    /// before it, with solidcore's faces, history and report. No solidcore body steps in.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_patch_on_edges_runs_on_the_kernel_that_holds_the_surfaces() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let (sheet, round, walls) = (holed_sheet().0, holed_cylinder().0, two_walls().0);
+        let want = patches(&sheet, &round, &walls);
+        let (held, held_round, held_walls) = (hold(sheet), hold(round), walls.map(hold));
+        let got = crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| patches(&held, &held_round, &held_walls));
+        patched_as_asked(&got);
+        for ((what, _, got), (.., want)) in got.iter().zip(&want) {
+            let ((got, report), (want, want_report)) = (got.as_ref().unwrap(), want.as_ref().unwrap());
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the work holds it");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert!(want.history().is_some(), "{what}: solidcore names its edges");
+            assert_eq!(got.history(), want.history(), "{what}");
+            assert_eq!(report, want_report, "{what}");
+        }
+        for body in [&held, &held_round, &held_walls[0], &held_walls[1]] {
+            assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A surface the loop doesn't run over may be another kernel's: it isn't asked about. One the loop
+    /// runs over may not.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_patch_on_edges_needs_one_kernel_for_the_surfaces_it_runs_over_only() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let ((sheet, rim), ([first, second], tops)) = (holed_sheet(), two_walls());
+        let (sheet, held_first) = (hold(sheet), hold(first));
+        let spec = PatchSpec::default();
+        crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| {
+            let (patch, _) = patch_edges_across(&[&sheet, &second], &rim, &spec).unwrap();
+            assert!(patch.held_body().is_some());
+            let mixed = patch_edges_across(&[&held_first, &second], &tops, &spec);
+            assert!(matches!(mixed, Err(crate::KernelError::Refused { .. })), "{mixed:?}");
+        });
+    }
+
+    /// Values out of range are refused in the same words whoever runs the patch, and a kernel that has
+    /// no patch with choices is refused it in its work.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_patch_on_edges_is_refused_for_bad_values_and_by_a_kernel_without_it() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        #[derive(Debug)]
+        struct Takes;
+        impl HeldKernel for Takes {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId(solidcraft_kernel_solidcore::loopback::NAME)
+            }
+        }
+        let (sheet, rim) = holed_sheet();
+        let held = hold(sheet.clone());
+        let bad = [
+            (&rim[..0], PatchSpec::default()),
+            (&rim[..], PatchSpec { crown: f64::NAN, ..Default::default() }),
+            (&rim[..], PatchSpec { crown: 3.5, ..Default::default() }),
+            (&rim[..], PatchSpec { edges: vec![(Vec3::new(f64::NAN, 0.0, 0.0), Continuity::G1)], ..Default::default() }),
+            (&rim[..], PatchSpec { points: vec![Vec3::new(0.0, f64::INFINITY, 0.0)], ..Default::default() }),
+        ];
+        for (at, spec) in &bad {
+            let own = patch_edges_report(&sheet, at, spec).unwrap_err();
+            let theirs = crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| patch_edges_report(&held, at, spec)).unwrap_err();
+            assert!(matches!(own, crate::KernelError::Invalid(_)), "{own:?}");
+            assert_eq!(own.to_string(), theirs.to_string());
+        }
+        let refused = crate::held_kernel::WorkKernel::only(Arc::new(Takes)).run(|| patch_edges_report(&held, &rim, &PatchSpec::default()));
+        assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{refused:?}");
+    }
 
     /// A surface operation the loopback fails and solidcore's rerun refuses too (extending a
     /// body of six faces) is counted as a refusal both make, not as a fallback to solidcore, as
@@ -535,6 +764,31 @@ mod requested_tolerance_tests {
                     "gap {gap}, tolerance {tolerance}"
                 );
             }
+        }
+    }
+
+    /// Two boxes, one standing on the other with their fronts flush, taken apart and stitched into
+    /// one body: rounding the lower box's whole front edge takes only the round away. It counted
+    /// the upper box as a hollow of the lower one, twice its volume short, with no warning (#43775).
+    #[test]
+    fn a_round_keeps_a_stitched_on_box_solid() {
+        for (lower, from, to, radius) in [
+            ([100.0, 57.1, 38.0], [25.8, 0.0, 38.0], [74.3, 22.1, 72.9], 1.14),
+            ([100.0, 56.5, 21.0], [10.2, 0.0, 21.0], [89.8, 44.8, 41.7], 0.63),
+            ([40.0, 29.0, 17.8], [0.0, 0.0, 17.8], [22.7, 10.8, 24.2], 0.53),
+        ] {
+            let at = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+            let mut faces = Vec::new();
+            for (a, b) in [([0.0; 3], lower), (from, to)] {
+                faces.extend(unstitch(&crate::box_solid(at(a), at(b)).unwrap(), &[]).unwrap().0);
+            }
+            let sewn = stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap();
+            let edge = crate::tangent_chain(&sewn, &[Vec3::new(lower[0] - 1.0, 0.0, lower[2])]).unwrap();
+            let (rounded, _) = crate::fillet_removing(&sewn, &edge, radius, crate::FilletTurn::Mitre).unwrap();
+            let volume = |b: &Body| crate::measure(b).unwrap().volume;
+            let round = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) * lower[0];
+            let taken = volume(&sewn) - volume(&rounded);
+            assert!((taken - round).abs() < 1e-6, "{lower:?}: took {taken}, the round is {round}");
         }
     }
 }

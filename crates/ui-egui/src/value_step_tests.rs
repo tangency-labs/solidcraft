@@ -71,6 +71,7 @@ fn anything_but_a_plain_number_is_left_as_typed() {
 /// than the window, with value stepping on (`Field::new`) or off as by default (`Field::off`).
 struct Field {
     on: bool,
+    wheel_on: bool,
     widget_enabled: bool,
     ctx: egui::Context,
     app: SolveApp,
@@ -101,8 +102,18 @@ impl Field {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         crate::params_dialog::publish(&mut app, &ctx);
         let id = egui::Id::unique("value_step_test_field");
-        let mut f =
-            Self { on, widget_enabled: true, ctx, app, text: text.into(), id, changed: false, rect: egui::Rect::NOTHING, scroll: egui::Id::NULL };
+        let mut f = Self {
+            on,
+            wheel_on: on,
+            widget_enabled: true,
+            ctx,
+            app,
+            text: text.into(),
+            id,
+            changed: false,
+            rect: egui::Rect::NOTHING,
+            scroll: egui::Id::NULL,
+        };
         if focus {
             f.ctx.memory_mut(|m| m.request_focus(id));
         }
@@ -116,7 +127,8 @@ impl Field {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() },
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
-                configure(ui.ctx(), self.on, self.app.preferences.wheel_focused_only);
+                configure(ui.ctx(), self.on, self.wheel_on, self.app.preferences.wheel_focused_only);
+                set_fine_key(ui.ctx(), self.app.preferences.fine_step_key);
                 crate::params_dialog::publish(&mut self.app, ui.ctx());
                 self.scroll = egui::ScrollArea::vertical()
                     .max_height(200.0)
@@ -139,13 +151,11 @@ impl Field {
     }
 
     fn wheel(&mut self, at: egui::Pos2, unit: MouseWheelUnit, dy: f32) {
-        let wheel = Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit,
-            delta: vec2(0.0, dy),
-            modifiers: Modifiers::NONE,
-            phase: TouchPhase::Move,
-        };
+        self.wheel_with(at, unit, dy, Modifiers::NONE);
+    }
+
+    fn wheel_with(&mut self, at: egui::Pos2, unit: MouseWheelUnit, dy: f32, modifiers: Modifiers) {
+        let wheel = Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit, delta: vec2(0.0, dy), modifiers, phase: TouchPhase::Move };
         self.frame(vec![Event::PointerMoved(at), wheel]);
     }
 
@@ -157,6 +167,56 @@ impl Field {
 
     fn scrolled(&self) -> f32 {
         egui::scroll_area::State::load(&self.ctx, self.scroll).map_or(0.0, |s| s.clamped_offset().y)
+    }
+}
+
+#[test]
+fn keys_and_wheel_step_independently() {
+    for arrows in [false, true] {
+        for wheel in [false, true] {
+            let mut field = Field::with_options("20 mm", arrows, true);
+            field.wheel_on = wheel;
+            field.key(Key::ArrowUp, Modifiers::SHIFT);
+            field.key(Key::ArrowDown, Modifiers::ALT);
+            assert_eq!(field.text, if arrows { "29.9 mm" } else { "20 mm" });
+            let over = field.rect.center();
+            field.wheel(over, MouseWheelUnit::Line, -1.0);
+            for _ in 0..30 {
+                field.frame(vec![Event::PointerMoved(over)]);
+            }
+            let expected = match (arrows, wheel) {
+                (true, true) => "28.9 mm",
+                (true, false) => "29.9 mm",
+                (false, true) => "19 mm",
+                (false, false) => "20 mm",
+            };
+            assert_eq!(field.text, expected);
+            assert_eq!(field.scrolled() > 0.0, !wheel);
+
+            let mut formula = Field::with_options("width / 2", arrows, true);
+            formula.wheel_on = wheel;
+            formula.key(Key::ArrowUp, Modifiers::NONE);
+            formula.wheel(formula.rect.center(), MouseWheelUnit::Line, 1.0);
+            assert_eq!(formula.text, "width / 2");
+        }
+    }
+}
+
+#[test]
+fn old_settings_and_control_requests_still_set_both_inputs() {
+    let mut h = Harness::new();
+    for on in [true, false] {
+        for focused_only in [false, true] {
+            let old: crate::prefs::Prefs = serde_json::from_value(json!({"step_values":on,"wheel_focused_only":focused_only})).unwrap();
+            assert_eq!((old.wheel_steps_values(), old.wheel_focused_only), (on, focused_only));
+        }
+        crate::prefs::set(&mut h.app, &json!({"step_values":on,"step_values_wheel":!on})).unwrap();
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let loaded: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.step_values, on);
+        assert_eq!(loaded.wheel_steps_values(), !on);
+        crate::prefs::set(&mut h.app, &json!({"step_values":on})).unwrap();
+        assert_eq!(h.app.preferences.wheel_steps_values(), on);
     }
 }
 
@@ -320,8 +380,9 @@ fn flange_height_and_bend_radius_step_with_arrows_and_wheel() {
 /// rule") shows none, and with stepping off no field does. OK makes the stepped flange.
 #[test]
 fn value_field_arrows_step_the_number_on_a_click() {
-    for on in [false, true] {
+    for (on, wheel) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut h = edge_flange(on);
+        h.app.preferences.step_values_wheel = Some(wheel);
         h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
         h.frames_after_preview(2);
         let up = json!({"handle": "dialog:Bend Radius up"});
@@ -514,6 +575,14 @@ fn the_preference_is_on_the_design_page() {
     h.step(&json!({"click": {"handle": "prefs:step_values"}})).unwrap();
     h.frames(2);
     assert!(h.app.preferences.step_values, "the Design page's checkbox turns it on");
+    assert!(!h.app.preferences.wheel_steps_values());
+    let focus = "prefs:wheel_focused_only:focused";
+    assert!(crate::scenario::handle_at(focus).is_none(), "the arrow buttons alone offer no choice for the wheel");
+    h.step(&json!({"click": {"handle": "prefs:step_values_wheel"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.wheel_steps_values());
+    assert!(crate::scenario::handle_at(focus).is_some(), "the wheel's own checkbox does");
+    assert!(h.app.preferences.step_values);
 }
 
 #[test]
@@ -598,7 +667,6 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
             |ui| {
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                configure(ui.ctx(), true, false);
                 let resp = crate::ui_kit::length_field(ui, length, "mm", 2);
                 out_rect = resp.rect;
                 out_id = resp.id;
@@ -609,6 +677,7 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
         (out_rect, out_id, out_changed)
     };
 
+    configure(&ctx, true, true, false);
     let _ = run(&mut length_mm, Vec::new());
     let (rect, id, _) = run(&mut length_mm, Vec::new());
     assert!(!ctx.memory(|m| m.has_focus(id)));
@@ -631,6 +700,15 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
     let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
     assert!((length_mm - 11.0).abs() < 1e-9, "focused wheel notch adds 0.5 mm, got {length_mm}");
     assert!(changed);
+
+    // With stepping disabled, the focused DragValue itself still handles unmodified keys.
+    configure(&ctx, false, false, false);
+    for (key, expected) in [(Key::ArrowUp, 11.5), (Key::ArrowDown, 11.0)] {
+        let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let (_, _, changed) = run(&mut length_mm, vec![event]);
+        assert!(changed && (length_mm - expected).abs() < 1e-9, "{key:?} with the option off gave {length_mm}");
+    }
+    configure(&ctx, true, true, false);
 
     let (_, _, changed) =
         run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
@@ -661,7 +739,7 @@ fn scalar_and_fraction_fields_step_by_field_speed() {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
             |ui| {
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                configure(ui.ctx(), true, false);
+                configure(ui.ctx(), true, true, false);
                 scalar_rect = crate::ui_kit::scalar_field(ui, ior, 1.0..=3.0).rect;
                 frac_rect = crate::ui_kit::fraction_field(ui, frac).rect;
             },
@@ -703,7 +781,7 @@ fn integer_number_field_stepping_is_independent_of_frame_batching() {
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
                 |ui| {
                     crate::params_dialog::publish(&mut app, ui.ctx());
-                    configure(ui.ctx(), true, false);
+                    configure(ui.ctx(), true, true, false);
                     rect = crate::ui_kit::number_field(ui, seed, 0..=100, 2.5, "").rect;
                 },
             );
@@ -750,7 +828,7 @@ fn canvas_value_box_label_and_expression_do_not_block_camera_wheel() {
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                configure(ui.ctx(), true, false);
+                configure(ui.ctx(), true, true, false);
                 ui.horizontal(|ui| {
                     label_rect = ui.label("Distance").rect;
                     let r1 = ui.add(egui::TextEdit::singleline(&mut literal).id(egui::Id::unique("wheel_target_lit")));
@@ -859,11 +937,12 @@ fn focused_only_steps_a_drag_or_type_number_only_during_its_edit() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let mut run = |length: &mut f64, events: Vec<Event>| {
         let mut field = None;
-        let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             crate::params_dialog::publish(&mut app, ui.ctx());
-            configure(ui.ctx(), true, true);
+            configure(ui.ctx(), true, true, true);
             field = Some(crate::ui_kit::length_field(ui, length, "mm", 2));
         });
+        out.textures_delta.clear();
         field.unwrap()
     };
     let mut length = 10.0;
@@ -889,4 +968,173 @@ fn focused_only_steps_a_drag_or_type_number_only_during_its_edit() {
     ctx.memory_mut(|m| m.surrender_focus(field.id));
     run(&mut length, notch());
     assert_eq!(length, 10.5);
+}
+
+/// The wheel on, the arrow buttons off, Focused only: the wheel steps the field being edited and
+/// no other, Up/Down leave its number and no buttons show.
+#[test]
+fn focused_only_wheel_works_without_the_arrow_buttons() {
+    let mut f = Field::off("20 mm");
+    f.wheel_on = true;
+    f.app.preferences.wheel_focused_only = true;
+    let over = f.rect.center();
+    f.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(f.text, "20 mm", "Up/Down follow the arrow setting");
+    f.wheel(over, MouseWheelUnit::Line, 1.0);
+    assert_eq!(f.text, "21 mm");
+    assert!(covers_wheel_target(&f.ctx, over));
+    f.ctx.memory_mut(|m| m.surrender_focus(f.id));
+    assert!(!covers_wheel_target(&f.ctx, over));
+    f.wheel(over, MouseWheelUnit::Line, -3.0);
+    for _ in 0..30 {
+        f.frame(vec![Event::PointerMoved(over)]);
+    }
+    assert_eq!(f.text, "21 mm", "a field without the keyboard keeps its number");
+    assert!(f.scrolled() > 0.0, "the panel received the wheel");
+
+    let mut h = edge_flange(false);
+    h.call("ui.prefs", json!({"step_values_wheel":true, "wheel_focused_only":true, "smooth_wheel_zoom":false}));
+    let id = egui::Id::unique("sc_canvas_value");
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.frames(3);
+    let at = h.ctx.read_response(id).unwrap().rect.center();
+    let before = h.app.cam;
+    h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0}));
+    h.frames(4);
+    assert_eq!(flange(&h).1, "10 mm");
+    assert!(h.app.cam.distance < before.distance, "the wheel over the inactive field zooms the view");
+    let at = h.ctx.read_response(id).unwrap().rect.center();
+    h.step(&json!({"click":[at.x,at.y]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key":"ArrowUp"})).unwrap();
+    h.frames(2);
+    assert_eq!(flange(&h).1, "10 mm", "Up does not step the Height box");
+    let cam = h.app.cam;
+    h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0}));
+    h.frames(2);
+    assert_eq!(flange(&h).1, "11 mm");
+    assert_eq!(h.app.cam, cam);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.frames_after_preview(2);
+    h.step(&json!({"click":{"handle":"dialog:Bend Radius"}})).unwrap();
+    h.step(&json!({"text":"2 mm"})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(flange(&h).2, "2 mm");
+    assert!(h.at(&json!({"handle":"dialog:Bend Radius up"})).is_err(), "the field being edited shows no buttons");
+}
+
+/// The arrow buttons on, the wheel off: the keys step, and the wheel scrolls the panel or zooms
+/// the view as over any other part, whichever of On hover and Focused only is saved.
+#[test]
+fn the_wheel_changes_nothing_while_its_setting_is_off() {
+    for focused_only in [false, true] {
+        let mut f = Field::new("20 mm");
+        f.wheel_on = false;
+        f.app.preferences.wheel_focused_only = focused_only;
+        let over = f.rect.center();
+        f.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(f.text, "21 mm", "the keys still step");
+        assert!(!covers_wheel_target(&f.ctx, over));
+        f.wheel(over, MouseWheelUnit::Line, -3.0);
+        for _ in 0..30 {
+            f.frame(vec![Event::PointerMoved(over)]);
+        }
+        assert_eq!(f.text, "21 mm", "focused only: {focused_only}");
+        assert!(f.scrolled() > 0.0, "the panel received the wheel");
+
+        let mut h = edge_flange(true);
+        h.call("ui.prefs", json!({"step_values_wheel":false, "wheel_focused_only":focused_only, "smooth_wheel_zoom":false}));
+        let id = egui::Id::unique("sc_canvas_value");
+        let at = h.ctx.read_response(id).unwrap().rect.center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.step(&json!({"key":"ArrowUp"})).unwrap();
+        h.frames(3);
+        assert_eq!(flange(&h).1, "11 mm");
+        let at = h.ctx.read_response(id).unwrap().rect.center();
+        let before = h.app.cam;
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0}));
+        h.frames(4);
+        assert_eq!(flange(&h).1, "11 mm", "focused only: {focused_only}");
+        assert!(h.app.cam.distance < before.distance, "the wheel over the focused field zooms the view");
+    }
+}
+
+/// `fine_step_key` chooses the key for tenths (#37117). Shift makes tens, and Alt does where Shift
+/// makes tenths; a key left without a meaning leaves the value, as Ctrl does by default.
+#[test]
+fn the_fine_step_key_is_a_choice() {
+    use crate::prefs::FineStepKey;
+    let ctrl = Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Modifiers::NONE };
+    // From 20 mm: one Up with Alt, with Shift, with Ctrl.
+    for (key, after) in [
+        (FineStepKey::Alt, ["20.1 mm", "30 mm", "20 mm"]),
+        (FineStepKey::Shift, ["30 mm", "20.1 mm", "20 mm"]),
+        (FineStepKey::Ctrl, ["20 mm", "30 mm", "20.1 mm"]),
+    ] {
+        for (held, expected) in [Modifiers::ALT, Modifiers::SHIFT, ctrl].into_iter().zip(after) {
+            let mut f = Field::new("20 mm");
+            f.app.preferences.fine_step_key = key;
+            f.frame(Vec::new());
+            f.key(Key::ArrowUp, held);
+            assert_eq!(f.text, expected, "{key:?} makes fine steps, {held:?} held for Up");
+            let mut f = Field::hover("20 mm", true);
+            f.app.preferences.fine_step_key = key;
+            f.frame(Vec::new());
+            let over = f.rect.center();
+            f.wheel_with(over, MouseWheelUnit::Line, 1.0, held);
+            assert_eq!(f.text, expected, "{key:?} makes fine steps, {held:?} held for the wheel");
+        }
+        let mut f = Field::new("20 mm");
+        f.app.preferences.fine_step_key = key;
+        f.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(f.text, "21 mm", "no key steps by one");
+    }
+}
+
+/// The key's row shows on Preferences › Design, in a small window and with stepping off too; the
+/// choice is saved, and a value the row doesn't offer is refused.
+#[test]
+fn the_fine_step_key_is_chosen_on_the_design_page() {
+    use crate::prefs::FineStepKey;
+    let mut h = Harness::new();
+    assert_eq!(h.app.preferences.fine_step_key, FineStepKey::Alt, "Alt as before");
+    h.call("ui.resize", json!({"width":900,"height":600}));
+    h.call("ui.prefs", json!({"open":"Design","language":"en","step_values":false}));
+    h.frames(5);
+    for (target, expected) in [
+        ("prefs:fine_step_key:ctrl", FineStepKey::Ctrl),
+        ("prefs:fine_step_key:alt", FineStepKey::Alt),
+        ("prefs:fine_step_key:shift", FineStepKey::Shift),
+    ] {
+        crate::prefs::reveal_preference(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.fine_step_key, expected);
+    }
+    h.call("ui.prefs", json!({"button":"apply"}));
+    let saved = h.app.prefs();
+    let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    other.load_prefs(&saved);
+    assert_eq!(other.preferences.fine_step_key, FineStepKey::Shift);
+    assert!(crate::prefs::set(&mut h.app, &json!({"fine_step_key": "tab"})).is_err());
+    assert_eq!(h.app.preferences.fine_step_key, FineStepKey::Shift);
+}
+
+/// With Ctrl as the fine key, Ctrl+wheel over the Height box in the view steps the height by a
+/// tenth and the view keeps its zoom, which Ctrl+wheel off the box still changes.
+#[test]
+fn ctrl_and_the_wheel_step_a_value_box_and_do_not_zoom() {
+    let mut h = edge_flange(true);
+    h.call("ui.prefs", json!({"fine_step_key":"ctrl"}));
+    h.frames(4);
+    let at = h.ctx.read_response(egui::Id::unique("sc_canvas_value")).unwrap().rect.center();
+    let cam = h.app.cam;
+    h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0,"ctrl":true}));
+    h.frames(4);
+    assert_eq!(flange(&h).1, "10.1 mm");
+    assert_eq!(h.app.cam, cam, "the view did not zoom");
+    h.call("ui.scroll", json!({"x":at.x - 300.0,"y":at.y + 150.0,"delta":40.0,"ctrl":true}));
+    h.frames(4);
+    assert_eq!(flange(&h).1, "10.1 mm");
+    assert_ne!(h.app.cam, cam, "off the box it zooms");
 }

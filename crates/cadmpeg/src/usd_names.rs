@@ -16,7 +16,7 @@ pub(crate) fn prim_name(name: &str) -> String {
 
 /// Whether `prim` is the prim name made for `name`: as it is, or numbered to be the only one of
 /// its name (`My_Part_2`).
-fn made_for(prim: &str, name: &str) -> bool {
+pub(crate) fn made_for(prim: &str, name: &str) -> bool {
     prim.strip_prefix(prim_name(name).as_str())
         .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('_').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }

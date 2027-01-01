@@ -3,6 +3,10 @@
 //! edge that touches it: an event of the geometry, read before the executives run, for an
 //! application that builds that round as this note says.
 //!
+//! An equal chamfer meets the same event and is planned the same way, its distance standing
+//! for the radius: the walls and the sides are upright on the face, so its contact line too
+//! lies that distance in from the edge (#15082).
+//!
 //! Not upstream (solidcore's; tangency-labs/solidcraft#29160). The executives build that end,
 //! the tangent end (`docs/generic-blend.md` §3.1: the end curve built outward from the point
 //! where the round touches the wall, never intersected into it), only within the blend of the

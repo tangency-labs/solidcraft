@@ -134,9 +134,17 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         if m.volume <= CONTACT_VOLUME {
             continue;
         }
+        // How far along the axis the overlap itself starts, on its exact faces: a corner of its box
+        // lies nearer than any of it where the socket runs along no world axis (#41972).
+        let from = match solidcraft_kernel::levels_along_direction(&shared, origin, direction) {
+            Ok([near, _]) => near.clamp(0.0, length),
+            Err(e) => {
+                unchecked
+                    .push(Unchecked { body: b.name.clone(), reason: format!("it blocks the socket, but how far along could not be measured: {e}") });
+                continue;
+            }
+        };
         let (lo, hi) = (m.bbox.min, m.bbox.max);
-        // The nearest corner of the overlap's box along the axis, from the edge's plane.
-        let from = affine::span_along(lo.into(), hi.into(), origin.into(), direction.into()).map_or(0.0, |[near, _]| near).clamp(0.0, length);
         blocked.push(Blocker { body: b.name.clone(), volume_mm3: m.volume, from_mm: from, bbox: [[lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]] });
     }
     blocked.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));

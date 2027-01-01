@@ -19,7 +19,7 @@ use solidcraft_kernel::Body;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::expr::Value;
-use crate::{DocError, Document, Mat, ModelState, Occurrence, PlaneRef, Result};
+use crate::{DocError, Document, FeatureKind, Mat, ModelState, Occurrence, PhysicalOverride, PlaneRef, Result};
 
 /// The most mirror relations a design keeps.
 pub const MAX_MIRRORS: usize = 10_000;
@@ -46,6 +46,66 @@ pub fn reflection(pl: &Plane) -> Mat {
     crate::eval::mirror_matrix(pl)
 }
 
+/// The mass override of a part's mirror image across `reflection`, a plane of the part's own frame:
+/// the same mass, the centre of mass on the other side, and the inertia R I Rᵀ, which in the plane's
+/// own axes changes the sign of the two products across it. `None` when its centre is past what a
+/// design holds.
+pub fn mirrored_override(source: &PhysicalOverride, reflection: &Mat) -> Option<PhysicalOverride> {
+    let [x, y, z, _] = reflection;
+    let turn = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
+    let com = source.com.map(|c| crate::apply_point(reflection, c.into()).into());
+    let inertia = source.inertia.map(|[xx, yy, zz, xy, xz, yz]| {
+        let [[xx, xy, xz], [_, yy, yz], [_, _, zz]] = solidcraft_geom::inertia::transformed(&[[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], &turn);
+        [xx, yy, zz, xy, xz, yz]
+    });
+    Some(PhysicalOverride { mass: source.mass, com, inertia }).filter(PhysicalOverride::is_sane)
+}
+
+impl Document {
+    /// Component `component`'s mass override was `was` and has changed: the opposite-hand parts
+    /// made of it, and theirs, that still had the mirror image of the old one take the new one's,
+    /// as copies follow a new colour ([`Document::propagate_copy_appearances`]). One given values
+    /// of its own keeps them, and so does one that does not follow its source. Returns the parts
+    /// left without one because the mirrored centre is past what a design holds.
+    pub fn opposite_hands_follow_override(&mut self, component: u64, was: Option<PhysicalOverride>) -> Vec<u64> {
+        let given = self.components.iter().any(|c| c.id == component && c.physical_override.is_some());
+        let mut lost = Vec::new();
+        let parts: HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
+        // An instance made a part of its own (a Combine used up a body of it) is no mirror image.
+        let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+        let opposite = |part: u64, local: &Mat| {
+            self.features
+                .iter()
+                .filter(|f| f.component == part)
+                .any(|f| matches!(&f.kind, FeatureKind::Mirror { plane: PlaneRef::Custom { plane }, .. } if same(&reflection(plane), local)))
+        };
+        let hands: Vec<(u64, u64, Mat)> = self
+            .assembly
+            .mirrors
+            .iter()
+            .filter_map(|m| Some((*parts.get(&m.source)?, *parts.get(&m.occurrence)?, m.local)))
+            .filter(|(source, part, local)| source != part && opposite(*part, local))
+            .collect();
+        let mut changed = vec![(component, was)];
+        let mut seen = std::collections::BTreeSet::from([component]);
+        while let Some((source, was)) = changed.pop() {
+            let now = self.components.iter().find(|c| c.id == source).and_then(|c| c.physical_override);
+            for (_, part, local) in hands.iter().filter(|(of, ..)| *of == source) {
+                let image = |o: Option<PhysicalOverride>| o.and_then(|o| mirrored_override(&o, local));
+                if let Some(c) = self.components.iter_mut().find(|c| c.id == *part && c.physical_override == image(was))
+                    && seen.insert(*part)
+                {
+                    changed.push((*part, std::mem::replace(&mut c.physical_override, image(now))));
+                    if given && c.physical_override.is_none() {
+                        lost.push(*part);
+                    }
+                }
+            }
+        }
+        lost
+    }
+}
+
 /// Whether `m` is a reflection in a plane: rigid and turned inside out, as the kernel judges it,
 /// finite and in range.
 pub fn is_reflection(m: &Mat) -> bool {
@@ -66,7 +126,9 @@ pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, fr
 /// the design's parameters (`vals`).
 fn world_plane_in(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64, f: &Mat, vals: &BTreeMap<String, Value>) -> Result<Plane> {
     let pl = match (plane, st) {
-        (PlaneRef::Face { anchor: Some(anchor), plane: saved, .. }, Some(st)) => doc.resolve_face_anchor_saved(anchor, frame, st, Some(saved))?.0,
+        (PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. }, Some(st)) => {
+            doc.resolve_face_anchor_saved(anchor, frame, st, Some((saved, *at)))?.0
+        }
         _ => doc.resolve_plane_in(vals, plane, 0, frame, st)?,
     };
     Plane::new(crate::apply_point(f, pl.origin), crate::apply_vector(f, pl.x), crate::apply_vector(f, pl.y))
@@ -369,6 +431,32 @@ mod tests {
         assert!((crate::apply_point(&m, on) - on).len() < 1e-12);
         let off = pl.origin + pl.normal() * 2.0;
         assert!((crate::apply_point(&m, off) - (pl.origin - pl.normal() * 2.0)).len() < 1e-12);
+    }
+
+    /// The centre (5, 6, 7) and all six entries of an inertia mirrored by hand. Across x = 20 the
+    /// centre goes to x 35 and xy and xz change sign. Across the slanted plane x + y = 10 a point
+    /// (x, y, z) goes to (10 - y, 10 - x, z), so xx and yy change places, xy stays, and xz and yz
+    /// change places with their sign. Mirrored twice it is the source again.
+    #[test]
+    fn a_mirrored_override_has_the_mirrored_centre_and_inertia() {
+        let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12);
+        let source = PhysicalOverride { mass: 3.0, com: Some([5.0, 6.0, 7.0]), inertia: Some([0.02, 0.03, 0.04, 0.001, 0.002, 0.003]) };
+        let slanted = (Vec3::new(10.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0));
+        let cases = [
+            ((Vec3::new(20.0, 0.0, 0.0), Vec3::X), [35.0, 6.0, 7.0], [0.02, 0.03, 0.04, -0.001, -0.002, 0.003]),
+            (slanted, [4.0, 5.0, 7.0], [0.03, 0.02, 0.04, 0.001, -0.003, -0.002]),
+        ];
+        for ((at, normal), com, inertia) in cases {
+            let m = reflection(&Plane::from_normal(at, normal).unwrap());
+            let image = mirrored_override(&source, &m).unwrap();
+            assert_eq!(image.mass, 3.0);
+            assert!(near(&image.com.unwrap(), &com) && near(&image.inertia.unwrap(), &inertia), "{normal:?}: {image:?}");
+            let back = mirrored_override(&image, &m).unwrap();
+            assert!(near(&back.com.unwrap(), &source.com.unwrap()) && near(&back.inertia.unwrap(), &source.inertia.unwrap()), "{back:?}");
+        }
+        // What is left to be worked out from the bodies stays so.
+        let only_mass = PhysicalOverride { mass: 3.0, com: None, inertia: None };
+        assert_eq!(mirrored_override(&only_mass, &reflection(&Plane::XY)), Some(only_mass));
     }
 
     #[test]
