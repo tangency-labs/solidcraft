@@ -16280,7 +16280,7 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
 /// The body hole `f` cuts whose frame its saved place `p` is shown and sent in where no face tells:
 /// the one with `p` on a face or over an opening, else the first. Its names in the model shown and in
 /// its own part.
-fn hole_cut_body(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<(String, String)> {
+pub(crate) fn hole_cut_body(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<(String, String)> {
     let st = s.model.state();
     let cut = solidcraft_engine::doc::hole_target_names(&st, f);
     let world = crate::open_meshing::session_world(s);
