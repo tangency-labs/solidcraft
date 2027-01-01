@@ -374,7 +374,7 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     let edge_margin=min(abs(u),min(abs(v),abs(w)));
     let carried=any(origin_low!=vec3(0.0));
     var dist=end;
-    if camera.optical_upper.y!=0u {
+    if camera.optical_upper.y!=0u || t.glass.w<0.0 {
         // The projected terms subtract two distant O(scene) terms. The edge
         // uncertainty is absolute in the centered coordinates, not only a
         // relative fraction of the small projected cross products.
@@ -494,7 +494,14 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                         let prev=triangles[excluded];
                         if prev.glass.w<0.0 && prev.na.w==-1.0 && prev.a.w==t.a.w && all(prev.glass==t.glass) {continue;}
                     }
-                    dist=triangle_hit(t,o,d,result.distance,residual);
+                    // A shared edge must not become a crack on the first
+                    // crossing either. Reuse the projected predicate and
+                    // its compensated near-edge test without shell state.
+                    if t.glass.w<0.0 {
+                        dist=shell_triangle_hit(t,o,d,result.distance,false,false,residual);
+                    } else {
+                        dist=triangle_hit(t,o,d,result.distance,residual);
+                    }
                     take=dist<result.distance;
                 }
                 if take {
