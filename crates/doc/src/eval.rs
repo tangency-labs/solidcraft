@@ -22404,9 +22404,24 @@ pub fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
     }
 }
 
-/// The refusal for a blend edge that is gone: it keeps the saved name, and also describes the edge
-/// by the features its faces came from.
-fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
+/// The refusal for blend `f`, `lost` of whose `total` picked edges are gone: it keeps the saved
+/// name of the first that has one, and describes each by the features its faces came from.
+pub(crate) fn lost_blend_edges(doc: &Document, f: &Feature, lost: &[usize], total: usize) -> DocError {
+    use crate::lost_edge::{LostEdge, LostEdges};
+    let name = |i: usize| f.edge_names.get(i).map(String::as_str).filter(|n| !n.is_empty());
+    let mut lost = lost.to_vec();
+    lost.sort_unstable();
+    lost.dedup();
+    let first = lost.iter().find_map(|&i| name(i)).unwrap_or_default();
+    let edge = |i: usize| name(i).map_or(LostEdge::Picked, |n| lost_blend_edge(doc, n));
+    if total <= 1 {
+        return DocError::reselect_described(first, lost_blend_edge(doc, first).to_string());
+    }
+    DocError::reselect_described(first, LostEdges::new(lost.into_iter().map(edge), total).to_string())
+}
+
+/// A blend edge that is gone, by its saved name: described by the features its faces came from.
+fn lost_blend_edge(doc: &Document, name: &str) -> crate::lost_edge::LostEdge {
     use crate::lost_edge::{LostEdge, LostFace};
     use crate::persistent_name::{Base, EdgeName, Role};
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
@@ -22429,7 +22444,7 @@ fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
             })
             .collect::<Option<Vec<_>>>()
     });
-    let lost = if let Some([first, second]) = faces.as_deref() {
+    if let Some([first, second]) = faces.as_deref() {
         LostEdge::Between(first.clone(), second.clone())
     } else {
         let ids = edge_maker_ids(name);
@@ -22439,8 +22454,7 @@ fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
             (false, true) => LostEdge::DeletedSource,
             (false, false) => LostEdge::MadeBy(names),
         }
-    };
-    DocError::reselect_described(name, lost.to_string())
+    }
 }
 
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base
@@ -22649,6 +22663,8 @@ enum BlendPickTarget {
     Suppressed(Vec<String>),
     /// An unnamed pick has no body with an edge at its point.
     Lost,
+    /// The pick's saved name finds an edge on no body: the blend fails ([`lost_blend_edges`]).
+    LostName,
 }
 
 /// The body (index) each edge of a blend resolves on: the named body (or waiting if its maker is
@@ -22743,9 +22759,10 @@ fn blend_bodies(
     let mut lines = PickLines::default();
     let names: Vec<&str> = pts.iter().enumerate().filter_map(|(j, q)| trusted_edge_name(f, j, *q)).collect();
     for (i, &p) in pts.iter().enumerate() {
-        if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
+        if f.edge_names.get(i).is_some_and(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
-                return Err(lost_blend_edge(doc, stored.as_str()));
+                out.push(BlendPickTarget::LostName);
+                continue;
             };
             if let Some(ti) = named_body(st, name, p, &names) {
                 out.push(BlendPickTarget::Body(ti));
@@ -22754,7 +22771,7 @@ fn blend_bodies(
                 if !makers.is_empty() {
                     out.push(BlendPickTarget::Suppressed(makers.into_iter().map(str::to_string).collect()));
                 } else {
-                    return Err(lost_blend_edge(doc, stored.as_str()));
+                    out.push(BlendPickTarget::LostName);
                 }
             }
         } else {
@@ -22779,19 +22796,23 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) suppressed_makers: Vec<String>,
     pub(crate) suppressed_count: usize,
     pub(crate) unnamed_lost: usize,
-    /// With `collect_lost`: every pick (index in `edges`) that finds no edge, named or not.
+    /// Every pick (index in `edges`) that finds no edge, named or not. Where the blend has no names
+    /// at all: only with `collect_lost`.
     pub(crate) lost: Vec<usize>,
+    /// One of `lost` was saved with a name: the blend fails ([`lost_blend_edges`]).
+    pub(crate) lost_name: bool,
     /// The picks (index in `edges`) that lie on no edge and took the nearest one by distance alone.
     pub(crate) by_proximity: Vec<usize>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
 /// A name whose direct upstream maker is suppressed is skipped with a note rather than failing;
-/// a name that otherwise no longer finds its edge fails the blend, asking for the edge to be picked
-/// again; so does a name a build stored for the wrong body (see `trusted_edge_name`).
+/// a name that otherwise no longer finds its edge is listed in `lost` and sets `lost_name`, and the
+/// caller fails the blend with every edge that is gone ([`lost_blend_edges`]); so does a name a
+/// build stored for the wrong body (see `trusted_edge_name`).
 /// `placed`: an earlier feature can have moved the body whole ([`bodies_placed_before`]).
-/// `collect_lost`: such a name is listed in `lost` instead, and the lookup goes on, so the editor
-/// can show every pick that is gone at once (#26245).
+/// `collect_lost`: finding no edge at all is no error, so the editor can show every pick that is
+/// gone at once (#26245).
 pub(crate) fn blend_edges_on(
     doc: &Document,
     mb: &ModelBody,
@@ -22818,13 +22839,23 @@ pub(crate) fn blend_edges_on(
         let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost, by_proximity });
+        return Ok(ResolvedBlendEdges {
+            points,
+            warning,
+            suppressed_makers: Vec::new(),
+            suppressed_count: 0,
+            unnamed_lost,
+            lost,
+            lost_name: false,
+            by_proximity,
+        });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    let mut lost_name = false;
     let mut by_proximity = Vec::new();
     // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
     // looked up once for all the lost names.
@@ -22872,11 +22903,9 @@ pub(crate) fn blend_edges_on(
         // Without its tangent chain the blend is on the picked piece of a projected rim alone. The
         // rim's pieces laid out anew are others, and none says which part was picked (#26530).
         if picked_alone && named.is_some_and(|n| crate::name_lookup::named_by_earlier_side(mb, n)) {
-            if collect_lost {
-                lost.push(i);
-                continue;
-            }
-            return Err(lost_blend_edge(doc, stored.as_str()));
+            lost.push(i);
+            lost_name = true;
+            continue;
         }
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
         // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
@@ -22927,11 +22956,9 @@ pub(crate) fn blend_edges_on(
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
                     continue;
                 }
-                if collect_lost {
-                    lost.push(i);
-                    continue;
-                }
-                return Err(lost_blend_edge(doc, stored.as_str()));
+                lost.push(i);
+                lost_name = true;
+                continue;
             };
             out.extend(pieces.iter().map(|hit| (i, off_the_ends(mb, hit.edge, hit.point))));
             notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
@@ -22961,13 +22988,12 @@ pub(crate) fn blend_edges_on(
     if only_by_place > 0 {
         notes.push(only_by_place_note(&f.kind, edges.len()));
     }
-    if out.is_empty() && suppressed_count == 0 && !collect_lost {
+    if out.is_empty() && suppressed_count == 0 && !lost_name && !collect_lost {
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
-    let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, lost_name, by_proximity })
 }
 
 /// Whether blend `kind` would take other edges by its picks' names than it takes now, of each pick
@@ -23078,7 +23104,7 @@ fn resolve_saved_picks(
                 None => groups.push((ti, vec![i])),
             },
             BlendPickTarget::Suppressed(_) => {}
-            BlendPickTarget::Lost => lost.push(i),
+            BlendPickTarget::Lost | BlendPickTarget::LostName => lost.push(i),
         }
     }
     let single_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
@@ -46267,6 +46293,8 @@ fn eval_feature_kind(
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();
             let mut suppressed_count: usize = 0;
+            // The picks that find no edge on any body, and whether one was saved with a name.
+            let (mut lost, mut lost_name) = (Vec::new(), false);
             for (i, target) in targets.into_iter().enumerate() {
                 match target {
                     BlendPickTarget::Body(ti) => match groups.iter_mut().find(|(b, _)| *b == ti) {
@@ -46281,7 +46309,11 @@ fn eval_feature_kind(
                             }
                         }
                     }
-                    BlendPickTarget::Lost => {}
+                    BlendPickTarget::Lost => lost.push(i),
+                    BlendPickTarget::LostName => {
+                        lost.push(i);
+                        lost_name = true;
+                    }
                 }
             }
             let (mut found, mut notes, mut fitted, mut tapered_all) = (Vec::new(), on_several, Vec::new(), Vec::new());
@@ -46308,6 +46340,12 @@ fn eval_feature_kind(
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
                 let placed = bodies_placed_before(doc, f, mb);
                 let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), false)?;
+                lost.extend(res.lost);
+                lost_name |= res.lost_name;
+                // The blend fails: what is left is only to find the other edges that are gone.
+                if lost_name {
+                    continue;
+                }
                 suppressed_count += res.suppressed_count;
                 unnamed_lost += res.unnamed_lost;
                 for m in res.suppressed_makers {
@@ -46336,6 +46374,9 @@ fn eval_feature_kind(
                 resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 found_picks.extend(res.points.iter().map(|&(i, q)| (*ti, i, q)));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
+            }
+            if lost_name {
+                return Err(lost_blend_edges(doc, f, &lost, edges.len()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
             // boundary edges. Use the current exact topology after persistent face replay.

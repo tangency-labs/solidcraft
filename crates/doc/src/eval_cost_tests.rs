@@ -22739,6 +22739,7 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     let work = counted(|| model.evaluate(&doc));
     let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
     assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
+    assert!(error.contains(&format!("{edges} of {edges} edges: {edges} x edge from a deleted feature")), "and lists them all: {error}");
     assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }
 

@@ -807,6 +807,24 @@ fn lost_edge(locale: Locale, edge: &solidcraft_engine::doc::lost_edge::LostEdge)
     })
 }
 
+/// What a Fillet, Chamfer or Dogbone that lost some of its edges says.
+fn lost_edges(locale: Locale, feature: &str, edges: &solidcraft_engine::doc::lost_edge::LostEdges) -> Option<String> {
+    let described = |(edge, count): &(_, usize)| {
+        let edge = lost_edge(locale, edge)?;
+        Some(if *count > 1 { format!("{edge} (×{count})") } else { edge })
+    };
+    let listed = edges.listed.iter().map(described).collect::<Option<Vec<_>>>()?.join("; ");
+    let feature = locale.given_name(feature);
+    let (count, total) = (edges.lost.to_string(), edges.total.to_string());
+    Some(match edges.more() {
+        0 => tr!(locale, "diagnostic.lost_edges", feature = &feature, count = &count, total = &total, edges = &listed),
+        more => {
+            let more = more.to_string();
+            tr!(locale, "diagnostic.lost_edges_more", feature = &feature, count = &count, total = &total, edges = &listed, more = &more)
+        }
+    })
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
@@ -851,6 +869,11 @@ impl LocaleNames for Locale {
             };
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
+            // A blend that lost some of its edges says how many, and describes them all.
+            let several = solidcraft_engine::doc::reselect_lost(text).and_then(solidcraft_engine::doc::lost_edge::LostEdges::read);
+            if let Some(message) = several.and_then(|edges| lost_edges(self, feature, &edges)) {
+                return message;
+            }
             // Where the message describes what is gone, that is shown in place of the saved name.
             let described = solidcraft_engine::doc::reselect_lost(text)
                 .and_then(solidcraft_engine::doc::lost_edge::LostEdge::read)
@@ -2133,6 +2156,43 @@ mod tests {
         let name = "לוח עליון קטן";
         let translated = hebrew.diagnostic(&message(LostEdge::MadeBy(vec![name.to_string()])));
         assert!(translated.contains(&hebrew.given_name(name)), "{translated}");
+    }
+
+    #[test]
+    fn a_blend_that_lost_edges_says_how_many_and_describes_each_kind_once() {
+        use solidcraft_engine::doc::DocError;
+        use solidcraft_engine::doc::lost_edge::{LostEdge, LostEdges, LostFace};
+        install();
+        // The names hold the words and signs of the message itself.
+        let name = "2 x Rib; 3 of 4 edges: \"A\"";
+        let side = |feature: &str| LostFace { role: "side", feature: feature.to_string() };
+        let between = LostEdge::Between(side(name), side(name));
+        let made = |n: usize| LostEdge::MadeBy(vec![format!("Boss, {n}"), "Plate".to_string()]);
+        let message = |edges: &LostEdges| DocError::reselect_described("F4:side:l1|F4:side:l2", edges.to_string()).in_feature("Soft rim").to_string();
+        let few = LostEdges::new([between.clone(), LostEdge::Picked, between.clone()], 5);
+        let many = LostEdges::new((0..7).map(made), 9);
+        for (edges, more) in [(&few, 0), (&many, 3)] {
+            assert_eq!(edges.more(), more);
+            let text = message(edges);
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&text), Some(("Soft rim", "F4:side:l1|F4:side:l2")), "{text}");
+            assert_eq!(solidcraft_engine::doc::reselect_lost(&text).and_then(LostEdges::read).as_ref(), Some(edges), "{text}");
+            for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let shown = Locale::for_language(language).diagnostic(&text);
+                assert!(shown.contains("Soft rim") && !shown.contains("F4:side") && !shown.contains(" x edge"), "{language}: {shown}");
+                assert!(shown.contains(&edges.lost.to_string()) && shown.contains(&edges.total.to_string()), "{language}: {shown}");
+            }
+        }
+        let en = Locale::for_language("en").diagnostic(&message(&few));
+        assert!(
+            en.starts_with("Soft rim is missing 3 of its 5 edges: edge where side face of 2 x Rib;") && en.contains("(×2); a picked edge."),
+            "{en}"
+        );
+        let en = Locale::for_language("en").diagnostic(&message(&many));
+        assert!(en.starts_with("Soft rim is missing 7 of its 9 edges: edge made by Boss, 0, Plate;") && en.contains("; and 3 more."), "{en}");
+        // One edge's description, or a list cut short, is no list.
+        for other in ["a picked edge", "2 of 3 edges: ", "2 of 3 edges: a picked edge", "3 of 4 edges: a picked edge; 5 more"] {
+            assert_eq!(LostEdges::read(other), None, "{other}");
+        }
     }
 
     #[test]
