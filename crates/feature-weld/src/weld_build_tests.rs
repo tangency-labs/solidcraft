@@ -648,6 +648,49 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
+/// W240: the bead inside a leaning tube closes, whichever of the two edges of its bore is picked. At 20 degrees an 80 x 4 tube's long
+/// one was taken for the outside, and the short one, an eighth of the ring, had no bead: 1244 mm3 of 1373.
+/// A tube cut off 30 to 40 mm above the plate is as whole: a section square to its axis is whole only in the few mm between its two ends.
+#[test]
+fn the_bead_inside_a_leaning_tube_closes_from_either_edge_w240() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let long = [(0.0_f64, 30.0), (19.0, 40.0), (20.0, 40.0), (24.0, 30.0), (24.0, 40.0), (24.0, 50.0), (45.0, 30.0)].map(|(a, r)| (a, r, 200.0));
+    for (degrees, outer, high) in long.into_iter().chain([(20.0, 40.0, 30.0), (22.0, 40.0, 32.0), (22.0, 40.0, 10.0), (25.0, 50.0, 40.0)]) {
+        let a = degrees.to_radians();
+        let (way, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+        let round = |r: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, 260.0).unwrap();
+        let tube = cut(&cut(&round(outer), &round(outer - 4.0)), &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]));
+        let tube = if high < 200.0 { cut(&tube, &block([-300.0, -300.0, 8.0 + high], [300.0, 300.0, 500.0])) } else { tube };
+        let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+        let what = format!("{degrees} degrees, radius {outer}, {high} high");
+        // the bore's edges on the plate, each by its middle: nearer the axis, which meets the plate at the origin
+        let bore = (0..tube.edge_count()).filter_map(|e| {
+            let curve = tube.edge_curve(e)?;
+            let [a, b] = curve.interval();
+            let [p, q, r] = [a, 0.5 * (a + b), b].map(|t| curve.point(t).map(|p| [p.x, p.y, p.z]));
+            let q = q?;
+            let on_foot = [p?, q, r?].iter().all(|p| (p[2] - 8.0).abs() < 1e-6);
+            let off = (q[0] * degrees.to_radians().det_cos()).det_hypot(q[1]);
+            (on_foot && off < outer - 2.0).then_some((e, q))
+        });
+        let rings: Vec<f64> = bore
+            .map(|(edge, at)| {
+                let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| {
+                    (s.face, s.all_around) = ("flat".into(), true);
+                });
+                volume_of(&build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap_or_else(|e| panic!("{what}: {e}")).bodies)
+            })
+            .collect();
+        // (at least what it is standing square: 6.25 mm2 round the bore at the middle of the section)
+        let square = 6.25 * std::f64::consts::TAU * (outer - 4.0 - 2.5 * std::f64::consts::SQRT_2 / 3.0);
+        assert!(!rings.is_empty(), "{what}: no edge of the bore found");
+        for v in &rings {
+            assert!((v - rings[0]).abs() < 1e-3, "{what}: the same ring from each edge of the bore, {rings:?}");
+            assert!(*v > square - 1e-3 && *v < 1.1 * square, "{what}: {v} for {square} standing square");
+        }
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.

@@ -346,6 +346,20 @@ fn in_own_hollow(body: &Body, line: &Line) -> bool {
     })
 }
 
+/// Whether the wall of `line` is a round one that the bead lies inside of, all the way round its axis. A tube that leans is
+/// asked so: [`in_own_hollow`] goes up square to the root, off the wall before it is as high as the far wall's end there (W240).
+fn in_round_bore(parts: &[&Body], line: &Line) -> bool {
+    let p = line.out.0;
+    let [Some(body), Some(below)] = [line.rest, line.below].map(|i| parts.get(i).copied()) else { return false };
+    let Some((wall, n)) = BraceWall::at_face(body, line.wall).zip(normal(body, line.wall, p)) else { return false };
+    // (on a flat face the section along the foot is whole however short the tube is, one square to the axis of a tube that leans is not)
+    let foot = match solidcraft_kernel::face_surface(below, line.support_face) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) if normal.vec().dot(wall.axis).abs() > 1e-6 => normal.vec(),
+        _ => wall.axis,
+    };
+    lean(wall.radial(p.into()), n.into()) < 0.0 && whole_across(body, wall, p, foot)
+}
+
 /// Which of `lines` go round a bore (All around leaves them out): a root whose bead lies towards
 /// the middle of its footprint (the box of every root between the same two parts), as round the
 /// inside of a tube's end, rather than away from it. Asked root by root, so it holds where the
@@ -380,13 +394,23 @@ pub(crate) fn closes_round(body: &Body, face: usize, p: [f64; 3]) -> bool {
 /// Whether the round face `wall` of `body` closes on itself as a tube's bore does: seen from its
 /// axis, somewhere along it from the root at `p`, the wall stands all the way round.
 fn goes_round(body: &Body, wall: BraceWall, p: [f64; 3]) -> bool {
+    whole_across(body, wall, p, wall.axis)
+}
+
+/// Whether the round face `wall` of `body` stands all the way round in a section square to `across`,
+/// the one through `p` moved along the wall's axis.
+fn whole_across(body: &Body, wall: BraceWall, p: [f64; 3], across: Vec3) -> bool {
     const WAYS: u32 = 12;
     let p = Vec3::from(p);
     let out = wall.radial(p);
     let Some([x, y]) = cad_geom::space_points::spoke(out, wall.axis) else { return false };
-    let at = |along: f64| arr(p - out + wall.axis * along);
+    // how far along the axis the section moves for one unit off it
+    let slope = |way: Vec3| -way.dot(across) / wall.axis.dot(across);
+    let at = |along: f64| arr(p - out + wall.axis * (along - slope(out)));
     let met = |from: [f64; 3], way: Vec3| {
-        body.face_hits_by_ray(from, arr(way)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - wall.radius).abs() <= TOUCH))
+        let way = way + wall.axis * slope(way);
+        let long = way.len();
+        body.face_hits_by_ray(from, arr(way / long)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - wall.radius * long).abs() <= TOUCH))
     };
     // (from just off a square foot to well past a slanted one, whose far wall starts higher up)
     std::iter::once(1.0).chain((1..=16).map(|k| 0.5 * wall.radius * f64::from(k))).flat_map(|h| [h, -h]).any(|along| {
@@ -410,7 +434,7 @@ fn exterior_bores(parts: &[&Body], lines: &[Line]) -> Vec<bool> {
     let mut hidden: Vec<bool> = bores(lines)
         .into_iter()
         .zip(lines)
-        .map(|(towards, line)| towards && parts.get(line.rest).is_some_and(|body| in_own_hollow(body, line)))
+        .map(|(towards, line)| towards && parts.get(line.rest).is_some_and(|body| in_own_hollow(body, line) || in_round_bore(parts, line)))
         .collect();
     let walls: Vec<_> = lines
         .iter()
