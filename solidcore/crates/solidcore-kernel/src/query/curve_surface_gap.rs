@@ -10382,6 +10382,7 @@ mod tests {
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
     use crate::surface::surface::trim_row_gap::affine_row_trim_gap_bound;
+    use cad_geom::interval::next_down;
 
     use crate::surface::surface::composed_trim_gap::{
         bezier_segment, binomial, composed_inputs, composed_piece_bound, coordinate, fit_in_span,
