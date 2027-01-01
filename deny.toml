@@ -40,6 +40,11 @@ ignore = [
 multiple-versions = "warn"
 wildcards = "warn"
 allow-wildcard-paths = true
+# Packages with GPL, LGPL or AGPL files inside that `cargo xtask licences --check` can't see.
+deny = [
+  { crate = "wayland-protocols-misc", reason = "it generates code from a KDE protocol file under LGPL-2.1-or-later; smithay-clipboard 0.7.3 brings it in, so keep 0.7.2 (vendor/README.md)" },
+  { crate = "wayland-protocols-plasma", reason = "it generates code from KDE protocol files under LGPL-2.1-or-later; our winit does without it (vendor/README.md)" },
+]
 
 # Build scripts run arbitrary code on every developer machine and CI runner. Only the crates below
 # may have one; a new crate with a build script fails this check until someone has read its
