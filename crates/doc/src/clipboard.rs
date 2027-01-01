@@ -1280,14 +1280,14 @@ impl crate::Feature {
                     }
                 }
             }
-            K::CapturePosition { moves, .. } => {
+            K::CapturePosition { moves, placed, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
                     // A move's inputs are named in the order of the moves: the names of a move
                     // left out (a placement outside the copy) go with it.
                     let mut dropped = Vec::new();
                     let mut start = 0;
                     for m in moves.iter() {
-                        let count = K::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len();
+                        let count = K::CapturePosition { moves: vec![m.clone()], joints: Vec::new(), placed: Vec::new() }.inputs().len();
                         if !clone.occurrences.contains_key(&m.occurrence) {
                             dropped.push(start..start + count);
                         }
@@ -1309,6 +1309,11 @@ impl crate::Feature {
                             }
                         }
                     }
+                    placed.retain_mut(|p| {
+                        let mapped = clone.occurrences.get(&p.occurrence);
+                        p.occurrence = mapped.copied().unwrap_or_default();
+                        mapped.is_some()
+                    });
                 }
             }
             _ => {}

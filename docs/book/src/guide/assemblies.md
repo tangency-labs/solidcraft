@@ -71,6 +71,13 @@ one; a part that joints hold has no triad, because its joints place it. **Ground
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
 
+What you modelled before a **Capture Position** stays as you modelled it. Cut a slot across two
+parts, join them with a hinge, turn one of them and capture: both parts keep their slot. In
+Assemble mode, dragging or driving a joint is captured for you. Outside it, the first time a joint
+moves a part, the steps before are built with the part in its new place until you capture. If the
+joint is deleted or suppressed later, or loses the face it is on, the part stays where the joint
+left it.
+
 The first occurrence placed directly in the design starts grounded with **New Component**,
 **Create Components from Bodies**, **Insert Design** or an import. Later occurrences, parts
 inside other components, standard parts and copies made with **Paste** or **Paste New** start free.

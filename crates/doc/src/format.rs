@@ -1737,9 +1737,12 @@ fn finish_decode(
         {
             return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid profile frame", feature.name)));
         }
-        if let crate::FeatureKind::CapturePosition { moves, joints } = &feature.kind {
-            if moves.len() > crate::MAX_PLACEMENTS || joints.len() > crate::MAX_PLACEMENTS {
+        if let crate::FeatureKind::CapturePosition { moves, joints, placed } = &feature.kind {
+            if [moves.len(), joints.len(), placed.len()].into_iter().any(|n| n > crate::MAX_PLACEMENTS) {
                 return Err(DocError::Invalid(format!("damaged design: feature `{}` has too many captured entries", feature.name)));
+            }
+            if placed.iter().any(|p| !crate::is_placement(&p.by)) {
+                return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid captured placement", feature.name)));
             }
             for m in moves {
                 if let Some(rot) = &m.rotation

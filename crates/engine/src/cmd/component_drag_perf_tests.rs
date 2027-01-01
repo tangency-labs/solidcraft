@@ -707,7 +707,7 @@ fn an_earlier_marker_can_require_the_ordinary_solve() {
     }
     s.remember_placement(crate::DragProof::Captured);
     assert!(s.captured_drag_inputs().is_none());
-    if let FeatureKind::CapturePosition { moves, joints } = &mut s.doc_mut().features[2].kind {
+    if let FeatureKind::CapturePosition { moves, joints, .. } = &mut s.doc_mut().features[2].kind {
         moves[0].occurrence = 8;
         joints.push(solidcraft_doc::CapturedJoint { joint: 5, values: vec![], exprs: vec![] });
     }

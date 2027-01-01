@@ -505,6 +505,7 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
     let changes: Vec<_> =
         involved.into_iter().filter(|id| !view_entry(s, *id)).filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
     for (id, matrix) in &changes {
+        let placed = s.doc.placed_by_joints(*id).copied();
         let occurrence = s
             .doc_mut()
             .occurrences
@@ -513,7 +514,7 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
             .ok_or_else(|| bad("sketch attachment", "pending author/source path disappeared"))?;
         let prev = occurrence.transform;
         occurrence.transform = *matrix;
-        occurrence.adjust_base_for_direct_move(&prev, matrix);
+        occurrence.adjust_base_under(placed.as_ref(), &prev, matrix);
     }
     for (id, _) in changes {
         s.clear_pending_move(id);

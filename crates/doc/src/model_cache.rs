@@ -2982,7 +2982,7 @@ impl Model {
             }
         }
         let has_capture_position = stepper.is_some();
-        let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
+        let (resolved_occurrences, joint_places) = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
         let unkept = results.iter().filter(|r| r.unkept).count();
         // A pose-only feature's fingerprint leaves its pose out, so its saved result may be from
         // another pose than `doc`'s: evaluated again, with what reads none of it kept (#12139).
@@ -3012,6 +3012,7 @@ impl Model {
             heal_off: !heal,
             resolved_occurrences,
             resolved_joints,
+            joint_places,
             poses,
             rim_anchors_missing,
             ..Model::default()

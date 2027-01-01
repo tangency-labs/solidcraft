@@ -80,8 +80,8 @@ impl Session {
         }
         let mut moving = HashSet::new();
         for f in &self.doc.features {
-            if let FeatureKind::CapturePosition { moves, joints } = &f.kind {
-                if f.suppressed || !joints.is_empty() || moves.is_empty() {
+            if let FeatureKind::CapturePosition { moves, joints, placed } = &f.kind {
+                if f.suppressed || !joints.is_empty() || !placed.is_empty() || moves.is_empty() {
                     return None;
                 }
                 moving.extend(moves.iter().map(|m| m.occurrence));
@@ -469,13 +469,14 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         let mut moved = Vec::with_capacity(moves.len());
         for (id, next) in moves {
             s.clear_pending_move(id);
+            let placed = s.doc.placed_by_joints(id).copied();
             if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
                 let prev = o.transform;
                 o.transform = next;
                 if assembling {
                     moved.push((id, prev));
                 } else {
-                    o.adjust_base_for_direct_move(&prev, &next);
+                    o.adjust_base_under(placed.as_ref(), &prev, &next);
                     s.doc_mut().note_placed(id);
                 }
             }

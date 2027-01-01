@@ -32,8 +32,8 @@ pub(super) struct StepSolves {
 struct Step {
     at: At,
     change: Change,
-    /// Every joint was resolved.
-    resolved: bool,
+    /// The joints the solve could not apply.
+    failed: Vec<u64>,
     /// The solve read parameter values, which a marker's moves are among.
     read_parameters: bool,
 }
@@ -230,8 +230,8 @@ impl Follower {
     }
 
     /// Change `doc` as the last evaluation's solve on `state` did, when this one is the same.
-    /// Returns whether it resolved every joint; `None` when the joints must be solved.
-    pub(super) fn follow(&mut self, doc: &mut Document, state: &ModelState) -> Option<bool> {
+    /// Returns the joints it could not apply; `None` when the joints must be solved.
+    pub(super) fn follow(&mut self, doc: &mut Document, state: &ModelState) -> Option<Vec<u64>> {
         if !self.following {
             return None;
         }
@@ -249,9 +249,9 @@ impl Follower {
             return None;
         };
         step.change.apply(doc);
-        let resolved = step.resolved;
+        let failed = step.failed.clone();
         self.done += 1;
-        Some(resolved)
+        Some(failed)
     }
 
     /// Where `doc` stands before a step, for [`Self::solved`] or [`Self::captured`]; `None` when
@@ -264,8 +264,8 @@ impl Follower {
     /// otherwise next time.
     pub(super) fn solved(&mut self, state: &ModelState, before: &Places, doc: &Document, solved: Option<Solved>) {
         match self.at(state).zip(solved) {
-            Some((at, Solved { resolved, read_parameters })) => {
-                self.push(Step { at, change: before.change_to(doc), resolved, read_parameters });
+            Some((at, Solved { failed, read_parameters })) => {
+                self.push(Step { at, change: before.change_to(doc), failed, read_parameters });
             }
             None => self.ended = true,
         }
@@ -283,7 +283,7 @@ impl Follower {
             }
             self.part();
         }
-        self.push(Step { at: At::Marker(id), change, resolved: true, read_parameters: false });
+        self.push(Step { at: At::Marker(id), change, failed: Vec::new(), read_parameters: false });
     }
 
     fn push(&mut self, step: Step) {
@@ -300,6 +300,7 @@ impl Follower {
 
 /// What a solve that can be kept came to, beside the placements and values it changed.
 pub(super) struct Solved {
-    pub resolved: bool,
+    /// The joints it could not apply.
+    pub failed: Vec<u64>,
     pub read_parameters: bool,
 }

@@ -247,17 +247,19 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     for ancestor in from_path.iter().chain(&to_path) {
         let Some(pending) = uncaptured.get(ancestor).copied() else { continue };
         scratch.clear_pending_move(*ancestor);
+        let placed = scratch.doc.placed_by_joints(*ancestor).copied();
         if let Some(x) = scratch.doc_mut().occurrences.iter_mut().find(|x| x.id == *ancestor) {
             let prev = x.transform;
             x.transform = pending;
-            x.adjust_base_for_direct_move(&prev, &pending);
+            x.adjust_base_under(placed.as_ref(), &prev, &pending);
         }
     }
     scratch.clear_pending_move(id);
+    let placed = scratch.doc.placed_by_joints(id).copied();
     if let Some(x) = scratch.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
         let prev = x.transform;
         if let Some(pending) = uncaptured.get(&id) {
-            x.adjust_base_for_direct_move(&prev, pending);
+            x.adjust_base_under(placed.as_ref(), &prev, pending);
         }
         if let Some(base) = x.base_transform {
             let reframed = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(&from_frame, &base));

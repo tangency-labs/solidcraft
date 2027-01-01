@@ -742,6 +742,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
+    s.model.forget_joint_places();
     // The Browser's display order is not an undo step. An unrelated undo or
     // redo must not roll it back to the choice in an older snapshot either.
     let mut orders = std::mem::take(&mut s.visibility.placement_orders);
@@ -932,10 +933,9 @@ fn cleanup_capture_position_bases(doc: &mut solidcraft_doc::Document, removed_jo
     let mut used_occs = std::collections::BTreeSet::new();
     let mut used_joints = std::collections::BTreeSet::new();
     for f in &doc.features {
-        if let FeatureKind::CapturePosition { moves, joints } = &f.kind {
-            for m in moves {
-                used_occs.insert(m.occurrence);
-            }
+        if let FeatureKind::CapturePosition { moves, joints, placed } = &f.kind {
+            used_occs.extend(moves.iter().map(|m| m.occurrence));
+            used_occs.extend(placed.iter().map(|p| p.occurrence));
             for cj in joints {
                 used_joints.insert(cj.joint);
             }
@@ -1041,7 +1041,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().forget_bodies(&deleted_bodies.difference(&surviving).cloned().collect());
     }
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
-        s.pending_joint_bases.remove(&jid);
+        s.pending_joint_bases.joints.remove(&jid);
     }
     s.doc_mut().keep_placed(&placed_doc, &gone_ids);
     if !folders.is_empty() {
@@ -3935,7 +3935,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut capture_removed_joints = std::collections::BTreeSet::new();
     let mut capture_edited = false;
-    if let (FeatureKind::CapturePosition { joints: old_joints, .. }, FeatureKind::CapturePosition { moves, joints }) = (&f.kind, &nf.kind) {
+    let mut captured_from = None;
+    if let (FeatureKind::CapturePosition { joints: old_joints, .. }, FeatureKind::CapturePosition { moves, joints, .. }) = (&f.kind, &nf.kind) {
         capture_edited = true;
         if moves.len() > solidcraft_doc::MAX_PLACEMENTS {
             return Err(bad(cmd, format!("too many moves (at most {})", solidcraft_doc::MAX_PLACEMENTS)));
@@ -3991,8 +3992,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let active = !nf.suppressed && s.doc.feature_index(id).is_some_and(|idx| s.doc.marker.is_none_or(|m| idx < m));
+        if active && !joints.is_empty() {
+            captured_from = Some((joints.iter().map(|cj| cj.joint).collect(), s.timeline_places()));
+        }
         let occ_ids: std::collections::BTreeSet<u64> = moves.iter().map(|m| m.occurrence).collect();
-        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases);
+        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases.joints);
         let doc = s.doc_mut();
         for o in &mut doc.occurrences {
             if occ_ids.contains(&o.id) {
@@ -4012,7 +4016,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        s.pending_joint_bases = pending_bases;
+        s.pending_joint_bases.joints = pending_bases;
     }
     // An extrude's To or From point sent again as it was saved may lie on no face by now, the part
     // having changed size: it still means the face it was saved on. A point on another face picks
@@ -4065,7 +4069,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if capture_edited {
         for jid in cleanup_capture_position_bases(s.doc_mut(), &capture_removed_joints) {
-            s.pending_joint_bases.remove(&jid);
+            s.pending_joint_bases.joints.remove(&jid);
         }
         s.doc_mut().name_feature_inputs(id);
     }
@@ -4095,6 +4099,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     s.finish_deferred_edits(None)?;
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if let Some((joints, was)) = captured_from {
+        s.keep_parts_of_given_joints(id, &joints, &was);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
@@ -8287,7 +8294,10 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             }
         }
     }
-    if matches!(new.kind, FeatureKind::CapturePosition { .. }) {
+    if let (FeatureKind::CapturePosition { placed, .. }, FeatureKind::CapturePosition { placed: kept, .. }) = (&old.kind, &mut new.kind) {
+        // The parts the joints moved here before the edit are still kept where they have them.
+        let moved: std::collections::HashSet<u64> = kept.iter().map(|p| p.occurrence).collect();
+        kept.extend(placed.iter().filter(|p| !moved.contains(&p.occurrence)).cloned());
         trial.last_capture_state = trial.doc.replay_occurrence_transforms().ok();
     }
     if let (FeatureKind::Emboss { face: Some(before), .. }, FeatureKind::Emboss { face: Some(after), .. }) = (&old.kind, &mut new.kind)
@@ -8606,7 +8616,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         let keep: std::collections::BTreeSet<u64> = new_joints.iter().map(|cj| cj.joint).collect();
         let removed_joints: std::collections::BTreeSet<u64> = old_joints.iter().map(|cj| cj.joint).filter(|j| !keep.contains(j)).collect();
         for jid in cleanup_capture_position_bases(trial.doc_mut(), &removed_joints) {
-            trial.pending_joint_bases.remove(&jid);
+            trial.pending_joint_bases.joints.remove(&jid);
         }
     }
     // A face given as the profile made its sketch after the slot: the feature reads it, so it

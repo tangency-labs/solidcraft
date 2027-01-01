@@ -176,6 +176,7 @@ pub(crate) use compare::{caller_cancelled, within_time};
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
+pub(crate) use component::{capture_with_jointed, keep_starts};
 pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;

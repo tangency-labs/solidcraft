@@ -174,7 +174,9 @@ fn displaced(trial: &Session, component: u64) -> bool {
         let moved = o.transform.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
         let jointed = doc.assembly.joints.iter().any(|j| [&j.a, &j.b].iter().any(|end| end.occurrence == o.id || end.inside.contains(&o.id)));
         let captured = doc.features.iter().any(|f| match &f.kind {
-            FeatureKind::CapturePosition { moves, .. } => moves.iter().any(|m| m.occurrence == o.id),
+            FeatureKind::CapturePosition { moves, placed, .. } => {
+                moves.iter().any(|m| m.occurrence == o.id) || placed.iter().any(|p| p.occurrence == o.id)
+            }
             _ => false,
         });
         moved || jointed || captured || trial.pending_moves.contains_key(&o.id)

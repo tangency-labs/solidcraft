@@ -12482,7 +12482,7 @@ fn eager_capture_occurrences(doc: &Document, model: &Model) -> BTreeMap<u64, Mat
         if i >= marker || f.suppressed || r.skipped || r.error.is_some() {
             continue;
         }
-        let is_capture = if let FeatureKind::CapturePosition { moves, joints } = &f.kind {
+        let is_capture = if let FeatureKind::CapturePosition { moves, joints, .. } = &f.kind {
             let _ = d.apply_capture_position_step(&vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&d, &vals, cj).unwrap_or_else(|_| cj.clone());
@@ -12613,6 +12613,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
                 path: None,
             }],
             joints: vec![CapturedJoint { joint: 1, values: vec![15.0], exprs: Vec::new() }],
+            placed: Vec::new(),
         },
         Some("CaptureAB"),
     )
@@ -12960,7 +12961,7 @@ fn joint_test_frame(occurrence: u64) -> crate::joints::JointOrigin {
 
 fn joint_test_capture(doc: &mut Document, joints: &[u64]) {
     let joints = joints.iter().map(|&joint| CapturedJoint { joint, values: vec![15.0], exprs: Vec::new() }).collect();
-    doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints }, Some("Capture")).unwrap();
+    doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints, placed: Vec::new() }, Some("Capture")).unwrap();
 }
 
 /// How many blocks are added to the jointed parts of [`DraggedBesideLoop`], each solving the joints.
@@ -13017,7 +13018,7 @@ impl DraggedBesideLoop {
             rotation: None,
             path: None,
         };
-        doc.add_feature(FeatureKind::CapturePosition { moves: vec![moved], joints: Vec::new() }, Some("Drag")).unwrap();
+        doc.add_feature(FeatureKind::CapturePosition { moves: vec![moved], joints: Vec::new(), placed: Vec::new() }, Some("Drag")).unwrap();
         DraggedBesideLoop { doc, model: Model::new(), joined: occs[1], slid: occs[2], loose: occs[3] }
     }
 
@@ -13038,6 +13039,7 @@ impl DraggedBesideLoop {
         assert!(errors(&self.model).is_empty() && errors(&fresh).is_empty(), "{what}: {:?}", errors(&self.model));
         // Written out, -0.0 is not 0.0.
         assert_eq!(format!("{:?}", self.model.resolved_occurrences()), format!("{:?}", fresh.resolved_occurrences()), "{what}");
+        assert_eq!(format!("{:?}", self.model.joint_places()), format!("{:?}", fresh.joint_places()), "{what}");
         solves
     }
 
@@ -13060,6 +13062,42 @@ fn dragging_a_loose_part_solves_the_joints_before_its_marker_once() {
         assert!(s.at(s.joined).dist(joined) < 1e-9);
         assert_eq!(s.solves("the same design again"), 0);
     }
+}
+
+/// A Capture Position half way that keeps where the joints had the slider's part and a part no joint
+/// holds (#43507): a drag follows the solves past it too, and where the joints had the part there is
+/// known as after an evaluation from nothing. Another place on it solves again from there on.
+#[test]
+fn a_drag_follows_the_solves_past_a_kept_place() {
+    let mut s = DraggedBesideLoop::new();
+    let free = s.doc.add_component(Some("Free"), 0).unwrap();
+    let free = s.doc.occurrences.iter().find(|o| o.component == free).unwrap().id;
+    let up = |z: f64| {
+        let mut by = IDENTITY;
+        by[3][2] = z;
+        by
+    };
+    s.doc.marker = Some(s.doc.features.len() - 1 - LOOPED_BLOCKS / 2);
+    let placed = [s.slid, free].map(|occurrence| crate::CapturedPlacement { occurrence, by: up(3.0) }).to_vec();
+    let step = s.doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new(), placed }, Some("Kept")).unwrap();
+    s.doc.marker = None;
+    assert!(s.solves("first") >= LOOPED_BLOCKS);
+    let slid = s.at(s.slid);
+    for x in 2..5 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves <= 2, "step to {x} mm: {solves} solves");
+        let at = &s.model.joint_places().at[&step];
+        let by = at.iter().find(|p| p.occurrence == s.slid).unwrap().by;
+        assert!(apply_point(&by, Vec3::ZERO).dist(slid) < 1e-9, "the slider has its part on the step at {by:?}");
+        assert!(s.at(s.slid).dist(slid) < 1e-9 && s.at(free).dist(Vec3::new(0.0, 0.0, 3.0)) < 1e-9, "{:?}", s.at(free));
+    }
+    let FeatureKind::CapturePosition { placed, .. } = &mut s.doc.feature_mut(step).unwrap().kind else { panic!("the step is there") };
+    placed[1].by = up(8.0);
+    let solves = s.solves("another place");
+    assert!((LOOPED_BLOCKS / 2..LOOPED_BLOCKS).contains(&solves), "{solves} solves");
+    assert!(s.at(free).dist(Vec3::new(0.0, 0.0, 8.0)) < 1e-9, "{:?}", s.at(free));
+    assert_eq!(s.solves("the same design again"), 0);
 }
 
 /// Every change of what the solves along the timeline read has them made again, and setting it
@@ -13494,7 +13532,11 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
     });
 
     doc.add_feature(
-        FeatureKind::CapturePosition { moves: Vec::new(), joints: vec![CapturedJoint { joint: 1, values: vec![angle], exprs: Vec::new() }] },
+        FeatureKind::CapturePosition {
+            moves: Vec::new(),
+            joints: vec![CapturedJoint { joint: 1, values: vec![angle], exprs: Vec::new() }],
+            placed: Vec::new(),
+        },
         Some("CaptureRev"),
     )
     .unwrap();
@@ -23810,6 +23852,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
                 path: None,
             }],
             joints: vec![CapturedJoint { joint: 101, values: vec![0.3], exprs: Vec::new() }],
+            placed: Vec::new(),
         },
         Some("Capture"),
     )

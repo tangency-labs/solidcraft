@@ -28,14 +28,14 @@ use crate::{PendingMoveRecord, Result, Session};
 const MAX_KEPT: usize = 32;
 
 /// What a drive reads and writes of the session besides the design: the moves not captured yet,
-/// the exploded view's share of them, and the joint values before the drive that Capture Position
-/// keeps.
+/// the exploded view's share of them, and what the joints had before the drive that Capture
+/// Position keeps.
 #[derive(Clone)]
 struct Moves {
     pending: BTreeMap<u64, Mat>,
     exploded: BTreeMap<u64, Mat>,
     records: Vec<PendingMoveRecord>,
-    joint_bases: BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    joint_bases: crate::joint_places::JointBases,
 }
 
 impl Moves {
@@ -70,16 +70,28 @@ struct Start {
     doc: Arc<Document>,
     state: Weak<ModelState>,
     moves: Moves,
+    /// In Assemble mode a drive is captured, as a step of the active component (#43507).
+    assembling: bool,
+    component: u64,
 }
 
 impl Start {
     fn of(s: &Session, p: &Value) -> Self {
-        Self { params: p.clone(), doc: s.doc.clone(), state: Arc::downgrade(&s.model.state()), moves: Moves::of(s) }
+        Self {
+            params: p.clone(),
+            doc: s.doc.clone(),
+            state: Arc::downgrade(&s.model.state()),
+            moves: Moves::of(s),
+            assembling: s.assembling(),
+            component: s.active_component,
+        }
     }
 
     /// Whether drive `p` on `s` starts here: the cheap checks first, the design last.
     fn is(&self, s: &Session, p: &Value) -> bool {
         self.params == *p
+            && self.assembling == s.assembling()
+            && self.component == s.active_component
             && std::ptr::eq(self.state.as_ptr(), Arc::as_ptr(&s.model.state()))
             && self.moves.are(s)
             && (Arc::ptr_eq(&self.doc, &s.doc) || *self.doc == *s.doc)

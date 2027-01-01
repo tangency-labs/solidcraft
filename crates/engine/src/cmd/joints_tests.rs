@@ -7574,7 +7574,7 @@ fn capture_position_joint_exprs_sync_redefine_revert_and_legacy_captured() {
     run(&mut legacy, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
     run(&mut legacy, "joint.drive", json!({"joint": "Rail", "value": 3}));
     legacy.doc_mut().assembly.joints[0].captured = Some(vec![3.0]);
-    legacy.pending_joint_bases.clear();
+    legacy.pending_joint_bases = Default::default();
     let (_, extra_occ) = (
         run(&mut legacy, "component.create", json!({"name": "Extra", "grounded": false}))["component"].as_u64().unwrap(),
         legacy.doc.occurrences.last().unwrap().id,
@@ -7678,7 +7678,7 @@ fn capture_position_timeline_edit_legacy_captured_syncs_joint_values() {
             .unwrap();
     run(&mut legacy, "joint.drive", json!({"joint": "Rail", "value": 3}));
     legacy.doc_mut().assembly.joints[0].captured = Some(vec![3.0]);
-    legacy.pending_joint_bases.clear();
+    legacy.pending_joint_bases = Default::default();
 
     run(&mut legacy, "component.create", json!({"name": "Extra", "grounded": false}));
     let extra_occ = legacy.doc.occurrences.last().unwrap().id;
@@ -7842,7 +7842,7 @@ fn namespace_pending_edits_roll_back_with_the_document_at_the_expression_limit()
     // Refresh re-evaluates the restored step. Keep its value equal to the recorded 5 mm position.
     let full = format!("ax.width{} + 0 mm", " ".repeat(4096 - "ax.width + 0 mm".len()));
     for joint in [true, false] {
-        s.pending_joint_bases.get_mut(&rail).unwrap().1[0] = Some(if joint { full.clone() } else { "ax.width".to_owned() });
+        s.pending_joint_bases.joints.get_mut(&rail).unwrap().1[0] = Some(if joint { full.clone() } else { "ax.width".to_owned() });
         let record = s.pending_move_records.iter_mut().find(|r| r.occurrence == block).unwrap();
         record.step.translate[0] = if joint { "ax.width".into() } else { full.clone().into() };
         let before = (s.doc.clone(), s.pending_joint_bases.clone(), s.pending_move_records.clone());
@@ -8609,12 +8609,12 @@ fn capture_position_inactive_edit_partial_joint_drop_preserves_kept_pending_base
         assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap1"), "{mode:?}");
         assert_eq!(s.doc.assembly.joints[0].base_values, None, "{mode:?}");
         assert_eq!(s.doc.assembly.joints[0].captured, None, "{mode:?}");
-        assert!(!s.pending_joint_bases.contains_key(&j1), "{mode:?}");
+        assert!(!s.pending_joint_bases.joints.contains_key(&j1), "{mode:?}");
 
         assert_eq!(s.doc.assembly.joints[1].values, vec![27.0], "{mode:?}");
         assert_eq!(s.doc.assembly.joints[1].exprs.value(0), None, "{mode:?}");
         assert_eq!(s.doc.assembly.joints[1].captured, None, "{mode:?}");
-        assert!(s.pending_joint_bases.contains_key(&j2), "{mode:?}");
+        assert!(s.pending_joint_bases.joints.contains_key(&j2), "{mode:?}");
         assert_eq!(s.uncaptured_joint_count(), 1, "{mode:?}");
         assert!(s.has_uncaptured_positions(), "{mode:?}");
 

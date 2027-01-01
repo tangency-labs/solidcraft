@@ -5572,6 +5572,9 @@ pub enum FeatureKind {
         moves: Vec<CapturedOccurrenceMove>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         joints: Vec<CapturedJoint>,
+        /// Where the joints had the parts they moved, for when they no longer hold them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placed: Vec<CapturedPlacement>,
     },
 }
 
@@ -5617,6 +5620,19 @@ pub struct CapturedJoint {
 }
 
 impl crate::walk::Walk for CapturedJoint {}
+
+/// Where joints had one occurrence at a [`FeatureKind::CapturePosition`] (#43507). The joints
+/// place it while they hold it; without them (one deleted, suppressed, its face gone) it stands
+/// here from this step on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapturedPlacement {
+    pub occurrence: u64,
+    /// From where the captured moves alone leave it, in its own frame: a place, not a move on top
+    /// of an earlier step's `by`, and one that follows a captured move whose parameter changes.
+    pub by: crate::Mat,
+}
+
+impl crate::walk::Walk for CapturedPlacement {}
 
 /// A fillet corner set back: the vertex at `vertex`, where every edge is rounded, has its corner
 /// patch start `distance` along each of its edges from the vertex, the rounds running whole up to

@@ -557,9 +557,10 @@ pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
         let doc = s.doc_mut();
         doc.apply_expressed_shifts(&shifts);
         for (i, prev) in before {
+            let placed = doc.occurrences.get(i).filter(|o| o.base_transform.is_some()).and_then(|o| doc.placed_by_joints(o.id)).copied();
             if let Some(o) = doc.occurrences.get_mut(i) {
                 let next = o.transform;
-                o.adjust_base_for_direct_move(&prev, &next);
+                o.adjust_base_under(placed.as_ref(), &prev, &next);
             }
         }
         moved_any |= shifts.iter().any(|x| x.shift != Vec3::ZERO);
@@ -2017,12 +2018,13 @@ fn place_occurrence(
     if capture {
         s.clear_pending_move(id);
         let kept = expressed.is_some();
+        let placed = s.doc.placed_by_joints(id).copied();
         let mut prev_move = None;
         if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
             let prev = x.transform;
             let prev_base = x.base_transform;
             x.transform = next;
-            x.adjust_base_for_direct_move(&prev, &next);
+            x.adjust_base_under(placed.as_ref(), &prev, &next);
             x.expressed_moves.extend(expressed);
             prev_move = Some((prev, prev_base));
         }
@@ -2038,7 +2040,7 @@ fn place_occurrence(
                     if let Some((prev, prev_base)) = prev_move {
                         let now = x.transform;
                         x.base_transform = prev_base;
-                        x.adjust_base_for_direct_move(&prev, &now);
+                        x.adjust_base_under(placed.as_ref(), &prev, &now);
                     }
                     if kept {
                         x.expressed_moves.pop();
@@ -2370,7 +2372,9 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             s.clear_pending_move(*id);
         }
         let active_component = s.active_component;
-        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases);
+        let was = (!resolved_joints.is_empty()).then(|| s.timeline_places());
+        let placed = crate::joint_places::placed_of(&s.doc, occ_ids.iter().copied());
+        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases.joints);
         let feature_id = {
             let doc = s.doc_mut();
             for o in &mut doc.occurrences {
@@ -2409,17 +2413,22 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            let feature_id = doc.add_feature(FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints }, feature_name)?;
+            let kind = FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints, placed: Vec::new() };
+            let feature_id = doc.add_feature(kind, feature_name)?;
             if active_component != 0
                 && let Some(f) = doc.feature_mut(feature_id)
             {
                 f.component = active_component;
             }
+            crate::joint_places::place_parts(doc, feature_id, &placed);
             feature_id
         };
-        s.pending_joint_bases = pending_bases;
+        s.pending_joint_bases.joints = pending_bases;
         s.revision += 1;
         let (reverted, warning) = put_back_by_joints(s, &occ_ids);
+        if let Some(was) = was {
+            s.keep_parts_of_given_joints(feature_id, &resolved_joints.iter().map(|cj| cj.joint).collect(), &was);
+        }
         return reply(CapturePositionResult {
             captured: occ_ids.len(),
             joints: resolved_joints.len(),
@@ -2520,28 +2529,21 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     let mut any_joint_changed = false;
     for j in s.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
         let dofs = j.kind.dofs().len();
-        let mut q = current_joints.get(&j.id).cloned().unwrap_or_else(|| j.values.clone());
-        q.resize(dofs, 0.0);
-        let mut e = crate::normalize_joint_exprs(&j.exprs.values, dofs);
-        for (i, slot) in e.iter_mut().enumerate() {
-            if s.doc.assembly.links.iter().any(|l| (l.b, l.ib) == (j.id, i)) {
-                *slot = None;
-            }
-        }
-        let exprs = crate::normalize_joint_exprs(&e, dofs);
+        let stands = crate::joint_places::captured_joint(&s.doc, &current_joints, j);
+        let exprs = &stands.exprs;
         let prev_exprs: Vec<Option<String>> = if let Some(cj) = resolved_joints.and_then(|m| m.get(&j.id)) {
             crate::normalize_joint_exprs(&cj.exprs, dofs)
-        } else if let Some((_, base_exprs)) = s.pending_joint_bases.get(&j.id) {
+        } else if let Some((_, base_exprs)) = s.pending_joint_bases.joints.get(&j.id) {
             crate::normalize_joint_exprs(base_exprs, dofs)
         } else if j.base_values.is_none() && j.captured.is_some() {
             exprs.clone()
         } else {
             Vec::new()
         };
-        if j.captured.as_ref() != Some(&q) || exprs != prev_exprs {
+        if j.captured.as_ref() != Some(&stands.values) || *exprs != prev_exprs {
             any_joint_changed = true;
         }
-        captured_joints.push(CapturedJoint { joint: j.id, values: q, exprs });
+        captured_joints.push(stands);
     }
 
     if uncaptured.is_empty() && !any_joint_changed {
@@ -2557,6 +2559,12 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let n = uncaptured.len();
+    // Where the joints moved a part to goes on the step, and where it stood stays its start: what
+    // was made before the joint could hold it is built with it there (#43507).
+    let mut jointed = s.parts_moved_by_joints();
+    s.start_jointed_parts(&mut jointed);
+    let mut placed = crate::joint_places::placed_of(&s.doc, uncaptured.keys().copied());
+    placed.extend(jointed.into_keys());
     s.clear_pending_moves_of(|id| uncaptured.contains_key(&id));
     for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
@@ -2565,7 +2573,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !captured_joints.is_empty() {
-        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases);
+        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases.joints);
         let doc = s.doc_mut();
         for cj in &captured_joints {
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
@@ -2580,20 +2588,24 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        s.pending_joint_bases = pending_bases;
+        s.pending_joint_bases.joints = pending_bases;
     }
     let joints = super::joints::capture_values(s);
     let active_component = s.active_component;
+    s.pending_joint_bases.parts.clear();
     let feature_id = {
         let doc = s.doc_mut();
-        let id = doc.add_feature(FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints }, feature_name)?;
+        let id =
+            doc.add_feature(FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints, placed: Vec::new() }, feature_name)?;
         if active_component != 0
             && let Some(f) = doc.feature_mut(id)
         {
             f.component = active_component;
         }
+        crate::joint_places::place_parts(doc, id, &placed);
         id
     };
+    s.keep_parts_that_follow(feature_id);
     s.revision += 1;
     let (reverted, warning) = put_back_by_joints(s, &uncaptured.keys().copied().collect());
     reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, reverted, warning, param_warnings: Vec::new() })
@@ -2677,6 +2689,7 @@ pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
 /// given with its move. The features before the step build with them where they are now.
 fn add_move_step(s: &mut Session, holder: u64, moves: Vec<(CapturedOccurrenceMove, Mat)>) -> Result<u64> {
     let doc = s.doc_mut();
+    let placed = crate::joint_places::placed_of(doc, moves.iter().map(|(step, _)| step.occurrence));
     for (step, next) in &moves {
         if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == step.occurrence) {
             o.base_transform.get_or_insert(o.transform);
@@ -2684,7 +2697,8 @@ fn add_move_step(s: &mut Session, holder: u64, moves: Vec<(CapturedOccurrenceMov
         }
     }
     let moves = moves.into_iter().map(|(step, _)| step).collect();
-    let step = doc.add_feature_in(FeatureKind::CapturePosition { moves, joints: Vec::new() }, None, holder)?;
+    let step = doc.add_feature_in(FeatureKind::CapturePosition { moves, joints: Vec::new(), placed: Vec::new() }, None, holder)?;
+    crate::joint_places::place_parts(doc, step, &placed);
     s.revision += 1;
     Ok(step)
 }
@@ -2698,6 +2712,18 @@ fn add_move_step(s: &mut Session, holder: u64, moves: Vec<(CapturedOccurrenceMov
 /// move instead of a new one, so a run of joints makes one marker. Returns the marker, or None
 /// when nothing moved and nothing starts.
 pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64], starts: &[u64]) -> Result<Option<u64>> {
+    capture_with_jointed(s, moved, &BTreeMap::new(), joints, starts)
+}
+
+/// [`capture_now`], with the parts that the joints moved (`jointed`, each with its local placement
+/// before): the marker has where the joints had them, for when they no longer hold them (#43507).
+pub(crate) fn capture_with_jointed(
+    s: &mut Session,
+    moved: &[(u64, Mat)],
+    jointed: &BTreeMap<u64, Mat>,
+    joints: &[u64],
+    starts: &[u64],
+) -> Result<Option<u64>> {
     // One step per part moved (None where its placement can't be recorded as a move).
     let steps: Vec<Option<CapturedOccurrenceMove>> = moved
         .iter()
@@ -2706,43 +2732,44 @@ pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64],
             crate::occurrences::captured_delta_move(*id, before, &now)
         })
         .collect();
+    let values = solidcraft_doc::joints::joint_values(&s.doc.assembly);
     let captured: Vec<CapturedJoint> = s
         .doc
         .assembly
         .joints
         .iter()
         .filter(|j| joints.contains(&j.id) && j.kind != solidcraft_doc::joints::JointKind::Rigid)
-        .map(|j| {
-            let dofs = j.kind.dofs().len();
-            let mut values = j.values.clone();
-            values.resize(dofs, 0.0);
-            CapturedJoint { joint: j.id, values, exprs: crate::normalize_joint_exprs(&j.exprs.values, dofs) }
-        })
+        .map(|j| crate::joint_places::captured_joint(&s.doc, &values, j))
         .collect();
-    if steps.iter().all(Option::is_none) && captured.is_empty() && starts.is_empty() {
+    if steps.iter().all(Option::is_none) && captured.is_empty() && starts.is_empty() && jointed.is_empty() {
         return Ok(None);
     }
+    let mut placed = crate::joint_places::placed_of(&s.doc, moved.iter().map(|(id, _)| *id));
+    placed.extend(jointed.keys());
+    s.start_jointed_parts(&mut jointed.clone());
+    let going = s.captures_going.clone();
     let active_component = s.active_component;
     let vals = s.doc.evaluation_values();
+    // What the joints had before they were driven, where no capture has it yet.
+    let mut pending_bases = std::mem::take(&mut s.pending_joint_bases.joints);
+    s.pending_joint_bases.parts.retain(|id, _| !jointed.contains_key(id));
     let doc = s.doc_mut();
-    for (id, before) in moved {
-        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
-            o.base_transform.get_or_insert(*before);
-        }
-    }
+    keep_starts(doc, &moved.iter().copied().collect());
     for cj in &captured {
+        let pending = pending_bases.remove(&cj.joint);
         if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
             if j.base_values.is_none() {
-                j.base_values = Some(cj.values.clone());
-                j.base_exprs = cj.exprs.clone();
+                let (values, exprs) = pending.unwrap_or_else(|| (cj.values.clone(), cj.exprs.clone()));
+                j.base_values = Some(values);
+                j.base_exprs = exprs;
             }
             j.captured = Some(cj.values.clone());
         }
     }
     let at = doc.marker.map_or(doc.features.len(), |m| m.min(doc.features.len()));
-    let previous = at.checked_sub(1).and_then(|i| doc.features.get_mut(i)).filter(|f| !f.suppressed);
+    let previous = at.checked_sub(1).and_then(|i| doc.features.get_mut(i)).filter(|f| !f.suppressed && !going.contains(&f.id));
     let marker = match previous {
-        Some(Feature { id, kind: FeatureKind::CapturePosition { moves: had, joints: had_joints }, param_names, .. }) => {
+        Some(Feature { id, kind: FeatureKind::CapturePosition { moves: had, joints: had_joints, .. }, param_names, .. }) => {
             // Each move's input names go with it, so a move the marker takes is named below and
             // the moves it had keep theirs.
             let mut names = names_by_move(had, param_names);
@@ -2771,7 +2798,7 @@ pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64],
         }
         _ => {
             let moves = steps.into_iter().flatten().collect();
-            let id = doc.add_feature(FeatureKind::CapturePosition { moves, joints: captured }, None)?;
+            let id = doc.add_feature(FeatureKind::CapturePosition { moves, joints: captured, placed: Vec::new() }, None)?;
             if active_component != 0
                 && let Some(f) = doc.feature_mut(id)
             {
@@ -2783,8 +2810,20 @@ pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64],
     for j in doc.assembly.joints.iter_mut().filter(|j| starts.contains(&j.id)) {
         j.starts_at = Some(marker);
     }
+    crate::joint_places::place_parts(doc, marker, &placed);
+    s.pending_joint_bases.joints = pending_bases;
+    s.keep_parts_that_follow(marker);
     s.revision += 1;
     Ok(Some(marker))
+}
+
+/// Each occurrence in `stood` that has no timeline start yet gets where it stood as its start.
+pub(crate) fn keep_starts(doc: &mut Document, stood: &BTreeMap<u64, Mat>) {
+    for o in doc.occurrences.iter_mut() {
+        if let Some(before) = stood.get(&o.id) {
+            o.base_transform.get_or_insert(*before);
+        }
+    }
 }
 
 /// Add `step`, which moves `occurrence` on from `before`, to a marker's `moves`. When the marker
@@ -2828,7 +2867,7 @@ fn merge_move(
 
 /// How many inputs (named values) one captured move has.
 fn move_inputs(m: &CapturedOccurrenceMove) -> usize {
-    FeatureKind::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len()
+    FeatureKind::CapturePosition { moves: vec![m.clone()], joints: Vec::new(), placed: Vec::new() }.inputs().len()
 }
 
 /// A Capture Position's input names split by the move they belong to (its joints have none),

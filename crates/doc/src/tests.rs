@@ -8756,6 +8756,7 @@ fn capture_position_serde_round_trip_and_legacy_compatibility() {
             },
         ],
         joints: vec![CapturedJoint { joint: 99, values: vec![0.5], exprs: vec![Some("theta".into())] }],
+        placed: Vec::new(),
     };
     assert_eq!(kind.type_name(), "CapturePositionFeature");
     assert_eq!(kind.kind_key(), "capture_position");
@@ -8849,6 +8850,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
             path: None,
         }],
         joints: vec![CapturedJoint { joint: 77, values: vec![0.0], exprs: vec![Some("j_ang".into())] }],
+        placed: Vec::new(),
     };
 
     // transform_geometry must leave MoveSpace origin untouched.
@@ -8872,7 +8874,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     doc.prune_model_params();
     assert!(doc.param("model_keep").is_some(), "model param referenced by CapturePosition stays preserved");
 
-    if let FeatureKind::CapturePosition { moves, joints } = &doc.feature(cap_id).unwrap().kind {
+    if let FeatureKind::CapturePosition { moves, joints, .. } = &doc.feature(cap_id).unwrap().kind {
         assert_eq!(moves[0].translate[0].as_ref(), "dx_renamed + model_keep");
         assert_eq!(moves[0].origin.as_ref().unwrap()[0].as_ref(), "ox_renamed");
         assert_eq!(joints[0].exprs[0].as_deref(), Some("j_ang_renamed"));
@@ -8982,6 +8984,7 @@ fn capture_position_timeline_isolates_earlier_features_and_re_evaluates_on_param
                     path: None,
                 }],
                 joints: Vec::new(),
+                placed: Vec::new(),
             },
             None,
         )
@@ -9062,6 +9065,7 @@ fn capture_position_suppression_rollback_reorder_deletion_and_errors() {
                     path: None,
                 }],
                 joints: vec![CapturedJoint { joint: 1, values: vec![1.25], exprs: Vec::new() }],
+                placed: Vec::new(),
             },
             None,
         )
@@ -9123,6 +9127,7 @@ fn capture_position_suppression_rollback_reorder_deletion_and_errors() {
                     path: None,
                 }],
                 joints: Vec::new(),
+                placed: Vec::new(),
             },
             None,
         )
@@ -9171,6 +9176,7 @@ fn capture_position_suppression_rollback_reorder_deletion_and_errors() {
                 },
             ],
             joints: Vec::new(),
+            placed: Vec::new(),
         },
         None,
     )
@@ -9207,6 +9213,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
                 path: Some(vec![occ_parent, occ_child]),
             }],
             joints: Vec::new(),
+            placed: Vec::new(),
         },
         None,
     )
@@ -9289,6 +9296,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
                     path: None,
                 }],
                 joints: vec![CapturedJoint { joint: 11, values: vec![0.0], exprs: vec![Some("j_theta".into())] }],
+                placed: Vec::new(),
             },
             None,
         )
@@ -9402,6 +9410,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                     path: None,
                 }],
                 joints: Vec::new(),
+                placed: Vec::new(),
             },
             Some("CapA"),
         )
@@ -9631,6 +9640,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
                 path: None,
             }],
             joints: vec![CapturedJoint { joint: 1, values: vec![0.0], exprs: vec![Some("j_ang".into())] }],
+            placed: Vec::new(),
         },
         None,
     )
@@ -9741,6 +9751,7 @@ fn capture_position_hardening_joint_values_and_clipboard_remap() {
                     path: Some(vec![occ]),
                 }],
                 joints: vec![CapturedJoint { joint: 1, values: vec![0.5], exprs: Vec::new() }],
+                placed: Vec::new(),
             },
             None,
         )
@@ -9837,6 +9848,7 @@ fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_col
                 },
             ],
             joints: Vec::new(),
+            placed: Vec::new(),
         },
         Some("MoveParts"),
     )
@@ -9933,6 +9945,7 @@ fn capture_position_nested_same_occurrence_reorder_local_vs_world_multi_instance
                     path: Some(vec![occ_p1, occ_c]),
                 }],
                 joints: Vec::new(),
+                placed: Vec::new(),
             },
             None,
         )
@@ -9952,6 +9965,7 @@ fn capture_position_nested_same_occurrence_reorder_local_vs_world_multi_instance
                     path: None,
                 }],
                 joints: Vec::new(),
+                placed: Vec::new(),
             },
             None,
         )
@@ -10182,6 +10196,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 path: None,
             }],
             joints: Vec::new(),
+            placed: Vec::new(),
         },
         Some("CaptureB"),
     )
@@ -10256,7 +10271,11 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         .unwrap();
     let cap_j = doc
         .add_feature(
-            FeatureKind::CapturePosition { moves: Vec::new(), joints: vec![CapturedJoint { joint: 88, values: vec![20.0], exprs: Vec::new() }] },
+            FeatureKind::CapturePosition {
+                moves: Vec::new(),
+                joints: vec![CapturedJoint { joint: 88, values: vec![20.0], exprs: Vec::new() }],
+                placed: Vec::new(),
+            },
             Some("CaptureJ"),
         )
         .unwrap();
@@ -10342,6 +10361,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
                 path: Some(vec![occ]),
             }],
             joints: vec![CapturedJoint { joint: 1, values: vec![0.5], exprs: Vec::new() }],
+            placed: Vec::new(),
         },
         None,
     )

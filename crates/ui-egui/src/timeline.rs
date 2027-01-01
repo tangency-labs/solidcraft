@@ -2984,7 +2984,7 @@ mod tests {
     fn capture_position_history_icon_and_tooltip_translate() {
         crate::i18n::install();
         use solidcraft_engine::doc::FeatureKind;
-        let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new() };
+        let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new(), placed: Vec::new() };
         let cmd = solidcraft_engine_app::find_command("component.capture_position").unwrap();
         let icon = super::icon_of(&feature);
         assert_eq!(icon, "capture");
