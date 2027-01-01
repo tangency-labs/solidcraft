@@ -1114,6 +1114,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
+            // The names are copied slot by slot, a lost pick's too (#42077).
+            nf.names_by_pick = f.names_by_pick;
             nf.plain_face_names = f.plain_face_names && !face_names.is_empty();
             nf.piece_face_names = f.piece_face_names && !face_names.is_empty();
             nf.face_names = face_names;
