@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a round with a multi-face chained partway tangent rollover at an open end now builds the chained rollover as Fillet does, where it was previously refused

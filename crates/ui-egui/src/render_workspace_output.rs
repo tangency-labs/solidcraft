@@ -196,13 +196,18 @@ pub(super) fn confirmation(app: &mut SolveApp, ctx: &egui::Context) {
     let primary = (if removing { tr!(app, "render.stage_panels.remove_shot") } else { tr!(app, "render.save_continue") }).to_string();
     let discard = tr!(app, "render.discard_continue").to_string();
     let message = (if removing { tr!(app, "render.shot_remove_help") } else { tr!(app, "render.draft_confirm_help") }).to_string();
-    let (closed, answer) = ui_kit::Confirm::new(egui::Id::unique("render_pending_shot"), if removing { "delete" } else { "save" }, &title)
+    let mut confirm = ui_kit::Confirm::new(egui::Id::unique("render_pending_shot"), if removing { "delete" } else { "save" }, &title)
         .tone(if removing { ui_kit::Tone::Danger } else { ui_kit::Tone::Warning })
         .actions(&primary, &keep, (!removing).then_some(discard.as_str()))
-        .selected(ui_kit::Action::Cancel)
-        .show(ctx, removing || setups::snapshot(app).is_ok(), |ui| {
-            ui_kit::text(ui, &message, ui_kit::Text::Inline);
-        });
+        .selected(ui_kit::Action::Cancel);
+    // Reserve room for all three translated choices. Window::surface
+    // caps the card at the available viewport width.
+    if !removing {
+        confirm.window = confirm.window.cards(2.5);
+    }
+    let (closed, answer) = confirm.show(ctx, removing || setups::snapshot(app).is_ok(), |ui| {
+        ui_kit::text(ui, &message, ui_kit::Text::Report("render-pending-shot", false));
+    });
     if closed || answer == ui_kit::Action::Cancel {
         app.render_workspace.view.inspector.pending = None;
         return;
@@ -313,7 +318,8 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(reason) = quality_reason(app, 0) {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:quality:unavailable"));
         }
-        quick_resolution(app, ui);
+        let title = tr!(app, "render.quick_resolution").to_string();
+        ui_kit::section(ui, "render_quick_resolution_section", &title, true, |ui| quick_resolution(app, ui));
     });
 }
 
@@ -583,19 +589,12 @@ fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (key, label, size) in choices {
                     let allowed = size.filter(|&(w, h)| cpu::size_selection_limits(app).fit(w, h, None) == Some((w, h)));
-                    let mark = size_mark(app, label, *size);
-                    let response = ui
-                        .add_enabled_ui(allowed.is_some(), |ui| {
-                            ui_kit::choice_chip(
-                                ui,
-                                key,
-                                mark.as_deref().unwrap_or(label),
-                                *size == Some((u64::from(before[0]), u64::from(before[1]))),
-                            )
-                        })
-                        .inner;
+                    // Keep the full profile advice in the disabled tooltip and preset list.
+                    // Allocate each chip directly in the wrapping row, like quick quality.
+                    let selected = *size == Some((u64::from(before[0]), u64::from(before[1])));
+                    let response = ui.add_enabled(allowed.is_some(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, key, label, selected));
                     crate::scenario::publish_target(&format!("render:size:{key}"), response.rect);
-                    let reason = match (mark.is_some(), *size) {
+                    let reason = match (size_mark(app, label, *size).is_some(), *size) {
                         (true, Some((w, h))) => size_limit_reason(app, u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX)),
                         _ => tr!(app, "render.output_over_budget").to_string(),
                     };
@@ -1232,7 +1231,6 @@ fn quick_resolution(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = selected.map_or("render.size_custom", |(_, label, _)| *label);
     let dimensions = |(w, h)| format!("{w} × {h}");
     let caption = format!("{} · {}", app.tr_by_id(label), dimensions(current));
-    ui_kit::section_heading(ui, tr!(app, "render.quick_resolution"));
     let dropdown = ui_kit::dropdown_menu(ui, "render_quick_resolution", &caption, |ui| {
         let limits = cpu::size_selection_limits(app);
         for (key, label, size) in SIZE_PRESETS {
@@ -1437,6 +1435,9 @@ fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
             label: app.tr_by_id(key).into(),
             status: if transparency == "sorted_alpha_approximation" { Warning } else { Ok },
         });
+    }
+    if check.reply["welds_left_out"].as_bool() == Some(true) {
+        lines.push(CheckLine { key: "welds", label: tr!("render.welds_left_out").into(), status: Warning });
     }
     if let Some(warnings) = check.reply["warnings"].as_array() {
         for warning in warnings.iter().take(32) {

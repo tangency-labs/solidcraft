@@ -155,7 +155,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
     let files: Vec<safe_zip::File> = files.into_iter().map(|f| safe_zip::File { path: f.path[prefix.len()..].to_string(), bytes: f.bytes }).collect();
     let text = files.iter().find(|f| f.path == "plugin.json").map(|f| f.bytes.as_slice()).ok_or(InstallError::MissingManifest)?;
     // The folder it installs to is its id: the parser checks the id itself.
-    let id = serde_json::from_slice::<serde_json::Value>(text)
+    let id = serde_json::from_slice::<serde_json::Value>(craft_plugin::without_byte_order_mark(text))
         .ok()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
         .unwrap_or_default();
@@ -265,7 +265,8 @@ pub fn with_repository(mut plugin: Unpacked, repository: &str) -> Result<Unpacke
         return Ok(plugin);
     }
     let file = plugin.files.iter_mut().find(|file| file.path == "plugin.json").ok_or(InstallError::MissingManifest)?;
-    let mut manifest: serde_json::Value = serde_json::from_slice(&file.bytes).map_err(|e| InstallError::Io(e.to_string()))?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(craft_plugin::without_byte_order_mark(&file.bytes)).map_err(|e| InstallError::Io(e.to_string()))?;
     let fields = manifest.as_object_mut().ok_or(InstallError::MissingManifest)?;
     fields.insert("updates".into(), serde_json::json!({"github": repository}));
     file.bytes = serde_json::to_vec(&manifest).map_err(|e| InstallError::Io(e.to_string()))?;
@@ -283,11 +284,18 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
     if !folder.exists() {
         return None;
     }
-    let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES);
-    Some(match text.and_then(|t| super::parse_package_manifest(&t, id, &folder).ok()) {
+    Some(match installed_manifest(plugins, id) {
         Some(m) => (m.name, m.version),
         None => (id.to_string(), String::new()),
     })
+}
+
+/// The manifest of the installed plugin of this id, if it can be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn installed_manifest(plugins: &Path, id: &str) -> Option<craft_plugin::Manifest> {
+    let folder = plugins.join(id);
+    let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES)?;
+    super::parse_package_manifest(&text, id, &folder).ok()
 }
 
 /// [`install_locked`] under the write lock.

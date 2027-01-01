@@ -12,6 +12,7 @@ use cad_geom::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use solidcraft_doc::{Document, Feature, FeatureKind};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::box_gap;
 use solidcraft_kernel::api::record::Vec3;
@@ -35,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
     .contract(&CONTRACT)
     .output(output_schema_for::<SweepClearance>)
     .params(
-        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; exactly one of direction and joint); \
+        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; refused with the reason joint.drive gives when the joint can move nothing; exactly one of direction and joint); \
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
          bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
@@ -58,9 +59,13 @@ const MAX_REFINEMENTS: usize = 60;
 /// Slack added to the boxes the culling compares (mm), so a pair that only touches is tested.
 const BOX_SLACK: f64 = 1e-6;
 /// Most bodies of the occurrence a joint sweep keeps placed, over every position it keeps: the
-/// copies posed for the boxes are measured rather than posed again, while they stay within this
-/// (each holds its own design and placed bodies); the positions past them are posed again.
+/// copies posed for the boxes are measured rather than posed again, and those within this hold
+/// their placed bodies too. The copies past them are kept without ([`set_aside`]).
 const MAX_KEPT_PLACEMENTS: usize = 64;
+/// Most parts of a design ([`design_parts`]) the copies kept without their placed bodies hold, over
+/// every position (each copy has its own design): 10 positions of a design of 10,000, some 100 MB
+/// at about 1 kB a part. The positions past them are posed again.
+const MAX_KEPT_DESIGN_PARTS: usize = 100_000;
 /// Most per-step world boxes (`positions * bodies`) kept across a joint sweep (~96 MB at 48 B each).
 const MAX_KEPT_BOXES: usize = 2_000_000;
 
@@ -72,12 +77,36 @@ fn kept_box_limit() -> usize {
     MAX_KEPT_BOXES
 }
 
+/// How many positions of a joint sweep of `s` are kept, from the first, as designs without their
+/// placed bodies ([`MAX_KEPT_DESIGN_PARTS`]).
+fn kept_design_limit(s: &Session) -> usize {
+    #[cfg(test)]
+    if let Some(limit) = pose_counts::kept_design_limit() {
+        return limit;
+    }
+    MAX_KEPT_DESIGN_PARTS / design_parts(&s.doc).max(1)
+}
+
+/// What a copy of `doc` holds of its own: its features, occurrences and joints, and what its
+/// sketches keep besides their points and curves, which copies share.
+fn design_parts(doc: &Document) -> usize {
+    let in_sketch = |f: &Feature| match &f.kind {
+        FeatureKind::Sketch { sketch: k, .. } => {
+            let drawn = k.constraints.len() + k.patterns.len() + k.groups.len() + k.links.len() + k.equations.len();
+            let offsets = k.offsets.len() + k.freeform_offsets.len() + k.freeform_chain_offsets.len();
+            drawn + offsets + k.wires.len() + k.wire_constraints.len()
+        }
+        _ => 0,
+    };
+    doc.occurrences.len() + doc.assembly.joints.len() + doc.features.iter().map(|f| 1 + in_sketch(f)).sum::<usize>()
+}
+
 /// How the occurrence moves.
 enum Motion {
     /// Along a unit direction.
     Slide { occurrence: u64, direction: Vec3 },
-    /// By driving a joint.
-    Joint { id: u64 },
+    /// By driving a joint (with the sweep step in degrees or mm for probing coincident poses).
+    Joint { id: u64, step: f64 },
 }
 
 /// A copy of the design with the occurrence at position `x` of its travel.
@@ -101,7 +130,7 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
                 }
             }
         }
-        Motion::Joint { id } => {
+        Motion::Joint { id, step } => {
             // Contact sets would stop the drive short of the position asked for.
             t.doc_mut().assembly.contact_enabled = false;
             let r = t.execute("joint.drive", &json!({"joint": id, "value": x, "quiet": true}))?;
@@ -113,9 +142,43 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
             if r.get("stopped_by_loop").is_some_and(Value::is_object) {
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: a closed loop stops it")));
             }
+            // A joint that can move nothing (its chain joined to nothing grounded, suppressed, both
+            // sides grounded, its origins lost) leaves the parts where they are: measured, every
+            // position would read as clear as the design is.
+            if let Some(why) = r.get("reason").and_then(Value::as_str) {
+                return Err(bad(CMD, format!("the joint cannot be driven to {x}: {why}")));
+            }
+            // Nor is a position reached when nothing moved toward it and no reason is given (motion
+            // links between chains joined to nothing grounded). A position that lands back at the
+            // start (such as a full turn through a motion link) is real if probing further moves a part.
+            if r.get("moved").and_then(Value::as_bool) == Some(false) {
+                let angle = s.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.kind.is_angle(0));
+                let (from_v, step_v) = if angle { (x.to_radians(), step.to_radians()) } else { (x, *step) };
+                if !super::motion::drive_can_move_anything(s, *id, 0, from_v, step_v, false) {
+                    return Err(bad(CMD, format!("the joint cannot be driven to {x}: driving it moves nothing")));
+                }
+            }
         }
     }
     Ok(t)
+}
+
+/// `t`, a copy of `s` posed by [`pose`], to keep for later without the bodies placed for it. A
+/// scratch copy carries all the pose changed (the design, the moves not captured yet, the joints'
+/// placed mark, the model's evaluation) and leaves out its undo step and view caches.
+fn set_aside(t: &Session, s: &Session) -> Session {
+    let kept = t.scratch();
+    unplace(&kept, s);
+    kept
+}
+
+/// Lets go of the bodies placed for `t`, a posed copy of `s`: when its world is read next, they are
+/// placed again for its design, from the placed bodies `s` shares with its copies.
+fn unplace(t: &Session, s: &Session) {
+    let start = s.world_cache.lock().ok().and_then(|cache| cache.clone());
+    if let Ok(mut cache) = t.world_cache.lock() {
+        *cache = start;
+    }
 }
 
 /// What one pair came to at one position.
@@ -170,7 +233,7 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
+    let reply = super::clearance::check_clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let point = |v: Option<&Value>| -> Option<Vec3> {
@@ -509,7 +572,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     if positions.len() > MAX_STEPS {
         return Err(bad(CMD, format!("at most {MAX_STEPS} positions: raise `step` or bring `from` and `to` closer")));
     }
-    let cache: Arc<Mutex<PairCache>> = Arc::default();
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache: Arc<Mutex<PairCache>> = Arc::new(Mutex::new(PairCache::keeping_sets()));
     let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
 
     let occurrence = super::joints::occurrence_id(s, p.get("occurrence"), CMD)?;
@@ -523,7 +587,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(CMD, "`direction` must not be zero"))?;
             Motion::Slide { occurrence, direction }
         }
-        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)? },
+        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)?, step },
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 
@@ -617,8 +681,10 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // design, so a position depends on `s` and `x` alone; what the copies share is keyed by
     // content (placed bodies by source body and matrix bits, the sweep's pairs by geometry key,
     // which the boxes do not touch), and the world the measurement reads is the one the box pass
-    // placed with the same function.
+    // placed, or for the copies past `keep_placed` one placed again from the same design and model
+    // with the same function.
     let mut kept: Vec<Session> = Vec::new();
+    let keep_placed = MAX_KEPT_PLACEMENTS.checked_div(whole.len()).unwrap_or(0);
     let slide_range = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
     let slide_reach = |name: &str, bx: &Aabb3, direction: Vec3| {
         if moving_set.contains(name) { shifted(bx, direction * slide_range.0).union(&shifted(bx, direction * slide_range.1)) } else { *bx }
@@ -641,9 +707,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             Vec::new()
         }
         Motion::Joint { .. } => {
-            let keep = MAX_KEPT_PLACEMENTS.checked_div(whole.len()).unwrap_or(0);
+            let keep_designs = kept_design_limit(s);
             let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
-            for &x in &positions {
+            for (idx, &x) in positions.iter().enumerate() {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
@@ -673,8 +739,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if keep_row {
                     rows.push(row);
                 }
-                if kept.len() < keep {
+                // Kept from the first position on without a gap: copy `i` is position `i`. A drive
+                // that built bodies again (a feature reading where a part is placed) left a model
+                // of its own, as heavy as placed bodies: that position is posed again.
+                if idx < keep_placed {
                     kept.push(t);
+                } else if kept.len() == idx && idx < keep_designs && Arc::ptr_eq(&t.model.state(), &s.model.state()) {
+                    kept.push(set_aside(&t, s));
                 }
             }
             rows
@@ -731,6 +802,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(t) = kept.get(idx) {
                         let at = t.world_state()?;
                         accumulate(idx, &at)?;
+                        if idx >= keep_placed {
+                            unplace(t, s);
+                        }
                     } else {
                         let t = pose(s, &motion, x, &cache)?;
                         let at = t.world_state()?;
@@ -969,7 +1043,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         sampling: format!(
             "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
             positions.len(),
-            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
+            if matches!(&motion, Motion::Joint { id, .. } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
                 "degrees"
             } else {
                 "mm"
@@ -1013,13 +1087,13 @@ struct Followed {
 
 /// The least volume (mm³) that counts as two bodies sharing volume, for bodies of the sizes of
 /// `a` and `b`: below it a face the slide runs along is contact, not overlap.
-fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
+pub(super) fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
     1e-9 * a.size().max(b.size()).max(1.0).det_powi(3)
 }
 
 /// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
 /// be told, with why.
-fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+pub(super) fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
     parts_share_volume(std::slice::from_ref(a), b)
 }
 
@@ -1038,7 +1112,7 @@ fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::
 }
 
 /// The volume (mm³) `a` and `b` share; one the kernel could not check counts only above `floor`.
-fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
+pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
     match super::interference::measure_overlap(
         a,
         b,
@@ -1264,6 +1338,7 @@ mod pose_counts {
         static POSES: Cell<usize> = const { Cell::new(0) };
         static BOX_LIMIT: Cell<usize> = const { Cell::new(0) };
         static KEPT_ROWS: Cell<usize> = const { Cell::new(0) };
+        static DESIGN_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     pub(super) fn record() {
@@ -1287,6 +1362,30 @@ mod pose_counts {
 
     pub(super) fn take_kept_rows() -> usize {
         KEPT_ROWS.with(|c| c.replace(0))
+    }
+
+    /// Whether this thread's sweep is past its box pass (since [`take_kept_rows`]).
+    pub(super) fn boxed() -> bool {
+        KEPT_ROWS.with(|c| c.get() > 0)
+    }
+
+    pub(super) fn kept_design_limit() -> Option<usize> {
+        DESIGN_LIMIT.with(Cell::get)
+    }
+
+    /// Sets how many positions are kept without their placed bodies, until it is dropped.
+    pub(super) struct DesignLimitGuard(Option<usize>);
+
+    impl DesignLimitGuard {
+        pub(super) fn set(limit: usize) -> Self {
+            Self(DESIGN_LIMIT.with(|c| c.replace(Some(limit))))
+        }
+    }
+
+    impl Drop for DesignLimitGuard {
+        fn drop(&mut self) {
+            DESIGN_LIMIT.with(|c| c.set(self.0));
+        }
     }
 
     pub(super) struct BoxLimitGuard(usize);

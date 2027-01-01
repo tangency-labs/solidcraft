@@ -1,5 +1,8 @@
 //! A FreeCAD design's history rebuilt as SolidCraft features: its sketches, the operations that
-//! use them (Pad, Pocket, Revolution, Groove, Fillet, Chamfer) and the bodies they build.
+//! use them (Pad, Pocket, Revolution, Groove, Fillet, Chamfer) and the bodies they build. A body
+//! that starts from another object's shape (a BaseFeature) starts from that shape as the file
+//! stores it, an Import feature, and its later features are rebuilt on it; the object it copies
+//! is left out when the file hides it.
 //!
 //! cadmpeg decodes the file at full depth into its neutral model (CADIR 11); this module reads
 //! that model's design arenas through their serialised (wire) form, which is stable for a pinned
@@ -9,15 +12,16 @@
 //! sketch still solves to that same geometry with it.
 //!
 //! What cannot be rebuilt (another operation, an up-to-face extent, a sketch curve kind we do not
-//! draw) is an error naming it: the caller then imports the file's solids as before. The caller
-//! also compares the rebuilt bodies with the file's own solids ([`check_against`]).
+//! draw) is an error naming it, and every other feature type that is not rebuilt: the caller then
+//! imports the file's solids as before. The caller also compares the rebuilt bodies with the
+//! file's own solids ([`check_against`]).
 
 use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
@@ -58,6 +62,11 @@ fn apply(m: &Mat4, p: Vec3) -> Vec3 {
 fn rotate(m: &Mat4, d: Vec3) -> Vec3 {
     let row = |r: &[f64; 4]| r[0] * d.x + r[1] * d.y + r[2] * d.z;
     Vec3::new(row(&m[0]), row(&m[1]), row(&m[2]))
+}
+
+/// A row-major placement as the column-major one a design keeps.
+fn column_major(m: &Mat4) -> solidcraft_doc::Mat {
+    std::array::from_fn(|c| std::array::from_fn(|r| m[r][c]))
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -142,8 +151,91 @@ fn boolean(v: &Value) -> &str {
     }
 }
 
-/// The design's history rebuilt as features.
-pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
+/// Whether [`rebuild`] makes something of a feature whose operation is `kind`: a `stored` shape
+/// only when it is `linked`, a copy of another object's shape (`extract`) only when it is a
+/// body's `base`.
+fn rebuilds(kind: &str, linked: bool, base: bool) -> bool {
+    match kind {
+        "datum" | "spreadsheet" | "sketch" | "extrude" | "revolve" | "primitive" | "fillet" | "chamfer" | "pattern" => true,
+        "stored" => linked,
+        "extract" => base,
+        _ => false,
+    }
+}
+
+/// What stops a rebuild, in history order.
+enum Stop {
+    /// Why a feature of a type that is rebuilt could not be made.
+    Reason(String),
+    /// The features (`names`) of one FreeCAD type (`tag`) and operation (`kind`) that is not
+    /// rebuilt.
+    Type { tag: String, kind: String, names: Vec<String> },
+}
+
+/// Everything that stops a rebuild: the first feature that could not be made, and every feature
+/// type that is not rebuilt.
+#[derive(Default)]
+struct NotRebuilt(Vec<Stop>);
+
+impl NotRebuilt {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Why a feature of a type that is rebuilt could not be made.
+    fn reason(&mut self, why: String) {
+        self.0.push(Stop::Reason(why));
+    }
+
+    /// A feature `name` of FreeCAD type `tag` and operation `kind`, which is not rebuilt.
+    fn feature(&mut self, tag: &str, kind: &str, name: &str) {
+        let known = self.0.iter_mut().find_map(|stop| match stop {
+            Stop::Type { tag: t, kind: k, names } if t == tag && k == kind => Some(names),
+            _ => None,
+        });
+        match known {
+            Some(names) => names.push(name.to_string()),
+            None => self.0.push(Stop::Type { tag: tag.to_string(), kind: kind.to_string(), names: vec![name.to_string()] }),
+        }
+    }
+
+    /// One sentence for each stop: a type names its first features and counts the rest.
+    fn message(&self) -> String {
+        let sentences: Vec<String> = self
+            .0
+            .iter()
+            .map(|stop| match stop {
+                Stop::Reason(why) => why.clone(),
+                Stop::Type { tag, kind, names } => {
+                    let listed = match names.as_slice() {
+                        [] => String::new(),
+                        [a] => a.clone(),
+                        [a, b] => format!("{a} and {b}"),
+                        [a, b, c] => format!("{a}, {b} and {c}"),
+                        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+                    };
+                    format!("{listed}: FreeCAD {tag} ({kind}) is not rebuilt yet")
+                }
+            })
+            .collect();
+        sentences.join("; ")
+    }
+}
+
+/// Whether `stored`, the shape a file stores for feature `name`, is one solid, which a body can
+/// start from; else why not.
+pub(super) fn one_solid(name: &str, stored: &solidcraft_kernel::ImportRecords) -> Result<(), String> {
+    match stored.bodies.as_slice() {
+        [] => Err(format!("{name}: its stored shape could not be read")),
+        [shape] if shape.brep.is_some() && !shape.is_open() => Ok(()),
+        [_] => Err(format!("{name}: a copied shape that is not a solid is not rebuilt yet")),
+        more => Err(format!("{name}: a copied shape of {} bodies is not rebuilt yet", more.len())),
+    }
+}
+
+/// The design's history rebuilt as features. `file` is the name of the FreeCAD file, which the
+/// Import feature of a body's base shape shows.
+pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are rebuilt)", arenas.features.len()));
     }
@@ -165,6 +257,15 @@ pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
         let body = object.and_then(|o| arenas.bodies.get(&format!("fcstd:design:feature#{o}"))).map(|(_, key)| key);
         Some(body.and_then(|k| arenas.placements.get(k)).map_or(p, |m| apply(m, p)))
     };
+    // The objects PartDesign bodies start from: what each body's BaseFeature copies.
+    let copied: std::collections::HashSet<&str> = arenas
+        .features
+        .iter()
+        .filter(|feature| s(feature, "id").is_some_and(|id| arenas.bodies.contains_key(id)))
+        .filter_map(|feature| operation(feature).filter(|(kind, _)| *kind == "extract"))
+        .flat_map(|(_, v)| picked_features(v.get("source")))
+        .collect();
+    let mut stops = NotRebuilt::default();
     for feature in &arenas.features {
         let id = s(feature, "id").unwrap_or_default();
         let name = s(feature, "name").map_or_else(|| short(id).to_string(), str::to_string);
@@ -175,24 +276,49 @@ pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
         b.frame = arenas.bodies.get(id).and_then(|(_, key)| arenas.placements.get(key)).copied().unwrap_or(IDENTITY);
         // A linked copy of other geometry (a binder, for sketches to refer to) makes no solid.
         let linked = kind == "stored" && v.pointer("/origin/kind").and_then(Value::as_str) == Some("linked");
+        // A PartDesign body's copy of another object's shape, not turned inside out: its
+        // BaseFeature.
+        let base = kind == "extract" && body.is_some() && v.get("reversed").and_then(Value::as_bool) != Some(true);
+        // An object a body starts from a copy of, hidden in the file (FreeCAD shows the body in
+        // its place): it makes no body, as the file's solids come in without its hidden shapes.
+        if body.is_none() && copied.contains(id) && arenas.stored.hidden(id) {
+            b.warnings.push(format!("{name}: hidden in FreeCAD, where a body starts from a copy of it; left out"));
+            continue;
+        }
+        if !suppressed && !rebuilds(kind, linked, base) {
+            stops.feature(tag, kind, &name);
+            continue;
+        }
+        // After the first feature that stops the rebuild, the rest are read for their types only.
+        if !stops.is_empty() {
+            continue;
+        }
         let made = match kind {
             // Construction geometry and copies of other geometry make no solid.
-            "datum" | "spreadsheet" => None,
-            "stored" if linked => None,
-            "sketch" => Some(b.sketch(arenas, v.as_str().unwrap_or_default(), &name)?),
+            "datum" | "spreadsheet" => Ok(None),
+            "stored" if linked => Ok(None),
+            "sketch" => b.sketch(arenas, v.as_str().unwrap_or_default(), &name).map(Some),
             _ if suppressed => {
                 b.warnings.push(format!("{name}: suppressed in FreeCAD, left out"));
-                None
+                Ok(None)
             }
-            "extrude" => Some(b.extrude(v, &name, body.as_deref())?),
-            "revolve" => Some(b.revolve(v, &name, body.as_deref())?),
+            "extrude" => b.extrude(v, &name, body.as_deref()).map(Some),
+            "revolve" => b.revolve(v, &name, body.as_deref()).map(Some),
             "primitive" => {
                 let placement = arenas.placements.get(short(id)).copied().unwrap_or(IDENTITY);
-                Some(b.primitive(v, &name, body.as_deref(), &placement)?)
+                b.primitive(v, &name, body.as_deref(), &placement).map(Some)
             }
-            "fillet" | "chamfer" => Some(b.edge_treatment(v, kind == "fillet", &name, body.as_deref(), &placed_edge)?),
-            "pattern" => Some(b.pattern(v, &name, body.as_deref(), arenas.pattern_axes.get(short(id)))?),
-            other => return Err(format!("{name}: FreeCAD {tag} ({other}) is not rebuilt yet")),
+            "fillet" | "chamfer" => b.edge_treatment(v, kind == "fillet", &name, body.as_deref(), &placed_edge).map(Some),
+            "pattern" => b.pattern(v, &name, body.as_deref(), arenas.pattern_axes.get(short(id))).map(Some),
+            "extract" if base => b.base(arenas, id, &name, body.as_deref(), file).map(Some),
+            other => Err(format!("{name}: FreeCAD {tag} ({other}) is not rebuilt yet")),
+        };
+        let made = match made {
+            Ok(made) => made,
+            Err(why) => {
+                stops.reason(why);
+                continue;
+            }
         };
         if let Some(fid) = made {
             b.made.insert(id.to_string(), fid);
@@ -202,6 +328,9 @@ pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
         {
             f.suppressed = true;
         }
+    }
+    if !stops.is_empty() {
+        return Err(stops.message());
     }
     if b.bodies.is_empty() {
         return Err("no solid is built by its history".into());
@@ -342,6 +471,44 @@ impl Builder {
         }
     }
 
+    /// A body's copy of another object's shape (a PartDesign BaseFeature) as the solid the file
+    /// stores for it: an Import feature that makes the body where the body and the feature put
+    /// it, for the features after it to change.
+    fn base(&mut self, arenas: &Arenas, id: &str, name: &str, body: Option<&str>, file: &str) -> Result<u64, String> {
+        let Some(body) = body else {
+            return Err(format!("{name}: a copied shape outside a body is not rebuilt yet"));
+        };
+        if self.bodies.contains_key(body) {
+            return Err(format!("{name}: a copied shape after its body's first solid is not rebuilt yet"));
+        }
+        let mut records = arenas
+            .stored
+            .after(id)
+            .ok_or_else(|| format!("{name}: the file stores no shape for it"))?
+            .map_err(|why| format!("{name}: its stored shape could not be read: {why}"))?;
+        one_solid(name, &records)?;
+        let object = arenas.placements.get(short(id)).copied().unwrap_or(IDENTITY);
+        let placed = solidcraft_doc::mat_mul(&column_major(&self.frame), &column_major(&object));
+        for shape in &mut records.bodies {
+            let at = shape.placement.map_or(placed, |own| solidcraft_doc::mat_mul(&placed, &own));
+            shape.placement = (at != solidcraft_doc::IDENTITY).then_some(at);
+            shape.hidden = false;
+        }
+        let bytes = solidcraft_kernel::records_digest(&records).map_err(|e| format!("{name}: {e}"))?.bytes;
+        crate::design::check_step_importable_bytes(bytes).map_err(|e| format!("{name}: {e}"))?;
+        let kind = FeatureKind::Import {
+            file: file.to_string(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(solidcraft_kernel::SharedRecords::new(records)),
+            body_index: None,
+        };
+        let made = self.add(kind, name)?;
+        self.named(made, Some(body.to_string()));
+        Ok(made)
+    }
+
     fn profile(&self, d: &Value, name: &str) -> Result<(u64, Plane), String> {
         let picks = d.pointer("/profile/picks/value").and_then(Value::as_array).ok_or_else(|| format!("{name}: no profile"))?;
         let sketch = match picks.as_slice() {
@@ -465,7 +632,9 @@ impl Builder {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation,
             targets,
@@ -1168,7 +1337,7 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     // Two points made one are kept already; an equality of several members is one constraint a
     // pair.
     let solved = sk.clone();
-    let mut dof = solidcraft_doc::sketch::solve(&mut sk.clone()).dof;
+    let mut held = solidcraft_doc::sketch::solve(&mut sk.clone());
     let ctx = Ctx { pt: &pt, alias: &alias, curve_of: &curve_of, sk: &solved };
     let mut relations: Vec<(&str, Value)> = Vec::new();
     for c in &constraints {
@@ -1207,8 +1376,8 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
             }
         };
         for candidate in ctx.candidates(kind, v, value("value")) {
-            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
-                dof = d;
+            if let Some(rep) = try_add(&mut sk, doc, candidate, &held, &solved)? {
+                held = rep;
                 kept += 1;
                 break;
             }
@@ -1217,9 +1386,15 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     Ok((sk, kept, total))
 }
 
-/// Add `k` when the sketch still solves, loses a degree of freedom, and keeps every point where
-/// FreeCAD put it.
-fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Result<Option<usize>, String> {
+/// Add `k` when the sketch still solves, loses a degree of freedom (or gets one held firmly that
+/// `held`, the solve before, holds only by a touch), and keeps every point where FreeCAD put it.
+pub(super) fn try_add(
+    sk: &mut Sketch,
+    doc: &mut Document,
+    k: ConstraintKind,
+    held: &SolveReport,
+    geometry: &Sketch,
+) -> Result<Option<SolveReport>, String> {
     let param = match k.value() {
         Some(v) => {
             let (e, unit) = if k.is_angle() { (format!("{} deg", round(v.to_degrees())), "deg") } else { (format!("{} mm", round(v)), "mm") };
@@ -1239,9 +1414,9 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
     }
     let rep = solidcraft_doc::sketch::solve(&mut trial);
     let moved = trial.points.iter().zip(&geometry.points).any(|(a, b)| a.pos.dist(b.pos) > KEPT);
-    if rep.ok() && rep.dof < dof && !moved {
+    if rep.ok() && (rep.dof < held.dof || rep.unheld() < held.unheld()) && !moved {
         *sk = trial;
-        return Ok(Some(rep.dof));
+        return Ok(Some(rep));
     }
     undo(doc, &param);
     Ok(None)
@@ -1424,10 +1599,18 @@ impl Ctx<'_> {
     }
 }
 
+/// Points inside a solid's faces it is compared at, about; at least one a face.
+const COMPARED_POINTS: usize = 1000;
+/// Points along its edges it is compared at besides, at most: a plate with hundreds of holes has
+/// a hundred thousand.
+const COMPARED_EDGE_POINTS: usize = 250;
+/// How much more than the least a measured distance may be (mm).
+const DISTANCE_SLACK: f64 = 1e-6;
+
 /// Bodies match when each rebuilt body has the volume, extent and centroid of one of the file's
-/// solids.
-/// Returns why they do not.
-pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[solidcraft_doc::kernel::Body]) -> Result<(), String> {
+/// solids and its faces lie where that solid's do ([`farthest_apart`]).
+/// Returns what could not be compared, or why they do not match.
+pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[solidcraft_doc::kernel::Body]) -> Result<Vec<String>, String> {
     if rebuilt.len() != file.len() {
         return Err(format!("it rebuilds {} solids where the file has {}", rebuilt.len(), file.len()));
     }
@@ -1435,21 +1618,94 @@ pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[so
         let m = solidcraft_doc::kernel::measure(b).map_err(|e| e.to_string())?;
         Ok((m.volume, m.bbox.min, m.bbox.max, m.centroid))
     };
-    let mut theirs: Vec<Option<(f64, Vec3, Vec3, Vec3)>> = file.iter().map(|b| key(b).ok()).collect();
+    let mut theirs: Vec<_> = file.iter().map(|b| key(b).ok().map(|k| (k, b))).collect();
+    let mut warnings = Vec::new();
     for b in rebuilt {
         let (v, lo, hi, c) = key(b)?;
-        let size = (hi - lo).len().max(1.0);
-        let close = |a: Vec3, b: Vec3| (a - b).len() < 1e-4 * size;
-        let found = theirs.iter_mut().find(|t| {
-            t.as_ref()
-                .is_some_and(|(tv, tlo, thi, tc)| (v - tv).abs() <= 1e-4 * tv.abs().max(1.0) && close(lo, *tlo) && close(hi, *thi) && close(c, *tc))
-        });
-        match found {
-            Some(slot) => *slot = None,
-            None => return Err(format!("a rebuilt solid (volume {:.3} mm³) matches none of the file's", v)),
+        let near = 1e-4 * (hi - lo).len().max(1.0);
+        let close = |a: Vec3, b: Vec3| (a - b).len() < near;
+        let mut elsewhere = None;
+        let mut found = None;
+        for (i, t) in theirs.iter().enumerate() {
+            let Some(((tv, tlo, thi, tc), their)) = t else { continue };
+            if !((v - tv).abs() <= 1e-4 * tv.abs().max(1.0) && close(lo, *tlo) && close(hi, *thi) && close(c, *tc)) {
+                continue;
+            }
+            let apart = farthest_apart(b, their, (hi - lo).len())?;
+            match apart.farthest {
+                Some((d, at)) if d > near => elsewhere = elsewhere.or(Some((d, at))),
+                _ => {
+                    found = Some((i, apart.unmeasured));
+                    break;
+                }
+            }
+        }
+        match (found, elsewhere) {
+            (Some((i, unmeasured)), _) => {
+                if let Some(slot) = theirs.get_mut(i) {
+                    *slot = None;
+                }
+                if unmeasured > 0 {
+                    warnings.push(format!("the place of {unmeasured} faces of the rebuilt solids could not be compared with the file's"));
+                }
+            }
+            (None, Some((d, at))) => {
+                return Err(format!(
+                    "a rebuilt solid has the volume of the file's (volume {v:.3} mm³), but its faces lie elsewhere: up to {d:.3} mm apart, at ({:.3}, {:.3}, {:.3})",
+                    at.x, at.y, at.z
+                ));
+            }
+            (None, None) => return Err(format!("a rebuilt solid (volume {v:.3} mm³) matches none of the file's")),
         }
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// How far two solids' faces lie apart ([`farthest_apart`]).
+struct Apart {
+    /// The largest distance found (mm), and the point it is at.
+    farthest: Option<(f64, Vec3)>,
+    /// Faces with no point that could be measured.
+    unmeasured: usize,
+}
+
+/// The largest distance from a point of one solid's faces to the other's faces, both ways, so
+/// that a face only one of them has counts whichever it is. The points are the faces' own, on
+/// their surfaces inside their trims and along their edges, at least one a face; the distances
+/// are to the trimmed faces. So neither how the faces are numbered or split nor where a
+/// cylinder's seam lies matters.
+fn farthest_apart(a: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body, size: f64) -> Result<Apart, String> {
+    use solidcraft_doc::kernel::KernelError;
+    let mut apart = Apart { farthest: None, unmeasured: 0 };
+    for (from, to) in [(a, b), (b, a)] {
+        let faces = from.face_count();
+        let mut measured = vec![false; faces];
+        let read = from.area_samples(size.max(1.0) / 50.0, COMPARED_POINTS, solidcraft_kernel::api::AreaPart::ALL).and_then(|made| {
+            // (a point along an edge stands for no area)
+            let (inside, edges): (Vec<_>, Vec<_>) = made.points.into_iter().partition(|p| p.area > 0.0);
+            let every = edges.len().div_ceil(COMPARED_EDGE_POINTS).max(1);
+            let (faces, points): (Vec<usize>, Vec<Vec3>) =
+                inside.iter().chain(edges.iter().step_by(every)).map(|p| (p.face, Vec3::new(p.point[0], p.point[1], p.point[2]))).unzip();
+            let distances = to.surface_distances(&points, DISTANCE_SLACK)?;
+            for ((p, face), d) in points.iter().zip(faces).zip(distances) {
+                let Some((d, _)) = d else { continue };
+                if let Some(m) = measured.get_mut(face) {
+                    *m = true;
+                }
+                if apart.farthest.is_none_or(|(most, _)| d > most) {
+                    apart.farthest = Some((d, *p));
+                }
+            }
+            Ok(())
+        });
+        match read {
+            Err(e @ KernelError::Stopped(_)) => return Err(e.to_string()),
+            Err(e) => log::warn!("the place of a rebuilt solid's faces: {e}"),
+            Ok(()) => {}
+        }
+        apart.unmeasured += measured.iter().filter(|m| !**m).count();
+    }
+    Ok(apart)
 }
 
 /// Bodies the document builds, by name, in its order.

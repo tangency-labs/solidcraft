@@ -456,6 +456,30 @@ impl Reduced {
         }
         out
     }
+
+    /// One basis vector (length `cols`) per free column of the reduced matrix.
+    pub fn null_basis(&self) -> Vec<Vec<f64>> {
+        let mut row_of = vec![None; self.a.cols];
+        for (r, c) in self.pivots.iter().enumerate() {
+            if let Some(slot) = row_of.get_mut(*c) {
+                *slot = Some(r);
+            }
+        }
+        let mut out = Vec::new();
+        for f in (0..self.a.cols).filter(|c| row_of.get(*c).is_some_and(Option::is_none)) {
+            let mut v = vec![0.0; self.a.cols];
+            if let Some(slot) = v.get_mut(f) {
+                *slot = 1.0;
+            }
+            for (r, pc) in self.pivots.iter().enumerate() {
+                if let Some(slot) = v.get_mut(*pc) {
+                    *slot = -self.a.get(r, f);
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
 }
 
 /// One vector of `j`'s null space that mixes all of it: the sum of the null-space basis vectors
@@ -874,6 +898,23 @@ mod tests {
                 "| {name} | {old} | {new} | {:.1}x |",
                 old as f64 / new.max(1) as f64
             );
+        }
+    }
+
+    #[test]
+    fn null_basis_spans_free_columns() {
+        let mut j = Mat::zeros(2, 4);
+        j.set(0, 0, 1.0);
+        j.set(0, 1, 2.0);
+        j.set(1, 2, 1.0);
+        j.set(1, 3, -3.0);
+        let basis = Reduced::of(&j, 1e-7).null_basis();
+        assert_eq!(basis.len(), 2);
+        for v in &basis {
+            for r in 0..j.rows {
+                let s: f64 = (0..j.cols).map(|c| j.get(r, c) * v[c]).sum();
+                assert!(s.abs() < 1e-12, "not in null space: {v:?}");
+            }
         }
     }
 }

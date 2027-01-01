@@ -4,26 +4,138 @@
 //! properties, assembly mass and exports leave them out; they become bodies of the model only
 //! through "Convert to Bodies" (`weld.to_bodies`, #24180 W78), when the user asks for it.
 //!
-//! What the design itself knows of them: the colour they are shown in ([`BEAD_COLOR`]), and the
+//! What the design itself knows of them: the
 //! rigid motion that carries a weld's beads along with its parts moved as one, a weldment moved
-//! with no build ([`carried_motion`]).
+//! with no build ([`carried_motion`]), and the finished beads its file keeps beside the model, as
+//! exact B-rep, so that opening it builds no weld again ([`SavedBeads`]).
 
 use std::collections::BTreeSet;
 
 use crate::weld::WeldSettings;
+use crate::weld_build::WeldNotice;
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
+use solidcraft_geom::Aabb3;
+use solidcraft_kernel::Body;
 
-use crate::{Mat, ModelBody, ModelState};
+use crate::{Mat, ModelBody, ModelState, SavedModel};
 
-/// The colour a weld bead is shown in (sRGB, 0–1): a dark bronze, apart from the default grey of
-/// the parts.
-pub const BEAD_COLOR: [f32; 3] = [0.70, 0.45, 0.22];
+/// The finished beads of weld `weld` as the design's file keeps them (W206): the solids, and what telling
+/// whether they still stand, and what the user is told of them, would take a build for.
+pub struct SavedBeads {
+    pub weld: u64,
+    pub bodies: Vec<Body>,
+    /// What the builder told of them: the weld's symbol and status follow it.
+    pub notices: Vec<WeldNotice>,
+    /// The boxes of the weld's parts, its fixed points and its beads.
+    pub region: Vec<Aabb3>,
+    /// The parts the beads touch besides the picked ones.
+    pub touches: BTreeSet<String>,
+    /// Another build made them, and this file keeps them as they were saved: they are compared again when it opens.
+    pub as_saved: bool,
+}
+
+/// [`SavedBeads`] among a saved model's records: its solids by their place in [`SavedModel::bodies`].
+#[derive(Serialize, Deserialize)]
+struct BeadRecord {
+    weld: u64,
+    bodies: Vec<usize>,
+    notices: Vec<WeldNotice>,
+    region: Vec<Aabb3>,
+    touches: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    as_saved: bool,
+}
+
+/// The records' list of [`BeadRecord`]s. No state holds these solids, so a model thinned to fit its file
+/// ([`SavedModel::thinned`]) keeps neither: beads are the first thing a file without room leaves out.
+pub(crate) const RECORDS: &str = "weld_beads";
+
+/// The whole numbers in `told` (counts, places in a list), all added up.
+fn counts(told: &serde_json::Value) -> u64 {
+    match told {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        serde_json::Value::Array(list) => list.iter().map(counts).fold(0, u64::saturating_add),
+        serde_json::Value::Object(fields) => fields.values().map(counts).fold(0, u64::saturating_add),
+        _ => 0,
+    }
+}
+
+impl SavedModel {
+    /// This model with the finished beads of the design's welds, after its own bodies.
+    #[must_use]
+    pub fn with_weld_beads(mut self, beads: Vec<SavedBeads>) -> SavedModel {
+        let mut list = Vec::new();
+        for SavedBeads { weld, bodies, notices, region, touches, as_saved } in beads {
+            let first = self.bodies.len();
+            let record = BeadRecord { weld, bodies: (first..first + bodies.len()).collect(), notices, region, touches, as_saved };
+            if let Ok(record) = serde_json::to_value(record) {
+                self.bodies.extend(bodies);
+                list.push(record);
+            }
+        }
+        if !list.is_empty()
+            && let Some(records) = self.records.as_object_mut()
+        {
+            records.insert(RECORDS.into(), list.into());
+        }
+        self
+    }
+
+    /// The finished beads this model keeps. A weld whose record cannot be read is left out: it is built.
+    pub fn weld_beads(&self) -> Vec<SavedBeads> {
+        self.bead_records().filter_map(|r| self.beads_of(r)).collect()
+    }
+
+    /// This model without the beads of the welds that hold a solid marked in `unusable` (by its place in
+    /// [`SavedModel::bodies`]): one that cannot be stored exactly costs its own weld a build, never the
+    /// model a state. With it, the places its solids have in this one. `None` when no weld holds one.
+    pub fn without_weld_beads(&self, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>)> {
+        let lost = |r: &BeadRecord| r.bodies.iter().any(|i| unusable.get(*i) == Some(&true));
+        let (lost, stay): (Vec<BeadRecord>, Vec<BeadRecord>) = self.bead_records().partition(lost);
+        if lost.is_empty() {
+            return None;
+        }
+        let first = lost.iter().chain(&stay).flat_map(|r| r.bodies.iter().copied()).min()?;
+        let kept = (0..first).chain(stay.iter().flat_map(|r| r.bodies.iter().copied())).collect();
+        let mut records = self.records.clone();
+        records.as_object_mut()?.remove(RECORDS);
+        let bodies = self.bodies.get(..first)?.to_vec();
+        let beads = stay.into_iter().filter_map(|r| self.beads_of(r)).collect();
+        Some((SavedModel { records, bodies }.with_weld_beads(beads), kept))
+    }
+
+    /// The records of beads that can be read, of a file nothing vouches for. Each solid is one weld's bead,
+    /// once: a record that repeats one, or names one that is not there, is refused. So is one whose counts
+    /// added up are past a `u32`: what is told of a weld adds some of them, or one to them, in a `u32` or a
+    /// `usize`, which is no wider in the browser.
+    fn bead_records(&self) -> impl Iterator<Item = BeadRecord> + '_ {
+        crate::weld_build::start_reading();
+        let mut free = vec![true; self.bodies.len()];
+        let list = self.records.get(RECORDS).and_then(serde_json::Value::as_array);
+        list.into_iter()
+            .flatten()
+            .filter(|r| r.get("notices").is_some_and(|told| counts(told) < u64::from(u32::MAX)))
+            .filter_map(|r| BeadRecord::deserialize(r).ok())
+            .filter(move |r| r.bodies.iter().all(|i| free.get_mut(*i).is_some_and(std::mem::take)))
+    }
+
+    fn beads_of(&self, record: BeadRecord) -> Option<SavedBeads> {
+        let BeadRecord { weld, bodies, notices, region, touches, as_saved } = record;
+        let bodies: Vec<Body> = bodies.into_iter().map(|i| self.bodies.get(i).cloned()).collect::<Option<_>>()?;
+        (!bodies.is_empty()).then_some(SavedBeads { weld, bodies, notices, region, touches, as_saved })
+    }
+}
 
 /// The one rigid motion that took every part weld `settings` names from `was` to `now`, each the
 /// same part moved and its shape as it was: the weld's beads moved by it are its beads on `now`,
 /// with no build (#24180: a weldment moved as one). `None` when a pick names no part, a part is
-/// missing or changed, or the parts moved apart.
+/// missing or changed, or the parts moved apart, and for a weld between limits (W32), which may not have
+/// moved along: it is built.
 pub fn carried_motion(settings: &WeldSettings, was: &ModelState, now: &ModelState) -> Option<Mat> {
+    if settings.limits.is_some() {
+        return None;
+    }
     let names: BTreeSet<&str> = settings.picks.values().flatten().map(|p| p.body.as_deref()).collect::<Option<_>>()?;
     let mut motion: Option<Mat> = None;
     for name in names {
@@ -60,6 +172,10 @@ fn moved_from(now: &ModelBody, was: &ModelBody) -> Option<Mat> {
     if !(0..n).all(|i| a.vertex_point(i).zip(b.vertex_point(i)).is_some_and(|(p, q)| lies_at(p, q))) {
         return None;
     }
+    // the very record moved: nothing to integrate (a mass took 60 ms a part of a frame)
+    if b.is_moved_from(a, &m) {
+        return Some(m);
+    }
     let (Ok(before), Ok(after)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else { return None };
     let size = before.bbox.diagonal().max(1.0);
     let same = |u: f64, v: f64, unit: f64| (u - v).abs() <= SAME_SHAPE * unit;
@@ -77,6 +193,7 @@ const SAME_SHAPE: f64 = 1e-7;
 /// of one rigid motion worked out two ways, far below any bead's accuracy.
 const SAME: f64 = 1e-9;
 
-fn same_motion(a: &Mat, b: &Mat) -> bool {
+/// Whether `a` and `b` are one motion, but for rounding.
+pub fn same_motion(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }

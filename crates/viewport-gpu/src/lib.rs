@@ -17,6 +17,7 @@
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
+use cad_geom::affine::{apply_point, homogeneous_about, near_point};
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -148,11 +149,16 @@ pub fn describe_error(error: &wgpu::Error) -> String {
     }
 }
 
-/// The error the scopes caught ([`preferred_error`]), described.
-fn caught(mut scopes: ErrorScopes) -> Option<String> {
+/// The error the scopes caught ([`preferred_error`]).
+fn caught_error(mut scopes: ErrorScopes) -> Option<wgpu::Error> {
     // All popped before choosing, so none is left to drop out of order.
     let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
-    preferred_error(errors).as_ref().map(describe_error)
+    preferred_error(errors)
+}
+
+/// The error the scopes caught ([`caught_error`]), described.
+fn caught(scopes: ErrorScopes) -> Option<String> {
+    caught_error(scopes).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,
@@ -164,8 +170,8 @@ pub fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: w
     let size = (len.div_ceil(wgpu::COPY_BUFFER_ALIGNMENT) * wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
     let scopes = error_scopes(device);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
-    if let Some(error) = caught(scopes) {
-        return Err(GpuError::Render(error));
+    if let Some(error) = caught_error(scopes) {
+        return Err(GpuError::refused(&error));
     }
     // The whole padded size: a mapped range must be a multiple of the alignment too.
     // The mapped range starts zeroed, so only the contents are copied and the padding stays zero.
@@ -315,6 +321,9 @@ pub enum GpuError {
     Failed(String),
     #[error("the GPU render failed: {0}")]
     Render(String),
+    /// The device had no memory for a buffer ([`buffer_init`]).
+    #[error("the GPU render failed: GPU out of memory")]
+    OutOfMemory,
     #[error("the GPU tessellation pipeline could not be created: {0}")]
     Pipeline(String),
     #[error("not supported yet: {0}")]
@@ -325,6 +334,17 @@ pub enum GpuError {
     PoleNodes { face: u32 },
     #[error("the GPU device was lost (the graphics driver was reset); it can't draw again")]
     DeviceLost,
+}
+
+impl GpuError {
+    /// What a refused buffer is: running out of memory keeps its own kind, so a caller can tell it
+    /// from a device that is gone.
+    fn refused(error: &wgpu::Error) -> Self {
+        match error {
+            wgpu::Error::OutOfMemory { .. } => Self::OutOfMemory,
+            other => Self::Render(describe_error(other)),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, GpuError>;
@@ -518,8 +538,9 @@ impl TessGpu {
         }
         let (d, queue) = (&self.device, &self.queue);
         let count = word(packed.count)?;
-        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // Whole words at a time: byte by byte, a large assembly's upload spent most of its time here.
+        let words = |v: &[u32]| v.iter().map(|x| x.to_le_bytes()).collect::<Vec<[u8; 4]>>().into_flattened();
+        let floats = |v: &[f32]| v.iter().map(|x| x.to_le_bytes()).collect::<Vec<[u8; 4]>>().into_flattened();
         let params = tess_buffer::<[u32; 4]>(d, queue, "tess params", words(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
         let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", words(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
         let data = tess_buffer::<f32>(d, queue, "tess data", floats(&packed.data), wgpu::BufferUsages::STORAGE)?;
@@ -749,12 +770,30 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[6] = word(data.len())?;
                 data.extend(knots[1].iter().map(|k| *k as f32));
                 head[7] = word(data.len())?;
-                data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
+                match near_point(ctrl) {
+                    Some(o) => {
+                        data.extend(homogeneous_about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        head[8] = word(data.len())?;
+                        data.extend(o.map(|x| x as f32));
+                    }
+                    None => data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32))),
+                }
             }
             PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
                 head[0] = 2;
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
+                // (one drawn far from the origin turns about its own axis point, put back by the transform)
+                let own = near_point(profile.ctrl).map(|_| homogeneous_about(profile.ctrl, origin.into()));
+                let (origin, transform) = if own.is_some() {
+                    let [a, b, c] = transform;
+                    let map = [[a[0], b[0], c[0], 0.0], [a[1], b[1], c[1], 0.0], [a[2], b[2], c[2], 0.0], [a[3], b[3], c[3], 1.0]];
+                    let at = apply_point(&map, origin.into());
+                    (Vec3::ZERO, [[a[0], a[1], a[2], at[0]], [b[0], b[1], b[2], at[1]], [c[0], c[1], c[2], at[2]]])
+                } else {
+                    (origin, transform)
+                };
+                let profile = PlanCurve { degree: profile.degree, knots: profile.knots, ctrl: own.as_deref().unwrap_or(profile.ctrl) };
                 let (k, c) = push_curve(&mut data, &profile)?;
                 head[5] = k;
                 head[7] = c;

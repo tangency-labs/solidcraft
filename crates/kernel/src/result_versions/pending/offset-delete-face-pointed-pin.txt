@@ -1,1 +1,0 @@
-offset: Delete Face on the top of a chamfered pin under an overhang is refused instead of overlapping the roof (#16449)

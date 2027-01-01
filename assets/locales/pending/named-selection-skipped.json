@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.named_selection_skipped": "{name}: saved items not selected, as they can no longer be found in the design: {count}."
+  },
+  "ar": {
+    "ui.named_selection_skipped": "{name}: عناصر محفوظة لم تُحدَّد لأنه لم يعد بالإمكان العثور عليها في التصميم: {count}."
+  },
+  "de": {
+    "ui.named_selection_skipped": "{name}: Nicht ausgewählte gespeicherte Elemente, da sie in der Konstruktion nicht mehr gefunden werden: {count}."
+  },
+  "he": {
+    "ui.named_selection_skipped": "{name}: פריטים שמורים שלא נבחרו, כי כבר לא ניתן למצוא אותם בתכן: {count}."
+  },
+  "ja": {
+    "ui.named_selection_skipped": "{name}: 設計内に見つからないため選択されなかった保存項目: {count}。"
+  },
+  "ko": {
+    "ui.named_selection_skipped": "{name}: 설계에서 더 이상 찾을 수 없어 선택되지 않은 저장 항목: {count}개."
+  },
+  "vi": {
+    "ui.named_selection_skipped": "{name}: số mục đã lưu không được chọn vì không còn tìm thấy trong thiết kế: {count}."
+  },
+  "zh": {
+    "ui.named_selection_skipped": "{name}：因在设计中找不到而未选中的已保存项目数：{count}。"
+  }
+}

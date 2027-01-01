@@ -139,7 +139,7 @@ fn spec(p: &Value, cmd: &str) -> Result<(GearSpec, Extent)> {
     if double && g.internal {
         return Err(bad(cmd, "`double_helical` is for external gears"));
     }
-    // The sweep that twists the teeth turns at most four times.
+    // Four turns at most, well within what the sweep that twists the teeth takes.
     if twist_over(&g, helix, width).abs() > 1440.0 {
         return Err(bad(cmd, "the teeth would turn more than four times over the face width: use a smaller helix angle or a thinner gear"));
     }
@@ -188,10 +188,17 @@ fn sketch_profile(s: &mut Session, g: &GearSpec, teeth: bool, circle: Option<(f6
 
 /// Turn a profile sketch into material: straight for a spur gear; for a helical one, a sweep along
 /// the gear's axis that turns the profile. A double helical gear is one half and its mirror.
-fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: &str, cmd: &str) -> Result<()> {
+/// `body_name` names the body a `new` operation makes.
+fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: &str, body_name: Option<&str>, cmd: &str) -> Result<()> {
+    let named = |mut p: Value| {
+        if let Some(name) = body_name {
+            p["body_name"] = json!(name);
+        }
+        p
+    };
     if e.helix == 0.0 {
         let distance = format!("{} mm", e.width);
-        s.execute("solid.extrude", &json!({"sketch": profile, "distance": distance, "direction": "positive", "operation": operation}))?;
+        s.execute("solid.extrude", &named(json!({"sketch": profile, "distance": distance, "direction": "positive", "operation": operation})))?;
         return Ok(());
     }
     let length = if e.double { e.width / 2.0 } else { e.width };
@@ -202,7 +209,7 @@ fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: 
     s.execute("sketch.finish", &json!({}))?;
     let twist = format!("{} deg", twist_over(g, e.helix, length));
     let swept =
-        s.execute("solid.sweep", &json!({"sketch": profile, "path_sketch": path, "path": [curve], "twist": twist, "operation": operation}))?;
+        s.execute("solid.sweep", &named(json!({"sketch": profile, "path_sketch": path, "path": [curve], "twist": twist, "operation": operation})))?;
     if e.double {
         // The half just swept, by the name the sweep made it under: the reply's `bodies` lists
         // every body in the design, so its first may be another gear's (or, in an edit's probe,
@@ -219,20 +226,21 @@ fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: 
 
 /// The gear's teeth as sketch and extrusion in the active component. An external gear is its tooth
 /// outline, with an axle hole cut through it. An internal gear is the ring's disc with the tooth
-/// outline cut through it. Helical teeth are a twisted sweep in place of the extrusion.
-fn build(s: &mut Session, g: &GearSpec, e: &Extent, cmd: &str) -> Result<()> {
+/// outline cut through it. Helical teeth are a twisted sweep in place of the extrusion. Each is
+/// one body, called `body_name` or the next free name.
+fn build(s: &mut Session, g: &GearSpec, e: &Extent, body_name: Option<&str>, cmd: &str) -> Result<()> {
     let straight = Extent { helix: 0.0, double: false, ..*e };
     if g.internal {
         let disc = sketch_profile(s, g, false, Some((g.root_radius() + e.rim, 0.0)), cmd)?;
-        solidify(s, g, &straight, disc, "new", cmd)?;
+        solidify(s, g, &straight, disc, "new", body_name, cmd)?;
         let teeth = sketch_profile(s, g, true, None, cmd)?;
-        solidify(s, g, e, teeth, "cut", cmd)?;
+        solidify(s, g, e, teeth, "cut", None, cmd)?;
     } else {
         let teeth = sketch_profile(s, g, true, None, cmd)?;
-        solidify(s, g, e, teeth, "new", cmd)?;
+        solidify(s, g, e, teeth, "new", body_name, cmd)?;
         if e.bore > 0.0 {
             let hole = sketch_profile(s, g, false, Some((e.bore / 2.0, e.bore_offset)), cmd)?;
-            solidify(s, g, &straight, hole, "cut", cmd)?;
+            solidify(s, g, &straight, hole, "cut", None, cmd)?;
         }
     }
     Ok(())
@@ -296,7 +304,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
     // A component takes its name trimmed, and a blank one is numbered: the reply says what it is called.
     let name = s.doc.components.iter().find(|x| x.id == comp).map_or(name, |x| x.name.clone());
-    build(s, &g, &ext, cmd)?;
+    build(s, &g, &ext, None, cmd)?;
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     s.execute("component.activate", &json!({"component": active}))?;
     reply(&g, comp, occ, name)
@@ -335,7 +343,7 @@ fn gear_features(s: &Session, g: &GearSpec, e: &Extent, profile: Option<u64>, cm
     let mut probe = s.scratch();
     let c = probe.execute("component.create", &json!({"name": "probe", "grounded": false}))?;
     let comp = c["component"].as_u64().unwrap_or(0);
-    build(&mut probe, g, e, cmd)?;
+    build(&mut probe, g, e, None, cmd)?;
     let mut kinds: Vec<_> = probe.doc.features.iter().filter(|f| f.component == comp).map(|f| f.kind.clone()).collect();
     if let (Some(id), [FeatureKind::Sketch { .. }, FeatureKind::Extrude { sketch, .. }]) = (profile, kinds.as_mut_slice()) {
         *sketch = solidcraft_doc::SketchId(id);
@@ -513,6 +521,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let held = s.doc.hold_feature_configuration(ids);
         let old_kinds = super::parts::feature_kinds(s, ids);
         let drawn = super::parts::outlines(s, ids);
+        // Material, colour and other settings are saved by the body's name: the new teeth take it (#42639).
+        let body_name = ids.iter().filter_map(|id| s.doc.feature(*id)).flat_map(|f| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
         for id in ids.iter().rev() {
             // A sketch goes with its extrude, so one already gone is no failure; any other is.
             if s.doc.feature(*id).is_none() {
@@ -524,7 +534,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.execute("component.activate", &json!({"component": comp}))?;
-        build(s, &g, &ext, cmd)?;
+        build(s, &g, &ext, body_name.as_deref(), cmd)?;
         let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
         let new_kinds = super::parts::feature_kinds(s, &made);
         s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));

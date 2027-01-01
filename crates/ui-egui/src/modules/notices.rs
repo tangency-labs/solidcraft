@@ -147,21 +147,33 @@ impl Notices {
             add("drag_limit", message("ui.sketch_drag_limit"), Persistent, &|n| n.severity = Severity::Warning);
         }
         if let Some((text, at, error)) = &app.status
-            && (*error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
+            && (*error || !app.status_is_tool_hint || (app.preferences.sketch_tool_hints && crate::workspace::tool_receives_input(app)))
         {
             let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
             let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
-            add(&key, Text::User(text.clone()), lifetime, &|n| {
+            let import = crate::prefs::import_limit_notice(app);
+            let offer_settings = import.is_some();
+            add(&key, Text::User(import.unwrap_or_else(|| text.clone())), lifetime, &|n| {
                 if *error {
                     n.severity = Severity::Error;
                 }
                 if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.offers_rebuilt() {
-                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
-                    } else if app.status_save_sc {
+                    if let Some(offer) = crate::dim_view::DrivingOffer::current(app) {
+                        let label =
+                            Text::Msg { id: MessageId("sketch.make_driving".into()), args: [("name".into(), Arg::Text(offer.name.clone()))].into() };
+                        n.respond("make_driving", label, primary, Some(message("sketch.make_driving_tip")));
+                    } else if app.offers_rebuilt() {
+                        // (a weld's bead is kept by no features)
+                        let tip = (!app.session.kept_as_saved().is_empty()).then(|| message("kept_body.use_rebuilt_tip"));
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, tip);
+                    } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
+                    } else if offer_settings {
+                        n.respond("import_settings", message("prefs.open_import_settings"), primary, None);
+                    } else if *error && app.offers_convert_mesh().is_some() {
+                        n.respond("convert_mesh", message("cmd.mesh_convert"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
@@ -170,9 +182,19 @@ impl Notices {
                 n.dismiss();
             });
         }
+        for (key, text) in crate::drawing_workspace::projection_notices(app) {
+            add(&key, Text::User(text), Persistent, &Notice::dismiss);
+        }
         if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
-            let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
+            let seconds = ("seconds".to_string(), Arg::Text(format!("{seconds:.0}")));
+            let text = match crate::weld_wait::first(app) {
+                Some((name, weld)) => {
+                    let (name, weld) = (("name".to_string(), Arg::Text(name)), ("weld".to_string(), Arg::Text(weld)));
+                    Text::Msg { id: MessageId("ui.weld.move_waits".into()), args: [name, weld, seconds].into() }
+                }
+                None => Text::Msg { id: MessageId("dialog.computing".into()), args: [seconds].into() },
+            };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
                 if app.can_cancel_computing() {
                     n.respond("cancel", message("ui.cancel"), None, None);
@@ -306,19 +328,36 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("wheel_hint", "zoom") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Zoom),
         ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
         ("status", "messages") => app.messages.open = true,
+        ("status", "import_settings") => crate::prefs::open_import_limit(app),
+        ("status", "convert_mesh") => {
+            let body = app.offers_convert_mesh().map(str::to_owned);
+            app.status = None;
+            app.status_refused_mesh = None;
+            if let Some(body) = body {
+                crate::mesh_refusal::open_on(app, crate::mesh_refusal::CONVERT, &body);
+            }
+        }
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
-            if app.run("edit.undo", serde_json::json!({})).is_ok() {
+            // (the step this message is about, not a command that waits for a weld's bead)
+            if app.run_now("edit.undo", serde_json::json!({})).is_ok() {
                 undo = UndoClass::Document;
             }
         }
         ("status", "save") => {
+            let offered = app.offers_save_sc();
             app.status = None;
             app.status_save_sc = false;
-            let name = app.session.save_as_name();
-            crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            if offered {
+                let name = app.session.save_as_name();
+                crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            }
         }
+        ("status", "make_driving") => match crate::dim_view::DrivingOffer::accept(app) {
+            Ok(()) => undo = UndoClass::Document,
+            Err(error) => app.set_status(error, true),
+        },
         ("status", "use_rebuilt") => {
             let offered = app.offers_rebuilt();
             app.status = None;
@@ -337,8 +376,10 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status_undo = false;
             app.status_save_sc = false;
             app.status_use_rebuilt = false;
+            app.status_refused_mesh = None;
             app.status_sticky_at = None;
         }
+        ("other_projection", "dismiss") => crate::drawing_workspace::close_projection_notice(app, id.as_str()),
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
         ("computing", "dismiss") => app.notice_frame.dismissed_computing = Some(id.clone()),
         ("computing", "cancel") => {

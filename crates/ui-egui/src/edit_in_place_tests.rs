@@ -152,6 +152,62 @@ fn a_selected_configuration_opens_on_its_row_and_restores_the_saved_row_on_finis
     assert!((component_volume(&f.app.session, saved_link) - 7000.0).abs() < 1e-6);
 }
 
+/// W966: the row the edit asks for is put on once the part's weld beads are there, and the edit starts by itself.
+#[test]
+fn an_edit_starts_after_the_weld_beads_w966() {
+    let mut f = assembly("start-after-weld");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    f.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let held = crate::weld_wait::hold();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && f.app.edit_in_place.pending.is_some() && f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+    assert!(!f.app.home.open && f.app.status.as_ref().is_some_and(|(_, _, error)| !*error), "the part is open: no failed open (H15)");
+    drop(held);
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.pending.is_none() && f.app.edit_in_place.active.is_some());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+}
+
+/// W960: putting the saved row back may move a part a weld holds. Finish Edit waits for the bead with nothing changed,
+/// goes on by itself, and is dropped where the part was edited since.
+#[test]
+fn finish_edit_waits_for_the_weld_beads_w960() {
+    let mut f = assembly("finish-after-weld");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    let small = |x: i32| json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"});
+    f.app.run("solid.box", small(40)).unwrap();
+    f.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+
+    let held = crate::weld_wait::hold();
+    let steps = f.app.session.undo.len();
+    finish(&mut f.app);
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.finish_after_weld.is_some() && f.app.edit_in_place.finish_after_save.is_none());
+    assert_eq!((f.app.session.doc.configs.active.as_deref(), f.app.session.undo.len()), (Some("Long"), steps));
+    // (edited on: the finish asked for before is dropped)
+    f.app.session.execute("solid.box", &small(60)).unwrap();
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.finish_after_weld.is_none() && f.app.edit_in_place.active.is_some());
+
+    finish(&mut f.app);
+    drop(held);
+    settle(&mut f.app);
+    assert!(f.app.edit_in_place.active.is_none() && showing(&f.app, &f.folder.join("case.solidcraft")));
+    let mut reopened = solidcraft_engine_app::session();
+    reopened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    assert_eq!(reopened.doc.configs.active.as_deref(), Some("Short"));
+    // Short 10x20x30 and two boxes of 1000.
+    assert!((volume_of(&reopened, "") - 8000.0).abs() < 1e-6, "{}", volume_of(&reopened, ""));
+}
+
 #[test]
 fn a_selected_configuration_matching_the_saved_row_edits_and_finishes_cleanly() {
     let mut f = assembly("config-matching-saved");
@@ -1554,6 +1610,32 @@ fn the_ribbon_button_reads_finish_edit_not_a_surface_finish() {
     assert_eq!(solidcraft_ui_text::Locale::for_language("de").label(label), "Bearbeitung beenden");
     for language in ["ar", "he", "ja", "vi", "zh"] {
         assert_ne!(solidcraft_ui_text::Locale::for_language(language).label(label), label, "{language}");
+    }
+}
+
+/// #38007: "Finish" ends a mode in every language; a surface finish has its own text. One entry for
+/// both made the green check mark of Assemble mode read "Oberfläche" in German.
+#[test]
+fn the_button_that_ends_a_mode_is_no_surface_finish_in_any_language() {
+    crate::i18n::install();
+    let button = |language: &str, id: &str| {
+        let label = crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+        solidcraft_ui_text::Locale::for_language(language).label(label).to_owned()
+    };
+    for id in ["assemble.finish", "annotation.finish"] {
+        assert_eq!(button("en", id), "Finish");
+        assert_eq!(button("de", id), "Fertigstellen");
+        for catalog in crate::i18n::LOCALES {
+            let surface = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.design_properties.finish");
+            let button = button(catalog.id, id);
+            // Where the button is in English, so may the surface be. Elsewhere an English "Finish"
+            // for the surface is no text of its own: a table heading looks its label up as a
+            // message, and shows the button's word for it.
+            if button != "Finish" {
+                assert_ne!(surface, "Finish", "{}", catalog.id);
+                assert_ne!(button, surface, "{id} in {}", catalog.id);
+            }
+        }
     }
 }
 

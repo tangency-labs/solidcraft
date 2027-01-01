@@ -1,1 +1,0 @@
-blend: the fill where a round or chamfer runs out moves faces with Offset Face, which now also moves a helical wall stored in half-turn faces and the wall beside one, so a fill that was left out or refused there can build (#11377)

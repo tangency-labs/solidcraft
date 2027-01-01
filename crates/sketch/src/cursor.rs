@@ -468,6 +468,9 @@ fn move_cursor_towards(
     if max_abs(&system(&best, &lay, &blocks, &mut x, false).0) >= ACCEPT {
         return false;
     }
+    if !best.sync_group_sources() {
+        return false;
+    }
     // A long linkage with small steps can reach the iteration limit before
     // spending its work allowance. Signal the cut for a retry without
     // charging the steps twice. The engine also checks for actual motion.

@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.weld.data.hint": "تُحفظ مع اللحام بكلماتك. لا تظهر على الرمز.",
+    "ui.weld.data.low_hydrogen": "منخفض الهيدروجين",
+    "ui.weld.data.none": "المعالجة الحرارية، ملاحظة الاختبار",
+    "ui.weld.data.preheat": "التسخين المسبق",
+    "ui.weld.data.pwht": "المعالجة الحرارية بعد اللحام",
+    "ui.weld.data.test_note": "ملاحظة الاختبار"
+  },
+  "he": {
+    "ui.weld.data.hint": "נשמר עם הריתוך, במילים שלך. אינו מוצג בסמל.",
+    "ui.weld.data.low_hydrogen": "דל מימן",
+    "ui.weld.data.none": "טיפול בחום, הערת בדיקה",
+    "ui.weld.data.preheat": "חימום מוקדם",
+    "ui.weld.data.pwht": "טיפול בחום לאחר ריתוך",
+    "ui.weld.data.test_note": "הערת בדיקה"
+  },
+  "ja": {
+    "ui.weld.data.hint": "入力した言葉のまま溶接とともに保存されます。記号には表示されません。",
+    "ui.weld.data.low_hydrogen": "低水素",
+    "ui.weld.data.none": "熱処理、試験の注記",
+    "ui.weld.data.preheat": "予熱",
+    "ui.weld.data.pwht": "溶接後熱処理",
+    "ui.weld.data.test_note": "試験の注記"
+  },
+  "vi": {
+    "ui.weld.data.hint": "Được lưu cùng mối hàn, theo lời của bạn. Không hiện trên ký hiệu.",
+    "ui.weld.data.low_hydrogen": "Hydro thấp",
+    "ui.weld.data.none": "Xử lý nhiệt, ghi chú kiểm tra",
+    "ui.weld.data.preheat": "Nung nóng trước",
+    "ui.weld.data.pwht": "Xử lý nhiệt sau hàn",
+    "ui.weld.data.test_note": "Ghi chú kiểm tra"
+  },
+  "zh": {
+    "ui.weld.data.hint": "按您的原话随焊缝保存。不显示在符号上。",
+    "ui.weld.data.low_hydrogen": "低氢",
+    "ui.weld.data.none": "热处理、检测说明",
+    "ui.weld.data.preheat": "预热",
+    "ui.weld.data.pwht": "焊后热处理",
+    "ui.weld.data.test_note": "检测说明"
+  }
+}
