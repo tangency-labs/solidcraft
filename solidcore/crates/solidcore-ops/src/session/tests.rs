@@ -1381,6 +1381,84 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     set_thread_second_try(own);
 }
 
+/// #39486: a cut whose first answer stands is made once, however many edges it met. One that is
+/// refused is made again only where such an edge was met, and one a later check refuses only where
+/// an edge proved clear was misread. Where the second answer does not hold, the first refusal is the
+/// answer. What an attempt notes reaches the caller through [`reading_contacts`], which gives each
+/// other try readings of its own.
+#[test]
+fn a_cut_is_made_again_only_where_an_edge_beside_a_cylinder_can_have_refused_it() {
+    // what each try answers (a sound body, an unsound one or a refusal), and what the first notes
+    let run = |answers: [std::result::Result<bool, u8>; 2], met: bool, misread: bool| {
+        let mut calls = 0_usize;
+        let answer = settling_cylinder_boundaries(
+            || {
+                calls += 1;
+                reading_contacts(ContactReadings::by(ContactReading::Measured), || {
+                    CONTACTS.with(|c| {
+                        let readings = c.borrow();
+                        let boundaries = readings.cylinder_boundaries();
+                        if met {
+                            boundaries.note_met();
+                        }
+                        if misread {
+                            boundaries.note_misread();
+                        }
+                    });
+                });
+                answers[calls - 1]
+            },
+            std::result::Result::is_err,
+            |r| matches!(r, Ok(true)),
+            |r| matches!(r, Ok(true)),
+        );
+        (answer, calls)
+    };
+    assert_eq!(run([Ok(true), Err(2)], true, true), (Ok(true), 1));
+    assert_eq!(run([Err(1), Ok(true)], true, false), (Ok(true), 2));
+    assert_eq!(run([Err(1), Ok(true)], false, false), (Err(1), 1));
+    assert_eq!(run([Ok(false), Ok(true)], true, true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Ok(true)], true, false), (Ok(false), 1));
+    assert_eq!(run([Err(1), Ok(false)], true, true), (Err(1), 2));
+    assert_eq!(run([Err(1), Err(2)], true, true), (Err(1), 2));
+}
+
+/// #39486: a refused cut in which the hair between two edges was made a closed edge is made again
+/// with that hair as one vertex, and only where that does not hold with the edges apart. So is one
+/// whose body a later check refuses; one that stands is made once.
+#[test]
+fn a_refused_cut_with_a_closed_edge_across_a_gap_is_first_made_again_without_it() {
+    let run = |answers: [std::result::Result<bool, u8>; 3], met: bool| {
+        let mut calls = 0_usize;
+        let answer = settling_cylinder_boundaries(
+            || {
+                calls += 1;
+                CONTACTS.with(|c| {
+                    let readings = c.borrow();
+                    let boundaries = readings.cylinder_boundaries();
+                    boundaries.note_looped();
+                    if met {
+                        boundaries.note_met();
+                    }
+                });
+                answers[calls - 1]
+            },
+            std::result::Result::is_err,
+            |r| matches!(r, Ok(true)),
+            |r| matches!(r, Ok(true)),
+        );
+        (answer, calls)
+    };
+    assert_eq!(run([Ok(true), Err(2), Err(3)], true), (Ok(true), 1));
+    assert_eq!(run([Err(1), Ok(true), Err(3)], true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Ok(true), Err(3)], true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Err(2), Err(3)], false), (Ok(false), 2));
+    assert_eq!(run([Err(1), Err(2), Ok(true)], true), (Ok(true), 3));
+    assert_eq!(run([Err(1), Ok(false), Ok(true)], true), (Ok(true), 3));
+    assert_eq!(run([Err(1), Err(2), Err(3)], true), (Err(1), 3));
+    assert_eq!(run([Err(1), Err(2), Ok(true)], false), (Err(1), 2));
+}
+
 /// #41551: where a thin crossing was withheld, an answer that does not stand or is wrong at a dip of
 /// that curve is made again with it. That answer is taken only where it is right at the dips too, and
 /// else the first is, or its refusal where the dip it lost is far from thin.

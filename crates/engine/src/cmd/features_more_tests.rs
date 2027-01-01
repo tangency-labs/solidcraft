@@ -9615,6 +9615,260 @@ fn a_coil_joined_on_a_flat_face_stands_on_its_centre() {
     assert!(in_body(&s, "Block", [20.0 + 8.0, 15.3, 10.5]), "the spring starts on the face's centre line");
 }
 
+/// A helical V groove cut from a sketch square to its helix, in the bore of a ring or round a rod.
+///
+/// The sketch stands at (`radius`, 0, `start`), its x axis along the radius and its y axis along
+/// (0, -hand·s, c), for `frame` (c, s, hand). The V is `depth` deep into the material and
+/// 2·`half_width` wide where the sketch meets the cylinder, and a block behind it reaches `beyond` into the air.
+/// Its two mouth corners (0, ±half_width) are √(radius² + s²·half_width²) from the axis: a hair
+/// (s²·half_width²/(2·radius)) outside the cylinder.
+struct NormalPlaneGroove {
+    radius: f64,
+    /// The outer radius of the ring whose bore is cut, or `None` for a rod.
+    ring: Option<f64>,
+    height: f64,
+    start: f64,
+    pitch: f64,
+    turns: f64,
+    depth: f64,
+    half_width: f64,
+    beyond: f64,
+    frame: [f64; 3],
+}
+
+impl NormalPlaneGroove {
+    /// The issue's groove (#39486) in a bore of `radius`: a ring 8 high with a 5 mm wall.
+    fn of_the_issue(radius: f64, frame: [f64; 3]) -> Self {
+        Self { radius, ring: Some(radius + 5.0), height: 8.0, start: -2.0, pitch: 4.0, turns: 3.0, depth: 1.3, half_width: 1.5, beyond: 0.5, frame }
+    }
+
+    /// The part whose outer wall is moved after the groove is cut. It builds without a second try.
+    fn of_the_offset_part() -> Self {
+        Self {
+            radius: 28.289,
+            ring: Some(31.238),
+            height: 7.216,
+            start: -1.804,
+            pitch: 3.608,
+            turns: 3.0,
+            depth: 0.983,
+            half_width: 1.229,
+            beyond: 0.369,
+            frame: [0.9997940442365486, 0.020294558608802513, 1.0],
+        }
+    }
+
+    /// The frame square to the helix of `pitch` at `radius`.
+    fn square_to(radius: f64, pitch: f64) -> [f64; 3] {
+        let h = pitch / std::f64::consts::TAU;
+        let long = radius.det_hypot(h);
+        [radius / long, h / long, 1.0]
+    }
+
+    /// What the groove takes away. With h = pitch/2π, the sketch point (u, v) starts at (r + u, -s v, start + c v), and
+    /// the volume it sweeps per radian is c (r + u) + s h. The tool starts below the part and ends above
+    /// it, so every point is inside for height/h radians. The cylinder is at u₀(v) = √(r² - s²v²) - r.
+    ///
+    /// In a bore the section runs from u₀ to a (1 - |v|/b) over -b <= v <= b, so with D = √(r² - s²b²)
+    ///   height/h [c (r a b + a² b/3 + s² b³/3) + s h (a b + 2 r b - b D - r²/s asin(s b/r))].
+    ///
+    /// On a rod it runs from -a (1 - |v|/b) to u₀, up to the v where the two meet, a hair before b:
+    /// with k = a/b and e(v) = r - a + k v, that is e² = r² - s²v², a quadratic. With D = √(r² - s²v²) there
+    ///   height/h [c (r² v - s² v³/3 - (e³ - (r - a)³)/(3 k)) + s h (v D + r²/s asin(s v/r) - (e² - (r - a)²)/k)].
+    fn removed(&self) -> f64 {
+        let (r, a, b) = (self.radius, self.depth, self.half_width);
+        let [c, s, _] = self.frame;
+        let h = self.pitch / std::f64::consts::TAU;
+        let section = if self.ring.is_some() {
+            let d = (r * r - s * s * b * b).sqrt();
+            c * (r * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0) + s * h * (a * b + 2.0 * r * b - b * d - r * r / s * (s * b / r).det_asin())
+        } else {
+            let (k, tip) = (a / b, r - a);
+            let (q, m) = (k * k + s * s, tip * k);
+            let v = ((m * m + q * a * (2.0 * r - a)).sqrt() - m) / q;
+            let (d, e) = ((r * r - s * s * v * v).sqrt(), tip + k * v);
+            c * (r * r * v - s * s * v * v * v / 3.0 - (e * e * e - tip * tip * tip) / (3.0 * k))
+                + s * h * (v * d + r * r / s * (s * v / r).det_asin() - (e * e - tip * tip) / k)
+        };
+        self.height / h * section
+    }
+
+    /// The part cut through `solid.coil`, and its volume, held against the derivation of
+    /// [`Self::removed`]. The groove's walls are fitted, so the volume is held to 1e-4 of what is taken away;
+    /// the fit itself keeps to a hundredth of that on the parts that build without a second try.
+    fn cut(&self) -> (Session, f64) {
+        let [c, s, hand] = self.frame;
+        let (r, b) = (self.radius, self.half_width);
+        let mut session = Session::default();
+        run(
+            &mut session,
+            "solid.cylinder",
+            json!({"radius": self.ring.unwrap_or(r), "height": self.height, "operation": "new", "body_name": "Part"}),
+        );
+        if self.ring.is_some() {
+            run(
+                &mut session,
+                "solid.cylinder",
+                json!({"base": [0, 0, -1], "radius": r, "height": self.height + 2.0, "operation": "cut", "targets": ["Part"]}),
+            );
+        }
+        run(
+            &mut session,
+            "sketch.create",
+            json!({"name": "profile", "plane": {
+                "origin": [r, 0, self.start], "normal": [0, -c, -hand * s], "x_dir": [1, 0, 0], "y_dir": [0, -hand * s, c]
+            }}),
+        );
+        let into = if self.ring.is_some() { 1.0 } else { -1.0 };
+        let (tip, back) = (into * self.depth, -into * self.beyond);
+        run(&mut session, "sketch.line", json!({"points": [[0, -b], [tip, 0], [0, b], [back, b], [back, -b]], "closed": true}));
+        run(&mut session, "sketch.finish", json!({}));
+        // An axis and a pitch both turned round mirror the groove in y; it still climbs along z.
+        run(
+            &mut session,
+            "solid.coil",
+            json!({"sketch": "profile", "axis": [0, 0, hand], "pitch": hand * self.pitch, "revolutions": self.turns, "operation": "cut", "targets": ["Part"]}),
+        );
+        let errors: Vec<_> = session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "r={r}: {errors:?}");
+        let around = self.ring.map_or(r * r, |outside| outside * outside - r * r);
+        let removed = self.removed();
+        let want = std::f64::consts::PI * around * self.height - removed;
+        let got = volume(&mut session);
+        assert!((got - want).abs() <= 1e-4 * removed, "r={r}, hand={hand}: {got} vs {want}");
+        assert_eq!(session.model.state().bodies.len(), 1, "r={r}");
+        (session, got)
+    }
+}
+
+/// How many faces the first body has, as the app counts them (the pieces of one wall are one).
+fn app_faces(s: &mut Session) -> u64 {
+    measure(s)["bodies"][0]["faces"].as_u64().unwrap()
+}
+
+/// The volume of the design of `s` saved and opened again, where every feature builds.
+fn reopened_volume(s: &Session) -> f64 {
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let errors: Vec<_> = reopened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    volume(&mut reopened)
+}
+
+/// The four bores of #39486 that were refused, in the frames the issue gives. The volumes are the
+/// derivation of `NormalPlaneGroove::removed` worked out by hand, taken from π·((r + 5)² - r²)·8.
+#[test]
+fn coil_grooves_a_bore_whose_mouth_corners_lie_a_hair_off_it() {
+    let square = |r| NormalPlaneGroove::square_to(r, 4.0);
+    for (radius, frame, by_hand) in [
+        (32.0, [0.9998021657862524, 0.01989043209985809, 1.0], 7875.8770),
+        (32.5, square(32.5), 7989.2909),
+        (34.0, square(34.0), 8329.5325),
+        (35.0, [0.9998346186948722, 0.018186128210250202, 1.0], 8556.3598),
+        // the last bit of the frame's cosine the other way
+        (35.0, [0.9998346186948721, 0.018186128210250202, 1.0], 8556.3598),
+        // mirrored: this one was refused as a cut that leaves nothing
+        (32.0, [0.9998021657862524, 0.01989043209985809, -1.0], 7875.8770),
+    ] {
+        let (session, got) = NormalPlaneGroove::of_the_issue(radius, frame).cut();
+        assert!((got - by_hand).abs() < 0.1, "r={radius}: {got} vs {by_hand}");
+        assert!(rel(reopened_volume(&session), got) < 1e-8, "r={radius}: another volume once reopened");
+    }
+}
+
+/// A rod with a groove round it, its mouth corners 0.0000178 mm outside the wall. The groove takes
+/// 7763.819 mm³ (`NormalPlaneGroove::removed`). It runs from one end to the other, so the wall is
+/// left as one strip between its two flanks: 5 faces with the two ends.
+#[test]
+fn coil_grooves_a_rod_whose_mouth_corners_lie_a_hair_off_it() {
+    let groove = NormalPlaneGroove {
+        radius: 60.95,
+        ring: None,
+        height: 14.19,
+        start: -4.636,
+        pitch: 8.21,
+        turns: 5.0,
+        depth: 5.566,
+        half_width: 2.173,
+        beyond: 2.783,
+        frame: [0.9997702796377457, 0.02143333742243576, 1.0],
+    };
+    assert!((groove.removed() - 7763.819).abs() < 1e-3, "{}", groove.removed());
+    let (mut session, got) = groove.cut();
+    assert_eq!(app_faces(&mut session), 5);
+    assert!(rel(reopened_volume(&session), got) < 1e-8);
+}
+
+/// Other bores, sizes and pitches, each with its mouth corners 0.00001 to 0.00002 mm off the
+/// cylinder, and one of them mirrored.
+#[test]
+fn coil_grooves_other_bores_with_corners_a_hair_off_them() {
+    for (radius, ring, height, pitch, depth, half_width, hand) in [(40.0, 46.0, 10.0, 5.0, 1.6, 1.9, 1.0), (50.0, 57.0, 12.0, 6.0, 2.0, 2.3, -1.0)] {
+        let [c, s, _] = NormalPlaneGroove::square_to(radius, pitch);
+        let off = radius.det_hypot(s * half_width) - radius;
+        assert!((1e-5..2e-5).contains(&off), "r={radius}: the corners are {off} off");
+        let groove = NormalPlaneGroove {
+            radius,
+            ring: Some(ring),
+            height,
+            start: -pitch / 2.0,
+            pitch,
+            turns: 3.0,
+            depth,
+            half_width,
+            beyond: 0.6,
+            frame: [c, s, hand],
+        };
+        groove.cut();
+    }
+}
+
+/// Bores whose corners lie as near and that always built keep the faces they had: two ends, the outer
+/// wall, what is left of the bore and the groove's two flanks. No face is added for the hair
+/// between a corner and the bore.
+#[test]
+fn coil_grooves_that_built_before_keep_their_faces() {
+    for radius in [31.0, 33.0] {
+        let (mut session, _) = NormalPlaneGroove::of_the_issue(radius, NormalPlaneGroove::square_to(radius, 4.0)).cut();
+        assert_eq!(app_faces(&mut session), 6, "r={radius}");
+    }
+}
+
+/// What follows a groove that always built still works on it. All of it is on the outer wall, which
+/// the groove does not reach, so each changes the volume by what it does to a plain ring of
+/// outer radius R:
+/// - the wall moved out by d adds π·((R + d)² - R²)·height, and leaves 4258.850 mm³;
+/// - a chamfer d on the top edge takes the triangle d²/2, whose centroid is at R - d/3: 2π·(R - d/3)·d²/2;
+/// - a fillet of radius d takes the square d² less a quarter disk, 2π·((R - d)·d²·(1 - π/4) + d³/6).
+#[test]
+fn a_grooved_ring_takes_an_offset_a_chamfer_and_a_fillet() {
+    use std::f64::consts::PI;
+    let (d, groove) = (0.5, NormalPlaneGroove::of_the_offset_part());
+    let (outside, height) = (groove.ring.unwrap(), groove.height);
+
+    let (mut session, before) = groove.cut();
+    assert_eq!(app_faces(&mut session), 6);
+    let kernel_faces = |s: &Session| s.model.state().body("Part").unwrap().body.face_count();
+    let faces = kernel_faces(&session);
+    run(&mut session, "solid.offset_face", json!({"body": "Part", "faces": [[0, -31.238, 3.2472]], "distance": d}));
+    let (after, gain) = (volume(&mut session), PI * ((outside + d) * (outside + d) - outside * outside) * height);
+    assert!((after - before - gain).abs() < 1e-3, "{after} - {before} vs {gain}");
+    assert!((after - 4258.850).abs() < 1e-2, "{after}");
+    assert_eq!((app_faces(&mut session), kernel_faces(&session)), (6, faces));
+
+    let top_edge = [0.0, -outside, height];
+    let chamfered = PI * (outside - d / 3.0) * d * d;
+    let filleted = 2.0 * PI * ((outside - d) * d * d * (1.0 - PI / 4.0) + d * d * d / 6.0);
+    for (command, size, taken) in [("solid.chamfer", "distance", chamfered), ("solid.fillet", "radius", filleted)] {
+        let (mut session, before) = groove.cut();
+        let mut asked = json!({"body": "Part", "edges": [top_edge]});
+        asked[size] = json!(d);
+        run(&mut session, command, asked);
+        let after = volume(&mut session);
+        assert!((before - after - taken).abs() < 1e-3, "{command}: {before} - {after} vs {taken}");
+        assert_eq!(app_faces(&mut session), 7, "{command}");
+    }
+}
+
 #[test]
 fn a_loaded_coil_cannot_be_both_primitive_and_from_a_sketch() {
     let mut s = Session::default();

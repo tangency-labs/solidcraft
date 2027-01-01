@@ -2084,6 +2084,126 @@ impl IPoly {
     }
 }
 
+/// Whether the whole native spline clears the cylinder's closed band of radius `reach`.
+/// A witness is a sign, not a sample: on each Bézier segment every coefficient of
+/// `rho² - (radius + reach)² W²` is positive, or every coefficient of
+/// `rho² - (radius - reach)² W²` is negative. Positive weights and the Bernstein
+/// convex-hull property then prove every point outside the band. The cylinder axis
+/// is normalized in interval arithmetic; the decomposition's points are enclosed with
+/// [`rounding_index`]'s knot-insertion bound, as in [`side_bounds`].
+///
+/// No proof (including an unsupported degree or a nonpositive weight) keeps the contact.
+/// The whole natural interval is tested, so a proof also holds on every trim of it.
+///
+/// # Errors
+/// Cancellation. A failed decomposition supplies no proof.
+pub(crate) fn curve_clears_cylinder(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    placement: &Axis2Placement,
+    radius: f64,
+    reach: f64,
+) -> Result<bool> {
+    use crate::geom::interval_vector::{cross, unit};
+
+    if !(radius.is_finite()
+        && radius > 0.0
+        && reach.is_finite()
+        && reach >= 0.0
+        && axes_are_orthonormal(placement.x_axis(), placement.y_axis()))
+    {
+        return Ok(false);
+    }
+    let xyz = |v: Vec3| [v.x, v.y, v.z].map(Ivl::from);
+    let Some(axis) = unit(cross(xyz(placement.x_axis()), xyz(placement.y_axis()))) else {
+        return Ok(false);
+    };
+    let Some(nurb) = curve.nurb.as_ref() else {
+        return Ok(false);
+    };
+    if nurb.degree() > MAX_DEGREE || nurb.cpts().is_empty() {
+        return Ok(false);
+    }
+    let origin = placement.origin();
+    let mut absolute = 0.0_f64;
+    let mut wmax = 0.0_f64;
+    for c in nurb.cpts() {
+        k.check_cancelled(OP)?;
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let size = Ivl::from(c.x.abs().max(c.y.abs()).max(c.z.abs()))
+            + Ivl::from(origin.max_dimension()) * Ivl::from(w.abs());
+        if !size.is_finite() || !w.is_finite() || w <= 0.0 {
+            return Ok(false);
+        }
+        absolute = absolute.max(size.hi);
+        wmax = wmax.max(w);
+    }
+    let g = gamma(rounding_index(nurb.degree(), 0));
+    // The decomposition's computed controls can exceed the original controls by
+    // their own rounding. Include that feedback in the size, as `side_bounds` does.
+    absolute = (Ivl::from(absolute) * (Ivl::from(1.0) + Ivl::from(g))).hi;
+    wmax = (Ivl::from(wmax) * (Ivl::from(1.0) + Ivl::from(g))).hi;
+    let spread = (Ivl::from(g) * Ivl::from(absolute)).hi;
+    let wspread = (Ivl::from(g) * Ivl::from(wmax)).hi;
+    if !(spread.is_finite() && wspread.is_finite()) {
+        return Ok(false);
+    }
+    let outer = Ivl::from(radius) + Ivl::from(reach);
+    let inner = Ivl::from(radius) - Ivl::from(reach);
+    let one = Ivl::from(1.0);
+    let segments = match nurb.decompose_bez_with_poll(|| k.check_cancelled(OP)) {
+        Ok(segments) => segments,
+        Err(error) if error.is_cancelled() => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    for segment in segments {
+        k.check_cancelled(OP)?;
+        let mut coords = [Vec::new(), Vec::new(), Vec::new()];
+        let mut weights = Vec::new();
+        for c in segment.cpts() {
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            let weight = Ivl::from(w) + Ivl::new(-wspread, wspread);
+            if !weight.is_finite() || weight.lo <= 0.0 {
+                return Ok(false);
+            }
+            for ((slot, coordinate), o) in coords.iter_mut().zip([c.x, c.y, c.z]).zip(xyz(origin)) {
+                slot.push(Ivl::from(coordinate) - o * Ivl::from(w) + Ivl::new(-spread, spread));
+            }
+            weights.push(weight);
+        }
+        let poly = |c| IPoly {
+            p: segment.degree(),
+            q: 0,
+            c,
+        };
+        let [x, y, z] = coords.map(poly);
+        let w = poly(weights);
+        let [nx, ny, nz] = axis;
+        let along = x.combine(nx, &y, ny).combine(one, &z, nz);
+        let zero = Ivl::from(0.0);
+        let radial = [
+            x.combine(one, &along, zero - nx),
+            y.combine(one, &along, zero - ny),
+            z.combine(one, &along, zero - nz),
+        ];
+        let [Some(xx), Some(yy), Some(zz)] = radial.each_ref().map(|p| p.mul(p)) else {
+            return Ok(false);
+        };
+        let Some(ww) = w.mul(&w) else {
+            return Ok(false);
+        };
+        let rho2 = xx.combine(one, &yy, one).combine(one, &zz, one);
+        let outside = rho2.combine(one, &ww, zero - outer * outer);
+        let inside = rho2.combine(one, &ww, zero - inner * inner);
+        let positive = outside.c.iter().all(|v| v.is_finite() && v.lo > 0.0);
+        let negative = inner.lo > 0.0 && inside.c.iter().all(|v| v.is_finite() && v.hi < 0.0);
+        if !positive && !negative {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#20499): for each Bézier patch of the net `net`, a certified bound on the
 /// implicit polynomial `F` of `rev` ([`Revolution`]) over the net's points there, which the
 /// certified line pass's side test divides by `F`'s other factor to bound its side function
@@ -3566,6 +3686,38 @@ impl AnalyticSupport {
             },
             _ => return None,
         })
+    }
+
+    /// The analytic kind of the surface `s` that a curve of two faces lies on, for the edges of
+    /// the other face ([`crate::curve::contact::spline_outside_surface`]): [`Self::of`], and where
+    /// edges beside a cylinder are read apart also the cylinder that a spline surface is (or one
+    /// read as a cone of an angle of rounding), if its form is proved on it. The surface itself
+    /// stays as it is.
+    ///
+    /// # Errors
+    /// Cancellation or an unported construction; other failed proofs supply no new evidence.
+    pub(crate) fn for_boundary_classification(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
+        let usual = Self::of(s);
+        if !matches!(usual, None | Some(Self::Cone { .. })) || s.procedural_definition().is_some() {
+            return Ok(usual);
+        }
+        let boundaries = k.contact_readings().cylinder_boundaries();
+        if !boundaries.are_apart() {
+            boundaries.note_met();
+            return Ok(usual);
+        }
+        let proved = || -> Result<Option<Self>> {
+            let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+                return Ok(None);
+            };
+            let cylinder = Self::derive(k, SupportKind::Cylinder, &form)?;
+            Ok(lies_on(&form, &cylinder.implicit())?.then_some(cylinder))
+        };
+        match proved() {
+            Ok(cylinder) => Ok(cylinder.or(usual)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(usual),
+        }
     }
 
     /// Its implicit equation's data.
@@ -8797,6 +8949,94 @@ mod tests {
             curve_distance_bound(&far, &cylinder, [0.0, 0.0]).unwrap(),
             None
         );
+    }
+
+    /// A cylinder's exact rational form supplies the same SSI support after a record reader
+    /// has left it as a spline, but only during the second construction of a refused cut.
+    /// The implicit polynomial is identically zero in either frame; no sampled fit decides it.
+    #[test]
+    fn a_cylinders_native_form_supplies_boundary_evidence_only_on_the_second_try() {
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
+
+        let mut k = Kernel::default();
+        for placement in [
+            Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            Axis2Placement::new(Vec3::new(7.0, -3.0, 5.0), Vec3::Y, Vec3::Z),
+        ] {
+            let cylinder = Surface::from(
+                Cone::create_canonical_cylinder_from_written_frame(&k, &placement, 32.0).unwrap(),
+            );
+            let form = crate::blend::fillet_section::station::as_b_spline(&k, &cylinder)
+                .unwrap()
+                .unwrap();
+            let spline = Surface::from(form.into_owned());
+            let mut read = |boundaries: &CylinderBoundaries| {
+                k.set_contact_readings(
+                    ContactReadings::default().with_cylinder_boundaries(boundaries),
+                );
+                AnalyticSupport::for_boundary_classification(&k, &spline).unwrap()
+            };
+            let watched = CylinderBoundaries::watched();
+            assert!(read(&CylinderBoundaries::default()).is_none());
+            assert!(read(&watched).is_none());
+            assert!(
+                watched.met(),
+                "the second try could read it as the cylinder"
+            );
+            assert!(matches!(
+                read(&CylinderBoundaries::apart()),
+                Some(AnalyticSupport::Cylinder { .. })
+            ));
+            k.set_contact_readings(ContactReadings::default());
+        }
+    }
+
+    /// The radial polynomial, not its controls or endpoints, decides separation. A lifted
+    /// circle stays clear on either side of the cylinder, in either orientation. A curve
+    /// whose ends are clear but whose interior crosses the band supplies no proof.
+    #[test]
+    fn a_cylinder_band_is_clear_only_of_the_whole_native_spline() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        for placement in [
+            Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            Axis2Placement::new(Vec3::new(7.0, -3.0, 5.0), Vec3::Y, Vec3::Z),
+        ] {
+            let spline = |radius: f64, middle: f64| {
+                let w = std::f64::consts::FRAC_1_SQRT_2;
+                let control = |x: f64, y: f64, z: f64, weight: f64| {
+                    let p = placement.origin() * weight
+                        + placement.x_axis() * x
+                        + placement.y_axis() * y
+                        + placement.z_axis() * z;
+                    CPoint::new(p.x, p.y, p.z, weight)
+                };
+                BSplineCurve::from_nurb(
+                    NurbCurve::new(
+                        vec![
+                            control(radius, 0.0, 0.0, 1.0),
+                            control(middle * w, middle * w, w, w),
+                            control(0.0, radius, 2.0, 1.0),
+                        ],
+                        2,
+                        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    )
+                    .unwrap(),
+                    3,
+                    false,
+                )
+            };
+            for (gap, clear) in [(-1.5e-5, true), (0.5e-5, false), (1.5e-5, true)] {
+                let r = 32.0 + gap;
+                let got = curve_clears_cylinder(&k, &spline(r, r), &placement, 32.0, 1e-5).unwrap();
+                assert_eq!(got, clear, "gap {gap}, placement {placement:?}");
+            }
+            let dips = spline(32.0 + 1.5e-5, 0.0);
+            let got = curve_clears_cylinder(&k, &dips, &placement, 32.0, 1e-5).unwrap();
+            assert!(!got, "placement {placement:?}");
+        }
     }
 
     /// A straight segment 100 long held 1e-10 off the plane z = 0 (both ends at that height)

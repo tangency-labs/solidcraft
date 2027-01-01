@@ -485,6 +485,91 @@ fn a_closed_path_of_lines_and_arcs_sweeps_planes_and_cylinders() {
     assert!(rel(v, pappus) < 1e-9, "{v} against {pappus}");
 }
 
+/// The normal-plane groove of #39486 with the application adapter's own export and flat-array
+/// import of each body between the operations (the ops test of the same groove goes through
+/// `Body::from_record`, another import), refused or not as the application asks it.
+///
+/// By hand, h=4/(2π), a=1.3, b=1.5, and P=(r+u,-s v,-2+c v). The screw Jacobian
+/// is c(r+u)+s h. Each point stays in the ring for an angle 8/h; the bore clips u at
+/// L=sqrt(r²-s²v²)-r and the outer section at U=a(1-|v|/b). Integrating from L to U,
+/// -b to b gives the expression below. Subtract from π((r+5)²-r²)8. At r=32 it
+/// leaves 7875.8770 mm³, and the mirror image as much. Only the fitted tool walls
+/// contribute error, bounded by their area times the requested 4e-4 mm tolerance.
+fn command_normal_plane_groove(radius: f64, hand: f64) {
+    use cad_geom::plane_geom::PlaneGeom;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::{CheckLevel, session};
+    use solidcore_record::{Plane, Vec2, Vec3};
+
+    session::set_thread_fixes(super::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let import = |body: Body| {
+        let record = native(&to_arrays(&body).unwrap()).unwrap().0;
+        let shaft = crate::Brep::from_round_shaft_record(&record, true, &[]).unwrap();
+        shaft.unwrap_or_else(|| crate::Brep::from_record(&record, true).unwrap()).body
+    };
+    let cylinder = |r, z, height| {
+        let circle = [Curve::Arc { center: [0.0, 0.0, z], axis: Z, reference: [1.0, 0.0, 0.0], radius: r, start: 0.6131, end: 0.6131 + TAU }];
+        import(extrude(&circle, Z, height, 0.0, DraftCorner::default(), true).unwrap())
+    };
+    let sound = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    // (no tool here covers its stock, so a cut that leaves nothing is refused, as in the application)
+    let left = |made: &solidcore_ops::Result<Option<Body>>| matches!(made, Ok(Some(_)));
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| left(made) && sound(made);
+    let once = |stock: &Body, tool: &Body| session::settling_contacts(|| boolean(stock.copy()?, tool.copy()?, BooleanOp::Subtract), sound);
+    let cut = |stock: &Body, tool: &Body| {
+        let made = session::settling_cylinder_boundaries(|| once(stock, tool), |made| !left(made), stands, stands);
+        made.unwrap().unwrap()
+    };
+    let stock = cylinder(radius + 5.0, 0.0, 8.0);
+    let bore = cylinder(radius, -1.0, 10.0);
+    let ring = import(cut(&stock, &bore));
+    let h = 4.0 / TAU;
+    let (c, s) = if radius == 32.0 {
+        (0.9998021657862524, 0.01989043209985809)
+    } else {
+        let hypotenuse = radius.det_hypot(h);
+        (radius / hypotenuse, h / hypotenuse)
+    };
+    let plane = Plane::new(Vec3::new(radius, 0.0, -2.0), Vec3::X, Vec3::new(0.0, -hand * s, c)).unwrap();
+    let (c, s) = (plane.y.z, -hand * plane.y.y);
+    let (a, b) = (1.3, 1.5);
+    let points = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]].map(|[u, v]| {
+        let p = plane.to_world(Vec2::new(u, v));
+        [p.x, p.y, p.z]
+    });
+    let tool = screw_sweep(&polygon(&points), [0.0; 3], [0.0, 0.0, hand], hand * 4.0, 3.0, None, 4e-4, false).unwrap();
+    let bound = tool.area(1e-8).unwrap() * 4e-4;
+    let tool = import(tool);
+    let result = cut(&ring, &tool);
+    let d = (radius * radius - s * s * b * b).sqrt();
+    let turned = c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0);
+    let risen = s * h * (a * b + 2.0 * radius * b - b * d - radius * radius / s * (s * b / radius).det_asin());
+    let removed = 8.0 / h * (turned + risen);
+    let want = 8.0 * PI * ((radius + 5.0) * (radius + 5.0) - radius * radius) - removed;
+    let got = result.volume(1e-9).unwrap();
+    assert!((got - want).abs() <= bound, "r={radius}, hand={hand}: {got} vs {want}");
+    assert!(result.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(result.solid_count().unwrap(), 1);
+    // where the cut builds as it always has, that is the answer, to the face
+    let first = once(&ring, &tool);
+    if stands(&first) {
+        assert_eq!(result.counts().unwrap(), first.unwrap().unwrap().counts().unwrap(), "r={radius}");
+    }
+}
+
+/// A bore whose groove was refused, one that always built, and the mirror image of the first, which
+/// was refused as a cut that leaves nothing.
+#[test]
+fn a_normal_plane_groove_cuts_a_bore_its_corners_lie_a_hair_off() {
+    command_normal_plane_groove(32.0, 1.0);
+    command_normal_plane_groove(31.0, 1.0);
+    command_normal_plane_groove(32.0, -1.0);
+}
+
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9)
 }

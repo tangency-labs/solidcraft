@@ -827,6 +827,169 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
+/// A normal-plane groove in the bore of the cap from solidcraft#39486. The sketch is
+/// P(u,v) = (R+u, -s v, -2+c v), with vertices (0,-b), (a,0), (0,b), (-.5,b),
+/// (-.5,-b), a=1.3, b=1.5. The mouth corners have radius sqrt(R²+s²b²), so at R=32
+/// they are 1.3909e-5 outside the bore, and the short legs behind them cross it
+/// at u=sqrt(R²-s²b²)-R.
+///
+/// By hand: h=4/(2π), the screw map's Jacobian is c(R+u)+s h. Clipping to 0<=z<=8
+/// takes an angle interval of 8/h for every section point, inside all three turns.
+/// Integrate that Jacobian over -b<=v<=b and sqrt(R²-s²v²)-R<=u<=a(1-|v|/b).
+/// With D=sqrt(R²-s²b²) the closed form in `normal_plane_groove_case` follows.
+#[test]
+fn a_normal_plane_coil_grooves_a_bore_and_keeps_working_neighbours_unchanged() {
+    common::all_fixes();
+    let h = 4.0 / TAU;
+    let run = |radius, c, s, mirror| normal_plane_groove_case(radius, c, s, mirror, false);
+    let hypotenuse = det::hypot(31.0, h);
+    run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
+    // The issue's exact frame and its mirror image, with the screw's axis turned round.
+    for mirror in [1.0, -1.0] {
+        run(32.0, 0.9998021657862524, 0.01989043209985809, mirror);
+    }
+    // The frame's cosine with its last bit either way.
+    for c in [0.9998346186948722, 0.9998346186948721] {
+        run(35.0, c, 0.018186128210250202, 1.0);
+    }
+    for radius in [32.5, 33.0, 34.0] {
+        let hypotenuse = det::hypot(radius, h);
+        run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+    }
+    // Also with the command's sketch plane and cylinder seam, and a record between the operations.
+    for mirror in [1.0, -1.0] {
+        normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, mirror, true);
+    }
+    let hypotenuse = det::hypot(31.0, h);
+    normal_plane_groove_case(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0, true);
+}
+
+/// The normal-plane case above, optionally using the command's cylinder and sketch recipe.
+/// The stock seam is at 0.6131 radians (`cylinder_circle` in the application adapter), the
+/// sketch axes are re-orthonormalised by `Plane::new`, and records separate the operations.
+/// The stock is always the first operand of subtraction. The sweep has no start rotation,
+/// three turns, signed axis/pitch, separate walls and the command's 4e-4 mm wall tolerance.
+fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: bool) {
+    use cad_geom::plane_geom::PlaneGeom;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::{Plane, Vec2, Vec3};
+
+    let (a, b, height, h) = (1.3, 1.5, 8.0, 4.0 / TAU);
+    let section = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]];
+    let plane = Plane::new(
+        Vec3::new(radius, 0.0, -2.0),
+        Vec3::X,
+        Vec3::new(0.0, -mirror * s, c),
+    )
+    .unwrap();
+    let points: Vec<_> = section
+        .iter()
+        .map(|&[u, v]| {
+            if command {
+                let p = plane.to_world(Vec2::new(u, v));
+                [p.x, p.y, p.z]
+            } else {
+                [radius + u, -mirror * s * v, -2.0 + c * v]
+            }
+        })
+        .collect();
+    let (c, s) = if command {
+        (plane.y.z, -mirror * plane.y.y)
+    } else {
+        (c, s)
+    };
+    let imported = |body: Body| {
+        if command {
+            Body::from_record(&body.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            body
+        }
+    };
+    let coil = screw_sweep(
+        &polygon(&points),
+        [0.0; 3],
+        [0.0, 0.0, mirror],
+        mirror * 4.0,
+        3.0,
+        None,
+        4e-4,
+    )
+    .unwrap();
+    // Only the tool's approximated walls can move; this bounds the volume of their
+    // tolerance band, as in the other screw-sweep boolean tests.
+    let bound = coil.area(1e-8).unwrap() * 4e-4;
+    let cylinder = |r, z, height| {
+        if command {
+            extrude(
+                &[Curve::Arc {
+                    center: [0.0, 0.0, z],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: 0.6131,
+                    end: 0.6131 + TAU,
+                }],
+                Z,
+                height,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        } else {
+            solidcore_ops::make_cylinder([0.0, 0.0, z], r, height).unwrap()
+        }
+    };
+    let cap = imported(cylinder(radius + 5.0, 0.0, height));
+    let bore = imported(cylinder(radius, -1.0, 10.0));
+    let ring = boolean(cap, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let ring = imported(ring);
+    let coil = imported(coil);
+    let sound = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    // The coil does not cover the ring, so a cut that leaves nothing is a refusal, as the
+    // application has it.
+    let left = |made: &solidcore_ops::Result<Option<Body>>| matches!(made, Ok(Some(_)));
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| left(made) && sound(made);
+    let once = || common::settled(&ring, &coil, BooleanOp::Subtract);
+    let result = solidcore_ops::session::settling_cylinder_boundaries(
+        once,
+        |made| !left(made),
+        stands,
+        stands,
+    )
+    .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
+    .unwrap();
+    let d = (radius * radius - s * s * b * b).sqrt();
+    let removed = height / h
+        * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
+            + s * h
+                * (a * b + 2.0 * radius * b
+                    - b * d
+                    - radius * radius / s * det::asin(s * b / radius)));
+    let want = height * PI * ((radius + 5.0) * (radius + 5.0) - radius * radius) - removed;
+    let got = result.volume(1e-9).unwrap();
+    assert!((got - want).abs() <= bound, "R={radius}: {got} != {want}");
+    let report = result.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "R={radius}: {}", report.text);
+    assert_eq!(result.solid_count().unwrap(), 1);
+    // Where the cut builds as it always has, that is the answer, to the face.
+    let first = once();
+    if stands(&first) {
+        let first = first.unwrap().unwrap();
+        assert_eq!(
+            result.counts().unwrap(),
+            first.counts().unwrap(),
+            "R={radius}"
+        );
+    }
+}
+
 /// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
 /// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
 /// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume

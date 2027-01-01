@@ -373,6 +373,30 @@ pub fn find_edge_proved_along(
         if !matches {
             continue;
         }
+        // Not upstream (#39486): an edge proved clear of the other surface is not the curve's,
+        // here as where the curve was classified against it.
+        if k.contact_readings().cylinder_boundaries().are_apart() {
+            if let Some(other) = crossing {
+                if let Some(support) =
+                    crate::surface::implicit::AnalyticSupport::for_boundary_classification(
+                        k, other,
+                    )?
+                {
+                    if crate::curve::contact::spline_outside_surface(
+                        k,
+                        edge_curve(brep, e)?,
+                        edge_tolerance(brep, e)?,
+                        &support,
+                        other
+                            .owner_zone_tol_3d()
+                            .unwrap_or(query.tolerance)
+                            .max(query.tolerance),
+                    )? {
+                        continue;
+                    }
+                }
+            }
+        }
         // The edge's tolerance, at most the B-rep's: an edge's tolerance grows when a vertex
         // of it takes in another point (a merge already decided), and read back here it
         // decided the next edge by the merges before it. A 2 x 3 sheet shelled by exactly two
@@ -1068,6 +1092,77 @@ mod tests {
         let (a, b) = if at(s, 0.0) { (s, t) } else { (t, s) };
         let face = crate::topology::vertex::faces(&brep, a).unwrap()[0];
         (brep, e, a, b, face)
+    }
+
+    /// The line (t, 0, 0), 0<=t<=1, is on the cylinder of radius 10 about
+    /// (t, -10, 0). Its parallel native spline at y=1.5τ clears that cylinder's
+    /// τ band, but the proximity proof accepts it within 2τ. Reflection
+    /// preserves both distances, as does reversing the requested end order.
+    /// The neighbour at y=0.5τ remains eligible.
+    #[test]
+    fn an_intersection_does_not_reuse_a_spline_clear_of_its_other_surface() {
+        use crate::curve::from_parameters::b_spline_part;
+        use crate::curve::line::Line;
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
+        use crate::surface::cone::Cone;
+
+        let mut k = Kernel::default();
+        for hand in [1.0_f64, -1.0] {
+            for gap_factor in [0.5_f64, 1.5] {
+                let (mut brep, edge, a, b, face) = box_edge(&mut k);
+                let tau = brep.tolerance();
+                let gap = hand * gap_factor * tau;
+                let native = Curve::from(Line::from_points(p(0.0, gap, 0.0), p(1.0, gap, 0.0), 3));
+                let native = b_spline_part(&k, &native).unwrap().unwrap().into_owned();
+                brep.edge_mut(edge).unwrap().curve = Some(Curve::from(native));
+                brep.edge_mut(edge).unwrap().tolerance = tau;
+                brep.edge_mut(edge).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+                let crossing = Surface::from(
+                    Cone::new_cylinder_unbounded(
+                        &k,
+                        p(0.0, -hand * 10.0, 0.0),
+                        Vec3::new(0.0, hand, 0.0),
+                        Vec3::new(0.0, 0.0, 1.0),
+                        10.0,
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                );
+                let curve = Curve::from(Line::from_points(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), 3));
+                for (start, end) in [(a, b), (b, a)] {
+                    let query = CoincidentEdgeQuery {
+                        start_vertex: start,
+                        end_vertex: end,
+                        curve: &curve,
+                        curve_owner: None,
+                        interval: Extent1d::from_min_max(0.0, 1.0),
+                        tolerance: tau,
+                    };
+                    // Read by the tolerance, as by default, both are the curve's edge.
+                    assert_eq!(
+                        find_edge_proved_along(&k, &brep, face, &query, &[edge], Some(&crossing))
+                            .unwrap(),
+                        Some(0)
+                    );
+                    k.set_contact_readings(
+                        ContactReadings::default()
+                            .with_cylinder_boundaries(&CylinderBoundaries::apart()),
+                    );
+                    let got =
+                        find_edge_proved_along(&k, &brep, face, &query, &[edge], Some(&crossing))
+                            .unwrap();
+                    let want = if gap_factor > 1.0 { None } else { Some(0) };
+                    assert_eq!(got, want, "hand={hand}, gap={gap_factor}τ");
+                    // Without the other defining surface there is no exclusion proof.
+                    assert_eq!(
+                        find_edge_proved_along(&k, &brep, face, &query, &[edge], None).unwrap(),
+                        Some(0)
+                    );
+                    k.set_contact_readings(ContactReadings::default());
+                }
+            }
+        }
     }
 
     /// #19045 review: a query curve the proof cannot enclose (a composite curve, which does

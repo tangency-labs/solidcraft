@@ -2693,11 +2693,22 @@ impl<O: ClassObject> CurveClassification<O> {
             else {
                 continue;
             };
-            let xsect_tol_3d = xsect_tol_3d_from_zones(
-                k,
-                src_zone_tol_3d_of(k, Some(&*self)),
-                object_zone_tol_3d(k, geometry, Some(edge))?,
-            );
+            let source_zone = src_zone_tol_3d_of(k, Some(&*self));
+            let edge_zone = object_zone_tol_3d(k, geometry, Some(edge))?;
+            let xsect_tol_3d = xsect_tol_3d_from_zones(k, source_zone, edge_zone);
+            // Not upstream (#39486): no interval runs along an edge proved clear of the other
+            // surface, as `edge_solutions` finds no contact with it.
+            if let Some((support, zone)) = self.native_foreign_support() {
+                if crate::curve::contact::spline_outside_surface(
+                    k,
+                    target,
+                    edge_zone,
+                    support,
+                    zone.max(source_zone),
+                )? {
+                    continue;
+                }
+            }
 
             // Not upstream (#15718): both curves straight. The interval runs along the edge
             // when both its ends lie within the intersection tolerance of the edge's line
@@ -2736,6 +2747,15 @@ impl<O: ClassObject> CurveClassification<O> {
             };
 
             if on_edge {
+                if let Some((support, zone)) = self.native_foreign_support() {
+                    crate::curve::contact::note_misread_boundary(
+                        k,
+                        target,
+                        edge_zone,
+                        support,
+                        zone.max(source_zone),
+                    )?;
+                }
                 self.mark_edge_interval(index, edge, unclassified)?;
                 return Ok(None);
             }

@@ -49,9 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
-    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, CylinderBoundaries,
+    DifferencedSpans, Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions,
+    Meetings, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -381,6 +381,7 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let readings = readings
         .with_poles(own.poles().clone())
         .with_kept_short(own.kept_short().clone())
+        .with_cylinder_boundaries(own.cylinder_boundaries())
         .with_meetings(own.meetings().clone());
     with_readings(readings, f)
 }
@@ -1037,6 +1038,76 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     let second = second();
     if stands(&second) {
         return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// `attempt`, a cut that may be refused because a spline edge of one body lies a hair off a cylinder
+/// of the other and was taken for the curve in which the two meet ([`CylinderBoundaries`],
+/// tangency-labs/solidcraft#39486). It runs as it always has first, every other way of trying it
+/// again included, and what it answers then is returned wherever it stands. Only where the first
+/// answer does not stand does it run once more, in up to two ways: where the hair between two edges
+/// was made a closed edge on one vertex, with it as that vertex
+/// ([`CylinderBoundaries::one_place`]); then, where such an edge was met, with the edges that are
+/// proved clear of the cylinder apart from it ([`CylinderBoundaries::apart`]). The first of these
+/// answers that `holds` is returned; where none does the first answer is, with its failure's words
+/// and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `refused` says whether an answer is a refusal: an error, or a cut that leaves nothing of a body
+/// its tool cannot cover. It is to be `false` for stopped work, which is then passed on and not
+/// tried again. An answer that is none may still not stand: a check left for
+/// later can refuse it. `stands` is asked of it, and only where an edge proved clear was taken as
+/// meeting the curve or a gap was made a closed edge, as making that check can take the time of the
+/// whole part.
+///
+/// This belongs round the whole of an operation someone asked for, not round the booleans inside
+/// one: a fillet that is refused a cut goes on another way, and is to go on so.
+pub fn settling_cylinder_boundaries<T>(
+    mut attempt: impl FnMut() -> T,
+    refused: impl Fn(&T) -> bool,
+    stands: impl Fn(&T) -> bool,
+    holds: impl Fn(&T) -> bool,
+) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let watched = CylinderBoundaries::watched();
+    let first = with_readings(own.clone().with_cylinder_boundaries(&watched), &mut attempt);
+    let failed = if refused(&first) {
+        watched.looped() || watched.met()
+    } else {
+        (watched.looped() || watched.misread()) && !stands(&first)
+    };
+    if !failed {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let ways = [
+        (
+            watched.looped(),
+            CylinderBoundaries::one_place(),
+            "ops.cut.gap_between_edges_is_one_place",
+        ),
+        (
+            watched.met(),
+            CylinderBoundaries::apart(),
+            "ops.cut.cylinder_boundaries_apart",
+        ),
+    ];
+    for (asked, boundaries, name) in ways {
+        if !asked {
+            continue;
+        }
+        let entry = crate::attempts::begin(name);
+        let answer = with_readings(
+            own.clone().with_cylinder_boundaries(&boundaries),
+            &mut attempt,
+        );
+        if holds(&answer) {
+            entry.built();
+            return answer;
+        }
+        entry.none("the answer does not hold");
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));

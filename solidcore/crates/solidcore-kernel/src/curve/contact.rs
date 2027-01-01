@@ -13,6 +13,7 @@
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, RadialSupport};
+use crate::error::Result;
 use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::interval_vector::{cross, dot, norm, unit};
@@ -20,6 +21,90 @@ use crate::geom::tol::coincidence_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::surface::implicit::AnalyticSupport;
+
+/// Whether the face edge `curve` is proved clear of the cylinder `support`, which the curve being
+/// classified lies on: then the edge cannot carry that curve, however near it runs. The edge's
+/// whole polynomial is tested, the rounding of its knot insertion included. It is `false` unless
+/// the operation reads such edges apart ([`crate::kernel::CylinderBoundaries`]); a first try that
+/// watches for them notes that there was one to ask about.
+///
+/// # Errors
+/// Cancellation.
+pub(crate) fn spline_outside_surface(
+    k: &Kernel,
+    curve: &Curve,
+    zone: f64,
+    support: &AnalyticSupport,
+    surface_zone: f64,
+) -> Result<bool> {
+    let boundaries = k.contact_readings().cylinder_boundaries();
+    if boundaries.are_apart() {
+        return proved_off_cylinder(k, curve, zone, support, surface_zone);
+    }
+    if matches!(
+        (curve.kind(), support),
+        (CurveKind::BSpline(_), AnalyticSupport::Cylinder { .. })
+    ) {
+        boundaries.note_met();
+    }
+    Ok(false)
+}
+
+/// Notes, for a first try that watches for it, that the edge `curve` was taken as meeting a curve
+/// on the cylinder `support` though it is proved clear of the cylinder.
+///
+/// # Errors
+/// Cancellation.
+pub(crate) fn note_misread_boundary(
+    k: &Kernel,
+    curve: &Curve,
+    zone: f64,
+    support: &AnalyticSupport,
+    surface_zone: f64,
+) -> Result<()> {
+    let boundaries = k.contact_readings().cylinder_boundaries();
+    if boundaries.seek_a_misreading() && proved_off_cylinder(k, curve, zone, support, surface_zone)?
+    {
+        boundaries.note_misread();
+    }
+    Ok(())
+}
+
+/// Whether the spline `curve` lies all over farther off the cylinder `support` than the two
+/// coincide within. `false` for any other pair, and where it is not proved.
+///
+/// # Errors
+/// Cancellation.
+fn proved_off_cylinder(
+    k: &Kernel,
+    curve: &Curve,
+    zone: f64,
+    support: &AnalyticSupport,
+    surface_zone: f64,
+) -> Result<bool> {
+    let (CurveKind::BSpline(spline), AnalyticSupport::Cylinder { placement, radius }) =
+        (curve.kind(), support)
+    else {
+        return Ok(false);
+    };
+    let owner = curve.owner_zone_tol_3d().unwrap_or(zone);
+    if ![zone, owner, surface_zone]
+        .iter()
+        .all(|z| z.is_finite() && *z >= 0.0)
+    {
+        return Ok(false);
+    }
+    let Some((lo, hi)) = curve.interval_hull_box(k, &curve.natural_interval()) else {
+        return Ok(false);
+    };
+    let size = lo
+        .max_dimension()
+        .max(hi.max_dimension())
+        .max(placement.origin().max_dimension())
+        + radius.abs();
+    let reach = coincidence_reach_3d(k, zone.max(owner), surface_zone, size);
+    crate::surface::implicit::curve_clears_cylinder(k, spline, placement, *radius, reach)
+}
 
 /// Native geometry whose separation can be certified without a sampled approximation.
 pub(crate) struct NativeSupport<'a> {

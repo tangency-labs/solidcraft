@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, cannot_take_all, refuse_ahead, tries};
 
 mod smlib {
     use solidcore_ops::session::BallTurn;
@@ -85,7 +85,18 @@ mod smlib {
     /// ([`settled`]), and that check takes the time of the whole part, not of the cut (#38693).
     /// So up to [`RUN_AHEAD`] cuts are made first and then judged beside each other. From the
     /// first that is refused on, the cuts are made again one by one.
-    pub(crate) fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+    ///
+    /// Each cut that is refused is tried once more where an edge a hair off a cylinder may be why
+    /// ([`beside_cylinders`]), unless the caller has another way to make the cuts (`last_try` false).
+    /// Only the last cut's body is held to the check at the feature's end: a body between two cuts is
+    /// never checked there, and what the cuts after it make of it is what the feature keeps.
+    pub(crate) fn cut_in_turn(
+        body: &Body,
+        tools: &[&Body],
+        last_try: bool,
+        cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>,
+    ) -> Result<Vec<Option<Body>>> {
+        let cut = |a: &Body, b: &Body, kept: bool| if last_try { beside_cylinders(a, b, kept, cut) } else { cut(a, b) };
         let mut ahead = tools.len() > 2
             && crate::validation::step() == Step::Defer
             && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
@@ -98,7 +109,8 @@ mod smlib {
                 None => body.clone(),
             };
             if !ahead {
-                left.push(cut(&from, tool)?);
+                let kept = left.len() + 1 == tools.len();
+                left.push(cut(&from, tool, kept)?);
                 continue;
             }
             // each with how many cuts were unjudged before it
@@ -107,7 +119,10 @@ mod smlib {
                 let mut from = from;
                 for tool in tools.iter().skip(left.len()).take(RUN_AHEAD) {
                     let before = AHEAD.with(|a| a.borrow().as_ref().map_or(0, Vec::len));
-                    let next = cut(&from, tool)?;
+                    // (a cut of a part with a ball face is judged with the others below, and made
+                    // again by itself where it is refused; no other is)
+                    let last = left.len() + made.len() + 1 == tools.len();
+                    let next = cut(&from, tool, last && !has_ball_face(&from) && !has_ball_face(tool))?;
                     made.push((before, next.clone()));
                     let Some(next) = next else { break };
                     from = next;
@@ -141,6 +156,66 @@ mod smlib {
             }
         }
         Ok(left)
+    }
+
+    /// `b` cut from `a` by `cut`, and where that is refused once more with the hair between two
+    /// edges as one vertex, or with the edges of either that are proved clear of a cylinder of the
+    /// other apart from it
+    /// ([`solidcore_ops::session::settling_cylinder_boundaries`], #39486). For a body the feature
+    /// keeps (`kept`), refused also means that the check at the feature's end would refuse it
+    /// ([`kept_at_the_end`]): a cut leaves that check to the feature, and an unsound body is no
+    /// answer. Nor is an empty one where `b` cannot take all of `a` ([`cannot_take_all`]): the feature
+    /// refuses that too. A cut that is not refused is returned as it was made, to the face. Where a refusal is
+    /// followed by a certified run of the feature, that run comes first, as it may build what this
+    /// one did not.
+    fn beside_cylinders(a: &Body, b: &Body, kept: bool, cut: impl Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Option<Body>> {
+        if crate::rigor::certified_retry_follows() {
+            return cut(a, b);
+        }
+        solidcore_ops::session::settling_cylinder_boundaries(
+            || cut(a, b),
+            |r| match r {
+                Ok(Some(_)) => false,
+                Ok(None) => cannot_take_all(a, b),
+                Err(e) => !stopped(e),
+            },
+            |r| match r {
+                Ok(Some(made)) => !kept || leaving_no_form(Some(made), || kept_at_the_end(made, a, b)),
+                Ok(None) | Err(_) => true,
+            },
+            |r| match r {
+                Ok(Some(made)) => leaving_no_form(Some(made), || {
+                    passes(Ok(Some(made)), &[a, b]) && disproved(a, b, BoolOp::Cut, Ok(Some(made))).is_none_or(|e| stopped(&e))
+                }),
+                Ok(None) => false,
+                Err(e) => stopped(e),
+            },
+        )
+    }
+
+    /// Whether `b` is proved not to cover `a`, so that cutting it away has to leave something: the
+    /// exact box of `a` reaches out of that of `b`, by more than the tolerances of the two. `false`
+    /// where a box cannot be had, and for a mesh body. A cut that leaves nothing there is a failed
+    /// boolean, which the feature refuses by the same measure (#15700); the mirror image of a groove
+    /// of #39486 was refused so.
+    pub(crate) fn cannot_take_all(a: &Body, b: &Body) -> bool {
+        if a.is_mesh() || b.is_mesh() {
+            return false;
+        }
+        let exact = |body: &Body| body.exact_bounds().ok().filter(|x| !x.is_empty() && x.min.is_finite() && x.max.is_finite());
+        let (Some(part), Some(tool)) = (exact(a), exact(b)) else { return false };
+        let tool = tool.inflated(2.0 * (a.tolerance() + b.tolerance()) + 1e-6);
+        !(tool.contains(part.min) && tool.contains(part.max))
+    }
+
+    /// Whether the check at the end of the feature will keep `made`, `b` cut from `a`: that check
+    /// itself, made now on the body as the cut left it and kept with it. `true` where the step has
+    /// checked already or nothing is checked, and for stopped work.
+    fn kept_at_the_end(made: &Body, a: &Body, b: &Body) -> bool {
+        // (the check takes the operands a body was left with once, so it is asked of a copy)
+        crate::validation::step() != Step::Defer
+            || crate::validation::check_kept(&made.clone().left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id()))
+                .map_or_else(|e| stopped(&e), |()| true)
     }
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
