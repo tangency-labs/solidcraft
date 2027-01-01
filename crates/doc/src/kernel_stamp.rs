@@ -508,7 +508,7 @@ mod tests {
                 &mut doc,
                 serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "20", "height": "5", "operation": "new_body"}),
             );
-            let mut kind = serde_json::json!({"type": "chamfer", "edges": [[5.0, 0.0, 5.0]], "distance": "1"});
+            let mut kind = serde_json::json!({"type": "chamfer", "edges": [[5.0, 0.0, 5.0]], "distance": "1", "tangent_chain": false});
             if let Some(measure) = measure {
                 kind["measure"] = measure.into();
             }
@@ -522,7 +522,7 @@ mod tests {
             let there = error(&Document { runs_on: RunsOn::only(WorkKernel::only(kernel.clone())), ..doc.clone() });
             assert_eq!(kernel.0.load(Ordering::Relaxed) == 0, older, "{measure:?}: {there:?}");
             if older {
-                assert!(there.is_some(), "the step fails there");
+                assert!(there.is_some_and(|e| e.contains("does not take it")), "the step fails there, by the route");
                 let on_solidcore = Document { runs_on: RunsOn::only(WorkKernel::solidcore()), ..doc };
                 assert_eq!(error(&on_solidcore), None);
             }
