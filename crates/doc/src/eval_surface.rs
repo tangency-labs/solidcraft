@@ -4,6 +4,7 @@
 
 use super::edge_picks::{Doubts, Held, Redefined, followed, kept_at};
 use super::*;
+use crate::persistent_name::by_number;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
 
@@ -5849,7 +5850,8 @@ fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3>
     piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
 }
 
-/// Least non-fallback face name carried by `piece` from its source body `source_names`.
+/// First non-fallback face name carried by `piece` from its source body `source_names`, in the order
+/// the names were made in (`persistent_name::by_number`).
 fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
     piece
         .history()?
@@ -5861,7 +5863,7 @@ fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Opt
             _ => None,
         })
         .filter(|name| !name.contains(":face:"))
-        .min()
+        .min_by(|a, b| by_number(a).cmp(&by_number(b)))
         .cloned()
 }
 
@@ -5885,7 +5887,10 @@ fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::B
                 ((name.is_none(), name, UnstitchGeomKey::of(b, origin)), p)
             })
             .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.sort_by(|((a_none, a_name, a_place), _), ((b_none, b_name, b_place), _)| {
+            let by_name = || a_name.as_deref().map(by_number).cmp(&b_name.as_deref().map(by_number));
+            a_none.cmp(b_none).then_with(by_name).then_with(|| a_place.cmp(b_place))
+        });
         keyed.into_iter().map(|(_, p)| p).collect()
     };
     match rest.take() {
