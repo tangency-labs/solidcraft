@@ -560,7 +560,7 @@ struct Writer {
     /// earlier features too; writing it with every state grew with the square of the features
     /// (88 % of a 5,484-feature design's records, past the manifest's limit, #43320).
     feature_bodies: Vec<Json>,
-    feature_body_index: HashMap<u64, HashMap<Vec<String>, usize>>,
+    feature_body_index: HashMap<u64, HashMap<Arc<[String]>, usize>>,
     /// What features say on their rows ([`FeatureNotes`]), each distinct value of a feature once: a
     /// state holds those of every feature before it too.
     feature_notes: Vec<Json>,
@@ -1284,8 +1284,8 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
-            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
-                records["rib_draft_records"] = json!(1);
+            if let Some(needed) = rib_draft_records(doc) {
+                records["rib_draft_records"] = json!(needed);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
                 records["rim_anchor_records"] = json!(rim_records(doc));
@@ -1374,6 +1374,18 @@ struct SavedFaceInfo(
 /// record's whole JSON first.
 fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
+}
+
+/// What a build must know of drafted walls to have computed `doc`'s: 1 for the draft itself, 2
+/// where a wall has its thickness on its support ([`crate::RibThicknessAt`]). An older build keeps
+/// that choice in the file and builds the wall with its thickness at the sketch.
+fn rib_draft_records(doc: &Document) -> Option<u64> {
+    let needed = |f: &crate::Feature| match f.kind {
+        FeatureKind::Rib { draft: Some(_), thickness_at: crate::RibThicknessAt::Support, .. } => Some(2),
+        FeatureKind::Rib { draft: Some(_), .. } => Some(1),
+        _ => None,
+    };
+    doc.features.iter().filter_map(needed).max()
 }
 
 fn has_inclined_walls(doc: &Document) -> bool {
@@ -1650,12 +1662,12 @@ impl SavedModel {
         }
         // The bodies features made or changed. A model saved by 0.68 to 0.76 has no such list: its
         // states hold the entries themselves.
-        let mut feature_bodies: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut feature_bodies: Vec<(u64, Arc<[String]>)> = Vec::new();
         let mut feature_body_weight = vec![0usize];
         if records.get("feature_bodies").is_some() {
             for r in list("feature_bodies")? {
-                let (feature, names): (u64, Vec<String>) = decode(r).map_err(|_| bad("saved model: feature bodies"))?;
-                // What each entry costs to clone: itself, its names and their text.
+                let (feature, names): (u64, Arc<[String]>) = decode(r).map_err(|_| bad("saved model: feature bodies"))?;
+                // Keep charging the full expansion budget even though states now share the names.
                 let text = names.iter().fold(0usize, |n, name| n.saturating_add(name.len())) / 64;
                 let weight = names.len().saturating_add(text).saturating_add(1);
                 feature_body_weight.push(feature_body_weight.last().copied().unwrap_or(0).saturating_add(weight));
@@ -1841,6 +1853,7 @@ impl SavedModel {
                 },
                 first_box_pick: false,
                 exact_box_pick: false,
+                building: None,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -2095,8 +2108,7 @@ impl SavedModel {
     }
 
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
-        self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
-            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
+        rib_draft_records(doc).is_none_or(|needed| self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(needed))
     }
 
     /// Whether the build that computed this model reads the distances `doc`'s features have beside
@@ -2739,7 +2751,7 @@ impl Model {
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
         let mut prepared_states = std::collections::HashSet::new();
-        let mut known_feature_bodies: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut known_feature_bodies = BTreeMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
         let mut stepper = super::CaptureStepper::new(doc, &vals);
@@ -3087,6 +3099,7 @@ impl Model {
         model.leave_out_repaired_imports(doc);
         // Last, with the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
+        crate::eval::note_left_behind(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -3094,7 +3107,7 @@ impl Model {
 /// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
 /// designs saved before `feature_bodies` existed resolve modifying features (Combine, Fillet,
 /// Shell, Move, etc.) immediately without waiting for an upstream rebuild.
-fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Vec<String>>, state: &mut Arc<ModelState>) {
+fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Arc<[String]>>, state: &mut Arc<ModelState>) {
     if let Some(saved) = state.feature_bodies.get(&f.id) {
         known.insert(f.id, saved.clone());
     } else {
@@ -3102,7 +3115,7 @@ fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTr
         if touched.is_empty() {
             known.remove(&f.id);
         } else {
-            known.insert(f.id, touched);
+            known.insert(f.id, touched.into());
         }
     }
     let needs_update = known.keys().any(|fid| !state.feature_bodies.contains_key(fid));

@@ -493,7 +493,8 @@ it is on, the sketch's state no longer shows in the view's top-left corner.
 
 Command messages and errors show for a few seconds in the status chip at the bottom left of the
 view. Click the chip, or choose Help › **Messages…**, for every message of the session: newest
-first, errors in red, each line selectable, with **Copy all** for a bug report.
+first, errors in red, each line selectable, with **Copy all** for a bug report. While a tool is
+running, a click on its own hint goes to the tool, as if the hint were not there; its × closes it.
 
 ## Command search
 
@@ -549,6 +550,8 @@ for example "Laptop" and "Large monitor", and switches them at once. A profile h
   command lists, and the sketch modifier keys;
 - the interface language;
 - the keyboard shortcuts, the toolbar and the S box favourites;
+- your personal weld presets: applying a profile adds the ones you do not have, and never changes
+  or removes your own;
 - the imported theme it uses, so it travels with an exported profile.
 
 Settings that belong to the computer stay out: the 3D mouse (calibration, driver, speeds and
