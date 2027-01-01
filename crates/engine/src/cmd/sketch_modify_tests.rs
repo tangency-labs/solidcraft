@@ -12576,7 +12576,7 @@ fn a_rectangular_pattern_turned_whole_turns_its_directions() {
         let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
         let out = run(&mut s, command, json!({"entities": all, "angle": 90, "center": [0, 0]}));
         assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
-        assert!(ids(&out["released"]).is_empty() && out["warning"].is_null(), "{command}: {out}");
+        assert!(out["released"].as_array().is_none_or(Vec::is_empty) && out["warning"].is_null(), "{command}: {out}");
         assert_places(&s, &[[0.0, 5.0], [-6.0, 5.0], [0.0, 15.0], [-6.0, 15.0]], command);
         // The spacing still sets how far apart the copies are, along the turned direction.
         run(
@@ -12614,6 +12614,22 @@ fn a_pattern_along_a_line_turns_with_the_line_or_without_it() {
         run(&mut s, "sketch.move", json!({"entities": ["g"], "angle": 60, "center": "g.start"}));
         let after = if with_line { vec![[5.0, 0.0], [5.0, 10.0], [5.0, 20.0]] } else { want };
         assert_places(&s, &after, "line turned afterwards");
+    }
+}
+
+/// A direction line that is not picked but starts at the original's centre: its start turns with the
+/// circle, so the line points elsewhere by then. The copies turn from where it pointed before.
+#[test]
+fn a_pattern_along_a_line_that_shares_its_centre_turns_once() {
+    for command in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [15, 0]], "ids": ["g"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": "g.start", "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "10", "direction": "g"}));
+        let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        assert_places(&s, &[[5.0, 0.0], [15.0, 0.0], [25.0, 0.0]], command);
+        run(&mut s, command, json!({"entities": all, "angle": 90, "center": [15, 0]}));
+        assert_places(&s, &[[15.0, -10.0], [15.0, 0.0], [15.0, 10.0]], command);
     }
 }
 
