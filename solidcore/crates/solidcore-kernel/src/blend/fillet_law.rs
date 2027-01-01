@@ -125,17 +125,39 @@ impl ProofWork {
     }
 }
 
-/// Not upstream: whether a law let a jump of its slope by as rounding ([`slope_rounding`]), where
-/// the fork's limit would have divided the round. The laws of one fillet and their clones share
-/// it, so a refused fillet can tell whether that limit would build another round (#39682).
+/// Not upstream: whether a law omitted a joint, by its smooth-fit construction or as rounding
+/// ([`slope_rounding`]). The laws of one fillet and their clones share it, so a refused fillet
+/// can try the existing split construction (#39682). A smooth fit records the omitted joint
+/// even when evaluating its rounded controls cancels the slope difference, and apart from a jump
+/// that the fork's limit takes for a corner ([`Self::jump`]).
 #[derive(Debug, Clone, Default)]
-pub struct RoundingLetBy(Arc<AtomicBool>);
+pub struct RoundingLetBy {
+    /// A slope jumped by more than the fork's limit at a joint omitted.
+    jump: Arc<AtomicBool>,
+    /// A joint of a smooth fit was omitted, whatever its slopes.
+    smooth: Arc<AtomicBool>,
+}
 
 impl RoundingLetBy {
-    /// Whether some law sharing this let such a jump by.
+    /// Whether some law sharing this omitted such a joint.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.jump() || self.smooth.load(Ordering::Relaxed)
+    }
+
+    /// Whether the slope jumped at such a joint by more than the fork's limit for a corner. Where
+    /// it did not, the joints omitted are those of a smooth fit alone.
+    #[must_use]
+    pub fn jump(&self) -> bool {
+        self.jump.load(Ordering::Relaxed)
+    }
+
+    fn note_jump(&self) {
+        self.jump.store(true, Ordering::Relaxed);
+    }
+
+    fn note_smooth(&self) {
+        self.smooth.store(true, Ordering::Relaxed);
     }
 }
 
@@ -171,17 +193,17 @@ pub struct FilletLaw {
     /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
     pub proof_work: Option<ProofWork>,
     /// Not upstream: the round is not built as one face, or was refused as one
-    /// ([`Self::dividing_at_rounding`]): the law keeps the fork's limit for a corner, without
-    /// [`slope_rounding`], and rounding in its slope divides the round as it always did (#39682).
-    /// Fitted along its edge ([`Self::along_arc_length`]), a law takes it for these edges:
+    /// ([`Self::dividing_at_rounding`]): the law keeps the fork's limit for a corner,
+    /// without [`slope_rounding`], including a fitted law. Fitting along a closed edge
+    /// ([`Self::along_arc_length`]) also sets it: where the law's slopes differ at the
+    /// vertex one face need not close on itself, even though the interior joins are smooth.
+    /// (Not where the closed edge's law could only be fitted at its own knots.)
+    /// The existing split construction and its edge checks decide which pieces can be kept.
     ///
-    /// - A spline edge whose curvature jumps at a knot inside it. The balls' centres change speed
-    ///   there, so the round's surface has a joint, and as one face its sections can stop short
-    ///   of that joint. This does not put a corner at the knot itself.
-    /// - A closed edge, a cylinder's rim: where the law's slopes differ at its vertex one face
-    ///   does not close on itself, and a shell of one that does is refused.
+    /// It says only where the round is divided. Whether the law itself has a corner, and so
+    /// which parameter it is read by, does not depend on it ([`Self::own_corner_parameters`]).
     pub divides_at_rounding: bool,
-    /// Not upstream: what tells the fillet that a jump was let by as rounding.
+    /// Not upstream: what tells the fillet that a joint was omitted as smooth or rounding.
     pub rounding_let_by: RoundingLetBy,
     /// Not upstream: the law was fitted along its edge's arc length
     /// ([`FilletLaw::along_arc_length`]) to a law without corners, so its pieces join with one
@@ -190,6 +212,12 @@ pub struct FilletLaw {
     /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
     /// 1e-16, and the slope divides that by the piece's length).
     pub joins_smoothly: bool,
+    /// Not upstream: the knots of this fitted law ([`Self::joins_smoothly`]) that are the knots
+    /// of the law it was fitted from, where a round divided at rounding
+    /// ([`Self::divides_at_rounding`]) is divided, and nowhere else. Only those inside the edge.
+    /// Empty for a law that was not fitted, or fitted from one without knots there, or on a closed
+    /// edge without them: its own joints are then looked at.
+    pub divided_at: Vec<f64>,
 }
 
 impl FilletLaw {
@@ -211,6 +239,7 @@ impl FilletLaw {
             divides_at_rounding: false,
             rounding_let_by: RoundingLetBy::default(),
             joins_smoothly: false,
+            divided_at: Vec::new(),
         }
     }
 
@@ -315,17 +344,38 @@ impl FilletLaw {
     /// Deviation from the fork: an edge interval or edge map that is not finite or has no
     /// length is refused, where the fork returns no corners. And a jump no larger than rounding
     /// makes between two spans as short as those beside the knot ([`slope_rounding`]) is no
-    /// corner, where the fork takes every jump over `1e-12` as one: a smooth law fitted in short
-    /// pieces ([`Self::along_arc_length`]) got a corner at one joint in ten. A law along a
-    /// closed edge, or one whose curvature jumps, keeps the fork's limit
-    /// ([`Self::divides_at_rounding`]).
+    /// corner, where the fork takes every jump over `1e-12` as one. A law fitted from a
+    /// smooth law along an open edge's arc length ([`Self::joins_smoothly`]) has no interior
+    /// corners unless a split was requested ([`Self::divides_at_rounding`]): neither rounding
+    /// of its control radii nor a jump of the edge's curvature creates one. Closed edges
+    /// retain the split and its checks that the pieces stay on their edges. A split requested
+    /// of a law fitted from one with knots inside is at those knots ([`Self::divided_at`]).
     ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for an edge interval or edge map that is not finite or
     /// has no length; those of the law curve's `GetKnots` and `Evaluate`.
     pub fn corner_parameters(&self, curve_interval: &Extent1d, reverse: bool) -> Result<Vec<f64>> {
-        self.corners_where(curve_interval, reverse, |_| true)
+        let corners =
+            self.corners_where(curve_interval, reverse, self.divides_at_rounding, |_| true)?;
+        Ok(corners.into_iter().map(|(at, _)| at).collect())
+    }
+
+    /// Not upstream: the corners of the law itself, those of [`Self::corner_parameters`] with a
+    /// jump that is only rounding let by, whether or not the round is to be divided there
+    /// ([`Self::divides_at_rounding`]). A law without one is smooth and is read along its edge's
+    /// arc length ([`Self::along_arc_length`]) by every try of its round alike.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::corner_parameters`].
+    pub fn own_corner_parameters(
+        &self,
+        curve_interval: &Extent1d,
+        reverse: bool,
+    ) -> Result<Vec<f64>> {
+        let corners = self.corners_where(curve_interval, reverse, false, |_| true)?;
+        Ok(corners.into_iter().map(|(at, _)| at).collect())
     }
 
     /// Not upstream: whether a corner of the law ([`Self::corner_parameters`]) lies within
@@ -343,18 +393,22 @@ impl FilletLaw {
         t: f64,
         tol: f64,
     ) -> Result<bool> {
-        let near = self.corners_where(curve_interval, reverse, |at| (t - at).abs() <= tol)?;
+        let near = self.corners_where(curve_interval, reverse, self.divides_at_rounding, |at| {
+            (t - at).abs() <= tol
+        })?;
         Ok(!near.is_empty())
     }
 
-    /// The corners of [`Self::corner_parameters`] whose edge parameter `wanted` takes; the
-    /// slopes at the other knots are not evaluated.
+    /// The corners of [`Self::corner_parameters`] whose edge parameter `wanted` takes, each with
+    /// its knot of the law curve; the slopes at the other knots are not evaluated. `divides`:
+    /// the round is divided at rounding ([`Self::divides_at_rounding`]).
     fn corners_where(
         &self,
         curve_interval: &Extent1d,
         reverse: bool,
+        divides: bool,
         wanted: impl Fn(f64) -> bool,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Vec<(f64, f64)>> {
         for (ivl, what) in [
             (
                 curve_interval,
@@ -401,6 +455,26 @@ impl FilletLaw {
             if !wanted(at) {
                 continue;
             }
+            // The defining law is smooth here. Record the omitted joint before its slopes are
+            // read: reconstructing them can cancel the very rounding being omitted. They only
+            // tell whether the fork's limit takes the joint for a corner.
+            // A requested strip build still uses the original classifier below.
+            let omitted = self.joins_smoothly && !divides;
+            if omitted {
+                self.rounding_let_by.note_smooth();
+                if self.rounding_let_by.jump() {
+                    continue;
+                }
+            }
+            // The strips of a law fitted from one with knots inside meet at those knots. The
+            // fit's other joints are its own: next to such a knot they can be so close that
+            // rounding alone would cut slivers there.
+            if self.joins_smoothly && divides && !self.divided_at.is_empty() {
+                if self.divided_at.contains(&law_t) {
+                    corners.push((at, law_t));
+                }
+                continue;
+            }
             // slopes in the lower and the upper interval at the knot
             let left = law_curve.evaluate(law_t, 1, false, false)?;
             let right = law_curve.evaluate(law_t, 1, true, false)?;
@@ -409,7 +483,7 @@ impl FilletLaw {
                 return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
             };
             let (radius, d_left, d_right) = (radius.x, left.x, right.x);
-            let rounding = if self.divides_at_rounding {
+            let rounding = if divides {
                 0.0
             } else {
                 slope_rounding(degree, radius, d_left, law_t - before)
@@ -419,13 +493,13 @@ impl FilletLaw {
                 (d_left - d_right).abs(),
                 EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()),
             );
-            if jump <= limit + rounding {
+            if omitted || jump <= limit + rounding {
                 if jump > limit {
-                    self.rounding_let_by.0.store(true, Ordering::Relaxed);
+                    self.rounding_let_by.note_jump();
                 }
                 continue;
             }
-            corners.push(at);
+            corners.push((at, law_t));
         }
         if reverse {
             corners.reverse();
@@ -929,5 +1003,35 @@ impl FilletLaw {
         });
         law.edge_map = map;
         Ok(law)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A linear law of radii 1, 2 and `last` turns at its middle by `2 (last - 3)`. Fitted
+    /// smoothly it has no corner there, and says whether the fork's limit (`1e-12` of the slopes)
+    /// would have one: a round refused is divided at such a jump whatever refused it. The laws of
+    /// one fillet share the record, and a jump told once stays told.
+    #[test]
+    fn a_jump_let_by_is_told_from_a_joint_of_a_smooth_fit() {
+        let edge = Extent1d::from_min_max(0.0, 10.0);
+        let law = |last: f64, let_by: &RoundingLetBy| {
+            let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+            let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, last], false)
+                .unwrap()
+                .dividing_at_rounding(false, let_by);
+            law.joins_smoothly = true;
+            law
+        };
+        let let_by = RoundingLetBy::default();
+        assert!(!let_by.any() && !let_by.jump());
+        for (last, jumps) in [(3.0, false), (3.0 + 1.0e-11, true), (3.0, true)] {
+            let law = law(last, &let_by);
+            assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+            assert!(let_by.any(), "to {last}");
+            assert_eq!(let_by.jump(), jumps, "to {last}");
+        }
     }
 }

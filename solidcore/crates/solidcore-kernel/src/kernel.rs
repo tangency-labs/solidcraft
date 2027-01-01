@@ -143,12 +143,21 @@ pub enum ContactReading {
     Coincident,
     /// Each such contact is a line along which the surfaces touch.
     Touching,
+    /// Contacts as [`ContactReading::Measured`], and two walls crossing at an angle a hair into
+    /// each other give their patches the class of the material inside the other wall
+    /// (`boolean::wall_strips`, tangency-labs/solidcraft#31835). The other readings leave such a
+    /// patch to the radial sector.
+    CrossedStrips,
     /// As [`ContactReading::Measured`], and a screw-swept wall that only touches a cylinder on its
     /// axis meets it along the one exact helix (`surface::procedural_sweep::cylinder_section`,
     /// tangency-labs/solidcraft#36481), where the general intersection traces hundreds of short
     /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
     /// result is refused.
     Exact,
+    /// As [`ContactReading::Measured`], and where an edge meets a face at two points a hair apart
+    /// and a third lies between them, the third takes the place of both
+    /// (tangency-labs/solidcraft#38419). The other readings join it to the nearer of the two.
+    Between,
 }
 
 /// How an intersection draws the last span of a crossing curve into a node, a point where the two
@@ -223,7 +232,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 27`: a new note takes `1 << 28` or above.
+/// Changes under way have taken numbers up to `1 << 28`: a new note takes `1 << 29` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -288,11 +297,13 @@ enum Note {
     /// Two points were a little farther apart than their tolerances, or one farther off a surface
     /// than its own ([`ContactReadings::points_by_tolerance`]).
     PointPastTolerance = 1 << 27,
+    /// A point between two crossings could take the place of both ([`ContactReading::Between`]).
+    Between = 1 << 28,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -321,6 +332,7 @@ impl Note {
         Self::WallsOwnCurve,
         Self::BandPiece,
         Self::PointPastTolerance,
+        Self::Between,
     ];
 }
 
@@ -493,6 +505,74 @@ pub struct ContactReadings {
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
     by_sectors: bool,
+    /// The corner identifications of this Boolean, observed without a geometry query.
+    glue_corners: GlueCorners,
+}
+
+/// The corners of one Boolean: the first try glues them as usual and only notes groups of
+/// definitions. After a refusal, a later try may keep an inconsistent group separate. The
+/// consistency query belongs to that later try, so it cannot spend the first try's budget or
+/// populate its geometry caches. A clone shares the observations with the Boolean's workers.
+#[derive(Clone, Debug, Default)]
+pub struct GlueCorners {
+    separate: bool,
+    met: Arc<AtomicU8>,
+}
+
+impl GlueCorners {
+    const GROUP: u8 = 1;
+    const SEPARATE: u8 = 2;
+
+    /// A later try, keeping only inconsistent groups with proved separate walls apart.
+    #[must_use]
+    pub fn separating() -> Self {
+        Self {
+            separate: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the first try met a group worth examining after a refusal. This is not a
+    /// geometric finding: only the later try asks whether its continuations are inconsistent.
+    #[must_use]
+    pub fn had_group(&self) -> bool {
+        self.met.load(Ordering::Relaxed) & Self::GROUP != 0
+    }
+
+    /// Whether the later try kept corners with proved separate wall supports apart.
+    #[must_use]
+    pub fn kept_separate(&self) -> bool {
+        self.met.load(Ordering::Relaxed) & Self::SEPARATE != 0
+    }
+
+    pub(crate) const fn separates(&self) -> bool {
+        self.separate
+    }
+
+    pub(crate) fn note_group(&self) {
+        self.met.fetch_or(Self::GROUP, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_separate(&self) {
+        self.met.fetch_or(Self::SEPARATE, Ordering::Relaxed);
+    }
+}
+
+impl ContactReadings {
+    /// These readings, observing the corner identifications of this Boolean in `corners`.
+    #[must_use]
+    pub fn with_glue_corners(self, corners: GlueCorners) -> Self {
+        Self {
+            glue_corners: corners,
+            ..self
+        }
+    }
+
+    /// The corner identifications of this Boolean.
+    #[must_use]
+    pub const fn glue_corners(&self) -> &GlueCorners {
+        &self.glue_corners
+    }
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -1055,6 +1135,11 @@ impl ContactReadings {
         });
     }
 
+    /// Notes two walls that cross at an angle a hair into each other, left unread.
+    pub(crate) fn note_crossed_strips(&self) {
+        self.keep(Note::Crossed);
+    }
+
     /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
     pub(crate) fn takes_exact(&self) -> bool {
         self.reading == ContactReading::Exact
@@ -1071,12 +1156,25 @@ impl ContactReadings {
         self.has(Note::Exact)
     }
 
+    /// Whether a point between two crossings takes the place of both
+    /// ([`ContactReading::Between`]).
+    pub(crate) fn takes_between(&self) -> bool {
+        self.reading == ContactReading::Between
+    }
+
+    /// Notes that a point between two crossings could take the place of both.
+    pub(crate) fn note_between(&self) {
+        self.keep(Note::Between);
+    }
+
     /// The readings that would have read some contact otherwise than it was measured: none where
-    /// no contact was in doubt.
+    /// no contact was in doubt and no walls crossed so.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
         [
             (Note::Touching, ContactReading::Coincident),
             (Note::Coincident, ContactReading::Touching),
+            (Note::Between, ContactReading::Between),
+            (Note::Crossed, ContactReading::CrossedStrips),
         ]
         .map(|(note, other)| self.has(note).then_some(other))
         .into_iter()
@@ -1760,6 +1858,8 @@ impl InsetCrossings {
 pub struct ShortWalls {
     left_alone: Cell<bool>,
     met: Cell<bool>,
+    stayed: Cell<bool>,
+    none_stay: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -1772,6 +1872,27 @@ impl ShortWalls {
     /// Notes that one was taken out.
     pub fn note(&self) {
         self.met.set(true);
+    }
+
+    /// Notes that one stayed because a wall beside it goes first (solidcraft#38534).
+    pub fn note_stayed(&self) {
+        self.stayed.set(true);
+    }
+
+    /// Whether one stayed so since this was last asked.
+    pub fn take_stayed(&self) -> bool {
+        self.stayed.replace(false)
+    }
+
+    /// Whether such a wall is taken out although a wall beside it goes first.
+    #[must_use]
+    pub fn none_stay(&self) -> bool {
+        self.none_stay.get()
+    }
+
+    /// Takes them out whatever goes first beside them from here on, or not.
+    pub fn set_none_stay(&self, none: bool) {
+        self.none_stay.set(none);
     }
 
     /// Leaves them alone from here on, or not. Whether one was taken out since this was last
@@ -5604,6 +5725,10 @@ mod tests {
         assert_eq!(
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
+        );
+        assert_eq!(
+            read(ContactReadings::note_between),
+            (vec![ContactReading::Between], none)
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());

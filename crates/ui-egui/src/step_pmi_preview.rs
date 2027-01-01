@@ -42,7 +42,7 @@ impl Asked {
     fn of(app: &SolveApp) -> Option<Self> {
         let Some(Kind::StepExport { named_selections, pmi: true, sketch_curves, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
         // The edition declared changes nothing the file holds.
-        let options = StepOptions::of(app, *named_selections, true, 0, *sketch_curves);
+        let options = StepOptions::of(app, *named_selections, true, 0, 0, *sketch_curves);
         Some(Self { session: app.session.uid, revision: app.session.revision, options, language: app.preferences.language.clone() })
     }
 }
@@ -323,7 +323,7 @@ mod tests {
         tick_pmi(&mut h);
         let shown = found(&h);
         assert!(shown.lines[0].contains("on Top (PartA): ") && shown.lines[1].contains("on Top (PartB): "), "{shown:?}");
-        let mut params = StepOptions::of(&h.app, false, true, 0, false).params(&h.app.session);
+        let mut params = StepOptions::of(&h.app, false, true, 0, 0, false).params(&h.app.session);
         params["path"] = json!(h.dir.join("Parts.step").to_string_lossy());
         let reply = h.app.run(EXPORT, params).unwrap();
         assert_eq!(reply["pmi"]["not_written"], json!(shown.lines));
@@ -338,7 +338,7 @@ mod tests {
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
         let corners = [0, 10].map(|z| json!({"vertex": [0, 0, z], "body": "Plate"}));
         h.app.run("sketch.dimension", json!({"sketch": plane, "entities": corners, "type": "horizontal", "text_at": [10, 20]})).unwrap();
-        let options = StepOptions::of(&h.app, false, true, 0, false);
+        let options = StepOptions::of(&h.app, false, true, 0, 0, false);
         let mut params = options.params(&h.app.session);
         params["dry_run"] = json!(true);
         let reply = h.app.run(EXPORT, params).unwrap();
