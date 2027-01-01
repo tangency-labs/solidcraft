@@ -687,7 +687,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
     let plane = world.sketch(id).map(|w| w.plane).unwrap_or(ss.plane);
     let sk = &ss.sketch;
     // From the design: a new note evaluates nothing, so the evaluated sketch may not have it.
-    let note = |entity: &str| s.doc.sketch(id).ok()?.notes.get(entity).cloned();
+    let note = |entity: &str| super::sketch_store::read(&s.doc, id).ok()?.notes.get(entity).cloned();
     let curves: Vec<SketchCurve> = sk
         .curves
         .iter()
