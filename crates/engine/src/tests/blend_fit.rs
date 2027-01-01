@@ -5302,7 +5302,7 @@ fn a_round_past_a_rib_saved_by_0_77_0_is_kept_with_the_reason() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = volume(&mut opened);
-    assert!((saved - 6129.375_940_275_7).abs() < 1e-6, "shown as 0.77.0 saved it: {saved}");
+    assert!((saved - 6_129.375_940_275_7).abs() < 1e-6, "shown as 0.77.0 saved it: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Fillet1 can't be rebuilt in this version") && said.contains("larger than the faces"), "{said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.77.0 saved it");
