@@ -2959,3 +2959,134 @@ fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
         }
     }
 }
+
+/// The flat top and radial ends of an extruded ring sector. Removing both cylindrical
+/// walls leaves four free corners where the circular rails meet the offset ends.
+fn ring_sheet([inner, outer, height]: [f64; 3], degrees: f64, turn: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::trim::remove_faces;
+
+    let a = turn.to_radians();
+    let b = a + degrees.to_radians();
+    let point = |r: f64, t: f64| [r * t.cos(), r * t.sin(), 0.0];
+    let arc = |radius, start, direction| Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, direction],
+        reference: point(1.0, start),
+        radius,
+        start: 0.0,
+        end: b - a,
+    };
+    let profile = [
+        arc(outer, a, 1.0),
+        Curve::Line {
+            start: point(outer, b),
+            end: point(inner, b),
+        },
+        arc(inner, b, -1.0),
+        Curve::Line {
+            start: point(inner, a),
+            end: point(outer, a),
+        },
+    ];
+    let solid = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let middle = 0.5 * (a + b);
+    let mut remove = vec![face_at(
+        &solid,
+        &order,
+        point(0.5 * (inner + outer), middle),
+    )];
+    for r in [inner, outer] {
+        let [x, y, _] = point(r, middle);
+        remove.push(face_at(&solid, &order, [x, y, height * 0.5]));
+    }
+    remove_faces(&solid, &order, &remove).unwrap()
+}
+
+#[test]
+fn offset_ring_sheet_keeps_both_radial_mitres() {
+    use solidcore_ops::{offset::offset_sheet_joined, CheckLevel, Contract};
+
+    all_fixes();
+    let ring = [20.0, 80.0, 40.0];
+    for (dims, degrees, turn, d) in [
+        (ring, 270.0, 0.0, 0.5),
+        (ring, 300.0, 37.0, 0.5),
+        (ring, 330.0, 90.0, 5.0),
+        (ring, 270.0, 180.0, -0.5),
+        ([40.0, 80.0, 50.0], 270.0, 0.0, 1.0),
+        ([40.0, 80.0, 50.0], 270.0, 0.0, -1.0),
+        ([20.0, 40.0, 25.0], 284.0, 0.0, 1.0),
+        ([20.0, 60.0, 25.0], 284.0, 0.0, 1.0),
+    ] {
+        let sheet = ring_sheet(dims, degrees, turn);
+        offset_sheet_joined(&sheet, d, Contract::Closed).unwrap();
+        assert!(sheet.check(CheckLevel::All).unwrap().is_valid());
+        let (record, _) = sheet.to_record().unwrap();
+        assert_eq!((record.shells.len(), record.faces.len()), (1, 3));
+        assert_eq!(record.edges.iter().filter(|e| e.uses.len() == 2).count(), 2);
+
+        // On the top each end gains the integral from 0 to d of the chord between
+        // the two circles. The end faces keep their width and gain d in height.
+        let [r, big, h] = dims;
+        let strip = |x: f64| 0.5 * (d * (x * x - d * d).sqrt() + x * x * (d / x).asin());
+        let top = 0.5 * degrees.to_radians() * (big * big - r * r) + 2.0 * (strip(big) - strip(r));
+        let expected = top + 2.0 * (big - r) * (h + d);
+        let actual = sheet.area(1e-8).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{dims:?} {degrees} {d}: {actual} vs {expected}"
+        );
+    }
+}
+
+/// A cylindrical sheet ending at a radial wall. Its offset radius is 80 + d and
+/// the wall moves to x = d. Their crossing is on the negative-y side of the ring.
+#[test]
+fn offset_ring_sheet_cylindrical_wall_meets_a_radial_end() {
+    use solidcore_ops::offset::offset_sheet_joined;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{CheckLevel, Contract};
+
+    all_fixes();
+    let z = [0.0, 0.0, 1.0];
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 80.0,
+            start: 0.0,
+            end: 1.5 * PI,
+        },
+        Curve::Line {
+            start: [0.0, -80.0, 0.0],
+            end: [0.0, -20.0, 0.0],
+        },
+    ];
+    for d in [0.5, -0.5] {
+        let sheet = extrude(&profile, z, 40.0, 0.0, DraftCorner::default(), false).unwrap();
+        offset_sheet_joined(&sheet, d, Contract::Closed).unwrap();
+        assert!(sheet.check(CheckLevel::All).unwrap().is_valid());
+        let (record, _) = sheet.to_record().unwrap();
+        assert_eq!((record.shells.len(), record.faces.len()), (1, 2));
+        let r = 80.0 + d;
+        let arc = r * (1.5 * PI + (d / r).asin());
+        let wall = (r * r - d * d).sqrt() - 20.0;
+        let expected = (arc + wall) * 40.0;
+        let actual = sheet.area(1e-8).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{d}: {actual} vs {expected}"
+        );
+    }
+}
