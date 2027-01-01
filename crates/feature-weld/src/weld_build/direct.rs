@@ -855,7 +855,7 @@ pub(super) fn told(
                 return None;
             }
             let (foot, _) = super::round_joint(pair, on, parts)?;
-            let length = std::f64::consts::TAU * foot.radius;
+            let length = foot.length();
             let line = Track::OnFlat { centre: foot.centre, n: foot.up, y: foot.across[0], radius: foot.radius };
             let laid = laid_along(bead, &line, length).filter(|(_, stopped)| stopped.is_some());
             let (at, stopped) = laid.unwrap_or((foot.round(0.0, foot.radius, 0.0), None));

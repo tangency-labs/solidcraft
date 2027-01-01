@@ -284,6 +284,29 @@ fn arc_between(c: [f64; 2], radius: f64, from: [f64; 2], to: [f64; 2], via: [f64
         .collect()
 }
 
+/// The section by hand of the bead round a ball of radius `r` whose centre is `d` above the face, its foot at radius `rho`, its legs
+/// one on the face and a chord on the ball, its face `sag` high (convex) or deep (concave): a closed polyline from the root over the
+/// toe on the face, the face and the toe on the ball. That one is found by bisection on the ball.
+fn ball_section_by_hand(r: f64, d: f64, rho: f64, [leg, chord]: [f64; 2], sag: f64) -> Vec<[f64; 2]> {
+    let on = |t: f64| [d + r * t.det_cos(), r * t.det_sin()];
+    let dist = |t: f64| {
+        let p = on(t);
+        (p[0].det_powi(2) + (p[1] - rho).det_powi(2)).sqrt() - chord
+    };
+    let start = rho.det_atan2(-d);
+    let (mut lo, mut hi) = (start - 0.5, start);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if dist(mid) * dist(lo) > 0.0 { lo = mid } else { hi = mid }
+    }
+    let t_toe = 0.5 * (lo + hi);
+    let (toe, plate, root) = (on(t_toe), [0.0, rho + leg], [0.0, rho]);
+    let mut pts = vec![root, plate];
+    pts.extend(face_arc(plate, toe, sag, root).into_iter().skip(1));
+    pts.extend(arc_between([d, 0.0], r, toe, root, on(0.5 * (t_toe + start)), 4000).into_iter().skip(1));
+    pts
+}
+
 /// W208: a fillet round a sphere standing on a flat plate is one exact section turned round the axis (`round_fillet`):
 /// its wall an arc of the sphere, its leg on the sphere a chord from the foot, its face flat, convex or concave. By
 /// hand: the toe on the sphere is the point a chord `L` from the foot F, found by bisection on the sphere
@@ -298,31 +321,7 @@ fn a_fillet_round_a_sphere_is_turned_by_hand_w208() {
         let ball = solidcraft_kernel::sphere([0.0, 0.0, z].into(), r).unwrap();
         cut(&ball, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 8.0]))
     };
-    // the hand section of a sphere of radius r whose centre is d above the face, the foot at radius rho, legs `leg` on
-    // the face and `chord` on the sphere, the face `sag` high (convex) or deep (concave), each as a polyline
-    let hand = |r: f64, d: f64, rho: f64, leg: f64, chord: f64, sag: f64| {
-        let on = |t: f64| [d + r * t.det_cos(), r * t.det_sin()];
-        let dist = |t: f64| {
-            let p = on(t);
-            ((p[0] - 0.0).det_powi(2) + (p[1] - rho).det_powi(2)).sqrt() - chord
-        };
-        let start = rho.det_atan2(-d);
-        let (mut lo, mut hi) = (start - 0.5, start);
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            if dist(mid) * dist(lo) > 0.0 { lo = mid } else { hi = mid }
-        }
-        let t_toe = 0.5 * (lo + hi);
-        let toe = on(t_toe);
-        let plate = [0.0, rho + leg];
-        let root = [0.0, rho];
-        let face = face_arc(plate, toe, sag, root);
-        let wall = arc_between([d, 0.0], r, toe, root, on(0.5 * (t_toe + start)), 4000);
-        let mut pts = vec![root, plate];
-        pts.extend(face.into_iter().skip(1));
-        pts.extend(wall.into_iter().skip(1));
-        turned_by_hand(&pts)
-    };
+    let hand = |r: f64, d: f64, rho: f64, leg: f64, chord: f64, sag: f64| turned_by_hand(&ball_section_by_hand(r, d, rho, [leg, chord], sag));
     let plate = block([-150.0, -150.0, 0.0], [150.0, 150.0, 8.0]);
     let small = block([-72.0, -72.0, 0.0], [72.0, 72.0, 8.0]);
     let leg = 3.0 * std::f64::consts::SQRT_2;
@@ -365,26 +364,73 @@ fn a_fillet_round_a_sphere_is_turned_by_hand_w208() {
     assert!(super::round_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, None, None).is_none(), "a small plate");
 }
 
-/// W208: a half sphere of 70 mm picked by its foot edge, as the program's picks are, is built by the sphere's arm: one bead
-/// of three faces, the flat-top's and the face-pick's volume (3994.134 mm3). Picked by faces it passes (the test above);
-/// this one goes through `build_weld` with the edge, so the edge-to-faces step is in it too.
+/// A plate 8 thick under the cap of a ball of radius `r`, its centre `d` above the plate's top: plate, cap.
+fn domed(r: f64, d: f64) -> [Body; 2] {
+    let ball = solidcraft_kernel::sphere([0.0, 0.0, 8.0 + d].into(), r).unwrap();
+    let under = block([-400.0, -400.0, -400.0], [400.0, 400.0, 8.0]);
+    [block([-150.0, -150.0, 0.0], [150.0, 150.0, 8.0]), solidcraft_kernel::boolean(&ball, &under, BoolOp::Cut).unwrap().unwrap()]
+}
+
+/// W208: round a dome picked by its foot's edge the bead has the throat asked, 3 from the root to the face: on half a ball, on a dish
+/// and on a cap past the middle. The leg on a ball is a chord, which leans back from the ball's tangent at the foot. Legs by that tangent
+/// gave a throat of 2.84 on the half ball of 20. By hand the two legs alike whose section has the throat, found by bisection.
 #[test]
-fn a_fillet_round_a_sphere_picked_by_its_edge_is_the_arm_bead_w208() {
-    let plate = block([-150.0, -150.0, 0.0], [150.0, 150.0, 8.0]);
-    let ball = solidcraft_kernel::sphere([0.0, 0.0, 8.0].into(), 70.0).unwrap();
-    let part = solidcraft_kernel::boolean(&ball, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 8.0]), BoolOp::Cut).unwrap().unwrap();
-    let parts = [("plate", &plate), ("sphere", &part)];
-    let q = [70.0, 0.0, 8.0];
-    let edge = part.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
-    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("sphere", edge, q)])], |s: &mut WeldSettings| {
-        s.face = "flat".into();
-        s.all_around = true;
-    });
-    let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
-    let [bead] = &got.bodies[..] else { panic!("{} bodies, {:?}", got.bodies.len(), got.notices) };
-    assert_eq!(bead.face_count(), 3, "the arm's bead has three faces");
-    let v = bead.volume_at(1e-9).unwrap();
-    assert!((v - 3994.134).abs() < 1e-5 * 3994.134, "{v}");
+fn a_fillet_round_a_dome_has_the_throat_asked_w208() {
+    for (r, rho, over, by_hand) in
+        [(20.0_f64, 20.0_f64, 0.0, 1303.19), (70.0, 70.0, 0.0, 4121.50), (70.0, 60.0, -1.0, 6316.09), (30.0, 24.0, 1.0, 763.67)]
+    {
+        let d = over * (r * r - rho * rho).sqrt();
+        // the distance from the root to the line through the two toes
+        let throat = |leg: f64| {
+            let pts = ball_section_by_hand(r, d, rho, [leg; 2], 0.0);
+            let ([a, b], root) = ([pts[1], pts[401]], pts[0]);
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            ((root[0] - a[0]) * y - (root[1] - a[1]) * x).abs() / (x * x + y * y).sqrt()
+        };
+        let (mut lo, mut hi) = (3.0, 9.0);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if throat(mid) < 3.0 { lo = mid } else { hi = mid }
+        }
+        let want = turned_by_hand(&ball_section_by_hand(r, d, rho, [lo; 2], 0.0));
+        assert!((want - by_hand).abs() < 0.01, "ball {r}, foot {rho}: {want} by hand");
+        let [plate, dome] = domed(r, d);
+        let q = [0.0, rho, 8.0];
+        let edge = dome.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("dome", edge, q)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+        let got = build_weld(&s, &[("plate", &plate), ("dome", &dome)]).unwrap_or_else(|e| panic!("{e}"));
+        let [bead] = &got.bodies[..] else { panic!("{} bodies, {:?}", got.bodies.len(), got.notices) };
+        assert_eq!(bead.face_count(), 3, "one exact section turned round the axis");
+        let v = bead.volume_at(1e-9).unwrap();
+        assert!((v - want).abs() < 1e-5 * want, "ball {r}, foot {rho}: {v} for {want} by hand");
+    }
+}
+
+/// W208: two legs typed for a dome lie as the kernel's builder laid them, the first up the dome whichever face is picked first, and on
+/// each of two domes. And a foot with a notch in it is no whole ring, though the circles of both toes are whole: the notch is 1 high and
+/// 2 wide, at 22.5 degrees.
+#[test]
+fn legs_typed_for_a_dome_and_a_notch_in_its_foot_w208() {
+    use crate::weld_fillet::{FilletFace, FilletPick, FilletSize};
+    let [plate, dome] = domed(20.0, 0.0);
+    let parts = [("plate", &plate), ("dome", &dome)];
+    let pair = [[21.0, 0.0, 8.0], [(400.0_f64 - 1.0).sqrt(), 0.0, 9.0]];
+    for pair in [pair, [pair[1], pair[0]]] {
+        let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap();
+        let bead = super::round_fillet(pair, on, &parts, FilletSize::Legs([3.0, 6.0]), FilletFace::Flat, None, None).unwrap();
+        let b = bead.exact_bounds().unwrap();
+        // (a chord of 3 on a ball of 20 ends 3 √(1 - 0.075²) up)
+        let up = 3.0 * (1.0 - 0.075_f64 * 0.075).sqrt();
+        assert!((b.max.x - 26.0).abs() < 1e-6 && (b.max.z - 8.0 - up).abs() < 1e-6, "{b:?}");
+    }
+    let turn = 22.5_f64.to_radians();
+    let notch =
+        solidcraft_kernel::transform(&block([15.0, -1.0, 7.0], [30.0, 1.0, 9.0]), [0.0; 3].into(), [0.0; 3].into(), [0.0, 0.0, 1.0].into(), turn)
+            .unwrap();
+    let notched = solidcraft_kernel::boolean(&dome, &notch, BoolOp::Cut).unwrap().unwrap();
+    let parts = [("plate", &plate), ("dome", &notched)];
+    let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap();
+    assert!(super::round_fillet(pair, on, &parts, FilletSize::Throat(3.0), FilletFace::Flat, None, None).is_none(), "a notch in the foot");
 }
 
 /// The points of a face arc from `from` to `to`, `sag` high away from `away` (concave when negative): a circle through

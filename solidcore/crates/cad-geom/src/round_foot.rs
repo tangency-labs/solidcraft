@@ -124,6 +124,25 @@ impl RoundFoot {
         }
     }
 
+    /// The angle between the face and a straight leg `long` from the foot up the wall ([`Self::leg_end`]), outside the part
+    /// (radians): [`Self::angle`] up a cone, and half the leg's arc more on a ball, whose chord leans back from the tangent at the
+    /// foot. With a leg on the face it makes the triangle whose height is a weld's throat.
+    #[must_use]
+    pub fn leg_angle(&self, long: f64) -> f64 {
+        match self.wall {
+            RoundWall::Cone { .. } => self.angle(),
+            RoundWall::Ball { radius, .. } => {
+                self.angle() + (long / (2.0 * radius)).clamp(-1.0, 1.0).det_asin()
+            }
+        }
+    }
+
+    /// The length of the foot, all the way round.
+    #[must_use]
+    pub fn length(&self) -> f64 {
+        TAU * self.radius
+    }
+
     /// How far off the axis the wall lies `up` from the face. `None` past a ball's top.
     #[must_use]
     pub fn wall_at(&self, up: f64) -> Option<f64> {
@@ -226,6 +245,7 @@ mod tests {
         assert!(
             near(foot.angle(), FRAC_PI_2 + half) && near(foot.cosine(), foot.angle().det_cos())
         );
+        assert!(near(foot.leg_angle(9.0), foot.angle()) && near(foot.length(), 40.0 * PI));
         let [up, out] = foot.leg_end(1.04_f64.sqrt()).unwrap();
         assert!(near(up, 1.0) && near(out, 19.8) && near(foot.wall_at(1.0).unwrap(), 19.8));
         assert!(
@@ -253,6 +273,9 @@ mod tests {
                 "as long as asked"
             );
             assert!(near(foot.wall_at(x).unwrap(), y));
+            // (the leg's own angle, off the way straight up from the foot)
+            let leans = (y - foot.radius).det_atan2(x);
+            assert!(near(foot.leg_angle(6.0), FRAC_PI_2 - leans));
             let [start, turn] = foot.arc_down([x, y]).unwrap();
             let end = start + turn;
             assert!(
