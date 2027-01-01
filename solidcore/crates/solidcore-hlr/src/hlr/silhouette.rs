@@ -840,7 +840,7 @@ fn with_cusps(
         let there = direction(found, ends);
         (across(there).len() <= 1e-5 * there.len()).then_some(found)
     };
-    let mut out: Vec<[f64; 2]> = Vec::with_capacity(uvs.len());
+    let mut out: Vec<[f64; 2]> = Vec::new();
     let mut turns = Vec::new();
     let mut held: Option<[f64; 2]> = None;
     for (i, &uv) in uvs.iter().enumerate() {
