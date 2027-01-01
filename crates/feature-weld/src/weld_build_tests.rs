@@ -406,6 +406,28 @@ fn a_fillet_round_a_dome_has_the_throat_asked_w208() {
     }
 }
 
+/// W208: a convex or a concave face round a dome is the exact section's too, whether its height is typed or the one a weld has without:
+/// 1 mm for a convex one here. By hand the same section with the two legs of the throat, its face an arc.
+#[test]
+fn a_typed_face_height_round_a_dome_is_the_same_bead_w208() {
+    let [plate, dome] = domed(70.0, 0.0);
+    let q = [0.0, 70.0, 8.0];
+    let edge = dome.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+    let laid = |face: &str, size: &[(&str, f64)]| {
+        let s = saved("fillet", size, vec![("line", vec![edge_pick("dome", edge, q)])], |s| (s.face, s.all_around) = (face.into(), true));
+        let got = build_weld(&s, &[("plate", &plate), ("dome", &dome)]).unwrap_or_else(|e| panic!("{face}, {size:?}: {e}"));
+        let [bead] = &got.bodies[..] else { panic!("{face}, {size:?}: {} bodies", got.bodies.len()) };
+        assert_eq!(bead.face_count(), 3, "{face}, {size:?}: one exact section turned round the axis");
+        bead.volume_at(1e-9).unwrap()
+    };
+    let (flat, convex, concave) = (laid("flat", &[("a", 3.0)]), laid("convex", &[("a", 3.0)]), laid("concave", &[("a", 3.0)]));
+    assert!(convex > flat && concave > flat, "a throat is measured to a hollow face, and a proud one comes on top: {flat}, {convex}, {concave}");
+    let typed = laid("convex", &[("a", 3.0), ("h", 1.0)]);
+    assert!((typed - convex).abs() < 1e-6 * convex, "{typed} typed, {convex} not");
+    let low = laid("convex", &[("a", 3.0), ("h", 0.3)]);
+    assert!(low > flat && low < convex, "{flat} flat, {low} at 0.3, {convex} at 1");
+}
+
 /// W208: two legs typed for a dome lie as the kernel's builder laid them, the first up the dome whichever face is picked first, and on
 /// each of two domes. And a foot with a notch in it is no whole ring, though the circles of both toes are whole: the notch is 1 high and
 /// 2 wide, at 22.5 degrees.

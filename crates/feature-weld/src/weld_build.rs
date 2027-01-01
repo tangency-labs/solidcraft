@@ -11709,8 +11709,8 @@ pub(super) fn sphere_takes(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         && s.extent.is_none()
         && s.smooth_edges.is_none()
         && s.picks.keys().all(|k| k == "line")
-        && (s.size.len() == 1 && s.size.keys().all(|k| k == "a" || k == "z")
-            || s.size.len() == 2 && s.size.contains_key("z1") && s.size.contains_key("z2"))
+        // (the height of a convex or concave face typed or not: it is the same bead)
+        && matches!(s.size.keys().map(String::as_str).filter(|k| *k != "h").collect::<Vec<_>>()[..], ["a" | "z"] | ["z1", "z2"])
         && s.other_side.is_none()
         && fillet_faces(s).1.is_none();
     if !plain {
