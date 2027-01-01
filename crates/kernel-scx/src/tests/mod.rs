@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod blends;
 mod bodies;
 mod booleans;
 mod drawn;

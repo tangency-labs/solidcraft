@@ -1,0 +1,200 @@
+//! Fillets and chamfers of bodies scx holds, against volumes worked out by hand and against
+//! solidcore's own.
+
+use solidcraft_kernel::{
+    ChamferCorner, ChamferSide, FilletTurn, chamfer, chamfer_corner_scope, chamfer_sides, chamfers_as_before_scope, fillet, fillet_each,
+    fillet_removing,
+};
+
+use super::*;
+
+struct Blend {
+    what: &'static str,
+    part: Build,
+    blend: fn(&Body) -> solidcraft_kernel::Result<Body>,
+    volume: f64,
+    faces: usize,
+}
+
+/// A box 10 by 20 by 30 from the origin.
+fn block() -> solidcraft_kernel::Result<Body> {
+    box_solid(Vec3::ZERO, v(10.0, 20.0, 30.0))
+}
+
+fn less(a: solidcraft_kernel::Result<Body>, b: solidcraft_kernel::Result<Body>) -> solidcraft_kernel::Result<Body> {
+    Ok(boolean(&a?, &b?, BoolOp::Cut)?.expect("something is left"))
+}
+
+/// The box with a step 4 deep and 10 high along its edge at x = 10.
+fn stepped() -> solidcraft_kernel::Result<Body> {
+    less(block(), box_solid(v(6.0, -1.0, 20.0), v(11.0, 21.0, 31.0)))
+}
+
+/// The box with a hole of radius 2 through it.
+fn bored() -> solidcraft_kernel::Result<Body> {
+    less(block(), cylinder(v(5.0, 10.0, -1.0), Vec3::Z, 2.0, 32.0))
+}
+
+fn rod() -> solidcraft_kernel::Result<Body> {
+    cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0)
+}
+
+/// Edges of the box: along y at its top, along x at its top, upright, all at the corner (10, 20, 30).
+const ALONG_Y: Vec3 = Vec3::new(10.0, 10.0, 30.0);
+const ALONG_X: Vec3 = Vec3::new(5.0, 20.0, 30.0);
+const UPRIGHT: Vec3 = Vec3::new(10.0, 20.0, 15.0);
+/// The four edges of its top.
+const TOP: [Vec3; 4] = [ALONG_Y, ALONG_X, Vec3::new(0.0, 10.0, 30.0), Vec3::new(5.0, 0.0, 30.0)];
+
+/// What a round of radius `r` leaves of the square beside it: its area, and the integral of its depth
+/// squared over its height.
+fn beside(r: f64) -> (f64, f64) {
+    (r * r * (1.0 - PI / 4.0), r * r * r * (5.0 / 3.0 - PI / 2.0))
+}
+
+fn blends() -> Vec<Blend> {
+    let (area, squared) = beside(2.0);
+    let (area_1, squared_1) = beside(1.0);
+    vec![
+        Blend { what: "one edge rounded", part: block, blend: |b| fillet(b, &[ALONG_Y], 2.0), volume: 6000.0 - 20.0 * area, faces: 7 },
+        // Three rounds up to 2 from the corner, and an eighth of a ball in it.
+        Blend {
+            what: "the three edges at a corner rounded",
+            part: block,
+            blend: |b| fillet(b, &[ALONG_Y, ALONG_X, UPRIGHT], 2.0),
+            volume: 6000.0 - 54.0 * area - 8.0 * (1.0 - PI / 6.0),
+            faces: 10,
+        },
+        Blend {
+            what: "a rim rounded, its corners mitred",
+            part: block,
+            blend: |b| fillet_removing(b, &TOP, 2.0, FilletTurn::Mitre).map(|(body, _)| body),
+            volume: 6000.0 - 60.0 * area + 4.0 * squared,
+            faces: 10,
+        },
+        Blend {
+            what: "two edges rounded at radii of their own",
+            part: block,
+            blend: |b| fillet_each(b, &[ALONG_Y, v(0.0, 10.0, 30.0)], &[2.0, 3.0], FilletTurn::Mitre),
+            volume: 6000.0 - 20.0 * (area + beside(3.0).0),
+            faces: 8,
+        },
+        Blend {
+            what: "a step's inner edge filled",
+            part: stepped,
+            blend: |b| fillet(b, &[v(6.0, 10.0, 20.0)], 2.0),
+            volume: 5200.0 + 20.0 * area,
+            faces: 9,
+        },
+        Blend {
+            what: "a rod's rim rounded",
+            part: rod,
+            blend: |b| fillet(b, &[v(4.0, 0.0, 5.0)], 1.0),
+            volume: 80.0 * PI - PI * (8.0 * area_1 - squared_1),
+            faces: 4,
+        },
+        Blend {
+            what: "a hole's rim rounded",
+            part: bored,
+            blend: |b| fillet(b, &[v(7.0, 10.0, 30.0)], 1.0),
+            volume: 6000.0 - 120.0 * PI - PI * (4.0 * area_1 + squared_1),
+            faces: 8,
+        },
+        Blend { what: "one edge chamfered", part: block, blend: |b| chamfer(b, &[ALONG_Y], 2.0), volume: 5960.0, faces: 7 },
+        // Three prisms, less what they share at the corner.
+        Blend {
+            what: "the three edges at a corner chamfered",
+            part: block,
+            blend: |b| chamfer(b, &[ALONG_Y, ALONG_X, UPRIGHT], 2.0),
+            volume: 6000.0 - 114.0,
+            faces: 9,
+        },
+        // The corner cut off flat besides: a pyramid of a twelfth of 2 cubed.
+        Blend {
+            what: "the same, the corner cut off flat",
+            part: block,
+            blend: |b| {
+                let _corner = chamfer_corner_scope(ChamferCorner::Facet);
+                chamfer(b, &[ALONG_Y, ALONG_X, UPRIGHT], 2.0)
+            },
+            volume: 6000.0 - 114.0 - 8.0 / 12.0,
+            faces: 10,
+        },
+        Blend {
+            what: "a rod's rim chamfered",
+            part: rod,
+            blend: |b| chamfer(b, &[v(4.0, 0.0, 5.0)], 1.0),
+            volume: 80.0 * PI - PI * (16.0 - 37.0 / 3.0),
+            faces: 4,
+        },
+        Blend {
+            what: "a chamfer of two distances",
+            part: block,
+            blend: |b| chamfer_sides(b, &[ALONG_Y], 2.0, ChamferSide::Distance(3.0), false),
+            volume: 5940.0,
+            faces: 7,
+        },
+        Blend {
+            what: "the same, the other way about",
+            part: block,
+            blend: |b| chamfer_sides(b, &[ALONG_Y], 2.0, ChamferSide::Distance(3.0), true),
+            volume: 5940.0,
+            faces: 7,
+        },
+        Blend {
+            what: "a chamfer of a distance and an angle",
+            part: block,
+            blend: |b| chamfer_sides(b, &[ALONG_Y], 2.0, ChamferSide::Angle(PI / 6.0), false),
+            volume: 6000.0 - 40.0 / 3.0_f64.sqrt(),
+            faces: 7,
+        },
+        // No knife edge: an older chamfer is built like a new one.
+        Blend {
+            what: "an older chamfer at a square edge",
+            part: block,
+            blend: |b| {
+                let _older = chamfers_as_before_scope(true);
+                chamfer(b, &[ALONG_Y], 2.0)
+            },
+            volume: 5960.0,
+            faces: 7,
+        },
+    ]
+}
+
+/// Every blend has the volume worked out by hand, on scx and on solidcore, passes solidcore's check, and
+/// names its faces by history as solidcore's own does.
+#[test]
+fn scx_and_solidcore_make_the_same_of_each_blend() {
+    let mut wrong = Vec::new();
+    for Blend { what, part, blend, volume, faces } in blends() {
+        let run = || blend(&part()?);
+        let (theirs, own) = match (by_scx(run), WorkKernel::solidcore().run(run)) {
+            (Ok(t), Ok(o)) => (t, o),
+            (t, o) => {
+                wrong.push(format!("{what}: scx {:?}, solidcore {:?}", t.map(|_| "built"), o.map(|_| "built")));
+                continue;
+            }
+        };
+        assert_eq!(theirs.held_body().map(|h| h.backend().0), Some(NAME), "{what}");
+        for (whose, b) in [("scx", &theirs), ("solidcore", &own)] {
+            let mass = measure_mass(b).unwrap();
+            if (mass.volume - volume).abs() > LINEAR * mass.area || b.face_count() != faces || !b.validity().is_empty() {
+                wrong.push(format!("{what}: {whose} {} for {volume}, {} faces for {faces}, {:?}", mass.volume, b.face_count(), b.validity()));
+            }
+        }
+        if names(&theirs) != names(&own) {
+            wrong.push(format!("{what}: named\n  {:?}\n  for solidcore's\n  {:?}", names(&theirs), names(&own)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A round with no room is refused as too large by both, which has a Fillet look for a smaller one.
+#[test]
+fn a_round_with_no_room_is_too_large_on_both() {
+    let run = || fillet(&block()?, &[ALONG_Y], 500.0);
+    for (whose, made) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
+        assert!(matches!(&made, Err(KernelError::TooLarge(_))), "{whose}: {:?}", made.map(|b| b.face_count()));
+    }
+}

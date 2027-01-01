@@ -62,6 +62,7 @@ solidcraft-kernel-api = { path = "crates/kernel-api" }
 scx-cadir-model = "=0.10.0"
 # scx itself (Apache-2.0, https://github.com/tangency-labs/scx), compiled only with
 # solidcraft-kernel-scx's `scx` feature.
+scx-blend = "=0.10.0"
 scx-bodyq = "=0.10.0"
 scx-boolean = "=0.10.0"
 scx-brep = "=0.10.0"

@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-kernel-scx"
-description = "scx's adapter to SolidCraft's kernel interface (work in progress: boxes, cylinders, spheres and tori, bodies read from the neutral model, and booleans of solids)"
+description = "scx's adapter to SolidCraft's kernel interface (work in progress: boxes, cylinders, spheres and tori, bodies read from the neutral model, booleans of solids, and fillets and chamfers)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 # `kernel-scx` does).
 default = []
 scx = [
+    "dep:scx-blend",
     "dep:scx-bodyq",
     "dep:scx-boolean",
     "dep:scx-brep",
@@ -32,6 +33,7 @@ scx = [
 solidcraft-kernel-api = { workspace = true }
 cad-geom = { workspace = true }
 # scx, one exact version for all of it (the workspace manifest).
+scx-blend = { workspace = true, optional = true }
 scx-bodyq = { workspace = true, optional = true }
 scx-boolean = { workspace = true, optional = true }
 scx-brep = { workspace = true, optional = true }

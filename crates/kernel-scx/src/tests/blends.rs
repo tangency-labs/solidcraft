@@ -1,0 +1,108 @@
+//! Rounds and chamfers of bodies scx holds.
+
+use solidcraft_kernel_api::history::FaceProv;
+use solidcraft_kernel_api::{BlendChoices, ChamferSide, FilletOverflow, FilletTurn, FirstFace};
+
+use super::*;
+
+/// The middle of the edge of [`BOX`] between its top and its side at x = 11.
+const TOP_EDGE: Vec3 = Vec3::new(11.0, 12.0, 33.0);
+/// The middle of its upright edge at (11, 22).
+const UPRIGHT: Vec3 = Vec3::new(11.0, 22.0, 18.0);
+
+fn rounded(body: &dyn HeldBody, edges: &[Vec3], radii: &[f64], choices: BlendChoices) -> Result<Arc<dyn HeldBody>, BackendError> {
+    ScxKernel.fillet_each(body, edges, radii, FilletTurn::Mitre, &choices).expect("scx takes it")
+}
+
+fn sides(body: &dyn HeldBody, edge: Vec3, first: FirstFace) -> Result<Arc<dyn HeldBody>, BackendError> {
+    ScxKernel.chamfer_sides_carrying_face(body, &[edge], 2.0, ChamferSide::Distance(3.0), first, &BlendChoices::default()).expect("scx takes it")
+}
+
+/// The radii of the cylinders of `body`, smallest first.
+fn radii(body: &dyn HeldBody) -> Vec<f64> {
+    let mut all: Vec<f64> = model(body)
+        .surfaces
+        .iter()
+        .filter_map(|s| if let SurfaceCarrier::Cylinder { radius, .. } = s.carrier { Some(radius) } else { None })
+        .collect();
+    all.sort_by(f64::total_cmp);
+    all
+}
+
+/// A round is traced to its edge, and every face of the box to itself.
+#[test]
+fn a_round_comes_from_its_edge() {
+    let body = made(BOX);
+    let round = rounded(&*body, &[TOP_EDGE], &[2.0], BlendChoices::default()).unwrap();
+    let history = round.history().unwrap().unwrap();
+    let new = |(_, prov): &&(u64, FaceProv)| matches!(prov.origins[..], [FaceOrigin::Edge { operand: 0, .. }]) && prov.change == Change::Generated;
+    assert_eq!(history.faces.iter().filter(new).count(), 1, "{:?}", history.faces);
+    let old = |(_, prov): &&(u64, FaceProv)| matches!(prov.origins[..], [FaceOrigin::Face { operand: 0, .. }]);
+    assert_eq!(history.faces.iter().filter(old).count(), 6, "{:?}", history.faces);
+    assert_eq!(radii(&*round), [2.0]);
+    assert!(round.notes().is_empty(), "{:?}", round.notes());
+}
+
+/// Each edge has its own radius, and of two picks of one edge the last one's holds.
+#[test]
+fn each_edge_has_its_own_radius() {
+    let body = made(BOX);
+    let other = v(1.0, 12.0, 33.0);
+    let round = rounded(&*body, &[TOP_EDGE, other, TOP_EDGE], &[2.0, 3.0, 1.0], BlendChoices::default()).unwrap();
+    assert_eq!(radii(&*round), [1.0, 3.0]);
+    assert!(matches!(rounded(&*body, &[TOP_EDGE], &[1.0, 2.0], BlendChoices::default()), Err(BackendError::Invalid(_))));
+}
+
+/// Sizes and picks that solidcore refuses are refused, each by its own reason.
+#[test]
+fn a_size_or_a_pick_that_is_none_is_refused() {
+    let body = made(BOX);
+    for size in [0.0, -1.0, 1e-9, 1e7, f64::NAN, f64::INFINITY] {
+        let e = rounded(&*body, &[TOP_EDGE], &[size], BlendChoices::default()).unwrap_err();
+        assert!(matches!(&e, BackendError::Invalid(why) if why.contains("size")), "{size}: {e:?}");
+    }
+    let e = rounded(&*body, &[], &[], BlendChoices::default()).unwrap_err();
+    assert!(matches!(&e, BackendError::Invalid(why) if why.contains("edges")), "{e:?}");
+    for angle in [0.0, 4.0, f64::NAN] {
+        let cut = ScxKernel.chamfer_sides(&*body, &[TOP_EDGE], 1.0, ChamferSide::Angle(angle), false, &BlendChoices::default()).unwrap();
+        assert!(matches!(&cut, Err(BackendError::Invalid(why)) if why.contains("angle")), "{angle}: {cut:?}");
+    }
+}
+
+/// The choice scx doesn't build is refused by name, and no other shape is built for it.
+#[test]
+fn a_choice_scx_does_not_build_is_refused() {
+    let choices = BlendChoices { overflow: FilletOverflow::RideEdges, ..BlendChoices::default() };
+    let e = rounded(&*made(BOX), &[TOP_EDGE], &[2.0], choices).unwrap_err();
+    assert!(matches!(e, BackendError::Unsupported(_)), "{e:?}");
+}
+
+/// Where a chamfer's two distances go: the first along the face that leans most the way asked. Where
+/// neither leans more it is refused, as the wrong one would be another shape.
+#[test]
+fn the_first_distance_runs_along_the_face_asked() {
+    let body = made(BOX);
+    let cut = |first| corners(&*sides(&*body, TOP_EDGE, first).unwrap());
+    let has = |corners: &[[f64; 3]], x: f64, z: f64| corners.iter().any(|c| (c[0] - x).abs() < 1e-9 && (c[2] - z).abs() < 1e-9);
+    let up = cut(FirstFace::default());
+    assert!(has(&up, 9.0, 33.0) && has(&up, 11.0, 30.0), "{up:?}");
+    for first in [FirstFace { flip: true, ..FirstFace::default() }, FirstFace { along: Some(Vec3::X), ..FirstFace::default() }] {
+        let side = cut(first);
+        assert!(has(&side, 8.0, 33.0) && has(&side, 11.0, 31.0), "{first:?}: {side:?}");
+    }
+    let e = sides(&*body, UPRIGHT, FirstFace::default()).unwrap_err();
+    assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{e:?}");
+}
+
+/// A blend with no room is too large, and where scx names a size that builds, it does build.
+#[test]
+fn a_blend_with_no_room_is_too_large() {
+    let body = made(BOX);
+    let e = rounded(&*body, &[TOP_EDGE], &[500.0], BlendChoices::default()).unwrap_err().into_kind();
+    let BackendError::TooLarge { why, largest } = e else { panic!("{e:?}") };
+    assert!(why.starts_with("the fillet is larger than the faces beside its edges allow"), "{why}");
+    assert!(!why.contains("(row "), "{why}");
+    if let Some(fits) = largest {
+        rounded(&*body, &[TOP_EDGE], &[fits], BlendChoices::default()).unwrap_or_else(|e| panic!("{fits}: {e}"));
+    }
+}

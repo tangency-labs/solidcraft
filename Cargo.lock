@@ -5951,6 +5951,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb2188005a1dc0c31c8960a1f2500773c6f9ed5b15701b99f31d6deacac86e35"
 
 [[package]]
+name = "scx-blend"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e73fc1336b8bb3d52831f2531f2a5e414ff1967c403ba90f7284c4e47369832b"
+dependencies = [
+ "scx-algo",
+ "scx-base",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-repair",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-bodyq"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6100,6 +6126,29 @@ dependencies = [
  "scx-nurbs-surface",
  "scx-planar",
  "scx-ssi",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-local"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e735f1086451b5b072c453c7cccd641280161ad1d674d3a550a89d0c803912f5"
+dependencies = [
+ "scx-algo",
+ "scx-base",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
  "scx-surface",
 ]
 
@@ -7707,6 +7756,7 @@ name = "solidcraft-kernel-scx"
 version = "0.79.0"
 dependencies = [
  "cad-geom",
+ "scx-blend",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
