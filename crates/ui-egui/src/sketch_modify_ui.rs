@@ -1681,8 +1681,7 @@ pub(crate) fn value(app: &SolveApp, text: &str, kind: ValueKind, label: &str) ->
         return Ok(0.0);
     }
     crate::length_input::no_definition(text, label)?;
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text, kind).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_in_sketch(&app.session, text, kind).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() {
         return Err(format!("{label} must be a number"));
     }
@@ -1754,8 +1753,7 @@ fn corner_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
 /// a radius or a chamfer leg, so this one is its own.
 fn corner_size(app: &SolveApp, label: &str, text: &str, kind: ValueKind) -> Result<f64, String> {
     crate::length_input::no_definition(text, label)?;
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text.trim(), kind).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_in_sketch(&app.session, text.trim(), kind).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() || v <= 1e-9 {
         return Err(format!("{label} must be a positive number"));
     }

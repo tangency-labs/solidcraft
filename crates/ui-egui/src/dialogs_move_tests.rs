@@ -22,6 +22,11 @@ fn move_dialog(mode: usize) -> Dialog {
     d
 }
 
+/// The transform of solid.move parameters that move bodies.
+fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
+    super::transform(app, &move_dialog(FREE), p)
+}
+
 #[test]
 fn move_from_pivot_uses_the_shown_point_and_replaces_the_destination() {
     let mut h = crate::scenario::Harness::new();
@@ -917,6 +922,47 @@ fn a_body_moves_by_a_number_beside_a_parameter_as_shown() {
         let center = triad(&app, &d).unwrap().center;
         assert!(center.dist(Vec3::new(16.35, 10.0, 10.0)) < 1e-9, "{text}: {center:?}");
         assert_shown_where_ok_puts_it(&mut app, &d);
+    }
+}
+
+/// A component, its copy and a part's bodies picked in two places are moved by the components' own
+/// commands, which read `w + 1/8` another way than a Move feature. The window reads it as they do:
+/// the part is drawn where OK puts it.
+#[test]
+fn components_move_by_a_number_beside_a_parameter_as_shown() {
+    for (what, copy, twice) in [("a component", false, false), ("its copy", true, false), ("a part in two places", false, true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let part = h.app.session.doc.occurrences[0].id;
+        let mut picks = vec![Sel::Occurrence { path: vec![part] }];
+        if twice {
+            let second = h.app.run("occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+            picks = [part, second].map(|id| body(&h.app.session.occurrence_bodies(&[id], true).unwrap()[0])).to_vec();
+        }
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.take().unwrap();
+        d.kind = kind(TRANSLATE, &h.app.session.doc);
+        d.inputs = inputs(TRANSLATE);
+        d.inputs[0].items = picks;
+        d.extra.insert("copy".into(), json!(copy));
+        if let Kind::Move { x, .. } = &mut d.kind {
+            *x = "w + 1/8".into();
+        }
+        let read = super::transform(&h.app, &d, &params(&h.app, &d).unwrap()).unwrap()[3][0];
+        let cmds = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let preview = crate::move_preview::MovePreview::default().compute(&h.app, &cmds, colors);
+        let drawn = preview.expect("the fast preview takes it").expect("drawn").bounds.min.x;
+        apply_rotate(&mut h, &d);
+        let moved = if copy { h.app.session.doc.occurrences.iter().map(|o| o.id).max().unwrap() } else { part };
+        assert_eq!(moved != part, copy, "{what}");
+        let made = placement_x(&h, moved);
+        assert!(made > 1.0, "{what} moved {made} mm");
+        assert!((read - made).abs() < 1e-4 && (drawn - made).abs() < 1e-4, "{what}: read as {read}, drawn at {drawn}, made at {made}");
     }
 }
 
@@ -3599,7 +3645,7 @@ fn assert_shown_where_ok_puts_it(app: &mut SolveApp, d: &Dialog) {
     let cmds = crate::dialogs::preview_commands(app, d).unwrap();
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
     let drawn = crate::move_preview::MovePreview::default().compute(app, &cmds, colors).expect("the fast preview takes it").expect("drawn").bounds;
-    let m = transform(app, &params(app, d).unwrap()).unwrap();
+    let m = super::transform(app, d, &params(app, d).unwrap()).unwrap();
     let names = bodies_of(app, d);
     let before = app.session.world_state().unwrap();
     let mut read = Aabb3::EMPTY;

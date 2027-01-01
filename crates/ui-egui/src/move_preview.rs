@@ -14,7 +14,11 @@ use std::sync::Arc;
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, apply_vector, expr::Kind, mat_inverse, mat_mul, rigid};
+use solidcraft_engine::doc::{
+    Document, IDENTITY, Mat, apply_point, apply_vector,
+    expr::{Kind, is_literal},
+    mat_inverse, mat_mul, rigid,
+};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_engine::weld_beads::CarriedWeld;
 
@@ -284,9 +288,25 @@ impl MovePreview {
                     return None;
                 }
                 let doc = &app.session.doc;
+                // Whole components move as the joints do, and a Move feature reads a length as every
+                // feature does (`dialogs_move::move_len`).
+                let by_component = std::cell::LazyCell::new(|| {
+                    let list = |key: &str| params.get(key).and_then(Value::as_array).filter(|l| !l.is_empty());
+                    let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+                    let names = || list("bodies").into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+                    list("occurrences").is_some()
+                        || (editing_id.is_none()
+                            && !copy
+                            && list("body_features").is_none()
+                            && crate::dialogs_move::one_part_twice(&app.session, &names()))
+                });
                 let length = |v: &Value| match v {
                     Value::Number(n) => n.as_f64(),
-                    Value::String(e) => doc.eval_in_design_unit(e, Kind::Length).ok(),
+                    Value::String(e) => {
+                        let as_feature = doc.eval_in_design_unit(e, Kind::Length).ok();
+                        let as_joint = || crate::length_input::eval_joint(doc, e, Kind::Length).ok();
+                        if is_literal(e) { as_feature } else { as_joint().filter(|v| Some(*v) != as_feature && *by_component).or(as_feature) }
+                    }
                     _ => None,
                 };
                 let translate = match params.get("translate") {

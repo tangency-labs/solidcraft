@@ -170,7 +170,7 @@ fn source(app: &mut SolveApp, d: &Dialog, anchor: usize) -> Option<Mat> {
 
 fn fields(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
     let Kind::Move { x, y, z, .. } = &d.kind else { return Err(tr!("move.frame_missing").into()) };
-    let offset = [len(app, x)?, len(app, y)?, len(app, z)?];
+    let offset = [move_len(app, d, x)?, move_len(app, d, y)?, move_len(app, d, z)?];
     let angles = angles(app, d)?;
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let invalid = || tr!("move.frame_missing").to_string();
