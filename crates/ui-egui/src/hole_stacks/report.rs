@@ -1,9 +1,13 @@
 //! A row per layer, followed by lone holes and bodies the command could not inspect.
 //! Keep the command's grouping. Two holes of the same diameter need not be the same bore.
 
-use crate::ui_kit::parse_number;
+use crate::{length_input, ui_kit::parse_number};
 use cad_geom::{affine::translated_point, vector::scaled};
 use serde_json::{Value, json};
+use solidcraft_engine::doc::{Document, expr::Kind};
+
+pub(super) const AXIS_MM: f64 = 0.1;
+pub(super) const GAP_MM: f64 = 0.05;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Options {
@@ -16,9 +20,19 @@ pub(super) struct Options {
 }
 
 impl Options {
-    pub(super) fn params(&self, bodies: &[String]) -> Option<Value> {
-        let mm = |text: &str| parse_number(text.trim()).filter(|x| *x >= 0.0);
-        let mut p = json!({"slots": self.slots, "axis_tolerance": mm(&self.offset)?, "touching": mm(&self.gap)?});
+    pub(super) fn params(&self, doc: &Document, bodies: &[String]) -> Option<Value> {
+        let mm = |text: &str| {
+            let text = text.trim();
+            let value = if let Some(number) = parse_number(text) {
+                number / crate::prefs::unit_scale(length_input::unit(doc)).0
+            } else {
+                length_input::no_definition(text, "").ok()?;
+                length_input::eval_optional(doc, text, Kind::Length)?.ok()?
+            };
+            (value.is_finite() && value >= 0.0).then_some(value)
+        };
+        let tolerance = |text: &str, default| if text.trim().is_empty() { Some(default) } else { mm(text) };
+        let mut p = json!({"slots": self.slots, "axis_tolerance": tolerance(&self.offset, AXIS_MM)?, "touching": tolerance(&self.gap, GAP_MM)?});
         if self.selected {
             if bodies.is_empty() {
                 return None;
@@ -105,24 +119,74 @@ mod tests {
 
     #[test]
     fn selected_scope_and_filters_reach_the_command() {
+        let doc = Document::new("Plates");
         let mut o = Options { selected: true, lo: "4".into(), hi: "6,5".into(), offset: "0.10".into(), gap: "0.05".into(), slots: false };
         let names = ["Base".into(), "Lid".into()];
         assert_eq!(
-            o.params(&names),
+            o.params(&doc, &names),
             Some(json!({"bodies":["Base","Lid"],"diameters":[[4.0,6.5]],"slots":false,"axis_tolerance":0.1,"touching":0.05}))
         );
-        assert!(o.params(&[]).is_none());
+        assert!(o.params(&doc, &[]).is_none());
         o.selected = false;
         o.hi.clear();
-        assert!(o.params(&names).is_none());
+        assert!(o.params(&doc, &names).is_none());
         o.hi = "3".into();
-        assert!(o.params(&names).is_none());
+        assert!(o.params(&doc, &names).is_none());
         o.lo.clear();
         o.hi.clear();
-        let all = o.params(&names).unwrap();
+        let all = o.params(&doc, &names).unwrap();
         assert!(all.get("bodies").is_none() && all.get("diameters").is_none());
         o.offset = "-1".into();
-        assert!(o.params(&names).is_none());
+        assert!(o.params(&doc, &names).is_none());
+    }
+
+    #[test]
+    fn bore_stack_uses_design_lengths_without_rounding_the_check() {
+        let mut doc = Document::new("Plates");
+        let mut o = Options { selected: false, lo: "6.35".into(), hi: "12.7".into(), offset: String::new(), gap: String::new(), slots: true };
+        let metric = o.params(&doc, &[]).unwrap();
+        doc.units = "in".into();
+        o.lo = "1/4".into();
+        o.hi = "0,5".into();
+        assert_eq!(o.params(&doc, &[]).unwrap(), metric);
+        assert_eq!(metric["axis_tolerance"], 0.1);
+        assert_eq!(metric["touching"], 0.05);
+        assert_eq!(super::super::default_hint(&doc, AXIS_MM, 2), "0.0039");
+        assert_eq!(super::super::default_hint(&doc, GAP_MM, 2), "0.0020");
+        o.offset = "0.125".into();
+        o.gap = "1 mm".into();
+        let p = o.params(&doc, &[]).unwrap();
+        assert_eq!(p["axis_tolerance"], 3.175);
+        assert_eq!(p["touching"], 1.0);
+
+        let r = report(&json!({"stacks":[{"start":[0,0,0],"axis":[0,0,1],"grip_mm":20,
+            "layers":[{"body":"Top","d_mm":10,"t":[0,10]},{"body":"Base","d_mm":8,"t":[10,20]}]}],
+            "lone":[], "unchecked":[]}))
+        .unwrap();
+        for (unit, grip, top, base, depth) in
+            [("mm", "20.00 mm", "⌀10.00 mm", "⌀8.00 mm", "10.00 mm"), ("in", "0.7874 in", "⌀0.3937 in", "⌀0.3150 in", "0.3937 in")]
+        {
+            let (rows, groups) = super::super::page_rows(&r, 0, Some(0), unit, 2, &mut |s| s.to_owned());
+            assert_eq!(groups, [0, 0, 0]);
+            assert!(rows[0].value.contains(grip));
+            assert_eq!(rows[1].value, top);
+            assert_eq!(rows[2].value, base);
+            assert!(rows[1].secondary.as_ref().unwrap().contains(depth));
+            assert!(rows.iter().all(|row| row.selected == Some(true)));
+        }
+    }
+
+    #[test]
+    fn bore_stack_headers_do_not_displace_unchecked_bodies() {
+        let stack = json!({"start":[0,0,0],"axis":[0,0,1],"grip_mm":20,
+            "layers":[{"body":"Top","d_mm":10,"t":[0,10]},{"body":"Base","d_mm":8,"t":[10,20]}]});
+        let r = report(&json!({"stacks":vec![stack;10],"lone":[],"unchecked":[{"body":"Plate","reason":"Skipped"}]})).unwrap();
+        let (first, groups) = super::super::page_rows(&r, 0, None, "mm", 2, &mut |s| s.to_owned());
+        assert_eq!(first.len(), 30);
+        assert_eq!(groups.len(), 30);
+        let (second, groups) = super::super::page_rows(&r, 20, None, "mm", 2, &mut |s| s.to_owned());
+        assert_eq!(second[0].value, "Plate");
+        assert!(groups.is_empty());
     }
 
     #[test]

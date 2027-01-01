@@ -78,8 +78,8 @@ impl Draft {
                 selected: missing || !bodies.is_empty(),
                 lo: String::new(),
                 hi: String::new(),
-                offset: "0.1".into(),
-                gap: "0.05".into(),
+                offset: String::new(),
+                gap: String::new(),
                 slots: true,
             },
             bodies,
@@ -148,16 +148,20 @@ impl Draft {
             }
             return;
         }
+        let doc = &app.session.doc;
+        let unit = crate::length_input::unit(doc);
+        let decimals = app.preferences.length_decimals;
         let before = self.options.clone();
         let o = &mut self.options;
         if self.missing || !self.bodies.is_empty() {
             host.show([Field::toggle("bores_selection", tr!("bores.selection"), &mut o.selected).target("bores:selection")]);
         }
         host.show([
-            Field::text("bores_lo", tr!("bores.lo"), &mut o.lo, "mm").target("bores:lo"),
-            Field::text("bores_hi", tr!("bores.hi"), &mut o.hi, "mm").target("bores:hi"),
-            Field::text("bores_axis", tr!("bores.axis"), &mut o.offset, "mm").target("bores:axis"),
-            Field::text("bores_gap", tr!("bores.gap"), &mut o.gap, "mm").target("bores:gap"),
+            Field::text("bores_lo", &tr!("bores.lo", unit = unit), &mut o.lo, unit).target("bores:lo"),
+            Field::text("bores_hi", &tr!("bores.hi", unit = unit), &mut o.hi, unit).target("bores:hi"),
+            Field::text("bores_axis", &tr!("bores.axis", unit = unit), &mut o.offset, &default_hint(doc, report::AXIS_MM, decimals))
+                .target("bores:axis"),
+            Field::text("bores_gap", &tr!("bores.gap", unit = unit), &mut o.gap, &default_hint(doc, report::GAP_MM, decimals)).target("bores:gap"),
             Field::toggle("bores_slots", tr!("bores.slots"), &mut o.slots).target("bores:slots"),
         ]);
         if before != self.options || self.checked.as_ref().is_some_and(|at| app.deferred.is_some() || *at != Design::shown(&app.session)) {
@@ -166,7 +170,7 @@ impl Draft {
         }
         self.poll();
         let missing = self.options.selected && self.missing;
-        let params = self.options.params(&self.bodies);
+        let params = self.options.params(doc, &self.bodies);
         let mut check = false;
         let ready = !missing && self.job.is_none() && app.deferred.is_none() && params.is_some();
         host.show([Field::action("bores_check", tr!("bores.check"), ready, &mut check).target("bores:check")]);
@@ -194,7 +198,7 @@ impl Draft {
         } else if let Some(e) = &self.error {
             host.show([Field::content("bores_error", Content::Error(e))]);
         } else if let Some(result) = &self.result {
-            table(&app.session, host, result, &mut self.chosen, &mut self.page);
+            table(&app.session, decimals, host, result, &mut self.chosen, &mut self.page);
         }
     }
 
@@ -215,7 +219,83 @@ impl Draft {
     }
 }
 
-fn table(s: &Session, host: &mut impl ToolBody, result: &Report, chosen: &mut Option<usize>, page: &mut usize) {
+// A hint can round to the display precision. Never feed that rounding back into the check.
+fn default_hint(doc: &solidcraft_engine::doc::Document, mm: f64, decimals: u8) -> String {
+    let unit = crate::length_input::unit(doc);
+    crate::prefs::length_number(
+        mm,
+        unit,
+        decimals.max(match unit {
+            "mm" => 2,
+            "in" => 4,
+            _ => 6,
+        }),
+    )
+}
+
+const PAGE: usize = 20;
+
+fn page_rows(
+    result: &Report,
+    start: usize,
+    chosen: Option<usize>,
+    units: &str,
+    decimals: u8,
+    path: &mut impl FnMut(&str) -> String,
+) -> (Vec<Readout>, Vec<usize>) {
+    let length = |mm| crate::prefs::format_length(mm, units, decimals);
+    let bores: usize = result.groups.iter().map(|g| g.layers.len()).sum();
+    let mut rows = Vec::new();
+    let mut groups = Vec::new();
+    let layers = result
+        .groups
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| group.layers.iter().enumerate().map(move |(layer, bore)| (index, group, layer, bore)));
+    for (index, group, layer, bore) in layers.skip(start).take(PAGE) {
+        let selected = Some(chosen == Some(index));
+        // A stack can continue on the next page. Repeat its heading only there.
+        if (layer == 0 || rows.is_empty())
+            && let Some(grip) = group.grip
+        {
+            rows.push(Readout {
+                key: format!("stack_{index}"),
+                name: tr!("bores.stack", number = &(index + 1).to_string()),
+                value: tr!("bores.grip", grip = &length(grip)),
+                selected,
+                ..Default::default()
+            });
+            groups.push(index);
+        }
+        let size = length(bore.diameter);
+        let diameter = if bore.slot { tr!("bores.slot", width = &size) } else { format!("⌀{size}") };
+        rows.push(Readout {
+            key: format!("bore_{index}_{layer}"),
+            name: if group.grip.is_some() { bore.body.clone() } else { tr!("bores.lone").to_owned() },
+            value: diameter,
+            secondary: Some(tr!("bores.depth", depth = &length(bore.depth))),
+            note: Some(path(&bore.body)).filter(|p| group.grip.is_none() || p != &bore.body),
+            selected,
+            ..Default::default()
+        });
+        groups.push(index);
+    }
+    // Page size counts holes and unchecked bodies, never stack headings.
+    let remaining = PAGE.saturating_sub(bores.saturating_sub(start));
+    for (index, (body, reason)) in result.unchecked.iter().enumerate().skip(start.saturating_sub(bores)).take(remaining) {
+        rows.push(Readout {
+            key: format!("unchecked_{index}"),
+            name: tr!("bores.unchecked").to_owned(),
+            value: path(body),
+            note: Some(crate::i18n::tr_diagnostic(reason)),
+            flagged: true,
+            ..Default::default()
+        });
+    }
+    (rows, groups)
+}
+
+fn table(s: &Session, decimals: u8, host: &mut impl ToolBody, result: &Report, chosen: &mut Option<usize>, page: &mut usize) {
     if !result.unchecked.is_empty() {
         let skipped = tr!("bores.skipped", count = &result.unchecked.len().to_string());
         host.show([Field::hint("bores_skipped", &skipped)]);
@@ -224,7 +304,6 @@ fn table(s: &Session, host: &mut impl ToolBody, result: &Report, chosen: &mut Op
         host.show([Field::hint("bores_empty", tr!("bores.empty"))]);
     }
     // Bound the number of form fields and paths resolved on every frame.
-    const PAGE: usize = 20;
     let bores: usize = result.groups.iter().map(|g| g.layers.len()).sum();
     let total = bores + result.unchecked.len();
     let start = *page * PAGE;
@@ -239,43 +318,12 @@ fn table(s: &Session, host: &mut impl ToolBody, result: &Report, chosen: &mut Op
         parts.push(name.to_owned());
         parts.join(" / ")
     };
-    let mut rows = Vec::new();
-    let mut groups = Vec::new();
-    let layers = result
-        .groups
-        .iter()
-        .enumerate()
-        .flat_map(|(index, group)| group.layers.iter().enumerate().map(move |(layer, bore)| (index, group, layer, bore)));
-    for (index, group, layer, bore) in layers.skip(start).take(PAGE) {
-        let name = if let Some(grip) = group.grip {
-            tr!("bores.stack", number = &(index + 1).to_string(), grip = &grip.to_string())
-        } else {
-            tr!("bores.lone").to_owned()
-        };
-        let diameter = if bore.slot { tr!("bores.slot", width = &bore.diameter.to_string()) } else { format!("⌀{} mm", bore.diameter) };
-        rows.push(Readout {
-            key: format!("bore_{index}_{layer}"),
-            name,
-            value: diameter,
-            secondary: Some(tr!("bores.depth", depth = &format!("{:.3}", bore.depth))),
-            note: Some(path(&bore.body)),
-            selected: Some(*chosen == Some(index)),
-            ..Default::default()
-        });
-        groups.push(index);
-    }
-    for (index, (body, reason)) in result.unchecked.iter().enumerate().skip(start.saturating_sub(bores)).take(PAGE - rows.len()) {
-        rows.push(Readout {
-            key: format!("unchecked_{index}"),
-            name: tr!("bores.unchecked").to_owned(),
-            value: path(body),
-            note: Some(crate::i18n::tr_diagnostic(reason)),
-            flagged: true,
-            ..Default::default()
-        });
-    }
+    let (rows, groups) = page_rows(result, start, *chosen, &s.doc.units, decimals, &mut path);
     if rows.is_empty() {
         return;
+    }
+    if !groups.is_empty() {
+        host.show([Field::hint("bores_pick", tr!("bores.pick"))]);
     }
     let (mut clicked, mut hovered, mut acted) = (None, None, None);
     host.show([Field::accessory(
