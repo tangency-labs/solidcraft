@@ -1733,6 +1733,59 @@ fn a_split_made_again_keeps_a_drawing_dimension_on_its_face() {
     }
 }
 
+/// A live preview leaves the new split as it is, without building the later steps, and OK, which is offered what
+/// the preview built, still looks: the step of the older design stays on its face.
+#[test]
+fn a_split_made_again_after_its_preview_keeps_the_later_step_on_its_face() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/moved-cutter-faces-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+    let params =
+        json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+    let (preview, evaluated) = s.preview_world_evaluated(&[("solid.split_body".to_string(), params.clone())]).unwrap();
+    assert!(preview.doc.features.iter().find(|f| f.name == "Split").unwrap().tool_faces_where_placed);
+    s.prime_also(&evaluated);
+    run(&mut s, "solid.split_body", params);
+    assert!(!names_where_placed(&s));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!(walls_at(&mut s), [62.0, 90.0]);
+}
+
+/// A note saves the name of an edge and no place on it, so nothing says which of two walls it means: the split
+/// made again under it says so, naming its drawing. Not for a note on another edge, nor where the cutting
+/// body's component was not moved, where both ways of naming agree.
+#[test]
+fn a_split_made_again_under_a_note_on_its_face_says_to_check_it() {
+    for (moved, on_cut, pasted, asks) in [(30, true, false, true), (30, true, true, true), (30, false, false, false), (0, true, false, false)] {
+        let case = format!("moved {moved}, on the cut {on_cut}, pasted {pasted}");
+        let mut s = cut_from_another_component(60 - moved, moved, 75);
+        let drawing = run(&mut s, "drawing.create", json!({}));
+        let sheet = drawing["sheets"][0]["id"].clone();
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+        let edges = run(&mut s, "model.edges", json!({"body": "Block"}))["edges"].clone();
+        let (x, y) = if on_cut { (60.0, 20.0) } else { (75.0, 0.0) };
+        let at = |e: &Value, k: usize, x: f64| e["mid"][k].as_f64().is_some_and(|m| (m - x).abs() < 1e-6);
+        let index = edges.as_array().unwrap().iter().find(|e| at(e, 0, x) && at(e, 1, y) && at(e, 2, 30.0)).unwrap()["index"].clone();
+        let anchor = json!({"edge": {"view": view, "edge": {"body": "Block", "index": index}}});
+        run(&mut s, "drawing.note.add", json!({"anchor": anchor, "at": [60, 40], "content": "Deburr"}));
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.copy", json!({"features": ["Split"]}));
+        run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+        let reply = if pasted {
+            run(&mut s, "timeline.paste", json!({}))["notices"].to_string()
+        } else {
+            let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+            run(&mut s, "solid.split_body", params)["warning"].to_string()
+        };
+        let places = solidcraft_engine::cmd::places_to_check(&reply);
+        assert_eq!(places.is_some(), asks, "{case}: {reply}");
+        let name = drawing["name"].as_str().unwrap();
+        assert!(places.is_none_or(|places| places.starts_with(&format!("drawing `{name}`"))), "{case}: {reply}");
+    }
+}
+
 /// The same for a round, which holds the names of edges, and for a split that is pasted in front of the step.
 #[test]
 fn a_split_made_again_or_pasted_keeps_a_round_picked_with_the_older_names() {

@@ -1276,6 +1276,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|m| m.id)
         .filter_map(|id| s.model.result(id).and_then(|r| r.error.clone()).map(|error| PasteError { feature: id, error }))
         .collect();
+    notices.extend(made.iter().filter_map(|m| super::cut_names::marks_to_check(s, m.id)));
     reply(cmd, PasteResult { pasted: made, errors, notices, param_warnings: Vec::new() })
 }
 

@@ -13770,6 +13770,11 @@ impl Model {
         self.records_unchecked = on;
     }
 
+    /// Whether this is a live preview's model, which OK builds again ([`Model::set_records_unchecked`]).
+    pub fn is_live_preview(&self) -> bool {
+        self.records_unchecked
+    }
+
     /// Evaluate for the live preview `other` evaluates for, if any ([`Model::set_preview`],
     /// [`Model::set_preview_certified`], [`Model::set_records_unchecked`]): a model that takes
     /// another's place.
@@ -41230,7 +41235,10 @@ mod edge_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_named_picks.rs"]
 mod named_picks;
-pub use named_picks::{PicksOff, design_names_faces_of, design_picks_off, dimension_names_faces_of, named_picks_off, names_faces_of};
+pub use named_picks::{
+    PicksOff, design_names_faces_of, design_picks_off, dimension_names_faces_of, marks_without_place, named_picks_off, names_faces_after_a_tool,
+    names_faces_of,
+};
 #[path = "openscad.rs"]
 pub mod openscad;
 #[path = "eval_surface.rs"]

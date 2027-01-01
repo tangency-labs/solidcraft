@@ -54,6 +54,12 @@ impl PicksOff {
     }
 }
 
+/// Whether a feature of this kind names the faces it makes after the faces of its tool body, where a mark
+/// says how the two are compared ([`Feature::tool_faces_where_placed`]).
+pub fn names_faces_after_a_tool(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::Split { .. } | FeatureKind::SolidSweep { .. } | FeatureKind::TabSlot { .. })
+}
+
 impl ModelState {
     /// The features that made the faces which cut `id` names its own after, for the tools whose
     /// component stands elsewhere than the body it changed. Empty for any other feature.
@@ -70,6 +76,56 @@ impl ModelState {
             }
         }
         makers
+    }
+
+    /// The names of the faces that `other`, the same model with the faces of cut `id` named another way,
+    /// calls something else.
+    pub fn faces_named_otherwise(&self, other: &ModelState, id: u64) -> BTreeSet<String> {
+        let mut differ = BTreeSet::new();
+        for b in self.bodies.iter().filter(|b| b.names.origin.as_ref().is_some_and(|origin| origin.feature.id == id)) {
+            let Some(was) = other.body(&b.name) else { continue };
+            for (now, was) in crate::naming::names(b).faces.iter().zip(crate::naming::names(was).faces.iter()).filter(|(now, was)| now != was) {
+                differ.extend([now.clone(), was.clone()]);
+            }
+        }
+        differ
+    }
+}
+
+/// The drawings and annotation planes with something on a face in `names`, or on an edge of one, that saves
+/// no place on it: a note, a balloon, a centre mark, a tolerance frame. Each in words, for a message.
+pub fn marks_without_place(doc: &Document, names: &BTreeSet<String>) -> Vec<String> {
+    let whole = |text: &str, name: &str| {
+        text.match_indices(name).any(|(at, _)| !text.get(at + name.len()..).is_some_and(|rest| rest.starts_with(char::is_alphanumeric)))
+    };
+    let on = |text: &str| names.iter().any(|name| !name.is_empty() && whole(text, name));
+    let drawings = doc.drawings.iter().filter(|d| {
+        let Ok(mut saved) = serde_json::to_value::<&crate::drawing::Drawing>(d) else { return true };
+        // What a dimension reads is compared instead.
+        saved.as_object_mut().and_then(|all| all.remove("dimensions"));
+        names_model(&saved, &on)
+    });
+    let planes = doc.annotations.planes.iter().filter(|p| serde_json::to_value(p).map_or(true, |saved| names_model(&saved, &on)));
+    drawings.map(|d| format!("drawing `{}`", d.name)).chain(planes.map(|p| format!("annotation plane `{}`", p.name))).collect()
+}
+
+/// Whether a reference to the model anywhere in the record `saved` ([`crate::model_ref`]: a body, the feature
+/// that made it and a name) has a name that is `on` a face asked for.
+fn names_model(saved: &serde_json::Value, on: &dyn Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    match saved {
+        Value::Object(fields) => {
+            let reference = fields.contains_key("body") && fields.contains_key("origin_feature");
+            let named = |value: &Value| match value {
+                Value::String(name) => on(name),
+                Value::Array(names) => names.iter().filter_map(Value::as_str).any(on),
+                _ => false,
+            };
+            (reference && ["name", "edges"].iter().filter_map(|key| fields.get(*key)).any(named))
+                || fields.values().any(|value| names_model(value, on))
+        }
+        Value::Array(items) => items.iter().any(|value| names_model(value, on)),
+        _ => false,
     }
 }
 

@@ -2015,7 +2015,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A Boundary Surface through a curve network made now names its face from history (#41287).
     let network_face_history = matches!(kind, FeatureKind::SurfaceNetwork { .. });
     // A Split Body, Solid Sweep or Tab and Slot made now names its faces after its tool where that stands.
-    let tool_faces_where_placed = matches!(kind, FeatureKind::Split { .. } | FeatureKind::SolidSweep { .. } | FeatureKind::TabSlot { .. });
+    let tool_faces_where_placed = solidcraft_doc::names_faces_after_a_tool(&kind);
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
@@ -2281,7 +2281,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
     let picks = if existing { Vec::new() } else { edge_picks(s, id) };
-    let warning = [warning, off_edge_warning(&picks)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    // A new cut in front of notes and marks on its faces says when it can't tell which face they mean.
+    let marks = if existing { None } else { super::cut_names::marks_to_check(s, id) };
+    let warning = [warning, off_edge_warning(&picks), marks].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
     let picks = picks
         .into_iter()
         .map(|p| crate::schema::features::PickedEdge {

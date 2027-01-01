@@ -18,8 +18,12 @@ use crate::Session;
 /// history marker, the joints, the coloured faces, the kept measurements) means those names: when the places
 /// they were picked at fit the faces they find that way better. Where nothing saved a place, what the drawing
 /// dimensions on those faces last read says it. Those of a design made now lie on theirs, and
-/// the cut stays as it is.
+/// the cut stays as it is. A live preview leaves it: it would build the later steps at each change of the
+/// dialog, and OK builds the cut again.
 pub(super) fn follow_later_steps(s: &mut Session, id: u64) {
+    if s.model.is_live_preview() {
+        return;
+    }
     let Some(at) = s.doc.feature_index(id).filter(|_| s.doc.feature(id).is_some_and(|f| f.tool_faces_where_placed)) else { return };
     let later = s.doc.features.get(at + 1..).unwrap_or_default();
     let makers = s.model.result(id).map(|r| r.state.moved_tool_makers(id)).unwrap_or_default();
@@ -84,4 +88,39 @@ fn readings_off(trial: &Session, dimensions: &[LastRead], off: &mut PicksOff) {
             off.add(r.measured.map(|m| (m.value - was).abs()));
         }
     }
+}
+
+/// How a message that faces of a new cut may be named another way begins; the drawings and annotation planes
+/// to look at follow it, to its end.
+const MARKS_TO_CHECK: &str =
+    "Notes, balloons, centre marks and tolerance frames on the faces of this cut may be on another face now. Check them, or pick their face again: ";
+
+/// The drawings and annotation planes `message`, from [`marks_to_check`], asks to look at.
+pub fn places_to_check(message: &str) -> Option<&str> {
+    message.split_once(MARKS_TO_CHECK).map(|(_, places)| places)
+}
+
+/// What a new cut `id` says when something that saves no place is on a face the two ways of naming name
+/// differently: nothing tells which of the two it means, in a design made by an older build or made now.
+pub(super) fn marks_to_check(s: &Session, id: u64) -> Option<String> {
+    let at = s.doc.feature_index(id)?;
+    let cut = s.doc.feature(id).filter(|f| solidcraft_doc::names_faces_after_a_tool(&f.kind))?;
+    if s.model.is_live_preview() || (s.doc.drawings.is_empty() && s.doc.annotations.planes.is_empty()) {
+        return None;
+    }
+    let here = s.model.result(id)?;
+    // One that names its faces where the tool stands has nothing to compare where no tool was moved.
+    if cut.tool_faces_where_placed && here.state.moved_tool_makers(id).is_empty() {
+        return None;
+    }
+    let mut trial = s.scratch();
+    let doc = trial.doc_mut();
+    doc.marker = Some(at + 1);
+    if let Some(cut) = doc.feature_mut(id) {
+        cut.tool_faces_where_placed = !cut.tool_faces_where_placed;
+    }
+    trial.refresh();
+    let differ = here.state.faces_named_otherwise(&trial.model.result(id)?.state, id);
+    let places = if differ.is_empty() { Vec::new() } else { solidcraft_doc::marks_without_place(&s.doc, &differ) };
+    (!places.is_empty()).then(|| format!("{MARKS_TO_CHECK}{}", places.join(", ")))
 }
