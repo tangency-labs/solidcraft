@@ -69,7 +69,9 @@ tolerance from every shell box of the other, or, where two boxes come nearer, as
 turned plate do, the two shells lie that far apart along a direction read from their own axes and
 planes (`boolean/apart_across.rs`), so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
-preparation and union tail.
+preparation and union tail. In a list of three or more, solids whose boxes overlap are grouped as apart
+too where their faces' pieces prove it (`query/contact/clear.rs`), before any pair is chosen: ribs
+twisted round a core are joined side by side and meet the core in one boolean.
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).

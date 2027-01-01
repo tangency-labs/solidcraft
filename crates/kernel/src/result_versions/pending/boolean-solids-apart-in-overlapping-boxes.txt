@@ -1,0 +1,1 @@
+boolean: in a union of three or more bodies, those proved apart by their faces are joined side by side also where their boxes overlap, so the same solid can come out with its faces and separate pieces in another order (#39018)
