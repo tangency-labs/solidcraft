@@ -775,13 +775,17 @@ fn freecad_features_rebuild_on_a_base_feature() {
 
 /// A history that cannot be rebuilt says every feature type that stops it, each with its
 /// features, not only the first: here two types that are not rebuilt, and then a pad with no
-/// profile before one of them, which stops the rebuild first.
+/// profile before one of them, which stops the rebuild first. The types are those the file gives
+/// its objects (#45577).
 #[test]
 fn every_feature_type_that_is_not_rebuilt_is_named() {
     let feature = |name: &str, kind: &str| {
         let id = format!("fcstd:design:feature#{name}");
         serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": kind, "value": {}}}})
     };
+    let shelled = convert::history("shelled.FCStd", SHELLED_FCSTD).unwrap();
+    let e = design::rebuild(&shelled, "shelled.FCStd").err().unwrap();
+    assert_eq!(e, "Shell: FreeCAD PartDesign::Thickness (shell) is not rebuilt yet");
     let bracket = convert::history("bracket.FCStd", BRACKET_FCSTD).unwrap();
     let mut history = bracket.clone();
     for (name, kind, tag) in [
@@ -854,7 +858,7 @@ fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
     let d = design::rebuild(&retyped("Blank"), "based.FCStd").unwrap();
     assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
     let e = design::rebuild(&retyped("Bar"), "based.FCStd").err().unwrap();
-    assert_eq!(e, "Bar: FreeCAD feature (stored) is not rebuilt yet");
+    assert_eq!(e, "Bar: FreeCAD Part::Box (stored) is not rebuilt yet");
     // A copy that starts another body, for which the file stores no shape.
     let mut history = based;
     history.features.push(copy("Lone"));

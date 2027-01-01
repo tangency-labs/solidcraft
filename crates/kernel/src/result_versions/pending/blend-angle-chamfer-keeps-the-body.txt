@@ -1,0 +1,1 @@
+blend: a chamfer on a flat cut into a cone keeps the cone; for some sizes and turns about its axis the strip cut off was kept instead (#43332)
