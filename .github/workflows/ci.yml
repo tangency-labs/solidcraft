@@ -1784,7 +1784,10 @@ jobs:
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       - name: Command labels in the translation catalogs
         if: matrix.shard == 1
-        run: cargo xtask i18n --check --cli "${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+        run: |
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          cargo xtask i18n --check --cli "$cli"
       - name: Replay tests/oracle and compare with expected.json
         if: matrix.shard == 1 && needs.changes.outputs.oracle == 'true'
         run: |
