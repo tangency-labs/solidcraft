@@ -828,6 +828,18 @@ mod tests {
         }
     }
 
+    /// Search never offers a command that only agents, scripts or plugins use, by name or by id.
+    #[test]
+    fn search_never_offers_an_agent_only_command() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for id in crate::workspace::AGENT_ONLY {
+            let label = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} is a command")).label;
+            for query in [label, *id] {
+                assert!(!ids(&search(&app, query)).contains(id), "{query:?} must not offer {id}");
+            }
+        }
+    }
+
     /// The rule leaves out only commands that can't run from search: every command with a ribbon
     /// place, a tool, or no required values stays listed (#9734).
     #[test]

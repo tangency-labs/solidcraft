@@ -11,6 +11,7 @@ use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// A straight segment translated in a given direction, with thickness measured
 /// perpendicular to the plane swept out by the segment.
+#[derive(Clone, Copy)]
 pub struct DirectedWall {
     /// The plane of the wall, with the original segment on its x axis.
     pub plane: Plane,
@@ -19,6 +20,8 @@ pub struct DirectedWall {
     pub start: Plane,
     end: Vec2,
     step: Vec2,
+    /// Where a drafted wall has its thickness, if not at its segment.
+    thickness_at: Option<Vec3>,
 }
 
 impl DirectedWall {
@@ -38,6 +41,7 @@ impl DirectedWall {
             start,
             end: Vec2::new((b - a).len(), 0.0),
             step,
+            thickness_at: None,
         })
     }
 
@@ -51,6 +55,24 @@ impl DirectedWall {
     #[must_use]
     pub fn along(&self) -> Vec3 {
         self.start.normal()
+    }
+
+    /// This wall with its thickness on the plane through `at` square to the pull of its draft,
+    /// not on the one through its segment.
+    #[must_use]
+    pub fn with_thickness_at(self, at: Vec3) -> Self {
+        Self {
+            thickness_at: Some(at),
+            ..self
+        }
+    }
+
+    /// The neutral plane and the pull its sides lean about. `None` for a pull without a direction.
+    #[must_use]
+    pub fn draft_plane(&self, pull: Vec3) -> Option<(Plane, Vec3)> {
+        let (neutral, pull) = self.draft_section().draft_plane(&self.plane, Some(pull))?;
+        let origin = self.thickness_at.unwrap_or(neutral.origin);
+        Some((Plane { origin, ..neutral }, pull))
     }
 
     /// Draft about the original sketch line, against the specified travel.
@@ -122,6 +144,12 @@ pub struct WallPlanes {
     pub along: Vec3,
     /// What each plane bounds, with a point of it and its unit normal out of the wall.
     pub planes: [(WallFace, [Vec3; 2]); 6],
+}
+
+/// Whether a unit direction `dir` runs along `plane` (perpendicular to its normal within `tol`).
+#[must_use]
+pub fn direction_in_plane(plane: &Plane, dir: Vec3, tol: f64) -> bool {
+    dir.is_finite() && dir.dot(plane.normal()).abs() <= tol
 }
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
@@ -1969,5 +1997,15 @@ mod swept_through_tests {
         ));
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
+    }
+
+    #[test]
+    fn direction_in_plane_checks_orthogonality_and_finiteness() {
+        let p = Plane::XY;
+        assert!(direction_in_plane(&p, Vec3::X, 1e-6));
+        assert!(direction_in_plane(&p, Vec3::Y, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::Z, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(1.0, 0.0, 1e-4), 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(f64::NAN, 0.0, 0.0), 1e-6));
     }
 }
