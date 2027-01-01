@@ -5,19 +5,20 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use scx_brep::{Brep, Changes, EdgeId, EdgeShape, Entity, EntityChanges, FaceId, Origin, Touch, Tracked, VertexId};
+use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, Entity, EntityChanges, FaceId, Origin, Touch, Tracked, VertexId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::vector3d::Point3;
 use solidcraft_kernel_api::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};
 use solidcraft_kernel_api::{BackendError, HeldHistory};
 
 use crate::body::ScxBody;
+use crate::call::with_cx;
 use crate::refusal::fault;
 
 /// How far a place may be from an edge and still lie along it, mm.
 const ALONG: f64 = 1e-7;
-/// The most work one look at an edge may do, in scx's units.
-const LOOK: u64 = 10_000;
+/// The most work the look for one edge's place among a face's old ones may do, in scx's units.
+const LOOK: u64 = 100_000;
 
 /// The history of `made` over `operands`, as scx's `changes` tell it: a face comes from the faces it is
 /// part of, from the edge or edges it was made along (a round), from the face it is an offset of (a
@@ -38,7 +39,18 @@ pub(crate) fn of(
     operands: &[&ScxBody],
     own: impl Fn(FaceId) -> Option<FaceProv>,
 ) -> Result<HeldHistory, BackendError> {
-    let whence = |&f: &FaceId| own(f).map_or_else(|| face(f, made, changes, operands), Ok);
+    with_cx("history", &Document::default(), |cx| told(made, changes, operands, own, cx.stop))
+}
+
+/// [`of`], its look at the faces' regions ended by `stop`.
+pub(crate) fn told(
+    made: &ScxBody,
+    changes: &Changes,
+    operands: &[&ScxBody],
+    own: impl Fn(FaceId) -> Option<FaceProv>,
+    stop: &Stop,
+) -> Result<HeldHistory, BackendError> {
+    let whence = |&f: &FaceId| own(f).map_or_else(|| face(f, made, changes, operands, stop), Ok);
     let mut provs = made.ids().faces.iter().map(whence).collect::<Result<Vec<_>, _>>()?;
     let mut pieces: HashMap<FaceOrigin, usize> = HashMap::new();
     for origin in provs.iter().flat_map(|prov| &prov.origins) {
@@ -106,7 +118,7 @@ pub(crate) fn split_lines(made: &ScxBody, changes: &Changes, operands: &[&ScxBod
 }
 
 /// Where face `f` of `made` came from.
-fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> Result<FaceProv, BackendError> {
+fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody], stop: &Stop) -> Result<FaceProv, BackendError> {
     let c = &changes.faces;
     let mut origins = BTreeSet::new();
     let mut from = None;
@@ -144,7 +156,7 @@ fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> 
     let change = if c.merged.iter().any(|m| m.survivor == f) || parts > 1 {
         Change::Merged
     } else if c.origins(f).is_none() && c.touch(f).is_none()
-        || c.touch(f) != Some(Touch::Geometry) && same_region((operand, body.brep()), g, made.brep(), f, changes)
+        || c.touch(f) != Some(Touch::Geometry) && same_region((operand, body.brep()), g, made.brep(), f, changes, stop)
     {
         Change::Kept
     } else {
@@ -182,7 +194,7 @@ fn edge(e: EdgeId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody], fac
 /// surface, with every corner it had, and each of its edges along one it had. An edge cut in two by
 /// a new corner on it, or replaced by another along it, changes no region. scx has no question for
 /// this yet.
-fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new: FaceId, changes: &Changes) -> bool {
+fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new: FaceId, changes: &Changes, stop: &Stop) -> bool {
     let (Some(old), Some(new)) = (before.face(old), after.face(new)) else { return false };
     if old.surface() != new.surface() {
         return false;
@@ -195,13 +207,27 @@ fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new
     if !corners(before, &old_edges).into_iter().all(|v| held.contains(&(operand, Entity::Vertex(v)))) {
         return false;
     }
-    let (mut budget, stop) = (Budget::new(LOOK), Stop::new());
+    let c = &changes.edges;
     new_edges.iter().all(|&e| {
+        // The first operand's ids live on in the result. Another's can only be the same by chance.
+        if operand == 0 && old_edges.contains(&e) && c.origins(e).is_none() && c.touch(e).is_none() {
+            return true;
+        }
         let Some(edge) = after.edge(e) else { return false };
         let mut on: Vec<Point3> = edge.ends().into_iter().filter_map(|v| after.vertex(v)).map(|v| v.point()).collect();
         if let EdgeShape::Curve { curve, interval } = edge.shape() {
             on.push(curve.point(0.5 * (interval.min() + interval.max())));
         }
-        old_edges.iter().any(|&was| on.iter().all(|&p| scx_bodyq::edge_distance(before, was, p, &mut budget, &stop).is_ok_and(|d| d.mm() <= ALONG)))
+        let mut budget = Budget::new(LOOK);
+        // scx measures a straight edge without a look at the stop.
+        let mut along = |was: EdgeId| {
+            !stop.is_set() && on.iter().all(|&p| scx_bodyq::edge_distance(before, was, p, &mut budget, stop).is_ok_and(|d| d.mm() <= ALONG))
+        };
+        // Those it comes from first: all the others only where none of them is it.
+        let mut from = sources(e, c).filter_map(|(of, whence)| match whence {
+            Entity::Edge(was) if of == operand && old_edges.contains(&was) => Some(was),
+            _ => None,
+        });
+        from.any(&mut along) || old_edges.iter().copied().any(along)
     })
 }

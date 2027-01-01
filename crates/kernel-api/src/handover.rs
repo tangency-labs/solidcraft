@@ -174,6 +174,9 @@ pub enum DefinitionKind {
     Polyline,
     /// A plane, cylinder, cone, sphere or torus held on a net with parameters of its own.
     Form,
+    /// A surface given by another construction (a profile that changes size along its path, a
+    /// drafted wall, a face bent with its body).
+    Construction,
     /// An edge of no length.
     Point,
     /// The face or edge itself: the body read has none that is known to be it.
@@ -196,6 +199,7 @@ impl fmt::Display for DefinitionKind {
             DefinitionKind::Line => "a line",
             DefinitionKind::Polyline => "a polyline",
             DefinitionKind::Form => "an analytic surface held on a net",
+            DefinitionKind::Construction => "a surface given by its construction",
             DefinitionKind::Point => "an edge of no length",
             DefinitionKind::Whole => "the whole of it",
         })

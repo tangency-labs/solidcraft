@@ -34,6 +34,8 @@ mod primitive;
 mod questions;
 mod read;
 mod refusal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod samples;
 mod store;
 #[cfg(test)]
 mod tests;

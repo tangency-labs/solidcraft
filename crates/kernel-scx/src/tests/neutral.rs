@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use solidcraft_kernel_api::HeldTopology;
+use solidcraft_kernel_api::{DefinitionKind, HeldTopology, Item, NotKept, NotKeptReason};
 
 use super::*;
+use crate::samples;
 
 /// scx's own body through the model and back: every face and edge is one of the body read, and the
 /// body is the same one.
@@ -55,15 +56,56 @@ fn a_body_in_the_neutral_model_is_read_face_for_face() {
             let read_as = |edge: u64| back.edges.iter().find(|e| e.0 == edge).unwrap().1;
             assert_eq!(edges(&was, *own).into_iter().map(read_as).collect::<BTreeSet<_>>(), edges(&t, *now), "{p:?}: face {own}");
         }
-        // A face lies on the surface its original lay on.
-        for (own, now) in &back.faces {
-            let kind = |n: &NeutralBody, id: u64| {
-                let name = &n.faces.iter().find(|f| f.0 == id).unwrap().1;
-                let surface = &n.model.faces.iter().find(|f| f.id == *name).unwrap().surface;
-                std::mem::discriminant(&n.model.surfaces.iter().find(|s| s.id == *surface).unwrap().carrier)
+        // A face lies on the surface its original lay on: of its kind, in its place and of its size.
+        let surface = |n: &NeutralBody, id: u64| {
+            let name = &n.faces.iter().find(|f| f.0 == id).unwrap().1;
+            let surface = &n.model.faces.iter().find(|f| f.id == *name).unwrap().surface;
+            let carrier = &n.model.surfaces.iter().find(|s| s.id == *surface).unwrap().carrier;
+            let (frame, sizes) = match *carrier {
+                SurfaceCarrier::Plane { frame } => (frame, [0.0; 3]),
+                SurfaceCarrier::Cylinder { frame, radius } | SurfaceCarrier::Sphere { frame, radius } => (frame, [radius, 0.0, 0.0]),
+                SurfaceCarrier::Torus { frame, major, minor } => (frame, [major, minor, 0.0]),
+                ref other => panic!("{p:?}: {other:?}"),
             };
-            assert_eq!(kind(&given, *own), kind(&again, *now), "{p:?}");
+            (std::mem::discriminant(carrier), [frame.origin, frame.axis, frame.x, sizes])
+        };
+        for (own, now) in &back.faces {
+            let ((was, its), (is, now_its)) = (surface(&given, *own), surface(&again, *now));
+            assert_eq!(was, is, "{p:?}");
+            for (want, got) in its.into_iter().zip(now_its) {
+                near("a face's surface", got, want);
+            }
         }
+    }
+}
+
+/// A wall the model holds only as a net is named with what it is: one turned as it goes along its
+/// axis by its screw motion, one narrowing on the way as a construction. The flat ends cross whole.
+#[test]
+fn a_wall_that_crosses_only_as_a_net_is_named() {
+    for (what, body, kind, count) in [
+        ("a coil", samples::coil(), DefinitionKind::ScrewWall, 4),
+        ("a spring", samples::spring(), DefinitionKind::ScrewWall, 1),
+        ("a twisted bar", samples::twisted_bar(), DefinitionKind::ScrewWall, 4),
+        ("a narrowing bar", samples::narrowing_bar(), DefinitionKind::Construction, 4),
+    ] {
+        let given = body.unwrap_or_else(|e| panic!("{what}: {e}")).to_neutral().unwrap().unwrap();
+        let mut walls: Vec<u64> = given
+            .faces
+            .iter()
+            .filter(|(_, name)| {
+                let surface = &given.model.faces.iter().find(|f| f.id == *name).unwrap().surface;
+                let carrier = &given.model.surfaces.iter().find(|s| s.id == *surface).unwrap().carrier;
+                !matches!(carrier, SurfaceCarrier::Plane { .. })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        walls.sort_unstable();
+        assert_eq!((walls.len(), given.faces.len()), (count, count + 2), "{what}");
+        let mut lost = given.not_kept.clone();
+        lost.sort_by_key(|l| if let Item::Face(id) = l.item { id } else { panic!("{what}: {l:?}") });
+        let named = |id| NotKept { item: Item::Face(id), kind, reason: NotKeptReason::NotCarried };
+        assert_eq!(lost, walls.into_iter().map(named).collect::<Vec<_>>(), "{what}");
     }
 }
 
