@@ -248,7 +248,7 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
-    /// Each body an Align moves, with its move in the world (`dialogs_align::shown_moves`).
+    /// Each body an Align or a Move moves, with its move in the world (`dialogs_align::shown_moves`).
     pub align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     /// The box of each body the ground shadow lies under in place of the `replaced` ones
     /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
@@ -401,7 +401,7 @@ pub struct PreviewState {
     /// Align's eased move in progress, and the move its bodies are shown at now.
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
-    /// The move of each body the shown Align moves, for one that is not eased.
+    /// The move of each body the shown Align or Move moves, for one that is not eased.
     align_moves: Vec<(String, solidcraft_engine::doc::Mat)>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
@@ -867,7 +867,7 @@ impl PreviewState {
         Some(JointPose { source, generation: self.generation, joints })
     }
 
-    /// The move in the world the preview draws an Align's `body` at now, part of the way while it
+    /// The move in the world the preview draws an Align's or a Move's `body` at now, part of the way while it
     /// eases. `None` while no preview shows, or where the move is not known.
     pub(crate) fn align_body_at(&self, body: &str) -> Option<solidcraft_engine::doc::Mat> {
         let known = || self.align_moves.iter().find(|(name, _)| name == body).map(|(_, m)| *m);

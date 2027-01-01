@@ -1942,13 +1942,15 @@ fn clean_length(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
-        .map_err(|e| e.to_string())
-        .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
+    number(&app.session.doc, s, ValueKind::Length)
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
+    number(&app.session.doc, s, ValueKind::Angle)
+}
+
+fn number(doc: &solidcraft_engine::doc::Document, s: &str, kind: ValueKind) -> Result<f64, String> {
+    crate::length_input::eval_or_zero(doc, s, kind)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -2131,8 +2133,14 @@ enum Step {
 
 /// The rigid transform of solid.move parameters: the turn about the supplied origin, then the translation.
 fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
-    let value = |v: &Value, f: fn(&SolveApp, &str) -> Result<f64, String>| match v {
-        Value::String(e) => f(app, e),
+    transform_in(&app.session.doc, p)
+}
+
+/// [`transform`] with the parameters of `doc`.
+pub(crate) fn transform_in(doc: &solidcraft_engine::doc::Document, p: &Value) -> Result<Mat, String> {
+    let (len, ang) = (ValueKind::Length, ValueKind::Angle);
+    let value = |v: &Value, kind: ValueKind| match v {
+        Value::String(e) => number(doc, e, kind),
         Value::Number(n) => n.as_f64().ok_or_else(|| "not a number".to_string()),
         _ => Err("not a number".into()),
     };

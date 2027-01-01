@@ -8,8 +8,8 @@
 //! the place picked, as Point to Point does.
 
 use super::{
-    FROM_PIVOT, Kind, PLACEMENT_POINTS, ang, bodies_of, chain, items, live_point, made, moved_pick, on_moved, placements, point_delta, sel_point,
-    targets_json, triad, with_transform,
+    FROM_PIVOT, Kind, PLACEMENT_POINTS, ang, apply_point, bodies_of, chain, items, live_point, made, moved_pick, on_moved, placements, point_delta,
+    sel_point, targets_json, triad, with_transform,
 };
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -98,6 +98,8 @@ struct Side {
     gives: Gives,
     /// The turn about the direction it faces is still open.
     open: bool,
+    /// It is on what is being moved, or is the pivot itself.
+    rides: bool,
 }
 
 /// What a side was found from: the window, the design and what the window holds for it.
@@ -211,18 +213,19 @@ fn side(app: &SolveApp, d: &Dialog, i: usize) -> Result<Side, String> {
     let pick = input.items.first().ok_or(tr!("move.from_pivot_missing"))?;
     let shown = Vec3::from(source.point);
     let own = i == 1 && matches!(pick, Sel::Vertex { body, point } if body.is_empty() && *point == shown);
+    let rides = own || rides(app, d, pick);
     let place = sel_point(app, d, Some(pick));
     let Some(found) = (if own { source.picked } else { picked(app, d, input, pick) }) else {
         let at = place.ok_or_else(invalid)?;
         let (axes, gives) = if i == 1 { (source.axes, Gives::Handles) } else { (IDENTITY, Gives::Place) };
-        return Ok(Side { frame: at_point(axes, at), at, gives, open: false });
+        return Ok(Side { frame: at_point(axes, at), at, gives, open: false, rides });
     };
     let u = items(d, i + 2).first().filter(|_| found.gives.takes_u());
     let open = matches!(found.gives, Gives::Direction { .. }) && u.is_none();
     let reference = frames::with_u(&app.session, found.reference, u)?;
     let frame = mat_mul(&found.pose, &frames::resolved(&app.session, &reference)?);
     let [x, y, z, _] = frame[3];
-    Ok(Side { frame, at: place.unwrap_or(Vec3::new(x, y, z)), gives: found.gives, open })
+    Ok(Side { frame, at: place.unwrap_or(Vec3::new(x, y, z)), gives: found.gives, open, rides })
 }
 
 /// The switches that count: a destination that is only a point turns nothing.
@@ -308,6 +311,36 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     render(host, [Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")).enabled(turns)])
 }
 
+/// Where the From frame shows: on the part, where the preview shows it moved, as Align's goes along
+/// (`frames::from_move`), and otherwise where the part stands. `None` where that is not known.
+fn shown_from(app: &SolveApp, d: &Dialog, from: &Side) -> Option<Mat> {
+    // A From on another part leaves it only with a preview that is made for it.
+    if !from.rides && (app.preview.busy || app.preview.effective_replaced().is_empty()) {
+        return Some(from.frame);
+    }
+    // The preview's move is the whole one, with what was made here before Move from pivot.
+    let rest = mat_mul(&mat_inverse(&chain(d).unwrap_or(IDENTITY))?, &from.frame);
+    Some(mat_mul(&frames::from_move(app, d, || true)?, &rest))
+}
+
+/// Whether the open window is a Move from pivot, whose picked edges the view lights on the part
+/// where it shows ([`shown_move`]).
+pub(crate) fn open(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(active)
+}
+
+/// The move the view shows `body` at: the preview's, or none while it shows the body where it
+/// stands. `None` where the body is shown moved but its move is not known.
+pub(crate) fn shown_move(app: &SolveApp, body: &str) -> Option<Mat> {
+    if app.preview.effective_replaced().iter().any(|name| name == body) { app.preview.align_body_at(body) } else { Some(IDENTITY) }
+}
+
+/// Where the design has a point that a pick keeps on a moved body, which is where the moves made
+/// before Move from pivot left it.
+pub(crate) fn resting_point(app: &SolveApp, p: Vec3) -> Vec3 {
+    app.dialog.as_ref().and_then(chain).and_then(|m| mat_inverse(&m)).map_or(p, |back| apply_point(&back, p))
+}
+
 /// Both frames in the view, as Align's Match frames draws them.
 pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &Dialog) {
     if !active(d) {
@@ -316,5 +349,15 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     let [from, to] = sides(app, d).map(Result::ok);
     let allowed = to.as_ref().map_or_else(|| frames::axes(d), |to| axes(d, to));
     let to = to.filter(|to| to.gives != Gives::Place);
-    frames::draw(app, painter, proj, ([from, to].map(|side| side.map(|s| s.frame)), 0), allowed);
+    let shown = from.as_ref().and_then(|from| shown_from(app, d, from));
+    let marked = usize::from(from.is_some() && shown.is_none());
+    frames::draw(app, painter, proj, ([shown, to.map(|to| to.frame)], marked), allowed);
+}
+
+/// Where the From frame of the open window is drawn.
+#[cfg(test)]
+pub(super) fn shown_frame(app: &SolveApp) -> Option<Mat> {
+    let d = app.dialog.as_ref()?;
+    let [from, _] = sides(app, d);
+    shown_from(app, d, &from.ok()?)
 }

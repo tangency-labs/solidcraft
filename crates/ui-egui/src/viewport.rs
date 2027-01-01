@@ -12191,8 +12191,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         hash_sel(&item, &mut h);
         colour.to_array().hash(&mut h);
     }
-    // Align's U edges are lit where the preview shows their bodies.
-    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+    // The U edges of Align and Move from pivot are lit where the preview shows their bodies.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) || crate::dialogs_move::from_pivot::open(app) {
         for body in app.preview.effective_replaced() {
             app.preview.align_body_at(body).map(|m| m.map(|c| c.map(f64::to_bits))).hash(&mut h);
         }
@@ -12916,7 +12916,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // An Align's U edge goes with its body: outside, whether the preview shows that body moved,
     // and inside, where, if that is known.
     let aligning = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. }));
-    let aligned = |name: &str| (aligning && replaced(name)).then(|| app.preview.align_body_at(name));
+    // One of Move from pivot does the same, and is found on the body where it stands.
+    let from_pivot = crate::dialogs_move::from_pivot::open(app);
+    let on_moved = |name: &str| from_pivot && move_outlined.contains(name);
+    let aligned = |name: &str| {
+        if on_moved(name) {
+            return Some(crate::dialogs_move::from_pivot::shown_move(app, name));
+        }
+        (aligning && replaced(name)).then(|| app.preview.align_body_at(name))
+    };
     // A moved body the preview draws as a layer moved on the GPU is drawn by that layer, in its
     // own look and outlined as picked: lighting it here copied and moved its every triangle
     // again at each change of the move, seconds a keystroke on a large assembly (#17804).
@@ -12925,6 +12933,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let base_shown = |b: &solidcraft_engine::doc::ModelBody| if product || previewing_joint { b.mesh() } else { shown_mesh(app, b, &active_bodies) };
     let shown = |b: &solidcraft_engine::doc::ModelBody| carried_mesh(carry(b), base_shown(b));
     let drawn = |b: &solidcraft_engine::doc::ModelBody| carried_mesh(carry(b), if previewing_joint { b.mesh() } else { drawn_mesh(app, b) });
+    let resting = |b: &solidcraft_engine::doc::ModelBody| if on_moved(&b.name) { drawn_mesh(app, b) } else { drawn(b) };
     let items = app.highlighted();
     let sketches = selected_sketches(app, &items);
     let mut sel = Vec::new();
@@ -13550,9 +13559,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && !moving(body)
                     && aligned != Some(None)
                 {
-                    let m = drawn(b);
+                    let m = resting(b);
                     edge_normals_of(&m);
-                    let point = if carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
+                    // The point is where the design has the edge (`displayed_selection_in`).
+                    let shown = carry(b).is_some() && !on_moved(body);
+                    let point = if shown { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
@@ -14034,13 +14045,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 } else {
                     (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
                 };
-                let m = drawn(b);
+                let (m, mid) = match aligned {
+                    Some(_) if on_moved(body) => (resting(b), crate::dialogs_move::from_pivot::resting_point(app, *mid)),
+                    _ => (drawn(b), *mid),
+                };
                 edge_normals_of(&m);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
                 for i in pieces {
                     let selected = sel.iter().any(|x| matches!(x, Sel::Edge { body: b, index: j, .. } if b == body && *j == i));
-                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, *mid) } else { m.edges.get(i) } {
+                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, mid) } else { m.edges.get(i) } {
                         // A hovered edge that is picked keeps its selection highlight and only
                         // thickens one step; redrawing it in the hover colour would read as if
                         // the pick had come off.

@@ -1300,7 +1300,7 @@ const LANDED_U: [Vec3; 2] = [Vec3::new(18.0, -3.0, 2.0), Vec3::new(18.0, 7.0, 2.
 
 /// Frames until the preview shows what the open window asks for, eased moves done; `each` sees
 /// every frame. An eased move is a quarter further in each, however long a frame takes here.
-fn until_shown(h: &mut Harness, mut each: impl FnMut(&Harness)) {
+pub(crate) fn until_shown(h: &mut Harness, mut each: impl FnMut(&Harness)) {
     for _ in 0..400 {
         let began = crate::now_ms();
         h.frames_after_preview(1);
@@ -1319,7 +1319,7 @@ fn until_shown(h: &mut Harness, mut each: impl FnMut(&Harness)) {
 }
 
 /// Whether the view lights the straight edge from `a` to `b`.
-fn lit([a, b]: [Vec3; 2], h: &Harness) -> bool {
+pub(crate) fn lit([a, b]: [Vec3; 2], h: &Harness) -> bool {
     let lines = crate::viewport::build_highlight(&h.app).merged().lines;
     lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().any(|line| {
         let at = |i: usize| f64::from(f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap()));
@@ -1343,7 +1343,7 @@ fn drawn(h: &Harness) -> Vec<egui::Shape> {
 
 /// Where the letter `label` of a frame's arrows is drawn: in its small circle, unlike the same
 /// letter in the window.
-fn letters(h: &Harness, label: &str) -> Vec<egui::Pos2> {
+pub(crate) fn letters(h: &Harness, label: &str) -> Vec<egui::Pos2> {
     let shapes = drawn(h);
     let circled = |p: egui::Pos2| shapes.iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.radius == 9.0 && c.center.distance(p) < 3.0));
     let text = |s: &egui::Shape| match s {
@@ -1512,6 +1512,8 @@ fn the_moves_of_an_align_are_those_its_preview_draws() {
     };
     let h = latch_and_tray(false);
     check(&h, "solid.align", json!({"bodies": ["Latch"], "from_face": [4, 1, 2], "to_face": [23, 2, 1]}), 1);
+    // A Move that is too large to be drawn from its bodies' own triangles.
+    check(&h, "solid.move", json!({"bodies": ["Latch"], "origin": [1, 2, 0], "axis": [0, 1, 1], "angle": "50 deg", "translate": ["3 mm", 4, 5]}), 1);
     let mut h = latch_and_tray(true);
     let latch = h.app.session.doc.occurrences[1].clone();
     h.app.dialog = None;

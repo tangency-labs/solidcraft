@@ -187,15 +187,16 @@ fn triads(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> [Option<Mat>; 2] {
 /// The move the preview shows the From frame's part at, which its arrows go along with. `None`
 /// where the part is shown moved but its move is not known: the arrows are left out then, rather
 /// than drawn on nothing.
-fn from_move(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+///
+/// `as_one`: whether a frame on no moved body (an origin, a joint origin) goes along with them.
+pub(crate) fn from_move(app: &SolveApp, d: &Dialog, as_one: impl FnOnce() -> bool) -> Option<Mat> {
     let replaced = app.preview.effective_replaced();
     match sels(d, 1).first() {
         _ if replaced.is_empty() => Some(IDENTITY),
         Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if replaced.contains(body) => {
             app.preview.align_body_at(body)
         }
-        // A frame on no moved body (an origin, a joint origin) is what the parts move by.
-        _ if app.preview.shown_align_picks().is_some_and(|shown| shown.same_part(&picks(app, d))) => app.preview.align_all_at(),
+        _ if as_one() => app.preview.align_all_at(),
         _ => Some(IDENTITY),
     }
 }
@@ -204,7 +205,9 @@ fn from_move(app: &SolveApp, d: &Dialog) -> Option<Mat> {
 /// fixed directions: From, or To where From is left out.
 pub(crate) fn shown_frames(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> ([Option<Mat>; 2], usize) {
     let [from, to] = triads(app, d, ctx);
-    let moved = from.and_then(|from| Some(mat_mul(&from_move(app, d)?, &from)));
+    // The preview moves the parts by the From it was made for.
+    let same = || app.preview.shown_align_picks().is_some_and(|shown| shown.same_part(&picks(app, d)));
+    let moved = from.and_then(|from| Some(mat_mul(&from_move(app, d, same)?, &from)));
     let marked = usize::from(from.is_some() && moved.is_none());
     ([moved, to], marked)
 }

@@ -7249,6 +7249,89 @@ fn a_bare_pivots_handles_go_onto_the_destinations_axes() {
     assert!(apply_vector(&m, Vec3::Z).dot(normal) > 1.0 - 1e-6);
 }
 
+/// The From arrows and the From U edge are on the part where the preview shows it, for a body and a
+/// component, also after turns made in Free Move. Without a preview, for a refused change or with it
+/// off, both are where the part stands.
+#[test]
+fn move_from_pivots_arrows_and_u_edge_go_with_the_part_the_preview_moves() {
+    use crate::dialogs_align::tests::{letters, lit, until_shown};
+    for parts in [false, true] {
+        let mut h = boss_and_cover(parts);
+        let [pivot, to, from_u, to_u] = example_picks(&h);
+        let Sel::Edge { index, .. } = from_u else { panic!("{from_u:?}") };
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let line = world.body("Cover").unwrap().mesh().edges[index].clone();
+        let stands = [line[0], line[line.len() - 1]];
+        let what = if parts {
+            Sel::Occurrence { path: crate::dialogs_assembly::placement_of_body(&h.app.session, "Cover").unwrap() }
+        } else {
+            body("Cover")
+        };
+        cover_from_pivot(&mut h, what, Some(pivot.clone()), ["12", "20 deg"]);
+        let frame = |h: &crate::scenario::Harness| from_pivot::shown_frame(&h.app).unwrap();
+        let origin = |h: &crate::scenario::Harness| Vec3::new(frame(h)[3][0], frame(h)[3][1], frame(h)[3][2]);
+        let on_part = |h: &crate::scenario::Harness, why: &str| {
+            let (_, m) = chained(&h.app).unwrap();
+            let lands = stands.map(|p| apply_point(&m, p));
+            assert!(lit(lands, h) && !lit(stands, h), "{why}: the edge is on the moved part");
+            assert!((origin(h) - BOSS).len() < 1e-5, "{why}: {:?}", origin(h));
+            let u = Vec3::new(frame(h)[0][0], frame(h)[0][1], frame(h)[0][2]);
+            assert!(u.cross((lands[1] - lands[0]).normalized().unwrap()).len() < 1e-6, "{why}: U is along the edge there");
+        };
+        let at_rest = |h: &crate::scenario::Harness, why: &str| {
+            assert!(!h.app.preview.active && lit(stands, h), "{why}: the edge is on the part where it stands");
+            assert!((origin(h) - Vec3::new(0.0, -60.0, 0.0)).len() < 1e-6, "{why}: {:?}", origin(h));
+        };
+        // Picked where Free Move left the part, as a click there does.
+        let left = chained(&h.app).unwrap().1;
+        until_shown(&mut h, |_| {});
+        assert!((origin(&h) - apply_point(&left, Vec3::new(0.0, -60.0, 0.0))).len() < 1e-6, "before the destination");
+        for (i, pick) in [(2, to), (3, moved_pick(from_u, &left)), (4, to_u)] {
+            h.app.dialog.as_mut().unwrap().inputs[i].items = vec![pick];
+        }
+        h.app.dialog.as_mut().unwrap().awaiting_pick = false;
+        h.settle();
+        until_shown(&mut h, |_| {});
+        on_part(&h, "shown");
+        h.app.cam.distance = 500.0;
+        h.app.cam.target = BOSS;
+        h.frames(3);
+        assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1, 2, 2], "face to face");
+        h.app.dialog.as_mut().unwrap().extra.insert("from_pivot_flip".into(), json!(true));
+        until_shown(&mut h, |_| {});
+        on_part(&h, "flipped");
+        assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1; 3], "arrows that meet are drawn once");
+
+        // Its row under the pointer lights the edge there too.
+        let item = h.app.dialog.as_ref().unwrap().inputs[3].items[0].clone();
+        let Sel::Edge { body, index, point } = item.clone() else { panic!("{item:?}") };
+        let hover = h.app.viewport.hover.replace(crate::viewport::Hit::Edge { body, index, mid: point, point });
+        h.app.dialog.as_mut().unwrap().list_hover = Some((3, item));
+        on_part(&h, "row");
+        h.app.viewport.hover = hover;
+        h.app.dialog.as_mut().unwrap().list_hover = None;
+
+        set_axes(&mut h, [false; 6]);
+        h.settle();
+        assert!(commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+        at_rest(&h, "refused");
+        set_axes(&mut h, [true; 6]);
+        until_shown(&mut h, |_| {});
+        on_part(&h, "allowed again");
+        h.app.dialog.as_mut().unwrap().preview_enabled = false;
+        h.frames(3);
+        at_rest(&h, "without a preview");
+        h.app.dialog.as_mut().unwrap().preview_enabled = true;
+        // The rim itself as From, in place of the pivot that stood on it.
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![moved_pick(pivot, &left)];
+        until_shown(&mut h, |_| {});
+        on_part(&h, "a rim as From");
+        crate::dialogs::cancel(&mut h.app);
+        h.settle();
+        assert!(!lit(stands, &h) && !h.app.preview.active);
+    }
+}
+
 /// Where OK puts the cover, taken back with one Undo.
 fn ok_and_undo(h: &mut crate::scenario::Harness) -> Vec<Vec3> {
     let (before, steps) = (cover_ends(h), h.app.session.undo.len());
