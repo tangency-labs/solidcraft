@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/split-name-picked-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar split by a plane, one piece picked to keep the name and lifted, saved with SolidCraft 0.78.0 (#45358) | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/split-piece-kept-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a fork cut across its prongs, one prong kept, saved with SolidCraft 0.78.0 (#45358) | MIT OR Apache-2.0 |

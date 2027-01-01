@@ -3039,3 +3039,55 @@ fn a_round_wall_projected_along_its_axis_stays_linked() {
         }
     }
 }
+
+/// A rounded corner's wall seen along its axis is its quarter arc, not the whole circle round it,
+/// and follows the corner. A link saved with the whole circle takes the arc.
+#[test]
+fn a_rounded_corner_projected_along_its_axis_is_its_arc() {
+    use serde_json::json;
+    let round = |r: f64| json!({"type": "fillet", "edges": [[20, 20, 5]], "radius": r.to_string()});
+    let mut doc = Document::default();
+    let block = json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "20", "height": "10"});
+    doc.add_feature(serde_json::from_value(block).unwrap(), None).unwrap();
+    let corner = doc.add_feature(serde_json::from_value(round(3.0)).unwrap(), None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let on_wall = 17.0 + 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(on_wall, on_wall, 5.0) };
+    let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+    let is_the_quarter = |g: &LinkGeom, r: f64| {
+        let LinkGeom::Arc { c, a, b } = g else { return false };
+        let at = |p: &Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-9;
+        at(c, 20.0 - r, 20.0 - r) && at(a, 20.0, 20.0 - r) && at(b, 20.0 - r, 20.0)
+    };
+    // Its two straight sides are seen from their ends, as points.
+    let arcs = read.geom.iter().filter(|g| !matches!(g, LinkGeom::Point(_)));
+    assert!(arcs.clone().count() == 2 && arcs.clone().all(|g| is_the_quarter(g, 3.0)), "{:?}", read.geom);
+    let name = crate::naming::face_names(&state.bodies[0]).get(read.face_index.unwrap()).cloned();
+    let LinkGeom::Arc { c, a, b } = read.geom[0].clone() else { panic!("an arc") };
+    let whole = vec![LinkGeom::Arc { c, a, b }, LinkGeom::Arc { c, a: b, b: a }, LinkGeom::Point(b), LinkGeom::Point(a)];
+    for saved in [read.geom.clone(), whole] {
+        doc.feature_mut(corner).unwrap().kind = serde_json::from_value(round(3.0)).unwrap();
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, read.source.clone(), &saved).unwrap();
+        sketch.links[0].face_name = name.clone();
+        let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XY }, sketch }, None).unwrap();
+        for r in [3.0, 4.0] {
+            doc.feature_mut(corner).unwrap().kind = serde_json::from_value(round(r)).unwrap();
+            model.evaluate(&doc);
+            let result = model.result(sketch).unwrap();
+            assert!(result.error.is_none(), "{result:?}");
+            let state = model.state();
+            let shown = &state.sketch(sketch).unwrap().sketch;
+            assert!(!shown.link(&link).unwrap().lost, "radius {r}, saved {saved:?}: {result:?}");
+            assert!(solidcraft_sketch::find_profiles(shown).is_empty(), "radius {r}, saved {saved:?}");
+            let curves = shown.link_curves(&link);
+            assert!(!curves.is_empty());
+            for curve in curves {
+                let geom = shown.curve_link_geom(curve).unwrap();
+                assert!(is_the_quarter(&geom, r), "radius {r}, saved {saved:?}: {geom:?}");
+            }
+        }
+    }
+}

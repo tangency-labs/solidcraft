@@ -2321,6 +2321,24 @@ fn a_mark_of_the_undo_history_keeps_no_model() {
     assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
+/// A message's merged step belongs to a plugin only when the plugin made every step in it.
+#[test]
+fn a_merged_message_belongs_to_a_plugin_only_when_it_made_every_step() {
+    let docs: Vec<_> = (0..3).map(|_| Arc::new(solidcraft_engine::doc::Document::default())).collect();
+    let step = |i: usize, owner: Option<&str>| {
+        let mut s = solidcraft_engine::Snapshot::with_doc(docs[i].clone());
+        s.plugin_owner = owner.map(String::from);
+        s
+    };
+    let before = step(0, None);
+    let start = UndoMark::of(std::slice::from_ref(&before));
+    for (second, kept) in [(None, None), (Some("other"), None), (Some("sample"), Some("sample"))] {
+        let mut undo = vec![before.clone(), step(1, Some("sample")), step(2, second)];
+        assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 2);
+        assert_eq!(undo[1].plugin_owner.as_deref(), kept, "second step by {second:?}");
+    }
+}
+
 #[test]
 fn merge_undo_counts_commands_across_a_second_merge() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
@@ -8170,7 +8188,16 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new(), request: None })
+        .map(|_| Pending {
+            text: "x".into(),
+            image: false,
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            request: None,
+            from_control: false,
+            control_tab: None,
+        })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -9835,6 +9862,8 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         files: Vec::new(),
         quotes: Vec::new(),
         request: None,
+        from_control: false,
+        control_tab: None,
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -10251,6 +10280,8 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
         files: Vec::new(),
         quotes: Vec::new(),
         request: None,
+        from_control: false,
+        control_tab: None,
     };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();

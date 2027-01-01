@@ -687,11 +687,11 @@ pub fn native_cad_history(bytes: &[u8], file: &str) -> NativeHistory {
 impl NativeHistory {
     /// The history of `file` (`bytes`) rebuilt as features (sketches, Pad and Pocket, Revolution
     /// and Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body
-    /// has the volume and extent of one of them. The error says why the history was not rebuilt;
-    /// the file's solids then import as before ([`native_cad_to_step`], or [`native_cad_records`]
-    /// with the cadmpeg reader). Rhino files carry no such history. The shapes the file stores for
-    /// the states of its design are let go of here, before its solids are read, so this runs once: a
-    /// second call is an error.
+    /// has the volume and extent of one of them, and its faces where that one has them. The error
+    /// says why the history was not rebuilt; the file's solids then import as before
+    /// ([`native_cad_to_step`], or [`native_cad_records`] with the cadmpeg reader). Rhino files
+    /// carry no such history. The shapes the file stores for the states of its design are let go of
+    /// here, before its solids are read, so this runs once: a second call is an error.
     pub fn design(&mut self, bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
         let history = self.read.as_mut().map_err(|e| e.clone())?;
         if std::mem::replace(&mut self.rebuilt, true) {
@@ -710,7 +710,7 @@ impl NativeHistory {
             _ => Vec::new(),
         };
         let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
-        design::check_against(&rebuilt, &theirs)?;
+        design.warnings.extend(design::check_against(&rebuilt, &theirs)?);
         Ok(design)
     }
 

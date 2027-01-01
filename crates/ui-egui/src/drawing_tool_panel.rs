@@ -9,8 +9,8 @@
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{DesktopToolBody, ToolBody as _, desktop_fields};
-use crate::tool_form::Field;
 use crate::tool_form::host::{SecondaryAction, ToolActions, ToolHeader, ToolHost};
+use crate::tool_form::{Content, Field};
 use crate::ui_kit;
 
 /// What a card shows besides its fields.
@@ -41,6 +41,68 @@ pub(crate) fn placing(
     let valid = apply.unwrap_or(true);
     let actions = ToolActions { accept: None, cancel: "ui.drawing_panel.finish", secondary, valid, applying: false };
     show(app, ctx, Card { key, command, title, actions }, body)
+}
+
+/// The Dimension card's direction rows, the same as its docked panel's and in the same order.
+#[derive(Clone)]
+pub(crate) struct LockRows {
+    pub(crate) options: Vec<&'static str>,
+    pub(crate) selected: usize,
+    /// Rotated's own rows, while it is the choice.
+    pub(crate) rotated: Option<RotatedRows>,
+}
+
+/// Rotated's Angle field and Pick edge button, and what the line under them says.
+#[derive(Clone)]
+pub(crate) struct RotatedRows {
+    pub(crate) angle: String,
+    /// Set when Pick edge is pressed.
+    pub(crate) pick_edge: bool,
+    /// The next click takes the way from an edge.
+    pub(crate) picking: bool,
+    /// What is typed isn't an angle.
+    pub(crate) wrong: bool,
+}
+
+/// The optional rows follow the geometry of the picks in the current draft.
+pub(crate) fn dimension_fields(
+    body: &mut DesktopToolBody<'_>,
+    (key, hint): (&'static str, &str),
+    lock: &mut LockRows,
+    hidden: &mut bool,
+    overall: Option<&mut bool>,
+    slots: Option<&mut bool>,
+    round_end: Option<&mut usize>,
+) {
+    let labels = [
+        tr!("ui.drawing_dimension_tool.round_end.centre"),
+        tr!("ui.drawing_dimension_tool.round_end.near"),
+        tr!("ui.drawing_dimension_tool.round_end.far"),
+    ];
+    let id = "drawing:dimension:prefer_hidden";
+    let way = solidcraft_ui_text::tr_by_id("sketch.dimension_orientation");
+    let mut fields = vec![Field::hint(key, hint), Field::choice("drawing:dimension:orientation", way, &mut lock.selected, &lock.options)];
+    if let Some(RotatedRows { angle, pick_edge, picking, wrong }) = &mut lock.rotated {
+        fields.push(Field::text("drawing:dimension:angle", tr!("ui.drawing_dimension_tool.angle"), angle, "").target("drawing:dimension:angle"));
+        fields.push(Field::action("drawing:dimension:pick_edge", tr!("ui.drawing_dimension_tool.pick_edge"), true, pick_edge));
+        if *picking {
+            fields.push(Field::hint("ui.drawing_dimension_tool.pick_edge_hint", tr!("ui.drawing_dimension_tool.pick_edge_hint")));
+        } else if *wrong {
+            let id = "ui.drawing_dimension_tool.not_an_angle";
+            fields.push(Field::content(id, Content::Error(tr!("ui.drawing_dimension_tool.not_an_angle"))));
+        }
+    }
+    fields.push(Field::toggle(id, tr!("ui.drawing_dimension_tool.prefer_hidden"), hidden).target(id));
+    if let Some(value) = overall {
+        fields.push(Field::toggle("drawing:dimension:overall", tr!("ui.drawing_dimension_tool.overall"), value));
+    }
+    if let Some(value) = slots {
+        fields.push(Field::toggle("drawing:dimension:slot_centre", tr!("ui.drawing_dimension_tool.slot_centre"), value));
+    }
+    if let Some(value) = round_end {
+        fields.push(Field::choice("drawing:dimension:round-end", tr!("ui.drawing_dimension_tool.round_end"), value, &labels));
+    }
+    body.fields(fields);
 }
 
 /// A placing tool's card that says only what the next click does (`step`, a message id), then
