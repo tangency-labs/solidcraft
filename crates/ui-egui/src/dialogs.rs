@@ -17883,7 +17883,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                     .collect();
             }
-            if let PlaneRef::Custom { .. } = neutral {
+            if let PlaneRef::Custom { .. } | PlaneRef::Placed { .. } = neutral {
                 refill_plane_input(s, &mut d, f.component, neutral, 1, "neutral");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
@@ -19478,7 +19478,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_face_sels(s, body.as_deref(), faces);
             }
-            if let PlaneRef::Custom { .. } = target {
+            if let PlaneRef::Custom { .. } | PlaneRef::Placed { .. } = target {
                 refill_plane_input(s, &mut d, f.component, target, 1, "target");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, target).into_iter().collect();
