@@ -30,7 +30,7 @@ impl Session {
 }
 
 /// H65: a web of 100 x 8 on a flange of 120 x 10, both 300 long, is a built-up member: 0.75 x 100 = 75 mm at each end on
-/// each side (EN 1993-1-8:2005 4.3.2.2(5), 2024 6.3.2.3). Three lengths of 40 at 130 are too short there, two of 80 at 220 are not. On a
+/// each side (EN 1993-1-8:2005 4.3.2.2(5), 2024 6.3.2.3(4)). Three lengths of 40 at 130 are too short there, two of 80 at 220 are not. On a
 /// flange of 400 the web is a stiffener on a plate, and nothing is asked.
 #[test]
 fn a_built_up_member_is_told_of_its_end_lengths_h65() {
@@ -61,7 +61,7 @@ fn a_built_up_member_is_told_of_its_end_lengths_h65() {
 }
 
 /// One fillet on two webs, 10 and 5 thick, on a plate of 8: lengths of 30 at 100 leave gaps of 70, under 12 x 8 = 96 at the
-/// first joint, over 12 x 5 = 60 at the second (EN 1993-1-8:2005 4.3.2.2(2), 2024 6.3.2.3). A second web of 3 is under 4 mm and not judged.
+/// first joint, over 12 x 5 = 60 at the second (EN 1993-1-8:2005 4.3.2.2(2)). A second web of 3 is under 4 mm and not judged.
 /// (Clicked together the webs are a weld each; the first takes the second in.)
 #[test]
 fn the_thinnest_of_a_weld_s_joints_is_judged_t253() {
@@ -101,7 +101,7 @@ fn the_thinnest_of_a_weld_s_joints_is_judged_t253() {
 
 /// Two lengths of 20 mm at 60 on a stem and a plate, both 8 mm thick: under the 30 mm a fillet carries load from
 /// (EN 1993-1-8:2005 4.5.1(2), 2024 6.5.1(2)), told alike by the view and weld.status; 30 mm long, nothing is. The stem is 100 long and has a
-/// length at each end; two of 30 at 60 leave 10 mm bare at the one (4.3.2.2(4), 2024 6.3.2.3), told alike too.
+/// length at each end; two of 30 at 60 leave 10 mm bare at the one (4.3.2.2(4), 2024 6.3.2.3(2)), told alike too.
 #[test]
 fn a_row_of_short_lengths_is_a_notice_t253() {
     use serde_json::json;
