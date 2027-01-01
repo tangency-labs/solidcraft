@@ -4008,8 +4008,9 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             let same = follows_view == app.viewport.highlight_follows_view();
             app.viewport.hl_key = if same { highlight_key } else { crate::viewport::highlight_key(app) };
         }
-        // Live plugin screens show in the Render preview as in the 3D view.
-        let screens = crate::plugin_screens::gpu_images(app);
+        // Face decals and live plugin screens show in the Render preview as in the 3D view.
+        let mut images = crate::ref_images::decal_gpu_images(app);
+        images.extend(crate::plugin_screens::gpu_images(app));
         let slot = app.render_workspace.slot.clone();
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -4021,6 +4022,8 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             slot: slot.clone(),
             sketch_key: 0,
             sketch_slot: slot.clone(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: app.viewport.hl_key,
             hl_slot: app.viewport.hl_slot.clone(),
             pv_key: 0,
@@ -4034,7 +4037,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             cap: [0.0; 4],
-            images: screens,
+            images,
             clouds: Vec::new(),
             analysis: [0.0; 8],
             analysis_colors: [0.0; 44],
@@ -4059,7 +4062,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             motions: Default::default(),
             ground: None,
         };
-        match (feedback, app.viewport.scene_slot()) {
+        match (feedback, crate::view_tiles::paint_slot(app)) {
             (true, tile) => {
                 ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
             }

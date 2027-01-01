@@ -321,6 +321,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.zoom_mode"
             | "view.spin"
             | "view.visual_style"
+            | "view.body_styles"
+            | "body.visual_style"
             | "view.wireframe"
             | "view.grid"
             | "view.quick_measure"
@@ -337,6 +339,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.layout"
             | "view.navigate"
             | "view.level"
+            | "view.roll_left"
+            | "view.roll_right"
             | "view.ambient_occlusion"
             | "view.isolate_others"
             | "view.perspective"
@@ -483,12 +487,65 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
-    let outcome = checked_batch(app, q);
+    let outcome = batch_beside(app, q);
     if let Some(held) = held {
         held.put_back(&mut app.preferences);
         crate::library_picks::sync(&mut app.session, &app.preferences);
     }
     outcome
+}
+
+/// The command of the first of `steps` when it would put another design in place of unsaved work in
+/// front: the batch or script then runs in a tab of its own.
+fn starts_beside(app: &SolveApp, steps: &[Value]) -> Option<&'static str> {
+    let first = steps.first()?;
+    crate::documents::replaces_unsaved(app, command(first)?, first.get("params"))
+}
+
+/// A step of a batch or script, as [`execute`] runs it. It can't open a tab for the steps after it,
+/// so one that would drop unsaved work is not run.
+fn execute_step(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    match crate::documents::replaces_unsaved(app, id, Some(&params)) {
+        Some(id) => Err(crate::documents::keeps_unsaved(app, id)),
+        None => execute(app, id, params),
+    }
+}
+
+/// [`checked_batch`], in a tab of its own where its first step starts another design over unsaved
+/// work. The tab goes again when nothing of the batch is to stay: it was refused or rolled back, or
+/// it was a dry run (`discarded`: the design its client would put back never changed).
+fn batch_beside(app: &mut SolveApp, q: params::Batch) -> Outcome {
+    let Some(id) = starts_beside(app, &q.commands).filter(|_| batch_refusal(&q.commands).is_none()) else {
+        return checked_batch(app, q);
+    };
+    let mut beside = match crate::documents::open_beside(app, id) {
+        Ok(beside) => beside,
+        Err(e) => return err(e),
+    };
+    beside.hold(app);
+    let discard = q.discard;
+    app.batch_beside = Some(beside);
+    let mut outcome = checked_batch(app, q);
+    // Taken by a save that ends the batch later: `batch_saved` goes on with it.
+    let Some(beside) = app.batch_beside.take() else { return outcome };
+    let Outcome::Done(reply) = &mut outcome else { return outcome };
+    batch_ended_beside(app, &beside, discard, reply);
+    outcome
+}
+
+/// The answer `reply` of a batch that ran in the tab opened for it ([`batch_beside`]).
+fn batch_ended_beside(app: &mut SolveApp, beside: &crate::documents::Beside, discard: bool, reply: &mut Value) {
+    let result = &mut reply["result"];
+    let nothing_ran = result["failed"].is_object() && result["completed"] == 0;
+    if discard || result.is_null() || nothing_ran || result["rolled_back"] == true {
+        beside.take_back(app);
+        if discard && let Some(o) = result.as_object_mut() {
+            o.insert("discarded".into(), Value::Bool(true));
+        }
+        return;
+    }
+    let id = app.session.document_id.clone();
+    beside.stays(app, &id, result);
 }
 
 /// [`batch`], its picks held.
@@ -526,7 +583,7 @@ fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)?));
+            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute_step(app, id, step_params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
@@ -544,23 +601,23 @@ fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
-    batch_steps(app, &q, defer_edit_runs())
+    batch_steps(app, &q, q.coalesce_edits || defer_edit_runs())
 }
 
-/// Whether a batch's runs of `timeline.edit` steps evaluate the design once
-/// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
+/// Whether a batch's runs of `timeline.edit` steps, and of moves of sketch points, evaluate the
+/// design once (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
 pub(crate) fn defer_edit_runs() -> bool {
     std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
 }
 
-/// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
-/// for the last edit of its run to evaluate.
-pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
-    let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
-    edit(i) && edit(i + 1)
+/// Whether step `i` is an edit the next step of which goes on with its run
+/// ([`batch_params::defers_to_next`]): it leaves the design for the last edit of the run to
+/// evaluate.
+pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize, coalesce_edits: bool) -> bool {
+    batch_params::defers_to_next_edit(steps, i, coalesce_edits)
 }
 
-/// The checkpoint and slice bounds of an active deferred `timeline.edit` run in [`batch_steps`].
+/// The checkpoint and slice bounds of an active deferred run of edits in [`batch_steps`].
 #[derive(Copy, Clone)]
 struct ActiveEditRun {
     plan_idx: usize,
@@ -596,29 +653,63 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
+    let coalesce_edits = q.coalesce_edits;
     let plan = batch_params::plan(steps, coalesce);
     let mut plan_idx = 0;
     let mut defer_edits = defer;
     let mut active_run: Option<ActiveEditRun> = None;
     while let Some(run) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run {
             batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
+                app.session.set_defer_edit_refreshes(deferring);
                 let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(changes)));
+                app.session.set_defer_edit_refreshes(false);
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
                         results.extend(batch_params::step_results(steps, indices, &v));
+                        if in_run
+                            && !deferring
+                            && let Some(run) = active_run.take()
+                        {
+                            let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
+                        }
                         plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices.clone(),
+                    Err(_) => {
+                        if in_run
+                            && let Some(run) = active_run.take()
+                            && app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint})).is_ok()
+                        {
+                            results.truncate(run.results_len);
+                            rows.truncate(run.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = run.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
-        let mut replay_run = false;
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             // The last step, a save, is written on the `save` worker as an agent's save sent alone
@@ -641,16 +732,22 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     results: std::mem::take(&mut results),
                     checkpoint,
                     failing_before,
+                    beside: app.batch_beside.take(),
+                    revision: app.session.design_revision(),
+                    discard: q.discard,
                 });
                 match crate::save_job::start_batch_save(app, save, params, caller, tail) {
                     Ok(()) => return Outcome::Deferred,
-                    Err(tail) => BatchTail { results, failing_before, .. } = *tail,
+                    Err(tail) => BatchTail { results, failing_before, beside: app.batch_beside, .. } = *tail,
                 }
             }
-            // Only where a failure can be undone: the run is run again step by step then.
-            let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            // Implicit `timeline.edit` deferral requires a rollback checkpoint; explicit
+            // `coalesce_edits` takes a local run checkpoint so it works with rollback:false too.
+            let mut deferring = defer_edits && (coalesce_edits || checkpoint.is_some()) && defers_to_next_edit(steps, i, coalesce_edits);
             if !after_deferred && deferring {
-                if let Some(rc) = app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                // An internal one: it takes no slot of the milestones a person or an agent keeps, nor
+                // pushes out the batch's own.
+                if let Some(rc) = app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
                     active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
                 } else {
                     deferring = false;
@@ -660,7 +757,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
             after_deferred = deferring;
             app.session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => step_params(step).and_then(|p| execute(app, id, p)),
+                Some(id) => step_params(step).and_then(|p| execute_step(app, id, p)),
                 None => Err("missing `command`".to_string()),
             });
             app.session.set_defer_edit_refreshes(false);
@@ -746,13 +843,19 @@ pub(crate) struct BatchTail {
     results: Vec<Value>,
     checkpoint: Option<u64>,
     failing_before: solidcraft_engine::batch_failing::Before,
+    /// The tab opened for the batch ([`batch_beside`]).
+    beside: Option<crate::documents::Beside>,
+    /// The design's revision when its save began.
+    revision: u64,
+    /// A dry run: nothing of it is to stay.
+    discard: bool,
 }
 
 /// The reply of a batch whose last step, a save, ended with `saved`, as [`batch_steps`] gives it
 /// for a save run here: its checkpoint dropped, or the design rolled back to it when the save
 /// failed. The checkpoint is the batch's design's, in its own tab if another one is shown now.
 pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Value, String>) -> Value {
-    let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before } = tail;
+    let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before, beside, revision, discard } = tail;
     let owns = |session: &solidcraft_engine::Session| session.uid == uid && session.document_id == document_id;
     let shown = owns(&app.session);
     let restore = |app: &mut SolveApp, params: Value| -> Option<Value> {
@@ -777,13 +880,47 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
             let forgotten = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id, "forget": true})));
             let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
             let owner = if shown { Some(&app.session) } else { app.docs.background().find(|session| owns(session)) };
-            match owner {
+            let mut reply = match owner {
                 Some(session) => failing_before.add_to(session, reply),
                 None => reply,
+            };
+            if let Some(beside) = &beside {
+                // Nobody worked on in it while it was being saved.
+                let as_saved =
+                    if shown { !app.session.is_dirty() } else { app.docs.background().any(|session| owns(session) && !session.is_dirty()) };
+                if discard && as_saved {
+                    beside.take_back(app);
+                    reply["discarded"] = json!(true);
+                } else {
+                    beside.stays(app, &document_id, &mut reply);
+                }
             }
+            reply
         }
         Err(e) => {
+            // The person worked on in the tab opened for the batch while it was being saved.
+            let now = if shown {
+                Some(app.session.design_revision())
+            } else {
+                app.docs.background_mut().find(|slot| owns(&slot.session)).map(|slot| slot.session.design_revision())
+            };
+            if let Some(beside) = &beside
+                && now.is_some_and(|now| now != revision)
+            {
+                let failed = json!({"index": index, "command": command, "error": e});
+                let note = "the new design was changed while it was being saved, so it stays open and nothing was taken back";
+                let mut reply = json!({"completed": index, "results": results, "failed": failed, "undone": 0, "rolled_back": false, "note": note});
+                beside.tell(&document_id, &mut reply);
+                if let Some(id) = checkpoint {
+                    let _ = restore(app, json!({"checkpoint": id, "forget": true}));
+                }
+                beside.stays_unfinished(app);
+                return reply;
+            }
             let restored = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id}))).is_some();
+            if restored && let Some(beside) = &beside {
+                beside.take_back(app);
+            }
             let failed = json!({"index": index, "command": command, "error": e});
             json!({"completed": index, "results": results, "failed": failed, "undone": if restored { index } else { 0 }, "rolled_back": restored})
         }
@@ -815,6 +952,11 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
     if let Some(c) = steps.iter().find_map(switches_design) {
         return err(format!("engine.script unavailable: {c} switches to another design (send it on its own)"));
     }
+    // It has no rollback: what its steps did stays, in the tab opened for them.
+    let beside = match starts_beside(app, steps).map(|id| crate::documents::open_beside(app, id)).transpose() {
+        Ok(beside) => beside,
+        Err(e) => return err(e),
+    };
     let panels = steps.iter().any(|step| command(step).is_some_and(solidcraft_engine::panels::commands::is_command));
     let mut results = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
@@ -825,8 +967,15 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
                 err(format!("script step {}: missing `command`", i + 1))
             };
         };
-        match script_step_params(p, step).and_then(|params| execute(app, id, params)) {
+        match script_step_params(p, step).and_then(|params| execute_step(app, id, params)) {
             Ok(result) => results.push(result),
+            // The new design did not start, so its tab holds nothing.
+            Err(error) if i == 0 && beside.is_some() => {
+                if let Some(beside) = &beside {
+                    beside.take_back(app);
+                }
+                return err(format!("step 1 ({id}): {error}"));
+            }
             Err(error) if panels => {
                 let mut reply = json!({"ok": false, "error": error, "step": i + 1});
                 if let Some(reason) = solidcraft_engine::panels::commands::structured_error(&error) {
@@ -836,6 +985,9 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
             }
             Err(error) => return err(format!("step {} ({id}): {error}", i + 1)),
         }
+    }
+    if let (Some(beside), Some(first)) = (&beside, results.first_mut()) {
+        beside.tell(&app.session.document_id, first);
     }
     ok(json!(results))
 }
@@ -854,16 +1006,28 @@ fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) 
 pub(crate) const OUTSIDE_ACTIVE_DESIGN_ERR: &str = "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true";
 
 /// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
-/// `allow_open_design: true`), returning its parsed caller scope for deferred TOCTOU checks
-/// (pending screenshots and queued file-load operations, #26031).
-pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<vfs::PathScope> {
-    if req.chat_turn.is_some()
-        || !req.params.get("allow_paths").is_some_and(Value::is_array)
-        || req.params.get("allow_open_design").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    request_scope_for_control(session, req).ok().flatten()
+/// `allow_open_design: true`), for the checks made again after it was accepted (pending
+/// screenshots and queued file-load operations, #26031).
+pub(crate) fn confined(req: &ControlRequest) -> bool {
+    req.chat_turn.is_none()
+        && req.params.get("allow_paths").is_some_and(Value::is_array)
+        && req.params.get("allow_open_design").and_then(Value::as_bool) != Some(true)
+}
+
+/// The folders a requested picture is held to until it is written: those the active design must
+/// still lie in then, for a [`confined`] caller, and those its file must lie in, when the caller
+/// named one (without a name it goes to the temporary folder, which no caller has to name).
+///
+/// # Errors
+/// The folders can't be told ([`request_scope_for_control`]). That is no "no limit": no picture
+/// is taken (#42449 review).
+pub(crate) fn screenshot_scopes(
+    session: &solidcraft_engine::Session,
+    req: &ControlRequest,
+    named: bool,
+) -> Result<(Option<vfs::PathScope>, Option<vfs::PathScope>), String> {
+    let scope = request_scope_for_control(session, req)?;
+    Ok((scope.clone().filter(|_| confined(req)), scope.filter(|_| named)))
 }
 
 /// Whether a scoped caller whose folders exclude the active design may still send this request:
@@ -926,9 +1090,10 @@ pub(crate) fn request_scope_for_request(
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| "`allow_open_design` must be a boolean".to_string())?,
     };
-    // Plus the app's own recovery folder.
-    let roots = roots.into_iter().chain(solidcraft_engine::recovery::default_dir());
-    let scope = designs.iter().fold(vfs::PathScope::new(roots), |s, d| s.with_design_folder(d));
+    // Plus the app's own recovery folder. The Assistant's working folder is the app's own as well.
+    let (work, named) = solidcraft_engine::recovery::own_and_named(roots);
+    let scope = vfs::PathScope::of_agent(solidcraft_engine::recovery::default_dir().into_iter().chain(work), named);
+    let scope = designs.iter().fold(scope, |s, d| s.with_design_folder(d));
     // The in-app Assistant's user adds folders in Preferences, not with `--allow-path` (#34299).
     let scope = if in_chat_turn { scope.for_assistant() } else { scope };
     // An in-app assistant turn is attached to its tab, and a bridged MCP server without explicit
@@ -1306,6 +1471,9 @@ fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) ->
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
             if req.method == "ui.intent" {
+                if let Some(why) = crate::documents::intent_replaces_unsaved(app, &p) {
+                    return err(why);
+                }
                 // A scoped caller is authorised against the active design only. An intent that
                 // switches or loads a design would let the rest of its batch run on another one.
                 if stored.is_some()
@@ -1392,10 +1560,14 @@ fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &V
     let mut out = if switches_design(p).is_some() {
         switch_checked(app, ctx, method, p, level, in_chat_turn)
     } else {
-        let own = app.session.param_check;
+        let (own, uid) = (app.session.param_check, app.session.uid);
         app.session.param_check = level;
         let out = dispatch(app, ctx, method, p, in_chat_turn);
         app.session.param_check = own;
+        // Left open behind another design ([`crate::documents::Beside`]).
+        if let Some(slot) = app.docs.background_mut().find(|slot| slot.session.uid == uid) {
+            slot.session.param_check = own;
+        }
         out
     };
     if let Outcome::Done(Value::Object(o)) = &mut out {
@@ -1485,7 +1657,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         },
         "engine.execute" | "command" => with(p, |q: params::Execute| {
             let id = q.command.clone();
-            wrap(execute(app, &id, q.params()))
+            let params = q.params();
+            wrap(match crate::documents::replaces_unsaved(app, &id, Some(&params)) {
+                Some(id) => crate::documents::run_beside(app, id, params),
+                None => execute(app, &id, params),
+            })
         }),
         "engine.batch" => with(p, |q| batch(app, q)),
         "ui.agent_cursor" => ui_agent_cursor(app, p),
@@ -1535,6 +1711,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
                 if let Err(e) = crate::documents::check_close_without_prompt(app, p.get("index"), force) {
                     return err(e);
                 }
+            }
+            if let Some(action) = p.get("action").and_then(Value::as_str)
+                && let Err(e) = crate::documents::check_new_or_switch(app, action, p.get("index"))
+            {
+                return err(e);
             }
             ok(crate::documents::control(app, p))
         }
@@ -2574,12 +2755,21 @@ fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Sessio
     session.drawn_copy()
 }
 
+/// The smallest and largest side, in pixels, of a `ui.render` picture; a request outside them is drawn at the nearest.
+const RENDER_MIN_SIDE: f64 = 16.0;
+const RENDER_MAX_SIDE: f64 = 8192.0;
+
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
     use solidcraft_engine::capture;
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let w = q.width.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
+    let h = q.height.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
+    }
+    if let Some(path) = q.path.as_deref().filter(|p| solidcraft_engine::io::holds_solidcraft_file(p)) {
+        return err(format!(
+            "ui.render: `path`: {path} is a SolidCraft design or drawing file, or cannot be read to tell, and the picture would replace it; give a .png name"
+        ));
     }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
@@ -2597,7 +2787,14 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    let mut notes: Vec<String> = capture::warning(png.renderer).map(str::to_owned).into_iter().collect();
+    for (name, asked, drawn) in [("width", q.width, w), ("height", q.height, h)] {
+        if asked != asked.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) {
+            notes.push(format!("`{name}` {asked} is outside {RENDER_MIN_SIDE}..{RENDER_MAX_SIDE}, so the picture is {drawn} pixels {name}"));
+        }
+    }
+    let warning = if notes.is_empty() { Value::Null } else { json!(notes.join("; ")) };
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "width": w, "height": h, "warning": warning});
     if let Some(path) = q.path {
         // Through vfs like a screenshot: the web app stores it or hands it out (#34697).
         if let Err(e) = vfs::write(&path, &png.bytes) {
@@ -2773,6 +2970,17 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
     }
 }
 
+/// [`save_screenshot`] for the request `token`, inside the folders it may use, kept in `scopes` until
+/// its frame came.
+pub(crate) fn save_requested_screenshot(
+    scopes: &std::collections::HashMap<u64, vfs::PathScope>,
+    token: u64,
+    image: &egui::ColorImage,
+    path: Option<&str>,
+) -> Value {
+    vfs::scoped(scopes.get(&token).cloned(), || save_screenshot(image, path))
+}
+
 /// Write `image` to `path` in the format its extension names (a PNG for `.png`), through
 /// [`vfs`] like every other save: the disk natively, a download or browser storage in the web
 /// app (#7192).
@@ -2883,7 +3091,7 @@ pub(crate) fn handle_background_slot(
     // A change or a save takes the design with the part where a release still computing puts it;
     // one its scope refuses leaves the release computing.
     if !crate::control_job::is_read_only_request(req)
-        && request_scope_for_control(&slot.session, req).is_ok()
+        && request_scope_for_control(&slot.session, req).is_ok_and(|scope| !crate::control_job::is_refused_export(req, scope.as_ref()))
         && let Err(e) = crate::joint_drag::land_behind(slot)
     {
         log::warn!("a dragged part went back: {e}");
@@ -3050,7 +3258,7 @@ fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg
 
 /// Commands that require the design tab to be active (window chrome, tab switches, file loaders,
 /// viewport picking, live playback, or foreground GPU render workspace preparation).
-fn background_only_refusal(id: &str) -> Option<String> {
+pub(crate) fn background_only_refusal(id: &str) -> Option<String> {
     let foreground_only = solidcraft_engine::panels::commands::is_command(id)
         || LOADS_A_FILE.contains(&id)
         || SWITCHES_DESIGN.contains(&id)
@@ -3258,6 +3466,7 @@ fn execute_background(
                 to.up = cam.up;
                 *cam = to;
             }
+            session.plugin_state.view_camera = Some(*cam);
         }
         Err(e) => {
             session.echo(crate::friendly_error(id, e));
@@ -3331,37 +3540,113 @@ pub(crate) fn batch_on(
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
-    for run_of in batch_params::plan(steps, coalesce) {
+    let coalesce_edits = q.coalesce_edits;
+    let plan = batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = coalesce_edits;
+    let mut after_deferred = false;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run_of) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run_of {
-            batch_params::BatchRun::Step(i) => vec![i],
+            batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
+                session.set_defer_edit_refreshes(deferring);
+                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(changes)));
+                session.set_defer_edit_refreshes(false);
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
-                        results.extend(batch_params::step_results(steps, &indices, &v));
+                        results.extend(batch_params::step_results(steps, indices, &v));
+                        if in_run
+                            && !deferring
+                            && let Some(ar) = active_run.take()
+                        {
+                            let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                        }
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => {
+                        if in_run
+                            && let Some(ar) = active_run.take()
+                            && session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint})).is_ok()
+                        {
+                            results.truncate(ar.results_len);
+                            rows.truncate(ar.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = ar.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
+            let mut deferring = defer_edits && coalesce_edits && defers_to_next_edit(steps, i, true);
+            if !after_deferred && deferring {
+                if let Some(rc) = session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
+            session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
                 Some(id) => step_params(step).and_then(|p| run(session, id, p)),
                 None => Err("missing `command`".to_string()),
             });
+            session.set_defer_edit_refreshes(false);
             let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
             ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
                 rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
-                Ok(v) => results.push(v),
+                Ok(v) => {
+                    results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(ar) = active_run.take()
+                    {
+                        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
+                }
                 Err(e) => {
+                    if in_run
+                        && let Some(ar) = active_run.take()
+                        && session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint})).is_ok()
+                    {
+                        results.truncate(ar.results_len);
+                        rows.truncate(ar.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = ar.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(ar) = active_run.take() {
+                        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
@@ -3369,6 +3654,12 @@ pub(crate) fn batch_on(
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(ar) = active_run.take() {
+        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": ar.checkpoint, "forget": true}));
     }
     let forgotten = checkpoint.and_then(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).ok());
     let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
@@ -3460,6 +3751,24 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    #[test]
+    fn background_camera_query_follows_camera_commands() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let background = solidcraft_engine_app::session();
+        let document = background.document_id.clone();
+        crate::documents::open_tab_behind(&mut h.app, background).unwrap();
+        h.frames(2);
+        let shown_camera = h.app.cam;
+        let (front, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.front","params":{}}));
+        assert_eq!(front["ok"], true, "{front}");
+        let (query, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.camera","params":{}}));
+        assert_eq!(query["ok"], true, "{query}");
+        assert_eq!(query["result"]["camera"], front["result"]["camera"]);
+        assert_eq!(h.app.cam, shown_camera);
+        assert_eq!(h.app.docs.active, 0);
     }
 
     fn units_intent() -> Value {
@@ -4008,6 +4317,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// A `new` or `switch` that cannot be done is refused, not answered like one that was.
+    #[test]
+    fn document_new_and_switch_refuse_what_they_cannot_do() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        let original = h.app.session.document_id.clone();
+        for params in [json!({"action": "switch"}), json!({"action": "switch", "index": 1}), json!({"action": "switch", "index": -1})] {
+            let refused = h.call("ui.documents", params.clone());
+            assert_eq!(refused["ok"], false, "{params}: {refused}");
+            assert_eq!(h.app.session.document_id, original);
+        }
+        while h.app.docs.count() < crate::documents::MAX_OPEN {
+            assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+            h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        }
+        let shown = h.app.session.document_id.clone();
+        let refused = h.call("ui.documents", json!({"action": "new"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(h.app.docs.count(), crate::documents::MAX_OPEN);
+        assert_eq!(h.app.session.document_id, shown);
+        assert_eq!(h.call("ui.documents", json!({"action": "switch", "index": 0}))["ok"], true);
+        assert_eq!(h.app.session.document_id, original);
+    }
+
     /// A refused cursor update must leave every setting unchanged.
     #[test]
     fn agent_cursor_rejects_invalid_speed_without_partial_changes() {
@@ -4060,17 +4393,9 @@ pub(crate) mod tests {
     #[test]
     fn unsaved_work_in_front_is_dropped_only_by_a_request_that_names_it() {
         let dir = std::env::temp_dir().join(format!("solidcraft-unnamed-loss-{}", std::process::id()));
-        let recovery = dir.join("recovery");
-        let mut lost = solidcraft_engine_app::session();
-        lost.execute("solid.box", &json!({"length": 3, "width": 3, "height": 3})).unwrap();
-        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
-        assert!(saver.save(&lost).unwrap());
-        drop(saver);
-        let entry = lost.execute("doc.recovery_list", &json!({"dir": recovery})).unwrap()["designs"][0]["id"].clone();
-        assert!(entry.is_string(), "a design to recover");
+        std::fs::create_dir_all(&dir).unwrap();
 
         let step = |command: &str, params: Value| json!({"command": command, "params": params});
-        let text = solidcraft_engine_app::session().doc.to_json();
         let instance = json!({"module": "search", "instance": 0});
         // A result of the command search is clicked once its query is there.
         let search = |query: &str, result: &str| {
@@ -4078,27 +4403,19 @@ pub(crate) mod tests {
             let query = json!({"node": "search/query", "act": {"set": {"search": query}}, "phase": "commit", "instance": instance});
             json!({"intents": [query, {"node": node, "act": "activate", "phase": "commit", "instance": instance}]})
         };
-        let typed = |line: &str| search(line, &crate::modules::command_search::typed_key(line, "file.new"));
         let requests = [
             ("engine.execute", step("file.revert_saved", json!({}))),
-            ("engine.execute", step("doc.recover", json!({"dir": recovery, "id": entry}))),
-            ("engine.execute", step("file.new", json!({}))),
-            ("command", step("file.new", json!({"new_tab": false}))),
             ("engine.execute", step("document.close", json!({"discard": true}))),
-            ("engine.batch", json!({"commands": [step("file.new", json!({}))]})),
             ("engine.script", json!({"commands": [step("file.revert_saved", json!({}))]})),
             ("ui.documents", json!({"action": "close", "ask": false, "force": true})),
             // An `index` that is no tab's is read as the tab in front.
             ("ui.documents", json!({"action": "close", "force": true, "index": "0"})),
             ("ui.documents", json!({"action": "close", "force": true, "index": -1})),
             // A script has no dry run, and a batch with such a step runs on the design itself.
-            ("engine.script", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
-            ("engine.batch", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
-            ("document.import", json!({"text": text})),
-            // New Design started this way opens a tab of its own; Revert to Saved runs.
+            ("engine.script", json!({"discard": true, "commands": [step("file.revert_saved", json!({}))]})),
+            ("engine.batch", json!({"discard": true, "commands": [step("file.revert_saved", json!({}))]})),
             ("ui.start", json!({"command": "file.revert_saved"})),
             ("ui.intent", search("file.revert_saved", "file.revert_saved")),
-            ("ui.intent", typed("file.new {}")),
         ];
         for (method, params) in requests {
             let mut h = crate::scenario::Harness::new();
@@ -4131,7 +4448,6 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(why.contains("`document`"), "it says what to do: {why}");
-            assert_eq!(why.contains("new_tab: true"), params.to_string().contains("file.new") && !method.starts_with("ui."), "{why}");
 
             // One design named that is not in front: nothing replaces the one that is.
             let mut named = params.clone();
@@ -4160,16 +4476,337 @@ pub(crate) mod tests {
             assert_eq!(done["result"]["document_id"], json!(h.app.session.document_id), "{method} {params}: {done}");
         }
 
-        // Nothing unsaved in front, or no other design open: nobody's work can be hit by mistake.
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A new design, a recovered or an imported one never takes the place of unsaved work: that stays
+    /// open, whatever the request says, and the reply names both (#42238). A saved or an empty
+    /// design is replaced, so a client can start over without naming it.
+    #[test]
+    fn a_design_started_over_unsaved_work_opens_beside_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-beside-{}", std::process::id()));
+        let recovery = dir.join("recovery");
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &boxed).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let new = step("file.new", json!({}));
+        let text = lost.doc.to_json();
+        let requests = [
+            ("engine.execute", new.clone(), 0),
+            ("command", step("file.new", json!({"new_tab": false, "name": "Next"})), 0),
+            ("engine.execute", json!({"command": "file.new", "params": {}, "param_check": "strict"}), 0),
+            ("engine.execute", step("doc.recover", json!({"dir": recovery, "id": entry})), 1),
+            ("document.import", json!({"text": text}), 1),
+            ("engine.batch", json!({"commands": [new, step("solid.box", boxed.clone())]}), 1),
+            ("engine.batch", json!({"commands": [new, step("solid.box", boxed.clone())], "param_check": "strict"}), 1),
+            ("engine.script", json!({"commands": [new, step("solid.box", boxed.clone())]}), 1),
+        ];
+        for (method, params, features) in requests {
+            for (saved, named) in [(false, false), (false, true), (true, true)] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                h.app.run("solid.box", boxed.clone()).unwrap();
+                if saved {
+                    h.app.run("file.save_as", json!({"path": dir.join("kept.sc")})).unwrap();
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                }
+                let kept = h.app.session.document_id.clone();
+                let (made, level) = (h.app.session.doc.features.len(), h.app.session.param_check);
+                let mut params = params.clone();
+                if named {
+                    params["document"] = json!(kept);
+                }
+                let mut ids = vec![kept.clone()];
+                // The second one opens beside the first new design once that has work of its own.
+                for turn in 1..=2 {
+                    let reply = h.call_queued(method, params.clone()).0;
+                    assert_eq!(reply["ok"], true, "{method} {params}: {reply}");
+                    assert_eq!(h.app.docs.count(), turn + 1, "{method} {params}: {reply}");
+                    let result = if method == "engine.script" { &reply["result"][0] } else { &reply["result"] };
+                    assert_eq!(result["document_id"], json!(h.app.session.document_id), "{method} {params}: {reply}");
+                    assert_eq!(result["kept_open"]["document_id"], json!(ids.last()), "{method} {params}: {reply}");
+                    assert_eq!(h.app.session.doc.features.len(), features, "{method} {params}: {reply}");
+                    assert!(!ids.contains(&h.app.session.document_id));
+                    ids.push(h.app.session.document_id.clone());
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    if named {
+                        params["document"] = json!(h.app.session.document_id);
+                    }
+                }
+                let left = h.app.docs.background().find(|s| s.document_id == kept).unwrap();
+                assert!(left.is_dirty() && left.doc.features.len() == made, "{method} {params}: as it was");
+                assert_eq!(left.param_check, level, "{method} {params}: a request's own checking ends with it");
+                assert_eq!(h.app.session.param_check, level, "{method} {params}");
+            }
+        }
+
+        // Nothing to keep: an empty design, and a saved one, are replaced.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
-        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({}))).0["ok"], true);
-        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
-        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({"new_tab": true}))).0["ok"], true);
-        assert_eq!(h.app.docs.count(), 2);
-        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({}))).0["ok"], true, "the design in front is unchanged");
+        for _ in 0..2 {
+            let reply = h.call_queued("engine.execute", new.clone()).0;
+            assert_eq!((&reply["ok"], h.app.docs.count()), (&json!(true), 1), "{reply}");
+            assert!(reply["result"]["kept_open"].is_null() && reply["result"]["warning"].is_null(), "{reply}");
+        }
+        h.app.run("solid.box", boxed.clone()).unwrap();
+        h.app.run("file.save_as", json!({"path": dir.join("saved.sc")})).unwrap();
+        assert_eq!(h.call_queued("engine.execute", new).0["ok"], true);
+        assert_eq!((h.app.docs.count(), h.app.session.doc.features.len()), (1, 0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Undo list of `s`: each step's id, its label and the design it goes back to.
+    pub(crate) fn undo_list(s: &Session) -> Vec<(String, String, String)> {
+        s.undo.iter().map(|step| (format!("{:?}", step.id), step.label.clone(), step.doc.to_json())).collect()
+    }
+
+    /// `doc.recover` with `discard: true` as a batch's first step over unsaved work: the recovery entry
+    /// goes when the batch stands. Taken back, the recovered work is in no tab, so the entry stays.
+    #[test]
+    fn a_batch_taken_back_keeps_the_recovery_entry_it_opened() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-beside-recover-{}", std::process::id()));
+        let recovery = dir.join("recovery");
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &boxed).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entries = || solidcraft_engine::recovery::orphans(&recovery);
+        let entry = entries().pop().unwrap().id;
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let recover = step("doc.recover", json!({"dir": recovery, "id": entry, "discard": true}));
+        let bad = step("solid.extrude", json!({"sketch": "none", "distance": 1}));
+        let unsavable = step("file.save_as", json!({"path": dir.join("no-such-folder").join("a.sc")}));
+        for (params, stands) in [
+            (json!({"commands": [recover, bad]}), false),
+            (json!({"commands": [recover], "discard": true}), false),
+            (json!({"commands": [recover], "discard": true, "rollback": false}), false),
+            (json!({"commands": [recover, unsavable]}), false),
+            // Last: the entry is gone after it.
+            (json!({"commands": [recover, step("solid.box", boxed.clone())]}), true),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let kept = h.app.session.document_id.clone();
+            let reply = h.call_queued("engine.batch", params.clone()).0;
+            assert_eq!(h.app.docs.count(), if stands { 2 } else { 1 }, "{params}: {reply}");
+            assert_eq!(h.app.session.document_id == kept, !stands, "{params}: {reply}");
+            assert_eq!(entries().len(), if stands { 0 } else { 1 }, "{params}: {reply}");
+            assert_eq!(h.app.session.doc.features.len(), if stands { 2 } else { 1 }, "{params}: {reply}");
+            assert!(reply["result"]["note"].is_null() && reply["result"]["recovery_kept"].is_null(), "{params}: {reply}");
+            assert_eq!(h.app.session.checkpoints().count(), 0, "{params}: nothing is held on");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While "save changes?" waits for one tab, a client's new design goes in before it, and out again
+    /// after a dry run: the question stays about the design it was asked for, and its answer closes
+    /// that one alone.
+    #[test]
+    fn a_close_question_stays_with_its_design_when_a_client_starts_one() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-close-question-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let new = json!({"command": "file.new", "params": {}});
+        let own_tab = json!({"command": "file.new", "params": {"new_tab": true}});
+        let steps = json!([new, {"command": "solid.box", "params": boxed}]);
+        let bad = json!([new, {"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}}]);
+        for (method, params, stays) in [
+            ("engine.execute", new.clone(), true),
+            ("engine.execute", own_tab, true),
+            ("engine.batch", json!({"commands": steps}), true),
+            ("engine.batch", json!({"commands": steps, "discard": true}), false),
+            ("engine.batch", json!({"commands": bad}), false),
+            ("engine.execute", json!({"command": "doc.recover", "params": {"dir": dir, "id": "none"}}), false),
+        ] {
+            for answer in ["dont_save", "save", "cancel"] {
+                let case = format!("{method} {params} {answer}");
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                let mut ids = Vec::new();
+                for n in 0..3 {
+                    if n > 0 {
+                        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+                    }
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    h.app.run("file.save_as", json!({"path": dir.join(format!("{n}.sc"))})).unwrap();
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    ids.push(h.app.session.document_id.clone());
+                }
+                crate::documents::switch(&mut h.app, 0);
+                crate::documents::close(&mut h.app, 2, false);
+                h.frames(2);
+                assert_eq!(h.app.docs.closing, Some(2), "{case}");
+                let reply = h.call_queued(method, params.clone()).0;
+                assert_eq!((h.app.docs.count(), h.app.docs.closing), if stays { (4, Some(3)) } else { (3, Some(2)) }, "{case}: {reply}");
+                crate::documents::control(&mut h.app, &json!({"answer": answer}));
+                for _ in 0..200 {
+                    if h.app.docs.closing.is_none() {
+                        break;
+                    }
+                    h.frames(1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(h.app.docs.closing, None, "{case}: answered");
+                let open: Vec<_> = h.app.docs.background().chain([&h.app.session]).map(|s| s.document_id.clone()).collect();
+                assert_eq!(open.contains(&ids[2]), answer == "cancel", "{case}: the one asked about");
+                assert!(open.contains(&ids[0]) && open.contains(&ids[1]), "{case}: the others stay");
+                assert_eq!(open.len(), if stays { 4 } else { 3 } - usize::from(answer != "cancel"), "{case}");
+                for left in h.app.docs.background().chain([&h.app.session]).filter(|s| ids[..2].contains(&s.document_id)) {
+                    assert!(left.is_dirty() && left.doc.features.len() == 2, "{case}: as it was");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With as many designs open as fit, a new one over unsaved work is not run, and the error says how
+    /// to make room.
+    #[test]
+    fn with_no_room_for_a_tab_unsaved_work_stays_and_the_error_says_what_to_do() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        while h.app.docs.count() < crate::documents::MAX_OPEN {
+            crate::documents::new_tab(&mut h.app);
+        }
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+        let (kept, undo) = (h.app.session.document_id.clone(), undo_list(&h.app.session));
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let new = step("file.new", json!({}));
+        let text = solidcraft_engine_app::session().doc.to_json();
+        for (method, params) in [
+            ("engine.execute", new.clone()),
+            ("engine.execute", step("doc.recover", json!({"id": "none"}))),
+            ("document.import", json!({"text": text})),
+            ("engine.batch", json!({"commands": [new]})),
+            ("engine.script", json!({"commands": [new]})),
+        ] {
+            let reply = h.call_queued(method, params.clone()).0;
+            let why = reply["error"].as_str().unwrap_or_default();
+            assert!(why.starts_with(solidcraft_control::NOT_RUN) && why.contains("save it") && why.contains("`discard: true`"), "{method}: {reply}");
+            assert_eq!((h.app.docs.count(), &h.app.session.document_id), (crate::documents::MAX_OPEN, &kept), "{method}: {reply}");
+            assert!(h.app.session.is_dirty() && undo_list(&h.app.session) == undo, "{method}: {reply}");
+        }
+        // Saved, it is replaced as ever: no tab is needed.
+        h.app.session.mark_saved();
+        assert_eq!(h.call_queued("engine.execute", new).0["ok"], true);
+        assert_eq!(h.app.docs.count(), crate::documents::MAX_OPEN);
+    }
+
+    /// A caller limited to its folders: its new design over unsaved work opens a tab too, and that opens
+    /// no way to a design left open outside its folders.
+    #[test]
+    fn a_folder_limited_callers_new_design_opens_beside_and_reaches_no_other() {
+        let base = vfs::temp_dir().join(format!("solidcraft-beside-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (own, other) = (base.join("own"), base.join("other"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let step = |command: &str, params: Value| json!({"command": command, "params": params, "allow_paths": [own.to_string_lossy()]});
+        for (folder, inside) in [(&own, true), (&other, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            h.app.run("file.save_as", json!({"path": folder.join("a.sc")})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let kept = h.app.session.document_id.clone();
+            let plain = h.call_queued("engine.execute", step("file.new", json!({}))).0;
+            assert_eq!(plain["ok"], json!(inside), "{plain}");
+            if !inside {
+                assert_eq!(h.app.docs.count(), 1, "{plain}");
+                assert_eq!(h.call_queued("engine.execute", step("file.new", json!({"new_tab": true}))).0["ok"], true);
+            }
+            assert_eq!(h.app.docs.count(), 2);
+            for (method, mut params) in
+                [("engine.execute", step("parameters.list", json!({}))), ("document.inspect", json!({"allow_paths": [own.to_string_lossy()]}))]
+            {
+                params["document"] = json!(kept);
+                let reply = h.call_queued(method, params).0;
+                assert_eq!(reply["ok"], json!(inside), "{method}: {reply}");
+            }
+            let shown = h.call_queued("engine.execute", step("document.activate", json!({"document_id": kept}))).0;
+            assert_eq!(shown["ok"], json!(inside), "{shown}");
+            let left = h.app.docs.background().chain([&h.app.session]).find(|s| s.document_id == kept).unwrap();
+            assert!(left.is_dirty() && left.doc.features.len() == 2);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A batch over unsaved work that starts with a new design leaves no tab when nothing of it is to
+    /// stay. A new design later in a batch, a script or the command search can't change tabs, so it
+    /// is not run over unsaved work, the batch's own included (#42238).
+    #[test]
+    fn a_batch_over_unsaved_work_is_taken_back_whole() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-beside-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let new = step("file.new", json!({}));
+        let boxed = step("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"}));
+        let bad = step("solid.extrude", json!({"sketch": "none", "distance": 1}));
+        let unsavable = step("file.save_as", json!({"path": dir.join("no-such-folder").join("a.sc")}));
+        let instance = json!({"module": "search", "instance": 0});
+        let line = "file.new {}";
+        let node = format!("search/results/{}/run", crate::modules::command_search::typed_key(line, "file.new"));
+        let typed = json!({"intents": [
+            {"node": "search/query", "act": {"set": {"search": line}}, "phase": "commit", "instance": instance},
+            {"node": node, "act": "activate", "phase": "commit", "instance": instance},
+        ]});
+        for (method, params, refused) in [
+            ("engine.batch", json!({"commands": [new, boxed, bad]}), false),
+            ("engine.batch", json!({"commands": [new, boxed, step("no.such.command", json!({}))]}), false),
+            ("engine.batch", json!({"commands": [new, boxed], "discard": true}), false),
+            ("engine.batch", json!({"commands": [new, boxed, unsavable]}), false),
+            // The design to recover is not there.
+            ("engine.batch", json!({"commands": [step("doc.recover", json!({"id": "none"})), boxed]}), false),
+            ("engine.script", json!({"commands": [step("doc.recover", json!({"id": "none"})), boxed]}), false),
+            ("engine.execute", step("doc.recover", json!({"id": "none"})), false),
+            ("engine.batch", json!({"commands": [boxed, new]}), true),
+            ("engine.batch", json!({"commands": [new, boxed, new]}), true),
+            ("ui.intent", typed, true),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", boxed["params"].clone()).unwrap();
+            let kept = h.app.session.document_id.clone();
+            let undo = undo_list(&h.app.session);
+            let reply = h.call_queued(method, params.clone()).0;
+            h.frames(2);
+            assert_eq!(reply.to_string().contains("not run: `file.new`"), refused, "{method} {params}: {reply}");
+            assert_eq!((h.app.docs.count(), &h.app.session.document_id), (1, &kept), "{method} {params}: {reply}");
+            assert!(h.app.session.is_dirty() && h.app.session.doc.features.len() == 1, "{method} {params}: {reply}");
+            assert_eq!(undo_list(&h.app.session), undo, "{method} {params}: {reply}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A page that embeds the app shows no tabs, so a design left open there would be out of sight: a
+    /// new design is not run over unsaved work. The page keeps the designs, so its import replaces
+    /// the open one as before.
+    #[test]
+    fn without_tabs_a_new_design_is_not_run_over_unsaved_work() {
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let text = solidcraft_engine_app::session().doc.to_json();
+        let new = json!({"command": "file.new", "params": {}});
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.embed_editor = true;
+        h.app.run("solid.box", boxed).unwrap();
+        for (method, params) in [("engine.execute", new.clone()), ("engine.batch", json!({"commands": [new]}))] {
+            let reply = h.call_queued(method, params).0;
+            let why = reply["error"].as_str().unwrap_or_default();
+            assert!(why.starts_with(solidcraft_control::NOT_RUN) && why.contains("save it first"), "{method}: {reply}");
+            assert_eq!((h.app.docs.count(), h.app.session.doc.features.len()), (1, 1), "{method}: {reply}");
+        }
+        let reply = h.call_queued("document.import", json!({"text": text})).0;
+        assert_eq!((&reply["ok"], h.app.docs.count(), h.app.session.doc.features.len()), (&json!(true), 1, 0), "{reply}");
     }
 
     /// A batch that puts another design in the tab and then fails leaves the design as it was, with
@@ -6531,7 +7168,7 @@ pub(crate) mod tests {
         app.session.colored_components = Some(());
         assert!(same(&mut app, "the components' colours") != plain);
         app.session.colored_components = None;
-        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Zebra { stripes: 12.0 });
+        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Zebra { stripes: 12.0, light: None });
         app.session.isocurves = vec![solidcraft_engine::IsoPick { body: "Body1".into(), at: cad_values::Vec3::new(20.0, 15.0, 20.0), count: 3 }];
         assert!(same(&mut app, "a surface analysis and its curves") != plain);
         app.session.analysis = None;
@@ -6601,6 +7238,14 @@ pub(crate) mod tests {
             serde_json::Value::Array(a) => a.iter().map(without_timings).collect(),
             v => v.clone(),
         }
+    }
+
+    /// What `command` answers without parameters: `revisions`, beside it in the reply, counts for
+    /// each session on its own, so two sessions' replies differ there.
+    fn answer(h: &mut crate::scenario::Harness, command: &str) -> serde_json::Value {
+        let reply = h.call("engine.execute", json!({"command": command, "params": {}}));
+        assert_eq!(reply["ok"], true, "{command}: {reply}");
+        reply["result"].clone()
     }
 
     /// A step of a long design leaves its components unplaced: the first-body fit's check
@@ -6718,6 +7363,64 @@ pub(crate) mod tests {
         assert_eq!(v["result"]["failed"]["index"], 1, "{v}");
         assert_eq!(v["result"]["rolled_back"], true, "{v}");
         assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
+        assert!(!h.app.session.defers_edit_refresh());
+    }
+
+    /// #39688: a batch's run of `sketch.move_points` steps that name their sketch evaluates the
+    /// design once and answers as the same steps run one by one; a run with a step that is refused
+    /// names that step and puts the design back whole.
+    #[test]
+    fn a_batch_run_of_sketch_moves_evaluates_the_design_once() {
+        let plates = || {
+            let mut h = crate::scenario::Harness::new();
+            let steps: Vec<_> = [("First", 0), ("Second", 100)]
+                .into_iter()
+                .flat_map(|(name, x)| {
+                    [
+                        json!({"command": "sketch.create", "params": {"plane": "XY", "name": name}}),
+                        json!({"command": "sketch.line", "params": {"points": [[x, 0], [x + 40, 0], [x + 40, 30], [x, 30]], "closed": true}}),
+                        json!({"command": "sketch.finish", "params": {}}),
+                        json!({"command": "solid.extrude", "params": {"sketch": name, "distance": 10, "operation": "new"}}),
+                    ]
+                })
+                .collect();
+            let v = batch(&mut h, json!({"commands": steps}));
+            assert!(v["result"].get("failed").is_none(), "{v}");
+            h
+        };
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+        let step = |sketch: &str, near: [i32; 2], to: [i32; 2]| json!({"command": "sketch.move_points", "params": {"sketch": sketch, "moves": [{"near": near, "to": to}]}});
+        let moves = json!({"commands": [
+            step("First", [40, 30], [50, 30]),
+            step("First", [50, 30], [60, 30]),
+            step("Second", [140, 30], [140, 40]),
+        ]});
+
+        let mut h = plates();
+        let (evaluations, undo) = (h.app.session.evaluation_count(), h.app.session.undo.len());
+        let v = batch(&mut h, moves.clone());
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        assert_eq!(h.app.session.evaluation_count() - evaluations, 1, "one evaluation for the run: {v}");
+        assert_eq!(h.app.session.undo.len(), undo + 3, "an undo step for each move");
+        // 24000 mm³, and triangles of 20 × 30 / 2 and 10 × 40 / 2 mm², 10 high.
+        assert!(volume(&mut h).is_some_and(|v| (v - 29000.0).abs() < 1e-6), "{:?}", volume(&mut h));
+        let mut single = plates();
+        let q = super::params::parse(&moves).expect("batch params");
+        let Outcome::Done(one_by_one) = super::batch_steps(&mut single.app, &q, false) else { panic!("answered at once") };
+        assert_eq!(v["result"]["results"], one_by_one["result"]["results"]);
+
+        // The last step finds no point: it is named, and no move of the run stays.
+        let before = h.app.session.doc.clone();
+        let refused =
+            json!({"commands": [step("First", [60, 30], [70, 30]), step("Second", [140, 40], [140, 50]), step("Second", [0, 500], [1, 1])]});
+        let v = batch(&mut h, refused);
+        assert_eq!(v["result"]["failed"]["index"], 2, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(*before == *h.app.session.doc, "the design is as it was before the batch");
+        assert_eq!(h.app.session.undo.len(), undo + 3);
+        assert!(volume(&mut h).is_some_and(|v| (v - 29000.0).abs() < 1e-6), "{:?}", volume(&mut h));
         assert!(!h.app.session.defers_edit_refresh());
     }
 
@@ -6898,6 +7601,44 @@ pub(crate) mod tests {
         assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
     }
 
+    /// #39688: the checkpoint a grouped run replays from takes no slot of the last 16 that are kept:
+    /// a milestone taken before the batch is still there after it, and a batch that took 15 of its
+    /// own before a refused run still goes back to its start.
+    #[test]
+    fn a_grouped_run_pushes_out_no_other_checkpoint() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "First"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}},
+                {"command": "sketch.finish", "params": {}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let step = |near: [i32; 2], to: [i32; 2]| json!({"command": "sketch.move_points", "params": {"sketch": "First", "moves": [{"near": near, "to": to}]}});
+        let before = h.app.session.doc.clone();
+        let mut milestone = || h.app.run("edit.checkpoint", json!({})).expect("a milestone")["checkpoint"].as_u64().unwrap();
+        // The batch's own checkpoint takes the last slot.
+        let first = milestone();
+        for _ in 1..15 {
+            milestone();
+        }
+        let v = batch(&mut h, json!({"commands": [step([40, 30], [50, 30]), step([50, 30], [60, 30])]}));
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": first}));
+        assert!(restored.is_ok(), "the oldest milestone is still there: {restored:?}");
+        assert!(*before == *h.app.session.doc);
+
+        let mut commands = vec![step([40, 30], [50, 30])];
+        commands.extend((0..15).map(|_| json!({"command": "edit.checkpoint", "params": {}})));
+        commands.extend([step([50, 30], [60, 30]), step([0, 500], [1, 1])]);
+        let v = batch(&mut h, json!({"commands": commands}));
+        assert_eq!(v["result"]["failed"]["index"], 17, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(*before == *h.app.session.doc, "the design is as it was before the batch");
+    }
+
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
     #[test]
     fn agent_background_checks_are_opt_in() {
@@ -7031,6 +7772,352 @@ pub(crate) mod tests {
         // Unasked: one result per edit, none coalesced.
         let v = batch(&mut h, json!({"commands": edits}));
         assert!(v["result"]["results"].as_array().unwrap().iter().all(|r| r.get("coalesced").is_none()), "{v}");
+    }
+
+    /// #33320: `engine.batch {coalesce_edits: true}` coalesces a mixed run of 12
+    /// `parameters.change`, `timeline.edit`, and `timeline.delete` steps into 4 evaluations (flushing
+    /// at the 3 mid-run deletes plus the end), produces a result identical bit-for-bit (bodies,
+    /// volumes, names, params, timeline, undo) to running without `coalesce_edits`, rebuilds
+    /// immediately before a reading (`inspect.measure`), and stays off by default (`Changes a default: no`).
+    #[test]
+    fn engine_batch_coalesce_edits_12_mixed_changes_evaluates_once_and_matches_uncoalesced() {
+        let setup = |h: &mut crate::scenario::Harness| {
+            let build = json!([
+                {"command": "parameters.add", "params": {"name": "p1", "expression": "10 mm"}},
+                {"command": "parameters.add", "params": {"name": "p2", "expression": "12 mm"}},
+                {"command": "parameters.add", "params": {"name": "p3", "expression": "14 mm"}},
+                {"command": "parameters.add", "params": {"name": "p4", "expression": "16 mm"}},
+                {"command": "solid.box", "params": {"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}},
+                {"command": "solid.box", "params": {"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}},
+                {"command": "solid.box", "params": {"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "B3"}},
+                {"command": "solid.box", "params": {"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "B4"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "D1"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "D2"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "D3"}},
+            ]);
+            let r = batch(h, json!({"commands": build}));
+            assert_eq!(r["ok"], true, "{r}");
+            let res = r["result"]["results"].as_array().unwrap();
+            let fid = |idx: usize| res[idx]["feature"].as_u64().unwrap();
+            (fid(6), fid(7), fid(8), fid(9), fid(10))
+        };
+        let mut h_coalesced = crate::scenario::Harness::new();
+        let (b3, b4, d1, d2, d3) = setup(&mut h_coalesced);
+        let mut h_plain = crate::scenario::Harness::new();
+        assert_eq!(setup(&mut h_plain), (b3, b4, d1, d2, d3));
+
+        let mixed = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "15 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "11"}}},
+            {"command": "timeline.delete", "params": {"feature": d1}},
+            {"command": "parameters.change", "params": {"name": "p2", "expression": "18 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"length": "9"}}},
+            {"command": "parameters.change", "params": {"name": "p3", "expression": "20 mm"}},
+            {"command": "timeline.delete", "params": {"feature": d2}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"width": "13"}}},
+            {"command": "parameters.change", "params": {"name": "p4", "expression": "22 mm"}},
+            {"command": "timeline.delete", "params": {"feature": d3}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "12"}}},
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "25 mm"}},
+        ]);
+
+        let evals_before = h_coalesced.app.session.evaluation_count();
+        let vc = batch(&mut h_coalesced, json!({"commands": mixed, "coalesce_edits": true}));
+        let coalesced_evals = h_coalesced.app.session.evaluation_count() - evals_before;
+        assert_eq!(vc["ok"], true, "{vc}");
+        assert_eq!(vc["result"]["completed"], 12, "{vc}");
+        assert_eq!(coalesced_evals, 4, "12 mixed edits with 3 mid-run deletes must run 4 evaluations, got {coalesced_evals}");
+
+        // Default (`coalesce_edits` omitted) stays off: 12 separate evaluations.
+        let plain_before = h_plain.app.session.evaluation_count();
+        let vp = batch(&mut h_plain, json!({"commands": mixed}));
+        let plain_evals = h_plain.app.session.evaluation_count() - plain_before;
+        assert_eq!(vp["ok"], true, "{vp}");
+        assert_eq!(plain_evals, 12, "default without coalesce_edits must still evaluate 12 times");
+
+        // Bit-for-bit equivalence: doc, undo history, measure, params, timeline.
+        assert_eq!(*h_coalesced.app.session.doc, *h_plain.app.session.doc, "final documents must match");
+        assert_eq!(h_coalesced.app.session.undo.len(), h_plain.app.session.undo.len(), "undo history must match");
+        assert_eq!(answer(&mut h_coalesced, "inspect.measure"), answer(&mut h_plain, "inspect.measure"), "measured bodies and volumes must match");
+        assert_eq!(answer(&mut h_coalesced, "parameters.list"), answer(&mut h_plain, "parameters.list"), "parameters must match");
+        assert_eq!(without_timings(&inspect(&mut h_coalesced)["timeline"]), without_timings(&inspect(&mut h_plain)["timeline"]));
+
+        // A reading (`inspect.measure`) in the middle forces a rebuild right before it so it never
+        // returns stale volume, then remaining edits coalesce into 1 more evaluation (2 total).
+        let with_read = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "30 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "14"}}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "parameters.change", "params": {"name": "p2", "expression": "24 mm"}},
+            {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "15"}}},
+        ]);
+        let eb = h_coalesced.app.session.evaluation_count();
+        let rc = batch(&mut h_coalesced, json!({"commands": with_read, "coalesce_edits": true}));
+        assert_eq!(h_coalesced.app.session.evaluation_count() - eb, 2, "must flush before measure and once at end");
+        let rp = batch(&mut h_plain, json!({"commands": with_read}));
+        assert_eq!(rc["result"]["results"][2], rp["result"]["results"][2], "mid-batch measure must not be stale");
+        assert_eq!(*h_coalesced.app.session.doc, *h_plain.app.session.doc);
+    }
+
+    /// #33320: a failing step in the middle of a coalesced run replays step by step so the reply
+    /// names the exact failing step, same error, and leaves the exact same document state as
+    /// without `coalesce_edits` — tested with both `rollback: true` and `rollback: false`.
+    #[test]
+    fn engine_batch_coalesce_edits_mid_failure_matches_with_and_without_rollback() {
+        for rollback in [true, false] {
+            let setup = |h: &mut crate::scenario::Harness| {
+                let r = batch(
+                    h,
+                    json!({"commands": [
+                        {"command": "parameters.add", "params": {"name": "w", "expression": "20 mm"}},
+                        {"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10, "body_name": "A"}},
+                        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+                        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "C"}},
+                    ]}),
+                );
+                let res = r["result"]["results"].as_array().unwrap();
+                (res[1]["feature"].as_u64().unwrap(), res[2]["feature"].as_u64().unwrap(), res[3]["feature"].as_u64().unwrap())
+            };
+            let mut h_c = crate::scenario::Harness::new();
+            let (a, b, c) = setup(&mut h_c);
+            let mut h_p = crate::scenario::Harness::new();
+            assert_eq!(setup(&mut h_p), (a, b, c));
+
+            // Step 0 succeeds, step 1 (`timeline.edit` height=0) fails on evaluation, step 2 & 3 follow.
+            let steps = json!([
+                {"command": "parameters.change", "params": {"name": "w", "expression": "30 mm"}},
+                {"command": "timeline.edit", "params": {"feature": b, "set": {"height": "0"}}},
+                {"command": "timeline.delete", "params": {"feature": c}},
+                {"command": "parameters.change", "params": {"name": "w", "expression": "35 mm"}},
+            ]);
+            let rc = batch(&mut h_c, json!({"commands": steps, "rollback": rollback, "coalesce_edits": true}));
+            let rp = batch(&mut h_p, json!({"commands": steps, "rollback": rollback}));
+            assert_eq!(rc["result"]["failed"], rp["result"]["failed"], "rollback={rollback}: failed mismatch: {rc} vs {rp}");
+            assert_eq!(rc["result"]["completed"], rp["result"]["completed"], "rollback={rollback}");
+            assert_eq!(rc["result"]["rolled_back"], rp["result"]["rolled_back"], "rollback={rollback}");
+            assert_eq!(rc["result"]["undone"], rp["result"]["undone"], "rollback={rollback}");
+            assert_eq!(rc["result"]["results"].as_array().map(Vec::len), rp["result"]["results"].as_array().map(Vec::len), "rollback={rollback}");
+            assert_eq!(*h_c.app.session.doc, *h_p.app.session.doc, "rollback={rollback}: final document mismatch");
+            assert_eq!(h_c.app.session.undo.len(), h_p.app.session.undo.len(), "rollback={rollback}: undo mismatch");
+            assert_eq!(answer(&mut h_c, "inspect.measure"), answer(&mut h_p, "inspect.measure"), "rollback={rollback}: measure mismatch");
+        }
+    }
+
+    /// #33320: a `timeline.edit` with a geometric point pick (edge moved by a preceding deferred
+    /// parameter change) or referencing a name created by a preceding step rebuilds as needed and
+    /// produces the exact same result as without `coalesce_edits`.
+    #[test]
+    fn engine_batch_coalesce_edits_point_pick_and_created_name_rebuild_before_use() {
+        let setup = |h: &mut crate::scenario::Harness| {
+            let r = batch(
+                h,
+                json!({"commands": [
+                    {"command": "parameters.add", "params": {"name": "len", "expression": "20 mm"}},
+                    {"command": "solid.box", "params": {"length": "len", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}},
+                    {"command": "solid.fillet", "params": {"body": "Plate", "edges": [[20, 10, 10]], "radius": 2}},
+                ]}),
+            );
+            assert_eq!(r["ok"], true, "{r}");
+            r["result"]["results"][2]["feature"].as_u64().unwrap()
+        };
+        let mut h_c = crate::scenario::Harness::new();
+        let fillet = setup(&mut h_c);
+        let mut h_p = crate::scenario::Harness::new();
+        assert_eq!(setup(&mut h_p), fillet);
+
+        // `parameters.change` stretches the plate to x=50; the next `timeline.edit` picks the
+        // new edge at [50, 10, 10] by coordinates, then a new box is created and immediately edited
+        // by its new name and another feature deleted.
+        let steps = json!([
+            {"command": "parameters.change", "params": {"name": "len", "expression": "50 mm"}},
+            {"command": "timeline.edit", "params": {"feature": fillet, "set": {"edges": [[50.0, 10.0, 10.0]], "radius": "3"}}},
+            {"command": "parameters.change", "params": {"name": "len", "expression": "60 mm"}},
+            {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "operation": "new_body", "name": "FreshBox", "body_name": "FreshBody"}},
+            {"command": "timeline.edit", "params": {"feature": "FreshBox", "set": {"height": "15"}}},
+            {"command": "parameters.change", "params": {"name": "len", "expression": "65 mm"}},
+        ]);
+        let rc = batch(&mut h_c, json!({"commands": steps, "coalesce_edits": true}));
+        let rp = batch(&mut h_p, json!({"commands": steps}));
+        assert_eq!(rc["result"]["completed"], 6, "{rc}");
+        assert_eq!(rp["result"]["completed"], 6, "{rp}");
+        assert_eq!(*h_c.app.session.doc, *h_p.app.session.doc);
+        assert_eq!(answer(&mut h_c, "inspect.measure"), answer(&mut h_p, "inspect.measure"),);
+    }
+
+    /// #33320: `parameters.change` breaking a constrained sketch mid-run replays step by step
+    /// with both `rollback: true` and `rollback: false`, naming the exact failing step and leaving
+    /// the exact same document as without `coalesce_edits`. Also verifies `batch_on` (background
+    /// tab path) coalesces mixed edits into 1 evaluation.
+    #[test]
+    fn engine_batch_coalesce_edits_sketch_failure_and_background_batch_on() {
+        for rollback in [true, false] {
+            let setup = |h: &mut crate::scenario::Harness| {
+                let r = batch(
+                    h,
+                    json!({"commands": [
+                        {"command": "parameters.add", "params": {"name": "a", "expression": "20 mm"}},
+                        {"command": "parameters.add", "params": {"name": "b", "expression": "10 mm"}},
+                        {"command": "solid.box", "params": {"length": "a", "width": 10, "height": 10, "body_name": "Base"}},
+                        {"command": "sketch.create", "params": {"plane": "XY"}},
+                        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 5}},
+                        {"command": "sketch.dimension", "params": {"entities": ["c1"], "value": "b"}},
+                        {"command": "sketch.finish", "params": {}},
+                    ]}),
+                );
+                assert_eq!(r["ok"], true, "{r}");
+                r["result"]["results"][2]["feature"].as_u64().unwrap()
+            };
+            let mut hc = crate::scenario::Harness::new();
+            let base = setup(&mut hc);
+            let mut hp = crate::scenario::Harness::new();
+            assert_eq!(setup(&mut hp), base);
+
+            let steps = json!([
+                {"command": "parameters.change", "params": {"name": "a", "expression": "25 mm"}},
+                {"command": "parameters.change", "params": {"name": "b", "expression": "-5 mm"}},
+                {"command": "timeline.edit", "params": {"feature": base, "set": {"height": "12"}}},
+            ]);
+            let rc = batch(&mut hc, json!({"commands": steps, "rollback": rollback, "coalesce_edits": true}));
+            let rp = batch(&mut hp, json!({"commands": steps, "rollback": rollback}));
+            assert_eq!(rc["result"]["failed"], rp["result"]["failed"], "rollback={rollback}: {rc} vs {rp}");
+            assert_eq!(rc["result"]["completed"], rp["result"]["completed"], "rollback={rollback}");
+            assert_eq!(rc["result"]["rolled_back"], rp["result"]["rolled_back"], "rollback={rollback}");
+            assert_eq!(*hc.app.session.doc, *hp.app.session.doc, "rollback={rollback}: doc mismatch");
+        }
+
+        // Background tab `batch_on` path also coalesces mixed edits into 1 evaluation.
+        let mut s_c = solidcraft_engine::Session::default();
+        let mut s_p = solidcraft_engine::Session::default();
+        for s in [&mut s_c, &mut s_p] {
+            s.execute("parameters.add", &json!({"name": "w", "expression": "10 mm"})).unwrap();
+            s.execute("solid.box", &json!({"length": "w", "width": 10, "height": 10, "body_name": "A"})).unwrap();
+            s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}))
+                .unwrap();
+            s.execute(
+                "solid.box",
+                &json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Drop"}),
+            )
+            .unwrap();
+        }
+        let b_id = s_c.doc.features[1].id;
+        let d_id = s_c.doc.features[2].id;
+        let q_c: params::Batch = params::parse(&json!({
+            "coalesce_edits": true,
+            "commands": [
+                {"command": "parameters.change", "params": {"name": "w", "expression": "18 mm"}},
+                {"command": "timeline.edit", "params": {"feature": b_id, "set": {"height": "14"}}},
+                {"command": "timeline.delete", "params": {"feature": d_id}},
+                {"command": "parameters.change", "params": {"name": "w", "expression": "22 mm"}},
+            ]
+        }))
+        .unwrap();
+        let q_p: params::Batch = params::parse(&json!({"commands": q_c.commands})).unwrap();
+        let eb = s_c.evaluation_count();
+        let rc = batch_on(&mut s_c, &q_c, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
+        assert_eq!(s_c.evaluation_count() - eb, 2, "batch_on flushes once at mid-run delete and once at end: {rc}");
+        let rp = batch_on(&mut s_p, &q_p, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
+        assert_eq!(rc["completed"], 4, "{rc}");
+        assert_eq!(rp["completed"], 4, "{rp}");
+        assert_eq!(*s_c.doc, *s_p.doc);
+    }
+
+    /// #33320 measurement benchmark (`--release --ignored --nocapture`): synthetic ~100-feature part
+    /// with a 10-step mixed batch (`parameters.change`, `timeline.edit`, `timeline.delete`), 3 runs
+    /// each without vs with `coalesce_edits: true`.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_coalesce_edits_100_features_mixed_batch() {
+        let build_part = || {
+            let mut h = crate::scenario::Harness::new();
+            let mut build = vec![
+                json!({"command": "parameters.add", "params": {"name": "plate_l", "expression": "220 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "plate_w", "expression": "120 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "plate_h", "expression": "12 mm"}}),
+                json!({"command": "parameters.add", "params": {"name": "hole_d", "expression": "4 mm"}}),
+                json!({"command": "solid.box", "params": {"length": "plate_l", "width": "plate_w", "height": "plate_h", "corner": [0, 0, 0], "body_name": "Plate"}}),
+            ];
+            // 95 holes + 4 extra removable bosses = 100 features total (synthetic geometry).
+            for row in 0..5 {
+                for col in 0..19 {
+                    let x = 10.0 + f64::from(col) * 10.5;
+                    let y = 18.0 + f64::from(row) * 20.0;
+                    build.push(json!({
+                        "command": "solid.hole",
+                        "params": {"position": [x, y, 0.0], "diameter": "hole_d", "depth": 10.0, "direction": [0, 0, 1]}
+                    }));
+                }
+            }
+            for k in 0..4 {
+                build.push(json!({
+                    "command": "solid.box",
+                    "params": {"length": 6, "width": 6, "height": 20, "corner": [10.0 + f64::from(k) * 20.0, 2.0, 0.0], "operation": "join"}
+                }));
+            }
+            let r = batch(&mut h, json!({"commands": build}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(h.app.session.doc.features.len(), 100, "expected 100 features");
+            let fids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+            (h, fids)
+        };
+
+        let make_batch = |fids: &[u64], coalesce: bool| {
+            let n = fids.len();
+            let boss0 = fids[n - 4];
+            let boss1 = fids[n - 3];
+            let boss2 = fids[n - 2];
+            let boss3 = fids[n - 1];
+            let hole0 = fids[1];
+            let hole1 = fids[2];
+            json!({
+                "coalesce_edits": coalesce,
+                "commands": [
+                    {"command": "parameters.change", "params": {"name": "plate_l", "expression": "224 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": boss0, "set": {"height": "22"}}},
+                    {"command": "timeline.delete", "params": {"feature": boss3}},
+                    {"command": "parameters.change", "params": {"name": "hole_d", "expression": "4.5 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": hole0, "set": {"diameter": "5"}}},
+                    {"command": "parameters.change", "params": {"name": "plate_w", "expression": "124 mm"}},
+                    {"command": "timeline.delete", "params": {"feature": boss2}},
+                    {"command": "timeline.edit", "params": {"feature": boss1, "set": {"height": "24"}}},
+                    {"command": "parameters.change", "params": {"name": "plate_h", "expression": "14 mm"}},
+                    {"command": "timeline.edit", "params": {"feature": hole1, "set": {"diameter": "5.2"}}},
+                ]
+            })
+        };
+
+        let mut before_ms = Vec::new();
+        let mut after_ms = Vec::new();
+        let mut before_evals = 0usize;
+        let mut after_evals = 0usize;
+        for round in 0..3 {
+            for &coalesce in if round % 2 == 0 { &[false, true] } else { &[true, false] } {
+                let (mut h, fids) = build_part();
+                let req = make_batch(&fids, coalesce);
+                let e0 = h.app.session.evaluation_count();
+                let t0 = std::time::Instant::now();
+                let r = batch(&mut h, req);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let de = h.app.session.evaluation_count() - e0;
+                assert_eq!(r["result"]["completed"], 10, "{r}");
+                if coalesce {
+                    after_ms.push(dt);
+                    after_evals = de;
+                } else {
+                    before_ms.push(dt);
+                    before_evals = de;
+                }
+            }
+        }
+        before_ms.sort_by(f64::total_cmp);
+        after_ms.sort_by(f64::total_cmp);
+        let med_b = before_ms[1];
+        let med_a = after_ms[1];
+        let p95_b = *before_ms.last().unwrap();
+        let p95_a = *after_ms.last().unwrap();
+        println!(
+            "BENCH #33320 synthetic_100f_10steps: before(default) evals={before_evals} runs={before_ms:?} median={med_b:.1}ms p95={p95_b:.1}ms | after(coalesce_edits=true) evals={after_evals} runs={after_ms:?} median={med_a:.1}ms p95={p95_a:.1}ms | speedup={:.2}x",
+            med_b / med_a
+        );
     }
 
     /// #1833: `engine.batch` times its steps where they run, the failing one included, with the
@@ -7589,11 +8676,64 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The picture of `ui.screenshot` is written frames after the request was judged, so the request's
+    /// folders are kept for it, and the file is judged by them again where it is written. One that has
+    /// come to lie outside them by then is refused, and nothing is written there.
+    #[test]
+    fn a_screenshot_is_judged_again_where_it_is_written() {
+        let root = std::env::temp_dir().join(format!("solidcraft-late-shot-{}", std::process::id()));
+        let (given, outside) = (root.join("given"), root.join("outside"));
+        for folder in [&given, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let at = |folder: &std::path::Path| folder.join("a.png").to_string_lossy().to_string();
+        let (mut app, ctx) = (SolveApp::new(Session::default(), Services::default()), crate::fonts::test_context());
+        let (request, _reply) = ControlRequest::new("ui.screenshot", json!({"path": at(&given), "allow_paths": [given.to_string_lossy()]}));
+        app.run_control(&ctx, request);
+        let token = app.shots.pending.first().expect("the request waits for its frame").0;
+        let image = egui::ColorImage::filled([4, 3], egui::Color32::RED);
+        let save = |app: &SolveApp, path: &str| save_requested_screenshot(&app.shot_scopes, token, &image, Some(path));
+        let refused = save(&app, &at(&outside));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(!outside.join("a.png").exists());
+        assert_eq!(save(&app, &at(&given))["ok"], true);
+        assert!(given.join("a.png").exists());
+        // Once it is answered, nothing of it is kept.
+        app.shots.pending.clear();
+        app.collect_screenshots(&ctx);
+        assert!(app.shot_scopes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Folders that can't be told are an error and not "no limit", so a picture asked for with them
+    /// is never taken (#42449 review).
+    #[test]
+    fn a_screenshot_without_folders_to_hold_it_to_is_refused() {
+        let root = std::env::temp_dir().join(format!("solidcraft-shot-folders-{}", std::process::id()));
+        let (given, outside) = (root.join("given"), root.join("outside"));
+        for folder in [&given, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let ask = |params: Value| ControlRequest::new("ui.screenshot", params).0;
+        let path = given.join("a.png").to_string_lossy().to_string();
+        let folders = json!([given.to_string_lossy()]);
+        let mut session = Session::default();
+        let confined = ask(json!({"path": path, "allow_paths": folders}));
+        assert!(matches!(screenshot_scopes(&session, &confined, true), Ok((Some(_), Some(_)))));
+        assert!(matches!(screenshot_scopes(&session, &confined, false), Ok((Some(_), None))));
+        assert!(matches!(screenshot_scopes(&session, &ask(json!({"path": path})), true), Ok((None, None))));
+        assert!(screenshot_scopes(&session, &ask(json!({"path": path, "allow_paths": "/"})), true).is_err());
+        // The design came to lie outside the caller's folders.
+        session.path = Some(outside.join("a.sc").to_string_lossy().to_string());
+        assert_eq!(screenshot_scopes(&session, &confined, true).unwrap_err(), OUTSIDE_ACTIVE_DESIGN_ERR);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A screenshot is written through `vfs`, as other saves are, so the web app can hand it out
     /// as a download (#7192). On the disk it is the same PNG with the same reply. A folder scope
     /// active while it is written refuses a path outside it, which shows the write goes through
-    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives; the write comes
-    /// in a later frame, outside the request's scope, as before.)
+    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives, and
+    /// [`save_requested_screenshot`] again in the later frame that writes it.)
     #[test]
     fn screenshots_are_written_through_vfs_with_the_same_reply() {
         let base = vfs::temp_dir().join(format!("solidcraft-shot-scope-{}", std::process::id()));
@@ -7642,6 +8782,27 @@ pub(crate) mod tests {
         assert_eq!(v["ok"], false, "a folder the scope may only read takes no render: {v}");
         assert_eq!(std::fs::read_dir(&read_only).unwrap().count(), 0, "nothing written in the read-only folder");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_model_render_never_takes_a_designs_place() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-design-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let json_design = dir.join("saved.json");
+        s.execute("file.save_as", &json!({"path": json_design.to_str().unwrap(), "format": "json"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        let named = dir.join("part.sc");
+        std::fs::write(&named, b"the design").unwrap();
+        for design in [named, json_design] {
+            let before = std::fs::read(&design).unwrap();
+            let (req, _rx) = ControlRequest::new("ui.render", json!({"path": design.to_string_lossy(), "width": 32, "height": 32}));
+            let Outcome::Done(v) = handle(&mut app, &crate::fonts::test_context(), &req) else { panic!("ui.render took a screenshot") };
+            assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("would replace it")), "{v}");
+            assert_eq!(std::fs::read(&design).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Without a `path`, a screenshot goes to `vfs::temp_dir`: in the web app a folder kept in

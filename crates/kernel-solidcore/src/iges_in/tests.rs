@@ -382,6 +382,71 @@ fn groups_and_subfigure_instances_keep_names_structure_and_placements() {
     }
 }
 
+/// `text` with `status` as the status number of each entity in `seqs`.
+fn with_status(text: &str, seqs: &[usize], status: &str) -> String {
+    let marked = |line: &str| match line.as_bytes().get(72) {
+        Some(b'D') if line[73..80].trim().parse().is_ok_and(|seq| seqs.contains(&seq)) => format!("{}{status}{}", &line[..64], &line[72..]),
+        _ => line.to_string(),
+    };
+    text.lines().map(marked).collect::<Vec<_>>().join("\n")
+}
+
+/// The entities of type `typ`, in file order.
+fn entities(text: &str, typ: i64) -> Vec<usize> {
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
+    let mut seqs: Vec<usize> = f.des.iter().filter(|(_, d)| d.typ == typ).map(|(s, _)| *s).collect();
+    seqs.sort_unstable();
+    seqs
+}
+
+/// #39407: a solid or a sheet the file marks as blanked is read hidden, and is still there; a body
+/// sewn from surfaces is hidden when all of them are.
+#[test]
+fn a_blanked_body_is_read_hidden() {
+    let hidden = |text: &str| {
+        let imp = iges_import(text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert!(imp.bodies.iter().all(|b| measure(&b.body).unwrap().volume > 1.0));
+        imp.bodies.iter().map(|b| (b.name.clone(), b.hidden)).collect::<Vec<_>>()
+    };
+    let (a, b) = (box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), box_solid(Vec3::new(9.0, 0.0, 0.0), Vec3::new(12.0, 3.0, 4.0)).unwrap());
+    let bodies = [ExportBody { name: "BoxA".into(), body: &a, color: None }, ExportBody { name: "BoxB".into(), body: &b, color: None }];
+    let text = iges_export_bodies(&bodies, &StepHeader::default()).unwrap();
+    let solids = entities(&text, 186);
+    let both = |a: bool, b: bool| vec![("BoxA".to_string(), a), ("BoxB".to_string(), b)];
+    assert_eq!(hidden(&text), both(false, false));
+    assert_eq!(hidden(&with_status(&text, &solids[1..], "01000000")), both(false, true));
+    // Leading zeros left blank, as some systems write them.
+    assert_eq!(hidden(&with_status(&text, &solids[..1], " 1 0 0 0")), both(true, false));
+
+    let mut ents = Vec::new();
+    let faces = trimmed_box(&mut ents, 0.0);
+    let text = iges_file(&ents);
+    let sewn = |seqs: &[usize]| hidden(&with_status(&text, seqs, "01000000")).into_iter().map(|b| b.1).collect::<Vec<_>>();
+    assert_eq!(sewn(&faces), [true]);
+    assert_eq!(sewn(&faces[..1]), [false]);
+}
+
+/// #39407: a hidden group or subfigure hides what belongs to it, unless its status leaves that to
+/// its members. The two copies of a part share a body, so hiding one of them hides neither and says so.
+#[test]
+fn a_blanked_group_hides_its_bodies() {
+    let text = assembly_file(1, 1.0);
+    let read = |seqs: &[usize], status: &str| {
+        let imp = iges_import(&with_status(&text, seqs, status)).unwrap();
+        assert_eq!(imp.bodies.len(), 2);
+        (imp.bodies.iter().map(|b| b.hidden).collect::<Vec<_>>(), imp.warnings)
+    };
+    let (group, copies, definitions) = (entities(&text, 402), entities(&text, 408), entities(&text, 308));
+    for seqs in [&group, &copies, &definitions] {
+        assert_eq!(read(seqs, "01000000"), (vec![true, true], vec![]), "{seqs:?}");
+    }
+    assert_eq!(read(&group, "01000001"), (vec![false, false], vec![]));
+    let (hidden, warnings) = read(&copies[..1], "01000000");
+    assert_eq!(hidden, [false, false]);
+    assert!(warnings.len() == 1 && warnings[0].contains("another copy of the same part is shown"), "{warnings:?}");
+}
+
 #[test]
 fn invalid_assembly_references_and_counts_fail_before_geometry() {
     for (params, message) in [
@@ -572,6 +637,27 @@ fn a_drill_point_round_trips_through_iges() {
     let v = 12000.0 - std::f64::consts::PI * 16.0 * (5.0 + 1.0);
     assert!(rel(measure(&drilled).unwrap().volume, v) < 1e-3);
     round_trip(&drilled);
+}
+
+/// A turned solid with a spline profile, whole and with a round cut across its side that leaves a
+/// face on a part of its surface: its edges are B-splines with start and end values of their own
+/// (#39396), and it comes back closed and the same size, with nothing said.
+#[test]
+fn a_revolved_spline_cut_across_its_side_round_trips_through_iges() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let q = Vec2::new;
+    let segs = vec![
+        Seg2::Line { a: q(0.0, 0.0), b: q(10.0, 0.0) },
+        Seg2::Cubic { p0: q(10.0, 0.0), p1: q(14.0, 10.0), p2: q(6.0, 20.0), p3: q(8.0, 30.0) },
+        Seg2::Line { a: q(8.0, 30.0), b: q(0.0, 30.0) },
+        Seg2::Line { a: q(0.0, 30.0), b: q(0.0, 0.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let turned = crate::revolve(&Plane::XY, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+    round_trip(&turned);
+    let across = cylinder(Vec3::new(0.0, 35.0, -30.0), Vec3::Z, 20.0, 60.0).unwrap();
+    let cut = boolean(&turned, &across, BoolOp::Cut).unwrap().unwrap();
+    round_trip(&cut);
 }
 
 /// A composite curve (102) names its children by pointer, and nothing stops a tree whose every
@@ -875,6 +961,8 @@ fn a_ruled_surface_point_between_curves_of_unequal_weights_is_the_files() {
         composites: Vec::new(),
         splines: Vec::new(),
         curves: HashMap::new(),
+        whole: false,
+        unclear: RefCell::default(),
     };
     let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
     let x = Xf::ID;
@@ -944,6 +1032,193 @@ fn a_surface_whose_knots_decrease_is_refused_not_a_panic() {
         assert!(imp.warnings.iter().any(|w| w.contains("DE 1 (type 128") && w.contains("knots out of order")), "{u} / {v}: {:?}", imp.warnings);
         assert!((imported_area(&imp) - 100.0).abs() < 1e-6, "{u} / {v}: area {}", imported_area(&imp));
     }
+}
+
+/// A flat 20 × 20 patch (400 mm²) whose start and end values are `range` (u0, u1, v0, v1), written
+/// as they stand in the file: a part of it is the rectangle between them.
+fn flat_patch(range: &str) -> (i64, i64, String) {
+    (128, 0, format!("1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,0.,0.,0.,20.,0.,0.,0.,20.,0.,20.,20.,0.{range}"))
+}
+
+/// The box round the display mesh of an import's only body.
+fn mesh_box(imp: &crate::StepImport) -> ([f64; 3], [f64; 3]) {
+    let mesh = imp.bodies[0].body.mesh(&crate::MeshTolerance::chord(0.001)).unwrap();
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for p in &mesh.positions {
+        for (k, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[k] = lo[k].min(x);
+            hi[k] = hi[k].max(x);
+        }
+    }
+    (lo, hi)
+}
+
+/// A B-spline surface (128) ends with the start and end values of the part of it that is used
+/// (#39396): a bare one is that part, not the whole of its spline.
+#[test]
+fn a_bare_surface_is_the_part_between_its_start_and_end_values() {
+    for (range, area, lo, hi) in [
+        (",0.,1.,0.,1.", 400.0, [0.0, 0.0], [20.0, 20.0]),
+        (",0.,0.5,0.,1.", 200.0, [0.0, 0.0], [10.0, 20.0]),
+        (",0.,1.,0.25,1.", 300.0, [0.0, 5.0], [20.0, 20.0]),
+        (",0.25,0.75,0.5,1.", 100.0, [5.0, 10.0], [15.0, 20.0]),
+    ] {
+        let imp = iges_import(&iges_file(&[flat_patch(range)])).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{range}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("start and end")), "{range}: {:?}", imp.warnings);
+        assert!(rel(imported_area(&imp), area) < 1e-9, "{range}: area {}", imported_area(&imp));
+        let (l, h) = mesh_box(&imp);
+        for k in 0..2 {
+            assert!((l[k] - lo[k]).abs() < 1e-9 && (h[k] - hi[k]).abs() < 1e-9, "{range}: {l:?} .. {h:?}");
+        }
+    }
+}
+
+/// The part is exact on a curved, weighted surface: a quarter cylinder of radius 10 and height 20
+/// as a rational quadratic, of which the first half in u (45 degrees, by the arc's symmetry) and
+/// the lower quarter in v are used: 10 · π/4 · 5 mm². A trimmed surface (144) that names no outer
+/// curve takes the surface's own edges, so it is the same part.
+#[test]
+fn a_part_of_a_rational_surface_is_exact() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let surface = format!(
+        "2,1,2,1,0,0,0,0,0,0.,0.,0.,1.,1.,1.,0.,0.,1.,1.,1.,{w:?},1.,1.,{w:?},1.,\
+         10.,0.,0.,10.,10.,0.,0.,10.,0.,10.,0.,20.,10.,10.,20.,0.,10.,20.,0.,0.5,0.,0.25"
+    );
+    let want = 10.0 * std::f64::consts::FRAC_PI_4 * 5.0;
+    let bare = vec![(128, 0, surface)];
+    let mut trimmed = bare.clone();
+    trimmed.push((144, 0, "1,0,0,0".into()));
+    for (what, ents) in [("bare", bare), ("trimmed by nothing", trimmed)] {
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(rel(imported_area(&imp), want) < 1e-6, "{what}: area {} vs {want}, {:?}", imported_area(&imp), imp.warnings);
+        let (lo, hi) = mesh_box(&imp);
+        assert!((lo[0] - 10.0 * w).abs() < 1e-6 && (hi[1] - 10.0 * w).abs() < 1e-6 && (hi[2] - 5.0).abs() < 1e-6, "{what}: {lo:?} .. {hi:?}");
+    }
+}
+
+/// A 10 × 10 face of a flat patch trimmed by four B-spline curves (126), each running `over` past
+/// its corners at both ends, with start and end values `range` at the corners (0 and 10).
+fn face_with_long_trim_curves(over: f64, range: &str) -> String {
+    let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let mut ents = vec![flat_patch(",0.,1.,0.,1.")];
+    for k in 0..4 {
+        let (a, b): ([f64; 2], [f64; 2]) = (corners[k], corners[(k + 1) % 4]);
+        let at = |t: f64| format!("{:?},{:?},0.", a[0] + (b[0] - a[0]) * t / 10.0, a[1] + (b[1] - a[1]) * t / 10.0);
+        let (lo, hi) = (-over, 10.0 + over);
+        ents.push((126, 0, format!("1,1,1,0,1,0,{lo:?},{lo:?},{hi:?},{hi:?},1.,1.,{},{}{range}", at(lo), at(hi))));
+    }
+    ents.push((102, 0, "4,3,5,7,9".into()));
+    ents.push((142, 0, "0,1,0,11,2".into()));
+    ents.push((144, 0, "1,1,0,13".into()));
+    iges_file(&ents)
+}
+
+/// Trim curves that use a part of their B-spline (#39396) bound the face at the ends of that part:
+/// 1 mm too much at each end lost the face, and 0.002 mm too much made it 100.04 mm².
+#[test]
+fn trim_curves_are_the_part_between_their_start_and_end_values() {
+    for over in [0.0, 0.002, 1.0] {
+        let imp = iges_import(&face_with_long_trim_curves(over, ",0.,10.,0.,0.,1.")).unwrap_or_else(|e| panic!("{over}: {e}"));
+        assert!(rel(imported_area(&imp), 100.0) < 1e-9, "{over}: area {}, {:?}", imported_area(&imp), imp.warnings);
+    }
+}
+
+/// A surface swept from a part of a B-spline starts at the start of that part: an extrusion (122)
+/// goes from there to the end point it gives. Here the spline runs from x = -10 to 30 of which
+/// 0 to 20 is used, swept 5 up: a 20 × 5 face, trimmed by lines.
+#[test]
+fn an_extrusion_of_a_part_of_a_spline_goes_straight_up() {
+    let line = |a: [f64; 3], b: [f64; 3]| (110, 0, format!("{:?},{:?},{:?},{:?},{:?},{:?}", a[0], a[1], a[2], b[0], b[1], b[2]));
+    let c = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 5.0], [0.0, 0.0, 5.0]];
+    let ents = vec![
+        (126, 0, "1,1,1,0,1,0,-10.,-10.,30.,30.,1.,1.,-10.,0.,0.,30.,0.,0.,0.,20.,0.,1.,0.".into()),
+        (122, 0, "1,0.,0.,5.".into()),
+        line(c[0], c[1]),
+        line(c[1], c[2]),
+        line(c[2], c[3]),
+        line(c[3], c[0]),
+        (102, 0, "4,5,7,9,11".into()),
+        (142, 0, "0,3,0,13,2".into()),
+        (144, 0, "3,1,0,15".into()),
+    ];
+    let (step, _) = iges_to_step(&iges_file(&ents)).unwrap();
+    let sweep = step.lines().find(|l| l.contains("SURFACE_OF_LINEAR_EXTRUSION")).unwrap();
+    let vector = sweep.rsplit('#').next().unwrap().trim_end_matches([')', ';']);
+    let vector = step.lines().find(|l| l.starts_with(&format!("#{vector}="))).unwrap();
+    let direction = vector.split('#').nth(2).unwrap().split(',').next().unwrap();
+    let direction = step.lines().find(|l| l.starts_with(&format!("#{direction}="))).unwrap();
+    assert!(direction.contains("(0.0,0.0,1.0)") && vector.contains(",5.0)"), "{direction} {vector}");
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-9, "area {}", imported_area(&imp));
+}
+
+/// A revolution (120) of a part of a B-spline: the first half of a cubic profile turned 90 degrees,
+/// trimmed by that half on both sides and by an arc below and above. The surface ends exactly at
+/// its upper edge. The area is that of the half's own control points, (10, 0) (12, 5) (11, 10)
+/// (9.75, 15), turned.
+#[test]
+fn a_revolution_of_a_part_of_a_spline_ends_where_its_profile_does() {
+    let profile = |at: fn(f64, f64) -> [f64; 3]| {
+        let points = [(10.0, 0.0), (14.0, 10.0), (6.0, 20.0), (8.0, 30.0)].map(|(r, h)| at(r, h));
+        let points = points.as_flattened().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(",");
+        (126, 0, format!("3,3,1,0,1,0,0.,0.,0.,0.,1.,1.,1.,1.,1.,1.,1.,1.,{points},0.,0.5,0.,0.,1."))
+    };
+    let ents = vec![
+        (110, 0, "0.,0.,0.,0.,0.,1.".into()),
+        profile(|r, h| [r, 0.0, h]),
+        (120, 0, "1,3,0.,6.283185307179586".into()),
+        (100, 0, "0.,0.,0.,10.,0.,0.,10.".into()),
+        profile(|r, h| [0.0, r, h]),
+        (100, 0, "15.,0.,0.,9.75,0.,0.,9.75".into()),
+        profile(|r, h| [r, 0.0, h]),
+        (102, 0, "4,7,9,11,13".into()),
+        (142, 0, "0,5,0,15,2".into()),
+        (144, 0, "5,1,0,17".into()),
+    ];
+    let half = |t: f64, c: [f64; 4]| {
+        let s = 1.0 - t;
+        let at = s * s * s * c[0] + 3.0 * s * s * t * c[1] + 3.0 * s * t * t * c[2] + t * t * t * c[3];
+        (at, 3.0 * (s * s * (c[1] - c[0]) + 2.0 * s * t * (c[2] - c[1]) + t * t * (c[3] - c[2])))
+    };
+    let ring = |t: f64| {
+        let ((r, dr), (_, dh)) = (half(t, [10.0, 12.0, 11.0, 9.75]), half(t, [0.0, 5.0, 10.0, 15.0]));
+        r * (dr * dr + dh * dh).sqrt()
+    };
+    // Simpson's rule: 256.2943 mm².
+    let sum: f64 = (0..=200).map(|i| ring(f64::from(i) / 200.0) * [2.0, 4.0][i as usize % 2]).sum::<f64>() - ring(0.0) - ring(1.0);
+    let want = std::f64::consts::FRAC_PI_2 * sum / 600.0;
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), want) < 1e-6, "area {} vs {want}, {:?}", imported_area(&imp), imp.warnings);
+}
+
+/// Start and end values that are missing or name no part of the spline leave it whole, as before
+/// they were read, with one line for the file saying so. Values a rounding off the ends are the
+/// ends: nothing is cut and nothing is said.
+#[test]
+fn start_and_end_values_that_name_no_part_leave_the_spline_whole() {
+    let said = |imp: &crate::StepImport| imp.warnings.iter().filter(|w| w.contains("start and end")).count();
+    let whole = iges_to_step(&iges_file(&[flat_patch(",0.,1.,0.,1.")])).unwrap().0;
+    for (range, warned) in [
+        ("", 1),
+        (",,,,", 1),
+        (",0.,0.,0.,0.", 1),
+        (",0.5,0.,0.,1.", 1),
+        (",-3.,0.5,0.,1.", 1),
+        (",0.,1.,4.,9.", 1),
+        (",0.,1.00000001,-1.E-9,1.", 0),
+        (",0.000000001,1.,0.,0.99999999", 0),
+    ] {
+        let file = iges_file(&[flat_patch(range)]);
+        let imp = iges_import(&file).unwrap();
+        assert!(rel(imported_area(&imp), 400.0) < 1e-9, "{range}: area {}", imported_area(&imp));
+        assert_eq!(said(&imp), warned, "{range}: {:?}", imp.warnings);
+        assert_eq!(iges_to_step(&file).unwrap().0, whole, "{range}");
+    }
+    // Four curves of one file, one line.
+    let imp = iges_import(&face_with_long_trim_curves(0.0, ",7.,7.,0.,0.,1.")).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-9 && said(&imp) == 1, "area {}, {:?}", imported_area(&imp), imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.starts_with("4 B-splines")), "{:?}", imp.warnings);
 }
 
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written
@@ -1476,7 +1751,7 @@ fn different_curves_between_the_same_corners_do_not_sew() {
 #[test]
 fn open_edge_diagnostics_bound_work_and_describe_invalid_uses() {
     let mut sw = Sewer { tol: 1e-6, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
-    let mut face = FaceB { surface: 0, sense: true, loops: vec![Vec::new()], color: None, name: None };
+    let mut face = FaceB { surface: 0, sense: true, loops: vec![Vec::new()], color: None, name: None, hidden: false };
     for k in 0..1025 {
         sw.verts.push([k as f64, 0., 0.]);
         sw.edges.push(Edge { curve: 0, rev: false, v: [k, (k + 1) % 1025], pts: [[0.; 3]; SAMPLES] });
@@ -1485,7 +1760,7 @@ fn open_edge_diagnostics_bound_work_and_describe_invalid_uses() {
     let text = open_edges_text(&sw, &[face]);
     assert!(text.contains("1025 edges"));
     assert!(text.contains("distances omitted"));
-    let face = FaceB { surface: 0, sense: true, loops: vec![vec![(0, true), (0, true), (0, false)]], color: None, name: None };
+    let face = FaceB { surface: 0, sense: true, loops: vec![vec![(0, true), (0, true), (0, false)]], color: None, name: None, hidden: false };
     let text = open_edges_text(&sw, &[face]);
     assert!(text.contains("without one face use in each direction"));
     assert!(!text.contains("one face only"));
@@ -1507,6 +1782,8 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
         composites: Vec::new(),
         splines: Vec::new(),
         curves: HashMap::new(),
+        whole: false,
+        unclear: Default::default(),
     };
     let mut sw = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
     // A--B is 0.150 mm; A--C and C--B are each 0.075 mm. All incident
@@ -1517,7 +1794,7 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
         let q = [b, 0., 0.];
         let far = [0., 10., 0.];
         let line = |a, b| Seg::along(0, |u| add(a, mul(sub(b, a), u))).with(Shape::Line);
-        drafts.push(Draft { surface: 0, loops: vec![vec![line(p, far), line(far, q)]], color: None, name: None });
+        drafts.push(Draft { surface: 0, loops: vec![vec![line(p, far), line(far, q)]], color: None, name: None, hidden: false });
     }
     sew(&mut t, &mut sw, drafts);
     assert!(!t.warnings.iter().any(|w| w.contains("trim-loop joins stay open")), "{:?}", t.warnings);
@@ -1575,6 +1852,26 @@ fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
         format!("110,{:?},0.,0.,{:?},0.,0.;", v[0] - s, v[3] + s)
     });
     let imp = iges_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);
+}
+
+/// A 504 edge is the part of its curve between its vertices, whatever start and end values the
+/// curve gives (#39396): a B-spline edge whose values name only 0.4 to 0.6 of it still closes the
+/// 10 mm box, as it did before they were read.
+#[test]
+fn iges_box_with_an_edge_spline_of_a_shorter_part_imports_closed() {
+    let text = box_with_edge_line_rewritten(|v| format!("126,1,1,0,0,1,0,0,0,1,1,1,1,{:?},0,0,{:?},0,0,.4,.6;", v[0], v[3]));
+    let entry = text.lines().find(|l| l.starts_with("126,")).unwrap()[64..72].trim().parse::<usize>().unwrap();
+    let text: Vec<String> = text
+        .lines()
+        .map(|l| match l.get(72..73).zip(l.get(73..)).map(|(s, n)| (s, n.trim().parse::<usize>())) {
+            Some(("D", Ok(n))) if n == entry || n == entry + 1 => format!("     126{}", &l[8..]),
+            _ => l.to_string(),
+        })
+        .collect();
+    let imp = iges_import(&text.join("\n")).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);

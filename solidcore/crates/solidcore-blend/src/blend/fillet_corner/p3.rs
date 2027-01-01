@@ -360,6 +360,8 @@ pub struct FilletCorner {
     /// ([`crate::blend::blend_corner::rollover::seam_end`]), set by its topology: the end rib is
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
     /// two faces, one on each, split along the seam's line ([`FilletCorner::wide_cap`]).
+    /// Also a round's End whose end face runs on smoothly into the next face before the rail
+    /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
@@ -388,12 +390,14 @@ pub struct FilletCorner {
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
-/// the cliff's tangent seam ([`FilletCorner::seam_cap`]).
+/// the cliff's tangent seam ([`FilletCorner::seam_cap`]), or the two end faces of an End on a
+/// ridge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SeamCap {
     /// The fillet vertex S where the rib crosses the seam's line (placed by the topology).
     pub split_vertex: VertexId,
-    /// The corner's rail end that is not the tangent end (on the wall's rim).
+    /// The corner's rail end that is not the tangent end (on the wall's rim); the rail end on
+    /// `wall` where neither is one.
     pub rail_vertex: VertexId,
     /// The end face, the cap piece at the tangent end lies on (its extension).
     pub end_face: FaceId,
@@ -401,6 +405,11 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
+    /// Not upstream (SolidCraft #15509): the fillet vertex W is, where the two faces are the
+    /// end faces of an End on a ridge, which meet at the corner's own vertex
+    /// (`fillet_corner::topology::nx1_end::ridge`); no side edge is cut there. `None` at the
+    /// cliff's seam, where W is inside a side edge.
+    pub seam_vertex: Option<VertexId>,
 }
 
 /// What the corner methods operate on besides the corner itself.
@@ -690,7 +699,8 @@ impl FilletCorner {
         if !self.extended_surface_patch {
             let shape = if self.seam_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
-            } else if self.wide_cap() {
+            } else if self.wide_cap() || !self.foot_ribs.is_empty() {
+                // (a turned-back cap that stops where the foot edge starts has three edges)
                 Some(CornerShape::WideCapEndFaceNotExtended)
             } else {
                 None
@@ -1172,7 +1182,11 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#16948): so is a round that rides an edge running
+                    // tangentially into its own at the vertex (`FilletSolver::point_ride`)
+                    if crate::blend::ride_to_point::fades_out_at(solver_of(eu0)?, vertex)
+                        || check_nx1_degeneracy(k, b, vertex, eu0)?
+                    {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,
@@ -4186,6 +4200,28 @@ mod tests {
         }
         assert!(corner.surfaces.is_empty());
         assert!(corner.surface_faces.is_empty());
+    }
+
+    /// A cap that stops at the end face's corner has three edges, as a plain cap has, and
+    /// the rib's piece past the corner beside them. It needs its end patch all the same;
+    /// a plain cap of three edges does not.
+    #[test]
+    fn a_cap_that_stops_at_the_corner_needs_its_end_patch() {
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        corner.edges = (0..3).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
+        corner.foot_ribs = vec![EdgeId::from_index(3)];
+        assert!(!corner.wide_cap());
+        let e = corner.cap_needs_its_end_patch().unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::CornerShapeNotBuilt(
+                CornerShape::WideCapEndFaceNotExtended,
+            ))
+        );
+        corner.extended_surface_patch = true;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
     }
 
     #[test]
