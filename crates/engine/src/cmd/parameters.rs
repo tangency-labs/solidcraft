@@ -350,6 +350,10 @@ fn param_change_needs_settle(s: &Session, names: &[&str]) -> bool {
         return true;
     }
     let doc = &s.doc;
+    // A link that sets its design's parameters is worked out again by the settle alone.
+    if doc.links.values().any(|link| link.parameters_by_name || !link.parameter_expressions.is_empty()) {
+        return true;
+    }
     let has_linked_sketch = doc.features.iter().any(|f| {
         matches!(
             &f.kind,
@@ -608,6 +612,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             ParamChanged {
                 body: ParamChangedBody::One(Box::new(one)),
+                linked: Vec::new(),
+                link_warnings: Vec::new(),
                 param_warnings: Vec::new(),
                 mate_warnings: Vec::new(),
                 lost_with_copies: Vec::new(),
@@ -986,7 +992,17 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
         s.defer_param_edit();
         let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), warnings: Vec::new(), switched };
-        return reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings: Vec::new(), lost_with_copies: Vec::new() });
+        return reply(
+            cmd,
+            ParamChanged {
+                body,
+                linked: Vec::new(),
+                link_warnings: Vec::new(),
+                param_warnings: Vec::new(),
+                mate_warnings: Vec::new(),
+                lost_with_copies: Vec::new(),
+            },
+        );
     }
     s.finish_deferred_edits(Some(solved))?;
     let live_driven = s.model.state().driven_params();
