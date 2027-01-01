@@ -787,8 +787,8 @@ fn detached_snapshots_share_measurements_but_isolate_section_results() {
         assert_eq!(a.name, b.name);
         assert!(a.body.same_shape(&b.body));
         assert_eq!(crate::naming::face_names(a), crate::naming::face_names(b));
-        assert!(Arc::ptr_eq(&a.derived, &b.derived));
-        assert!(Arc::ptr_eq(&a.picks, &b.picks));
+        assert!(Arc::ptr_eq(&a.caches.derived, &b.caches.derived));
+        assert!(Arc::ptr_eq(&a.caches.picks, &b.caches.picks));
         assert!(!Arc::ptr_eq(&a.cuts_and_sections, &b.cuts_and_sections));
         assert!(b.cuts_and_sections.sections.lock().unwrap().is_empty());
     }
@@ -957,7 +957,7 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
     for k in 1..=3 * super::FACES_KEPT {
         assert_eq!(body.faces_at(k as f64 * 1e-3).unwrap().len(), 6);
     }
-    assert_eq!(body.picks.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
+    assert_eq!(body.caches.picks.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
     let work = counted(|| {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
@@ -1044,7 +1044,7 @@ mod edge_measures {
                     assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
                 }
             }
-            assert_eq!(model_body.picks.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+            assert_eq!(model_body.caches.picks.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
         }
     }
 }
@@ -10781,7 +10781,7 @@ fn a_multi_point_hole_with_fewer_than_eight_points_cuts_at_once() {
         assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
         let st = model.state();
         let body = &st.bodies[0];
-        let meshed = body.mesh.get().is_some();
+        let meshed = body.caches.mesh.get().is_some();
         let mut names = crate::naming::face_names(body).to_vec();
         names.sort();
         (disc_volume(&model), body.body.face_count(), names, work, meshed)
@@ -10815,14 +10815,14 @@ fn mirroring_many_hole_features_batches_disjoint_cuts_and_keeps_names() {
         let mut model = Model::new();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
-        assert!(model.state().bodies[0].mesh.get().is_none(), "single holes on planar faces should not tessellate the display mesh");
+        assert!(model.state().bodies[0].caches.mesh.get().is_none(), "single holes on planar faces should not tessellate the display mesh");
         let mirror = mirror_of(&mut doc, &holes, PlaneRef::Origin { name: "YZ".into() });
         let work = counted(|| model.evaluate(&doc));
         super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
         assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
         let st = model.state();
         let body = &st.bodies[0];
-        let meshed = body.mesh.get().is_some();
+        let meshed = body.caches.mesh.get().is_some();
         let mut names = crate::naming::face_names(body).to_vec();
         names.sort();
         (mirror, disc_volume(&model), body.body.face_count(), names, work, meshed)
@@ -21978,7 +21978,7 @@ pub(in crate::eval) mod plan_mesh_once_tests {
         assert_eq!(taken, 1, "the definition is planned and meshed once");
         for ((mesh, old), copy) in meshes.iter().zip(&old).zip(&new) {
             assert_eq!(bits(mesh), bits(old));
-            assert!(copy.plans.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
+            assert!(copy.caches.plans.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
         }
     }
 

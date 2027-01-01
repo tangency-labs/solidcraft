@@ -99,7 +99,7 @@ impl ModelBody {
     }
 
     fn reference_cell(&self) -> &Arc<MeshCell> {
-        self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+        self.mesh_placement.as_deref().map_or(&self.caches.mesh, |placed| &placed.mesh)
     }
 
     /// Watch the source shared by all placements, even if a retry races the failed read.
@@ -156,11 +156,11 @@ impl ModelBody {
     /// made already: a moved solid is not meshed again to be drawn.
     #[must_use]
     pub fn drawn_from(self, old: &ModelBody, transform: &crate::Mat) -> Self {
-        if old.mesh.get().is_some()
+        if old.caches.mesh.get().is_some()
             && let Some(placed) = PlacedMesh::new(old, transform)
             && let Ok(mesh) = placed.mesh()
         {
-            let _ = self.mesh.ready.set(mesh);
+            let _ = self.caches.mesh.ready.set(mesh);
         }
         self
     }
@@ -168,7 +168,7 @@ impl ModelBody {
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> kernel::Result<Arc<Mesh>> {
-        match (self.mesh.get(), self.mesh_placement.as_deref()) {
+        match (self.caches.mesh.get(), self.mesh_placement.as_deref()) {
             (None, Some(placed)) => placed.mesh(),
             _ => self.try_mesh(),
         }
@@ -218,7 +218,7 @@ impl PlacedMesh {
     pub(super) fn mirrored(source: &ModelBody, copy: &Body, matrix: &crate::Mat) -> Option<Self> {
         let (cell, body, matrix) = match source.mirrored_mesh.as_deref() {
             Some(drawn) => (&drawn.opposite_hand, &drawn.body, crate::mat_mul(matrix, &drawn.transform)),
-            None => (&source.opposite_hand, &source.body, *matrix),
+            None => (&source.caches.opposite_hand, &source.body, *matrix),
         };
         let hand = cell.get_or_init(|| OppositeHand {
             source: body.clone(),
@@ -251,12 +251,12 @@ impl PlacedMesh {
             },
             None => Self {
                 body: source.body.clone(),
-                mesh: source.mesh.clone(),
-                bounds: source.picks.bounds.clone(),
-                plans: source.plans.plan.clone(),
-                plan_meshes: source.plans.plan_mesh.clone(),
-                running_on: source.running_on.clone(),
-                opposite_hand: source.opposite_hand.clone(),
+                mesh: source.caches.mesh.clone(),
+                bounds: source.caches.picks.bounds.clone(),
+                plans: source.caches.plans.plan.clone(),
+                plan_meshes: source.caches.plans.plan_mesh.clone(),
+                running_on: source.caches.running_on.clone(),
+                opposite_hand: source.caches.opposite_hand.clone(),
                 transform: *transform,
                 tolerance: source.display_tol(),
             },
@@ -381,11 +381,12 @@ impl ModelBody {
     /// Keep the meshes `old` holds when this body is the same shape: a feature evaluated again
     /// that gives the same solids (an import, from its shared file) doesn't mesh them again.
     pub(super) fn keep_meshes_of(&mut self, old: &ModelBody) {
-        if same_triangles(&self.body, &old.body) {
-            self.mesh = old.mesh.clone();
-            self.plans = old.plans.clone();
-            self.opposite_hand = old.opposite_hand.clone();
-            self.running_on = old.running_on.clone();
+        if same_triangles(&self.body, &old.body) && !Arc::ptr_eq(&self.caches, &old.caches) {
+            let caches = Arc::make_mut(&mut self.caches);
+            caches.mesh = old.caches.mesh.clone();
+            caches.plans = old.caches.plans.clone();
+            caches.opposite_hand = old.caches.opposite_hand.clone();
+            caches.running_on = old.caches.running_on.clone();
         }
     }
 
@@ -471,8 +472,8 @@ fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitO
     let mut hand = cell.get();
     while let Some(h) = hand {
         f(UnitOf::Own(&h.definition));
-        f(UnitOf::Lines(&h.definition.derived.edge_lines));
-        hand = h.definition.opposite_hand.get();
+        f(UnitOf::Lines(&h.definition.caches.derived.edge_lines));
+        hand = h.definition.caches.opposite_hand.get();
     }
 }
 
@@ -495,10 +496,10 @@ impl UnitOf<'_> {
     fn held(&self) -> DisplayUnit {
         match self {
             UnitOf::Own(b) => DisplayUnit::Own {
-                mesh: b.mesh.clone(),
-                plan: b.plans.plan.clone(),
-                plan_mesh: b.plans.plan_mesh.clone(),
-                hand: b.opposite_hand.clone(),
+                mesh: b.caches.mesh.clone(),
+                plan: b.caches.plans.plan.clone(),
+                plan_mesh: b.caches.plans.plan_mesh.clone(),
+                hand: b.caches.opposite_hand.clone(),
             },
             UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
             UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
@@ -533,7 +534,7 @@ impl ModelBody {
     /// once those copies are gone. A cell not filled yet is only looked at, never filled.
     fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
         f(UnitOf::Own(self));
-        f(UnitOf::Lines(&self.derived.edge_lines));
+        f(UnitOf::Lines(&self.caches.derived.edge_lines));
         for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
             f(UnitOf::Placed(p));
         }
@@ -546,7 +547,7 @@ impl ModelBody {
     /// a placed or mirrored copy.
     fn hand_cells(&self) -> impl Iterator<Item = &HandCell> {
         let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
-        std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand))
+        std::iter::once(&self.caches.opposite_hand).chain(placed.map(|p| &p.opposite_hand))
     }
 
     /// This body's display units ([`DisplayUnit`], [`ModelBody::each_display_unit`]).
@@ -747,7 +748,7 @@ impl PlacedMeasure {
                 transform: composed,
             });
         }
-        Some(Self { source: source.body.clone(), measured: source.picks.measured.clone(), placed: placed.clone(), transform: *transform })
+        Some(Self { source: source.body.clone(), measured: source.caches.picks.measured.clone(), placed: placed.clone(), transform: *transform })
     }
 
     /// The definition's body `body` places, or `None` when `body` is not the body this placement was
@@ -1026,7 +1027,7 @@ mod tests {
                 // Held bodies normally have no host plan. Supply the matching box plan to
                 // exercise mesh_with_plan, which delegates to the holding backend.
                 let q = DisplayQuality::Normal;
-                edited.plans.plan[q.index()].set(original.display_plan_at(q)).unwrap();
+                edited.caches.plans.plan[q.index()].set(original.display_plan_at(q)).unwrap();
             }
             let mut copy = ModelBody::new("Copy".into(), edited.body.clone(), 2);
             copy.mesh_placement = Some(Arc::new(PlacedMesh::new(&edited, &crate::IDENTITY).unwrap()));
@@ -1161,7 +1162,7 @@ mod tests {
             assert!(Arc::ptr_eq(&mesh, &own), "the definition's mesh, not a copy");
             let _ = p.reference_bounds();
             let box_of = |b: &ModelBody| b.mesh_placement.as_ref().map(|m| m.bounds.clone()).unwrap();
-            assert!(Arc::ptr_eq(&box_of(p), &source.picks.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
+            assert!(Arc::ptr_eq(&box_of(p), &source.caches.picks.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
             assert!(!p.mesh_bounds_made());
             let bounds = p.mesh_bounds();
             assert!(p.mesh_bounds_made() && p.clone().mesh_bounds_made(), "worked out once, shared by its clones");
@@ -1214,9 +1215,9 @@ mod tests {
                     p
                 })
                 .collect();
-            assert!(source.plans.plan.get(q.index()).unwrap().get().is_none());
+            assert!(source.caches.plans.plan.get(q.index()).unwrap().get().is_none());
             let plans: Vec<_> = placed.iter().map(|p| p.display_plan_at(q).unwrap()).collect();
-            assert!(source.plans.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
+            assert!(source.caches.plans.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
             let own = source.display_plan_at(q).unwrap();
             let local = kernel::evaluate::plan_mesh(&own).unwrap();
             for (m, plan) in [a, b].iter().zip(&plans) {

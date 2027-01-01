@@ -455,7 +455,7 @@ impl BodyKey {
             *bits = v.to_bits();
         }
         BodyKey {
-            mesh: Arc::as_ptr(&b.mesh) as usize,
+            mesh: b.mesh_cell_id(),
             names: b.names.id(),
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
             repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
