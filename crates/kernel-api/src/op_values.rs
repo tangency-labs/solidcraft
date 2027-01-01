@@ -1702,6 +1702,18 @@ pub struct Hole {
     pub why: Option<String>,
 }
 
+/// Faces that belong to no shell of the part: a sheet of them, joined to nothing else, that no patch
+/// closes round a volume. The repair left them out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LooseFaces {
+    /// The faces by index in the part given, ascending; those the repair can tell.
+    pub faces: Vec<usize>,
+    /// A point on the first of them, by its middle.
+    pub at: Vec3,
+    /// How far they are from the rest of the part, mm.
+    pub nearest_gap: f64,
+}
+
 /// What a repair did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepairReport {
@@ -1709,6 +1721,8 @@ pub struct RepairReport {
     pub refused: Vec<RefusedFace>,
     pub sewn: Vec<SewnGap>,
     pub holes: Vec<Hole>,
+    /// Loose faces left out of the part when its holes were patched, one for each sheet of them.
+    pub loose_faces: Vec<LooseFaces>,
     /// Faces before and after.
     pub faces: [usize; 2],
     /// The largest edge tolerance before and after, mm.
@@ -1755,6 +1769,7 @@ impl RepairReport {
             || self.loop_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
+            || !self.loose_faces.is_empty()
             || self.holes.iter().any(|h| h.patched)
     }
 }

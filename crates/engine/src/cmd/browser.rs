@@ -24,10 +24,10 @@ use crate::schema::browser::{
     BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
     DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
     Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairLoose,
+    RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams,
+    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved,
+    ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -83,7 +83,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REPAIR_CONTRACT)
         .output(output_schema_for::<RepairResult>)
         .params(
-            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
+            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; a loose sheet of faces that encloses no volume with its patches is left out and named; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch, loose_faces left out with a point and the nearest gap), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
         ),
     CommandSpec::new("sketch.redefine", "Redefine Sketch Plane", crate::checked!("sketch.redefine", redefine_sketch))
         .icon("plane")
@@ -3684,6 +3684,11 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             })
             .collect(),
+        loose_faces: report
+            .loose_faces
+            .iter()
+            .map(|l| RepairLoose { faces: l.faces.clone(), at: [l.at.x, l.at.y, l.at.z], nearest_gap: l.nearest_gap })
+            .collect(),
         faces: report.faces,
         largest_edge_tolerance: report.largest_edge_tolerance,
         closed: report.closed,
@@ -5602,6 +5607,78 @@ mod tests {
         assert!(s.model.state().body("KB").is_some_and(|b| !b.body.is_surface()), "the body both placements show is closed");
         let err = s.execute("body.repair", &json!({"body": "KB (K:9)"})).unwrap_err().to_string();
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #39294: a box whose lid floats 0.5 mm over it, more than the gap. Patch Holes closes the box,
+    /// leaves the loose lid out and names it, instead of a second lid under it (2400 mm²). By hand:
+    /// 20 x 20 x 10 mm³ and 2 (400 + 200 + 200) mm². One undo brings the lid back, and a redo, or a
+    /// design opened again, gives the repaired box with what was said of it.
+    #[test]
+    fn repair_part_leaves_a_loose_lid_out_and_names_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "P"}));
+        run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[10, 10, 10]]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 0, 0.5]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["P", "Body1"], "tolerance": 0.001, "allow_open": true}));
+        let measured = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["P"]}))["bodies"][0].clone();
+            (m["volume_mm3"].as_f64().unwrap_or(0.0), m["area_mm2"].as_f64().unwrap())
+        };
+        let part = |s: &Session| s.model.state().body("P").unwrap().body.clone();
+        let faces = |b: &solidcraft_kernel::Body| b.face_count();
+        let before = serde_json::to_string(&*s.doc).unwrap();
+        assert_eq!(faces(&part(&s)), 6);
+
+        let reply = run(&mut s, "body.repair", json!({"body": "P", "patch_holes": true}));
+        let done = &reply["repair"];
+        let [loose] = done["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        let lid = loose["faces"][0].as_u64().unwrap();
+        assert!(loose["faces"].as_array().unwrap().len() == 1 && lid < 6, "{loose}");
+        let near = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-6;
+        assert!(near(&loose["at"][0], 10.0) && near(&loose["at"][1], 10.0) && near(&loose["at"][2], 10.5), "{loose}");
+        assert!(near(&loose["nearest_gap"], 0.5), "{loose}");
+        let said = "1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm.";
+        assert_eq!(reply["warning"], said);
+        assert_eq!((&done["closed"], &done["modelling"], &done["faces"]), (&json!(true), &json!(true), &json!([6, 6])));
+        assert_eq!(done["holes"].as_array().unwrap().len(), 1, "the box's own: {done}");
+        let is_the_box = |s: &mut Session| {
+            let (volume, area) = measured(s);
+            assert!((volume - 4000.0).abs() < 1e-6 && (area - 1600.0).abs() < 1e-6, "{volume} mm³, {area} mm²");
+            let b = part(s);
+            assert_eq!((faces(&b), b.shell_count(), b.is_surface()), (6, 1, false));
+        };
+        is_the_box(&mut s);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+        let back = part(&s);
+        assert!(faces(&back) == 6 && back.is_surface() && (back.exact_bounds().unwrap().max.z - 10.5).abs() < 1e-6, "the lid is there again");
+        run(&mut s, "edit.redo", json!({}));
+        is_the_box(&mut s);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lid.scraft").to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path}));
+        is_the_box(&mut again);
+        let feature = reply["feature"].as_u64().unwrap();
+        assert_eq!(again.model.result(feature).unwrap().warning.as_deref(), Some(said));
+
+        // The same part from a STEP file is repaired the same.
+        run(&mut s, "edit.undo", json!({}));
+        let step = dir.path().join("lid.step").to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": step}));
+        let mut imported = Session::default();
+        run(&mut imported, "file.insert_step", json!({"path": step}));
+        let name = imported.model.state().bodies[0].name.clone();
+        let reply = run(&mut imported, "body.repair", json!({"body": name, "patch_holes": true}));
+        let [loose] = reply["repair"]["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        assert!(near(&loose["nearest_gap"], 0.5) && near(&loose["at"][2], 10.5), "{loose}");
+        assert_eq!(reply["warning"], said);
+        let m = run(&mut imported, "inspect.measure", json!({"bodies": [name]}))["bodies"][0].clone();
+        assert!((m["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1e-6 && (m["area_mm2"].as_f64().unwrap() - 1600.0).abs() < 1e-6, "{m}");
     }
 
     #[cfg(feature = "solidcore")]

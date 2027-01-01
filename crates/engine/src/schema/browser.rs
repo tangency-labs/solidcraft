@@ -31,7 +31,8 @@ pub struct RepairParams {
     pub gap: Option<LengthExpr>,
     /// Patch each loop of free edges no pair explains (a missing face) and sew the patch in: the
     /// plane of the faces around it where they are all that plane, else a patch tangent to them
-    /// (G1). Default: false (the reply offers the patches).
+    /// (G1). A loose sheet of faces that encloses no volume with its patches is left out of the part
+    /// and named in `loose_faces`. Default: false (the reply offers the patches).
     #[serde(default)]
     pub patch_holes: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -76,6 +77,18 @@ pub struct RepairHole {
     pub patch: Value,
 }
 
+/// Faces left out of the part: a loose sheet of them, joined to nothing else, that no patch closes
+/// round a volume. Undo brings them back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RepairLoose {
+    /// The faces, by index before the repair.
+    pub faces: Vec<usize>,
+    /// A point on the first of them, [x, y, z].
+    pub at: [f64; 3],
+    /// How far they are from the rest of the part, mm.
+    pub nearest_gap: f64,
+}
+
 /// What the repair did, face by face.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RepairDone {
@@ -84,6 +97,10 @@ pub struct RepairDone {
     pub refused: Vec<RepairFace>,
     pub sewn: Vec<RepairSewn>,
     pub holes: Vec<RepairHole>,
+    /// Loose faces `patch_holes` left out of the part, one entry for each sheet of them; the
+    /// `warning` names them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_faces: Vec<RepairLoose>,
     /// Faces before and after.
     pub faces: [usize; 2],
     /// The largest edge tolerance before and after, mm.
@@ -138,7 +155,7 @@ pub struct RepairResult {
     pub changed_bodies: Vec<String>,
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
-    /// A warning from the evaluation (a hole left open, refused faces, or remaining SMLib check failures), or `null`.
+    /// A warning from the evaluation (loose faces left out, a hole left open, refused faces, or remaining SMLib check failures), or `null`.
     pub warning: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,

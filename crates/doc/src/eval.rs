@@ -47176,7 +47176,7 @@ fn eval_feature_kind(
             let (repaired, report) = kernel::repair(&source.body, &kernel::RepairOptions { gap, patch_holes: *patch_holes, heal_first: heal })?;
             let repaired = repaired.with_color(source.body.color());
             let mut result = ModelBody::new(source.name.clone(), repaired, source.feature);
-            let (repair_warning, repair_issue) = repair_outcome_notes(&source.name, &result.body, &report);
+            let (repair_warning, repair_issue) = repair_outcome_notes(doc, &source.name, &result.body, &report, gap);
             result.repair_issue = repair_issue;
             *warning = repair_warning;
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -47414,7 +47414,13 @@ fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_n
 }
 
 /// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
-fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
+fn repair_outcome_notes(
+    doc: &Document,
+    name: &str,
+    repaired: &Body,
+    report: &kernel::RepairReport,
+    gap: f64,
+) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
     let mut refusal_notes: Vec<String> =
         report.refused.iter().map(|r| format!("SMLib still refuses {} ({:?}): {}", crate::face_numbers::face(r.face), r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
@@ -47457,7 +47463,27 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
             .filter(|h| !h.patched)
             .map(|h| h.why.clone().unwrap_or_else(|| format!("a hole of {} edges is left open", h.edges.len()))),
     );
-    ((!left.is_empty()).then(|| left.join("; ")), issue)
+    let said: Vec<String> = loose_faces_note(doc, &report.loose_faces, gap).into_iter().chain((!left.is_empty()).then(|| left.join("; "))).collect();
+    ((!said.is_empty()).then(|| said.join(" ")), issue)
+}
+
+/// The loose faces a repair with `gap` (mm) left out of the part, and why they weren't sewn on: the
+/// nearest of them is farther away than that, or no edge of it runs along an open one of the part.
+fn loose_faces_note(doc: &Document, loose: &[kernel::LooseFaces], gap: f64) -> Option<String> {
+    let shown = |v: f64| length_shown(doc, v, || format!("{} mm", show_mm(v)));
+    let nearest = loose.iter().map(|l| l.nearest_gap).min_by(f64::total_cmp)?;
+    let count: usize = loose.iter().map(|l| l.faces.len().max(1)).sum();
+    let (left_out, how_far) = if count == 1 {
+        ("1 loose face was left out.".to_string(), "It is")
+    } else {
+        (format!("{count} loose faces were left out."), if loose.len() == 1 { "They are" } else { "The nearest is" })
+    };
+    let why = if nearest > gap {
+        format!("more than the gap of {}", shown(gap))
+    } else {
+        "but no edge there lies along an open edge of the part".to_string()
+    };
+    Some(format!("{left_out} {how_far} {} away from the part, {why}.", shown(nearest)))
 }
 
 /// An import's warning on its feature: every solid it refused first (`solid '…': not imported:
@@ -53348,6 +53374,35 @@ mod blend_failing_edge_diagnostic_tests {
         let msg = "SMLib chamfer: operation: the blend failed (status 1001): failed: a blend past its faces does not sew into the body along its creases and rails, at the edge at (40.000, 10.000, 10.000)";
         let annotated = annotate_failing_pick(msg, &plate, &picks).unwrap();
         assert!(annotated.contains("[pick #2/3 at (40.000, 10.000, 10.000)]"), "{annotated}");
+    }
+
+    /// #39294: what a repair says of the loose faces it left out: how many, how far the nearest is, and
+    /// why it was not sewn on, in the design's length unit.
+    #[test]
+    fn a_repair_says_how_many_loose_faces_it_left_out_and_how_far_they_are() {
+        let mut doc = Document::default();
+        let loose = |faces: &[usize], nearest_gap: f64| kernel::LooseFaces { faces: faces.to_vec(), at: Vec3::ZERO, nearest_gap };
+        let note = |doc: &Document, loose: &[kernel::LooseFaces]| super::loose_faces_note(doc, loose, 0.2);
+        assert_eq!(note(&doc, &[]), None);
+        let said = |text: &str| Some(text.to_string());
+        assert_eq!(note(&doc, &[loose(&[5], 0.5)]), said("1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm."));
+        assert_eq!(
+            note(&doc, &[loose(&[5, 6], 0.5)]),
+            said("2 loose faces were left out. They are 0.5 mm away from the part, more than the gap of 0.2 mm.")
+        );
+        assert_eq!(
+            note(&doc, &[loose(&[5], 3.0), loose(&[6, 7], 0.5)]),
+            said("3 loose faces were left out. The nearest is 0.5 mm away from the part, more than the gap of 0.2 mm.")
+        );
+        assert_eq!(
+            note(&doc, &[loose(&[5], 0.1)]),
+            said("1 loose face was left out. It is 0.1 mm away from the part, but no edge there lies along an open edge of the part.")
+        );
+        doc.units = "in".into();
+        assert_eq!(
+            note(&doc, &[loose(&[5], 25.4)]),
+            said("1 loose face was left out. It is 1 in away from the part, more than the gap of 0.00787402 in.")
+        );
     }
 
     #[test]

@@ -1160,8 +1160,7 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
     let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
     for (k, (_, void)) in voids {
-        let samples = void.area_samples(void.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
-        let points: Vec<Vec3> = samples.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let points = points_on(void)?;
         let mut around = None;
         for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
             if surrounds(solid, void, &points)? {
@@ -1175,9 +1174,15 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     body.parts(&groups)
 }
 
+/// Points spread over the faces of `body`, for [`surrounds`].
+pub(crate) fn points_on(body: &Body) -> Result<Vec<Vec3>> {
+    let samples = body.area_samples(body.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+    Ok(samples.points.iter().map(|p| Vec3::from(p.point)).collect())
+}
+
 /// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
 /// one refuses that, so it is measured turned over.
-fn signed_volume(piece: &Body) -> Result<f64> {
+pub(crate) fn signed_volume(piece: &Body) -> Result<f64> {
     match piece.validated_volume() {
         Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
         volume => volume,
@@ -1186,13 +1191,18 @@ fn signed_volume(piece: &Body) -> Result<f64> {
 
 /// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
 /// the solid's skin.
-fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
-    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
-    if !outer.contains(inner.min) || !outer.contains(inner.max) {
+pub(crate) fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
+    if !boxed_in(solid, void)? {
         return Ok(false);
     }
     let classes = solid.classify_points(points)?;
     Ok(classes.contains(&PointClass::Inside) && !classes.contains(&PointClass::Outside))
+}
+
+/// Whether the box of `void` lies in the box of `solid`: it can only then lie in the solid.
+pub(crate) fn boxed_in(solid: &Body, void: &Body) -> Result<bool> {
+    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
+    Ok(outer.contains(inner.min) && outer.contains(inner.max))
 }
 
 /// Whether `e`, or the watch, says to stop.
