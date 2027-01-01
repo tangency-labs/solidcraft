@@ -627,8 +627,9 @@ fn shown_tensor(app: &SolveApp, total: &Value) -> Option<[[f64; 3]; 3]> {
 fn shown_first_moments(total: &Value) -> Option<[f64; 3]> {
     let m = point(&total["first_moment_g_mm"])?;
     let m = [m.x, m.y, m.z];
-    let spread = tensor(&total["inertia_g_mm2"]).map_or(0.0, |i| (number(total, "mass_g") * (i[0][0] + i[1][1] + i[2][2])).max(0.0).sqrt());
-    let largest = m.iter().fold(spread, |most, x| most.max(x.abs()));
+    let mass = total["mass_g"].as_f64().unwrap_or(0.0);
+    let spread = tensor(&total["inertia_g_mm2"]).map_or(0.0f64, |i| (mass * (i[0][0] + i[1][1] + i[2][2])).max(0.0).sqrt());
+    let largest = m.iter().fold(spread, |most: f64, x| most.max(x.abs()));
     Some(m.map(|x| if x.abs() <= 1e-9 * largest { 0.0 } else { x }))
 }
 
