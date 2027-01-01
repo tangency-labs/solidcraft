@@ -44,6 +44,10 @@ struct Rim {
     points: Vec<P3>,
     off: f64,
     arc: Option<Arc>,
+    /// The faces it lies on.
+    on: Vec<u32>,
+    /// The edge's own tolerance (mm), where the kernel gives one: how far its curve may lie off the faces it is on.
+    tol: Option<f64>,
 }
 
 impl Rim {
@@ -67,6 +71,10 @@ impl Rim {
         let most = self.points.iter().map(|&p| line.off(p)).fold(0.0, f64::max);
         if self.round(line) {
             return [most, self.points.iter().map(|&p| line.off(p)).fold(f64::INFINITY, f64::min)];
+        }
+        // (an arc in a plane along the axis, as a convex or concave face ends in from toe to toe)
+        if let Some(arc) = self.arc.as_ref().filter(|arc| dot(arc.axis, line.way).abs() < 1e-12) {
+            return line.radii_in_plane(arc.axis, arc.center, |way| self.reach(way));
         }
         let nearest = |p: P3, q: P3| {
             let (a, d) = (line.across(p), vsub(line.across(q), line.across(p)));
@@ -96,6 +104,15 @@ impl Line {
     fn off(&self, p: P3) -> f64 {
         let w = self.across(p);
         dot(w, w).sqrt()
+    }
+
+    /// How far off the axis what lies in the plane through `at` with the normal `n` reaches at most and at least, the plane running
+    /// along the axis: by how far it reaches each way across the axis (`reach`, a unit vector's), and how far off that the plane is.
+    fn radii_in_plane(&self, n: P3, at: P3, reach: impl Fn(P3) -> f64) -> [f64; 2] {
+        let (off, aside) = (dot(vsub(at, self.at), n), cross(n, self.way));
+        let [far, back] = [aside, vscale(aside, -1.0)].map(|way| reach(way) - dot(self.at, way));
+        let (most, least) = (far.max(back), (-far).max(-back).max(0.0));
+        [most, least].map(|by| (off * off + by * by).sqrt())
     }
 
     /// The way out from the axis to where `points` come nearest it: to those within `near` of the
@@ -128,7 +145,8 @@ impl<'b> Skin<'b> {
         for (e, (on, points)) in body.edge_faces_and_points().into_iter().enumerate() {
             let points: Vec<P3> = points.into_iter().map(arr).collect();
             let first = *points.first()?;
-            for f in on {
+            let tol = body.edge_tolerance(e);
+            for &f in &on {
                 let (off, arc) = match body.edge_curve_kind(e) {
                     EdgeCurveKind::Line => (0.0, None),
                     EdgeCurveKind::Circle { center, axis, radius, span } => {
@@ -137,7 +155,7 @@ impl<'b> Skin<'b> {
                     }
                     _ => (chord, None),
                 };
-                faces.get_mut(f as usize)?.1.push(Rim { points: points.clone(), off, arc });
+                faces.get_mut(f as usize)?.1.push(Rim { points: points.clone(), off, arc, on: on.clone(), tol });
             }
         }
         faces.iter().all(|(_, rims)| !rims.is_empty()).then_some(Self { body, faces })
@@ -161,11 +179,26 @@ impl<'b> Skin<'b> {
         Some(rims.iter().map(|r| r.reach(way)).fold(f64::NEG_INFINITY, f64::max))
     }
 
+    /// [`Rim::radii`], an edge that lies on a cylinder round the axis at that one's radius, within its own tolerance: the arc a
+    /// length of a ring starts from is held as no circle under it, and the lines between its points come nearer the axis than
+    /// it does. Where the kernel gives no tolerance, the edge keeps [`Rim::radii`].
+    fn rim_radii(&self, rim: &Rim, line: &Line) -> [f64; 2] {
+        let round = |f: &u32| match self.faces.get(*f as usize)?.0 {
+            FaceSurface::Cylinder { origin, axis, radius } if line.along(arr(origin), arr(axis.vec())) => Some(radius),
+            _ => None,
+        };
+        let on_it = |r: &f64| rim.points.iter().all(|&p| (line.off(p) - r).abs() <= SLACK);
+        match (rim.on.iter().find_map(round).filter(on_it), rim.tol) {
+            (Some(r), Some(tol)) => [r + tol, r - tol],
+            _ => rim.radii(line),
+        }
+    }
+
     /// How far off the axis `line` face `f` reaches at most (never less) and at least (never more),
     /// each `None` where it is not read.
     fn radii(&self, f: usize, line: &Line) -> [Option<f64>; 2] {
         let Some((surface, rims)) = self.faces.get(f) else { return [None; 2] };
-        let edges = rims.iter().map(|r| r.radii(line)).fold([0.0_f64, f64::INFINITY], |[most, least], [m, l]| [most.max(m), least.min(l)]);
+        let edges = rims.iter().map(|r| self.rim_radii(r, line)).fold([0.0_f64, f64::INFINITY], |[most, least], [m, l]| [most.max(m), least.min(l)]);
         match *surface {
             FaceSurface::Plane { normal, point } => {
                 let (n, p) = (arr(normal.vec()), arr(point));
@@ -175,7 +208,9 @@ impl<'b> Skin<'b> {
                     let foot = vadd(line.at, vscale(line.way, dot(vsub(p, line.at), n) / square));
                     if self.holds(f, foot) { 0.0 } else { edges[1] }
                 } else if square.abs() < 1e-12 {
-                    dot(vsub(p, line.at), n).abs()
+                    // (the ends of a length of a ring lie in planes through the axis, but not on it)
+                    let reach = |way: P3| rims.iter().map(|r| r.reach(way)).fold(f64::NEG_INFINITY, f64::max);
+                    line.radii_in_plane(n, p, reach)[1]
                 } else {
                     return [Some(edges[0]), None];
                 };
@@ -643,17 +678,37 @@ fn proved(bead: &Body, part: &Body) -> Option<bool> {
     if !(0..other.faces.len()).all(away) {
         return Some(false);
     }
-    // no face of the part in the bead: a point of the bead off the part says it is all outside
+    // no face of the part in the bead: a point of the bead off the part says it is all outside. A point for each lump: what
+    // the planes and rounds above leave can be in several pieces (beside a bar, between two planes nearer than it is thick),
+    // and a lump in one of them says nothing of a lump in another
     let (lo, hi) = (arr(part_box.min), arr(part_box.max));
-    let middles: Vec<P3> = own
-        .faces
+    let lumps = bead.lumps().ok()?;
+    if lumps.len() <= 1 {
+        return off_part(&middles_of(&own), part, lo, hi);
+    }
+    for lump in &lumps {
+        if !off_part(&middles_of(&Skin::of(lump)?), part, lo, hi)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// A point in the middle of each edge of `skin`.
+fn middles_of(skin: &Skin) -> Vec<P3> {
+    skin.faces
         .iter()
         .flat_map(|(_, rims)| rims)
         .filter_map(|r| match r.points.as_slice() {
             [p, q] => Some(vscale(vadd(*p, *q), 0.5)),
             points => points.get(points.len() / 2).copied(),
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the lump of the points `middles` lies off `part`, whose box is `lo` to `hi`, no face of it being in the lump: as the
+/// first of them says that is not on the part's skin. `None` where all are.
+fn off_part(middles: &[P3], part: &Body, lo: P3, hi: P3) -> Option<bool> {
     if middles.iter().any(|p| (0..3).any(|k| p[k] < lo[k] - SLACK || p[k] > hi[k] + SLACK)) {
         return Some(true);
     }
@@ -667,6 +722,7 @@ fn proved(bead: &Body, part: &Body) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel::BoolOp;
 
     /// `1000 t (t - 1/4) (t - 1/2) (t - 3/4) (t - 1)` is 0 at every quarter and 3.2 at an eighth: no straight run. As
     /// control points of degree 5: `b_i` is the sum over `j` of `C(i, j) / C(5, j)` times the power's `a_j`.
@@ -683,5 +739,54 @@ mod tests {
         assert_eq!(row(1.0).straight(0.0, 1.0, 0.01), Some(false));
         assert_eq!(row(0.0).straight(0.0, 1.0, 0.01), Some(true));
         assert_eq!((read_in(3), read_in(5)), (4, 15));
+    }
+
+    /// A tube of `outer` and `inner` radius, round the Z axis, from z -5 to 25.
+    fn tube(outer: f64, inner: f64) -> Body {
+        let up: Vec3 = [0.0, 0.0, 1.0].into();
+        let out = solidcraft_kernel::cylinder([0.0, 0.0, -5.0].into(), up, outer, 30.0).unwrap();
+        let bore = solidcraft_kernel::cylinder([0.0, 0.0, -6.0].into(), up, inner, 32.0).unwrap();
+        solidcraft_kernel::boolean(&out, &bore, BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// A quarter of a ring round the Z axis, from radius `inner` to `outer` and from z 0 to 4. Its ends lie in the planes
+    /// x = 0 and y = 0, which pass through the axis.
+    fn quarter_ring(inner: f64, outer: f64) -> Body {
+        let up: Vec3 = [0.0, 0.0, 1.0].into();
+        let out = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), up, outer, 6.0).unwrap();
+        let bore = solidcraft_kernel::cylinder([0.0, 0.0, -2.0].into(), up, inner, 8.0).unwrap();
+        let ring = solidcraft_kernel::boolean(&out, &bore, BoolOp::Cut).unwrap().unwrap();
+        let quarter = solidcraft_kernel::box_solid([0.0, 0.0, 0.0].into(), [outer + 1.0, outer + 1.0, 4.0].into()).unwrap();
+        solidcraft_kernel::boolean(&ring, &quarter, BoolOp::Intersect).unwrap().unwrap()
+    }
+
+    /// A length of a ring is told clear of the tube it lies on, though its two ends lie in planes through the tube's axis: the
+    /// ends themselves come no nearer to it than the tube's skin. One 0.05 mm into the wall is not, and one in the bore is.
+    #[test]
+    fn a_piece_of_a_ring_is_clear_of_the_tube_beside_it_w215() {
+        let thick = tube(10.0, 8.0);
+        assert!(clear(&quarter_ring(10.0, 12.0), &thick), "on the skin");
+        assert!(clear(&quarter_ring(10.05, 12.0), &thick), "0.05 mm off it");
+        assert!(!clear(&quarter_ring(9.95, 12.0), &thick), "0.05 mm into the wall");
+        assert!(clear(&quarter_ring(1.0, 5.0), &tube(10.0, 9.5)), "in the bore");
+    }
+
+    /// A bead of two lengths, one on each side of a 30 mm bar and narrower than it, and a block that holds the one on +y whole, with
+    /// no face within 2 mm of it: no face of the block comes into the room beside the bar that the bead lies in. That room is in
+    /// two pieces, so the other length, off the block, must not answer for both.
+    #[test]
+    fn a_bead_of_two_lumps_one_of_them_inside_the_part_is_not_clear_w215() {
+        let up: Vec3 = [0.0, 0.0, 1.0].into();
+        let outer = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), up, 19.0, 5.0).unwrap();
+        let bore = solidcraft_kernel::cylinder([0.0, 0.0, -2.0].into(), up, 15.05, 7.0).unwrap();
+        let ring = solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+        let piece = |y_lo: f64, y_hi: f64| {
+            let window = solidcraft_kernel::box_solid([-2.7, y_lo, 0.0].into(), [2.7, y_hi, 4.0].into()).unwrap();
+            solidcraft_kernel::boolean(&ring, &window, BoolOp::Intersect).unwrap().unwrap()
+        };
+        let bead = solidcraft_kernel::boolean(&piece(0.0, 20.0), &piece(-20.0, 0.0), BoolOp::Union).unwrap().unwrap();
+        assert_eq!(bead.lumps().unwrap().len(), 2, "two lumps");
+        let block = solidcraft_kernel::box_solid([-4.0, 13.0, -2.0].into(), [4.0, 21.0, 8.0].into()).unwrap();
+        assert!(!clear(&bead, &block), "a lump inside the block is not clear");
     }
 }
