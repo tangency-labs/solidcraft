@@ -798,9 +798,10 @@ edge as the ball touching S there and the run's other face is smaller than its o
 where the two reaches overlap. Each run is then rounded alone on a copy of the body and the copies
 are united (ops `blend/apart_joined.rs`), as a concave round only adds material; the crease between
 the rounds must run out onto the faces they are rounded against, or the blend is refused. Two runs
-that cross at every opening they share (the feet of a slot narrower than the rounds) are not this
-case, and nor is a request with a convex edge or on a sheet. Not built: rounds asked one after the other, where the
-second meets the first as a face of the body. Tests: `solidcore-ops/tests/blend.rs`
+that share two or more openings and cross at every one (the feet of a slot narrower than the rounds)
+are not this case, and nor is a request with a convex edge or on a sheet; a crossing at the only
+opening two runs share is. Not built: rounds asked one after the other, where the second meets the
+first as a face of the body. Tests: `solidcore-ops/tests/blend.rs`
 `rounds_at_a_pockets_foot_that_cross_at_a_bore_build_together` and
 `whether_rounds_cross_at_a_bore_is_read_from_the_body`.
 

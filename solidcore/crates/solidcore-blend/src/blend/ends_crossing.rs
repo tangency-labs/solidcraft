@@ -199,6 +199,12 @@ pub fn may_apply(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<bool> {
 }
 
 impl Opening {
+    /// How long the way is, each of its edges one.
+    #[allow(clippy::cast_precision_loss, reason = "a face's edges are few")]
+    fn length(&self) -> f64 {
+        self.path.len() as f64
+    }
+
     /// The point `s` along the way, the whole part of `s` its edge and the rest how far along
     /// that, and the radius of the ball that touches the face there and the other face `other`:
     /// at most `cap`.
@@ -244,8 +250,7 @@ impl Opening {
         other: FaceId,
         size: f64,
     ) -> Result<Option<f64>> {
-        #[allow(clippy::cast_precision_loss, reason = "a face's edges are few")]
-        let whole = self.path.len() as f64;
+        let whole = self.length();
         let place = |walked: f64| if which == 0 { walked } else { whole - walked };
         let mut near = 0.0;
         while near < whole {
@@ -309,16 +314,20 @@ impl Opening {
         if p.distance(q) <= b.tolerance() {
             return Ok(None);
         }
-        // between the two both balls are smaller than their rounds, the first growing and the
-        // second shrinking
-        let (mut lo, mut hi) = (from, to);
+        // the two balls are one size somewhere between the reaches of rounds of the larger radius,
+        // the first ball growing and the second shrinking; what rounds of two radii overlap in
+        // need not hold that point
+        let cap = first.max(second);
+        let mut lo = self.reach(k, b, 1, h, cap)?.unwrap_or(0.0);
+        let mut hi = self
+            .reach(k, b, 0, g, cap)?
+            .unwrap_or_else(|| self.length());
         let mut met = None;
         for _ in 0..HALVINGS {
             let mid = 0.5 * (lo + hi);
-            let (Some((at, one)), Some((_, two))) = (
-                self.ball(k, b, mid, g, first)?,
-                self.ball(k, b, mid, h, second)?,
-            ) else {
+            let (Some((at, one)), Some((_, two))) =
+                (self.ball(k, b, mid, g, cap)?, self.ball(k, b, mid, h, cap)?)
+            else {
                 return Ok(None);
             };
             met = Some((at, one.max(two)));

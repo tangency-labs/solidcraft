@@ -40141,19 +40141,32 @@ fn whether_rounds_cross_at_a_bore_is_read_from_the_body() {
         .collect();
     let meets = 5.05_f64.sqrt() - 0.5;
     let margin = 1000.0 * brep.tolerance();
-    let mut at = |r: f64| crossing(&k, &mut brep, &picks, &vec![r; picks.len()]).unwrap();
+    let mut at = |one: f64, other: f64| {
+        let radii: Vec<f64> = (0..picks.len())
+            .map(|i| if i < left.len() { one } else { other })
+            .collect();
+        crossing(&k, &mut brep, &picks, &radii).unwrap()
+    };
     for r in [0.5, 1.5, meets - 1e-4] {
-        assert_eq!(at(r), None, "{r}");
+        assert_eq!(at(r, r), None, "{r}");
     }
-    for r in [meets + 1e-4, 2.0, 2.2] {
-        let met = at(r).unwrap_or_else(|| panic!("{r}: no crossing"));
+    // where rounds of two radii overlap need not hold the point at which the two balls are one
+    // size
+    for (one, other) in [
+        (meets + 1e-4, meets + 1e-4),
+        (2.0, 2.0),
+        (2.2, 2.2),
+        (2.2, 1.5),
+        (1.5, 2.2),
+    ] {
+        let met = at(one, other).unwrap_or_else(|| panic!("{one}, {other}: no crossing"));
         assert!(
             (met.at - Vec3::new(-5.0, 0.0, -0.2)).length() < 1e-6,
-            "{r}: {met:?}"
+            "{one}, {other}: {met:?}"
         );
         assert!(
             (met.apart_up_to - (meets - margin)).abs() < 1e-6,
-            "{r}: {met:?}"
+            "{one}, {other}: {met:?}"
         );
     }
 }
