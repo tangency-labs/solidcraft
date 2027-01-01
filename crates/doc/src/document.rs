@@ -1610,19 +1610,19 @@ impl FlangeEdge {
     }
 }
 
-/// Where an edge flange's set-backs are measured from on an edge part of which an earlier flange
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
 /// stands on. With either of the last two, the flange takes the free part of the edge it was
 /// picked on and never starts inside the other flange.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SetbackFrom {
-    /// As the edge was read before this was saved (#46502): from the ends of the whole edge where
-    /// the earlier flange leaves it one line, from those of the free part where it parts it.
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
     #[default]
     AsSaved,
-    /// The ends of the edge as the sheet's outline has it, under the earlier flange too.
+    /// The end of the whole edge, past the earlier flange.
     WholeEdge,
-    /// The ends of the free part the flange is on.
+    /// The end of the free part the flange is on.
     FreePart,
 }
 
@@ -4107,11 +4107,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
-        /// For each of `edges`, by place, where its set-backs are measured from when an earlier
-        /// flange stands on part of the same edge (#46502). Empty, or `as_saved`: the edge is read
-        /// as designs saved before had it.
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        setback_from: Vec<SetbackFrom>,
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {

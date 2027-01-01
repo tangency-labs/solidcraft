@@ -2543,30 +2543,34 @@ struct FlangePick {
 /// built on, even one that runs into the other flange. Where it found none, it had no result to
 /// keep: it takes the free part too, and its set-backs are measured from that part's ends, as they
 /// were wherever such a flange did build beside another.
-fn flange_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3, from: crate::SetbackFrom) -> Result<FlangePick> {
-    let whole = |edge| FlangePick { edge, gaps: (0.0, 0.0) };
-    let as_it_was = || surface_edge_pick(st, sk, name, p).map(whole);
-    let Some(parted) = sk.parted_beside_flanges() else { return as_it_was() };
-    if from == crate::SetbackFrom::AsSaved {
-        let found = as_it_was();
-        return if found.is_ok() { found } else { surface_edge_pick(st, &parted, name, p).map(whole).or(found) };
+fn flange_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3, from: [crate::SetbackFrom; 2]) -> Result<FlangePick> {
+    let parted = sk.parted_beside_flanges();
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p);
+    let edge = match &parted {
+        None => read(sk)?,
+        Some(parted) if from == [crate::SetbackFrom::AsSaved; 2] => read(sk).or_else(|why| read(parted).map_err(|_| why))?,
+        Some(parted) => read(parted)?,
+    };
+    let mut gaps = (0.0, 0.0);
+    if from.contains(&crate::SetbackFrom::WholeEdge) {
+        let whole = sk.inside_whole_edge(&edge);
+        let gap = |from, whole| if from == crate::SetbackFrom::WholeEdge { whole } else { 0.0 };
+        gaps = (gap(from[0], whole.0), gap(from[1], whole.1));
     }
-    let edge = surface_edge_pick(st, &parted, name, p)?;
-    let gaps = if from == crate::SetbackFrom::WholeEdge { sk.inside_whole_edge(&edge) } else { (0.0, 0.0) };
     Ok(FlangePick { edge, gaps })
 }
 
 /// What a new edge flange on the edge at `p`, named `name`, of a sheet in `st` saves of where its
-/// set-backs are measured from: as they were before that was saved (#46502), from the whole edge
-/// where the sheet has it in one line under an earlier flange and it was read so, else from the
-/// free part.
-pub fn new_setback_from(st: &ModelState, name: Option<&String>, p: Vec3) -> crate::SetbackFrom {
-    let whole = st.surface_sheets.iter().any(|sk| {
-        sk.parted_beside_flanges()
-            .and_then(|parted| surface_edge_pick(st, &parted, name, p).ok())
-            .is_some_and(|part| sk.inside_whole_edge(&part) != (0.0, 0.0) && surface_edge_pick(st, sk, name, p).is_ok())
+/// set-backs are measured from: as they were before that was saved (#46502). That is the whole
+/// edge's end where the edge was read on past the end of its free part, under an earlier flange,
+/// else the free part's.
+pub fn new_setback_from(st: &ModelState, name: Option<&String>, p: Vec3) -> [crate::SetbackFrom; 2] {
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p).ok();
+    let past = st.surface_sheets.iter().find_map(|sk| {
+        let (part, was) = (read(&sk.parted_beside_flanges()?)?, read(sk)?);
+        Some([(part.b, was.b), (part.a, was.a)].map(|(part, was)| part.dist(was) > 1e-6))
     });
-    if whole { crate::SetbackFrom::WholeEdge } else { crate::SetbackFrom::FreePart }
+    past.unwrap_or_default().map(|past| if past { crate::SetbackFrom::WholeEdge } else { crate::SetbackFrom::FreePart })
 }
 
 /// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
@@ -3630,10 +3634,10 @@ fn flange_ends(
 }
 
 /// Where the set-backs of edge `k` of the edge flange `f` are measured from.
-fn setback_from(f: &Feature, k: usize) -> crate::SetbackFrom {
+fn setback_from(f: &Feature, k: usize) -> [crate::SetbackFrom; 2] {
     match &f.kind {
         FeatureKind::SheetFlange { setback_from, .. } => setback_from.get(k).copied().unwrap_or_default(),
-        _ => crate::SetbackFrom::default(),
+        _ => Default::default(),
     }
 }
 

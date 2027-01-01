@@ -357,6 +357,9 @@ fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
 
+/// How far (mm) a bend's ends, worked out from its joint, may lie off the edge it stands on.
+const ON_EDGE: f64 = 1e-6;
+
 /// How near an end of a bend's sharp the outline of its panel turns for the edge there to be the
 /// end of the bend's strip (mm): a set-back this small leaves no step the outline keeps.
 const AT_SET_BACK: f64 = 1e-4;
@@ -979,22 +982,31 @@ impl SurfaceSheet {
     /// `b` are set back (`kept_ends`).
     fn bends_along(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = ((f64, f64), (bool, bool))> + '_ {
         let t = self.sheet.thickness;
+        self.bends_beside(i, a, b, d).filter(move |(off, _, _)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, _)| bend)
+    }
+
+    /// The bends of panel `i` parallel to its edge `a`–`b` (way `d`), on or off the edge's line: how
+    /// far inside that line each starts, its stretch as [`SurfaceSheet::bends_along`] has it, and
+    /// how far its panels' sharp lies from its start.
+    fn bends_beside(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = (f64, ((f64, f64), (bool, bool)), f64)> + '_ {
+        let t = self.sheet.thickness;
         self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
-            let length = match &joint.kind {
-                JointKind::Bend(bend) => Some(bend.length),
+            let bend = match &joint.kind {
+                JointKind::Bend(bend) => Some((bend.length, (bend.radius + t) * (0.5 * bend.angle).tan())),
                 _ => None,
             };
             [(&joint.a, 1.0), (&joint.b, -1.0)].into_iter().filter(move |(an, _)| an.panel == i).filter_map(move |(an, side)| {
+                let (length, sharp) = bend?;
                 let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
                 let (oa, ob) = (off(a), off(b));
-                if !((oa - ob).abs() <= 1e-6 && oa >= -1e-6 && oa <= t + 1e-6) {
+                if (oa - ob).abs() > 1e-6 {
                     return None;
                 }
                 let at = |along: f64| (an.origin + an.dir * along - a).dot(d);
                 let kept = |end: bool| self.kept_ends.contains(&(j, end));
-                let (near, far) = ((at(0.0), kept(false)), (at(length?), kept(true)));
+                let (near, far) = ((at(0.0), kept(false)), (at(length), kept(true)));
                 let (lo, hi) = if near.0 <= far.0 { (near, far) } else { (far, near) };
-                Some(((lo.0, hi.0), (lo.1, hi.1)))
+                Some((oa, ((lo.0, hi.0), (lo.1, hi.1)), sharp))
             })
         })
     }
@@ -1026,15 +1038,43 @@ impl SurfaceSheet {
         self.set_panel_region(edge.panel, region, origins).ok()
     }
 
-    /// How far the free edge `edge` starts and ends inside the straight edge of its panel's outline
-    /// it is a stretch of, as [`FlangeEnds`] has the two ends: nothing where it is all of it.
+    /// How far inside the whole edge it is a part of the free edge `edge` starts and ends, as
+    /// [`FlangeEnds`] has the two ends. The whole edge runs on past a set-back flange that stands
+    /// on it, also where that flange moved its stretch of the outline out or in, to the next
+    /// corner: so it is the same however the other flange is bent.
     pub(crate) fn inside_whole_edge(&self, edge: &FreeEdge) -> (f64, f64) {
-        let whole = self
-            .sheet
-            .panels
-            .get(edge.panel)
-            .and_then(|panel| solidcraft_feature_sheet_metal::flat::stretch_through(&panel.region.outer, &panel.region.holes, edge.a, edge.b));
-        whole.map_or((0.0, 0.0), |[x, y]| (y.dist(edge.b), x.dist(edge.a)))
+        let (a, b) = (edge.a, edge.b);
+        let (Some(d), Some(panel)) = ((b - a).normalized(), self.sheet.panels.get(edge.panel)) else { return (0.0, 0.0) };
+        let len = a.dist(b);
+        // What runs on along the edge's line, each with whether it does so from its low and its
+        // high end: the outline's own lines, and the bends from their set-back ends.
+        let mut on: Vec<((f64, f64), (bool, bool), bool)> = std::iter::once(&panel.region.outer)
+            .chain(&panel.region.holes)
+            .flat_map(|l| &l.segs)
+            .filter_map(|s| match *s {
+                Seg2::Line { a: x, b: y } if d.cross(x - a).abs() <= ON_EDGE && d.cross(y - a).abs() <= ON_EDGE => {
+                    let (x, y) = ((x - a).dot(d), (y - a).dot(d));
+                    Some(((x.min(y), x.max(y)), (true, true), true))
+                }
+                _ => None,
+            })
+            .collect();
+        on.extend(
+            self.bends_beside(edge.panel, a, b, d).filter(|(off, _, sharp)| off.abs() <= sharp + ON_EDGE).map(|(_, (at, kept), _)| (at, kept, false)),
+        );
+        // From the place `from` up, or down where the stretches are turned round.
+        let end = |from: f64, up: bool| {
+            let mut at = from;
+            while let Some(next) = on.iter().find_map(|&((lo, hi), (low, high), line)| {
+                let (lo, hi, runs) = if up { (lo, hi, low) } else { (-hi, -lo, high) };
+                let meets = if line { lo <= at + ON_EDGE } else { (lo - at).abs() <= ON_EDGE };
+                (runs && meets && hi > at + ON_EDGE).then_some(hi)
+            }) {
+                at = next;
+            }
+            at - from
+        };
+        (end(len, true), end(0.0, false))
     }
 
     /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
@@ -5789,7 +5829,7 @@ impl FlangeEnds {
     pub(crate) fn from_outside(self, gaps: (f64, f64)) -> FlangeEnds {
         let inside = |setback: f64, gap: f64| match setback - gap {
             _ if gap <= 0.0 || setback <= 0.0 => setback,
-            left if left.abs() <= AT_CORNER => f64::MIN_POSITIVE,
+            left if left.abs() <= ON_EDGE => f64::MIN_POSITIVE,
             left => left.max(0.0),
         };
         FlangeEnds { setback: (inside(self.setback.0, gaps.0), inside(self.setback.1, gaps.1)), ..self }

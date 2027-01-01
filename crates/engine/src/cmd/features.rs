@@ -1723,7 +1723,7 @@ pub(super) fn flange_setback_from(
     old: Option<&solidcraft_doc::Feature>,
     edges: &[solidcraft_doc::FlangeEdge],
     names: &[String],
-) -> Vec<solidcraft_doc::SetbackFrom> {
+) -> Vec<[solidcraft_doc::SetbackFrom; 2]> {
     let had = old.and_then(|f| match &f.kind {
         FeatureKind::SheetFlange { setback_from, .. } => Some(setback_from),
         _ => None,
@@ -1735,7 +1735,7 @@ pub(super) fn flange_setback_from(
             None => solidcraft_doc::new_setback_from(st, names.get(k), e.point.0),
         })
         .collect();
-    if from.iter().all(|from| *from == solidcraft_doc::SetbackFrom::AsSaved) { Vec::new() } else { from }
+    if from.iter().flatten().all(|from| *from == solidcraft_doc::SetbackFrom::AsSaved) { Vec::new() } else { from }
 }
 
 /// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before

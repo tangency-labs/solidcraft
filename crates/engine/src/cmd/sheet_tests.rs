@@ -22451,7 +22451,7 @@ fn flange_runs(s: &mut Session, name: &str) -> (f64, f64) {
 }
 
 /// The `setback_from` of the edge flange named `name`.
-fn measured_from(s: &Session, name: &str) -> Vec<solidcraft_doc::SetbackFrom> {
+fn measured_from(s: &Session, name: &str) -> Vec<[solidcraft_doc::SetbackFrom; 2]> {
     match &s.doc.features.iter().find(|f| f.name == name).unwrap().kind {
         solidcraft_doc::FeatureKind::SheetFlange { setback_from, .. } => setback_from.clone(),
         other => panic!("{other:?}"),
@@ -22532,11 +22532,22 @@ fn a_second_edge_flanges_set_back_says_where_it_is_measured_from() {
         let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
         let z = if up { 2.0 } else { 0.0 };
         run(&mut s, "sheet.flange", json!({"edges": [[120, 0, z]], "height": 30, "start_setback": 60, "name": "Second"}));
-        assert_eq!((measured_from(&s, "Second"), flange_runs(&mut s, "Second")), (vec![from], (start, 200.0)), "{what}");
+        assert_eq!((measured_from(&s, "Second"), flange_runs(&mut s, "Second")), (vec![[from, FreePart]], (start, 200.0)), "{what}");
         run(&mut s, "timeline.edit", json!({"feature": "Second", "set": {"height": "35 mm"}}));
-        assert_eq!((measured_from(&s, "Second"), flange_runs(&mut s, "Second")), (vec![from], (start, 200.0)), "{what}, edited");
+        assert_eq!((measured_from(&s, "Second"), flange_runs(&mut s, "Second")), (vec![[from, FreePart]], (start, 200.0)), "{what}, edited");
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        assert_eq!((measured_from(&reopened, "Second"), flange_runs(&mut reopened, "Second")), (vec![from], (start, 200.0)), "{what}, reopened");
+        assert_eq!(
+            (measured_from(&reopened, "Second"), flange_runs(&mut reopened, "Second")),
+            (vec![[from, FreePart]], (start, 200.0)),
+            "{what}, reopened"
+        );
+    }
+    // Measured from the whole edge, it stays where it is when the first is bent another way.
+    let mut s = plate_with_a_flange_on_part_of_its_edge("inside", true, (0.0, 40.0));
+    run(&mut s, "sheet.flange", json!({"edges": [[120, 0, 2]], "height": 30, "start_setback": 60, "name": "Second"}));
+    for position in ["outside", "material_outside", "middle", "tangent"] {
+        run(&mut s, "timeline.edit", json!({"feature": "First", "set": {"position": position}}));
+        assert_eq!(flange_runs(&mut s, "Second"), (60.0, 200.0), "first {position}");
     }
     // A set-back no longer than the first flange never starts the second inside it.
     for (set_back, start) in [(10, 40.0), (40, 40.0), (41, 41.0)] {
@@ -22569,7 +22580,7 @@ fn a_second_edge_flange_saved_before_stays_where_it_was_built() {
     set(&mut old, "35 mm");
     set(&mut old, "30 mm");
     assert!((volume(&mut old) - 54_591.929).abs() < 1e-3, "{}", volume(&mut old));
-    assert_eq!(measured_from(&old, "Second"), Vec::new());
+    assert!(measured_from(&old, "Second").is_empty());
     run(&mut old, "timeline.edit", json!({"feature": "Second", "set": {"edges": [[130, 0, 2]]}}));
     assert_eq!(flange_runs(&mut old, "Second"), (40.0, 200.0));
     assert_by_hand(&mut old, &[(40.0, 5.0), (160.0, 0.0)], "picked anew");
