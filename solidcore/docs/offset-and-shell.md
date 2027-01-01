@@ -900,7 +900,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   surface also where it runs on into the part and crosses the whole thickness of a second wall
   standing on the open face (a bar through the flat end of another); an end on a wall's own
   surface run on, over a ledge narrower than the wall; the step at a round's tangent edge on the
-  open face. So is a point its own face does not hold
+  open face. The point of a face is one its trimmed face holds (`cavity::point_on_face`): the
+  kernel's point inside a face is read from its loops along a line, and beside a place narrower
+  than the tolerance, as where a hole's inset ends 0.002 under the opening, it can lie on the
+  surface far past the face, in a wall. It is known by its distance from the trimmed face, and
+  the next of the line points that lies on the face is taken
+  (`a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed`). So is a point its own
+  face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
   `solidcore-ops/src/offset/tests.rs`). One cavity is not asked at all: the one
   `offset_executive/lost_bores.rs` makes first, for a hole across the rim whose wall reaches the

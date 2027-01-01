@@ -33208,6 +33208,39 @@ impl HoledCone {
     }
 }
 
+/// A cone with a hole across it, open at the top, whose hole's inset ends 0.002 under the
+/// opening: 141.68281731893487 + 16.458210406760475 + 49.17959033995042 = 207.32061806564577,
+/// under the top at 207.32262749821172. The hollow passes over the hole's wall in a sheet that
+/// thin, and the kernel's point inside a face of the hole's inset lay on its surface 37.5 past
+/// the face, in the cone's wall, 15.5 from its outside: the look for a hollow that runs into a
+/// wall took it for one and refused a shell that is right. What is right is the sum over thin
+/// slices of the cones next to this.
+#[test]
+fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
+    all_fixes();
+    let holed = HoledCone {
+        cone: [
+            198.249_583_122_757_49,
+            149.862_844_352_304_1,
+            207.322_627_498_211_72,
+        ],
+        hole: [0.0, 141.682_817_318_934_87, 16.458_210_406_760_475],
+    };
+    let t = 49.179_590_339_950_42;
+    let h = holed.cone[2];
+    let crest = holed.hole[1] + holed.hole[2] + t;
+    assert!(h - crest > 0.002 && h - crest < 0.0021, "{crest}");
+    let b = holed.body();
+    let solid = holed.inside(0.0, 0.0, h);
+    assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
+    let o = order(&b);
+    let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+    shell(&b, &o, &[top], -t).unwrap_or_else(|e| panic!("{e}"));
+    let hollow = holed.inside(t, t, h);
+    let got = volume(&b);
+    assert!(rel(got, solid - hollow) < 1e-6, "{got}, hollow {hollow}");
+}
+
 /// solidcraft#43193: a cone with a hole across it, shelled inward. The wall round the hole parts the
 /// hollow, and where one of its pockets did not close, the shell came out wrong and sound:
 ///
