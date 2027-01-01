@@ -1,23 +1,25 @@
-//! An End on a ridge: the blended edge stops at a vertex `V` of four edges, where its two side
-//! edges lie on two different end faces and those faces meet along the fourth edge.
+//! An End on a ridge or in a valley: the blended edge stops at a vertex `V` of four edges, where
+//! its two side edges lie on two different end faces and those faces meet along the fourth edge.
 //!
 //! In the plane square to the blended edge, with `V` the origin, the blend covers part of the
 //! sector between the unit rays `b_0`, `b_1` its two side faces leave the edge along. With
 //! `u` the blended edge's direction out of the part it runs along, the plane of end face `i`
 //! stands over the point `w` of that section at the height `h_i(w) = -(n_i . w) / (n_i . u)`.
 //! Side edge `i` is where end face `i` meets side face `i`, so the rail on side face `i` ends on
-//! it only while end face `i` is the lower of the two there. Where
+//! end face `i`. With `g_i = h_0(b_i) - h_1(b_i)`, neither end face alone ends both rails where
 //!
 //! ```text
-//! h_0(b_0) < h_1(b_0)   and   h_1(b_1) < h_0(b_1)
+//! g_0 < 0 < g_1   (a ridge: each rail ends on the lower plane there)
+//! g_1 < 0 < g_0   (a valley: each rail ends on the higher one)
 //! ```
 //!
-//! neither end face alone ends both rails: continued to the other rail, it stands past that
-//! rail's side face. The end is then the lower of the two planes, on both of them. They cross
-//! along the fourth edge's line, which passes `V` into the sector along
-//! `w* = g_1 b_0 - g_0 b_1`, `g_i = h_0(b_i) - h_1(b_i)` (`g_0 < 0 < g_1`, and `h_0 - h_1` is
-//! linear, so it vanishes on `w*`). The end rib passes from one end face to the other at `S`,
-//! where that line meets the blend's section.
+//! The end is then the lower of the two planes all over the section on a ridge, and the higher
+//! one in a valley, on both of them. One face continued to the other rail ends past that rail's
+//! side edge on a ridge, and short of it in a valley, where the blend closes all the same with a
+//! slightly wrong volume. The planes cross along the fourth edge's line, which passes `V` into
+//! the sector along `w* = |g_1| b_0 + |g_0| b_1` (`h_0 - h_1` is linear and vanishes on it). The
+//! end rib passes from one end face to the other at `S`, where that line meets the blend's
+//! section.
 //!
 //! The height is measured along the edge and the argument never says on which side the material
 //! is, so it is the same for a blend that adds material and for one that takes it away.
@@ -37,7 +39,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
-/// Where the end rib and the cap of an End on a ridge pass from one end face to the other.
+/// Where the end rib and the cap of an End on a ridge or in a valley pass from one end face to the other.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct RidgeEnd {
     /// The end faces across the corner's first and second side edges.
@@ -46,7 +48,7 @@ pub(super) struct RidgeEnd {
     pub(super) side_edge: EdgeId,
     /// V's point.
     pub(super) at: Point3,
-    /// S: the ridge's line continued past V, on the blend.
+    /// S: the line the end faces share, continued past V, on the blend.
     pub(super) split: Point3,
     /// The largest distance from V to S and to the two rails' ends: how far the end faces'
     /// surfaces are needed past V.
@@ -100,8 +102,8 @@ impl Wedge {
     }
 
     /// S for the offsets `r` of the blend's centre from the two side planes, or `None` where one
-    /// end plane holds the end: within `tol` of both rails' ends on it, or below the other plane
-    /// over both rays.
+    /// end plane holds the end: within `tol` of both rails' ends on it, or on the same side of
+    /// the other plane over both rays.
     fn split(&self, r: [f64; 2], section: Section, tol: f64) -> Option<Split> {
         let ([b0, b1], [r0, r1]) = (self.b, r);
         let [[h00, h01], [h10, h11]] = self.heights;
@@ -112,12 +114,14 @@ impl Wedge {
         let roomy = f0 > tol && f1 > tol;
         // how far the first end plane stands over the second at the two rails
         let (g0, g1) = (h00 - h10, h01 - h11);
-        let ridge = g0 * f0 < -tol && g1 * f1 > tol;
-        if !roomy || !ridge {
+        let (d0, d1) = (g0 * f0, g1 * f1);
+        let ridge = d0 < -tol && d1 > tol;
+        let valley = d0 > tol && d1 < -tol;
+        if !roomy || !(ridge || valley) {
             return None;
         }
-        // the ridge's ray in the section
-        let (a0, a1) = (g1, -g0);
+        // the crossing's ray in the section
+        let (a0, a1) = (g1.abs(), g0.abs());
         let ray = b0 * a0 + b1 * a1;
         let length = ray.length();
         let s = match section {
@@ -182,8 +186,8 @@ fn section_of(solver: &SolverObject) -> Result<Option<(Section, [f64; 2])>> {
     })
 }
 
-/// Whether the corner at `vertex`, of four edges, is an End on a ridge (module docs), and where
-/// it passes from one end face to the other. `sides` are the side edges' uses on the two end
+/// Whether the corner at `vertex`, of four edges, is an End on a ridge or in a valley (module
+/// docs), and where it passes from one end face to the other. `sides` are the side edges' uses on the two end
 /// faces, `filleted` the blended edge's use. `None` for every other corner, whose End stays as
 /// it was.
 ///
@@ -331,9 +335,10 @@ mod tests {
                 Wedge::new([X, b1], Z, [n0, n1])
                     .unwrap()
                     .split([0.8, 0.8], Section::Arc, 1e-6);
-            // a plane falling along one ray falls along the other too below 90 degrees
-            let ridge = 0.7 > 1.9 * cos && 1.9 > 0.7 * cos;
-            assert_eq!(found.is_some(), ridge, "{degrees}");
+            // a plane falling along one ray falls along the other too below 90 degrees: at 30
+            // the second is the lower over both
+            let both = 0.7 > 1.9 * cos && 1.9 > 0.7 * cos;
+            assert_eq!(found.is_some(), both, "{degrees}");
             let Some(found) = found else { continue };
             let s = found.split;
             let centre = Vec3::new(0.8 * (1.0 + cos) / sin, 0.8, 0.0);
@@ -344,20 +349,36 @@ mod tests {
         }
     }
 
-    /// The other way up (a valley), each end face alone ends both rails inside the side faces:
-    /// not a ridge. Nor is one end plane over both rays, nor two that agree within the tolerance.
+    /// The other way up: the planes rise, `z = x` and `z = y`, and the end is `max(x, y)`. It
+    /// passes the same point of the section, as far over V as the ridge's lies under it.
     #[test]
-    fn ends_one_face_can_hold_are_no_ridge() {
+    fn a_valley_is_split_where_its_planes_cross() {
+        let r = 0.5;
+        let valley = Wedge::new([X, Y], Z, [Z - X, Z - Y]).unwrap();
+        for (section, x) in [
+            (Section::Arc, r * (1.0 - 0.5_f64.sqrt())),
+            (Section::Segment, r / 2.0),
+        ] {
+            let found = valley.split([r, r], section, 1e-6).unwrap();
+            assert!((found.split - Vec3::new(x, x, x)).length() < 1e-14);
+            assert!((found.rails[0] - Vec3::new(r, 0.0, r)).length() < 1e-14);
+            assert!((found.rails[1] - Vec3::new(0.0, r, r)).length() < 1e-14);
+        }
+    }
+
+    /// One end plane over both rays is neither, nor are two that agree within the tolerance.
+    #[test]
+    fn ends_one_face_can_hold_are_not_split() {
         let none = |n: [Vec3; 2]| {
             Wedge::new([X, Y], Z, n)
                 .unwrap()
                 .split([0.5, 0.5], Section::Arc, 1e-6)
                 .is_none()
         };
-        assert!(none([Z - X, Z - Y]));
         assert!(none([Z, Z]));
         assert!(none([X + Y + Z, Z]));
         assert!(none([X * 1e-7 + Z, Y * 1e-7 + Z]));
+        assert!(none([Z - X * 1e-7, Z - Y * 1e-7]));
         // an end plane along the edge never crosses it
         assert!(Wedge::new([X, Y], Z, [X, Y + Z]).is_none());
     }
