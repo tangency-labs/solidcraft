@@ -8,6 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::note::JointKind;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
 use super::drawing_dimension::{ArrowResult, CandidateResult, CentrePickParam, CornerParam, EdgeParam};
@@ -66,6 +67,11 @@ impl JsonSchema for ContentParam {
             "anyOf": [{"type": "string"}, {"type": "array"}]
         })
     }
+}
+
+/// Omit to keep the current kind on edit. Null makes the designation an ordinary note.
+fn joint_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["folded", "pressed", null]})
 }
 
 /// A note's alignment as a command takes it: `left`, `centre` (or `center`) or `right`, the title
@@ -131,14 +137,18 @@ pub struct AddParams {
     /// Where it sits on paper, in millimetres from its sheet's lower-left corner, or from its view's centre.
     pub at: [f64; 2],
     pub content: ContentParam,
+    /// On an edge, print the joint kind before the single line of plain text in content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "joint_schema")]
+    pub joint: Option<JointKind>,
     /// The height of its capitals on paper, in millimetres: 0.5 to 100.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.5, max = 100.0))]
     pub cap_mm: Option<f64>,
     /// The width its lines wrap to on paper, in millimetres: 1 to 5000. A line longer than that breaks
     /// between words; a word wider stands on a line of its own. None: each line is as long as its text.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 1.0, max = 5000.0))]
     pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place: `left` (the default: the note starts where it is placed), `centre` or `right`.
     /// Each line of a note with several stands the same way: starting at the place for `left`, centred on it for `centre`, ending at it for `right`.
@@ -187,13 +197,17 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ContentParam")]
     pub content: Option<ContentParam>,
+    /// Keep the same edge and designation. Null removes the joint kind.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "joint_schema")]
+    pub joint: Option<Option<JointKind>>,
     /// Its text height, or `null` for the drawing's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<f64>")]
+    #[schemars(with = "Option<f64>", range(min = 0.5, max = 100.0))]
     pub cap_mm: Option<Option<f64>>,
     /// The width its lines wrap to, or `null` for lines as long as its text.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<f64>")]
+    #[schemars(with = "Option<f64>", range(min = 1.0, max = 5000.0))]
     pub wrap_mm: Option<Option<f64>>,
     /// Which end of its text sits at its place: `left`, `centre` or `right`.
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]

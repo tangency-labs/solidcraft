@@ -23,8 +23,9 @@ const MAX_WORK: usize = 100_000_000;
 /// A point has moved when it ends farther than this from where it began.
 const MOVED: f64 = 1e-9;
 /// The cosine of 75 degrees. Where a rim or crease turns by more, it has a corner: a point of a
-/// hexagon (60 degrees, a coarse round rim) is none, a point of a square (90) is one.
-const CORNER: f64 = 0.258_819_045_102_520_74;
+/// hexagon (60 degrees, a coarse round rim) is none, a point of a square (90) is one. Slide takes
+/// the same turn for the end of a curve through a point.
+pub(super) const CORNER: f64 = 0.258_819_045_102_520_74;
 
 /// Which part of the step toward the neighbours' average an interior point takes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

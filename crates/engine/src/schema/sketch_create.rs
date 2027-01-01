@@ -55,12 +55,16 @@ pub struct ConstructionLineParams {
     /// A segment of this length from `at` instead of an infinite line, held by a length
     /// dimension. For the horizontal, vertical, angle, parallel and perpendicular methods.
     pub length: Option<LengthExpr>,
+    /// `true` makes a common tangent a segment that ends where it touches the two curves,
+    /// instead of an infinite line. Its ends stay at the touching points as the curves change.
+    #[serde(default)]
+    pub bounded: Option<bool>,
     /// Positive distance from the reference, on the side of `at`. For a parallel line that is
     /// the picked line; for a horizontal line, the sketch X axis; for a vertical line, the
     /// sketch Y axis. A typed value becomes a driving dimension.
     #[serde(default)]
     pub offset: Option<LengthExpr>,
-    /// `false` makes a line with a `length` a normal sketch line, ready for a profile, instead
+    /// `false` makes a line with a `length`, or a `bounded` common tangent, a normal sketch line, ready for a profile, instead
     /// of construction geometry (default `true`). An infinite line is always construction.
     pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
@@ -1766,6 +1770,15 @@ fn text_line_spacing_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, expression_string()]})
 }
 
+/// A text's `width`: a number of mm, 0 for none, or an expression.
+fn text_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    nullable(d, |v| if text_number_form(&v) && v.as_f64().is_none_or(|w| w >= 0.0) { Ok(v) } else { refuse(crate::cmd::WIDTH_MUST) })
+}
+
+fn text_width_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [{"type": "number", "minimum": 0, "maximum": 1e6}, expression_string()]})
+}
+
 fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     nullable(d, |v| match v {
         Value::String(c) => Ok(c),
@@ -1853,6 +1866,13 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_line_spacing", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_line_spacing_schema")]
     pub line_spacing: Option<Value>,
+    /// The width of a box, from `at` along the baseline, to lay the text out in: lines break
+    /// between words to fit it, a word wider than it stays whole, and `align` sets the lines
+    /// inside it. A number of mm or an expression; 0: no box. Default: 0. When editing, kept when
+    /// left out. Not used on a `path`.
+    #[serde(default, deserialize_with = "text_width", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_width_schema")]
+    pub width: Option<Value>,
     /// A curve id of the sketch the baseline follows; empty: none. `at` and `angle` then do not
     /// place the text, and the curve becomes construction, a guide the letters stand on. When
     /// editing, kept when left out.
@@ -2049,6 +2069,9 @@ pub struct TextExpressions {
     /// The line spacing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_spacing: Option<String>,
+    /// The width of the text's box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -2070,6 +2093,20 @@ pub struct TextChange {
     /// The expressions the text keeps; absent when it keeps none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exprs: Option<TextExpressions>,
+    /// The size of its outlines in the sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<TextSize>,
+}
+
+/// The size of a text's outlines. For a text turned by an `angle`, it is measured along its lines
+/// and square to them; for a text on a path, along the sketch's x and y.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TextSize {
+    /// From the outlines' left end to their right end, in mm.
+    pub width: f64,
+    /// From the lowest point of the outlines to the highest, in mm. The `height` a text is given
+    /// is that of its capitals.
+    pub height: f64,
 }
 
 /// What `sketch.text` returns, and `sketch.edit_text` for one text.

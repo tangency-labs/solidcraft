@@ -56,10 +56,11 @@ fn set_frame(d: &mut Dialog, frame: Plane, pivot: Option<Vec3>, source: Binding)
     super::sync_list(d);
 }
 
-pub(in crate::dialogs) fn restore(d: &mut Dialog, doc: &solidcraft_engine::doc::Document, saved: u64, plane: &SavedSectionPlane) {
+pub(in crate::dialogs) fn restore(s: &Session, d: &mut Dialog, saved: u64, plane: &SavedSectionPlane) {
     let Some(a) = &plane.attachment else { return };
     let pick = Pick::Saved { saved, plane: plane.id };
-    let source = Binding { pick, support: a.support.clone(), frame: a.last_support, lost_offset: a.stale.then(|| a.offset.clone()) };
+    let kept = s.kept_length_text(&a.offset, "mm");
+    let source = Binding { pick, support: a.support.clone(), frame: a.last_support, lost_offset: a.stale.then(|| kept.clone()) };
     // A matching draft still has the unturned frame and the editable angle expressions.
     if !a.stale
         && let Kind::Section { placement, .. } = &mut d.kind
@@ -74,9 +75,9 @@ pub(in crate::dialogs) fn restore(d: &mut Dialog, doc: &solidcraft_engine::doc::
     // not move the display snapshot when editing or detaching it.
     *offset = if a.stale {
         let depth = cad_geom::affine::distance_along(plane.origin.into(), frame.normal().into(), frame.origin.into());
-        crate::length_input::model(doc, depth)
+        crate::length_input::model(&s.doc, depth)
     } else {
-        a.offset.clone()
+        kept
     };
     *flip = a.flip;
     *rx = "0 deg".into();
