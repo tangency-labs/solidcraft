@@ -39,6 +39,21 @@ pub fn takes_up(ends: [[f64; 3]; 2], reach: f64, tol: f64) -> bool {
     (length([bx - ax, by - ay, bz - az]) - reach).abs() <= tol
 }
 
+/// How far a round may leave the flat face beside it, in mm, over the strip left of that face for the
+/// strip to be a hair ([`leaves_a_hair`]). A round built on such a strip came out wrong up to 1e-5, on
+/// blocks from 2 to 2000 mm, and right from there on; this is twice that.
+const HAIR_SAG: f64 = 2e-5;
+
+/// Whether what is left of a straight edge, `left` from end to end, beside a straight edge in the
+/// direction `rounded` is no more than a hair for a round of `radius` of that one: over a strip `w`
+/// wide a round leaves its flat side by `w² / 2r` (solidcraft#45862). `None` where `rounded` has no
+/// direction.
+#[must_use]
+pub fn leaves_a_hair(left: [f64; 3], rounded: [f64; 3], radius: f64) -> Option<bool> {
+    let width = length(cross(left, unit(rounded)?));
+    Some(width * width <= 2.0 * radius * HAIR_SAG)
+}
+
 /// Whether the straight edge from the first of `ends`, a point of the flat face with the outward
 /// unit normal `normal`, to the second leaves the face on its outer side. The round of an outside
 /// edge of that face through that point lies on the inner side, so it takes nothing of such an edge.
@@ -50,10 +65,27 @@ pub fn stands_off(normal: [f64; 3], ends: [[f64; 3]; 2]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{reach_along, stands_off, takes_up};
+    use super::{leaves_a_hair, reach_along, stands_off, takes_up};
 
     const UP: [f64; 3] = [0.0, 0.0, 1.0];
     const X: [f64; 3] = [1.0, 0.0, 0.0];
+
+    /// A round of 100 leaves its flat side by 2e-5 over `√(2 · 100 · 2e-5)` = 0.0632455... mm. Only the
+    /// width square to the rounded edge counts: an edge left at 30° to it is twice as long.
+    #[test]
+    fn a_hair_is_measured_square_to_the_rounded_edge() {
+        for (width, hair) in [(0.0632, true), (0.0633, false)] {
+            let run = width * 1.732;
+            for left in [[0.0, width, 0.0], [0.0, 0.0, -width], [run, width, 0.0]] {
+                assert_eq!(
+                    leaves_a_hair(left, [-7.0, 0.0, 0.0], 100.0),
+                    Some(hair),
+                    "{left:?}"
+                );
+            }
+        }
+        assert_eq!(leaves_a_hair([0.0, 1.0, 0.0], [0.0; 3], 100.0), None);
+    }
 
     /// Off a floor: an edge up from it, square or leaning, but none that goes down, lies in it, or
     /// has no length.
