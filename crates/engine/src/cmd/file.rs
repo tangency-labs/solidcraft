@@ -3264,7 +3264,8 @@ impl OpenedEvaluation {
     /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
     /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
     /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
-    /// [`stale_model_taken`] says: a script's open evaluates with this build.
+    /// [`stale_model_taken`] says: a script's open evaluates with this build. Under a folder limit
+    /// none is taken or kept: the design is built afresh.
     pub(super) fn find(
         path: &str,
         content: Option<&str>,
@@ -3273,7 +3274,7 @@ impl OpenedEvaluation {
         doc: &mut Document,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Self> {
-        if has_model {
+        if has_model || solidcraft_io::vfs::current_scope().is_some() {
             return None;
         }
         let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS).keep_other_builds();
