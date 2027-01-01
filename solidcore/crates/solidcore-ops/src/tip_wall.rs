@@ -54,6 +54,9 @@ pub fn tip_walls(p: &mut Probe<'_>, cones: &[HollowCone]) -> Vec<TipWall> {
     let mut out: Vec<TipWall> = Vec::new();
     let mut ahead: Vec<[f64; 3]> = Vec::new();
     for cone in cones {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         // a face that could not be asked keeps its tip, as one with an unknown wall
         let (behind, known) = match p.on_face(cone.face, cone.apex, tol) {
             Some(false) => continue,
