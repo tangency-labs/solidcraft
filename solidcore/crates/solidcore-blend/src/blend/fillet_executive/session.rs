@@ -122,6 +122,7 @@ mod piecewise;
 mod planar_bands;
 mod planned_end;
 mod square_ends;
+mod stands_on_end;
 pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
