@@ -1,1 +1,1 @@
-offset: a revolved face whose offset would pass through the axis between two crossings is refused, not built (#42739)
+offset: a revolved face whose offset, as the merge trims it, keeps a stretch behind the axis is refused, not built through the axis (#42739)
