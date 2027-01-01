@@ -698,6 +698,12 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The names other bodies lent faces in builds before (`FaceInfo::lent`), by face, beside
+        // `info` as well.
+        let lent: Vec<(usize, &String)> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.lent.as_ref()?))).collect();
+        if !lent.is_empty() {
+            record["lent"] = json!(lent);
+        }
         // The names faces had before a projected curve was laid out anew, beside `info` as well.
         let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
             names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
@@ -1444,6 +1450,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(lent) = n.get("lent") {
+                let lent: Vec<(usize, String)> = decode(lent).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in lent {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.lent = Some(name);
                 }
             }
             if let Some(earlier) = n.get("earlier") {
@@ -2793,10 +2805,7 @@ impl Model {
                 && prepared_states.insert(at)
             {
                 prepared_now = true;
-                let original = matches!(
-                    &f.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                );
+                let original = crate::naming::makes_body_alone(&f.kind);
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.

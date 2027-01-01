@@ -153,7 +153,7 @@ form_case!(
     ]
 );
 form_case!(circular_pattern, "sketch.pattern.circular", ["Quantity", "Total angle", "Alignment"]);
-form_case!(fillet, "sketch.fillet", ["Radius"]);
+form_case!(fillet, "sketch.fillet", ["Radius", "Continuity"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
 form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distance 1", "Distance 2"]);
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);

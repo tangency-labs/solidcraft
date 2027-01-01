@@ -825,7 +825,11 @@ fn handshake_and_tools_list() {
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
-    assert!(cmds.as_array().unwrap().len() < 5);
+    // Each has the word where the filter reads, not only in the words about its parameters.
+    for c in cmds.as_array().unwrap() {
+        let named = |key: &str| c[key].as_str().is_some_and(|text| text.to_lowercase().contains("fillet"));
+        assert!(["id", "label", "panel", "tab"].into_iter().any(named), "{c}");
+    }
     // Headless, calls run one at a time: none is running while `running` is asked (#3654).
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
@@ -1066,6 +1070,12 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // `side_by_side` goes the same two ways (#36380), and lays the body on its print face too.
+    let apart = json!({"path": at("apart.stl"), "side_by_side": true});
+    let r = tool(&mut s, "export", apart.clone());
+    assert_eq!((&r["print_faces"], &r["side_by_side"]["parts"]), (&json!(["Block"]), &json!(1)), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": apart}]}));
+    assert_eq!(r["results"][0]["side_by_side"]["parts"], 1, "{r}");
     // Without it the body is written as it lies, as before.
     let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
     assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
@@ -12207,6 +12217,48 @@ fn conjure_auto_rollback_and_silent_noop_warning() {
     );
     let miss_body: Value = serde_json::from_str(miss["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(miss_body["conjure_warning"].as_str().is_some_and(|w| w.contains("No body geometry changed")), "{miss_body}");
+}
+
+/// Outside Conjure mode the options work when they are given, and nothing else is added to the
+/// reply (#45283).
+#[test]
+fn set_parameter_undo_and_redo_keep_to_their_options_in_every_mode() {
+    let has_gpu = renders();
+    let mut s = server();
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let volume = |s: &mut Server| tool(s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let good = volume(&mut s);
+
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm", "auto_rollback": true}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!((volume(&mut s) - good).abs() < 1e-3);
+    assert!(!has_image_block(&r), "no picture was asked for");
+
+    // Asked for, a picture comes with it; a change that works stays, and has no `delta`.
+    for (name, args) in [
+        ("set_parameter", json!({"name": "hdepth", "value": "7 mm", "auto_rollback": true, "screenshot": true})),
+        ("undo", json!({"screenshot": true})),
+        ("redo", json!({"screenshot": true})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{name}: {r}");
+        assert_eq!(has_image_block(&r), has_gpu, "{name}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body.get("delta").is_none(), "{name}: {body}");
+    }
+    assert!(volume(&mut s) > good, "a shallower hole");
+
+    // Without the options the change stays, broken as it is, and the reply says so.
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm"}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["errors"][0]["feature"], "Hole1", "{body}");
+    assert!(body.get("delta").is_none() && !has_image_block(&r), "{body}");
 }
 
 #[test]
