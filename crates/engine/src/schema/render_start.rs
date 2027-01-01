@@ -374,6 +374,10 @@ pub struct RenderStarted {
     /// value), as in Check Render Request. Left out for a GPU request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_controls: Option<Vec<&'static str>>,
+    /// The picture has no welds: with their beads the design has more triangles or bodies than it can
+    /// take. Left out when it shows them, or there are none to show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub welds_left_out: bool,
 }
 
 /// What Check Render Request (`render.preflight`) returns: the request as a job would run it, and
@@ -460,6 +464,10 @@ pub struct Checked {
     /// The setup's clear coats, as saved. Left out without any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coats: Option<Vec<Map<String, Value>>>,
+    /// The picture has no welds: with their beads the design has more triangles or bodies than it can
+    /// take. Left out when it shows them, or there are none to show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub welds_left_out: bool,
     /// With denoising on: how the image is denoised. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denoising: Option<Denoising>,

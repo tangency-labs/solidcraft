@@ -24,6 +24,7 @@ mod consumed_thread;
 mod covered_opening;
 mod covered_recess;
 mod crossing_loops;
+mod curved_strip;
 mod edgeuse;
 mod eliminated_strip;
 mod empty;
