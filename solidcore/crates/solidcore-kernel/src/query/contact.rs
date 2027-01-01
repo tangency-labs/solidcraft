@@ -2083,9 +2083,11 @@ pub fn meets(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<Contact
 /// tolerance is left to the whole search, whose rounding then decides as it always did.
 const WELL_WITHIN: f64 = 0.5;
 
-/// Pairs [`met_near_the_other`] makes past the first ones, at most: bodies that touch there mostly
-/// show it before any pair is split, and for the others this work is extra.
-const NEAR_PAIRS: usize = 1 << 6;
+/// [`met_near_the_other`] looks only where the faces near the other body hold at most one in this
+/// many of the two bodies' pieces: with fewer left out it saves little, and it is extra work for
+/// bodies that don't touch. Joining a ring to 50 wires that it touches took 21 % less time either
+/// way; one that touches none of them took 13 % more without this limit and 4 % more with it.
+const NEAR_SHARE: usize = 4;
 
 /// A contact of `a` and `b` found on the faces whose boxes come within `tol` of the other body's
 /// box: a wire touched at one end is not searched along its other faces (#46066). Only a witness
@@ -2093,11 +2095,11 @@ const NEAR_PAIRS: usize = 1 << 6;
 /// left out, so a box too small costs time and no answer. Its `lower` is 0: the search saw
 /// not all of the boundaries.
 ///
-/// `None` where the whole search has to decide: no such witness within [`NEAR_PAIRS`] more pairs,
-/// nothing to leave out, or more pairs of pieces than that search takes ([`MAX_CONTACT_PAIRS`]),
-/// which it leaves undecided, and callers choose by that (#35653). `None` too where the search
-/// here fails: the whole one may answer before it comes to the pieces that failed. Only a stop is
-/// passed on. `pa` and `pb` have all their faces again on every return.
+/// `None` where the whole search has to decide: no such witness before a pair is split, too little
+/// to leave out ([`NEAR_SHARE`]), or more pairs of pieces than that search takes
+/// ([`MAX_CONTACT_PAIRS`]), which it leaves undecided, and callers choose by that (#35653). `None`
+/// too where the search here fails: the whole one may answer before it comes to the pieces that
+/// failed. Only a stop is passed on. `pa` and `pb` have all their faces again on every return.
 fn met_near_the_other(
     k: &Kernel,
     (a, pa): (&mut Brep, &mut Prepared),
@@ -2111,18 +2113,25 @@ fn met_near_the_other(
         return Ok(None);
     };
     let some = |near: &[bool]| near.contains(&true);
-    if !(some(&near_a) && some(&near_b)) || !(near_a.contains(&false) || near_b.contains(&false)) {
+    if !(some(&near_a) && some(&near_b)) {
         return Ok(None);
     }
-    let pairs = |pa: &Prepared, pb: &Prepared| {
-        let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
-        pieces(pa).saturating_mul(pieces(pb))
+    // (the pieces of the near faces, and of all)
+    let pieces = |p: &Prepared, near: &[bool]| {
+        let counts = p.faces.iter().map(|f| f.pieces.len()).zip(near);
+        counts.fold((0, 0), |(few, all), (n, &near)| {
+            (few + if near { n } else { 0 }, all + n)
+        })
     };
-    if pairs(pa, pb) >= MAX_CONTACT_PAIRS {
+    let (a_pieces, b_pieces) = (pieces(pa, &near_a), pieces(pb, &near_b));
+    let (few, all) = ((a_pieces.0, b_pieces.0), (a_pieces.1, b_pieces.1));
+    if all.0.saturating_mul(all.1) >= MAX_CONTACT_PAIRS
+        || (few.0 + few.1).saturating_mul(NEAR_SHARE) > all.0 + all.1
+    {
         return Ok(None);
     }
     let far = (pa.set_aside(&near_a), pb.set_aside(&near_b));
-    let limit = pairs(pa, pb).saturating_add(NEAR_PAIRS);
+    let limit = few.0.saturating_mul(few.1);
     let found = Side::still(k, a, pa).and_then(|mut a| {
         bracket(
             k,
@@ -5769,7 +5778,7 @@ mod tests {
     #[test]
     fn a_contact_at_one_end_is_found_on_the_faces_there() {
         let mut k = Kernel::default();
-        let mut bar = bar_with_discs(&mut k, 6);
+        let mut bar = bar_with_discs(&mut k, 12);
         let mut block = create_box(&mut k, Point3::new(-4.0, -5.0, -5.0), 5.0, 10.0, 10.0).unwrap();
         let polls = |k: &mut Kernel, f: &mut dyn FnMut(&Kernel) -> Contact| {
             let count = crate::kernel::CancelToken::after_polls(u64::MAX);
