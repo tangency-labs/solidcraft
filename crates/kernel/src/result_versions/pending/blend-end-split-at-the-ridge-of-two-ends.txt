@@ -1,0 +1,1 @@
+blend: a round or chamfer that ends where two sloped end faces meet is closed on both of them and split at their ridge, where it was closed on one with a slightly wrong volume (#15509)
