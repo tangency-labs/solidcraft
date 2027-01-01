@@ -441,3 +441,46 @@ fn a_chamfer_too_large_for_a_slanted_end_is_not_traced() {
         }
     }
 }
+
+/// solidcraft#40576: a shaft of radius `R` = 48.156 with its foot chamfered and its top cut 20° off
+/// square, its slanted rim chamfered 50.57879, half as much again as the largest that fits all
+/// round. The trace of that one built a body in two pieces with nothing taken off; the chamfer has
+/// one offset instead, and is 24.8 at its narrowest.
+///
+/// The volume it takes off, without the kernel: the ball touches both faces at 50.57879 from the rim
+/// where their wedge is narrowest, 70°, so its radius is `r = 50.57879 tan 35° = 35.4157`. At the
+/// turn `t` from the side the top leans to, its centre lies `R - r` from the axis and `r` under the
+/// top. It touches the wall at `(R cos t, R sin t)`, `r (1 / cos 20° - cos t tan 20°)` under the
+/// rim, and the top at `((R - r) cos t + r sin 20°, (R - r) sin t)`. The chamfer runs straight
+/// between the two, and the depth under the top integrated over the ring between them is 161,344.64976.
+#[test]
+fn a_chamfer_too_large_for_a_slanted_end_leaves_one_piece() {
+    all_fixes();
+    let (radius, height) = (48.156, 385.248);
+    let shaft = make_cylinder([0.0; 3], radius, height).unwrap();
+    let above = make_cylinder([0.0; 3], 1200.0, 1200.0).unwrap();
+    // the top's normal, and the turn about `z x normal` that takes +z to it
+    let normal = [-0.260_999_575_7, 0.221_036_195_9, 0.939_692_620_8];
+    let tilt = rotation(
+        [0.0; 3],
+        [-normal[1], normal[0], 0.0],
+        20.0_f64.to_radians(),
+    )
+    .unwrap();
+    let up = translation([0.0, 0.0, 0.5 * height]).unwrap();
+    above.transform(&then(&tilt, &up).unwrap()).unwrap();
+    let part = boolean(shaft, above, BooleanOp::Subtract).unwrap().unwrap();
+    let chamfer = |at: [f64; 3], d: f64| {
+        let edge = edge_at(&part, at);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        assert_eq!(part.solid_count().unwrap(), 1, "{d}");
+        volume(&part)
+    };
+    let before = chamfer([0.0, radius, 0.0], 4.816);
+    let (x, y) = (-15.568_332_381_9, 45.570_027_022_7);
+    let z = 0.5 * height - (normal[0] * x + normal[1] * y) / normal[2];
+    let off = before - chamfer([x, y, z], 50.578_79);
+    assert!((off - 161_344.649_76).abs() < 0.05, "{off} off");
+}
