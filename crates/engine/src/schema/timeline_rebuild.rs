@@ -312,7 +312,7 @@ pub struct SourceRecord {
     /// The feature that made it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
-    /// The components it is placed in, the outermost first.
+    /// The placed components it is in, each by its name in the Browser, the outermost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub occurrence: Vec<String>,
     /// The design's length unit. Values here are in mm all the same.

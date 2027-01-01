@@ -205,15 +205,21 @@ fn a_stepped_shaft_from_a_mesh_is_rebuilt_with_what_its_triangles_show() {
 #[test]
 fn a_mesh_with_too_little_of_the_round_is_not_rebuilt() {
     let dir = tempfile::tempdir().unwrap();
-    for bytes in [stl(8, 0), stl(96, 24)] {
+    for (bytes, eight) in [(stl(8, 0), true), (stl(96, 24), false)] {
         let mut s = from_stl(dir.path(), bytes);
-        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        let kinds = json!({"kinds": ["turned", "straight"]});
+        let plan = run(&mut s, "inspect.propose_timeline", kinds.clone());
         assert!(plan["ready"] == false && plan["why"].is_string(), "{plan}");
-        let check = run(&mut s, "inspect.check_timeline", json!({}));
+        let check = run(&mut s, "inspect.check_timeline", kinds);
         assert!(check["status"] == "not_checked" && check["why"].is_string(), "{check}");
         let path = dir.path().join("never.solidcraft");
-        assert!(s.execute("import.rebuild_timeline", &json!({"path": path.to_str().unwrap()})).is_err());
+        let params = json!({"path": path.to_str().unwrap(), "kinds": ["turned", "straight"]});
+        assert!(s.execute("import.rebuild_timeline", &params).is_err());
         assert!(!path.exists());
+        // As features, eight flat sides are eight flat sides.
+        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        let round = |d: &Value| d["kind"] == "diameter" || d["kind"] == "bore";
+        assert!(eight == (plan["ready"] == true && !plan["dimensions"].as_array().unwrap().iter().any(round)), "{plan}");
     }
 }
 
@@ -495,7 +501,7 @@ fn a_plate_at_an_angle_keeps_its_own_dimensions() {
     plate(&mut blind, 7.0);
     let mut s = as_mesh(&mut blind, dir.path());
     at_an_angle(&mut s);
-    assert_eq!(run(&mut s, "inspect.propose_timeline", json!({}))["ready"], false);
+    assert_eq!(run(&mut s, "inspect.propose_timeline", json!({"kinds": ["straight"]}))["ready"], false);
 }
 
 /// What drives is chosen: with the straight side held at 21 mm, R3 to R5 makes the plate 26 mm

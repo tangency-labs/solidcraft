@@ -48,14 +48,10 @@ pub(super) fn record(s: &Session, body: &ModelBody, shell: &Shell, mesh: Option<
         FeatureKind::Import { file, .. } => file.rsplit(['/', '\\']).next().map(str::to_owned).filter(|f| !f.is_empty()),
         _ => None,
     });
-    let mut occurrence = Vec::new();
-    let mut at = doc.model_body_component(body);
-    // A component tree is no deeper than it has components.
-    for _ in 0..=doc.components.len() {
-        let Some(c) = doc.components.iter().find(|c| c.id == at && at != 0) else { break };
-        occurrence.insert(0, c.name.clone());
-        at = c.parent;
-    }
+    let at = s.world_state().ok().and_then(|w| w.bodies.iter().position(|b| b.name == body.name));
+    let path = at.and_then(|at| solidcraft_doc::world_body_paths(doc, &s.model.state()).into_iter().nth(at)).unwrap_or_default();
+    let placed = |id: &u64| doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone());
+    let occurrence = path.iter().filter_map(placed).collect();
     let regions = mesh.map(|m| shell.regions(m, tol)).unwrap_or_default();
     let one = |(face, r): (usize, &cad_geom::shell::Region)| MeshRegion { face, triangles: r.runs(), rms_mm: r.rms, max_mm: r.most };
     SourceRecord {

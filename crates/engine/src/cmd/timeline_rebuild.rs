@@ -19,7 +19,7 @@ mod straight;
 use std::collections::BTreeMap;
 
 use cad_geom::blank::cone_to;
-use cad_geom::prism::{Part, Side};
+use cad_geom::prism::{self, Part, Side};
 use cad_geom::shell::Shell;
 use cad_geom::turned::{self, Axis, Edge, Face, HalfSection, Only, Shape, Size, Suggested, Tolerance, Triangles, Why};
 use cad_values::{Vec2, Vec3};
@@ -35,8 +35,8 @@ use super::compare::caller_cancelled;
 use crate::params::bad;
 use crate::schema::timeline_rebuild::{
     AxisCandidate, CheckTimelineParams, CheckedTimeline, ComparedBody, DimensionKind, FaceDiffers, MeshCut, MeshLand, MeshSupport, MovedFaces,
-    ProposeTimelineParams, ProposedDimension, ProposedTimeline, RebuildTimelineParams, RebuiltTimeline, SectionPlane, TimelineAxis, TimelineKind,
-    TimelineMatch, TimelinePlan, TimelineSource, TimelineTrial, TriedDimension, TriedEdit, UnresolvedFace, UnresolvedWhy,
+    ProposeTimelineParams, ProposedDimension, ProposedTimeline, RebuildTimelineParams, RebuiltTimeline, SectionPlane, StepKind, TimelineAxis,
+    TimelineKind, TimelineMatch, TimelinePlan, TimelineSource, TimelineTrial, TriedDimension, TriedEdit, UnresolvedFace, UnresolvedWhy,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
@@ -545,13 +545,27 @@ fn plan(s: &Session, request: Request, cmd: &str) -> Result<Plan> {
             best = Some((straight.map(|s| Shaped::Straight(Box::new(s))), reply, share));
         }
     }
-    if look(TimelineKind::Features) && !ready(&best) {
+    // Faces picked decide the way the blank runs, or that nothing is read from them.
+    let toward = explicit.or_else(|| toward(&source, &picked));
+    let astray = toward.is_none() && !picked.is_empty();
+    // A bevel is drawn as a side of a profile by two places, where a Chamfer has a size of its own.
+    let bevel =
+        best.as_ref().is_some_and(|(_, r, _)| r.kind == TimelineKind::Straight && r.dimensions.iter().any(|d| d.kind == DimensionKind::PointX));
+    if look(TimelineKind::Features) && (bevel || !ready(&best)) && !(astray && best.is_some()) {
         cancelled(cmd)?;
         let mut reply = blank(TimelineKind::Features);
-        let asked = play::Asked { axis: explicit, drive: &drive, choices, partial, onto: p.onto.as_deref() };
-        let (steps, share) = play::read(s, &source, asked, &mut reply, cmd)?;
-        if reply.ready || only || best.as_ref().is_none_or(|(_, _, other)| share > *other) {
-            best = Some((steps.map(|s| Shaped::Steps(Box::new(s))), reply, share));
+        if astray {
+            reply.why = Some("the faces picked are neither about one axis nor at the ends of one direction".into());
+            best = Some((None, reply, 0.0));
+        } else {
+            let asked = play::Asked { axis: toward, drive: &drive, choices, partial, onto: p.onto.as_deref() };
+            let (steps, share) = play::read(s, &source, asked, &mut reply, cmd)?;
+            let chamfer = || steps.as_ref().is_some_and(|s| s.plan.steps.iter().any(|s| s.kind == StepKind::Chamfer));
+            let better =
+                if ready(&best) { reply.ready && chamfer() } else { reply.ready || best.as_ref().is_none_or(|(_, _, other)| share > *other) };
+            if only || better {
+                best = Some((steps.map(|s| Shaped::Steps(Box::new(s))), reply, share));
+            }
         }
     }
     let Some((mut shaped, mut reply, _)) = best else {
@@ -568,6 +582,21 @@ fn plan(s: &Session, request: Request, cmd: &str) -> Result<Plan> {
         }
     }
     Ok(Plan { source, shaped, reply })
+}
+
+/// The axis that the points `picked` on the source's faces are about, or the direction they are at
+/// the ends of or round.
+fn toward(source: &Source, picked: &[Vec3]) -> Option<Axis> {
+    if picked.is_empty() {
+        return None;
+    }
+    let Source { faces, tol, mesh, .. } = source;
+    let sag = if mesh.is_some() { FACET_SAG } else { 0.0 };
+    let about = turned::suggest_axes(faces, tol).into_iter().find(|a| turned::holds_points(faces, a, picked, tol.length, sag));
+    about.map(|a| a.axis).or_else(|| {
+        let run = prism::suggest_runs(faces, tol).into_iter().find(|r| prism::holds_points(faces, r, picked, tol.length, sag));
+        run.map(|r| r.axis)
+    })
 }
 
 /// The part read as one turned about an axis into `reply`.

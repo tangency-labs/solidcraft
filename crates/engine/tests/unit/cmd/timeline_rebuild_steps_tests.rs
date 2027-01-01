@@ -239,7 +239,7 @@ fn a_bevel_is_a_chamfer_that_can_be_changed_undone_and_kept() {
         near(&mut opened, 7920.0);
         run(&mut opened, "edit.redo", json!({}));
         let path = dir.path().join("edited.solidcraft");
-        run(&mut opened, "doc.save_as", json!({"path": path.to_str().unwrap(), "overwrite": true}));
+        run(&mut opened, "file.save_as", json!({"path": path.to_str().unwrap(), "overwrite": true}));
         let mut again = Session::default();
         run(&mut again, "doc.open", json!({"path": path.to_str().unwrap()}));
         near(&mut again, 7820.0);
@@ -463,8 +463,8 @@ fn holes_in_rows_can_be_a_pattern() {
     // 26 mm apart for 24: the outer ones still lie in the plate.
     let spacing = ["hole_1_spacing", "hole_1_spacing_2"]
         .into_iter()
-        .find(|n| opened.doc.parameters.get(n).is_some_and(|p| p.expression.starts_with("24")))
-        .unwrap_or_else(|| panic!("{:?}", opened.doc.parameters));
+        .find(|n| opened.doc.param(n).is_some_and(|p| p.expr.starts_with("24")))
+        .unwrap_or_else(|| panic!("{:?}", opened.doc.params));
     change(&mut opened, spacing, "26 mm");
     near(&mut opened, whole);
     let found = check(&mut opened, json!({"kinds": ["features"], "choices": {"repeats": "pattern"}}));
@@ -579,7 +579,7 @@ fn what_stands_on_a_face_is_joined_to_it() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["id"].as_str().unwrap().ends_with("_height") && d["measured_mm"].as_f64().is_some_and(|m| (m - 5.0).abs() < 1e-6));
+        .find(|d| d["id"].as_str().unwrap().ends_with("_rise") && d["measured_mm"].as_f64().is_some_and(|m| (m - 5.0).abs() < 1e-6));
     change(&mut opened, first.unwrap()["id"].as_str().unwrap(), "7 mm");
     near(&mut opened, whole + 480.0 - 8.0 * PI);
     assert_eq!(found["proposal"]["stocks"], json!(["outline", "box"]), "{found}");
