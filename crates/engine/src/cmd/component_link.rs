@@ -58,6 +58,7 @@ mod faces;
 #[path = "component_link_tree.rs"]
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
+pub(super) use tree::keep_override_set_here;
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
@@ -1750,6 +1751,8 @@ struct SourceProperties {
     massless: bool,
     /// The mass the design gives this body with `body.mass` (kg).
     mass: Option<f64>,
+    /// What the body looks like to a simulator in the design (`body.collision`).
+    collision: solidcraft_doc::CollisionShape,
 }
 
 struct LruNode<K, V> {
@@ -3891,7 +3894,21 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
+            let collision = part.doc.collision_shape(key);
+            SourceProperties {
+                material,
+                definition,
+                contact,
+                appearance,
+                faces,
+                threads: Vec::new(),
+                hidden,
+                hidden_at,
+                folder,
+                massless,
+                mass,
+                collision,
+            }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4411,6 +4428,16 @@ pub(super) fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize
 /// Record that `body.mass` set `bodies` in this design, on the links that brought them in: Update
 /// Links then keeps the choice, also one that is what the linked design says today.
 pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
+    mark_linked_bodies(s, bodies, |body| body.mass_set_here = true);
+}
+
+/// [`keep_mass_set_here`] for a collision shape set with `body.collision`.
+pub(super) fn keep_collision_set_here(s: &mut Session, bodies: &[String]) {
+    mark_linked_bodies(s, bodies, |body| body.collision_set_here = true);
+}
+
+/// Changes what the links that brought `bodies` in record of each of them.
+fn mark_linked_bodies(s: &mut Session, bodies: &[String], mark: impl Fn(&mut LinkedBodyProperties)) {
     let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
     let state = s.model.state();
     let makers: std::collections::HashSet<u64> = state.bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
@@ -4426,7 +4453,7 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
             link.inherited.resize(slot + 1, LinkedBodyProperties::default());
         }
         if let Some(body) = link.inherited.get_mut(slot) {
-            body.mass_set_here = true;
+            mark(body);
         }
     }
 }
@@ -4445,6 +4472,18 @@ fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &m
         return false;
     }
     s.doc_mut().set_mass_choice(name, solidcraft_doc::MassChoice { left_out: source.massless, given: source.mass });
+    true
+}
+
+/// [`inherit_mass`] for the collision shape, which `body.collision` sets.
+fn inherit_collision(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
+    let here = s.doc.collision_shape(name);
+    next.collision_set_here |= here != next.collision.unwrap_or_default();
+    next.collision = Some(source.collision);
+    if next.collision_set_here || here == source.collision {
+        return false;
+    }
+    s.doc_mut().set_collision_shape(name, source.collision);
     true
 }
 
@@ -4659,10 +4698,11 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
 ///
-/// Without `take_mass` the bodies keep the mass they have, and a link with no record of it stays
-/// so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo step, so it
-/// must not change what the design weighs.
-fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
+/// Without `take_physical` the bodies keep the mass and the collision shape they have, and a link
+/// with no record of them stays so, for Update Links to read: opening a design
+/// ([`settle_old_links`]) has no undo step, so it must not change what the design weighs or how it
+/// collides.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_physical: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
@@ -4697,6 +4737,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     }
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     let mut mass_changes: Vec<(&str, solidcraft_doc::MassChoice)> = Vec::new();
+    let mut collision_changes: Vec<(&str, solidcraft_doc::CollisionShape)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -4750,10 +4791,14 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
-        if take_mass {
+        if take_physical {
             let previous = s.doc.mass_choice(name);
             if inherit_mass(s, name, source, &mut next) {
                 mass_changes.push((name.as_str(), previous));
+            }
+            let previous = s.doc.collision_shape(name);
+            if inherit_collision(s, name, source, &mut next) {
+                collision_changes.push((name.as_str(), previous));
             }
         }
         if let Some(snapshot) = inherited.get_mut(slot) {
@@ -4762,9 +4807,10 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     }
     // A body a later feature removed is not visited above: without this record, a link of an
     // earlier version would have its design evaluated at every update.
-    for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
+    for left in inherited.iter_mut().filter(|p| take_physical && p.faces.is_some()) {
         left.massless.get_or_insert(false);
         left.given_mass.get_or_insert_default();
+        left.collision.get_or_insert_default();
     }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
@@ -4774,6 +4820,10 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     if !mass_changes.is_empty() {
         changed = true;
         s.doc_mut().propagate_copy_masses(&mass_changes);
+    }
+    if !collision_changes.is_empty() {
+        changed = true;
+        s.doc_mut().propagate_copy_collision_shapes(&collision_changes);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
@@ -6609,8 +6659,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
         let units_anew = !keep_units && reads_units_anew(&s.doc, link, &old.0);
         let cacheable = !units_anew
             && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
-        // An older link may have the same bodies without a record of the source's suppressions.
-        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        // An older link may have the same bodies without a record of the source's suppressions or
+        // mass overrides.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions() && !tree.missing_overrides());
         let kept_faces = s
             .doc
             .feature(link.feature)
@@ -7138,7 +7189,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
         if !tree_queue.is_empty() {
             let state = s.model.state();
             for (slot, comp, feature, source, keep, as_it_was) in tree_queue {
-                let out = tree::sync_doc(&mut doc, state.as_ref(), comp, feature, &source, keep, as_it_was.as_deref(), &mut link_warnings[slot])?;
+                let before = as_it_was.as_deref();
+                let said = &mut link_warnings[slot];
+                let out = tree::sync_doc(&mut doc, state.as_ref(), comp, feature, &source, keep, before, !only_if_unchanged, said)?;
                 if out.synced.changed {
                     tree_changed.insert(comp, true);
                     any_tree_doc_changed = true;
@@ -17254,7 +17307,7 @@ mod tests {
             let mut any_refresh = false;
             let mut gone_joints = std::collections::BTreeSet::new();
             for (&(comp, feature, keep), source) in meta.iter().zip(sources) {
-                let out = tree::sync_doc(&mut doc, state.as_ref(), comp, feature, source, keep, None, &mut warnings).unwrap();
+                let out = tree::sync_doc(&mut doc, state.as_ref(), comp, feature, source, keep, None, true, &mut warnings).unwrap();
                 if out.synced.changed {
                     any_changed = true;
                 }

@@ -331,6 +331,7 @@ pub(super) fn body_collision(s: &mut Session, p: &Value) -> Result<Value> {
         doc.set_collision_shape(b, shape);
     }
     doc.propagate_copy_collision_shapes(&before);
+    crate::cmd::component_link::keep_collision_set_here(s, &bodies);
     Ok(json!({"bodies": bodies, "shape": text}))
 }
 
@@ -606,9 +607,10 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
     let was = std::mem::replace(&mut c.physical_override, saved);
     let lost = s.doc_mut().opposite_hands_follow_override(id, was);
+    crate::cmd::component_link::keep_override_set_here(s.doc_mut(), id);
     let mut reply = json!({"component": id, "mass": saved.map(|o| o.mass)});
     if !lost.is_empty() {
-        reply["warnings"] = lost.into_iter().map(|part| super::mirror::no_mirrored_override(s, part)).collect();
+        reply["warnings"] = lost.into_iter().map(|part| super::mirror::no_mirrored_override(&s.doc, part)).collect();
     }
     Ok(reply)
 }

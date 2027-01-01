@@ -4856,6 +4856,235 @@ fn a_collision_shape_survives_a_link_update() {
     assert_eq!(s.doc.collision_shapes, before);
 }
 
+/// A robot's leg of 3 kg, saved: a component `Leg` with a `Shin` of 40 x 20 x 10 mm that collides as
+/// a box, and a `Screw` on it that doesn't collide.
+fn robot_leg(path: &Path) -> Session {
+    let mut leg = Session::default();
+    run(&mut leg, "component.create", json!({"name": "Leg", "activate": true}));
+    run(&mut leg, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Shin"}));
+    run(&mut leg, "solid.cylinder", json!({"base": [20, 10, 10], "radius": 3, "height": 5, "operation": "new", "body_name": "Screw"}));
+    run(&mut leg, "component.activate", json!({"component": "root"}));
+    run(&mut leg, "body.collision", json!({"body": "Shin", "shape": "box"}));
+    run(&mut leg, "body.collision", json!({"body": "Screw", "shape": "none"}));
+    run(&mut leg, "component.physical_override", json!({"component": "Leg", "mass": 3}));
+    run(&mut leg, "file.save", json!({"path": path}));
+    leg
+}
+
+/// Changes the saved leg.
+fn change_leg(leg: &mut Session, command: &str, params: Value) {
+    run(leg, command, params);
+    run(leg, "file.save", json!({}));
+}
+
+/// The mass override (kg) of the component `name`.
+fn override_kg(s: &Session, name: &str) -> Option<f64> {
+    s.doc.components.iter().find(|c| c.name == name).unwrap().physical_override.map(|o| o.mass)
+}
+
+fn insert(s: &mut Session, file: &Path, structure: bool) -> u64 {
+    run(s, "component.insert_design", json!({"path": file, "structure": structure}))["component"].as_u64().unwrap()
+}
+
+/// A linked part collides as in its own design, for both ways to link and through an assembly that
+/// is linked itself, and the components a link keeps have their mass overrides: a robot export
+/// writes the 3 kg and the box of 40 x 20 x 10 mm, and no collision for the screw.
+#[test]
+fn a_linked_part_keeps_its_collision_shapes_and_mass_overrides() {
+    use solidcraft_doc::CollisionShape as Shape;
+    let dir = folder("robot-settings");
+    let file = dir.join("leg.solidcraft");
+    robot_leg(&file);
+    for structure in [false, true] {
+        let middle_file = dir.join(format!("middle-{structure}.solidcraft"));
+        let mut middle = Session::default();
+        insert(&mut middle, &file, structure);
+        run(&mut middle, "file.save", json!({"path": middle_file}));
+        let mut top = Session::default();
+        insert(&mut top, &middle_file, structure);
+        for (s, which) in [(&middle, "linked"), (&top, "linked twice")] {
+            assert_eq!((s.doc.collision_shape("Shin"), s.doc.collision_shape("Screw")), (Shape::Box, Shape::None), "{which}, structure {structure}");
+            let robot = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &Default::default()).unwrap();
+            assert_eq!(robot.xml.matches("<collision>").count(), 1, "{which}, structure {structure}: {}", robot.xml);
+            assert!(robot.xml.contains("<box size=\"0.04 0.02 0.01\"/>"), "{which}, structure {structure}: {}", robot.xml);
+            if structure {
+                assert_eq!(override_kg(s, "Leg"), Some(3.0), "{which}");
+                assert!(robot.xml.contains("<mass value=\"3\"/>"), "{which}: {}", robot.xml);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Update Links follows the collision shapes of the linked design, for the copies made of a body
+/// too, until `body.collision` sets the body in the assembly, also to what the design says then.
+#[test]
+fn update_links_follows_a_collision_shape_and_keeps_the_assemblys_choice() {
+    use solidcraft_doc::CollisionShape as Shape;
+    let dir = folder("collision-follows");
+    let file = dir.join("leg.solidcraft");
+    let mut leg = robot_leg(&file);
+    for structure in [false, true] {
+        let mut shape = |shape: &str| change_leg(&mut leg, "body.collision", json!({"body": "Shin", "shape": shape}));
+        shape("box");
+        let mut s = Session::default();
+        insert(&mut s, &file, structure);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let pattern = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Shin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}));
+        let copies = made(&s, &pattern);
+        let [copy] = &copies[..] else { panic!("{copies:?}") };
+        let shapes = |s: &Session| (s.doc.collision_shape("Shin"), s.doc.collision_shape(copy));
+        assert_eq!(shapes(&s), (Shape::Box, Shape::Box));
+        for (says, is) in [("sphere", Shape::Sphere), ("auto", Shape::Auto), ("cylinder", Shape::Cylinder)] {
+            let before = shapes(&s);
+            shape(says);
+            let r = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{r}");
+            assert_eq!(shapes(&s), (is, is), "structure {structure}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(shapes(&s), before, "one undo step");
+            run(&mut s, "edit.redo", json!({}));
+        }
+        // The same as the design says now, so only the record of it tells it from an inherited one.
+        run(&mut s, "body.collision", json!({"body": "Shin", "shape": "cylinder"}));
+        let assembly = dir.join(format!("assembly-{structure}.solidcraft"));
+        run(&mut s, "file.save", json!({"path": assembly}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": assembly}));
+        // Twice: what the first update records must not undo the choice at the next one.
+        for says in ["sphere", "none"] {
+            shape(says);
+            run(&mut s, "component.update_links", json!({}));
+            assert_eq!(s.doc.collision_shape("Shin"), Shape::Cylinder, "structure {structure}, the design says {says}");
+        }
+        assert_eq!(s.doc.collision_shape("Screw"), Shape::None, "the other body still follows");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Update Links follows the mass override of a component the link keeps, and the opposite-hand part
+/// made of it follows with it, until `component.physical_override` sets or clears it in the assembly.
+#[test]
+fn update_links_follows_a_mass_override_and_keeps_the_assemblys_choice() {
+    let dir = folder("override-follows");
+    let file = dir.join("leg.solidcraft");
+    let mut leg = robot_leg(&file);
+    let mut says = |mass: Value| change_leg(&mut leg, "component.physical_override", json!({"component": "Leg", "mass": mass}));
+    let mut s = Session::default();
+    insert(&mut s, &file, true);
+    let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+    run(&mut s, "component.mirror", json!({"components": ["Leg:1"], "plane": plane, "as": "opposite_hand"}));
+    let both = |s: &Session| (override_kg(s, "Leg"), override_kg(s, "Leg (mirror)"));
+    assert_eq!(both(&s), (Some(3.0), Some(3.0)));
+    for mass in [Some(4.0), None, Some(2.0)] {
+        let before = both(&s);
+        says(json!(mass));
+        let r = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(both(&s), (mass, mass));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(both(&s), before, "one undo step");
+        run(&mut s, "edit.redo", json!({}));
+    }
+    let linked = dir.join("linked.solidcraft");
+    run(&mut s, "file.save", json!({"path": linked}));
+    // Another mass, none, and the one the design gives now.
+    for here in [Some(7.0), None, Some(2.0)] {
+        says(json!(2.0));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": linked}));
+        run(&mut s, "component.physical_override", json!({"component": "Leg", "mass": here}));
+        let assembly = dir.join("assembly.solidcraft");
+        run(&mut s, "file.save", json!({"path": assembly}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": assembly}));
+        for mass in [json!(5.0), Value::Null, json!(6.0)] {
+            says(mass.clone());
+            run(&mut s, "component.update_links", json!({}));
+            assert_eq!(override_kg(&s, "Leg"), here, "stays when the design says {mass}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A link saved before links took these settings reads them from an unchanged file at the next
+/// Update Links, once, and keeps the ones set by hand in the assembly.
+#[test]
+fn an_older_link_takes_the_robot_settings_and_keeps_the_assemblys_own() {
+    use solidcraft_doc::CollisionShape as Shape;
+    let dir = folder("robot-settings-legacy");
+    let file = dir.join("leg.solidcraft");
+    robot_leg(&file);
+    for by_hand in [false, true] {
+        let mut s = Session::default();
+        let c = insert(&mut s, &file, true);
+        // As an earlier version saved it.
+        let doc = s.doc_mut();
+        let link = doc.links.get_mut(&c).unwrap();
+        link.inherited.iter_mut().for_each(|body| body.collision = None);
+        link.tree.as_mut().unwrap().overrides = None;
+        doc.collision_shapes.clear();
+        doc.components.iter_mut().for_each(|c| c.physical_override = None);
+        if by_hand {
+            run(&mut s, "body.collision", json!({"body": "Shin", "shape": "sphere"}));
+            run(&mut s, "component.physical_override", json!({"component": "Leg", "mass": 7}));
+            // That version kept no record of who set them.
+            let link = s.doc_mut().links.get_mut(&c).unwrap();
+            link.inherited.iter_mut().for_each(|body| body.collision_set_here = false);
+            link.tree.as_mut().unwrap().overrides_set_here.clear();
+        }
+        let assembly = dir.join(format!("assembly-{by_hand}.solidcraft"));
+        run(&mut s, "file.save", json!({"path": assembly}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": assembly}));
+        let has = |s: &Session| (s.doc.collision_shape("Shin"), s.doc.collision_shape("Screw"), override_kg(s, "Leg"));
+        let (shin, mass) = if by_hand { (Shape::Sphere, Some(7.0)) } else { (Shape::Auto, None) };
+        assert_eq!(has(&s), (shin, Shape::Auto, mass), "opens as it was saved");
+        let (shin, mass) = if by_hand { (Shape::Sphere, Some(7.0)) } else { (Shape::Box, Some(3.0)) };
+        for _ in 0..2 {
+            run(&mut s, "component.update_links", json!({}));
+            assert_eq!(has(&s), (shin, Shape::None, mass), "set by hand: {by_hand}");
+        }
+        let last = run(&mut s, "component.update_links", json!({}));
+        assert!(last["updated"].as_array().unwrap().is_empty(), "nothing more to take: {last}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening an older assembly can read a link again, with no undo step (`settle_old_links`): that
+/// leaves how the assembly collides and its mass overrides to Update Links.
+#[test]
+fn opening_an_older_assembly_leaves_the_robot_settings_to_update_links() {
+    use solidcraft_doc::CollisionShape as Shape;
+    const EXPRESSION: &str = "part_number_expression";
+    let dir = folder("robot-settings-open");
+    let file = dir.join("leg.solidcraft");
+    robot_leg(&file);
+    let mut s = Session::default();
+    let c = insert(&mut s, &file, true);
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    // As an earlier version saved it: neither taken, and the part's expression still on the link.
+    let expression = json!("'UNIT-' + number(span, 0)");
+    let doc = s.doc_mut();
+    doc.collision_shapes.clear();
+    doc.components.iter_mut().for_each(|c| c.physical_override = None);
+    let link = doc.links.get_mut(&c).unwrap();
+    link.inherited.iter_mut().for_each(|body| body.collision = None);
+    link.tree.as_mut().unwrap().overrides = None;
+    link.inherited_metadata.0.insert(EXPRESSION.into(), expression.clone());
+    doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(EXPRESSION.into(), expression);
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert!(opened.doc.links[&c].inherited_metadata.get(EXPRESSION).is_none(), "the link was read again");
+    assert_eq!((opened.doc.collision_shape("Shin"), override_kg(&opened, "Leg")), (Shape::Auto, None), "as it was saved");
+    run(&mut opened, "component.update_links", json!({}));
+    assert_eq!((opened.doc.collision_shape("Shin"), override_kg(&opened, "Leg")), (Shape::Box, Some(3.0)), "from the same file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A Hole placed on a neighbour-qualified face of a linked component (`F<id>:link:<hash1>#[…]`)
 /// must survive deleting an unrelated cut elsewhere in the linked part and running
 /// `component.relink` — both when deleting the cut makes the face whole again and when an

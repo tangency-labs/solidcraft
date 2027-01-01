@@ -9126,12 +9126,27 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The mass overrides ([`Component::physical_override`]) the linked design gives its
+    /// components, by their ids in it, as the link last took them; a component not listed has
+    /// none there. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<std::collections::BTreeMap<u64, PhysicalOverride>>,
+    /// The linked design's components, by their ids in it, whose mass override was set or
+    /// cleared in this design, also to what the linked design says: Update Links then leaves it
+    /// as it is here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub overrides_set_here: std::collections::BTreeSet<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which mass overrides these parts have there.
+    pub fn missing_overrides(&self) -> bool {
+        !self.components.is_empty() && self.overrides.is_none()
     }
 }
 
@@ -9203,6 +9218,14 @@ pub struct LinkedBodyProperties {
     /// Update Links then leaves it as it is here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mass_set_here: bool,
+    /// What the body looked like to a simulator in the source design ([`Document::collision_shape`])
+    /// when last read. None marks links saved before this was inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision: Option<CollisionShape>,
+    /// Whether the body's collision shape was set in this design with `body.collision`, as
+    /// [`Self::mass_set_here`] says of its mass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collision_set_here: bool,
 }
 
 /// The mass a linked design gives a body ([`Document::body_masses`]).
@@ -9217,7 +9240,7 @@ impl LinkedBodyProperties {
     /// Whether the link recorded all it inherits from the source body. One saved by an earlier
     /// version lacks a record, so its design has to be read again even when the file is the same.
     pub fn is_recorded(&self) -> bool {
-        self.faces.is_some() && self.massless.is_some() && self.given_mass.is_some()
+        self.faces.is_some() && self.massless.is_some() && self.given_mass.is_some() && self.collision.is_some()
     }
 
     pub fn fingerprint(material: &UserMaterial) -> Result<String> {
