@@ -2850,6 +2850,51 @@ fn an_m2_nut_cuts_its_mounting_hole() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// An Extrude cut through a closed corner, a side of it exactly on the line where a bend starts,
+/// 4 in from the plate's edge: cut like one a hair beside it, folded, and after unfolding and
+/// folding again (#44781). 120 x 70 x 2 plate, inside radius 2, flanges 18 high on two edges that
+/// meet, or on all four.
+#[test]
+fn a_cut_through_a_closed_corner_on_a_bends_line_is_cut() {
+    let two = json!([[60, 0, 2], [0, 35, 2]]);
+    let four = json!([[60, 0, 2], [0, 35, 2], [60, 70, 2], [120, 35, 2]]);
+    let mut wrong = Vec::new();
+    for (flanges, edges) in [("two", &two), ("four", &four)] {
+        let cut = |to: [f64; 2]| -> Result<[f64; 2], String> {
+            let mut s = session();
+            let rules = json!({"name": "R", "thickness": 2, "bend_radius": 2, "k_factor": 0.44, "gap": 2, "relief_depth": 1, "active": true});
+            run(&mut s, "sheet.manage_rules", rules);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [120, 70]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"body_name": "Plate"}));
+            run(&mut s, "sheet.flange", json!({"edges": edges, "height": 18, "position": "inside", "height_from": "outer"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": to}));
+            run(&mut s, "sketch.finish", json!({}));
+            s.execute("solid.extrude", &json!({"operation": "cut", "distance": 40, "symmetric": true})).map_err(|e| e.to_string())?;
+            let folded = exact_volume(&s);
+            if !s.model.state().bodies[0].body.validity().is_empty() {
+                return Err("not a valid solid".into());
+            }
+            s.execute("sheet.unfold", &json!({})).map_err(|e| format!("unfold: {e}"))?;
+            s.execute("sheet.refold", &json!({})).map_err(|e| format!("refold: {e}"))?;
+            Ok([folded, exact_volume(&s)])
+        };
+        for to in [[4.0, 4.0], [4.0, 8.0], [8.0, 4.0]] {
+            // A thousandth of a millimetre to each side of the lines.
+            let beside = |d: f64| cut(to.map(|v| if v == 4.0 { v + d } else { v }));
+            let (less, on, more) = (beside(-1e-3), cut(to), beside(1e-3));
+            let right = matches!((&less, &on, &more), (Ok(l), Ok(o), Ok(m))
+                if (0..2).all(|i| o[i] <= l[i] + 1e-6 && o[i] >= m[i] - 1e-6 && l[i] - m[i] < 0.5));
+            if !right {
+                wrong.push(format!("{flanges} {to:?}: {less:?} {on:?} {more:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
 /// what the command answered, and not as 1 mm less 5.08 mm.
 #[test]
