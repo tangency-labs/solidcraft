@@ -98,6 +98,8 @@
 //! surfaces with a normal cone (`Surface::normal_cone_in_ball`); every other pair is
 //! intersected as upstream does.
 
+use std::collections::btree_map::{BTreeMap, Entry};
+
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
@@ -120,7 +122,7 @@ use crate::surface::surface::Surface;
 use crate::topology::face::p2 as face_p2;
 use crate::topology::proto_topology::DeclaredContact;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, Brep, EdgeId};
+use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 use super::duplicate_edge_run::{edge_ends, end_on_edge};
 use super::p1::{can_imprint, ignore_soft, new_curve_classification, FaceIntersection};
@@ -816,6 +818,9 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
     };
     let mut contacts = Vec::new();
     let mut runs = Vec::new();
+    // each face's seam edges, looked for once: a plate with many holes meets every wall of a
+    // tool, and nothing changes its edges between two of them
+    let mut seams_of: BTreeMap<O, Vec<EdgeId>> = BTreeMap::new();
     for (pair, (f1, f2, coincident, fi, _)) in intersections.iter().enumerate() {
         if *coincident {
             continue;
@@ -829,12 +834,14 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
         };
         // each face's seam edges, the face's surface and the other's
         let mut seams = Vec::new();
-        for (first, b, g, own, crossing) in [(true, b1, g1, s1, s2), (false, b2, g2, s2, s1)] {
-            for e in face_edges(b, g)? {
-                if edge::face_on_both_sides(b, e, g)? {
-                    seams.push((first, b, e, own, crossing));
-                }
-            }
+        for (first, o, b, g, own, crossing) in
+            [(true, *f1, b1, g1, s1, s2), (false, *f2, b2, g2, s2, s1)]
+        {
+            let of_face = match seams_of.entry(o) {
+                Entry::Occupied(found) => found.into_mut(),
+                Entry::Vacant(slot) => slot.insert(seam_edges(k, b, g)?),
+            };
+            seams.extend(of_face.iter().map(|&e| (first, b, e, own, crossing)));
         }
         if seams.is_empty() {
             continue;
@@ -872,6 +879,18 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
         }
     }
     Ok((contacts, runs))
+}
+
+/// The seam edges of face `f`: those with the face on both of their sides.
+fn seam_edges(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
+    let mut seams = Vec::new();
+    for e in face_edges(b, f)? {
+        k.work_counters.add_crossed_face_edge();
+        if edge::face_on_both_sides(b, e, f)? {
+            seams.push(e);
+        }
+    }
+    Ok(seams)
 }
 
 /// The two contacts [`seam_strip_contacts`] declares for the curve `curve` over `ivl`, the

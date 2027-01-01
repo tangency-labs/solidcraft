@@ -966,3 +966,50 @@ fn holes_through_a_spline_wall_classify_no_loop() {
         [0, 0]
     );
 }
+
+/// A plate 2 thick with `holes` square holes in a row, less a square pin through it beside them:
+/// the edges the boolean looked at for a seam or a B-spline curve beside the pin's crossings
+/// ([`solidcore::kernel::WorkCounters::crossed_face_edges`]).
+fn edges_looked_at_beside(holes: u32) -> u64 {
+    let mut k = Kernel::default();
+    let pin = |k: &mut Kernel, n: u32| {
+        let at = Point3::new(1.0 + 3.0 * f64::from(n), 1.0, -1.0);
+        create_box(k, at, 1.0, 1.0, 4.0).unwrap()
+    };
+    let cut = |k: &mut Kernel, plate: Brep, tool: Brep| {
+        let made = boolean_3d(k, plate, tool, BooleanOperation::Difference).unwrap();
+        made.result
+    };
+    let length = 3.0 * f64::from(holes + 1);
+    let mut plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), length, 3.0, 2.0).unwrap();
+    for n in 0..holes {
+        let tool = pin(&mut k, n);
+        plate = cut(&mut k, plate, tool);
+    }
+    let tool = pin(&mut k, holes);
+    k.work_counters.reset();
+    let mut plate = cut(&mut k, plate, tool);
+    let looked_at = k.work_counters.crossed_face_edges();
+    assert_eq!(plate.face_list().len(), 6 + 4 * (holes as usize + 1));
+    let volume = brep_volume_default(&k, &mut plate, 1e-9).unwrap();
+    let exact = 2.0 * (3.0 * length - f64::from(holes + 1));
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "{holes} holes: volume {volume}, exact {exact}"
+    );
+    looked_at
+}
+
+/// tangency-labs/solidcraft#33108: the four walls of a pin each cross the plate's top and bottom,
+/// and a boolean looks at the edges of every face that is crossed for a seam, and for a B-spline
+/// curve, that the crossing may run along. Each face's edges are looked at once for either, not
+/// once for each crossing: the top and the bottom have 4 edges and 4 for each hole, and each wall
+/// of the pin has 4. All eight crossings looked at both their faces' edges, 8 (4 + 4 h + 4) for
+/// either.
+#[test]
+fn a_cut_looks_at_the_edges_of_a_holed_plate_once() {
+    for holes in [0, 3, 6] {
+        let faces = 2 * (4 + 4 * u64::from(holes)) + 4 * 4;
+        assert_eq!(edges_looked_at_beside(holes), 2 * faces, "{holes} holes");
+    }
+}

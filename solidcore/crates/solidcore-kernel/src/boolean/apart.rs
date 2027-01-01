@@ -432,6 +432,7 @@ pub fn group_boxes(
         let mut proved = true;
         for &f in faces {
             k.check_cancelled(OP)?;
+            k.work_counters.add_solid_face_box();
             if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
                 held = held.union(&x);
                 own.push((f, x));

@@ -159,7 +159,7 @@
 //! steep piece at the bead's end meets the raised edge (radius 30 with height 8, radius 28 with
 //! height 8).
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use crate::curve::curve::p2::CurveKind;
 use crate::error::Result;
@@ -252,7 +252,8 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
     // the pairs that cut a face of each open B-spline edge, by the edge's operand and the
     // edge, with the handle the edge was first listed under; each pair with whether the
     // other operand's face is exact
-    let mut spline: BTreeMap<(bool, EdgeId), bool> = BTreeMap::new();
+    // (each face's B-spline edges are looked for once, however many faces cut it)
+    let mut splines_of: BTreeMap<(bool, O), Vec<(EdgeId, O)>> = BTreeMap::new();
     let mut pairs_of: BTreeMap<(bool, EdgeId), EdgePairs<O>> = BTreeMap::new();
     for (pi, pair) in intersections.iter().enumerate() {
         if pair.2 {
@@ -282,25 +283,16 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 },
                 _ => false,
             };
-            for e in brep.face_edges(face)? {
-                let Some((eb, id)) = edge_of(&*brep, e) else {
-                    continue;
-                };
-                let is_spline = if let Some(known) = spline.get(&(second, id)) {
-                    *known
-                } else {
-                    let found = edge::curve(eb, id)?
-                        .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)));
-                    spline.insert((second, id), found);
-                    found
-                };
-                if is_spline {
-                    pairs_of
-                        .entry((second, id))
-                        .or_insert_with(|| (e, Vec::new()))
-                        .1
-                        .push((pi, exact));
-                }
+            let splines = match splines_of.entry((second, face)) {
+                Entry::Occupied(found) => found.into_mut(),
+                Entry::Vacant(slot) => slot.insert(spline_edges(k, &*brep, face)?),
+            };
+            for &(id, e) in splines.iter() {
+                pairs_of
+                    .entry((second, id))
+                    .or_insert_with(|| (e, Vec::new()))
+                    .1
+                    .push((pi, exact));
             }
         }
     }
@@ -442,6 +434,25 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         }
     }
     Ok(merged)
+}
+
+/// The B-spline edges of `face`, each with the handle the face lists it under.
+fn spline_edges<O: ClassObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    face: O,
+) -> Result<Vec<(EdgeId, O)>> {
+    let mut splines = Vec::new();
+    for e in brep.face_edges(face)? {
+        k.work_counters.add_crossed_face_edge();
+        let Some((b, id)) = edge_of(brep, e) else {
+            continue;
+        };
+        if edge::curve(b, id)?.is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_))) {
+            splines.push((id, e));
+        }
+    }
+    Ok(splines)
 }
 
 /// Whether edge `e` may lie off its place by the error of its own construction: one of its faces

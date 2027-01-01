@@ -2882,6 +2882,25 @@ mod tests {
         .unwrap();
     }
 
+    /// Two pins that stand apart touch nowhere, and no two solids of a plate of one solid can, so
+    /// the plate's faces are not boxed to find that out (#33108): of the two bodies only the
+    /// pins' 12 faces are, whichever is cut from the other.
+    #[test]
+    fn a_plate_of_one_solid_is_not_boxed_for_solids_that_touch() {
+        all_fixes();
+        let plate = holed_plate();
+        let pin = |x| make_box([x, 1.0, -1.0], [2.0, 2.0, 7.0]).unwrap();
+        let pins = union_all(vec![pin(1.0), pin(30.0)]).unwrap();
+        for (a, b) in [(&plate, &pins), (&pins, &plate)] {
+            let boxes = solidcore::kernel::WorkCounters::solid_face_boxes;
+            let (taken, boxed) = session::counted(boxes, || {
+                touching::few_at_a_time(a, b, BooleanOp::Subtract, Contract::Closed)
+            });
+            assert!(taken.unwrap().is_none());
+            assert_eq!(boxed, 12);
+        }
+    }
+
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     }
