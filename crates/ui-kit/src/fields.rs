@@ -3415,6 +3415,7 @@ fn bounded_number_field<T: egui::emath::Numeric>(
         }
     }
     let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let editing = ui.memory(|memory| memory.has_focus(id));
     let mut response = if compact {
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
@@ -3430,6 +3431,13 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     } else {
         super::add_plain_number(ui, widget, parse_number)
     };
+    // The click selected as many characters as the rounded text has. From now on the field shows
+    // every digit, so select those (#46405).
+    if compact && !editing && response.clicked() {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&value.to_f64().to_string())));
+        state.store(ui.ctx(), response.id);
+    }
     if step_changed {
         response.mark_changed();
     }

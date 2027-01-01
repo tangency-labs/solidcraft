@@ -2724,6 +2724,39 @@ fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
     }
 }
 
+/// #46405: a compact field shows 10.123456 as 10.123 until it has the keyboard. The click selected
+/// those six characters of the nine, and 1.5 typed over them became 1.5456.
+#[test]
+fn a_number_typed_over_a_compact_field_replaces_every_digit() {
+    let add = |ui: &mut Ui, value: &mut f64| compact_number_field(ui, value, -1e9..=1e9, 0.1, " mm");
+    for value in [10.0, 10.123456, -0.000123, 1234567.891, -999999999.125] {
+        assert_eq!(edit_number(value, add, "dialog:widget:Value", &["1.5"]).0, 1.5, "{value}");
+        assert_eq!(edit_number(value, add, "dialog:widget:Value", &[]), (value, false), "{value}: select and leave");
+    }
+}
+
+/// A click in a compact field that already has the keyboard puts the caret there and selects nothing.
+#[test]
+fn a_second_click_in_a_compact_field_keeps_its_digits() {
+    let ctx = context();
+    let mut value = 10.123456;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Value", |ui| compact_number_field(ui, &mut value, -1e9..=1e9, 0.1, " mm"));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::rect_of("dialog:widget:Value").unwrap().center();
+    for _ in 0..2 {
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        // Half a second, so that the next click is not a double click.
+        for _ in 0..30 {
+            frame(&ctx, vec![], &mut draw);
+        }
+    }
+    frame(&ctx, vec![egui::Event::Text("7".into())], &mut draw);
+    assert_eq!(value.to_string().replacen('7', "", 1), "10.123456");
+}
+
 /// An arrow-key step is kept when the field is left, even where its text is the text the field
 /// showed when it was selected (0.123456789 shows as 0.12; up then down is 0.12 exactly).
 #[test]
