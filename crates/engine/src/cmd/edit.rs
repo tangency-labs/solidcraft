@@ -83,6 +83,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_apply", "Dialog Apply", crate::checked!("ui.dialog_apply", dialog_apply))
+        .icon("finish")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_APPLY_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogApplyResult>)
+        .params("Runs Apply in the feature dialog open in the app, which stays open for the next feature; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -556,6 +563,16 @@ fn toggle_visibility(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other("ui.toggle_visibility acts on the app's selection; use browser.visibility in a headless session".into()))
 }
 
+const DIALOG_APPLY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogApplyParams> = crate::schema::TypedContract::new();
+
+/// Dialog Apply (#24180) runs Apply in the app's open dialog, as [`dialog_ok`] runs OK: the app does so in
+/// `SolveApp::start` and it never reaches this.
+fn dialog_apply(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_apply runs Apply in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
 const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogOkParams> = crate::schema::TypedContract::new();
 
 /// Dialog OK (#17416) confirms the app's open dialog, which only the app has: it does so in
@@ -981,7 +998,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && s.doc.marker.is_none();
+    let defer = s.defers_change_refresh() && s.doc.marker.is_none();
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
@@ -4022,6 +4039,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    refuse_later_face_plane(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -4090,6 +4108,40 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Refuses an edit of `old` into `new` that puts a feature on a plane on a body's face that comes
+/// after it in the timeline: it would be built where the plane was saved and stay there, not follow
+/// the plane. That is `old` itself, or, where `old` is a plane that now stands on a face, what uses
+/// it and comes before it. What a saved design has on such a plane already is not refused, so the
+/// rest of that feature can be edited.
+fn refuse_later_face_plane(doc: &Document, old: &Feature, new: &FeatureKind, cmd: &str) -> Result<()> {
+    let had = old.kind.referenced_features();
+    let picked = new.referenced_features().into_iter().filter(|used| !had.contains(used)).collect();
+    if let Some(plane) = doc.later_face_plane(picked, old.id) {
+        return Err(bad(cmd, format!("{plane} comes after {0} in the timeline and is on a face: move {0} after it first", old.name)));
+    }
+    if !matches!(new, FeatureKind::ConstructionPlane { .. }) {
+        return Ok(());
+    }
+    let mut edited = doc.clone();
+    if let Some(plane) = edited.feature_mut(old.id) {
+        plane.kind = new.clone();
+    }
+    for user in doc.features.iter().take_while(|f| f.id != old.id) {
+        let mut used = user.kind.referenced_features();
+        used.retain(|plane| doc.later_face_plane(vec![*plane], user.id).is_none());
+        if let Some(plane) = edited.later_face_plane(used, user.id) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{0} uses {1}, and {plane}, which would be on a face, comes after {0} in the timeline: move {0} after it first",
+                    user.name, old.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
@@ -7998,6 +8050,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    refuse_later_face_plane(&s.doc, &old, &new.kind, cmd)?;
     // A session can keep an edit that fails: how many bodies it makes isn't known then.
     let failed = trial.model.result(made).is_some_and(|r| r.error.is_some());
     let built = (!failed).then(|| made_bodies_of(&trial, made).len());

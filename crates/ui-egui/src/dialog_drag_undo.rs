@@ -363,7 +363,11 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     }
     let from = if back { &mut track.undo } else { &mut track.redo };
     let Some(values) = from.pop() else { return false };
-    let now = values.swap(d);
+    let mut now = values.swap(d);
+    // (a weld's ghost bead and the answers to its running work are not in the values: every clone shares them)
+    if let (Kind::Weld(was), Kind::Weld(state)) = (&mut now.kind, &mut d.kind) {
+        crate::dialogs_weld::values_back(was, state);
+    }
     let track = &mut d.drag_undo;
     if back { &mut track.redo } else { &mut track.undo }.push(now);
     true
