@@ -1,0 +1,1 @@
+| assets/locales/pending/serbian-commands-and-forms.json | sarmasen | Original Serbian (ekavian, Cyrillic) translation of 1,540 command labels and Form tool messages, written with Claude from the meaning of each English string and the existing Serbian catalog's terms; no commercial CAD text used | MIT OR Apache-2.0 |

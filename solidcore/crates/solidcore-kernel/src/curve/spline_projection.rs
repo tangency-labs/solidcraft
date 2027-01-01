@@ -11,7 +11,9 @@ use crate::math::Vec3;
 use crate::prism::read::{PlanarPiece, PlanarSpline, Run};
 
 const OP: &str = "curve::spline_projection";
-const MAX_DEGREE: usize = 32;
+/// Highest spline degree the projection handles, and the highest Bézier span
+/// [`crate::curve::fit_projection::bezier_scalar_range`] bounds.
+pub(crate) const MAX_DEGREE: usize = 32;
 /// Most control points one record spline direction may carry. Clamping an interval inserts at
 /// most `MAX_DEGREE` knots at each end, so this keeps `2 * MAX_DEGREE` of room past that cap.
 ///

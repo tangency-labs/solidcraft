@@ -70,3 +70,33 @@ fn turned_ball_parts_joined_beside_a_pole_by_0_70_0_reopen_as_saved() {
     reopens("pole-whole-0.70.0", ball_without(0.0), 1);
     reopens("pole-cut-0.70.0", ball_without(40.0), 3);
 }
+
+/// The joins of `examples/regressions/ball_pieces_join_2.json` and `_3.json`, a whole ball of radius
+/// 120 and one of radius 6, saved by SolidCraft 0.76.0. Since #42891 a ball's outline that runs
+/// between its poles is turned the right way, and the same ball is divided into other faces. The
+/// design opens with the ball it was saved with, says that it came out differently, and Undo shows
+/// the new one: 4/3 pi r^3 every time.
+#[test]
+fn balls_joined_from_pieces_by_0_76_0_open_as_saved_and_are_divided_anew() {
+    for (name, r) in [("2", 120.0_f64), ("3", 6.0)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/ball-pieces-join-{name}-0.76.0.sc"));
+        let whole = |s: &Session, when: &str| {
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{name}, {when}: {errors:?}");
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 1, "{name}, {when}");
+            assert!(bodies[0].body.validity().is_empty(), "{name}, {when}: {:?}", bodies[0].body.validity());
+            let (got, want) = (total_volume(s), 4.0 / 3.0 * PI * r * r * r);
+            assert!(rel(got, want) < 1e-9, "{name}, {when}: {got}, not {want}");
+            bodies[0].body.face_count()
+        };
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = whole(&s, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("Undo"), "{name}: {said:?}");
+        assert_eq!(whole(&s, "kept as saved"), saved, "{name}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_ne!(whole(&s, "divided anew"), saved, "{name}");
+    }
+}

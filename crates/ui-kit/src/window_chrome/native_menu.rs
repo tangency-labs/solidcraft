@@ -270,10 +270,14 @@ mod native {
                 submenus: Vec::new(),
             };
             let menu = Menu::new();
+            let mut window_menu = None;
             for m in menus {
                 let sub = Submenu::new(m.label, m.enabled);
                 rows.append(&sub, m.rows)?;
                 menu.append(&sub).map_err(err)?;
+                if m.id == super::WINDOW {
+                    window_menu = Some(sub);
+                }
             }
             let (sender, events) = sync_channel(64);
             let ctx = ctx.clone();
@@ -282,6 +286,10 @@ mod native {
                 ctx.request_repaint();
             }));
             menu.init_for_nsapp();
+            // muda looks up the submenu in the installed bar. AppKit supplies tiling and display commands.
+            if let Some(window) = window_menu {
+                window.set_as_windows_menu_for_nsapp();
+            }
             Ok(Self { menu, rows, events })
         }
 

@@ -145,7 +145,9 @@
 //!   on the face's own B-rep) stay visible for the rest of the classification through
 //!   the private `WithMadeTrimCurves` geometry. The gap caches and these trim curves
 //!   share one snapshot per call, as upstream mutates the one B-rep. The healer shares
-//!   that snapshot across both seam directions before applying its gap-cache values.
+//!   that snapshot across both seam directions before applying its gap-cache values, and
+//!   across the faces of a pass while they write nothing but vertex/face gaps
+//!   ([`CurveOnClassifyCache::finish_heal_face`]).
 //!   `WithMadeTrimCurves` forwards the topology hooks (`topology_entity`,
 //!   `topology_handle(_in)`, `brep_id`, `owner_entity`, the intersector mate) to the
 //!   caller's geometry with the face's B-rep resolved in the snapshot, and is the
@@ -202,8 +204,8 @@ use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId, VertexId,
-    VertexuseId,
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, GapMark, LoopId, LoopuseId,
+    VertexId, VertexuseId,
 };
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
@@ -1089,6 +1091,7 @@ pub(crate) fn points_on_faces_beside(
                 use_uv_classification: true,
                 ..PointClassifyOptions::default()
             };
+            wk.work_counters.add_split_child_classification();
             point_classify_prepared_by_index(wk, b, face, uv, &mut pc, options, index)?;
             if pc.point_class() == PointClassType::Face {
                 return Ok(side);
@@ -1566,6 +1569,59 @@ pub(crate) fn point_classify_by_index(
         None,
         index,
     )
+}
+
+/// Whether some of a face's loops alone, `loops`, show that [`point_classify`] of `uv` with the
+/// face's every loop does not end inside the face: the point is on an edge or a vertex of theirs,
+/// outside the outer loop or in a hole. `false` when they do not show it. Not upstream.
+///
+/// With every loop, the same vertices are tested among the others, and the same walks are made
+/// among the others. One of them ends the classification on the boundary or outside the face,
+/// unless another loop's does so first, and none can end it inside: that takes every loop. Only
+/// the surface's trimmed cache answers before the loops, so a face where it applies is never
+/// told here.
+///
+/// # Errors
+///
+/// Those of [`point_classify`] that are not a failure to classify the point.
+pub(crate) fn is_off_face_by_loops(
+    k: &Kernel,
+    b: crate::topology::BrepEdit<'_>,
+    f: FaceId,
+    uv: Point2,
+    source_tolerance: f64,
+    loops: &[LoopId],
+) -> Result<bool> {
+    let mut b = QueryTopology::Mutable(b);
+    let Some(surface) = b.face(f)?.surface.as_ref().filter(|_| !loops.is_empty()) else {
+        return Ok(false);
+    };
+    let face_owned = surface.face()?.is_some();
+    match surface.take_trim_cache() {
+        TrimCacheSlot::Stored(cache) => {
+            let applies = trim_cache_applies(&cache, face_owned);
+            Surface::store_trim_cache(*cache);
+            if applies {
+                return Ok(false);
+            }
+        }
+        TrimCacheSlot::Empty => {}
+        TrimCacheSlot::CheckedOut => return Ok(false),
+    }
+    let mut pc = PointClassification::new(source_tolerance);
+    let opts = PointClassifyOptions {
+        src_zone_tol_3d: source_tolerance,
+        do_boundary_intersections: true,
+        use_uv_classification: true,
+        tgt_loops_only: true,
+        tgt_loops: Some(loops),
+        ..PointClassifyOptions::default()
+    };
+    match point_classify_with_topology(k, &mut b, f, uv, &mut pc, opts, None, None, None, None) {
+        Ok(()) => Ok(pc.point_class() != PointClassType::Face),
+        Err(error) if error.is_unported_or_cancelled() => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 fn cache_is_current<O: Copy + PartialEq>(cache: &SurfaceCache<O>) -> bool {
@@ -2923,9 +2979,31 @@ impl CurveOnClassifyCache {
 
     /// The B-rep as the queries sharing this state have left it: a copy of `b` (sharing
     /// its surface caches) made on first use.
-    pub(crate) fn snapshot(&mut self, b: &Brep) -> &mut Brep {
-        self.snapshot
-            .get_or_insert_with(|| b.clone_sharing_surface_caches())
+    pub(crate) fn snapshot(&mut self, k: &Kernel, b: &Brep) -> &mut Brep {
+        classification_snapshot(&mut self.snapshot, k, b)
+    }
+
+    /// Copies back to `b` what one face of a healing pass left on the snapshot marked at
+    /// `mark` ([`Brep::mark_gap_writes`]). When that is vertex/face gaps alone, only the gaps
+    /// written are copied and the snapshot, equal to `b` again, stays for the next face.
+    /// Otherwise, and without a mark (the face failed), the whole snapshot is compared
+    /// ([`Self::apply_uv_trim_updates`]) and the next face starts on a new copy. The boundary
+    /// indices are the face's own and never stay.
+    pub(crate) fn finish_heal_face(&mut self, b: &mut Brep, mark: Option<&GapMark>) -> Result<()> {
+        let mut cache = std::mem::take(self);
+        if let (Some(snapshot), Some(mark)) = (&cache.snapshot, mark) {
+            if let Some(ids) = snapshot.gaps_written(mark) {
+                for id in ids {
+                    let gap = snapshot.vertexuse(id)?.vertex_face_gap;
+                    if b.vertexuse(id)?.vertex_face_gap != gap {
+                        b.vertexuse_mut(id)?.vertex_face_gap = gap;
+                    }
+                }
+                self.snapshot = cache.snapshot.take();
+                return Ok(());
+            }
+        }
+        cache.apply_uv_trim_updates(b)
     }
 
     /// Copy back what the classification's lazy queries left on its snapshot that
@@ -2974,6 +3052,19 @@ impl CurveOnClassifyCache {
         }
         Ok(())
     }
+}
+
+/// [`CurveOnClassifyCache::snapshot`] on the cache's field alone: `snapshot`, made from `b`
+/// and counted on first use.
+fn classification_snapshot<'a>(
+    snapshot: &'a mut Option<Brep>,
+    k: &Kernel,
+    b: &Brep,
+) -> &'a mut Brep {
+    snapshot.get_or_insert_with(|| {
+        k.work_counters.add_classification_snapshot();
+        b.clone_sharing_surface_caches()
+    })
 }
 
 /// `pVertex->GetVertexuseOfFace(pFace)->GetVertexFaceGap()->GetLength()`, 0 when the
@@ -3737,15 +3828,12 @@ pub fn curve_on_classify_cached<O: ClassObject>(
     uv_space_okay: bool,
     cache: &mut CurveOnClassifyCache,
 ) -> Result<bool> {
-    if cache.snapshot.is_none() {
-        k.work_counters.add_classification_snapshot();
-    }
     let CurveOnClassifyCache {
         snapshot,
         boundaries,
         eager_boundary,
     } = cache;
-    let snap = snapshot.get_or_insert_with(|| b.clone_sharing_surface_caches());
+    let snap = classification_snapshot(snapshot, k, b);
     let seam_free = cc.seam_hint() == Some((objects.face(f), false));
     let boundary_index = if k.memoize_curve_caches
         && seam_free
@@ -5409,6 +5497,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn heal_snapshot_keeps_sibling_resets_and_discards_untracked_edits() {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let (_, sibling) = with_same_face_sibling(&mut b);
+        let first = VertexuseId::from_index(0);
+        let mut cache = CurveOnClassifyCache::default();
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        crate::topology::vertexuse::calc_vertex_face_gap(&k, snap, first, false, true).unwrap();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_some());
+        assert!(b.vertexuse(first).unwrap().vertex_face_gap.is_init());
+        assert!(!b.vertexuse(sibling).unwrap().vertex_face_gap.is_init());
+
+        // A write outside the gap log still reaches the source through the full scan.
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        snap.vertexuse_mut(first).unwrap().vertex_face_gap.reset();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_none());
+        assert!(!b.vertexuse(first).unwrap().vertex_face_gap.is_init());
+
+        // So does an edge/face gap filled into an empty cache, which no boundary stamp counts.
+        let eu = EdgeuseId::from_index(0);
+        assert!(!b.edgeuse(eu).unwrap().max_edge_face_gap.is_init());
+        let gap = crate::heal::gap::EdgeFaceGap {
+            gap_3d: 2.0,
+            edgeuse: Some(eu),
+            ..crate::heal::gap::EdgeFaceGap::new()
+        };
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        snap.store_edge_face_gap(eu, gap).unwrap();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_none());
+        assert_eq!(b.edgeuse(eu).unwrap().max_edge_face_gap, gap);
+    }
+
+    #[test]
     fn query_gap_state_retains_sibling_invalidation_after_classification_error() {
         let k = Kernel::default();
         let mut b = Brep::new();
@@ -6327,6 +6454,69 @@ pub(crate) mod tests {
         let v0 = b.vertex_list()[0];
         b.vertex_mut(v0).unwrap().tolerance = 1e-3;
         assert!(!idx.is_fresh(&b));
+    }
+
+    /// What some of a plate's loops say of a point is so with all of them: a point on, in or a
+    /// hair off one hole of nine, on the outline or outside it is not inside the face, and one
+    /// that the loops asked leave open is asked again.
+    #[test]
+    fn a_point_told_by_some_loops_is_told_the_same_by_all() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 3.0).unwrap();
+        for i in 0..9 {
+            let (x, y) = (5.0 + 12.0 * f64::from(i % 3), 5.0 + 12.0 * f64::from(i / 3));
+            let tool = if i % 2 == 0 {
+                create_box(&mut k, Point3::new(x, y, -1.0), 5.0, 5.0, 5.0)
+            } else {
+                create_cylinder(&mut k, Point3::new(x + 2.5, y + 2.5, -1.0), 2.5, 5.0)
+            };
+            b = boolean_difference(&mut k, b, tool.unwrap()).unwrap();
+        }
+        let holed: Vec<FaceId> = faces_with_loops(&b, 10);
+        assert_eq!(holed.len(), 2, "top and underside");
+        let (mut told, mut open) = (0, 0);
+        for f in holed {
+            let loops = fp2::loops(&b, f, false, None).unwrap();
+            let domain = b.face(f).unwrap().uv_domain;
+            let size = domain.size();
+            for some in loops.iter().map(|&l| vec![l]).chain([loops[..3].to_vec()]) {
+                for i in 0..=80 {
+                    for j in 0..=80 {
+                        // half a millimetre apart, on the holes' sides too, and a hair off them
+                        let off = f64::from((i + j) % 3) * 2e-7;
+                        let uv = Point2::new(
+                            domain.min.x + size.x * (f64::from(i) / 80.0) + off,
+                            domain.min.y + size.y * (f64::from(j) / 80.0) - off,
+                        );
+                        if !is_off_face_by_loops(&k, (&mut b).into(), f, uv, 1e-6, &some).unwrap() {
+                            open += 1;
+                            continue;
+                        }
+                        told += 1;
+                        let mut pc = PointClassification::new(1e-6);
+                        let _ = point_classify(
+                            &k,
+                            &mut b,
+                            f,
+                            uv,
+                            &mut pc,
+                            PointClassifyOptions::default(),
+                        );
+                        assert_ne!(pc.point_class(), PointClassType::Face, "{uv:?} by {some:?}");
+                    }
+                }
+            }
+        }
+        assert!(told > 2000 && open > 20000, "{told} told, {open} open");
+    }
+
+    fn faces_with_loops(b: &Brep, count: usize) -> Vec<FaceId> {
+        let faces = crate::topology::brep::p1::faces(b, None).unwrap();
+        let has = |&f: &FaceId| fp2::loops(b, f, false, None).unwrap().len() == count;
+        faces.into_iter().filter(has).collect()
     }
 
     #[test]

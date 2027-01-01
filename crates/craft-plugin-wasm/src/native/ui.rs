@@ -4,6 +4,8 @@ use craft_plugin::ui as model;
 use panel_ui as wit;
 use wasmtime::component::HasSelf;
 
+const PANEL_ABI_V2: bool = false;
+
 pub(super) fn enabled(runtime: &craft_plugin::RuntimeManifest) -> bool {
     runtime.ui.is_some()
 }
@@ -20,14 +22,17 @@ pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::Run
     Ok(())
 }
 
-pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
+pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest, optional: &[String]) -> Result<()> {
     if !enabled(runtime) {
         let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-        if component
-            .component_type()
-            .imports(engine)
-            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
-        {
+        if component.component_type().imports(engine).any(|(name, _)| {
+            let ui_import = name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@"));
+            let unavailable_ui = optional.iter().any(|capability| {
+                craft_plugin::check_capabilities(std::slice::from_ref(capability), "the host").is_err()
+                    && craft_plugin::capability_interfaces(capability).iter().any(|interface| name.starts_with(&format!("{package}/{interface}@")))
+            });
+            ui_import && !unavailable_ui
+        }) {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
     }
@@ -169,6 +174,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 zones: panel.zones.into_iter().map(zone).collect(),
                 initially_visible: true,
                 default_height: None,
+                on_show: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -226,6 +232,7 @@ fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManif
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
                 panel.default_height = declared.default_height;
+                panel.on_show.clone_from(&declared.on_show);
             }
         }
     }
@@ -243,35 +250,62 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     engine: &Engine,
     store: &mut Store<State<H>>,
     component: &Component,
+    component_key: Option<(usize, [u8; 32])>,
     runtime: &craft_plugin::RuntimeManifest,
     entry: &str,
     params: &str,
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    super::link_host_query(&mut linker, &store.data().granted_capabilities)?;
     // A panel plugin may read folder fields as any command plugin does (#25305).
     folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    let cached = component_key.and_then(|(len, digest)| cache().cached_declarations(PANEL_ABI_V2, len, digest));
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
     let commands = std::mem::take(&mut store.data_mut().commands);
     let folders = std::mem::take(&mut store.data_mut().folders);
     let clock = std::mem::replace(&mut store.data_mut().clock, false);
     let effect = std::mem::replace(&mut store.data_mut().effect, Effect::Read);
-    let described = (|| -> wasmtime::Result<_> {
+    let mut fuel_before_describe = None;
+    let instantiated = (|| -> wasmtime::Result<_> {
+        super::link_optional(&mut linker, engine, component, &store.data().optional_capabilities)?;
         let guest = panel_bindings::PanelPlugin::instantiate(&mut *store, component, &linker)?;
-        let described = panel_provider!(guest).call_describe(&mut *store)?;
-        Ok((guest, described))
+        let parsed = match cached {
+            Some(parsed) => parsed,
+            None => {
+                fuel_before_describe = store.get_fuel().ok();
+                #[cfg(test)]
+                cache().describe_calls.fetch_add(1, Ordering::Relaxed);
+                let described = panel_provider!(guest).call_describe(&mut *store)?;
+                declarations(described)
+            }
+        };
+        Ok((guest, parsed))
     })();
     store.data_mut().commands = commands;
     store.data_mut().folders = folders;
     store.data_mut().clock = clock;
     store.data_mut().effect = effect;
-    let (guest, described) = described?;
-    let panels = match validate(declarations(described), runtime) {
+    let (guest, parsed) = instantiated?;
+    if let Some(error) = store.data().failed.clone() {
+        return Ok(Err(error));
+    }
+    let panels = match validate(parsed.clone(), runtime) {
         Ok(panels) => panels,
         Err(error) => return Ok(Err(error)),
     };
+    if let Some(fuel) = fuel_before_describe
+        && !store.data().host.is_cancelled()
+        && !store.data().deadline.expired(store.data().now())
+    {
+        if let Some((len, digest)) = component_key {
+            cache().store_declarations(PANEL_ABI_V2, len, digest, parsed);
+        }
+        // Do not charge static declaration discovery against the entry's own fuel budget.
+        let _ = store.set_fuel(fuel);
+    }
     if let Some(action) = action {
         if let Err(error) = action.validate() {
             return Ok(Err(error));
@@ -342,7 +376,8 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: manifest.granted_capabilities(),
+        optional_capabilities: manifest.optional_capabilities.clone(),
         effect: Effect::Read,
         user_storage: false,
         folders: BTreeMap::new(),
@@ -368,10 +403,14 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            super::link_host_query(&mut linker, &store.data().granted_capabilities)?;
             // The component instantiates with its `folders` import bound; describing grants no folder.
             folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+            super::link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
+            #[cfg(test)]
+            cache().describe_calls.fetch_add(1, Ordering::Relaxed);
             panel_provider!(guest).call_describe(&mut store)
         })?;
         if let Some(error) = store.data().failed.clone() {
@@ -384,7 +423,10 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         if store.data().deadline.expired(Instant::now()) {
             return Err(deadline());
         }
-        validate(declarations(result), runtime)
+        let parsed = declarations(result);
+        let validated = validate(parsed.clone(), runtime)?;
+        cache().store_declarations(PANEL_ABI_V2, bytes.len(), description_digest(bytes, manifest), parsed);
+        Ok(validated)
     })();
     let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;

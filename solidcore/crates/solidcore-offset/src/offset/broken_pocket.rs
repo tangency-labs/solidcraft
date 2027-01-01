@@ -22,26 +22,35 @@
 //! mitred corner round a floor. Where such a point is inside the body but not beside the pocket,
 //! the way to the cylinder leaves the body within the wall, so the point is in no hollow.
 //!
+//! **An inside corner the pocket cut away** (solidcraft#46038). Filling the pocket can bring back
+//! an inside corner that the body does not have: a hole over the corner of a slot. The wall round
+//! such a corner is mitred, and its tip lies farther from the corner than the wall. Where that tip
+//! lies in the grown cylinder, so does all of the corner's wall, as the cylinder is convex, and
+//! nothing of it is left. Where it does not, the rest would stay solid with nothing beside it to
+//! keep a wall from ([`corner_stays`]).
+//!
 //! **Where it declines** (`None`: the refusal stands). A pocket has another face, meets its rim
-//! smoothly or has a part in the opening; it does not fill; a step does not build; the hollow is
-//! no solid; or the wall is thinner than asked somewhere ([`wall_kept`]).
+//! smoothly or has a part in the opening; it does not fill; the wall of an inside corner that only
+//! the filled body has reaches past the grown pocket; a step does not build; the hollow is no
+//! solid; or the wall is thinner than asked somewhere ([`wall_kept`]).
 //!
 //! Upstream: none (solidcraft#22792). Deviations: none. No recursion; the searches are bounded by
 //! the body's faces.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::boss_over_edge::any_square_to;
 use super::offset_executive::cancel::privately;
 use super::offset_executive::clip::{edge_hull, projection};
 use super::offset_executive::consumed::plane;
-use super::offset_executive::p2::{shell_brep_simple, ShellOptions};
+use super::offset_executive::p2::{shell_brep_simple_reporting, ShellOptions, SimpleShell};
 use super::offset_executive::past_opening::as_it_came;
 use super::offset_executive::patch_solid::inherit;
 use super::thin_features::{oriented_cylinder, remove_cap_rims, MAX_FEATURES, TANGENT_DEG};
 use super::wall_room::wall_kept;
 use crate::blend::feature_executive::{defeature_and_rebuild, RebuildBrepType};
 use crate::boolean::api_brep::boolean_difference;
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -53,13 +62,26 @@ use crate::query::api_queries::brep_bounding_box;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::p5::remove_topological_edges_and_vertices;
-use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
+use crate::topology::edgeuse::{p1 as eu1, p2 as eu2, p3 as eu3};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 /// The relative accuracy the volumes are measured to.
 const ACCURACY: f64 = 1e-9;
+
+/// The steps an edge is looked at in for where it runs through a pocket.
+const STEPS: usize = 32;
+
+/// How much longer than straight a [`STEPS`]th of an edge is taken to be at most: a half circle is
+/// pi / 2 times its chord.
+const LONGER: f64 = 2.0;
+
+/// The most pieces a curved edge is looked at in, where it runs along beside a pocket.
+const MOST_LOOKS: usize = 4096;
+
+/// The halvings that find where an edge enters a pocket, to the last bits of its parameter.
+const HALVINGS: usize = 52;
 
 /// A round pocket that breaks out (module docs).
 struct Pocket {
@@ -84,6 +106,17 @@ impl Pocket {
         let base = self.origin + self.axis * from;
         let frame = Axis2Placement::from_stored(base, x, self.axis.cross(x));
         create_cylinder_on(k, &frame, self.radius + wall, to - from)
+    }
+
+    /// How far `q` lies outside the pocket grown by `wall`, endless where no floor ends it:
+    /// negative inside.
+    fn outside(&self, q: Point3, wall: f64) -> f64 {
+        let from = q - self.origin;
+        let height = self.axis.dot(from);
+        let [lower, upper] = self.floors;
+        let side = (from - self.axis * height).length() - self.radius;
+        let ends = [lower.map(|h| h - height), upper.map(|h| height - h)];
+        ends.into_iter().flatten().fold(side, f64::max) - wall
     }
 }
 
@@ -320,6 +353,191 @@ fn openings(b: &Brep, filled: &Brep, open: &[FaceId], size: f64) -> Result<Optio
     Ok(Some(kept))
 }
 
+/// Where the edge `e` of `b`, run from 0 to 1, lies in the pocket `p`, by more than `slack`: every
+/// place it enters or leaves, and places between. `None` where that can't be told.
+///
+/// The pocket is convex, so a straight edge has one stretch in it at most, about the place where it
+/// is deepest in. Any other edge is halved until each piece is short enough to stay out, its ends
+/// being as far out as they are ([`LONGER`]): no stretch is passed over.
+fn within(k: &Kernel, b: &Brep, e: EdgeId, p: &Pocket, slack: f64) -> Result<Option<Vec<f64>>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(Some(Vec::new()));
+    };
+    let interval = b.edge(e)?.interval;
+    let at = |s: f64| curve.evaluate_point(k, interval.evaluate(s));
+    let out = |s: f64| -> Result<f64> { Ok(p.outside(at(s)?, -slack)) };
+    // where it crosses between a place inside and one outside
+    let crossing = |mut inner: f64, mut outer: f64| -> Result<f64> {
+        for _ in 0..HALVINGS {
+            let middle = 0.5 * (inner + outer);
+            if out(middle)? < 0.0 {
+                inner = middle;
+            } else {
+                outer = middle;
+            }
+        }
+        Ok(inner)
+    };
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        let (mut from, mut to) = (0.0, 1.0);
+        for _ in 0..2 * HALVINGS {
+            let third = (to - from) / 3.0;
+            if out(from + third)? < out(to - third)? {
+                to -= third;
+            } else {
+                from += third;
+            }
+        }
+        // (the ends themselves, which the thirds only come near)
+        let mut deepest = (0.5 * (from + to), out(0.5 * (from + to))?);
+        for end in [0.0, 1.0] {
+            let depth = out(end)?;
+            if depth <= deepest.1 {
+                deepest = (end, depth);
+            }
+        }
+        if deepest.1 >= 0.0 {
+            return Ok(Some(Vec::new()));
+        }
+        let end = |end: f64| -> Result<f64> {
+            if out(end)? < 0.0 {
+                Ok(end)
+            } else {
+                crossing(deepest.0, end)
+            }
+        };
+        let (enters, leaves) = (end(0.0)?, end(1.0)?);
+        let even = (0..=STEPS).map(|i| i as f64 / STEPS as f64);
+        return Ok(Some(even.map(|t| enters + (leaves - enters) * t).collect()));
+    }
+    let mut found = Vec::new();
+    let mut pieces = Vec::new();
+    for i in 0..STEPS {
+        pieces.push((i as f64 / STEPS as f64, (i + 1) as f64 / STEPS as f64));
+    }
+    let mut looks = 0;
+    while let Some((from, to)) = pieces.pop() {
+        looks += 1;
+        if looks > MOST_LOOKS {
+            return Ok(None);
+        }
+        let (first, last) = (out(from)?, out(to)?);
+        found.extend(
+            [(from, first), (to, last)]
+                .iter()
+                .filter(|x| x.1 < 0.0)
+                .map(|x| x.0),
+        );
+        match (first < 0.0, last < 0.0) {
+            (true, true) => {}
+            (true, false) => found.push(crossing(from, to)?),
+            (false, true) => found.push(crossing(to, from)?),
+            (false, false) => {
+                let way = LONGER * (at(to)? - at(from)?).length();
+                if first + last < way {
+                    let middle = 0.5 * (from + to);
+                    pieces.extend([(from, middle), (middle, to)]);
+                }
+            }
+        }
+    }
+    Ok(Some(found))
+}
+
+/// Where the offsets by `wall` of three faces meet, whose normals are `l`, `m` and `n` and which
+/// meet at `at`. The nearer the normals lie to one plane, the farther off; no finite point where
+/// they lie in one.
+fn corner_tip(at: Point3, [l, m, n]: [Vec3; 3], wall: f64) -> Point3 {
+    let mn = m.cross(n);
+    at - (mn + n.cross(l) + l.cross(m)) * (wall / l.dot(mn))
+}
+
+/// Whether the wall round an inside corner of `filled` that the pocket `p` cuts away reaches past
+/// the pocket grown by `wall` (module docs). The corner's edge runs through the pocket, so the
+/// body has no such corner there. On a curved edge the tip is looked at from the places [`within`]
+/// gives, not between them.
+fn corner_stays(k: &Kernel, filled: &Brep, p: &Pocket, wall: f64) -> Result<bool> {
+    let near = filled.tolerance();
+    let mut probe = filled.clone_standing_for_self()?;
+    // (a sliver no wider than what the kernel takes for one point is none; a tip endlessly far
+    // off, or that is no number, is past)
+    let past = |tip: Point3| !(tip - p.origin).length().is_finite() || p.outside(tip, wall) > near;
+    // the normals of the faces at an inside corner of edges
+    let mut corners: BTreeMap<VertexId, (Point3, BTreeMap<FaceId, Vec3>)> = BTreeMap::new();
+    for e in filled.edges().ids() {
+        k.check_cancelled("offset::broken_pocket")?;
+        let sides = edge::faces(filled, e, None)?;
+        let (Some(&one), Some(&two)) = (sides.first(), sides.get(1)) else {
+            continue;
+        };
+        if one == two {
+            continue;
+        }
+        let lost = within(k, filled, e, p, near)?;
+        if lost.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        let mut uses = Vec::new();
+        for f in [one, two] {
+            let own = outer_faceuse(&probe, f)?;
+            for u in edge::edgeuses(&probe, e, None, None)? {
+                if own.is_some() && eu1::faceuse(&probe, u)? == own {
+                    uses.push(u);
+                }
+            }
+        }
+        let &[a, c] = uses.as_slice() else {
+            return Ok(true);
+        };
+        if eu2::is_tangent_sector(k, &mut probe, a, TANGENT_DEG, false, true)?
+            || eu2::is_convex_radial_sector(k, &mut probe, a, 5, false, TANGENT_DEG)?
+        {
+            continue;
+        }
+        // (only now: an edge along the pocket's wall, as a split of a dome can run, has no place to
+        // find, and is no inside corner where it is smooth or an outside edge)
+        let Some(lost) = lost else {
+            return Ok(true);
+        };
+        let options = eu3::BinormalOptions::default();
+        let interval = filled.edge(e)?.interval;
+        let (start, end) = edge::start_end_vertices(filled, e)?;
+        for s in lost {
+            let t = interval.evaluate(s);
+            let on = eu3::evaluate_binormal(k, &mut probe, a, t, false, &options)?;
+            let other = eu3::evaluate_binormal(k, &mut probe, c, t, false, &options)?;
+            let (m, n) = (on.face_normal.unitize()?, other.face_normal.unitize()?);
+            // where both faces' offsets meet: a wall behind each
+            if past(on.point - (m + n) * (wall / (1.0 + m.dot(n)))) {
+                return Ok(true);
+            }
+            let at = [(0.0, start), (1.0, end)].into_iter().find(|v| v.0 == s);
+            if let Some(v) = at.and_then(|v| v.1) {
+                let (_, normals) = corners
+                    .entry(v)
+                    .or_insert_with(|| (on.point, BTreeMap::new()));
+                normals.extend([(one, m), (two, n)]);
+            }
+        }
+    }
+    for (at, normals) in corners.into_values() {
+        // faces flat to each other are one here; two make no more than the edge looked at above
+        let mut apart: Vec<Vec3> = Vec::new();
+        for n in normals.into_values() {
+            let flat = |m: &Vec3| m.dot(n) > 0.0 && m.cross(n).length() < TANGENT_DEG.to_radians();
+            if !apart.iter().any(flat) {
+                apart.push(n);
+            }
+        }
+        match *apart.as_slice() {
+            [] | [_] | [_, _] => {}
+            [l, m, n] if !past(corner_tip(at, [l, m, n], wall)) => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `a` and `b` hold the same volume, to what the measure answers for.
 fn same_volume(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
     let volume = |b: &Brep| brep_volume_default(k, &mut b.clone_standing_for_self()?, ACCURACY);
@@ -347,7 +565,8 @@ fn reach(k: &Kernel, b: &Brep, p: &Pocket, size: f64) -> Result<Option<(f64, f64
 
 /// The inward shell of `b` (`options`, `open` left open) with each round pocket that breaks out
 /// grown on its own (module docs), for a shell the offset refused; `None` where `b` has no such
-/// pocket or a step declines.
+/// pocket or a step declines. The inside corners it has sharp are those of the shell without the
+/// pockets.
 ///
 /// # Errors
 ///
@@ -358,7 +577,7 @@ pub(super) fn shell_growing_pockets(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     match as_it_came(k, |k| growing(k, b, options, open)) {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -372,7 +591,7 @@ fn growing(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     let wall = -options.offset.distance;
     let sharp = options.offset.extend_convex_edges && options.create_offset_solid;
     if !(wall.is_finite() && wall > 0.0 && sharp && is_manifold_solid(b)?) {
@@ -405,9 +624,18 @@ fn growing(
     if !is_manifold_solid(&filled)? {
         return Ok(None);
     }
+    for p in &found {
+        if corner_stays(k, &filled, p, wall)? {
+            return Ok(None);
+        }
+    }
     let mut again = filled.clone_standing_for_self_keeping_definitions()?;
     // (the shell of the filled body has its own second tries, which the offset alone has not)
-    let shell = shell_brep_simple(k, &filled, options, &kept)?;
+    let SimpleShell {
+        shell,
+        seams,
+        sharp_inside,
+    } = shell_brep_simple_reporting(k, &filled, options, &kept)?;
     let mut hollow = privately(k, |k| boolean_difference(k, filled, shell))?;
     hollow.refresh_cached_topology();
     for p in &found {
@@ -427,5 +655,102 @@ fn growing(
     let whole = b.clone_standing_for_self_keeping_definitions()?;
     let mut made = boolean_difference(k, whole, hollow)?;
     made.refresh_cached_topology();
-    Ok((is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?).then_some(made))
+    let whole = is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?;
+    Ok(whole.then_some(SimpleShell {
+        shell: made,
+        seams,
+        sharp_inside,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::create_box;
+
+    /// A plate with a 10 × 10 pocket through it, and a hole r 1 over the pocket's corner at
+    /// (10, 10), its axis half a unit from that corner along the diagonal. The tip of the corner's
+    /// wall of 3 lies at (7, 7), 4.243 from the corner; the grown hole is 4. With the axis moved
+    /// towards the tip, the tip is 3.743 from it, inside; the other way 4.743, outside.
+    #[test]
+    fn a_corner_s_wall_stays_only_where_its_tip_is_past_the_grown_hole() {
+        let mut k = Kernel::default();
+        let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 10.0).unwrap();
+        let slot = create_box(&mut k, Point3::new(10.0, 10.0, -1.0), 10.0, 10.0, 12.0).unwrap();
+        let plate = boolean_difference(&mut k, plate, slot).unwrap();
+        for (off, stays) in [(-0.5, false), (0.5, true)] {
+            let along = off * std::f64::consts::FRAC_1_SQRT_2;
+            let hole = Pocket {
+                faces: Vec::new(),
+                origin: Point3::new(10.0 + along, 10.0 + along, 0.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                radius: 1.0,
+                floors: [None; 2],
+            };
+            assert_eq!(
+                corner_stays(&k, &plate, &hole, 3.0).unwrap(),
+                stays,
+                "{off}"
+            );
+        }
+    }
+
+    /// A pin whose rims run along the pocket's wall all the way round. Where they enter it can't be
+    /// told, but they are outside edges, so no inside corner was there.
+    #[test]
+    fn an_outside_edge_along_the_pocket_s_wall_is_no_corner() {
+        let mut k = Kernel::default();
+        let (base, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let frame =
+            Axis2Placement::from_stored(base, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let pin = create_cylinder_on(&mut k, &frame, 1.0, 5.0).unwrap();
+        let pocket = Pocket {
+            faces: Vec::new(),
+            origin: base,
+            axis: up,
+            radius: 1.0,
+            floors: [None; 2],
+        };
+        let near = pin.tolerance();
+        let told = |e| within(&k, &pin, e, &pocket, near).unwrap().is_some();
+        assert!(pin.edges().ids().any(|e| !told(e)), "no rim runs along");
+        assert!(!corner_stays(&k, &pin, &pocket, 0.3).unwrap());
+    }
+
+    /// A blind hole whose floor meets its side along the pocket's wall all the way round. Where that
+    /// edge enters the pocket can't be told either, and it is an inside corner, so it stays one.
+    #[test]
+    fn an_inside_edge_along_the_pocket_s_wall_stays_a_corner() {
+        let mut k = Kernel::default();
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let plate = create_box(&mut k, Point3::new(-5.0, -5.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let frame = Axis2Placement::from_stored(Point3::new(0.0, 0.0, 5.0), x, y);
+        let hole = create_cylinder_on(&mut k, &frame, 1.0, 10.0).unwrap();
+        let plate = boolean_difference(&mut k, plate, hole).unwrap();
+        let pocket = Pocket {
+            faces: Vec::new(),
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 1.0,
+            floors: [None; 2],
+        };
+        assert!(corner_stays(&k, &plate, &pocket, 0.3).unwrap());
+    }
+
+    /// Three square faces' offsets meet a wall off along each axis; three whose normals lie nearly
+    /// in one plane meet far off, and in one plane nowhere.
+    #[test]
+    fn a_corner_s_tip_runs_off_as_its_normals_come_into_one_plane() {
+        let at = Point3::new(1.0, 2.0, 3.0);
+        let [x, y] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let tip = corner_tip(at, [x, y, Vec3::new(0.0, 0.0, 1.0)], 2.0);
+        assert!(
+            (tip - Point3::new(-1.0, 0.0, 1.0)).length() < 1e-12,
+            "{tip:?}"
+        );
+        let between = |up: f64| Vec3::new(1.0, 1.0, up).unitize().unwrap();
+        assert!((corner_tip(at, [x, y, between(1e-3)], 2.0) - at).length() > 100.0);
+        let nowhere = corner_tip(at, [x, y, between(0.0)], 2.0);
+        assert!(!(nowhere - at).length().is_finite(), "{nowhere:?}");
+    }
 }

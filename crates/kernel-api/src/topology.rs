@@ -472,6 +472,14 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// All regions in the topology, including the infinite region and any bounded voids.
+    pub fn region_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.regions.len(),
+            BodyTopology::Held(t) => t.regions.len(),
+        }
+    }
+
     /// How many bounded material regions (lumps): regions past the infinite one that are not
     /// voids.
     pub fn material_region_count(self) -> usize {
@@ -504,6 +512,15 @@ impl<'a> BodyTopology<'a> {
         match self {
             BodyTopology::Record(r) => r.shells.iter().map(record_shell).collect(),
             BodyTopology::Held(t) => t.shell_members.clone(),
+        }
+    }
+
+    /// Each region, the infinite one first: its shells (positions as in [`BodyTopology::shells`])
+    /// and whether it is a void.
+    pub fn regions(self) -> Vec<TopoRegion> {
+        match self {
+            BodyTopology::Record(r) => r.regions.iter().map(|region| TopoRegion { shells: region.shells.clone(), void: region.void }).collect(),
+            BodyTopology::Held(t) => t.regions.clone(),
         }
     }
 
@@ -641,6 +658,34 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// As [`Self::face_loops`], but check both limits before copying any part of the face.
+    /// The use limit is shared by all edge loops. A vertex loop only counts towards the loop limit.
+    pub fn face_loops_bounded(self, f: usize, max_loops: usize, max_uses: usize) -> Option<Vec<TopoLoop>> {
+        match self {
+            BodyTopology::Record(r) => {
+                let loops = &r.faces.get(f)?.loops;
+                if loops.len() > max_loops {
+                    return None;
+                }
+                loops.iter().try_fold(max_uses, |left, wire| match wire {
+                    brep::Loop::Edges { edges } => left.checked_sub(edges.len()),
+                    brep::Loop::Vertex { .. } => Some(left),
+                })?;
+            }
+            BodyTopology::Held(t) => {
+                let loops = t.faces.get(f)?;
+                if loops.len() > max_loops {
+                    return None;
+                }
+                loops.iter().try_fold(max_uses, |left, wire| match wire {
+                    TopoLoop::Edges(edges) => left.checked_sub(edges.len()),
+                    TopoLoop::Vertex(_) => Some(left),
+                })?;
+            }
+        }
+        self.face_loops(f)
+    }
+
     /// Face `f`'s loops in stored order, a loop of one vertex included. `None` past the faces.
     pub fn face_loops(self, f: usize) -> Option<Vec<TopoLoop>> {
         match self {
@@ -755,7 +800,7 @@ pub fn record_topology(r: &Brep) -> Topology {
         shells: r.shells.len(),
         face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
         shell_members: r.shells.iter().map(record_shell).collect(),
-        regions: r.regions.iter().map(|region| TopoRegion { shells: region.shells.clone(), void: region.void }).collect(),
+        regions: BodyTopology::Record(r).regions(),
     }
 }
 

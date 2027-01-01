@@ -29,6 +29,16 @@
 //!   own parameters. It is measured at the middle of every span: the geodesic shot from the
 //!   curve there against the spline's point there. While the worst is past the tolerance the
 //!   stations double (from 17, at most [`MAX_STATIONS`]).
+//! - An interpolating cubic is smooth to its second derivative, and across a place where the
+//!   offset's own second derivative jumps it nears it only with the square of the stations'
+//!   spacing. The offset's jumps where the curve's second or third does (the third, as the
+//!   offset's speed turns on the curve's curvature): at a circle's quarters, a rational quadratic
+//!   each, whose parameter speeds up and slows down within every quarter (#41333), where a line
+//!   runs into an arc in one spline, at a cubic's knots. Each such [`Joint`] far enough from the
+//!   next for the stations is made a station, and the cubics either side of it are fitted apart,
+//!   to one direction there (the curve's tangent carried along the geodesic) and the speed the
+//!   stations give: one speed where the offset has one, else each side its own. A curve with no
+//!   joint is one cubic, as above.
 //!
 //! What holds: at every station the offset passes through the end of the geodesic of length
 //! `distance` (to the integration's tolerance); between stations its distance from the shot
@@ -39,6 +49,7 @@
 //! offset's own point and direction there), as the construction shoots them; [`geodesic_from`]
 //! one geodesic from a point along a direction, as a curve, built the same way.
 
+use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
@@ -49,15 +60,16 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP: &str = "curve::geodesic_offset";
 
 /// The most Runge-Kutta steps along one geodesic.
 pub const MAX_STEPS: usize = 4096;
-/// The most stations along the curve.
+/// The most stations along the curve, beside those its joints add.
 pub const MAX_STATIONS: usize = 1025;
 /// The stations the construction starts from.
 const FIRST_STATIONS: usize = 17;
@@ -179,6 +191,30 @@ pub struct GeodesicOffset {
     pub worst: f64,
     /// The stations the offset was built through.
     pub stations: usize,
+    /// The stations' parameters, in order.
+    params: Vec<f64>,
+}
+
+/// A place inside the interval where the curve runs on in its own direction but one of its first
+/// three derivatives jumps: the offset may be fitted apart either side of it.
+#[derive(Clone, Copy, Debug)]
+struct Joint {
+    /// The curve's parameter there.
+    at: f64,
+    /// Whether the offset has one speed there: the curve's speed and its curvature do not jump
+    /// (a circle's quarters; not where a line runs into an arc, whose offset is longer or
+    /// shorter than it).
+    even: bool,
+}
+
+/// A fit's stations: what [`fitted`] interpolates.
+struct Stations {
+    params: Vec<f64>,
+    points: Vec<Point3>,
+    /// The fit's direction at every station; read only where there are joints.
+    tangents: Vec<Vec3>,
+    /// The stations that are joints, in order, and whether each is even ([`Joint::even`]).
+    joints: Vec<(usize, bool)>,
 }
 
 /// `curve` over `interval` of its parameter offset `distance` along `surface` (over its parameter box `domain`) to `side`,
@@ -208,10 +244,11 @@ pub fn geodesic_offset(
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Err(invalid("an interval of the curve finite and increasing"));
     }
+    let joints = joints_of(k, curve, &ivl)?;
     fitted(
         k,
         |count| {
-            let params = station_params(&ivl, count);
+            let (params, joints) = stations_with(&ivl, count, &joints);
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
@@ -237,7 +274,12 @@ pub fn geodesic_offset(
             if back {
                 return Err(GeodesicError::Overrun(Overrun::Folds));
             }
-            Ok((params, ends))
+            Ok(Stations {
+                params,
+                points: ends,
+                tangents,
+                joints,
+            })
         },
         |t| Ok(shoot.end_at(t)?.0),
         tolerance,
@@ -252,9 +294,104 @@ fn station_params(ivl: &Extent1d, count: usize) -> Vec<f64> {
     (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect()
 }
 
-/// The farthest `offset` (what [`geodesic_offset`] made of `curve` over `interval` with these
-/// arguments) lies from the ends of the geodesics shot at the quarter points of its spans
-/// between stations: a second reading between the stations, either side of the middles
+/// The even steps of [`station_params`]' `count` stations with the `joints` far enough apart for
+/// them made stations too: from joint to joint, and to either end of `ivl`, at least
+/// [`SPEED_STEPS`] of those steps, each stretch between cut into even steps no longer than them.
+/// Beside the parameters, which of them are joints ([`Stations::joints`]). A joint passed over
+/// is met where the stations are doubled.
+#[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+fn stations_with(ivl: &Extent1d, count: usize, joints: &[Joint]) -> (Vec<f64>, Vec<(usize, bool)>) {
+    let step = (ivl.max() - ivl.min()) / count.saturating_sub(1) as f64;
+    // a stretch a rounding off a whole number of steps has that number
+    let steps = |from: f64, to: f64| (to - from) / step;
+    let least = SPEED_STEPS as f64 - 1e-9;
+    let mut kept: Vec<Joint> = Vec::new();
+    for j in joints {
+        let before = kept.last().map_or_else(|| ivl.min(), |b| b.at);
+        if steps(before, j.at) >= least && steps(j.at, ivl.max()) >= least {
+            kept.push(*j);
+        }
+    }
+    if kept.is_empty() {
+        return (station_params(ivl, count), Vec::new());
+    }
+    let mut params = vec![ivl.min()];
+    let mut at = Vec::new();
+    let mut from = ivl.min();
+    let ends = kept.iter().map(|j| (j.at, Some(j.even)));
+    for (to, joint) in ends.chain([(ivl.max(), None)]) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 4 to MAX_STATIONS
+        let pieces = (steps(from, to) - 1e-9).ceil() as usize;
+        for i in 1..pieces {
+            params.push(from + (to - from) * (i as f64 / pieces as f64));
+        }
+        if let Some(even) = joint {
+            at.push((params.len(), even));
+        }
+        params.push(to);
+        from = to;
+    }
+    (params, at)
+}
+
+/// How near two one-sided derivatives are the same one, against their size: a circle's quarters
+/// read from either side agree to rounding, and a curve written out in a file to its digits.
+const SAME_DERIVATIVE: f64 = 1e-6;
+
+/// The joints of `curve` inside `ivl` ([`Joint`]): the knots of its own form where one of its
+/// first three derivatives jumps while its direction does not. A corner is none: the offset is
+/// parted there.
+fn joints_of(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result<Vec<Joint>> {
+    let mut joints = Vec::new();
+    // the kinds that are a spline of their own; a line has no joints
+    if !matches!(
+        curve.kind(),
+        CurveKind::BSpline(_)
+            | CurveKind::Ellipse(_)
+            | CurveKind::Hyperbola(_)
+            | CurveKind::Parabola(_)
+    ) {
+        return Ok(joints);
+    }
+    let degree = curve.degree().map_err(GeodesicError::Kernel)?;
+    let (knots, mults) = curve.knots(k, Some(ivl)).map_err(GeodesicError::Kernel)?;
+    for (&at, &mult) in knots.iter().zip(&mults) {
+        // a knot of so few copies leaves the first three derivatives whole
+        if mult + 2 < degree || at <= ivl.min() || at >= ivl.max() {
+            continue;
+        }
+        let read = |from_left: bool| {
+            curve
+                .evaluate(k, at, 3, from_left, false)
+                .map_err(GeodesicError::Kernel)
+        };
+        let (left, right) = (read(true)?, read(false)?);
+        let ([_, l1, l2, l3], [_, r1, r2, r3]) = (left.as_slice(), right.as_slice()) else {
+            continue;
+        };
+        let (Ok(l), Ok(r)) = (l1.unitize(), r1.unitize()) else {
+            continue;
+        };
+        let same =
+            |a: Vec3, b: Vec3| (a - b).length() <= SAME_DERIVATIVE * a.length().max(b.length());
+        // a corner, or a knot the curve does not turn on
+        if !same(l, r) || (same(*l1, *r1) && same(*l2, *r2) && same(*l3, *r3)) {
+            continue;
+        }
+        // the second derivatives' parts across the curve: its curvature, where the speeds are
+        // the same
+        let bends = (*l2 - l * l2.dot(l)) - (*r2 - r * r2.dot(r));
+        let size = l2.length().max(r2.length());
+        joints.push(Joint {
+            at,
+            even: same(*l1, *r1) && bends.length() <= SAME_DERIVATIVE * size,
+        });
+    }
+    Ok(joints)
+}
+
+/// The farthest `offset` (what [`geodesic_offset`] made of `curve` with these arguments) lies
+/// from the ends of the geodesics shot at the quarter points of its spans between stations: a second reading between the stations, either side of the middles
 /// [`GeodesicOffset::worst`] reads, which a bulge of the fit away from the middles passes.
 /// Measured, not proved.
 ///
@@ -266,15 +403,13 @@ pub fn geodesic_offset_between(
     surface: &Surface,
     domain: &Extent2d,
     curve: &Curve,
-    interval: &Extent1d,
     offset: &GeodesicOffset,
     distance: f64,
     side: Side,
     tolerance: f64,
 ) -> Result<f64> {
     let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
-    let params = station_params(interval, offset.stations);
-    gap_at_quarters(k, &offset.curve, &params, |t| Ok(shoot.end_at(t)?.0))
+    gap_at_quarters(k, &offset.curve, &offset.params, |t| Ok(shoot.end_at(t)?.0))
 }
 
 /// The farthest `fit` lies from `truth` at the quarter points of the spans between `params`.
@@ -304,26 +439,15 @@ fn gap_at_quarters(
 /// fit [`geodesic_offset`] and [`geodesic_from`] make.
 fn fitted(
     k: &Kernel,
-    mut stations: impl FnMut(usize) -> Result<(Vec<f64>, Vec<Point3>)>,
+    mut stations: impl FnMut(usize) -> Result<Stations>,
     mut truth: impl FnMut(f64) -> Result<Point3>,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
     let mut count = FIRST_STATIONS;
     loop {
-        let (params, points) = stations(count)?;
-        let fit = Curve::from(
-            BSplineCurve::create_interpolating_curve_with_params(
-                ParamMethod::ChordLength,
-                3,
-                3,
-                &points,
-                &[],
-                None,
-                false,
-                Some(&params),
-            )
-            .map_err(GeodesicError::Kernel)?,
-        );
+        let made = stations(count)?;
+        let fit = through(&made, tolerance)?;
+        let params = made.params;
         let mut worst = 0.0_f64;
         for (a, b) in params.iter().zip(params.iter().skip(1)) {
             let mid = 0.5 * (a + b);
@@ -337,11 +461,126 @@ fn fitted(
             return Ok(GeodesicOffset {
                 curve: fit,
                 worst,
-                stations: count,
+                stations: params.len(),
+                params,
             });
         }
         count = (2 * count - 1).min(MAX_STATIONS);
     }
+}
+
+/// The stations from one joint, or end, to the next.
+struct Stretch<'a> {
+    points: &'a [Point3],
+    params: &'a [f64],
+    /// The parameter from one station to the next.
+    step: f64,
+    /// The direction at the first and the last station.
+    along: [Vec3; 2],
+    /// The speed there, as this stretch's own stations give it.
+    speeds: [f64; 2],
+}
+
+/// The cubic B-spline through `made`'s points at their parameters; where it has joints, one
+/// cubic between each two, all leaving and reaching their ends along the stations' directions
+/// there at the speeds [`speed_from`] reads, joined end to end (at an even joint to one cubic with
+/// a continuous first derivative, within a thousandth of `tolerance`).
+fn through(made: &Stations, tolerance: f64) -> Result<Curve> {
+    let cubic = |points: &[Point3], ends: &[Vec3], params: &[f64]| {
+        BSplineCurve::create_interpolating_curve_with_params(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            points,
+            ends,
+            None,
+            false,
+            Some(params),
+        )
+        .map_err(GeodesicError::Kernel)
+    };
+    let (params, points) = (&made.params, &made.points);
+    if made.joints.is_empty() {
+        return Ok(Curve::from(cubic(points, &[], params)?));
+    }
+    let mut stretches = Vec::new();
+    let mut from = 0;
+    let last = points.len().saturating_sub(1);
+    for to in made.joints.iter().map(|j| j.0).chain([last]) {
+        let short = || invalid("a stretch of no stations");
+        let points = points.get(from..=to).ok_or_else(short)?;
+        let params = params.get(from..=to).ok_or_else(short)?;
+        let (Some(&t0), Some(&t1), Some(&ta), Some(&tb)) = (
+            params.first(),
+            params.get(1),
+            made.tangents.get(from),
+            made.tangents.get(to),
+        ) else {
+            return Err(short());
+        };
+        let step = t1 - t0;
+        let start = speed_from(points.iter(), ta, step);
+        // read back from the far end, against the direction there
+        let end = speed_from(points.iter().rev(), -tb, step);
+        stretches.push(Stretch {
+            points,
+            params,
+            step,
+            along: [ta, tb],
+            speeds: [start, end],
+        });
+        from = to;
+    }
+    // at an even joint one speed: each side's by its step, as the noise of a speed read over
+    // short steps is the greater
+    let mut merged: Vec<Option<f64>> = Vec::new();
+    for (w, (_, even)) in stretches.windows(2).zip(&made.joints) {
+        merged.push(match w {
+            [a, b] if *even => {
+                Some((a.step * a.speeds[1] + b.step * b.speeds[0]) / (a.step + b.step))
+            }
+            _ => None,
+        });
+    }
+    let mut pieces = Vec::new();
+    for (i, s) in stretches.iter().enumerate() {
+        let before = i
+            .checked_sub(1)
+            .and_then(|j| merged.get(j).copied().flatten());
+        let after = merged.get(i).copied().flatten();
+        let ends = [
+            s.along[0] * before.unwrap_or(s.speeds[0]),
+            s.along[1] * after.unwrap_or(s.speeds[1]),
+        ];
+        pieces.push(cubic(s.points, &ends, s.params)?);
+    }
+    let mut fit =
+        BSplineCurve::create_by_joining(&mut pieces, None).map_err(GeodesicError::Kernel)?;
+    for (i, even) in &made.joints {
+        if let (true, Some(&at)) = (*even, params.get(*i)) {
+            fit.remove_knot_certified(at, 1, 1e-3 * tolerance)
+                .map_err(GeodesicError::Kernel)?;
+        }
+    }
+    Ok(Curve::from(fit))
+}
+
+/// The steps [`speed_from`] reads a speed over.
+const SPEED_STEPS: usize = 4;
+
+/// The speed along the unit direction `along` at the first of `points`, `step` of parameter
+/// apart: the one-sided difference over [`SPEED_STEPS`] of them, off by the fourth power of
+/// `step`.
+fn speed_from<'a>(points: impl Iterator<Item = &'a Point3>, along: Vec3, step: f64) -> f64 {
+    const FACTORS: [f64; SPEED_STEPS + 1] = [-25.0 / 12.0, 4.0, -3.0, 4.0 / 3.0, -0.25];
+    let mut first = None;
+    let mut speed = 0.0;
+    for (p, c) in points.zip(FACTORS) {
+        // from the first point: the factors sum to nothing
+        let origin = *first.get_or_insert(*p);
+        speed += c * (*p - origin).dot(along);
+    }
+    speed / step
 }
 
 /// The end of the geodesic of length `distance` that leaves `curve` at its parameter `t` square
@@ -487,7 +726,12 @@ pub fn geodesic_from(
             for &s in &params {
                 points.push(on(s)?);
             }
-            Ok((params, points))
+            Ok(Stations {
+                params,
+                points,
+                tangents: Vec::new(),
+                joints: Vec::new(),
+            })
         },
         &on,
         tolerance,
@@ -506,6 +750,11 @@ pub fn geodesic_from(
 /// within `tolerance` of the geodesic shot at every span's middle (at most [`MAX_STATIONS`];
 /// [`GeodesicOffset::worst`] says how near).
 ///
+/// A cylinder's arc is built on its continued support, including portions outside the face's
+/// box: a caller trimming a corner arc to the face needs those portions to find its crossings.
+/// A cylinder has no pole or apex, and a radius bounds every shot's change in height; a full
+/// turn with that much more height at each end contains every shot.
+///
 /// # Errors
 /// `InvalidInput` for a radius or a tolerance not finite and positive, a centre with no foot,
 /// a direction with no part along the surface, directions the same or opposite (no short way
@@ -522,6 +771,10 @@ pub fn geodesic_arc(
     radius: f64,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
+    let support = cylinder_arc_support(k, surface, radius)?;
+    let (surface, domain) = support
+        .as_ref()
+        .map_or((surface, domain), |(surface, domain)| (surface, domain));
     let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?;
     let foot = surface
         .drop_point::<NoObject>(k, center, domain, &DropPointOptions::default())
@@ -585,11 +838,60 @@ pub fn geodesic_arc(
             for &t in &params {
                 points.push(end(t)?);
             }
-            Ok((params, points))
+            Ok(Stations {
+                params,
+                points,
+                tangents: Vec::new(),
+                joints: Vec::new(),
+            })
         },
         &end,
         tolerance,
     )
+}
+
+/// A cylinder's exact support for a corner arc, before the caller clips it to its face.
+/// Other kinds keep their original support: their continuation can meet a pole or apex.
+fn cylinder_arc_support(
+    k: &Kernel,
+    surface: &Surface,
+    radius: f64,
+) -> Result<Option<(Surface, Extent2d)>> {
+    let SurfaceKind::Cone(cylinder) = surface.kind() else {
+        return Ok(None);
+    };
+    // `is_cylinder` also accepts a small nonzero semi-angle. The continuation here requires
+    // an actual cylinder: its radius is constant and its support has no apex.
+    if cylinder.semi_angle_deg() != 0.0 {
+        return Ok(None);
+    }
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(invalid("a distance finite and positive"));
+    }
+    // A label whose form does not prove the cylinder is not this exact class. Its arc still
+    // uses the original surface, as for an unlabelled spline; only a stop aborts classification.
+    match AnalyticSupport::check(k, surface) {
+        Ok(_) => {}
+        Err(e) if e.is_cancelled() => return Err(GeodesicError::Kernel(e)),
+        Err(_) => return Ok(None),
+    }
+    let step = surface
+        .step_uv_domain_with_nurb(k)
+        .map_err(GeodesicError::Kernel)?;
+    let (lo, hi) = (step.min().y - radius, step.max().y + radius);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    let mut cylinder = cylinder.as_ref().clone();
+    cylinder
+        .adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, lo, 360.0, hi))
+        .map_err(GeodesicError::Kernel)?;
+    let surface = Surface::from(cylinder);
+    AnalyticSupport::check(k, &surface).map_err(GeodesicError::Kernel)?;
+    let domain = surface
+        .natural_uv_domain_with_nurb(k)
+        .map_err(GeodesicError::Kernel)?;
+    Ok(Some((surface, domain)))
 }
 
 /// The most whole periods a periodic parameter's way may lie from a knot (2^20): past it a

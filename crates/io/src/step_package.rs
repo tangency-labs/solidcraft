@@ -288,6 +288,34 @@ mod tests {
     }
 
     #[test]
+    fn the_size_limit_counts_all_gzip_members_together() {
+        let (start, end) = STEP.split_at(STEP.len() / 2);
+        let packed = [gz(start), gz(end)].concat();
+        let size = STEP.len() as u64;
+        assert_eq!(unpack(&packed, size).unwrap(), STEP);
+        assert_eq!(unpack(&packed, size - 1).unwrap_err(), Error::TooLarge { limit: size - 1 });
+    }
+
+    #[test]
+    fn the_size_limit_includes_the_files_beside_the_step_file() {
+        let notes = b"part notes";
+        let preview = b"preview";
+        let archive = zipped(&[("readme.txt", notes), ("part.stp", STEP), ("preview.bin", preview)]);
+        let size = (notes.len() + STEP.len() + preview.len()) as u64;
+        assert_eq!(unpack(&archive, size).unwrap(), STEP);
+        assert_eq!(unpack(&archive, size - 1).unwrap_err(), Error::TooLarge { limit: size - 1 });
+    }
+
+    #[test]
+    fn a_zip_can_hold_256_entries_including_the_step_file() {
+        let names: Vec<_> = (1..=256).map(|i| format!("note{i}.txt")).collect();
+        let mut files = vec![("part.stp", STEP)];
+        files.extend(names.iter().map(|name| (name.as_str(), b"".as_slice())));
+        assert_eq!(unpack(&zipped(&files[..256]), LIMIT).unwrap(), STEP);
+        assert_eq!(unpack(&zipped(&files), LIMIT).unwrap_err(), Error::Zip(safe_zip::Error::TooManyEntries(256)));
+    }
+
+    #[test]
     fn a_packed_file_states_the_size_it_unpacks_to() {
         assert_eq!(stated_size(&gz(STEP)), Some(STEP.len() as u64));
         assert_eq!(stated_size(&zipped(&[("part.stp", STEP), ("readme.txt", b"four")])), Some(STEP.len() as u64 + 4));

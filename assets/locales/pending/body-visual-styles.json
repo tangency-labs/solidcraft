@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "cmd.body_visual_style": "نمط عرض الجسم",
+    "cmd.view_body_styles": "استخدام أنماط الأجسام",
+    "ui.use_body_styles": "استخدام أنماط الأجسام",
+    "ui.use_view_style": "استخدام نمط العرض"
+  },
+  "de": {
+    "cmd.body_visual_style": "Darstellungsstil des Körpers",
+    "cmd.view_body_styles": "Körperstile verwenden",
+    "ui.use_body_styles": "Körperstile verwenden",
+    "ui.use_view_style": "Ansichtsstil verwenden"
+  },
+  "en": {
+    "cmd.body_visual_style": "Body Visual Style",
+    "cmd.view_body_styles": "Use Body Styles",
+    "ui.use_body_styles": "Use body styles",
+    "ui.use_view_style": "Use view style"
+  },
+  "he": {
+    "cmd.body_visual_style": "סגנון תצוגת הגוף",
+    "cmd.view_body_styles": "שימוש בסגנונות הגופים",
+    "ui.use_body_styles": "שימוש בסגנונות הגופים",
+    "ui.use_view_style": "שימוש בסגנון התצוגה"
+  },
+  "ja": {
+    "cmd.body_visual_style": "ボディの表示スタイル",
+    "cmd.view_body_styles": "ボディのスタイルを使用",
+    "ui.use_body_styles": "ボディのスタイルを使用",
+    "ui.use_view_style": "ビューのスタイルを使用"
+  },
+  "ko": {
+    "cmd.body_visual_style": "바디 시각적 스타일",
+    "cmd.view_body_styles": "바디 스타일 사용",
+    "ui.use_body_styles": "바디 스타일 사용",
+    "ui.use_view_style": "뷰 스타일 사용"
+  },
+  "vi": {
+    "cmd.body_visual_style": "Kiểu hiển thị của thân",
+    "cmd.view_body_styles": "Dùng kiểu của các thân",
+    "ui.use_body_styles": "Dùng kiểu của các thân",
+    "ui.use_view_style": "Dùng kiểu của khung nhìn"
+  },
+  "zh": {
+    "cmd.body_visual_style": "实体视觉样式",
+    "cmd.view_body_styles": "使用实体样式",
+    "ui.use_body_styles": "使用实体样式",
+    "ui.use_view_style": "使用视图样式"
+  }
+}
