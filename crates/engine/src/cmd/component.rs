@@ -2913,7 +2913,7 @@ fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.doc_mut().set_component_identification_color(id, Some(next)) {
         return Err(bad(cmd, "choose a component below the design root"));
     }
-    s.colored_components = Some(());
+    s.show_component_colors(true);
     reply(CycleColorResult { component: id, color: next, param_warnings: Vec::new() })
 }
 

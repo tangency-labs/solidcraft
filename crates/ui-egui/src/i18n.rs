@@ -237,6 +237,11 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
 }
 
 /// A command or timeline error may name the feature before the hint or add guidance after it.
+/// Why Identification Color refuses a Combine; the engine puts the feature's name in front when
+/// it is one of several targets.
+const COMBINE_COLOR: [&str; 4] =
+    ["error.combine_color.mesh", "error.combine_color.no_tool_face", "error.combine_color.not_built", "error.combine_color.not_recorded"];
+
 fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
     Some(format!("{before}{}{after}", locale.text(id)))
@@ -1077,6 +1082,7 @@ pub fn tr_engine_error(error: &str) -> String {
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
+        .or_else(|| COMBINE_COLOR.iter().find_map(|id| translated_detail(locale, text, id)))
         .or_else(|| mesh_messages::translate(locale, text))
     {
         return message;

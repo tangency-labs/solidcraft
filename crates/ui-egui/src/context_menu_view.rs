@@ -311,6 +311,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             };
         }
         "ui.customOpacity" => crate::opacity_menu::ask(app, p),
+        "ui.identificationColor" => crate::identification_menu::ask(app, p),
         _ => return false,
     }
     true

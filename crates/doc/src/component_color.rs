@@ -369,10 +369,18 @@ impl Document {
         Reach { before: self.next_feature_id(), beyond }
     }
 
+    /// The reach of a mark set now over one with `old`: the same one where it covers the same
+    /// features, so setting a mark again changes nothing, though undone features used up ids since.
+    fn reach_again(&self, old: Option<&Reach>) -> Reach {
+        let now = self.reach_now();
+        let same = |old: &&Reach| self.features.iter().all(|f| old.covers(f.id) == now.covers(f.id));
+        old.filter(same).cloned().unwrap_or(now)
+    }
+
     /// Mark body `name` (by its definition's name), or take its mark away: the whole body as it is,
     /// not what a later feature joins to it.
     pub fn mark_identification_body(&mut self, name: &str, tint: Option<Tint>) {
-        let mark = tint.map(|tint| BodyMark { tint, reach: Some(self.reach_now()) });
+        let mark = tint.map(|tint| BodyMark { tint, reach: Some(self.reach_again(self.identification.body_reach.get(name))) });
         self.set_identification_body_mark(name, mark);
     }
 
@@ -428,7 +436,7 @@ impl Document {
 
     fn reach_component_now(&mut self, id: u64, marked: bool) {
         if marked {
-            let reach = self.reach_now();
+            let reach = self.reach_again(self.identification.component_reach.get(&id));
             self.identification.component_reach.insert(id, reach);
         } else {
             self.identification.component_reach.remove(&id);
@@ -833,6 +841,30 @@ mod tests {
                 assert!(doc.identification_marks(state.body(target).unwrap()).is_empty());
             }
         }
+    }
+
+    /// #45740: undone features use up ids. The same mark again changes nothing after that, unless
+    /// there is a feature now that the first mark did not cover.
+    #[test]
+    fn the_same_mark_again_changes_nothing_but_what_it_covers() {
+        let mut doc = plate_and_tool(Vec::new());
+        doc.components.push(serde_json::from_value(serde_json::json!({"id": 9, "name": "Part"})).unwrap());
+        let mark = |doc: &mut Document| {
+            doc.mark_identification_body("Plate", plain(RED));
+            assert!(doc.mark_identification_component(9, plain(BLUE)) && doc.mark_identification_component(0, plain(GREEN)));
+            (doc.identification.clone(), doc.to_json())
+        };
+        mark(&mut doc);
+        doc.next_id += 3;
+        let before = doc.to_json();
+        let (first, after) = mark(&mut doc);
+        assert_eq!(after, before);
+        doc.features.push(serde_json::from_value(combine("Plate", "Tool", "join")).unwrap());
+        doc.features.last_mut().unwrap().id = 8;
+        let (again, _) = mark(&mut doc);
+        assert_ne!(again.body_reach, first.body_reach);
+        assert_ne!(again.component_reach, first.component_reach);
+        assert!(again.body_reach["Plate"].covers(8) && !first.body_reach["Plate"].covers(8));
     }
 
     #[test]

@@ -4448,3 +4448,50 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
         along(&mut h, Sel::Edge { body: "Box".into(), index, point: a }, way);
     }
 }
+
+/// #45740: while Component Colors is on, a pill says what it shows; its close turns it off and
+/// keeps the marks, and its card chooses what unmarked geometry looks like.
+#[test]
+fn the_component_colors_pill_says_what_it_shows_and_its_close_ends_it() {
+    use solidcraft_engine::status_items::StatusId;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
+    h.settle();
+    let effect = |h: &Harness| h.app.session.status_items().into_iter().find(|e| e.id == StatusId::ComponentColors);
+    let pill = |h: &Harness| effect(h).and_then(|e| crate::viewport_status::presentation(&h.app, &e));
+    assert!(pill(&h).is_none());
+    h.app.run("inspect.colored_components", json!({"enabled": true})).unwrap();
+    h.settle();
+    let item = pill(&h).unwrap();
+    assert_eq!((item.name.as_str(), item.setting.as_str()), ("Component Colors", "All components"));
+    h.app.run("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"})).unwrap();
+    h.settle();
+    assert_eq!(pill(&h).unwrap().setting, "Marked only");
+
+    // The card's choice is the user's: every open design and the next one follow it.
+    let details = crate::viewport_details::description(&h.app, &effect(&h).unwrap());
+    let keep = details.settings.iter().find(|s| s.id == "keep_original").unwrap();
+    assert_eq!(keep.value, crate::ui_kit::DetailValue::Check(true));
+    let owner = crate::viewport_status::identity(&effect(&h).unwrap());
+    let change = crate::ui_kit::DetailEvent::Change("keep_original".into(), crate::ui_kit::DetailValue::Check(false));
+    crate::viewport_details::dispatch(&mut h.app, &egui::Context::default(), &owner, change);
+    assert!(!h.app.preferences.keep_unmarked_appearance && !h.app.session.keep_original_looks);
+    assert_eq!(pill(&h).unwrap().setting, "All components");
+    h.app.run("file.new", json!({"name": "Next"})).unwrap();
+    assert!(!h.app.session.keep_original_looks);
+    // The same choice at Component Colors itself, under Inspect, Check.
+    let target = crate::context_menu::Target::ToolbarCommand { id: "inspect.colored_components".into() };
+    let choice = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.checked.is_some()).unwrap();
+    assert_eq!((choice.label.as_str(), choice.checked), ("Keep original appearance for unmarked geometry", Some(false)));
+    crate::context_menu::run_item(&mut h.app, &choice, egui::Pos2::ZERO);
+    assert!(h.app.preferences.keep_unmarked_appearance && h.app.session.keep_original_looks);
+    assert!(h.app.session.colored_components.is_none(), "the choice alone does not turn the colours on");
+
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
+    h.app.run("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"})).unwrap();
+    h.settle();
+    let close = format!("viewport_status:{}:close", pill(&h).unwrap().id);
+    h.step(&json!({"click": {"handle": close}})).unwrap();
+    assert!(h.app.session.colored_components.is_none() && pill(&h).is_none());
+    assert!(h.app.session.doc.identification_body("Block").is_some(), "the mark stays in the design");
+}

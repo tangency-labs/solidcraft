@@ -722,7 +722,9 @@ The design saves the colour separately from the *appearance* and *material*. Ren
 exports ignore it.
 
 - **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
-  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view. Geometry
+  without one keeps its own appearance unless **Keep original appearance for unmarked geometry**
+  is unchecked.
 
 ### interleaved grooves
 

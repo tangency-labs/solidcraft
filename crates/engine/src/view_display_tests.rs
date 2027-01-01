@@ -849,3 +849,156 @@ fn a_pattern_of_a_tool_and_its_combine_keeps_the_tool_s_colour_until_it_has_its_
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(count(&mut s, MARK), 10);
 }
+
+/// A steel stock with two pockets in it, and a see-through blue body with one red face beside it.
+/// Returns the pockets' features.
+fn stock_with_two_pockets(s: &mut Session) -> [u64; 2] {
+    s.execute("solid.box", &json!({"length":60,"width":30,"height":10,"body_name":"Stock"})).unwrap();
+    let metal = json!({"metallic":1.0,"roughness":0.3,"dielectric_ior":1.5});
+    s.execute("appearance.assign", &json!({"bodies":["Stock"],"color":"#8a8f98","pbr":metal})).unwrap();
+    let pockets = [15, 45].map(|x| {
+        s.execute("solid.hole", &json!({"position":[x,15,10],"diameter":16,"depth":3})).unwrap();
+        s.doc.features.last().unwrap().id
+    });
+    s.execute("solid.box", &json!({"corner":[80,0,0],"length":20,"width":30,"height":10,"operation":"new_body","body_name":"Guard"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Guard"],"color":"#1f4fd8","opacity":0.4})).unwrap();
+    s.execute("appearance.assign", &json!({"faces":[[90,15,10]],"color":"#cc2222"})).unwrap();
+    s.selection.clear();
+    pockets
+}
+
+/// What a picture draws of each body: its colour, opacity, finish and the faces of their own look.
+fn drawn_looks(s: &Session) -> Vec<String> {
+    let looks = |m: &SceneMesh| format!("{:?} {} {:?} {:?}", m.color, m.opacity, m.finish, m.face_colors);
+    scene(s, &Camera::default()).unwrap().meshes.iter().map(looks).collect()
+}
+
+/// #45740: what has no identification colour keeps its own colour, face colours, finish and
+/// transparency; the automatic component colours come back by choice.
+#[test]
+fn unmarked_geometry_keeps_its_own_look_beside_identification_colors() {
+    let mut s = Session::default();
+    let pockets = stock_with_two_pockets(&mut s);
+    let own = drawn_looks(&s);
+    s.execute("inspect.colored_components", &json!({"enabled":true})).unwrap();
+    let palette = drawn_looks(&s);
+    assert_ne!(palette, own, "without an identification colour every component has its automatic one");
+    s.execute("inspect.colored_components", &json!({"enabled":false})).unwrap();
+
+    s.execute("appearance.identification_color", &json!({"features":pockets,"color":"#ff0000"})).unwrap();
+    let marked = scene(&s, &Camera::default()).unwrap();
+    let stock = &marked.meshes[0];
+    assert_eq!(stock.color, Rgb(138, 143, 152));
+    assert!(stock.finish.is_some(), "the metal of the unmarked faces");
+    assert_eq!(stock.face_colors.len(), 4, "floor and wall of both pockets");
+    assert!(stock.face_colors.iter().all(|(_, c, finish)| *c == Rgb(255, 0, 0) && finish.is_none()));
+    assert_eq!(drawn_looks(&s)[1], own[1], "the unmarked body as it is without Component Colors");
+
+    // A marked body is covered whole, its own face colours included.
+    s.execute("appearance.identification_color", &json!({"body":"Guard","color":"#00ff00"})).unwrap();
+    let guard = &scene(&s, &Camera::default()).unwrap().meshes[1];
+    assert_eq!((guard.color, guard.face_colors.len(), guard.finish.is_none()), (Rgb(0, 255, 0), 0, true));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // The choice alone neither turns the colours off nor on.
+    let reply = s.execute("inspect.colored_components", &json!({"keep_original":false})).unwrap();
+    assert_eq!((&reply["enabled"], &reply["keep_original"]), (&json!(true), &json!(false)));
+    let everything = drawn_looks(&s);
+    assert_eq!(everything[1], palette[1]);
+    assert_ne!(everything[0], palette[0], "the pockets stay marked");
+    s.execute("inspect.colored_components", &json!({"clear":true})).unwrap();
+    assert_eq!(drawn_looks(&s), own);
+    s.execute("inspect.colored_components", &json!({"keep_original":true})).unwrap();
+    assert!(s.colored_components.is_none());
+
+    // Undoing the last mark leaves the view as it was, not in the automatic colours.
+    s.execute("inspect.colored_components", &json!({"enabled":true})).unwrap();
+    s.execute("appearance.identification_color", &json!({"features":pockets})).unwrap();
+    s.execute("appearance.identification_color", &json!({"features":pockets,"color":"#ff0000"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.identification.is_empty() && s.colored_components.is_some());
+    assert_eq!(drawn_looks(&s), own);
+    assert!(s.execute("inspect.colored_components", &json!({"keep_original":1})).is_err());
+    assert!(s.execute("inspect.colored_components", &json!({"clear":true,"enabled":true})).is_err());
+}
+
+/// #45740: one call marks features, bodies and components together, in one undo step, or nothing.
+#[test]
+fn one_identification_color_reaches_mixed_targets_in_one_undo_step() {
+    let mut s = Session::default();
+    let pockets = stock_with_two_pockets(&mut s);
+    let part = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("appearance.identification_color", &json!({"feature":pockets[1],"color":"#0000ff"})).unwrap();
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    let targets = json!({"features":pockets,"bodies":["Stock","Guard"],"components":[part,0]});
+    let with = |mut p: serde_json::Value, key: &str, value: serde_json::Value| {
+        p[key] = value;
+        p
+    };
+    let red = with(targets.clone(), "color", json!("#ff0000"));
+    let reply = s.execute("appearance.identification_color", &red).unwrap();
+    assert_eq!(reply, json!({"color":[255,0,0],"uniform":false,"enabled":true}));
+    let tint = Some(solidcraft_doc::component_color::Tint { color: [255, 0, 0], uniform: false });
+    let marks = |s: &Session| {
+        let doc = &s.doc;
+        let features = pockets.map(|id| doc.identification_feature(id));
+        [
+            features[0],
+            features[1],
+            doc.identification_body("Stock"),
+            doc.identification_body("Guard"),
+            doc.identification_component(part),
+            doc.identification_component(0),
+        ]
+    };
+    assert_eq!(marks(&s), [tint; 6]);
+    assert_eq!(s.undo.len(), undo + 1);
+    let saved = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(marks(&saved), [tint; 6]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), before, "the second pocket is blue again");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(marks(&s), [tint; 6]);
+    s.execute("appearance.identification_color", &targets).unwrap();
+    assert_eq!(marks(&s), [None; 6]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(marks(&s), [tint; 6]);
+
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    let blue = |p: serde_json::Value| with(p, "color", json!("#0000ff"));
+    for invalid in [
+        blue(json!({"features":[pockets[0],99999]})),
+        blue(json!({"features":pockets,"bodies":["Stock","Missing"]})),
+        blue(json!({"bodies":["Stock"],"components":[part,99999]})),
+        blue(json!({"body":"Stock","features":pockets})),
+        blue(json!({"bodies":[],"features":[]})),
+        with(blue(json!({"features":pockets,"bodies":["Stock"]})), "uniform", json!(true)),
+        json!({"bodies":["Stock"],"uniform":true}),
+    ] {
+        assert!(s.execute("appearance.identification_color", &invalid).is_err(), "{invalid}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), undo), "{invalid}");
+    }
+}
+
+/// #45740: Component Colors is among the effects the view names, with the call that ends it.
+#[test]
+fn component_colors_is_a_persistent_effect_that_ends_by_its_own_command() {
+    use crate::status_items::{StatusId, StatusSetting};
+    let mut s = Session::default();
+    let pockets = stock_with_two_pockets(&mut s);
+    let shown = |s: &Session| s.status_items().into_iter().find(|item| item.id == StatusId::ComponentColors);
+    assert_eq!(shown(&s), None);
+    s.execute("inspect.colored_components", &json!({})).unwrap();
+    assert_eq!(shown(&s).unwrap().setting, StatusSetting::ComponentColors { marks_only: false, keep_original: true });
+    s.execute("appearance.identification_color", &json!({"features":pockets,"color":"#ff0000"})).unwrap();
+    let effect = shown(&s).unwrap();
+    assert_eq!(effect.setting, StatusSetting::ComponentColors { marks_only: true, keep_original: true });
+    assert_eq!(s.newest_status_item(&[StatusId::ComponentColors]), Some(effect.clone()));
+    // Another view of the design keeps its own.
+    let view = s.inspect();
+    s.execute(&effect.clear.command, &serde_json::to_value(&effect.clear.params).unwrap()).unwrap();
+    assert_eq!(shown(&s), None);
+    assert!(!s.doc.identification.is_empty(), "the marks stay in the design");
+    s.set_inspect(view);
+    assert_eq!(shown(&s), Some(effect));
+}

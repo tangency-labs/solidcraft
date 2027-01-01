@@ -2408,6 +2408,13 @@ pub struct Session {
     pub section_sources: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
+    /// Component Colors was turned on by an identification colour, so it goes on showing marks
+    /// alone when the last one is cleared or undone. View state only.
+    pub identification_marked: bool,
+    /// Beside identification colours, unmarked geometry keeps its own appearance instead of the
+    /// automatic component colours (`inspect.colored_components`'s `keep_original`). The user's
+    /// choice for every design, never design data.
+    pub keep_original_looks: bool,
     /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
     /// view state only, kept per view like the component colours.
     pub surface_types: bool,
@@ -3155,6 +3162,7 @@ pub struct InspectState {
     // The moves on show when the attached cuts were placed: they change without the document.
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub colored_components: Option<()>,
+    pub identification_marked: bool,
     pub surface_types: bool,
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
@@ -3171,6 +3179,7 @@ impl Session {
             source: self.doc.clone(),
             moves: self.pending_moves.clone(),
             colored_components: self.colored_components,
+            identification_marked: self.identification_marked,
             surface_types: self.surface_types,
             section: self.section_state(),
             analysis: self.analysis,
@@ -3185,6 +3194,7 @@ impl Session {
     pub fn set_inspect(&mut self, state: InspectState) {
         let current = Arc::ptr_eq(&state.source, &self.doc);
         self.colored_components = state.colored_components;
+        self.identification_marked = state.identification_marked;
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
@@ -3751,6 +3761,8 @@ impl Session {
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
+            identification_marked: false,
+            keep_original_looks: true,
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),
@@ -3832,6 +3844,7 @@ impl Session {
         let project_construction = self.project_construction;
         let validation = self.validation();
         let single_surface_analysis = self.single_surface_analysis;
+        let keep_original_looks = self.keep_original_looks;
         let disabled_plugins = self.disabled_plugins.clone();
         let plugin_limits = self.plugin_limits;
         let mut plugin_state = self.plugin_state.clone();
@@ -3886,6 +3899,7 @@ impl Session {
         // already (`Session::opened_validating`).
         self.set_validation(validation);
         self.set_single_surface_analysis(single_surface_analysis);
+        self.keep_original_looks = keep_original_looks;
         self.disabled_plugins = disabled_plugins;
         self.plugin_limits = plugin_limits;
         self.plugin_state = plugin_state;
@@ -8692,6 +8706,8 @@ impl Session {
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
+            identification_marked: false,
+            keep_original_looks: self.keep_original_looks,
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),
@@ -8819,6 +8835,7 @@ impl Session {
         copy.isocurves.clone_from(&self.isocurves);
         copy.surface_types = self.surface_types;
         copy.colored_components = self.colored_components;
+        copy.identification_marked = self.identification_marked;
         copy
     }
 
@@ -9009,6 +9026,8 @@ impl Session {
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
+            identification_marked: false,
+            keep_original_looks: true,
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),

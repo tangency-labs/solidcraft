@@ -117,7 +117,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&COLORED_COMPONENTS_CONTRACT)
         .output(output_schema_for::<ColoredComponentsResult>)
-        .params("enabled?: bool (omitted: toggle); temporary component colours, without changing appearances"),
+        .params(
+            "enabled?: bool (omitted: toggle); temporary component colours, without changing appearances. keep_original?: bool (default true): \
+             beside identification colours, unmarked geometry keeps its own appearance, or false gives it the automatic component colours; \
+             alone it leaves the colours on or off. clear?: true hides the colours",
+        ),
     CommandSpec::new("inspect.surface_types", "Surface Types", crate::checked!("inspect.surface_types", surface_types))
         .at("SOLID", "INSPECT")
         .icon("inspect")
@@ -230,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("colored_components")
         .contract(&IDENTIFICATION_COLOR_CONTRACT)
         .output(output_schema_for::<IdentificationColorResult>)
-        .params("One of body: name, feature: id or component: id (0 for the design). color?: #rrggbb or [r,g,b], omitted to clear. Setting a colour turns Component Colors on. uniform?: true covers local colours on a body or component without removing them."),
+        .params("One of body: name, feature: id or component: id (0 for the design), or the lists bodies, features and components, alone or together, in one undo step (one unknown entry refuses all). color?: #rrggbb or [r,g,b], omitted to clear. Setting a colour turns Component Colors on. uniform?: true covers local colours on a body or component without removing them."),
     CommandSpec::new("appearance.assign", "Appearance", crate::checked!("appearance.assign", appearance))
         .at("SOLID", "MODIFY")
         .icon("appearance")
@@ -2326,19 +2330,21 @@ fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 /// Refuse a colour for a Combine that no face could show, with the reason. Any other feature passes.
-fn combine_can_be_marked(s: &Session, id: u64) -> Result<()> {
+/// `several`: it is one of the call's targets, so the reason names it.
+fn combine_can_be_marked(s: &Session, id: u64, several: bool) -> Result<()> {
     use solidcraft_doc::component_color::UnmarkedCombine;
     let state = s.world_state()?;
     let why = match s.doc.combine_marks_nothing(&s.model, &state, id) {
         None => return Ok(()),
         Some(UnmarkedCombine::NotBuilt) => {
-            "this Combine is not in the model now: it is suppressed, rolled back or failed. Bring it back, then colour it"
+            "this Combine is not in the model now: it is suppressed, rolled back or failed. Bring it back, then color it"
         }
-        Some(UnmarkedCombine::Mesh) => "this Combine made a mesh body, whose faces do not say which tool they came from. Colour the body instead",
-        Some(UnmarkedCombine::NotRecorded) => "this file does not say which faces the Combine's tools brought. Run Compute All, then colour it",
-        Some(UnmarkedCombine::NoToolFace) => "no face of the result comes from a tool of this Combine, so there is nothing to colour",
+        Some(UnmarkedCombine::Mesh) => "this Combine made a mesh body, whose faces do not say which tool they came from. Color the body instead",
+        Some(UnmarkedCombine::NotRecorded) => "this file does not say which faces the Combine's tools brought. Run Compute All, then color it",
+        Some(UnmarkedCombine::NoToolFace) => "no face of the result comes from a tool of this Combine, so there is nothing to color",
     };
-    Err(bad("appearance.identification_color", why))
+    let named = s.doc.feature(id).filter(|_| several).map(|f| format!("{}: {why}", f.name));
+    Err(bad("appearance.identification_color", named.unwrap_or_else(|| why.to_string())))
 }
 
 fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2347,52 +2353,83 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
     let args: IdentificationColorParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let uniform = args.uniform;
     let color = args.color.map(|c| c.0);
-    if uniform && (args.feature.is_some() || color.is_none()) {
+    let several = args.bodies.is_some() || args.features.is_some() || args.components.is_some();
+    let single = [args.body.is_some(), args.feature.is_some(), args.component.is_some()].into_iter().filter(|given| *given).count();
+    if single + usize::from(several) != 1 {
+        return Err(bad(CMD, "choose exactly one body, feature or component, or lists of them"));
+    }
+    let bodies = args.body.into_iter().chain(args.bodies.unwrap_or_default().0).collect::<Vec<_>>();
+    let features = args.feature.into_iter().chain(args.features.unwrap_or_default()).collect::<Vec<_>>();
+    let components = args.component.into_iter().chain(args.components.unwrap_or_default()).collect::<Vec<_>>();
+    if bodies.is_empty() && features.is_empty() && components.is_empty() {
+        return Err(bad(CMD, "the lists name no body, feature or component"));
+    }
+    if uniform && (!features.is_empty() || color.is_none()) {
         return Err(bad(CMD, "uniform needs a body or component and a color"));
     }
+    // Every target is checked before the first change, so a refused call leaves the design as it was.
+    let bodies = if bodies.is_empty() {
+        Vec::new()
+    } else {
+        let state = s.world_state()?;
+        let shown = state.bodies_by_name();
+        let definition = |name: &String| {
+            let body = shown.get(name.as_str()).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+            Ok(body.definition_name().to_string())
+        };
+        bodies.iter().map(definition).collect::<Result<Vec<_>>>()?
+    };
+    for &id in &features {
+        if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
+            return Err(bad(CMD, "choose a feature that creates or changes a body"));
+        }
+        if color.is_some() {
+            combine_can_be_marked(s, id, several)?;
+        }
+    }
+    if components.iter().any(|&id| id != 0 && !s.doc.components.iter().any(|c| c.id == id)) {
+        return Err(bad(CMD, "unknown component"));
+    }
     let tint = color.map(|color| Tint { color, uniform });
-    match (args.body, args.feature, args.component) {
-        (Some(name), None, None) => {
-            let state = s.world_state()?;
-            let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
-            let name = body.definition_name().to_string();
-            s.doc_mut().mark_identification_body(&name, tint);
+    let doc = s.doc_mut();
+    for name in bodies {
+        doc.mark_identification_body(&name, tint);
+    }
+    for id in features {
+        match color {
+            Some(color) => drop(doc.identification.features.insert(id, color)),
+            None => drop(doc.identification.features.remove(&id)),
         }
-        (None, Some(id), None) => {
-            if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
-                return Err(bad(CMD, "choose a feature that creates or changes a body"));
-            }
-            if color.is_some() {
-                combine_can_be_marked(s, id)?;
-            }
-            let features = &mut s.doc_mut().identification.features;
-            if let Some(color) = color {
-                features.insert(id, color);
-            } else {
-                features.remove(&id);
-            }
-        }
-        (None, None, Some(id)) if s.doc_mut().mark_identification_component(id, tint) => {}
-        (None, None, Some(_)) => return Err(bad(CMD, "unknown component")),
-        _ => return Err(bad(CMD, "choose exactly one body, feature or component")),
+    }
+    for id in components {
+        doc.mark_identification_component(id, tint);
     }
     if color.is_some() {
-        s.colored_components = Some(());
+        s.show_component_colors(true);
+        s.identification_marked = true;
     }
     typed_reply(CMD, IdentificationColorResult { color, uniform, enabled: s.colored_components.is_some(), param_warnings: Vec::new() })
 }
 
 fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
-    if p.get("enabled").is_some_and(|v| !v.is_boolean()) {
-        return Err(bad("inspect.colored_components", "enabled must be a boolean"));
+    const CMD: &str = "inspect.colored_components";
+    for key in ["enabled", "keep_original", "clear"] {
+        if p.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(bad(CMD, format!("{key} must be a boolean")));
+        }
     }
-    let enabled = bool_(p, "enabled").unwrap_or(s.colored_components.is_none());
-    if enabled && s.colored_components.is_none() {
-        s.colored_components = Some(());
-    } else if !enabled {
-        s.colored_components = None;
+    let shown = s.colored_components.is_some();
+    let keep = bool_(p, "keep_original");
+    let clear = bool_(p, "clear") == Some(true);
+    if clear && bool_(p, "enabled") == Some(true) {
+        return Err(bad(CMD, "clear hides the colours, so it cannot go with enabled: true"));
     }
-    typed_reply("inspect.colored_components", ColoredComponentsResult { enabled, param_warnings: Vec::new() })
+    let enabled = !clear && bool_(p, "enabled").unwrap_or(if keep.is_some() { shown } else { !shown });
+    if let Some(keep) = keep {
+        s.keep_original_looks = keep;
+    }
+    s.show_component_colors(enabled);
+    typed_reply(CMD, ColoredComponentsResult { enabled, keep_original: s.keep_original_looks, param_warnings: Vec::new() })
 }
 
 fn surface_types(s: &mut Session, p: &Value) -> Result<Value> {
