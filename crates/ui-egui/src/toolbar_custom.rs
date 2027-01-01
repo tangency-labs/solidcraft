@@ -39,8 +39,8 @@ pub struct ToolbarCustom {
     pub menus: BTreeMap<String, Vec<String>>,
     /// Pinned commands in enrolment order (#10223); `app_bar` owns their drawing order.
     pub quick_access: Vec<String>,
-    /// Plugin commands the user removed from the Model ribbon (all start pinned).
-    /// Stable plugin/entry IDs survive disabling or updating a plugin.
+    /// Plugin commands and command groups the user removed from the Model ribbon (all start
+    /// pinned), as `RibbonButton::pin` names them. These names survive disabling or updating a plugin.
     pub plugin_unpinned: BTreeSet<String>,
     /// One saved list for every movable application-bar control.
     pub app_bar: ui_kit::app_bar_items::Layout,
@@ -150,7 +150,7 @@ impl ToolbarCustom {
     }
 
     pub fn toggle_plugin_pin(&mut self, id: &str) {
-        if !id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || id.len() > 256 {
+        if !is_plugin_pin(id) {
             return;
         }
         if !self.plugin_unpinned.insert(id.to_owned()) {
@@ -212,7 +212,7 @@ impl ToolbarCustom {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|id| id.starts_with(crate::plugin_menu::RIBBON_PREFIX) && id.len() <= 256)
+            .filter(|id| is_plugin_pin(id))
             .map(str::to_string)
             .collect();
         self.tab_names = tab_names(v.get("tab_names").unwrap_or(&Value::Null));
@@ -832,13 +832,20 @@ fn row_icon(app: &SolveApp, command: &CommandSpec) -> &'static str {
 }
 
 /// A plugin's own ribbon buttons, as Customize Toolbar lists them on the Model tab: each command
-/// button the Plugins menu can pin or remove (#34988). A plugin's declared group button has no
-/// pin of its own and stays on the ribbon, so it has no row.
+/// and group button the Plugins menu can pin or remove (#34988, #44261). A live screen's button has
+/// no pin and stays on the ribbon, so it has no row.
 fn plugin_rows(app: &SolveApp, tab: &str) -> Vec<crate::plugin_menu::RibbonButton> {
     if tab != "MODEL" {
         return Vec::new();
     }
-    crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX)).collect()
+    crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.pin.is_some()).collect()
+}
+
+/// Whether `id` can name a plugin's button in the toolbar settings (`RibbonButton::pin`). A group is
+/// named by its label, of up to 80 characters in any script.
+fn is_plugin_pin(id: &str) -> bool {
+    use crate::plugin_menu::{RIBBON_GROUP_PREFIX, RIBBON_PREFIX};
+    (id.starts_with(RIBBON_PREFIX) && id.len() <= 256) || (id.starts_with(RIBBON_GROUP_PREFIX) && id.len() <= 512)
 }
 
 /// Customize Toolbar: every command of the tab's panels with a check box (on the toolbar or
@@ -909,12 +916,13 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                             if !plugins.is_empty() {
                                 ui_kit::section(ui, "customize_plugins", tr!(app, "ui.plugins"), true, |ui| {
                                     for b in &plugins {
-                                        let mut on = app.toolbar_custom.plugin_pinned(&b.id);
+                                        let Some(pin) = &b.pin else { continue };
+                                        let mut on = app.toolbar_custom.plugin_pinned(pin);
                                         // Named as its ribbon button is, so the two can be matched.
                                         let r = ui_kit::checkbox_icon(ui, &b.label, &b.icon, &mut on);
                                         crate::scenario::publish_handle(&format!("customize:{}", b.id), r.rect.center());
                                         if r.changed() {
-                                            plugin_pins.push((b.id.clone(), on));
+                                            plugin_pins.push((pin.clone(), on));
                                         }
                                     }
                                 });
@@ -1251,14 +1259,18 @@ mod plugin_pin_tests {
         std::fs::write(package.join("entry.wasm"), []).unwrap();
         let manifest = json!({
             "id":"toolbox", "name":"Toolbox", "version":"1.0", "capabilities":["commands@0.1"],
-            "runtime":{"module":"entry.wasm","commands":[],"entries":[{"name":"one","effect":"read"},{"name":"two","effect":"read"}]}
+            "runtime":{
+                "module":"entry.wasm","commands":[],"ribbon_groups":[{"label":"More","entries":["three"]}],
+                "entries":[{"name":"one","effect":"read"},{"name":"two","effect":"read"},{"name":"three","effect":"read"}]
+            }
         });
         std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
         h.app.session.plugin_state.plugins_dir = Some(root);
         crate::plugin_menu::refresh(&mut h.app);
         let one = "plugin_entry:toolbox:one";
         let two = "plugin_entry:toolbox:two";
-        assert_eq!(plugin_rows(&h.app, "MODEL").iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [one, two]);
+        let group = "plugin_group:toolbox:More";
+        assert_eq!(plugin_rows(&h.app, "MODEL").iter().filter_map(|b| b.pin.as_deref()).collect::<Vec<_>>(), [group, one, two]);
         assert!(plugin_rows(&h.app, "INSPECT").is_empty());
 
         h.app.ui.tab = "MODEL".into();

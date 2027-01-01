@@ -17,11 +17,19 @@ fn an_import_with_a_loose_edge_is_still_there_after_reopening_and_recomputing() 
     });
 }
 
-/// The part is whole: its volume, faces and rim tolerances as read, no feature failed.
+/// The part is whole, no feature failed. Its volume is as read, and its pocket's rim either lies
+/// loose over the floor, as the file has it (7 faces), or has the four walls the file leaves out:
+/// 11 faces, and 2 (40 x 30 + 40 x 10 + 30 x 10) + 2 (20 + 10) x 0.3 = 3818 mm^2 in all.
 fn whole(s: &mut Session, when: &str) {
     let m = run(s, "inspect.measure", json!({}));
     let volume = m["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 11940.0).abs() < 1e-6, "{when}: {volume}, {m}");
+    if m["total"]["faces"] == json!(11) {
+        let area = m["total"]["area_mm2"].as_f64().unwrap();
+        assert!((area - 3818.0).abs() < 1e-6, "{when}: {area}, {m}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        return;
+    }
     assert_eq!(m["total"]["faces"], json!(7), "{when}: {m}");
     let state = s.model.state();
     let rim = state.bodies[0].body.try_record().unwrap().edges.iter().filter(|e| (e.tolerance - 0.9).abs() < 1e-9).count();

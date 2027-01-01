@@ -409,9 +409,9 @@ mod fit_members_side_by_side {
             let crossing = crossed.get(f.member) == Some(&true);
             let fit = || {
                 if crossing {
-                    frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
+                    frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, (gap_of(f), true), id)
                 } else {
-                    frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+                    frame_multi_trim::fit_end(&member, end, toward, middle, &against, (gap_of(f), true), id).map(Some)
                 }
             };
             *slot = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit))?;
@@ -502,7 +502,7 @@ mod fit_members_side_by_side {
             let result = if reference {
                 fit_members_reference(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap), false)
             } else {
-                fit_members(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap))
+                fit_members(&l.segs, regions, &placed, &l.ends, fits, members, (coped, gap, true))
             };
             match result {
                 Ok(()) => (Ok(()), out.iter().map(body_bits).collect(), dropped),

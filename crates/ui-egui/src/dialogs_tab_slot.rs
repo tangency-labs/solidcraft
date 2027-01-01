@@ -5,7 +5,7 @@ use crate::dialogs::tool_body::{ToolBody, render};
 use crate::{
     SolveApp,
     dialogs::Kind,
-    selection::{BODIES, SelInput, SelectionExt as _},
+    selection::{SelInput, SelectionExt as _},
     tool_form::{Content, Field, Report},
 };
 use serde_json::{Map, Value, json};
@@ -57,8 +57,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         (
             Kind::TabSlot(new_tab_slot(&app.session.doc)),
             vec![
-                SelInput::new("ui.tab_slot.tab_plates", BODIES, true).tip("ui.tab_slot.tab_plates_tip"),
-                SelInput::new("ui.tab_slot.slot_plates", BODIES, true).tip("ui.tab_slot.slot_plates_tip"),
+                SelInput::new("ui.tab_slot.tab_plates", crate::selection::BODY_OR_FEATURE, true).tip("ui.tab_slot.tab_plates_tip"),
+                SelInput::new("ui.tab_slot.slot_plates", crate::selection::BODY_OR_FEATURE, true).tip("ui.tab_slot.slot_plates_tip"),
             ],
         )
     })
@@ -197,9 +197,13 @@ fn relief_summary(t: &TabSlot) -> Option<(&'static str, Vec<(&'static str, Strin
 }
 
 pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    let tabs = crate::selection::items(inputs, 0).body_names();
-    let slots = crate::selection::items(inputs, 1).body_names();
-    if tabs.is_empty() || slots.is_empty() {
+    let tab_items = crate::selection::items(inputs, 0);
+    let slot_items = crate::selection::items(inputs, 1);
+    let tabs = tab_items.body_names();
+    let slots = slot_items.body_names();
+    let tab_features = crate::dialogs::sel_feature_ids(tab_items);
+    let slot_features = crate::dialogs::sel_feature_ids(slot_items);
+    if (tabs.is_empty() && tab_features.is_empty()) || (slots.is_empty() && slot_features.is_empty()) {
         return Err(tr!(app, "error.tab_slot_plates").into());
     }
     // Edit Feature keeps each stored pick (its key and near point) in `extra`: a plate still
@@ -220,7 +224,13 @@ pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<St
     };
     let mut args = Map::new();
     args.insert("tab_plates".into(), picks("tab_plates", tabs));
+    if !tab_features.is_empty() {
+        args.insert("tab_plate_features".into(), json!(tab_features));
+    }
     args.insert("slot_plates".into(), picks("slot_plates", slots));
+    if !slot_features.is_empty() {
+        args.insert("slot_plate_features".into(), json!(slot_features));
+    }
     let (count, spacing) = if t.layout == 0 { (t.count.as_str(), "") } else { ("", t.spacing.as_str()) };
     for (k, v) in [
         ("count", count),
@@ -287,7 +297,9 @@ fn world_names(stored: &[&str], bodies: &[(String, Option<String>)]) -> Vec<Stri
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let FeatureKind::TabSlot {
         tab_plates,
+        tab_plate_features,
         slot_plates,
+        slot_plate_features,
         next_plate_key,
         count,
         spacing,
@@ -332,10 +344,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     let world = crate::open_meshing::session_world(&app.session);
     let bodies: Vec<(String, Option<String>)> = world.bodies.iter().map(|b| (b.name.clone(), b.source_name.clone())).collect();
     let mut extra = Map::new();
-    for (i, (list, picks)) in [("tab_plates", tab_plates), ("slot_plates", slot_plates)].into_iter().enumerate() {
+    for (i, (list, picks, feats)) in
+        [("tab_plates", tab_plates, tab_plate_features), ("slot_plates", slot_plates, slot_plate_features)].into_iter().enumerate()
+    {
         if let Some(input) = inputs.get_mut(i) {
             let stored: Vec<&str> = picks.iter().map(|p| p.body.0.as_str()).collect();
-            input.items = world_names(&stored, &bodies).into_iter().map(|name| Sel::Body { name }).collect();
+            input.items = world_names(&stored, &bodies)
+                .into_iter()
+                .map(|name| Sel::Body { name })
+                .chain(feats.iter().map(|id| Sel::Feature { id: id.0 }))
+                .collect();
         }
         extra.insert(list.into(), serde_json::to_value(picks).unwrap_or_default());
     }
@@ -469,6 +487,38 @@ mod seed_tests {
 mod edit_tests {
     use super::*;
     use crate::Services;
+
+    #[test]
+    fn feature_body_selection_tab_slot_dialog() {
+        let mut s = solidcraft_engine_app::session();
+        let bottom = s
+            .execute("solid.box", &json!({"corner":[0,0,0],"length":160,"width":100,"height":6,"body_name":"Bottom","operation":"new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let wall = s
+            .execute("solid.box", &json!({"corner":[20,30,6],"length":120,"width":6,"height":60,"body_name":"Wall","operation":"new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let app = SolveApp::new(s, Services::default());
+        let (Kind::TabSlot(t), mut inputs) = start(&app, CMD).unwrap() else { panic!("TabSlot") };
+        assert_eq!(inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        assert_eq!(inputs[1].accept, crate::selection::BODY_OR_FEATURE);
+        inputs[0].items = vec![Sel::Feature { id: wall }];
+        inputs[1].items = vec![Sel::Feature { id: bottom }];
+        let cmds = commands(&app, &t, &inputs, &Map::new()).unwrap();
+        assert_eq!(cmds[0].0, CMD);
+        assert_eq!(cmds[0].1["tab_plate_features"], json!([wall]));
+        assert_eq!(cmds[0].1["slot_plate_features"], json!([bottom]));
+
+        let mut app = app;
+        let id = app.session.execute(CMD, &json!({"tab_plate_features":[wall],"slot_plate_features":[bottom]})).unwrap()["feature"].as_u64().unwrap();
+        let kind = app.session.doc.feature(id).unwrap().kind.clone();
+        let (_, edit_inputs, _) = for_feature(&app, &kind).unwrap();
+        assert_eq!(edit_inputs[0].items, vec![Sel::Feature { id: wall }]);
+        assert_eq!(edit_inputs[1].items, vec![Sel::Feature { id: bottom }]);
+    }
 
     /// Edit Feature refills the picks and rows; OK sends each kept plate back with its stored
     /// key and near point, a new plate as a plain name, and `next_plate_key`.

@@ -106,6 +106,19 @@ impl SolveApp {
         self.pick_open_filters(&[], complete);
     }
 
+    /// Open a file, with the dialog opening in `folder` (empty: where it usually does).
+    pub(crate) fn pick_open_in(&mut self, folder: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+        self.in_open_folder(folder, |app| app.pick_open(complete));
+    }
+
+    /// Let the Open dialog that `ask` shows open in `folder`. The host reads it as it makes the
+    /// dialog, so no later dialog opens there.
+    pub(crate) fn in_open_folder(&mut self, folder: &str, ask: impl FnOnce(&mut SolveApp)) {
+        folder.trim().clone_into(&mut self.services.open_dialog_folder.borrow_mut());
+        ask(self);
+        self.services.open_dialog_folder.borrow_mut().clear();
+    }
+
     /// Open a file of this type: the picker offers these extensions first (#1801).
     pub(crate) fn pick_open_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
@@ -421,7 +434,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
 /// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
 /// an open file's own name may hold them (on the web too, in browser storage), and it is offered as it is.
-fn offered_file_name(name: &str, windows: bool) -> String {
+pub(crate) fn offered_file_name(name: &str, windows: bool) -> String {
     let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
 }

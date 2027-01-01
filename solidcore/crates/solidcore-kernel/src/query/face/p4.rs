@@ -639,7 +639,7 @@ pub(crate) fn classify_loops_cached<O: LoopObject>(
         // just edited (UV trim curves made, tolerances raised; the vertex sectors then
         // use those trims): resolve the bisector's handles on the query snapshot that
         // holds those edits.
-        let bisector_curves = bisector_curves.map(|c| c.rebind(cache.snapshot(b)));
+        let bisector_curves = bisector_curves.map(|c| c.rebind(cache.snapshot(k, b)));
 
         // upstream holds pointers to the face's touch lists (seams) or to the lists it
         // just computed (bisector, UV containment): borrow the former, own the latter

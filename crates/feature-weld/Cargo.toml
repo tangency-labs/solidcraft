@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
+# symbol_drawing: the commands that take a symbol publish its schema from the type they parse
+schemars = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-profile = { workspace = true }
 # weld_stake: a stake path's crossings, as sheet metal routes them

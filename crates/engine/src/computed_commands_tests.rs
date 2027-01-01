@@ -30,6 +30,26 @@ fn acceptance_preserves_file_history_and_prepared_world_without_evaluation() {
     assert_eq!(session.doc.features.len(), 1);
 }
 
+/// #42177 (review): what is hid while several commands compute is hid in the undo step of each, also
+/// of one that an earlier command had changed the view before; what that one hid is there from its
+/// own step on.
+#[test]
+fn a_hide_made_while_commands_computed_stays_in_each_undo_step() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    let history = session.undo.len();
+    let mut prepared = session.scratch().compute_commands(&commands(), None).unwrap();
+    prepared.computed.visibility.hidden_sketches.push(77);
+    let (id, params) = commands().remove(0);
+    prepared.execute_after(&id, &params).unwrap();
+    session.visibility.hidden_origin.push("xy".into());
+    session.visibility.hidden_sketches.push(5);
+    session.accept_commands(prepared).unwrap();
+    let steps: Vec<_> =
+        session.undo.iter().skip(history).map(|s| (s.visibility.hidden_origin.clone(), s.visibility.hidden_sketches.clone())).collect();
+    assert_eq!(steps, [(vec!["xy".to_owned()], vec![5]), (vec!["xy".to_owned()], vec![5, 77])]);
+}
+
 #[test]
 fn checkpoint_restores_a_prepared_finish_without_putting_the_draft_in_document_undo() {
     let mut s = Session::default();
@@ -365,6 +385,39 @@ fn extrusion_editor() -> (Session, Session, Session, Vec<(String, serde_json::Va
         json!({"feature":feature,"command":"solid.extrude","params":{"sketch":sketch,"profiles":"all","distance":20,"operation":"new"}}),
     )];
     (session, source, original, commands)
+}
+
+/// A joined Pattern the editor's rollback takes past the marker records its pieces (#40123),
+/// which is no change to the design: OK on the Pattern, or on a feature before it, is applied.
+#[test]
+fn editor_ok_applies_when_the_rollback_passes_a_joined_pattern() {
+    for (kind, params) in [
+        ("solid.pattern.rectangular", json!({"bodies":["Body1"],"dir1":[1,0,0],"count1":2,"spacing1":10,"join":true})),
+        ("solid.pattern.circular", json!({"bodies":["Body1"],"axis":"Z","count":2,"join":true})),
+    ] {
+        for edited in ["the box", "the pattern"] {
+            let mut session = Session::default();
+            let block = session.execute("solid.box", &json!({"corner":[0,0,0],"length":10,"width":4,"height":2})).unwrap()["feature"].clone();
+            let pattern = session.execute(kind, &params).unwrap()["feature"].clone();
+            let original = session.scratch();
+            let undo = std::mem::take(&mut session.undo);
+            session.execute("timeline.roll_to", &json!({"position": if edited == "the box" { 0 } else { 1 }})).unwrap();
+            session.undo = undo;
+            let source = session.scratch();
+            let command = if edited == "the box" {
+                let params = json!({"corner":[0,0,0],"length":10,"width":4,"height":4});
+                json!({"feature":block,"command":"solid.box","params":params})
+            } else {
+                let mut params = params.clone();
+                params["join"] = json!(true);
+                json!({"feature":pattern,"command":kind,"params":params})
+            };
+            let prepared = session.scratch().compute_editor_commands(&[("timeline.redefine".into(), command)], &source, original);
+            session.accept_commands(prepared.unwrap_or_else(|e| panic!("{kind}, {edited}: {e}"))).unwrap();
+            // Two 10 x 4 x 2 boxes joined; twice as tall once the box is.
+            assert_editor_volume(&mut session, if edited == "the box" { 320.0 } else { 160.0 });
+        }
+    }
 }
 
 fn assert_editor_volume(session: &mut Session, volume: f64) {

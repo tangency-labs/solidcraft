@@ -100,6 +100,9 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let mut assigned = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
         let (Some(old), Some(new)) = (copy.names.get(i), names.get(i)) else { continue };
+        if let Some(style) = copy.doc.body_visual_styles.get(old) {
+            scratch.doc_mut().body_visual_styles.insert(new.clone(), *style);
+        }
         if let Some(material) = copy.doc.resolved_body_material(old) {
             scratch.doc_mut().materials.insert(new.clone(), material.to_string());
             assigned.push((new.clone(), material.to_string()));
@@ -113,7 +116,7 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
     }
-    crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned)?;
+    crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned, &[])?;
     // `copied_body_properties` kept the built-in ones the copied bodies are made of, and no other.
     crate::cmd::component_clone::bring_built_in_contacts(&mut scratch, &copy.doc, &copy.names);
     scratch.selection = names.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();

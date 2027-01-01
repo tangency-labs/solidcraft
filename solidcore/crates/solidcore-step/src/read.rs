@@ -53,9 +53,21 @@ enum ParamKind {
 pub struct Reader<'a> {
     ex: &'a Exchange,
     units: Units,
-    curves: HashMap<u64, Arc<Curve>>,
-    curves_2d: HashMap<(u64, [u64; 2]), Arc<Curve>>,
-    surfaces: HashMap<u64, Arc<Surface>>,
+    /// Each with how many levels of definitions are nested in it: one read before is given again
+    /// only where they fit [`MAX_GEOM_DEPTH`] together with the depth it is asked at.
+    curves: HashMap<u64, (Arc<Curve>, usize)>,
+    curves_2d: HashMap<(u64, [u64; 2]), (Arc<Curve>, usize)>,
+    surfaces: HashMap<u64, (Arc<Surface>, usize)>,
+    /// The deepest level the curve or surface being read has come to so far.
+    deepest: usize,
+    /// Why each curve and each surface that was asked for did not read, so that it is not gone
+    /// through again for every use of it. Not one read as a part of another: that one may only
+    /// have been nested too deep there.
+    failed_curves: HashMap<u64, String>,
+    failed_surfaces: HashMap<u64, String>,
+    /// How many control points of splines it has gone through.
+    #[cfg(test)]
+    pub(crate) controls: usize,
 }
 
 fn entity(ex: &Exchange, id: u64) -> R<&Entity> {
@@ -298,7 +310,18 @@ fn bspline_params(e: &Entity, base: &str, with_knots: &str) -> R<(Vec<Param>, Op
 
 impl<'a> Reader<'a> {
     pub fn new(ex: &'a Exchange, units: Units) -> Self {
-        Reader { ex, units, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
+        Reader {
+            ex,
+            units,
+            curves: HashMap::new(),
+            curves_2d: HashMap::new(),
+            surfaces: HashMap::new(),
+            deepest: 0,
+            failed_curves: HashMap::new(),
+            failed_surfaces: HashMap::new(),
+            #[cfg(test)]
+            controls: 0,
+        }
     }
 
     pub fn units(&self) -> Units {
@@ -451,28 +474,65 @@ impl<'a> Reader<'a> {
 
     /// A 3D curve entity.
     pub fn curve(&mut self, id: u64) -> R<Arc<Curve>> {
-        self.curve_in(id, 0)
+        if let Some(why) = self.failed_curves.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.curve_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_curves.insert(id, why.clone());
+        }
+        read
+    }
+
+    /// Whether [`Reader::curve`] was asked for `id` and could not read it.
+    pub(crate) fn curve_failed(&self, id: u64) -> bool {
+        self.failed_curves.contains_key(&id)
     }
 
     fn curve_in(&mut self, id: u64, depth: usize) -> R<Arc<Curve>> {
-        if let Some(c) = self.curves.get(&id) {
-            return Ok(c.clone());
+        if let Some((c, levels)) = self.curves.get(&id) {
+            let (c, level) = (c.clone(), depth.saturating_add(*levels));
+            self.reach(level, "curve", id)?;
+            return Ok(c);
         }
         let l = self.units.len;
-        let c = Arc::new(self.read_curve(id, [l, l, l], 3, depth)?);
-        self.curves.insert(id, c.clone());
+        let (c, levels) = self.levels_of(depth, |r| r.read_curve(id, [l, l, l], 3, depth))?;
+        let c = Arc::new(c);
+        self.curves.insert(id, (c.clone(), levels));
         Ok(c)
+    }
+
+    /// A definition of `what` #`id` is at `level`, or has one nested in it there: refused past the
+    /// limit.
+    fn reach(&mut self, level: usize, what: &str, id: u64) -> R<()> {
+        if level > MAX_GEOM_DEPTH {
+            return Err(format!("{what} #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
+        }
+        self.deepest = self.deepest.max(level);
+        Ok(())
+    }
+
+    /// What `read` makes at `depth`, with how many levels are nested in it.
+    fn levels_of<T>(&mut self, depth: usize, read: impl FnOnce(&mut Self) -> R<T>) -> R<(T, usize)> {
+        let outer = std::mem::replace(&mut self.deepest, depth);
+        let made = read(self);
+        let reached = self.deepest;
+        self.deepest = outer.max(reached);
+        Ok((made?, reached.saturating_sub(depth)))
     }
 
     /// A 2D curve in a surface's parameter space, scaled by the surface's parameter units.
     fn curve_2d(&mut self, id: u64, kinds: (ParamKind, ParamKind), depth: usize) -> R<Arc<Curve>> {
         let s = [self.factor(kinds.0), self.factor(kinds.1), 1.0];
         let key = (id, [s[0].to_bits(), s[1].to_bits()]);
-        if let Some(c) = self.curves_2d.get(&key) {
-            return Ok(c.clone());
+        if let Some((c, levels)) = self.curves_2d.get(&key) {
+            let (c, level) = (c.clone(), depth.saturating_add(*levels));
+            self.reach(level, "curve", id)?;
+            return Ok(c);
         }
-        let c = Arc::new(self.read_curve(id, s, 2, depth)?);
-        self.curves_2d.insert(key, c.clone());
+        let (c, levels) = self.levels_of(depth, |r| r.read_curve(id, s, 2, depth))?;
+        let c = Arc::new(c);
+        self.curves_2d.insert(key, (c.clone(), levels));
         Ok(c)
     }
 
@@ -495,9 +555,7 @@ impl<'a> Reader<'a> {
     /// Every curve is read here, the basis of a 2D trimmed curve too, so the depth check here
     /// ends every chain of curve references, a cycle included.
     fn read_curve(&mut self, id: u64, s: [f64; 3], dim: usize, depth: usize) -> R<Curve> {
-        if depth > MAX_GEOM_DEPTH {
-            return Err(format!("curve #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
-        }
+        self.reach(depth, "curve", id)?;
         let e = entity(self.ex, id)?;
         if e.is_complex() {
             return self.bspline_curve(e, s, dim);
@@ -677,6 +735,10 @@ impl<'a> Reader<'a> {
         if ids.len() > MAX_CTRL {
             return Err("B-spline with too many control points".into());
         }
+        #[cfg(test)]
+        {
+            self.controls += ids.len();
+        }
         let mut points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
         let (knots, multiplicities, knot_spec, active) = match &with_knots {
             Some(k) => {
@@ -709,22 +771,30 @@ impl<'a> Reader<'a> {
 
     /// A surface entity.
     pub fn surface(&mut self, id: u64) -> R<Arc<Surface>> {
-        self.surface_in(id, 0)
+        if let Some(why) = self.failed_surfaces.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.surface_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_surfaces.insert(id, why.clone());
+        }
+        read
     }
 
     fn surface_in(&mut self, id: u64, depth: usize) -> R<Arc<Surface>> {
-        if let Some(s) = self.surfaces.get(&id) {
-            return Ok(s.clone());
+        if let Some((s, levels)) = self.surfaces.get(&id) {
+            let (s, level) = (s.clone(), depth.saturating_add(*levels));
+            self.reach(level, "surface", id)?;
+            return Ok(s);
         }
-        let s = Arc::new(self.read_surface(id, depth)?);
-        self.surfaces.insert(id, s.clone());
+        let (s, levels) = self.levels_of(depth, |r| r.read_surface(id, depth))?;
+        let s = Arc::new(s);
+        self.surfaces.insert(id, (s.clone(), levels));
         Ok(s)
     }
 
     fn read_surface(&mut self, id: u64, depth: usize) -> R<Surface> {
-        if depth > MAX_GEOM_DEPTH {
-            return Err(format!("surface #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
-        }
+        self.reach(depth, "surface", id)?;
         let e = entity(self.ex, id)?;
         if e.is_complex() {
             return self.bspline_surface(e);
@@ -744,7 +814,7 @@ impl<'a> Reader<'a> {
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
                 // ISO 10303-42 rules only the cone's radius (>= 0), not its semi-angle: at a
                 // zero semi-angle the cone formula is the cylinder formula's, so the cone is
-                // read as written and the topology layer reads one within the file's tolerance
+                // read as written and the topology layer reads one within a rounding
                 // of a cylinder as that cylinder (#33823).
                 if radius < 0.0 || semi_angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-12 {
                     return Err("cone with a negative radius or a semi angle outside (-90°, 90°)".into());
@@ -824,6 +894,10 @@ impl<'a> Reader<'a> {
                 return Err("B-spline surface with too many control points".into());
             }
             points.push(r.iter().map(|c| self.point(reference(Some(c), "control point")?)).collect::<R<_>>()?);
+        }
+        #[cfg(test)]
+        {
+            self.controls += total;
         }
         let nu = points.len();
         let nv = points.first().map(Vec::len).unwrap_or(0);

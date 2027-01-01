@@ -12,6 +12,7 @@ use solidcraft_derive::json;
 use solidcraft_kernel::api::record::brep::Surface;
 
 use crate::Session;
+use crate::tests::run_as_saved;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -784,6 +785,58 @@ fn a_modelled_thread_turns_its_shaft_to_the_threads_size() {
         let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
         assert!(e.contains("`M6` on a shaft takes class") && e.contains("not 6H"), "modelled {modeled}: {e}");
         assert_eq!(s.doc.to_json(), saved);
+    }
+}
+
+/// A modelled G hole is made at the middle of ISO 228-1's one internal tolerance in class
+/// `internal`, as a G shaft is at the middle of class A or B, and at the basic size with no class;
+/// another class in the hole is refused naming `internal`, the design left as it was. G 1 (ISO
+/// 228-1 table 1, 11 threads per inch): D = d = 33.249 mm, D1 = 30.291 mm; the internal thread's
+/// minor diameter from D1 to D1 + TD1 = 30.931 mm (TD1 0.640 mm), its pitch diameter from D2 to
+/// D2 + TD2 (TD2 0.180 mm), its major diameter at least D. So in `internal` the hole is 30.611 mm
+/// across its crests, and its roots are at D moved out with the flanks by TD2 / 2 = 0.090 mm, as
+/// the pitch diameter goes to the middle of its limits: 33.339 mm. The external thread's major
+/// diameter runs from d - 2 TD2 = 32.889 mm to d in class A and in class B, so the shaft is 33.069
+/// mm over its crests in either.
+#[test]
+fn a_g_hole_takes_its_one_tolerance_as_class_internal() {
+    let hole = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 15, "corner": [-25, -25, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 16, "height": 17, "operation": "cut"}));
+        s
+    };
+    for (class, crest, root) in [(None, 30.291, 33.249), (Some("internal"), (30.291 + 30.931) / 2.0, 33.249 + 0.180 / 2.0)] {
+        let mut s = hole();
+        let mut ask = json!({"face": [16, 0, 7], "designation": "G 1", "modeled": true});
+        if let Some(class) = class {
+            ask["class"] = json!(class);
+        }
+        run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{class:?}");
+        let across = across_crests(&s, "Plate");
+        assert!((across - crest).abs() < 1e-6, "{class:?}: {across} mm across the crests, not {crest}");
+        let roots = 2.0 * cylinder_radii(&s, "Plate").into_iter().fold(0.0, f64::max);
+        assert!((roots - root).abs() < 1e-6, "{class:?}: {roots} mm across the roots, not {root}");
+    }
+    for class in ["A", "B", "6H"] {
+        let mut s = hole();
+        let saved = s.doc.to_json();
+        let ask = json!({"face": [16, 0, 7], "designation": "G 1", "class": class, "modeled": true});
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        assert!(e.contains(&format!("`G 1` in a hole takes class internal, not {class}")), "{class}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{class}");
+    }
+    for (class, crest) in [(None, 33.249), (Some("A"), 33.249 - 0.180), (Some("B"), 33.249 - 0.180)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 16.6, "height": 15, "body_name": "Shaft"}));
+        let mut ask = json!({"face": [16.6, 0, 7], "designation": "G 1", "modeled": true});
+        if let Some(class) = class {
+            ask["class"] = json!(class);
+        }
+        run(&mut s, "solid.thread", ask);
+        let over = over_crests(&s, "Shaft");
+        assert!((over - crest).abs() < 1e-6, "{class:?}: {over} mm over the crests, not {crest}");
     }
 }
 
@@ -1767,6 +1820,40 @@ fn a_chamfer_on_a_threaded_holes_rim_is_the_countersink_of_the_bore_before_the_t
         same_faces(body, cut, &format!("d {d}"));
         assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "d {d}: the chamfered block fails the check");
         assert_eq!(faces_inside_the_countersink(&s, "Block", r + d, 1e-3), Vec::<u32>::new(), "d {d}");
+    }
+}
+
+/// A modelled taper pipe thread's crests are a 1:16 cone (3.58° included), which `inspect.holes`
+/// reported as a countersink of the hole. It is the thread: the hole reads as its cosmetic twin
+/// does, with no countersink and no stages, through and blind. A real countersink is still listed.
+#[test]
+fn a_modelled_taper_threads_crests_are_no_countersink() {
+    let holes = |modeled: bool, countersunk: bool, depth: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
+        let mut hole = json!({"position": [20, 20, 20], "thread": "1/4-18 NPT", "modeled": modeled});
+        if let Some(depth) = depth {
+            hole["depth"] = json!(depth);
+        }
+        if countersunk {
+            hole["type"] = json!("countersink");
+            hole["cs_diameter"] = json!(16);
+            hole["cs_angle"] = json!(90);
+        }
+        run(&mut s, "solid.hole", hole);
+        run(&mut s, "inspect.holes", json!({}))["holes"].clone()
+    };
+    for depth in [None, Some(15.0)] {
+        for modeled in [false, true] {
+            let got = holes(modeled, false, depth);
+            assert_eq!(got.as_array().map(Vec::len), Some(1), "{got}");
+            assert!(got[0]["countersink"].is_null(), "modeled {modeled}, depth {depth:?}: {got}");
+            assert!(got[0]["stages"].as_array().is_none_or(Vec::is_empty), "modeled {modeled}, depth {depth:?}: {got}");
+            let want = depth.unwrap_or(20.0);
+            assert!((got[0]["depth"].as_f64().unwrap() - want).abs() < 1e-3, "modeled {modeled}: {got}");
+        }
+        let got = holes(false, true, depth);
+        assert_eq!(got[0]["countersink"]["angle_deg"].as_f64(), Some(90.0), "depth {depth:?}: {got}");
     }
 }
 
@@ -3357,7 +3444,8 @@ fn a_tapped_holes_class_is_saved_and_kept_through_an_edit() {
         // The class goes in `thread_class`, not after the hole's thread size (as before).
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "M8-6H"}), "unknown tapped thread `M8-6H`"),
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "1/4-20 UNC", "thread_class": "2A"}), "class is 1B, 2B or 3B"),
-        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "has no tolerance class"),
+        // ISO 228-1 gives a G hole one tolerance, with no class letter: `internal`.
+        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "`G 1/4` in a hole takes class internal, not 2B"),
     ] {
         let err = s.execute("solid.hole", &params).unwrap_err().to_string();
         assert!(err.contains(why), "{params}: {err}");
@@ -5675,8 +5763,8 @@ fn a_new_thread_on_a_world_axis_rod_starts_where_an_older_one_does_or_turns_with
     }
 }
 
-/// #310: a plain `solid.move` (no copy) that lists the same body more than once applies that
-/// one rigid motion once per listing, to the body and to each of that body's thread records.
+/// #310: a saved plain `solid.move` (no copy) that lists the same body more than once applies
+/// that one rigid motion once per listing, to the body and to each of that body's thread records.
 /// The record ends where the body ends. Hand, feature id, designation, class, start and end
 /// stay. A body left out of the move does not move.
 #[test]
@@ -5763,7 +5851,7 @@ fn a_plain_move_that_names_a_body_more_than_once_carries_its_thread_record() {
         {
             let (mut s, shaft_feature, peg_feature, shaft_start, shaft_end, peg_start, peg_end) = prepare();
             expect(&mut s, "before the move", &shaft_feature, &peg_feature, shaft_start, shaft_end, peg_start, peg_end, at_origin.0, at_origin.1);
-            let moved = run(&mut s, "solid.move", json!({"bodies":["Shaft","Shaft"],"translate":[30,0,0]}));
+            let moved = run_as_saved(&mut s, "solid.move", json!({"bodies":["Shaft"],"translate":[30,0,0]}), &["Shaft", "Shaft"]);
             assert_eq!(
                 moved["created_bodies"],
                 json!([]),
@@ -5805,7 +5893,7 @@ fn a_plain_move_that_names_a_body_more_than_once_carries_its_thread_record() {
                 at_origin.0,
                 at_origin.1,
             );
-            let moved = run(&mut s, "solid.move", json!({"bodies":["Shaft","Shaft","Shaft"],"translate":[30,0,0]}));
+            let moved = run_as_saved(&mut s, "solid.move", json!({"bodies":["Shaft"],"translate":[30,0,0]}), &["Shaft", "Shaft", "Shaft"]);
             assert_eq!(
                 moved["created_bodies"],
                 json!([]),
@@ -5841,7 +5929,8 @@ fn a_plain_move_that_names_a_body_more_than_once_carries_its_thread_record() {
                 at_origin.0,
                 at_origin.1,
             );
-            let moved = run(&mut s, "solid.move", json!({"bodies":["Shaft","Shaft"],"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]}));
+            let moved =
+                run_as_saved(&mut s, "solid.move", json!({"bodies":["Shaft"],"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]}), &["Shaft", "Shaft"]);
             assert_eq!(moved["created_bodies"], json!([]), "modeled {modeled}, after two 90 deg turns: a plain move must not create a copy: {moved}");
             let step = "after two 90 deg turns about +X";
             // (0, 0, 4) -> (0, -4, 0) -> (0, 0, -4). One turn would still contain (0, -4, 0).
@@ -6870,7 +6959,7 @@ fn scale_threads_multiple_threads_duplicate_body_and_component_occurrence() {
     run(&mut s, "solid.thread", json!({"face": [85, 15, 4], "designation": "M10"}));
     assert_eq!(s.model.state().threads.len(), 3);
 
-    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Plate", "Pin", "Plate"], "factor": 1.5}));
+    let scaled = run_as_saved(&mut s, "solid.scale", json!({"bodies": ["Plate", "Pin"], "factor": 1.5}), &["Plate", "Pin", "Plate"]);
     let id = scaled["feature"].as_u64().unwrap();
     let w = assert_scale_warning(&scaled, &s, id, &["Plate", "M6", "M8", "Pin", "M10"]);
     assert_eq!(w.matches("Plate").count(), 1, "duplicate body in `bodies` must not duplicate warning: `{w}`");

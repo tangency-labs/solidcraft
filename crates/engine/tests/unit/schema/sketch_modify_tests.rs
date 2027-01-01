@@ -51,7 +51,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
-    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "point", "points", "radius", "sketch"]);
+    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "lead_in", "point", "points", "radius", "sketch", "type"]);
     assert_keys(input_schema_for::<ChamferEqualParams>(), &["a", "b", "distance", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferTwoParams>(), &["a", "b", "distance", "distance2", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
@@ -64,6 +64,7 @@ fn schemas_and_the_key_check_agree() {
             "direction",
             "distance",
             "distance2",
+            "ends",
             "flip",
             "free_ends",
             "instances",
@@ -75,7 +76,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
-    assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
+    assert_keys(input_schema_for::<MirrorParams>(), &["entities", "join", "line", "sketch"]);
     assert_keys(
         input_schema_for::<MoveParams>(),
         &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "spatial", "translate", "z"],
@@ -700,6 +701,7 @@ fn offset_replies_match_the_output_schema() {
         json!({"curves": ["l1"], "distance": 2, "side": [0, 30]}),
         json!({"curves": "l1", "distance": 2, "direction": "symmetric"}),
         json!({"curves": ["l1"], "distance": 2, "symmetric": true}),
+        json!({"curves": ["l1"], "distance": 2, "chain": false, "ends": "arc", "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "distance2": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "instances": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "direction": "one_side", "instances": "1 + 1", "side": [0, 30]}),
