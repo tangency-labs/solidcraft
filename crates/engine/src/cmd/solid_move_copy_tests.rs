@@ -1497,6 +1497,32 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
         run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [55, 0, 0]}}));
         assert_copy_at(&s, &copy, [x, [-36.0, -30.0], [0.0, 4.0]], "made in a second placement, the post moved");
     }
+
+    // Made in a component placed once, the post goes so far that the block's other placement is
+    // nearer to the saved line: the copy is still of the first one, x 210 - (0 to 10).
+    let (mut s, _, names) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [105, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[200.0, 210.0], [-6.0, 0.0], [0.0, 4.0]], "the post moved far");
+
+    // The root's block, about the component's own pole at its second placement, 30 mm along Y: there
+    // the copy is at y 54 to 60, so 24 to 30 at the first. The pole goes 5 mm along X.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    let pole = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Pole", "operation": "new", "name": "Pole box"});
+    run(&mut s, "solid.box", pole);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    let pole = s.occurrence_bodies(&[at], true).unwrap().remove(0);
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, "Block", &pole, [50, 30], "180 deg");
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [24.0, 30.0], [0.0, 4.0]], "about the component's own pole");
+    let pole = s.doc.find_feature("Pole box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": pole, "set": {"corner": [55, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[100.0, 110.0], [24.0, 30.0], [0.0, 4.0]], "the component's own pole moved");
 }
 
 /// Put under an assembly placed twice, an occurrence keeps its own transform while its part gets

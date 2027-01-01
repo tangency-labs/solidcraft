@@ -47974,15 +47974,16 @@ fn copied_from(
     // The line was edited.
     match now {
         // A line on the copied part, which stands at one place only: the two have moved together.
-        Some(now) if placed.len() == 1 => now,
+        // Not seen from a component: the line can then be on that component's own first placement.
+        Some(now) if made_in == 0 && placed.len() == 1 => now,
         // A component finds it at the part's first placement for every one it can have been picked
         // on: the nearer to the saved line is the one.
         Some(now) if off(copied_at) < off(&now) => *copied_at,
         Some(now) => now,
-        None if made_in == 0 => *copied_at,
-        // A line on another part, seen from a component: `copied_at` is from the placement of that
-        // component that was edited, and the line from its first one, so they only go together where
-        // the two are the same. The nearest to the saved line is the one.
+        // A line on another part: `copied_at` is from the placement of the component the Move is made
+        // in that was edited, and the line from its first one. With one placement the two are the
+        // same; with more they may not be, and the nearest to the saved line is the one.
+        None if doc.placements_as_designed().iter().filter(|(c, ..)| *c == made_in).count() <= 1 => *copied_at,
         None => placed.iter().fold(*copied_at, |best, (_, m)| if off(m) < off(&best) { *m } else { best }),
     }
 }
