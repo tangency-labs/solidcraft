@@ -391,6 +391,31 @@ pub(crate) fn contact_coordinates(
     Some([point_along(a.kappa, fa), point_along(b.kappa, fb)])
 }
 
+/// Where a chamfer is asked to end on the faces beside its edge, each carried on ([`asked_feet`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AskedFeet {
+    /// On each face's curve, in that face's own frame as [`contact_coordinates`] gives them.
+    At([[f64; 2]; 2]),
+    /// Nowhere on one of them: it is not that far across.
+    Nowhere,
+}
+
+/// Where a chamfer of `size` ends on each support's curve, the supports the other way round where
+/// `swapped`.
+pub(crate) fn asked_feet(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+    swapped: bool,
+) -> AskedFeet {
+    let [a, b] = supports(wedge, kappa);
+    let Ok((fa, fb)) = feet(&a, &b, wedge, size) else {
+        return AskedFeet::Nowhere;
+    };
+    let (fa, fb) = (point_along(a.kappa, fa), point_along(b.kappa, fb));
+    AskedFeet::At(if swapped { [fb, fa] } else { [fa, fb] })
+}
+
 /// A chamfer on the section of a convex edge, as the line that cuts it off ([`cut`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cut {

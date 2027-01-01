@@ -41,7 +41,11 @@ pub(super) fn meeting(beads: &[&Body]) -> Meeting {
     };
     let (mut touching, mut crossing): (Vec<[usize; 2]>, Vec<[usize; 2]>) = (Vec::new(), Vec::new());
     for (i, ends) in corners.iter().enumerate() {
-        for &v in ends {
+        for (k, &v) in ends.iter().enumerate() {
+            // (a corner is the end of each edge there: asked once)
+            if ends[..k].contains(&v) {
+                continue;
+            }
             for (j, b) in beads.iter().enumerate() {
                 let pair = [i.min(j), i.max(j)];
                 if j == i || crossing.contains(&pair) || distance_within(b, v, TOUCH) > TOUCH {
@@ -131,8 +135,11 @@ pub(super) fn number(notice: &mut FilletNotice, own: &[usize]) {
     | N::StopsAtPartEnd { joint, .. }
     | N::StopsAtGap { joint, .. }
     | N::HoleUnderToe { joint, .. }
+    | N::ToeNotProved { joint, .. }
     | N::RowPastJoint { joint, .. }
     | N::ThroatUnderMinimum { joint, .. }
+    | N::ThroatThinner { joint, .. }
+    | N::ThroatAcrossGap { joint, .. }
     | N::LegUnderMinimum { joint, .. }
     | N::LegPastEdge { joint, .. }
     | N::ConcavityPastStandard { joint, .. } = notice

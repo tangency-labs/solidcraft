@@ -37,8 +37,12 @@ pub struct FigureState {
     pub tack_mode: usize,
     /// A surfacing layer laid as separate rows (else one smooth layer).
     pub rows: bool,
+    /// How a smooth surfacing layer's edges are built: 0 square, 1 run out at 45°, 2 rounded.
+    pub smooth_edges: usize,
     /// A butt weld on a touching mitre (B18): the corner's section is drawn, not two plates.
     pub mitre: bool,
+    /// How far a stud's collar stands out and up on the sketch, by its process.
+    pub stud_collar: [f32; 2],
     /// The sizes typed as plain numbers, by letter.
     pub values: std::collections::BTreeMap<&'static str, f64>,
     /// The sizes that have a box in the panel right now, by letter: only these are dimensioned.

@@ -1,1 +1,0 @@
-sketch: a sketch 0.30.1 saved on a rib end that is one face with the wall now keeps the rib alone (#14525)

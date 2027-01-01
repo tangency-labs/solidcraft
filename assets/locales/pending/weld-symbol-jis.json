@@ -1,0 +1,12 @@
+{
+  "en": {
+    "ui.weld.finishing": "Finishing",
+    "ui.weld.finishing.chipping": "Chipping",
+    "ui.weld.finishing.grinding": "Grinding",
+    "ui.weld.finishing.machining": "Machining",
+    "ui.weld.finishing.none": "Not set",
+    "ui.weld.finishing.polishing": "Polishing",
+    "ui.weld.notice.standard": "Symbol standard: {what}.",
+    "ui.weld.standard.jis_z_3021": "JIS Z 3021"
+  }
+}

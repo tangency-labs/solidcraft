@@ -775,7 +775,7 @@ fn a_profiles_row_lights_its_profile_through_the_preview() {
     let both = [0, 1].map(|index| Sel::Profile { sketch, index });
     h.app.session.selection = both.to_vec();
     h.step(&json!({"start":"solid.extrude"})).unwrap();
-    h.settle();
+    h.frames_after_preview(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, both);
     assert!(h.app.preview.active, "the extrude is previewed over its profiles");
     assert!(build_highlight(&h.app).merged().xray.is_empty(), "no row is under the pointer");

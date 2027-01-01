@@ -194,16 +194,23 @@ pub fn open_route(api: bool, extensions: &[&str]) -> OpenRoute {
     }
 }
 
+/// Whether `ext` ends in a Creo file's version (`.prt.12`). The dialogs list these last: they show
+/// the start of the list, where the 99 versions of each type would hide the named formats (#45600).
+fn is_version(ext: &str) -> bool {
+    ext.rsplit('.').next().is_some_and(|last| last.parse::<u8>().is_ok())
+}
+
 /// The `accept` list of a file input for `extensions` (with or without their dot): ".dxf,.svg".
-/// It takes no wildcards, so a Creo file's versions are listed (`.prt.1`).
+/// It takes no wildcards, so a Creo file's versions are listed (`.prt.1`), after everything else.
 pub fn accept_list(extensions: &[&str]) -> String {
-    let list: Vec<String> = extensions
+    let mut list: Vec<String> = extensions
         .iter()
         .map(|e| e.trim().trim_start_matches('.'))
         .filter(|e| !e.is_empty())
         .flat_map(|e| solidcraft_engine::io::dialog_extensions(&e.to_ascii_lowercase()))
         .map(|e| format!(".{e}"))
         .collect();
+    list.sort_by_key(|e| is_version(e));
     list.join(",")
 }
 
@@ -216,19 +223,21 @@ pub fn input_accept(extensions: &[&str], apple_touch: bool) -> String {
 }
 
 /// The extensions the disk picker offers (`showOpenFilePicker`), dotted: everything the browser
-/// build opens, from the format registry, designs first (its first row). The picker
+/// build opens, from the format registry, designs first (its first row), Creo versions last. The picker
 /// refuses its whole call for one extension outside the File System Access rule ("validate a
 /// suffix": a leading dot, no dot at the end, at most 16 long, only ASCII letters, digits, `+` and
 /// `.`), so such an extension (`.kicad_pcb`) is left out; the picker's "All files" still reaches it.
 pub fn picker_extensions() -> Vec<String> {
     let suffix_ok =
         |s: &str| s.starts_with('.') && !s.ends_with('.') && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.');
-    solidcraft_engine::io::formats::open_extensions(true)
+    let mut list: Vec<String> = solidcraft_engine::io::formats::open_extensions(true)
         .into_iter()
         .flat_map(solidcraft_engine::io::dialog_extensions)
         .map(|e| format!(".{e}"))
         .filter(|e| suffix_ok(e))
-        .collect()
+        .collect();
+    list.sort_by_key(|e| is_version(e));
+    list
 }
 
 /// The browser runs on an iPhone or iPad (every browser there is WebKit), from its
@@ -1184,6 +1193,8 @@ mod tests {
         assert_eq!(accept_list(&[]), "");
         let creo = accept_list(&["prt"]);
         assert!(creo.starts_with(".prt,.prt.1,.prt.2,") && creo.ends_with(",.prt.99"), "{creo}");
+        let mixed = accept_list(&["prt", "asm", "step.gz"]);
+        assert!(mixed.starts_with(".prt,.asm,.step.gz,.prt.1,.prt.2,") && mixed.ends_with(",.asm.99"), "{mixed}");
         assert!(upload_limit(&["png", "jpg", "jpeg"]).is_some());
         assert_eq!(upload_limit(&["dxf"]), None);
     }
@@ -1205,6 +1216,12 @@ mod tests {
         }
         let once: std::collections::BTreeSet<_> = offered.iter().collect();
         assert_eq!(once.len(), offered.len(), "no duplicates in {offered:?}");
+        // A dialog shows the start of the list, so no named format is behind Creo's versions (#45600).
+        let place = |ext: &str| offered.iter().position(|x| x.strip_prefix('.') == Some(ext));
+        let first_version = place("prt.1").min(place("asm.1"));
+        for e in solidcraft_engine::io::formats::open_extensions(true) {
+            assert!(place(e) < first_version, "{e} is behind a version in {offered:?}");
+        }
     }
 
     /// An iPhone or iPad greys out a `.solidcraft` design the `accept` list names, as it knows no
