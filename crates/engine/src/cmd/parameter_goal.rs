@@ -53,8 +53,11 @@ fn goal(s: &mut Session, p: &Value) -> Result<Value> {
     if step < FINEST {
         return Err(bad(CMD, "`step` must be 0.000001 or more"));
     }
-    // 17.1 / 0.000001 is 17100000.000000004.
-    let steps = |value: f64| (value / step * 1e3).round() / 1e3;
+    // 17.1 / 0.000001 is 17100000.000000004, and that is a whole number of steps.
+    let steps = |value: f64| {
+        let (exact, whole) = (value / step, (value / step).round());
+        if (exact - whole).abs() <= whole.abs() * 1e-14 { whole } else { exact }
+    };
     let ends = [steps(input.from).ceil() as i64, steps(input.to).floor() as i64];
     if ends[0] >= ends[1] {
         return Err(bad(CMD, "`from` must be smaller than `to`, with two multiples of `step` between them"));
@@ -69,8 +72,9 @@ fn goal(s: &mut Session, p: &Value) -> Result<Value> {
         if solidcraft_doc::progress::cancelled() {
             return Err(EngineError::Cancelled(CMD.into()));
         }
-        // 13 steps of 0.1 are 1.3, not 1.3000000000000003.
-        let value = (k as f64 * step * 1e9).round() / 1e9;
+        // 13 steps of 0.1 are 1.3, not 1.3000000000000003: 15 digits leave that out.
+        let value = k as f64 * step;
+        let value = format!("{value:.14e}").parse().unwrap_or(value);
         let expression = written(value);
         solidcraft_doc::progress::item(Some((&expression, tries.len(), MAX_TRIES)));
         let start = web_time::Instant::now();
@@ -162,8 +166,9 @@ fn read(s: &mut Session, input: &ParameterGoalParams) -> std::result::Result<(f6
         return Err(format!("{body}: {}", left_out["reason"].as_str().unwrap_or("it can't be measured")));
     }
     let total = &measured["total"];
-    let result = total[if input.goal == Goal::Mass { "mass_g" } else { "volume_mm3" }].as_f64().filter(|result| *result > 0.0);
-    let result = result.ok_or("there is no closed body to weigh or measure")?;
+    let volume = total["volume_mm3"].as_f64().filter(|volume| *volume > 0.0).ok_or("there is no closed body to weigh or measure")?;
+    // A body left out of the mass (`body.mass`) weighs nothing, and that is a result.
+    let result = if input.goal == Goal::Mass { total["mass_g"].as_f64().unwrap_or_default() } else { volume };
     Ok((result, total["open_bodies_skipped"].as_u64().unwrap_or_default()))
 }
 

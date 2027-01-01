@@ -151,6 +151,30 @@ fn the_ends_are_tried_as_given() {
     assert_eq!((&r["tries"][0]["value"], &r["tries"][1]["value"], &r["expression"]), (&json!(16.78), &json!(32.16), &json!("16.78 mm")), "{r}");
 }
 
+/// Only whole steps between the ends are tried, with every digit of the step.
+#[test]
+fn whole_steps_between_the_ends_are_tried() {
+    let ends = |from: f64, to: f64, step: f64| {
+        let p = json!({"parameter": "wall", "from": from, "to": to, "goal": "volume", "item": "Plate", "target": 1e9, "step": step});
+        let r = find(&mut plate(), p);
+        (r["tries"][0]["value"].clone(), r["tries"][1]["value"].clone())
+    };
+    assert_eq!(ends(100.01, 300.0, 100.0), (json!(200.0), json!(300.0)), "100 is below 100.01");
+    assert_eq!(ends(1.0, 5.0, 0.12345678912), (json!(1.11111110208), json!(4.9382715648)));
+}
+
+/// A body left out of the mass weighs nothing, which is a result and not a body that is missing.
+#[test]
+fn a_body_left_out_of_the_mass_weighs_nothing() {
+    let mut s = plate();
+    run(&mut s, "body.mass", json!({"body": "Plate", "include": false}));
+    let ask = |target: f64| json!({"parameter": "wall", "from": 1, "to": 5, "goal": "mass", "item": "Plate", "target": target});
+    let r = find(&mut s, ask(0.0));
+    assert!(r["reached"] == true && r["result"] == 0.0, "{r}");
+    let r = find(&mut s, ask(5.0));
+    assert!(r["reached"] == false && r["result"] == 0.0, "{r}");
+}
+
 /// Two kept measurements with one name: which is meant can't be told.
 #[test]
 fn a_measurement_name_given_twice_is_refused() {

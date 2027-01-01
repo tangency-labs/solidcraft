@@ -311,7 +311,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog
             f.error = change(app, d, json!({"name": f.parameter, "expression": expression})).err();
             if f.error.is_none() {
                 d.editing.remove(&f.parameter);
-                // Put back by Cancel, as an expression typed in the table is (#15377).
+                // Put back by Cancel, as an expression typed in the table is (#15377). With "Apply each
+                // change as you leave its field" off, what Apply sets stays, here as there.
                 if app.preferences.parameters_apply_live
                     && let (Some(before), Some(now)) = (before, listed(app))
                 {
