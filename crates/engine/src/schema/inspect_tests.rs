@@ -18,10 +18,13 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
-    assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
+    assert_keys(input_schema_for::<BodyListParams>(), &["at", "body"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
-    assert_keys(input_schema_for::<ValueAtParams>(), &["at", "body", "pull", "values"]);
+    assert_keys(
+        input_schema_for::<ValueAtParams>(),
+        &["angle", "angle_tolerance_deg", "at", "body", "direction", "edge_margin", "method", "pull", "values"],
+    );
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
     assert_keys(input_schema_for::<BodyFeaturesParams>(), &["body"]);
     assert_keys(input_schema_for::<ColoredComponentsParams>(), &["enabled"]);
@@ -1354,6 +1357,125 @@ fn body_features_list_what_built_each_body() {
     assert!(s.execute("model.body_features", &json!({"body": "Nope"})).is_err());
 }
 
+fn setback_bend(relief: &str, setback: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"active":true,"bend_radius":"1 mm","k_factor":0.3,"name":"R","thickness":"1 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"S","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]},"project_edges":false}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,40],[40,40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"curves":["l1","l2"],"distance":"50 mm","name":"Base","orientation":"side1","sketch":"S","type":"contour"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type":"edge","edges":[[20,39,0]],"angle":"90 deg","height":"15 mm","height_from":"inner",
+            "position":"inside","bend_relief_shape":relief,"start_setback":setback,"end_setback":setback,"name":"End"
+        }),
+    );
+    s
+}
+
+/// At a zero-width tear the end of the bend lies against the unbent strip.
+/// The first three +X rays meet both, the last two only the bend end.
+#[test]
+fn classify_points_inside_setback_bend() {
+    for (relief, setback) in [("tear", "1 mm"), ("tear", "0 mm"), ("rectangular", "1 mm")] {
+        let mut s = setback_bend(relief, setback);
+        let points: [[f64; 3]; 9] = [
+            [20., 39.494, 1.869],
+            [20., 39.299, 1.25],
+            [20., 39.061, 0.9390000000000001],
+            [20., 38.75, 0.7010000000000001],
+            [20., 38.131, 0.506],
+            // Along (4/5, -3/5), radii 0.75, 1, 2 and 2.25 mm.
+            [20., 38.6, 1.55],
+            [20., 38.8, 1.4],
+            [20., 39.6, 0.8],
+            [20., 39.8, 0.65],
+        ];
+        let params = json!({"body":"Body1","points":points});
+        let classes = run(&mut s, "inspect.classify_points", params.clone());
+        let distances = run(&mut s, "inspect.distance_to_body", params);
+        let expected_classes = ["inside", "inside", "inside", "inside", "inside", "outside", "on", "on", "outside"];
+        for (i, [_, y, z]) in points.into_iter().enumerate() {
+            // Signed distance to the nearer of the two cylinders, radii 1 and 2 mm.
+            let r = cad_geom::det::hypot(y - 38., z - 2.);
+            let expected = -(r - 1.).min(2. - r);
+            assert_eq!(classes["results"][i]["class"], expected_classes[i], "{relief} {setback} {i}");
+            assert!((num(&distances["results"][i]["distance_mm"]) - expected).abs() < 1e-9, "{relief} {setback} {i}");
+        }
+    }
+}
+
+/// #42329: the end strip and the curved flange meet at a tear. A ray out of the
+/// strip can meet both at once. The point test and the cut must agree on which
+/// side holds the material, also after exporting and reopening the sheet.
+#[test]
+fn classify_points_in_a_ball_cut_beside_a_tear() {
+    let cases = [
+        // The reported rotation, the same cut before rotation and a mirrored strip.
+        (false, false, [410.639499, 415.996199, 1.], 0.616),
+        (true, false, [-415.996199, 410.639499, 1.], 0.616),
+        (true, true, [17.003, 409.51, 1.], 0.34),
+        // The ball ends 0.044 mm below the sheet.
+        (true, false, [-415.996199, 410.639499, -0.66], 0.616),
+    ];
+    for (rotate, mirror, center @ [x, y, z], radius) in cases {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name":"R", "thickness":2, "bend_radius":3, "k_factor":0.4, "relief_width":1,
+                "relief_depth":0.5, "bend_relief_shape":"tear", "active":true
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"B"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[413.4,0],[413.4,434],[0,434]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"B","name":"Base"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type":"edge", "edges":[[413.4,260.4,2]], "height":165, "angle":"90 deg", "position":"inside",
+                "start_setback":34.7, "end_setback":34.7, "name":"F"
+            }),
+        );
+        if rotate {
+            run(&mut s, "solid.move", json!({"bodies":["Body1"],"axis":[0,0,1],"angle":90}));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Body1.step");
+        let mut export = json!({"path":path});
+        if mirror {
+            let copy = run(&mut s, "solid.mirror", json!({"bodies":["Body1"],"plane":"YZ"}));
+            export["bodies"] = copy["created_bodies"].clone();
+        }
+        run(&mut s, "file.export_step", export);
+
+        let mut part = Session::default();
+        let opened = run(&mut part, "doc.open", json!({"path":path}));
+        let body = &opened["bodies"][0];
+        let probe = json!({"body":body,"points":[center,[x,y,1.8]]});
+        let before = run(&mut part, "inspect.measure", json!({}));
+        let initial = run(&mut part, "inspect.classify_points", probe.clone());
+        // Both strips span z = 0 to 2. A ball centred at 1 is clear of all six sides.
+        let enclosed = z == 1.;
+        assert_eq!(initial["results"][0]["class"], if enclosed { "inside" } else { "outside" }, "{center:?}");
+        run(&mut part, "solid.sphere", json!({"center":center,"radius":radius,"operation":"cut","targets":[body]}));
+        let after = run(&mut part, "inspect.measure", json!({}));
+        assert_eq!(after["bodies"].as_array().unwrap().len(), 1, "{center:?}");
+        assert_eq!(after["bodies"][0]["kernel"]["shells"], if enclosed { 2 } else { 1 }, "{center:?}");
+        let loss = num(&before["bodies"][0]["volume_mm3"]) - num(&after["bodies"][0]["volume_mm3"]);
+        let expected = if enclosed { 4. * std::f64::consts::PI * radius * radius * radius / 3. } else { 0. };
+        assert!((loss - expected).abs() < 1e-7, "{center:?}: {loss}");
+        let cut = run(&mut part, "inspect.classify_points", probe);
+        assert_eq!(cut["results"][0]["class"], "outside", "{center:?}");
+        assert_eq!(cut["results"][1]["class"], "inside", "{center:?}");
+    }
+}
+
 /// A 40 mm cube with a radius-3 through bore and a radius-4 boss: a hole is void,
 /// its wall points toward its axis, and the boss wall points away from its axis.
 #[test]
@@ -1700,7 +1822,7 @@ fn distance_to_body_refuses_mesh_and_open_surface_bodies() {
     assert!(matches!(s.execute(id, &json!({"body":"Sheet", "points":[[1,1,1]]})), Err(crate::EngineError::BadParams { .. })));
 }
 
-/// `inspect.value_at` of both values, checked against its output schema.
+/// Read draft and curvature together and check the output schema.
 fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -> Value {
     let id = "inspect.value_at";
     let r = run(s, id, json!({"body": body, "at": at.into(), "values": ["draft", "curvature"], "pull": pull}));
@@ -1713,6 +1835,88 @@ fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -
 fn curvature(r: &Value) -> [f64; 3] {
     let c = &r["curvature"];
     [num(&c["max_per_mm"]), num(&c["min_per_mm"]), num(&c["min_radius_mm"])]
+}
+
+#[test]
+fn value_at_measures_a_wall_and_uses_the_visible_build_plate() {
+    let mut s = Session::default();
+    let id = "inspect.value_at";
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Plate"}));
+    let params = json!({"body":"Plate","at":[5,5,-0.1],"values":["draft","curvature","thickness","overhang"]});
+    let schema = input_schema_for::<ValueAtParams>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &params));
+    let before = s.design_token();
+    let r = run(&mut s, id, params.clone());
+    matches::<ValueAtResult>(id, &r, false);
+    assert!((num(&r["thickness_mm"]) - 2.0).abs() < 1e-6);
+    assert_eq!(r["overhang_deg"], 90.0);
+    assert_eq!(r["on_build_plate"], true);
+    assert_eq!(r["overhang"], false);
+    assert_eq!(r["draft_deg"], -90.0);
+    assert_eq!(r["curvature"]["max_per_mm"], 0.0);
+    assert!(r.get("note").is_none());
+    let old = value_at(&mut s, "Plate", [5.0, 5.0, -0.1], json!("Z"));
+    let mut original = r;
+    for key in ["thickness_mm", "overhang_deg", "overhang", "on_build_plate"] {
+        original.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(old, original);
+    assert_eq!(s.design_token(), before);
+
+    // A lower, separate part moves the plate. The same underside now counts as overhanging.
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":1,"corner":[20,0,-5],"operation":"new","body_name":"Foot"}));
+    let r = run(&mut s, id, params.clone());
+    assert_eq!(r["on_build_plate"], false);
+    assert_eq!(r["overhang"], true);
+    run(&mut s, "inspect.overhang", json!({"direction":[0,0,-1],"angle":89,"angle_tolerance_deg":1}));
+    let active = s.analysis;
+    let r = run(&mut s, id, params.clone());
+    assert_eq!(r["overhang_deg"], -90.0);
+    assert_eq!(r["draft_deg"], -90.0);
+    let mut query = params;
+    query["direction"] = json!("Z");
+    assert_eq!(run(&mut s, id, query.clone())["overhang"], false);
+    query["angle_tolerance_deg"] = json!(0);
+    assert_eq!(run(&mut s, id, query)["overhang"], true);
+    assert_eq!(s.analysis, active);
+}
+
+#[test]
+fn value_at_distinguishes_a_zero_from_an_excluded_or_open_wall() {
+    let mut s = Session::default();
+    let id = "inspect.value_at";
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Plate"}));
+    let side = run(&mut s, id, json!({"body":"Plate","at":[0,5,1],"values":["overhang"]}));
+    assert_eq!(side["overhang_deg"], 0.0);
+    assert!(side.get("thickness_mm").is_none());
+
+    run(&mut s, "inspect.thickness", json!({"method":"ball","edge_margin":"0.2 mm"}));
+    let active = s.analysis;
+    let mut p = json!({"body":"Plate","at":[0,5,2],"values":["thickness"]});
+    let r = run(&mut s, id, p.clone());
+    matches::<ValueAtResult>(id, &r, false);
+    assert!(r.get("thickness_mm").is_none());
+    assert!(r["note"].as_str().unwrap().contains("edge_margin"));
+    p["edge_margin"] = json!(0);
+    let r = run(&mut s, id, p.clone());
+    assert_eq!(r["thickness_mm"], 0.0);
+    assert!(r.get("note").is_none());
+    p["at"] = json!([5, 5, 2]);
+    assert!((num(&run(&mut s, id, p.clone())["thickness_mm"]) - 2.0).abs() < 1e-6);
+    p["method"] = json!("ray");
+    p["edge_margin"] = json!("0.1 mm");
+    assert!((num(&run(&mut s, id, p)["thickness_mm"]) - 2.0).abs() < 1e-6);
+    assert_eq!(s.analysis, active);
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch":"S","body_name":"Sheet"}));
+    let r = run(&mut s, id, json!({"body":"Sheet","at":[5,5,0],"values":["thickness","overhang"]}));
+    assert!(r.get("thickness_mm").is_none());
+    assert!(r["note"].as_str().unwrap().contains("not closed"));
+    assert!(r["overhang_deg"].is_number());
 }
 
 /// A cylinder of diameter 20 is bent by 1/10 round its axis and by 0 along it: R 10 at every
@@ -1847,7 +2051,10 @@ fn value_at_refuses_what_it_cannot_read_with_a_reason_in_every_mode() {
         (json!({"body":"Block", "at":[0,0,-9e8], "values":both}), "at least 900000000 mm"),
         (json!({"body":"missing", "at":[5,5,10], "values":both}), "no body `missing`"),
         (json!({"body":"", "at":[5,5,10], "values":both}), "`body`"),
-        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"]}), "thickness"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thicknes"]}), "thicknes"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"], "edge_margin":-1}), "edge_margin"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["overhang"], "angle":91}), "angle"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["overhang"], "angle_tolerance_deg":-1}), "angle_tolerance_deg"),
         (json!({"body":"Block", "at":[5,5,10], "values":[]}), "`values`"),
         (json!({"body":"Block", "at":[5,5,10]}), "`values`"),
         (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[0,0,0]}), "`pull` must be"),

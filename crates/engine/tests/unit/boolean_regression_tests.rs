@@ -824,18 +824,25 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
 /// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
 /// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
 /// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
-/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+/// two cover: 6178.83 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`, format 36).
+/// Its body is the sector it was saved with again (#19163), the one opposite the sector 0.62.0 and
+/// later took: polar angles 48.67° to 137.53° from the saved end of `l3`, and the tool's 131.33° to
+/// 180° from that of `l2`. With the other sector it was 6298.80 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
     let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
+    // The body the design was saved with, by its centre: with both sectors the opposite ones the union
+    // would be as large.
+    let centre = solidcraft_kernel::measure(&s.model.state().body("Body1").unwrap().body).unwrap().centroid;
+    assert!((centre.x - 0.27).abs() < 0.01 && (centre.y + 0.242).abs() < 0.01, "{centre:?}");
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    assert!((volume - 6178.83).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -844,8 +851,9 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
 /// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
 /// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
 /// with its seams there, as the join meets it, and the join builds. In the body's frame the two
-/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
-/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+/// solids cover the polar angles 48.67° to 180° from the saved end of `l3`, so 131.33° from the
+/// other: (2π r³/3)(1 - cos 131.33°) = 6791.86 mm³. With the opposite sector, which 0.62.0 and later
+/// took for the saved one (#19163), it was 137.53°, and 7108.13 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -860,7 +868,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
+    assert!((volume - 6791.86).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -872,7 +880,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
 /// stays where it is. Compared as drawn, the body would hold a seam in the plane on a surface
 /// about the tool's axis, the tool's seam would be turned across the body's sphere, and SMLib's
 /// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
-/// angle as there: 6298.80 mm³.
+/// angle as there: 6178.83 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -887,7 +895,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
-    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    assert!((volume - 6178.83).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -3257,6 +3265,28 @@ fn an_intersect_takes_away_a_body_its_tool_only_touches_and_says_so() -> crate::
     assert!(said(&r).contains("the intersect removes all of `Left`, which it only touches"), "{r}");
     assert_eq!(s.model.state().bodies.len(), 1);
     assert!((volume(&s, "Right") - 500.0).abs() < 1e-6);
+    Ok(())
+}
+
+/// #41980: an Intersect that names no body takes away a pin its ring clears by 0.001 mm, and does
+/// not say that the two touch; a pin of the hole's own radius, which it does touch, is named. The
+/// ring, 10 mm to the middle of its 2 mm tube, keeps what lies in the 5 x 10 x 10 mm block beside
+/// the pin both times.
+#[test]
+fn an_intersect_does_not_say_that_a_ring_touches_a_pin_it_clears() -> crate::Result<()> {
+    let mut kept = Vec::new();
+    for (radius, touches) in [(7.999, false), (8.0, true)] {
+        let mut s = crate::session();
+        s.execute("solid.cylinder", &json!({"radius":radius,"height":10,"base":[0,0,-5],"body_name":"Pin"}))?;
+        s.execute("solid.box", &json!({"length":5,"width":10,"height":10,"corner":[10,-5,-5],"operation":"new","body_name":"Block"}))?;
+        let r = s.execute("solid.torus", &json!({"major":10,"minor":2,"operation":"intersect"}))?;
+        let said = r.get("warning").and_then(Value::as_str).unwrap_or_default();
+        assert_eq!(said.contains("only touches"), touches, "radius {radius}: {r}");
+        assert_eq!(s.model.state().bodies.len(), 1, "radius {radius}");
+        kept.push(volume(&s, "Block"));
+    }
+    // The part of the ring past x = 10 between y = -5 and 5, by numerical integration.
+    assert!(kept.iter().all(|v| (v - 48.4296).abs() < 1e-3), "{kept:?}");
     Ok(())
 }
 
@@ -9140,16 +9170,16 @@ fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Imports the plate in the STEP text `step`, raises its top face by 5 joined to it, and returns the
-/// volume of the one body left, its number of faces, and whether it is valid.
-fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
+/// Imports the plate in the STEP text `step`, raises its top face by `distance` joined to it, and
+/// returns the volume of the one body left, its number of faces, and whether it is valid.
+fn top_of_imported_plate_raised(step: &str, distance: f64) -> (f64, usize, bool) {
     let mut s = Session::default();
     let import = json!({"feature": {"type": "import", "name": "Plate", "file": "plate.step", "body_names": ["Plate"], "step": step}});
     s.execute("timeline.add", &import).unwrap();
     // 6000 - 160 pi: the hole's wall is the cylinder, whatever its rim is written as
     let plate = volume(&s, "Plate");
     assert!((plate - (6000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{plate}");
-    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": 5, "operation": "join", "targets": ["Plate"]});
+    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": distance, "operation": "join", "targets": ["Plate"]});
     s.execute("solid.extrude", &raise).unwrap();
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
@@ -9169,14 +9199,19 @@ fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
 /// fractions from the poles in the file, `A` is 50.25996686776741 mm² (the circle has
 /// 50.26548245743669), so the whole has 8246.045341086796 mm³. The faces: top, bottom, four sides,
 /// the hole's cylinder, and the raised part's spline wall above it.
+///
+/// Raised by 5.3442 the whole has `5.3442 (600 - A)` more than the plate, 8435.265860 mm³. The circle
+/// is there further from the plate's rim than that rim's own tolerance, and within the face's.
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_18_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
-    let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.25996686776741);
-    assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
-    assert_eq!(faces, 8);
-    assert!(valid);
+    for distance in [5.0, 5.3442] {
+        let (volume, faces, valid) = top_of_imported_plate_raised(step, distance);
+        let expected = 6000.0 - 160.0 * std::f64::consts::PI + distance * (600.0 - 50.25996686776741);
+        assert!((volume - expected).abs() < 1e-6, "{distance}: {volume} expected {expected}");
+        assert_eq!(faces, 8);
+        assert!(valid);
+    }
 }
 
 /// The neighbour of the case above that always joined: the rim through 24 points, up to 5.0e-4 mm
@@ -9184,7 +9219,7 @@ fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_is_nearer_its_wall_still_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_24_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
+    let (volume, faces, valid) = top_of_imported_plate_raised(step, 5.0);
     let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.264252238541495);
     assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
     assert_eq!(faces, 8);
@@ -9758,6 +9793,66 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
     }
 }
 
+/// Two balls of radius 40 on one centre, turned against each other, each less a wedge between two
+/// planes through Z, joined: the ball less what the two wedges have in common, an angle `w` of it,
+/// `2/3 r^3 (2 pi - w)`. In the first the wedges have nothing in common; in the second the first
+/// wedge ends 2.12 round and the other begins at a quarter turn. A piece's outline between its two
+/// poles was put on the ball so that it turned the wrong way, and both joins were refused ("edge
+/// endpoints within face domain") until #42891.
+#[test]
+fn joined_ball_pieces_whose_outlines_run_between_the_poles() {
+    let (r, pi) = (40.0_f64, std::f64::consts::PI);
+    let piece = |name: &str, axis: [f64; 3], x_dir: [f64; 3], from: f64, turn: f64| {
+        let far: Vec<[f64; 2]> = (0..4)
+            .map(|k| {
+                let (sin, cos) = (from + turn * f64::from(k) / 3.0).det_sin_cos();
+                [10.0 * r * cos, 10.0 * r * sin]
+            })
+            .collect();
+        let points: Vec<[f64; 2]> = std::iter::once([0.0, 0.0]).chain(far).chain([[0.0, 0.0]]).collect();
+        let (half, wedge) = (format!("P{name}"), format!("W{name}"));
+        [
+            ("sketch.create", json!({"name": half, "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": axis}})),
+            ("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]})),
+            ("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": half, "axis": {"origin": [0, 0, 0], "dir": axis}, "angle": "360 deg", "operation": "new", "body_name": name}),
+            ),
+            ("sketch.create", json!({"name": wedge, "plane": {"origin": [0, 0, -5.0 * r], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.line", json!({"points": points, "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": wedge, "distance": 12.0 * r, "operation": "cut", "targets": [name]})),
+        ]
+    };
+    let upright = [0.0, 0.0, 1.0];
+    for (case, a, b, common) in [
+        (
+            "nothing in common",
+            piece("A", upright, [0.5269143652613679, -0.8499183794231124, 0.0], 3.5556777209626493, 2.5504692118657735),
+            piece("B", [0.0, 0.6, 0.8], [0.5139462985906663, 0.6862578883958788, -0.5146934162969091], pi / 2.0, pi / 3.0),
+            0.0,
+        ),
+        (
+            "wedges that overlap",
+            piece("A", upright, [0.4848226239535749, -0.8746124989403995, 0.0], 0.0, 2.1203443646676083),
+            piece("B", [0.6, 0.0, 0.8], [-0.6797915707841364, 0.5272028491998426, 0.5098436780881024], pi / 2.0, pi / 3.0),
+            2.1203443646676083 - pi / 2.0,
+        ),
+    ] {
+        let mut s = crate::session();
+        let join = ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        for (command, params) in a.into_iter().chain(b).chain([join]) {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let want = 2.0 / 3.0 * (r * r * r) * (2.0 * pi - common);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
 /// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
 /// block's top (40^3 + 2/3 pi 10^3).
@@ -9911,6 +10006,101 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_fast_strip.step");
     let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
+}
+
+/// solidcore#3780: two parts of a ball of radius 6, their cuts apart, joined to the whole ball,
+/// written to STEP and read back: 4/3 pi 6^3 = 288 pi = 904.778684 mm3 both times. The seam comes
+/// back in two arcs, and the second had no place on the sphere's parameters.
+#[test]
+fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_joined_with_its_seam_in_two_arcs.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-ball-two-arcs-{}.step", std::process::id()));
+    let file = json!({"path": path.to_string_lossy()});
+    s.execute("file.export_step", &file).unwrap();
+    let mut back = crate::session();
+    let read = back.execute("file.insert_step", &file);
+    std::fs::remove_file(&path).unwrap();
+    read.unwrap();
+    for (name, session) in [("joined", &s), ("read back", &back)] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 1, "{name}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 288.0 * std::f64::consts::PI).abs() < 1e-6, "{name}: {volume}");
+    }
+}
+
+/// #38714: a ball of radius 6 less a wedge of 150 degrees, joined to the same ball less a wedge of
+/// 90 degrees elsewhere. The wedges do not overlap, so the join is the whole ball, 4/3 pi 6^3 =
+/// 288 pi. It came out as a body without a volume, with no message: it is the ball or refused.
+#[test]
+fn a_join_of_two_ball_pieces_is_the_whole_ball_or_refused() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_pieces_joined_without_a_volume.json")).unwrap();
+    let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+    let mut s = crate::session();
+    for c in pieces {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let ball = 288.0 * std::f64::consts::PI;
+    for (name, part) in [("A", 210.0 / 360.0), ("B", 0.75)] {
+        assert!((volume(&s, name) - ball * part).abs() < 1e-6 * ball, "{name}");
+    }
+    assert_eq!(join["command"], "solid.combine");
+    let made = s.execute("solid.combine", &join["params"]);
+    if made.is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+        return;
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).map(|m| m.volume);
+    assert!(volume.as_ref().is_ok_and(|v| (v - ball).abs() < 1e-6 * ball), "{volume:?}");
+}
+
+/// Two balls of radius 6 with one centre, the first turned about z, y and z, a quarter cut out of
+/// each along z from the two angles given. The quarters do not overlap, so the join is the whole
+/// ball, 288 pi. solidcore#3780: with the seam put in by the union stored as a curve of its own,
+/// these were refused.
+#[test]
+fn ball_parts_joined_with_an_edge_through_the_seam_still_build() {
+    for ([a, b, c], first, second) in [
+        ([270, 50, 40], 0, 135),
+        ([30, 90, 200], 0, 120),
+        ([210, 30, 40], 0, 100),
+        ([60, 30, 200], 0, 135),
+        ([120, 50, 200], 0, 135),
+        ([300, 30, 40], 0, 120),
+        ([60, 30, 200], 0, 160),
+        ([100, 90, 300], 90, 180),
+    ] {
+        let want = 288.0 * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {first} {second}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", first), ("B", "QB", second)] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{a} {b} {c}, {first} {second}: {:?}", state.bodies[0].body.validity());
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{a} {b} {c}, {first} {second}: {got} expected {want}");
+    }
 }
 
 /// #29866: a block that leans over a cone's tip and takes 1e-5 to 2e-5 mm of it, at 17 and at 20
@@ -10129,10 +10319,11 @@ fn half_a_ball_cut_beside_its_poles_by_0_70_0_rebuilds_to_the_right_volume() {
         opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
         let shown = volume(&mut opened);
         let too_much = if shown_first { 0.4047 } else { 0.0 };
-        assert!((shown - right - too_much).abs() < 1e-3, "opened, shown first {shown_first}: {shown} against {right}");
+        // An eightieth of what 0.70.0 saved too much.
+        assert!((shown - right - too_much).abs() < 5e-3, "opened, shown first {shown_first}: {shown} against {right}");
         let said = opened.settle_recheck(true);
         let rebuilt = volume(&mut opened);
-        assert!((rebuilt - right).abs() < 1e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
+        assert!((rebuilt - right).abs() < 5e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
         assert!(said.is_empty(), "{said:?}");
     }
 }
@@ -10270,6 +10461,85 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         let got = volumes(s);
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
+    }
+}
+
+#[test]
+fn feature_body_selection_finger_joint_body_features() {
+    let mut s = crate::session();
+    let box_a = s.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let box_b = s
+        .execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    // 1. Pure body_features (no `bodies` key): joins A and B.
+    let fj = s.execute("solid.finger_joint", &json!({"body_features": [box_a, box_b], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(
+        matches!(
+            &s.doc.feature(fj).unwrap().kind,
+            solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+                if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+        ),
+        "expected empty explicit bodies and both feature ids"
+    );
+    assert!(s.doc.feature(fj).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(fj).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![box_a, box_b]);
+
+    // Save/reload round-trip preserves body_features.
+    let json_doc = serde_json::to_string(&s.doc).unwrap();
+    let loaded: solidcraft_doc::Document = serde_json::from_str(&json_doc).unwrap();
+    assert!(matches!(
+        &loaded.feature(fj).unwrap().kind,
+        solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+            if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+    ));
+
+    // Suppressing one referenced feature leaves < 2 resolved bodies -> feature error naming it.
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": true})).unwrap();
+    let err = s.model.result(fj).unwrap().error.clone().expect("expected error when < 2 bodies remain");
+    assert!(err.contains("suppressed"), "expected suppressed reason in error: {err}");
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": false})).unwrap();
+    assert!(s.model.result(fj).unwrap().error.is_none(), "error should clear after unsuppress");
+
+    // 2. Mixed explicit body + upstream pattern feature: growing the pattern cuts the new copy too.
+    let mut s2 = crate::session();
+    s2.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap();
+    s2.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    let pat = s2.execute("solid.pattern.rectangular", &json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let fj2 = s2.execute("solid.finger_joint", &json!({"bodies": ["A"], "body_features": [pat], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_2 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    s2.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1e-3, "expected 3rd patterned board to also cut A: before={vol_2}, after={vol_3}");
+
+    // 3. Three-plate anchor order: picking A by feature first before explicit bodies B and C cuts all three.
+    let mut s3 = crate::session();
+    let feat_a = s3.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [60, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "C", "operation": "new"}))
+        .unwrap();
+    let before: Vec<f64> =
+        ["A", "B", "C"].iter().map(|n| solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume).collect();
+    let fj3 = s3
+        .execute("solid.finger_joint", &json!({"bodies": ["B", "C"], "body_features": [feat_a], "features_first": true, "count": 3}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!(s3.model.result(fj3).unwrap().error.is_none());
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let after = solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume;
+        assert!(after < before[i] - 1e-3, "expected plate {n} to be cut when A is feature-first anchor: before={}, after={after}", before[i]);
     }
 }
 

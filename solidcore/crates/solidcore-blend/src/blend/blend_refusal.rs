@@ -222,6 +222,11 @@ pub struct CornerTouches {
 /// blends must be built in. The blends of such a pair have no wall in common. Two edges with a
 /// common end and a face between them are of one group: their blends meet on that face.
 ///
+/// `sides`, where it is not empty, says of each edge whether it is an inside one. An inside and an
+/// outside edge at one vertex are then a pair whatever they share: an inside edge that runs
+/// straight on into the outside edge above it has one wall in common with it, and their blends lie
+/// on opposite sides of that wall, one above the vertex and one below it.
+///
 /// # Errors
 /// The kernel's, reading the edges' ends, faces and end tangents.
 pub fn corner_touches(
@@ -229,6 +234,7 @@ pub fn corner_touches(
     b: &Brep,
     edges: &[EdgeId],
     tangency: f64,
+    sides: &[bool],
 ) -> Result<CornerTouches> {
     let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
     let mut faces = Vec::new();
@@ -249,8 +255,10 @@ pub fn corner_touches(
                 else {
                     continue;
                 };
-                if fe.iter().any(|x| ff.contains(x))
-                    || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?
+                let one_side = sides.get(i) == sides.get(j);
+                if one_side
+                    && (fe.iter().any(|x| ff.contains(x))
+                        || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?)
                 {
                     dsu.union_keep_first(i, j);
                 } else {
@@ -984,7 +992,7 @@ pub fn law_corner_where_it_closes(
     let scale = map.length() / interval.length();
     // a law with corners inside the edge runs in the edge's parameter
     // (`FilletLaw::along_arc_length`)
-    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+    let length = if law.own_corner_parameters(&interval, false)?.is_empty() {
         match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
             Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),

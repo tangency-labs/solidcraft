@@ -159,8 +159,12 @@ pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f6
     }
     let (start, end) = (finite(start, "start")?, finite(end, "end")?);
     let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
-    if hi - lo < 1e-6 {
+    if hi - lo == 0.0 {
         return Err(KernelError::Invalid("extrude distance is zero".into()));
+    }
+    // Within the kernel's tolerance (1e-5 mm) the two ends are one: no walls are left (#42645).
+    if hi - lo <= 1e-5 {
+        return Err(KernelError::Invalid("the extrusion is too thin: its distance must be longer than 0.00001 mm".into()));
     }
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
@@ -1507,7 +1511,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
     let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
-    if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
+    if all.curves.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
@@ -2115,12 +2119,10 @@ fn smlib_sweep(
     if path.iter().any(|s| s.tangents().is_none()) {
         return Err(KernelError::Invalid("a path segment has no direction".into()));
     }
-    let translate = match ctl.orientation {
-        _ if ctl.varies() => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-        crate::SweepOrientation::Perpendicular => false,
-        crate::SweepOrientation::Parallel => true,
-        crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-    };
+    if ctl.varies() || ctl.is_placed() {
+        return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl);
+    }
+    let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     let pieces = oriented(region)?;
     let pieces = match one_curve {
         Some(one_curve) => whole_side_pieces(&pieces, one_curve),
