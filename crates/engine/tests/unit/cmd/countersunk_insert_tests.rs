@@ -194,7 +194,7 @@ fn a_flange_nut_on_either_countersink_rests_on_the_face_around_it() {
     for (hole, base, top) in
         [("both ends", opened_plate(false), true), ("chamfers", opened_plate(true), true), ("the far side only", far_only(), false)]
     {
-        let ends = [(1.0, &over, (20.0, 26.0)), (-1.0, &under, (-6.0, 0.0))];
+        let ends = [(1.0_f64, &over, (20.0_f64, 26.0_f64)), (-1.0, &under, (-6.0, 0.0))];
         for (way, points, (low, high)) in ends.into_iter().filter(|(way, ..)| top || *way < 0.0) {
             for &at in points {
                 let plate = base.world_state().unwrap().body("Plate").unwrap().body.clone();
@@ -227,7 +227,9 @@ fn a_flange_nut_on_a_far_countersink_follows_the_plates_thickness() {
     let at = [20.0 + 0.6 * 4.2, 15.0 + 0.8 * 4.2, 17.9];
     run(&mut s, "parts.fastener", json!({"family": "hex_nut_flange", "size": "M6", "at": at, "name": "Nut"}));
     for height in [20.0, 28.0] {
-        run(&mut s, "timeline.edit", json!({"feature": "Blank", "set": {"height": height}}));
+        if height > 20.0 {
+            run(&mut s, "timeline.edit", json!({"feature": "Blank", "set": {"height": "28 mm"}}));
+        }
         let (lo, hi) = bounds(&s, "Nut");
         assert!((lo[2] - height).abs() < 0.02 && (hi[2] - height - 6.0).abs() < 0.02, "plate {height} thick: {lo:?} {hi:?}");
     }

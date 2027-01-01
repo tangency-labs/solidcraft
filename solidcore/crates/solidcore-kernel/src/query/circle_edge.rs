@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn arcs_make_a_whole_rim_when_they_go_once_round_one_circle() {
         use std::f64::consts::{PI, TAU};
-        let arc = |radius, z, [x, y]: [f64; 2], angle| {
+        let arc = |radius: f64, z: f64, [x, y]: [f64; 2], angle: f64| {
             let center = Point3::new(20.0, 15.0, z);
             let start = center + Vec3::new(x, y, 0.0) * radius;
             SupportArc {
