@@ -15,7 +15,7 @@ use solidcraft_engine::doc::{
     joint_rule_file,
     joint_rules::{self, Basis, Company, Confidence, Limit, MAX_THICKNESSES, Set, Snapshot},
 };
-use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
+use solidcraft_ui_intent::form::{ResultGroup, ResultRow};
 use solidcraft_ui_text::{format, tr};
 
 /// The built-in sets in the set pickers' order (this window's and the Joint Plate dialog's), with
@@ -546,14 +546,17 @@ fn table(host: &mut impl ToolBody, s: &Snapshot) {
     for [label, value, clause, edition, confidence] in limit_rows(s) {
         let source = [edition, confidence].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
         let value = [value, clause].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
-        let row = ResultRow { label, help: value.clone(), value };
+        let row = ResultRow { label, help: value.clone(), value, ..Default::default() };
         match groups.iter_mut().find(|g| g.key == source) {
             Some(group) => group.rows.push(row),
-            None => groups.push(ResultGroup { key: source.clone(), label: source, severity: ResultSeverity::Normal, rows: vec![row] }),
+            None => groups.push(ResultGroup { key: source.clone(), label: source, rows: vec![row], ..Default::default() }),
         }
     }
     let columns = [tr!("ui.joint_rules.limit"), tr!("ui.joint_rules.value")];
-    host.show([Field::control("fabrication_rules_limits", Control::Results { id: "fabrication_rules_limits", columns, groups })]);
+    host.show([Field::control(
+        "fabrication_rules_limits",
+        Control::Results { id: "fabrication_rules_limits", columns, groups, picked: None, reveal: None },
+    )]);
 }
 
 /// The name prompt of Copy and Rename, and Delete's confirmation, each a `ui_kit::Confirm`.
