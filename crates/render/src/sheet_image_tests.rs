@@ -106,6 +106,83 @@ fn a_shrink_averages_with_alpha_premultiplied() {
     assert_eq!(clear.rows(rect(0.0, 0.0, 2.0, 1.0), &grid, all(&grid)).unwrap(), vec![0; 4]);
 }
 
+/// The last texel may be a one-pixel line. A transparent area has no colour even when the
+/// file stores one, and the same solid tint at partial alpha must survive a shrink.
+#[test]
+fn a_shrink_keeps_the_last_ink_and_clears_invisible_colour() {
+    let clear = [22, 88, 11, 0];
+    let tint = [100, 101, 99, 128];
+    let ink = [10, 90, 255, 255];
+    let image = png(6, 2, &[clear, clear, tint, tint, clear, clear, clear, clear, tint, tint, clear, ink]);
+    let grid = PixelGrid::new(0.0, 0.0, 3.0, 1.0, 25.4).unwrap();
+    assert_eq!(image.rows(rect(0.0, 0.0, 3.0, 1.0), &grid, all(&grid)).unwrap(), [[0; 4], tint, [10, 90, 255, 64]].concat());
+}
+
+/// The two edge texels are covered only in part. Include the last one even when its small
+/// positive contribution rounds to zero alpha in the stored pixel.
+#[test]
+fn a_fractional_shrink_keeps_colour_until_after_unpremultiplying() {
+    let image = png(4, 1, &[[1, 2, 3, 0], [1, 2, 3, 0], [1, 2, 3, 0], [5, 6, 7, 1]]);
+    let grid = PixelGrid::new(0.25, 0.0, 3.0, 1.0, 25.4 / 3.0).unwrap();
+    assert_eq!(image.rows(rect(0.0, 0.0, 4.0, 1.0), &grid, all(&grid)).unwrap(), vec![5, 6, 7, 0]);
+}
+
+/// The table must leave rounding decisions to the transfer function, including half-code ties.
+#[test]
+fn sheet_colours_keep_srgb_rounding_boundaries() {
+    for i in 0..=100_000 {
+        let value = f64::from(i) / 100_000.0;
+        assert_eq!(COLOURS.encode(value), encode8(value));
+    }
+    for pair in COLOURS.edges.windows(2) {
+        assert!(pair[1] - pair[0] > 1.0 / STEPS as f64 + 2.0 * GUARD);
+    }
+    for code in 0..255 {
+        let start = solidcraft_color::srgb::decode((f64::from(code) + 0.5) / 255.0);
+        for v in [start - 2.0 * GUARD, start - GUARD, start.next_down(), start, start.next_up(), start + GUARD, start + 2.0 * GUARD] {
+            assert_eq!(COLOURS.encode(v), encode8(v), "code {code}, {v:?}");
+        }
+    }
+    for i in 0..=STEPS {
+        let edge = i as f64 / STEPS as f64;
+        for v in [edge.next_down(), edge, edge.next_up()] {
+            assert_eq!(COLOURS.encode(v), encode8(v), "edge {i}, {v:?}");
+        }
+    }
+}
+
+/// An equal pair of source strips paints the same row. One different texel in
+/// the next strip or a different fractional coverage must still be noticed.
+#[test]
+fn repeat_only_identical_weighted_strips() {
+    let bg = [255; 4];
+    let ink = [9, 61, 225, 147];
+    let mut pixels = [bg, ink, bg, bg, ink, bg, bg, ink].repeat(3);
+    pixels[23] = bg;
+    let image = png(4, 6, &pixels);
+    for width in [2.0, 2.25] {
+        let area = rect(0., 0., width, 3.);
+        let grid = PixelGrid::new(0., 0., 2., 3., 25.4).unwrap();
+        let rows = image.rows(area, &grid, all(&grid)).unwrap();
+        let separate: Vec<_> = (0..3).flat_map(|y| image.rows(area, &grid, GridWindow { y0: y, y1: y + 1, ..all(&grid) }).unwrap()).collect();
+        assert_eq!(rows, separate);
+        assert_eq!(rows[..8], rows[8..16]);
+        assert_ne!(rows[8..16], rows[16..]);
+    }
+}
+
+/// Identical bytes with unequal first and last coverages contribute different amounts.
+#[test]
+fn equal_strips_with_distinct_weights_do_not_reuse_the_average() {
+    let clear = [7, 9, 13, 0];
+    let ink = [31, 47, 131, 255];
+    let image = png(1, 5, &[clear, ink, clear, ink, clear]);
+    let grid = PixelGrid::new(0., 0., 1., 2., 25.4).unwrap();
+    let area = rect(0., 0., 1., 1.75);
+    let rows = image.rows(area, &grid, all(&grid)).unwrap();
+    assert_eq!(rows, [31, 47, 131, 119, 31, 47, 131, 89]);
+}
+
 /// A window off its grid, an empty or endless rectangle, are refused.
 #[test]
 fn a_window_off_its_grid_or_a_rectangle_of_no_size_is_refused() {
@@ -206,4 +283,33 @@ fn an_exif_orientation_is_applied() {
     assert_eq!(image.size(), [1, 2]);
     let grid = PixelGrid::new(0.0, 0.0, 1.0, 2.0, 25.4).unwrap();
     assert_eq!(image.rows(rect(0.0, 0.0, 1.0, 2.0), &grid, all(&grid)).unwrap(), [[255, 0, 0, 255], [0, 0, 255, 255]].concat());
+}
+
+/// The strip path and the ordinary path must agree even when a pixel straddles
+/// both a row and a column, and when invisible texels have nonzero RGB.
+#[test]
+fn mixed_strips_keep_the_same_colour_and_alpha_as_individual_footprints() {
+    for (w, h) in [(10, 8), (13, 11), (15, 12)] {
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let alpha = [0, 1, 127, 128, 254, 255][i as usize % 6];
+                [(i * 71) as u8, (i * 29) as u8, (i * 131) as u8, alpha]
+            })
+            .collect();
+        let pic = png(w, h, &pixels);
+        let columns: Vec<_> = (0..5).map(|i| span(f64::from(i), f64::from(i + 1), 5.0, w)).collect();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for j in 0..4 {
+            let row = span(f64::from(j), f64::from(j + 1), 4.0, h);
+            assert!(pic.varied(&columns, &row));
+            for column in &columns {
+                expected.extend_from_slice(&pic.average(column, &row));
+            }
+            pic.filter_strip(&columns, &row, &mut actual);
+        }
+        let grid = PixelGrid::new(0., 0., 5., 4., 25.4).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(pic.rows(rect(0., 0., 5., 4.), &grid, all(&grid)).unwrap(), expected);
+    }
 }
