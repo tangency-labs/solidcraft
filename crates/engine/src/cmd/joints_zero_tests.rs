@@ -25,8 +25,8 @@ fn near(a: f64, b: f64) -> bool {
 #[track_caller]
 fn same_places(a: &Session, b: &Session, when: &str) {
     let (a, b) = (crate::cmd::motion::positions(a), crate::cmd::motion::positions(b));
-    assert_eq!(a.len(), b.len(), "{when}");
-    for ((name, x), (_, y)) in a.iter().zip(&b) {
+    assert_eq!(a.iter().count(), b.iter().count(), "{when}");
+    for ((name, x), (_, y)) in a.iter().zip(b.iter()) {
         let most = x.iter().flatten().zip(y.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
         assert!(most < 1e-6, "{when}: {name} is {most} apart\n{x:?}\n{y:?}");
     }

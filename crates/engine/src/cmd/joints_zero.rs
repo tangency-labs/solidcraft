@@ -229,7 +229,8 @@ impl Standing {
         // In the order of `positions`: the occurrences, then the copies in flexible ones.
         let copies = s.doc.posed_worlds().into_iter().map(|c| [c.occurrence].into_iter().chain(c.through).chain([c.inner]).collect::<Vec<u64>>());
         let paths: Vec<Vec<u64>> = s.doc.occurrences.iter().map(|o| vec![o.id]).chain(copies).collect();
-        let mut parts: BTreeMap<_, _> = paths.into_iter().zip(crate::cmd::motion::positions(s)).collect();
+        let stand = crate::cmd::motion::positions(s);
+        let mut parts: BTreeMap<_, _> = paths.into_iter().zip(stand.iter().map(|(name, world)| (name.to_string(), *world))).collect();
         // A move not captured yet is on top of the occurrence's place: under 0, which is no occurrence.
         for (id, moved) in &s.pending_moves {
             let name = s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_default();
