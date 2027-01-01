@@ -4024,7 +4024,7 @@ mod imp {
                     let cross = solidcore_ops::sweep::is_walls_cross(&e);
                     let said = match e {
                         solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => KernelError::Failed(format!("loft: {e}")),
+                        e => crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))),
                     };
                     LoftFailed::of(cross, said)
                 })?;

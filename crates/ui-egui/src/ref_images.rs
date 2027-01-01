@@ -261,6 +261,10 @@ fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
 /// there is (`cover`), hides with its body, and is not drawn where its body is in Wireframe, which draws no faces.
 /// A picture on any other plane is a reference and stays. The one being edited stays in sight.
 fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
+    placed_canvases_filtered(app, false)
+}
+
+fn placed_canvases_filtered(app: &SolveApp, decals_only: bool) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
     use solidcraft_engine::doc::{WorldNames, apply_point, is_identity};
     use solidcraft_engine::schema::view_navigation::IsolateShow;
 
@@ -272,7 +276,7 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
     let state = app.session.model.state();
     let placed = app.session.placed_document();
     let placements = placed.placements();
-    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let isolated = !decals_only && app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
     let world_names = std::cell::OnceCell::new();
     let names = || world_names.get_or_init(|| WorldNames::new(&placed, &state));
     let owned: Option<Vec<(u64, String)>> =
@@ -285,11 +289,14 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         }
         // An anchored canvas follows its sketch's points in the sketch's component frame.
         let Ok((owner, local)) = doc.canvas_local_corners(&vals, c, &state) else { continue };
-        let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
+        let edited = !decals_only && app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
         let face_own = face_body(app, c);
         // On the face itself, not on a plane offset from it, the picture is part of the body's look.
         let decal = face_own.is_some() && c.on_face();
-        if decal && !edited && face_own.as_deref().is_some_and(|body| faces_hidden(app, body)) {
+        if decals_only && !decal {
+            continue;
+        }
+        if decal && !decals_only && !edited && face_own.as_deref().is_some_and(|body| faces_hidden(app, body)) {
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
@@ -297,6 +304,9 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         // Straighten): they can lie outside the face (#30270).
         let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
         let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        if decals_only && shown.as_ref().is_some_and(|region| region.is_empty()) {
+            continue;
+        }
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -332,6 +342,32 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         }
     }
     out
+}
+
+/// The visible face-attached decals as GPU quads, for the Render workspace live preview.
+/// Reference canvases (not directly on a face) and trace overlays are left out.
+pub fn decal_gpu_images(app: &SolveApp) -> Vec<GpuImage> {
+    forget_removed(app);
+    placed_canvases_filtered(app, true)
+        .into_iter()
+        .filter(|(c, _, _)| c.opacity > 0.0)
+        .filter_map(|(c, corners, region)| {
+            let (version, size, rgba) = pixels(c)?;
+            let region = placed_cover(corners, &region);
+            let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
+            Some(GpuImage {
+                id: gpu_key(c.id),
+                version,
+                size,
+                rgba,
+                corners,
+                opacity: c.opacity.clamp(0.0, 1.0) as f32,
+                region,
+                moved_by: Vec::new(),
+                tiled: false,
+            })
+        })
+        .collect()
 }
 
 /// The visible canvases as GPU quads.

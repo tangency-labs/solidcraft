@@ -841,6 +841,14 @@ impl Body {
         self.held.vertex_point(id)?.ok().map(Vec3::from)
     }
 
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
+    }
+
     /// Its pieces.
     ///
     /// # Errors
