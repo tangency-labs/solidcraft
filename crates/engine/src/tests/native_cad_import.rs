@@ -427,6 +427,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         sheet_walls: Vec::new(),
         continuous_pipe_seat: false,
         plate_face_history: false,
+        keeps_split_lines: false,
         network_face_history: false,
         geometry_face_names: false,
         closed_surface_models: false,

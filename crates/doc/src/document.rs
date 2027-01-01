@@ -8357,6 +8357,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A Fillet's round keeps a line that splits a flat face where the line ends on the rounded
+    /// edge, and the two faces stay two (#37950). Set on a Fillet when it is made; one without it
+    /// (saved before then) joins them into one face, as older builds did, so its size and the
+    /// face names later features were saved with (`F1:+z`, not its two pieces) mean what they did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_split_lines: bool,
     /// A Boundary Surface through a curve network names its face from history, by its place
     /// (`F<feature>:face:0`), so a sketch on a flat one keeps it. Set on such a feature when it is
     /// made; one without it (saved before then) names its face from geometry, as older builds did:
@@ -12339,6 +12345,7 @@ impl Document {
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
+            keeps_split_lines: false,
             network_face_history: false,
             geometry_face_names: false,
             closed_surface_models: reads_step,

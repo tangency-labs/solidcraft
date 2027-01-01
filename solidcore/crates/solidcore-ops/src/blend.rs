@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use solidcore::blend::band_islands::chord_radius;
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::join_gap;
 use solidcore::blend::blend_corner::mixed_saddle::{
@@ -92,6 +93,7 @@ use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_law::{ProofWork, RoundingLetBy, RunOn};
+use solidcore::blend::fillet_outline::round_passes_a_rim;
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -111,6 +113,7 @@ use solidcore::blend::seam_pieces::{
     with_seam_turns, with_seams_cleared, with_swept_walls, PieceLength, SeamTurns,
 };
 use solidcore::blend::short_piece::{loosest_vertex, no_piece, told_apart, BlendSize, WorkedFiner};
+use solidcore::blend::split_lines::{clear_of_bands, flat_splits};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -5635,19 +5638,21 @@ fn blend_impl_tried(
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_without_knot_stops(|| {
             or_with_swept_walls(body, order, edges, || {
-                blend_impl_in(
-                    body,
-                    order,
-                    kind,
-                    edges,
-                    sizes,
-                    edge_turns,
-                    setbacks,
-                    corners,
-                    options,
-                    InTurn::No,
-                    SplitEnds::No,
-                )
+                or_with_split_lines_out(|| {
+                    blend_impl_in(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        sizes,
+                        edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                        InTurn::No,
+                        SplitEnds::No,
+                    )
+                })
             })
         })
     };
@@ -6514,6 +6519,33 @@ fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T
     }
 }
 
+/// What `build` makes of a blend, and where it is refused with a split line of a flat face kept
+/// ([`SplitLines::Stay`]), what it makes with every split at the picks taken out: a line that
+/// ends on a blend never costs the blend (#37950). That second result stands whatever it is.
+fn or_with_split_lines_out<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    if split_lines() == SplitLines::Out {
+        return build();
+    }
+    let made = {
+        let _scope = split_lines_stay();
+        let made = build();
+        match split_lines() {
+            SplitLines::Stay { kept: true } => made,
+            _ => return made,
+        }
+    };
+    match made {
+        Ok(_)
+        | Err(
+            Error::Argument | Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile,
+        ) => made,
+        Err(_) => {
+            let _scope = split_lines_out();
+            build()
+        }
+    }
+}
+
 /// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
 /// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
 /// only of a blend that has been refused, it decides whether that is built once more, and the
@@ -6999,6 +7031,64 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     ChamfersAsBeforeScope {
         before: CHAMFERS_AS_BEFORE.with(|c| c.replace(as_before)),
     }
+}
+
+/// What this thread's rounds do with a split between two flat faces that ends where two picks
+/// meet ([`without_splits_at_picks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitLines {
+    /// One that lies clear of the round stays; `kept` once a round of this scope kept one.
+    Stay { kept: bool },
+    /// Every one is taken out, and the faces beside it are one ([`split_lines_out`]).
+    Out,
+}
+
+thread_local! {
+    /// What this thread's rounds do with split lines now.
+    static SPLIT_LINES: std::cell::Cell<SplitLines> =
+        const { std::cell::Cell::new(SplitLines::Stay { kept: false }) };
+}
+
+/// What this thread's rounds do with split lines now.
+fn split_lines() -> SplitLines {
+    SPLIT_LINES.with(std::cell::Cell::get)
+}
+
+/// What [`split_lines_out`] holds: this thread's rounds join split flat faces until it is
+/// dropped, when the setting before it comes back.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct SplitLinesScope {
+    before: SplitLines,
+}
+
+impl SplitLinesScope {
+    fn of(now: SplitLines) -> Self {
+        Self {
+            before: SPLIT_LINES.with(|c| c.replace(now)),
+        }
+    }
+}
+
+impl Drop for SplitLinesScope {
+    fn drop(&mut self) {
+        SPLIT_LINES.with(|c| c.set(self.before));
+    }
+}
+
+/// Every round this thread makes until the returned scope is dropped takes out the splits
+/// between flat faces of one plane that end where two of its picks meet, and the faces beside
+/// each are one in the result. With none held such a line stays where it can
+/// ([`without_splits_at_picks`]): a line drawn on a solid's face is the user's. For a caller to
+/// whom the pieces are one face with a seam in it, as those of a sheet made of coplanar faces.
+pub fn split_lines_out() -> SplitLinesScope {
+    SplitLinesScope::of(SplitLines::Out)
+}
+
+/// The opposite of [`split_lines_out`], and what holds with neither: within a scope of that one,
+/// such a line stays again where it can.
+pub fn split_lines_stay() -> SplitLinesScope {
+    SplitLinesScope::of(SplitLines::Stay { kept: false })
 }
 
 thread_local! {
@@ -11832,7 +11922,7 @@ enum OntoEarlier {
 ///
 /// # Errors
 /// The kernel's, copying the body and taking the splits out.
-fn rounds_alone(body: &Body, at: &[usize], sizes: &[f64]) -> Result<bool> {
+fn rounds_alone(body: &Body, at: &[usize], sizes: &[f64], on_rims: OnRims) -> Result<bool> {
     if is_lone_round(at.len()) {
         return Ok(true);
     }
@@ -11842,7 +11932,7 @@ fn rounds_alone(body: &Body, at: &[usize], sizes: &[f64]) -> Result<bool> {
         let Some(picked) = picked else {
             return Ok(false);
         };
-        Ok(without_splits_with_ends(k, b, &picked, sizes)?
+        Ok(without_splits_with_ends(k, b, &picked, sizes, on_rims)?
             .is_some_and(|d| is_lone_round(d.picks.len())))
     })
 }
@@ -12216,7 +12306,12 @@ fn in_turns_noting(
             return Ok(None);
         };
         // read before the turn takes its edges
-        let bar_onto = onto_earlier == OntoEarlier::Barred && rounds_alone(&out, &at, &sizes)?;
+        let on_rims = match build {
+            TurnBuild::Blend { kind, options, .. } => OnRims::of(kind, options.edge_overflow),
+            TurnBuild::Sides { .. } => OnRims::No,
+        };
+        let bar_onto =
+            onto_earlier == OntoEarlier::Barred && rounds_alone(&out, &at, &sizes, on_rims)?;
         // past a strip's blends, an edge they cut back ends in the crease with them: its blend is
         // kept only where it runs on there as its bar does, not where it stops at the edge's end
         let bars = match build {
@@ -13429,7 +13524,8 @@ fn blend_on_body_inner(
     // blend runs through that vertex as along one edge: those splits are taken out before the
     // construction, which then meets no corner there (#16654).
     let through = if back.is_empty() {
-        without_splits_with_ends(k, b, &picked, each)?
+        let on_rims = OnRims::of(kind, options.edge_overflow);
+        without_splits_with_ends(k, b, &picked, each, on_rims)?
     } else {
         None
     };
@@ -14166,8 +14262,13 @@ struct WithoutSplitsDetail {
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
-/// body and keeps its splits. `None` when no two picks share a vertex with another edge, no
-/// vertex has only splits beside its picks, no pick is left, or a pick is gone into another (the
+/// body and keeps its splits. A split between two flat faces stays where the corner step joins the
+/// two picks with it there and some of it lies clear of the blend
+/// ([`solidcore::blend::split_lines`]): a line the user drew with Split Face, say (#37950). It
+/// comes out like the others while [`split_lines_out`] is held, and where the blend is refused
+/// with it there.
+/// `None` when no two picks share a vertex with another edge, no vertex has only splits beside
+/// its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
 /// blend calls use it before their construction as [`blend`] does.
@@ -14181,7 +14282,62 @@ pub fn without_splits_at_picks(
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> solidcore::Result<Option<WithoutSplits>> {
-    Ok(without_splits_with_ends(k, b, picked, sizes)?.map(|d| (d.body, d.picks, d.kept)))
+    let done = without_splits_with_ends(k, b, picked, sizes, OnRims::No)?;
+    Ok(done.map(|d| (d.body, d.picks, d.kept)))
+}
+
+/// Whether a blend on its own ends on the far rim of a face it is wider than
+/// ([`EdgeOverflow::KeepEdges`]), and by what its size gives the radius.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnRims {
+    /// It does not.
+    No,
+    /// It does, and its size is its radius.
+    Radius,
+    /// It does, and its size is its chord.
+    Chord,
+}
+
+impl OnRims {
+    /// That of a blend of `kind` told `overflow`.
+    fn of(kind: Blend, overflow: EdgeOverflow) -> Self {
+        match kind {
+            Blend::Round if overflow.keeps_edges() => Self::Radius,
+            Blend::Chord if overflow.keeps_edges() => Self::Chord,
+            _ => Self::No,
+        }
+    }
+
+    /// Whether the pieces of one edge a line cut are to be joined for this blend, whatever line
+    /// they lose: with every split out, in `whole`, `picks` leave one edge, and its round of
+    /// `sizes` (all the same) reaches past a rim of its faces ([`round_passes_a_rim`]). Only a
+    /// round on its own ends there (#39728), and with a line kept the edge stays in pieces.
+    ///
+    /// # Errors
+    /// A cancellation. What else cannot be read is no such edge.
+    fn join(
+        self,
+        k: &Kernel,
+        whole: &mut Brep,
+        picks: &[EdgeId],
+        sizes: &[f64],
+    ) -> solidcore::Result<bool> {
+        let mut left = picks.iter().filter(|e| whole.edge_list().contains(e));
+        let (Some(&e), None, Some(&size)) = (left.next(), left.next(), sizes.first()) else {
+            return Ok(false);
+        };
+        if self == Self::No || sizes.iter().any(|&s| s != size) {
+            return Ok(false);
+        }
+        let radius = match self {
+            Self::Chord => chord_radius(k, whole, e, size),
+            _ => Ok(size),
+        };
+        match radius.and_then(|r| round_passes_a_rim(k, whole, e, r, BAND_CHAIN_TANGENCY)) {
+            Err(e) if e.is_cancelled() => Err(e),
+            passes => Ok(passes.unwrap_or(false)),
+        }
+    }
 }
 
 fn without_splits_with_ends(
@@ -14189,18 +14345,20 @@ fn without_splits_with_ends(
     b: &Brep,
     picked: &[EdgeId],
     sizes: &[f64],
+    on_rims: OnRims,
 ) -> solidcore::Result<Option<WithoutSplitsDetail>> {
-    // the vertices two or more picks share, and the other edges there
-    let mut uses: HashMap<VertexId, usize> = HashMap::new();
-    for &e in picked {
+    // the vertices two or more picks share, with the places of their picks, and the other edges
+    // there
+    let mut uses: PickVertices = HashMap::new();
+    for (i, &e) in picked.iter().enumerate() {
         let (a, z) = edge::start_end_vertices(b, e)?;
         for v in [a, z].into_iter().flatten() {
-            *uses.entry(v).or_default() += 1;
+            uses.entry(v).or_default().push(i);
         }
     }
     let mut shared = false;
-    for (&v, &n) in &uses {
-        if n >= 2
+    for (&v, at) in &uses {
+        if at.len() >= 2
             && vertex::edges(b, v, None)?
                 .iter()
                 .any(|e| !picked.contains(e))
@@ -14215,7 +14373,7 @@ fn without_splits_with_ends(
     // Which of those vertices have only splits beside their picks is read off the body with the
     // splits taken out at all of them: one where an edge that is no pick is left has another
     // edge of the body, and its splits stay.
-    let Some((all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None)? else {
+    let Some((mut all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None, None)? else {
         return Ok(None);
     };
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
@@ -14229,12 +14387,33 @@ fn without_splits_with_ends(
             only_splits.remove(pair);
         }
     }
-    let (c, picks, at, pre_ends) = if only_splits.len() == pairs.len() {
-        (all, picks, at, pre_ends)
-    } else if only_splits.is_empty() {
+    if only_splits.is_empty() {
         return Ok(None);
+    }
+    // The split lines the blend may keep (#37950). A blend refused with one kept is built once
+    // more with every split out ([`or_with_split_lines_out`]), and so is one of a caller to whom
+    // they are seams ([`split_lines_out`]).
+    let mut lines = if swept_walls() || split_lines() == SplitLines::Out {
+        Vec::new()
     } else {
-        let Some((c, picks, at, pre_ends)) = splits_out_at(k, b, picked, Some(&only_splits))?
+        let vertices: Vec<VertexId> = uses
+            .iter()
+            .filter(|(_, at)| only_splits.contains(*at))
+            .map(|(&v, _)| v)
+            .collect();
+        flat_splits(b, picked, &vertices)?.into_iter().collect()
+    };
+    if !lines.is_empty()
+        && only_splits.len() == pairs.len()
+        && on_rims.join(k, &mut all, &picks, sizes)?
+    {
+        lines.clear();
+    }
+    let (c, picks, at, pre_ends) = if only_splits.len() == pairs.len() && lines.is_empty() {
+        (all, picks, at, pre_ends)
+    } else {
+        let Some((c, picks, at, pre_ends)) =
+            splits_out_at(k, b, picked, Some(&only_splits), Some((&lines, sizes)))?
         else {
             return Ok(None);
         };
@@ -14325,12 +14504,15 @@ type SplitsOut = (Brep, Vec<EdgeId>, PickVertices, PickEnds);
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
 /// vertices two or more picks share (those whose picks are in `only`, or all of them), the
 /// picks as the copy's edges, those vertices with the places of their picks, and each pick's
-/// pre-removal endpoints. `None` when the picks are not all in the copy.
+/// pre-removal endpoints. Of the edges `lines` names (edges of `b`, with the picks' sizes), those
+/// not wholly under the blend's bands stay ([`clear_of_bands`]). `None` when the picks are not
+/// all in the copy.
 fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
     only: Option<&HashSet<Vec<usize>>>,
+    lines: Option<(&[EdgeId], &[f64])>,
 ) -> solidcore::Result<Option<SplitsOut>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
@@ -14340,6 +14522,26 @@ fn splits_out_at(
     }) else {
         return Ok(None);
     };
+    let lines = match lines {
+        Some((lines, sizes)) if !lines.is_empty() => {
+            let Some(lines) = crate::split::copies_of(&map, lines, EntityRef::Edge, |e| match e {
+                EntityRef::Edge(x) => Some(x),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            // where that cannot be read, no line is taken out unsaid
+            match clear_of_bands(k, &mut c, &lines, &picks, sizes) {
+                Ok(clear) => clear,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => lines,
+            }
+        }
+        _ => Vec::new(),
+    };
+    if !lines.is_empty() {
+        SPLIT_LINES.with(|c| c.set(SplitLines::Stay { kept: true }));
+    }
     let mut seen: HashMap<VertexId, Vec<usize>> = HashMap::new();
     let mut pre_ends: PickEnds = Vec::new();
     for (i, &e) in picks.iter().enumerate() {
@@ -14367,7 +14569,7 @@ fn splits_out_at(
         free.extend(
             vertex::edges(&c, v, None)?
                 .into_iter()
-                .filter(|e| !picks.contains(e) && !stays.contains(e)),
+                .filter(|e| !picks.contains(e) && !stays.contains(e) && !lines.contains(e)),
         );
     }
     // a wall whose pieces each have their own part of the turn, as a reader of a file leaves one:

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-ends-split-line-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a split line across its top and a round on the edge the line ends on, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
