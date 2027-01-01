@@ -39759,7 +39759,8 @@ fn replay_planned(
     let keep_output_slots = output_slots && (skips || plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Rib { .. })));
     let mut any_buried = false;
     // In a mixed plan the copies take the stored names in the order they are made. For each
-    // buried copy, how many bodies of this feature come before the name it passes over.
+    // buried copy, and each copy removed or sewn in ([`drop_pattern_copies`]), how many bodies of
+    // this feature come before the name it passes over.
     let mut gaps: Vec<usize> = Vec::new();
     let number_members = output_slots && produced.is_some();
     // Copies of a Combine change the pattern's bodies and make none, so they take no output slot
@@ -41098,10 +41099,11 @@ fn replay_planned(
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
     }
-    if keeps_layout && (skips || any_buried) {
+    if keeps_layout && (skips || any_buried || made_slots.len() < next_output) {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots });
     }
-    // Recorded so that the session keeps a buried copy's name in its place when it stores them.
+    // Recorded so that the session keeps the place of a buried, removed or sewn-in copy when it
+    // stores the names.
     if !gaps.is_empty() {
         let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
         let slots = (0..made).map(|k| k + gaps.iter().filter(|&&at| at <= k).count()).collect();
@@ -48494,9 +48496,11 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
 
 /// Takes the bodies at `gone` (indices into `st.bodies`) out of the model pattern `pattern` is
 /// building: its copies that a Remove's copies remove, or a Stitch's copies sew in. A copy taken
-/// out gives up its output slot (`made_slots`, when the pattern keeps them) and its place among
-/// the stored names a mixed plan passes over (`gaps`), so the copies left keep their names.
-fn drop_pattern_copies(st: &mut ModelState, pattern: u64, mut gone: Vec<usize>, made_slots: Option<&mut Vec<usize>>, gaps: &mut [usize]) {
+/// out leaves its place among the stored names empty: its output slot (`made_slots`, when the
+/// pattern keeps them), else a place the names pass over (`gaps`). It is made again on the next
+/// rebuild before it goes, so without its place it would take the name of the copy after it, and
+/// each later copy the next one's (#31010).
+fn drop_pattern_copies(st: &mut ModelState, pattern: u64, mut gone: Vec<usize>, made_slots: Option<&mut Vec<usize>>, gaps: &mut Vec<usize>) {
     gone.sort_unstable();
     if let Some(slots) = made_slots {
         let made: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| b.feature == pattern).map(|(i, _)| i).collect();
@@ -48507,14 +48511,14 @@ fn drop_pattern_copies(st: &mut ModelState, pattern: u64, mut gone: Vec<usize>, 
                 }
             }
         }
-    }
-    if !gaps.is_empty() {
+    } else {
         let made: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| b.feature == pattern && !b.kept_removed).map(|(i, _)| i).collect();
         for i in gone.iter().rev() {
             if let Some(k) = made.iter().position(|m| m == i) {
                 for at in gaps.iter_mut().filter(|at| **at > k) {
                     *at -= 1;
                 }
+                gaps.push(k);
             }
         }
     }

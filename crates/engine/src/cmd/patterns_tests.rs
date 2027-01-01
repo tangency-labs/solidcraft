@@ -19266,3 +19266,113 @@ fn a_mirror_of_a_stitch_saved_with_a_copy_left_over_rebuilds_once() {
     let want = [[25.0, -5.0, 2.0, 40.0, 5.0, 8.0], [-40.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
     assert!(sheets_match(&sheets(&opened), strip_and_two_flats(), &want), "{:?}", sheets(&opened));
 }
+
+/// Two flat strips side by side, 5 by 10 each: `S0` from x = 25 to 30, made first (feature `S0f`),
+/// and `S1` from x = 30 to 35 (feature `S1f`), sewn by `Stitch1` in the order of `sewn`.
+fn two_strips_sewn(sewn: [&str; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "L"}));
+    for x in [25, 30, 35] {
+        run(&mut s, "sketch.line3d", json!({"points": [[x, -5, 0], [x, 5, 0]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, a, b) in [("S0", "w1", "w2"), ("S1", "w2", "w3")] {
+        let sections = json!([{"sketch": "L", "curves": [a]}, {"sketch": "L", "curves": [b]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "name": format!("{name}f"), "body_name": name}));
+    }
+    run(&mut s, "surface.stitch", json!({"bodies": sewn, "allow_open": true, "name": "Stitch1"}));
+    s
+}
+
+/// Each body's name and the lowest corner of its box, rounded to 0.001 mm.
+fn names_and_corners(s: &mut Session) -> Vec<(String, [i64; 3])> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let corner = |b: &Value| [0, 1, 2].map(|i: usize| (b["bbox"]["min"][i].as_f64().unwrap() * 1000.0).round() as i64);
+    measured["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_string(), corner(b))).collect()
+}
+
+/// Moves the last body of `s` up by 10, then computes the design again twice: every body keeps its
+/// name and its place, so the Move still has the copy it was given.
+fn a_moved_copy_stays_moved(s: &mut Session, case: &str) {
+    let copy = body_names(s).pop().unwrap();
+    run(s, "solid.move", json!({"bodies": [copy], "translate": [0, 0, 10]}));
+    let want = names_and_corners(s);
+    for again in 1..=2 {
+        let computed = run(s, "timeline.compute_all", json!({}));
+        assert_eq!(computed["errors"], 0, "{case}: {copy}: computed {again}: {computed}");
+        assert_eq!(names_and_corners(s), want, "{case}: {copy}: computed {again}");
+    }
+}
+
+/// #31010: a copy that a Stitch's copy sews in, or a Remove's copy removes, leaves its place among
+/// the pattern's stored names empty. It is made again on every rebuild before it goes, so without
+/// its place it took the name stored for the copy after it, and a later step on that copy lost its
+/// body or got another copy. It shows where the copy that goes was made before one that stays: the
+/// strips sewn second first, or the first of two boxes removed.
+#[test]
+fn a_later_step_on_a_copy_keeps_its_body_when_a_copy_made_before_it_was_sewn_in_or_removed() {
+    let patterns = |features: Value| {
+        let with_row = features.as_array().unwrap().iter().cloned().chain([json!("Row")]).collect::<Vec<_>>();
+        let row = |count: u32, skip: Value| {
+            let row = json!({"features": features, "dir1": [0, 1, 0], "count1": count, "spacing1": 20, "skip": skip, "name": "Row"});
+            ("solid.pattern.rectangular", row)
+        };
+        vec![
+            vec![row(2, json!([]))],
+            vec![row(3, json!([]))],
+            vec![row(4, json!([2]))],
+            vec![("solid.pattern.circular", json!({"features": features, "axis": "Z", "count": 4}))],
+            vec![("solid.mirror", json!({"features": features, "plane": "YZ"}))],
+            vec![row(3, json!([])), ("solid.mirror", json!({"features": with_row, "plane": "YZ"}))],
+        ]
+    };
+    for sewn in [["S0", "S1"], ["S1", "S0"]] {
+        for copies in patterns(json!(["S0f", "S1f", "Stitch1"])) {
+            let mut s = two_strips_sewn(sewn);
+            copies.iter().for_each(|(copy, params)| drop(run(&mut s, copy, params.clone())));
+            a_moved_copy_stays_moved(&mut s, &format!("{sewn:?}: {copies:?}"));
+        }
+    }
+    for removed in ["A", "B"] {
+        for copies in patterns(json!(["Af", "Bf", "Remove1"])) {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [20, 0, 0], "body_name": "A", "name": "Af"}));
+            run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 6, "center": [40, 0, 0], "body_name": "B", "name": "Bf"}));
+            run(&mut s, "solid.remove", json!({"bodies": [removed], "name": "Remove1"}));
+            copies.iter().for_each(|(copy, params)| drop(run(&mut s, copy, params.clone())));
+            a_moved_copy_stays_moved(&mut s, &format!("{removed} removed: {copies:?}"));
+        }
+    }
+}
+
+/// `mirror-of-a-row-stitched-second-first-0.79.0.sc` was saved by the released 0.79.0. Its design is
+/// [`two_strips_sewn`] with `S1` picked first, a row of 3 along y of the strips and the Stitch, 20
+/// apart, a mirror across YZ of them and the row, and a Move of the mirror's middle copy, `Body7`, up
+/// by 10. 0.79.0 left the copies of `S0` beside the sewn ones. The mirror's names are stored with
+/// those copies among them, so the sewn copies keep theirs when the design rebuilds without them, and
+/// the Move keeps its copy: it does not take the next one, unsaid (#31010).
+#[test]
+fn a_move_of_a_sewn_copy_saved_by_0_79_0_keeps_its_copy() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-of-a-row-stitched-second-first-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&s).len(), 11, "shown as saved at first: {:?}", body_names(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body6"), "said: {said}");
+    run(&mut s, "edit.undo", json!({}));
+    let want = [
+        ("S1", [25, -5, 0]),
+        ("S1 (2)", [25, 15, 0]),
+        ("S1 (3)", [25, 35, 0]),
+        ("Body4", [-35, -5, 0]),
+        ("Body7", [-35, 15, 10]),
+        ("Body8", [-35, 35, 0]),
+    ]
+    .map(|(name, at)| (name.to_string(), at.map(|v: i64| v * 1000)));
+    assert_eq!(names_and_corners(&mut s), want, "rebuilt: {said}");
+    for again in 1..=2 {
+        let computed = run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(computed["errors"], 0, "computed {again}: {computed}");
+        assert_eq!(names_and_corners(&mut s), want, "computed {again}");
+    }
+}
