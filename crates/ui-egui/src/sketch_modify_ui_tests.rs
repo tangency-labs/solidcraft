@@ -1466,13 +1466,13 @@ fn two_sided_offset_shows_a_dimension_for_each_distance() {
     assert!(first.distance(second) > 20.0, "the two dimensions sit on opposite sides: {first:?} {second:?}");
 }
 
-/// In an inch design both dimensions of a two-sided offset stand where its curves go: `p + 1/10` with `p`
-/// at 1/16 in is 4.1275 mm.
+/// In an inch design both dimensions of a two-sided offset stand where its curves go: `p + 1/2` with `p`
+/// at 1/2 in is 25.4 mm, and not 13.2 mm.
 #[test]
 fn two_sided_offset_dimensions_read_a_number_beside_a_parameter_in_the_designs_unit() {
     let (mut h, id) = open("sketch.offset");
     h.app.run("document.units", json!({"units": "in"})).unwrap();
-    h.app.run("parameters.add", json!({"name": "p", "expression": "1/16"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1/2"})).unwrap();
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
     let mut at = |text: &str| {
         let Some(Kind::SketchModify(Mod::Offset { distance, distance2, mode, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
@@ -1482,8 +1482,11 @@ fn two_sided_offset_dimensions_read_a_number_beside_a_parameter_in_the_designs_u
         h.settle();
         ["arrow", "arrow2"].map(|name| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{text}: no {name}")))
     };
-    let (want, got) = (at("4.1275 mm"), at("p + 1/10"));
-    assert!(got[0].distance(want[0]) < 0.5 && got[1].distance(want[1]) < 0.5, "{got:?}, not {want:?}");
+    let (want, shorter, got) = (at("25.4 mm"), at("13.2 mm"), at("p + 1/2"));
+    for ((want, shorter), got) in want.iter().zip(&shorter).zip(&got) {
+        assert!(want.distance(*shorter) > 5.0, "the arrows show their lengths: {want:?} and {shorter:?}");
+        assert!(got.distance(*want) < 0.5, "{got:?}, not {want:?}");
+    }
 }
 
 #[test]
