@@ -95,6 +95,8 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Latest window camera snapshot, never saved in the design.
+    pub view_camera: Option<solidcraft_viewport::Camera>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -304,6 +306,19 @@ impl AppState {
         match self.stored.as_mut() {
             Some(synced) => synced.persist(&dir, &self.grants).map_err(|e| error(format!("could not save the approvals for later sessions: {e}"))),
             None => Ok(()),
+        }
+    }
+
+    /// Forget what was kept about the package of plugin `id` once it is replaced or removed: its
+    /// last failed run, its listeners' failures and what they returned. None of it is true of what
+    /// is installed afterwards.
+    pub fn forget_package_results(&mut self, id: &str) {
+        self.run_failures.clear(id);
+        self.listener_failures.remove(id);
+        self.listener_entry_failures.remove(id);
+        let of_it = |key: &str| key.split_once('.').is_some_and(|(plugin, _)| plugin == id);
+        if self.listener_data.keys().any(|key| of_it(key)) {
+            std::sync::Arc::make_mut(&mut self.listener_data).retain(|key, _| !of_it(key));
         }
     }
 
@@ -1160,7 +1175,7 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications, panel_shown};
+pub use events::{LinkChange, design_changed, design_notifications, panel_shown, view_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1390,6 +1405,14 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        // Directory browsing (`file.list`) and folder creation (`create_folders: true`) stay outside
+        // the plugin host, including workspace hooks, whatever folder grants the plugin holds.
+        if name.trim().eq_ignore_ascii_case("file.list") {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
+        }
+        if params.get("create_folders").and_then(Value::as_bool) == Some(true) {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} cannot create folders from a plugin") });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {

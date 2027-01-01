@@ -130,6 +130,150 @@ fn conflicting_constraints_fail_name_the_conflict_and_move_nothing() {
     assert_eq!(sk.wires, before);
 }
 
+/// The formulas of a 3D equation curve edited, so it has another number of points (#45626): the
+/// line joined to its end stays on its end and the one joined to its start on its start, for more
+/// points and for fewer. A constraint on a point in between, which is made again, goes; it does
+/// not pass to the end that has its number now. With as many points as before it stays.
+#[test]
+fn a_3d_equation_curve_with_another_number_of_points_keeps_what_is_joined_to_its_ends() {
+    // Points 10 mm apart along X, `n` of them.
+    let along_x = |n: usize| (0..n).map(|i| v(10.0 * i as f64, 0.0, 0.0)).collect::<Vec<_>>();
+    for (n, middle_kept) in [(9, false), (3, false), (5, true)] {
+        let mut sk = Sketch::new();
+        let c = sk.add_equation_wire(&along_x(5), equation()).unwrap();
+        let first = line(&mut sk, v(0.0, 0.0, 0.0), v(0.0, 30.0, 0.0));
+        let last = line(&mut sk, v(40.0, 0.0, 0.0), v(40.0, 30.0, 0.0));
+        let middle = line(&mut sk, v(20.0, 0.0, 0.0), v(20.0, 30.0, 0.0));
+        let mut joints = Vec::new();
+        for (l, index) in [(&first, 0), (&last, 4), (&middle, 2)] {
+            let (a, b) = (WirePoint { wire: l.clone(), index: 0 }, WirePoint { wire: c.clone(), index });
+            joints.push(sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap());
+        }
+        if !middle_kept {
+            joints.pop();
+        }
+        sk.replace_equation_wire(&c, &along_x(n), equation()).unwrap();
+        assert_eq!(sk.wire_constraints.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), joints, "{n} points");
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{n} points: {rep:?}");
+        assert_eq!(sk.wires[sk.wire_index(&c).unwrap()].fit, along_x(n));
+        assert_eq!(at(&sk, &format!("{first}.start")), v(0.0, 0.0, 0.0));
+        assert_eq!(at(&sk, &format!("{last}.start")), v(10.0 * (n - 1) as f64, 0.0, 0.0), "{n} points");
+        assert_eq!(at(&sk, &format!("{middle}.start")), v(20.0, 0.0, 0.0));
+    }
+}
+
+/// A closed 3D equation curve ends where it starts, so a line drawn from there is joined to both
+/// ends. The range edited so that the curve opens, the line stays at its start, joined once, and
+/// the new end is free (#45626): it is not pulled back to the start.
+#[test]
+fn a_closed_3d_equation_curve_that_opens_keeps_a_line_at_its_start() {
+    let corner = v(0.0, 0.0, 0.0);
+    let closed = [corner, v(10.0, 0.0, 0.0), v(10.0, 10.0, 5.0), v(0.0, 10.0, 0.0), corner];
+    let open = [corner, v(10.0, 0.0, 0.0), v(10.0, 10.0, 5.0), v(0.0, 10.0, 0.0), v(-10.0, 10.0, 0.0)];
+    for open in [&open[..], &open[..4]] {
+        let mut sk = Sketch::new();
+        let c = sk.add_equation_wire(&closed, equation()).unwrap();
+        let l = line(&mut sk, corner, v(0.0, 0.0, 30.0));
+        let joints = sk.join_drawn_ends(std::slice::from_ref(&l)).unwrap();
+        assert_eq!(joints.len(), 2, "to the start and to the end");
+        sk.replace_equation_wire(&c, open, equation()).unwrap();
+        assert_eq!(sk.wire_constraints.len(), 1);
+        assert!(
+            matches!(&sk.wire_constraints[0].kind, WireConstraintKind::Coincident { a, b } if [a, b].iter().any(|p| p.wire == c && p.index == 0))
+        );
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        assert_eq!(sk.wires[sk.wire_index(&c).unwrap()].fit, open.to_vec());
+        assert_eq!(at(&sk, &format!("{l}.start")), corner);
+    }
+}
+
+/// A closed 3D equation curve with constraints on both of its ends, which are one point, opens
+/// (#45626): each thing they say is kept once, at the start. A joint is kept once whichever end
+/// was joined first, of two dimensions the one that drives stays, and the two ends mirrored
+/// across a plane become the start on that plane.
+#[test]
+fn a_closed_3d_equation_curve_that_opens_keeps_what_held_both_ends_once() {
+    let corner = v(0.0, 0.0, 5.0);
+    let closed = [corner, v(10.0, 0.0, 5.0), v(10.0, 10.0, 5.0), v(0.0, 10.0, 5.0), corner];
+    let opened = |hold: &dyn Fn(&mut Sketch, WirePoint, WirePoint)| {
+        let mut sk = Sketch::new();
+        let c = sk.add_equation_wire(&closed, equation()).unwrap();
+        let (start, end) = (WirePoint { wire: c.clone(), index: 0 }, WirePoint { wire: c.clone(), index: 4 });
+        hold(&mut sk, start.clone(), end);
+        assert!(!sk.wire_constraints.is_empty());
+        sk.replace_equation_wire(&c, &closed[..4], equation()).unwrap();
+        (sk, start)
+    };
+    let (sk, start) = opened(&|sk, start, end| {
+        let l = line(sk, corner, v(0.0, 0.0, 30.0));
+        for b in [end, start] {
+            sk.add_wire_constraint(WireConstraintKind::Coincident { a: WirePoint { wire: l.clone(), index: 0 }, b }).unwrap();
+        }
+    });
+    assert_eq!(sk.wire_constraints.len(), 1);
+    assert!(matches!(&sk.wire_constraints[0].kind, WireConstraintKind::Coincident { b, .. } if *b == start));
+    for driven_first in [true, false] {
+        let (sk, start) = opened(&|sk, start, end| {
+            for (p, driven) in [(start, driven_first), (end, !driven_first)] {
+                let height = WireConstraintKind::PlaneDistance { p, plane: OriginPlane::Xy.into(), reversed: false, value: 5.0 };
+                sk.add_wire_dimension(height, None, driven).unwrap();
+            }
+        });
+        assert_eq!(sk.wire_constraints.len(), 1);
+        assert!(!sk.wire_constraints[0].driven, "the driving one is kept");
+        assert!(matches!(&sk.wire_constraints[0].kind, WireConstraintKind::PlaneDistance { p, .. } if *p == start));
+    }
+    let (sk, start) = opened(&|sk, a, b| {
+        sk.add_wire_constraint(WireConstraintKind::Symmetric { a, b, plane: OriginPlane::Xy.into() }).unwrap();
+    });
+    assert_eq!(sk.wire_constraints.len(), 1);
+    assert_eq!(sk.wire_constraints[0].kind, WireConstraintKind::OnPlane { p: start, plane: OriginPlane::Xy.into() });
+}
+
+/// A Fix on the ends of a 3D equation curve holds them where the edited formulas put them, not
+/// where they were: the curve is not pulled back to its old end (#45626).
+#[test]
+fn a_fix_on_a_3d_equation_curves_ends_takes_their_new_places() {
+    let mut sk = Sketch::new();
+    let c = sk.add_equation_wire(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)], equation()).unwrap();
+    for (index, place) in [(0, v(0.0, 0.0, 0.0)), (2, v(20.0, 0.0, 0.0))] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: c.clone(), index }, at: place, exprs: None }).unwrap();
+    }
+    let longer = [v(0.0, 0.0, 1.0), v(10.0, 0.0, 1.0), v(20.0, 0.0, 1.0), v(30.0, 0.0, 1.0)];
+    sk.replace_equation_wire(&c, &longer, equation()).unwrap();
+    let fixes: Vec<(usize, Vec3)> = sk
+        .wire_constraints
+        .iter()
+        .filter_map(|k| match &k.kind {
+            WireConstraintKind::Fix { p, at, .. } => Some((p.index, *at)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixes, vec![(0, longer[0]), (3, longer[3])]);
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(sk.wires[sk.wire_index(&c).unwrap()].fit, longer.to_vec());
+}
+
+/// The formulas a test's 3D equation curve is kept with; the test places its points itself.
+fn equation() -> crate::EquationCurve {
+    crate::EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "0".into(),
+        z: Some("0".into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.01,
+        variable_unit: crate::VariableUnit::Number,
+        radians_trig: false,
+        units: None,
+        coordinates: crate::Coordinates::Cartesian,
+    }
+}
+
 #[test]
 fn a_held_point_stays_where_it_was_put_and_the_rest_follows() {
     // Two joined lines; dragging the free end of the second one keeps the joint and the first
@@ -1961,4 +2105,203 @@ fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
     assert!(start.len() < 1e-6, "{start:?}");
     assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
     assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}
+
+/// A 3D equation curve whose formulas placed its points at `at`.
+fn equation_curve(sk: &mut Sketch, at: &[Vec3]) -> String {
+    let equation = crate::EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "0".into(),
+        z: Some("t".into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.01,
+        variable_unit: crate::VariableUnit::Number,
+        radians_trig: false,
+        units: None,
+        coordinates: crate::Coordinates::Cartesian,
+    };
+    sk.add_equation_wire(at, equation).unwrap()
+}
+
+fn join(sk: &mut Sketch, a: &str, b: &str) -> String {
+    let (a, b) = (sk.wire_point(a).unwrap(), sk.wire_point(b).unwrap());
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap()
+}
+
+/// The formulas place every point of a 3D equation curve, so none is a freedom (#45530): alone
+/// it leaves 0, and beside it only the line's 6 count, less the 2 that lying along X takes.
+#[test]
+fn a_3d_equation_curves_points_are_no_freedoms() {
+    let mut sk = Sketch::new();
+    equation_curve(&mut sk, &[v(10.0, 0.0, 0.0), v(0.0, 10.0, 1.0), v(-10.0, 0.0, 2.0)]);
+    assert_eq!(sk.solve_wires(None).dof, 0);
+    let l = line(&mut sk, v(20.0, 0.0, 0.0), v(35.0, 0.0, 0.0));
+    assert_eq!(sk.solve_wires(None).dof, 6);
+    sk.add_wire_constraint(WireConstraintKind::AlongAxis { line: l, axis: Axis::X }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.dof, 4);
+}
+
+/// A line drawn before a 3D equation curve and joined to its start goes to the curve; the curve
+/// was pulled 10 mm off its formulas to the line (#45530). The line's other end keeps its 3
+/// freedoms.
+#[test]
+fn a_line_joined_to_a_3d_equation_curve_goes_to_the_curve() {
+    let points = [v(10.0, 0.0, 0.0), v(0.0, 10.0, 1.0), v(-10.0, 0.0, 2.0)];
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(20.0, 0.0, 0.0), v(35.0, 0.0, 0.0));
+    let c = equation_curve(&mut sk, &points);
+    join(&mut sk, &format!("{l}.start"), &format!("{c}.start"));
+    let curve = sk.wires[sk.wire_index(&c).unwrap()].clone();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(sk.wires[sk.wire_index(&c).unwrap()], curve, "the curve stays on its formulas");
+    assert_eq!(at(&sk, &format!("{l}.start")), points[0]);
+    assert_eq!(at(&sk, &format!("{l}.end")), v(35.0, 0.0, 0.0));
+    assert_eq!(rep.dof, 3);
+}
+
+/// A point joined to the ends of two 3D equation curves 5 mm apart cannot be at both: both joints
+/// are named, and nothing moves.
+#[test]
+fn a_point_joined_to_two_3d_equation_curves_apart_fails_and_moves_nothing() {
+    let mut sk = Sketch::new();
+    let q = sk.add_drawn_wire_in(&[v(1.0, 1.0, 1.0)], WireSpace::Component).unwrap();
+    let a = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(0.0, 0.0, 10.0)]);
+    let b = equation_curve(&mut sk, &[v(5.0, 0.0, 0.0), v(5.0, 0.0, 10.0)]);
+    let joints = vec![join(&mut sk, &q, &format!("{a}.start")), join(&mut sk, &q, &format!("{b}.start"))];
+    let before = sk.wires.clone();
+    let rep = sk.solve_wires(None);
+    assert!(!rep.ok);
+    assert_eq!(rep.failing, joints);
+    assert_eq!(sk.wires, before);
+}
+
+/// A Fix on a 3D equation curve's point says where it was when it was added. The formulas place
+/// the point: moved 7 mm up by a parameter, it stays there, and the line joined to it follows.
+#[test]
+fn a_fix_on_a_3d_equation_curves_point_follows_the_formulas() {
+    let mut sk = Sketch::new();
+    let c = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)]);
+    let l = line(&mut sk, v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0));
+    let end = sk.wire_point(&format!("{c}.end")).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: end, at: v(10.0, 0.0, 0.0), exprs: None }).unwrap();
+    join(&mut sk, &format!("{c}.end"), &format!("{l}.start"));
+    let wi = sk.wire_index(&c).unwrap();
+    sk.place_equation_wire_points(wi, &[v(0.0, 0.0, 7.0), v(10.0, 0.0, 7.0)]).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(at(&sk, &format!("{c}.end")), v(10.0, 0.0, 7.0));
+    assert_eq!(at(&sk, &format!("{l}.start")), v(10.0, 0.0, 7.0));
+    assert_eq!(rep.dof, 3);
+}
+
+/// A 3D equation curve's points are fixed, and so is a line's end joined to one. A line that only
+/// touches the curve moves away and leaves the curve where it was.
+#[test]
+fn a_3d_equation_curves_points_are_fixed_and_do_not_move() {
+    let mut sk = Sketch::new();
+    let c = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(10.0, 0.0, 5.0)]);
+    let joined = line(&mut sk, v(0.0, 0.0, 0.0), v(0.0, 20.0, 0.0));
+    let touching = line(&mut sk, v(10.0, 0.0, 5.0), v(20.0, 0.0, 5.0));
+    join(&mut sk, &format!("{joined}.start"), &format!("{c}.start"));
+    let fixed = |sk: &Sketch, r: String| sk.wire_point_fixed(&sk.wire_point(&r).unwrap());
+    assert!(fixed(&sk, format!("{c}.start")) && fixed(&sk, format!("{c}.end")) && fixed(&sk, format!("{joined}.start")));
+    assert!(!fixed(&sk, format!("{joined}.end")) && !fixed(&sk, format!("{touching}.start")));
+    let before = sk.clone();
+    assert!(sk.move_drawn_point(&c, 1, v(10.0, 9.0, 5.0)).is_err());
+    assert_eq!(sk, before);
+    assert_eq!(sk.move_drawn_point(&touching, 0, v(10.0, 9.0, 5.0)).unwrap(), 1);
+    assert_eq!(at(&sk, &format!("{touching}.start")), v(10.0, 9.0, 5.0));
+    assert_eq!(at(&sk, &format!("{c}.end")), v(10.0, 0.0, 5.0));
+}
+
+/// A point held 12 mm along X and 16 mm along Y from a fixed point at `o`, `z` above it, with the
+/// distance `value` between the two when there is one. What is left to it is its height, where a
+/// distance d asks for z² = d² - 12² - 16²: two heights above 20 mm, one at 20 mm, none below.
+fn raised_point(o: Vec3, z: f64, value: Option<f64>) -> (Sketch, WirePoint, WirePoint) {
+    let mut sk = Sketch::new();
+    let [a, b] = [o, o + v(12.0, 16.0, z)].map(|p| {
+        let id = sk.add_drawn_wire_in(&[p], WireSpace::Component).unwrap();
+        sk.wire_point(&id).unwrap()
+    });
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: a.clone(), at: o, exprs: None }).unwrap();
+    for (axis, value) in [(Axis::X, 12.0), (Axis::Y, 16.0)] {
+        sk.add_wire_constraint(WireConstraintKind::AxisDistance { a: a.clone(), b: b.clone(), axis, reversed: false, value }).unwrap();
+    }
+    if let Some(value) = value {
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: a.clone(), b: b.clone(), value }).unwrap();
+    }
+    (sk, a, b)
+}
+
+/// At 20 mm the distance does not change to first order as the point rises, but any height makes it
+/// longer: the point cannot move, and the distance is not one the others settle (#44708).
+#[test]
+fn a_distance_at_its_shortest_takes_the_last_freedom() {
+    for o in [Vec3::ZERO, v(4.0e5, -3.0e5, 2.5e5)] {
+        let (mut sk, a, b) = raised_point(o, 0.0, None);
+        assert_eq!(sk.solve_wires(None).dof, 1);
+        let shortest = WireConstraintKind::Distance { a, b: b.clone(), value: 20.0 };
+        // A reference measures it and holds nothing.
+        let mut measured = sk.clone();
+        measured.add_wire_dimension(shortest.clone(), None, true).unwrap();
+        assert_eq!(measured.solve_wires(None).dof, 1);
+
+        sk.add_wire_constraint(shortest).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        assert_eq!(sk.wire_point_at(&b).unwrap(), o + v(12.0, 16.0, 0.0), "it already was there");
+
+        // A third point 5 mm from it turns about it: 3 - 1 = 2 freedoms, which stay.
+        let c = sk.add_drawn_wire_in(&[o + v(12.0, 21.0, 0.0)], WireSpace::Component).unwrap();
+        let c = sk.wire_point(&c).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: b, b: c, value: 5.0 }).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 2, "{rep:?}");
+    }
+}
+
+/// Two distances from one place say the same: the point keeps the sphere's two freedoms.
+#[test]
+fn a_distance_said_twice_takes_one_freedom() {
+    let mut sk = Sketch::new();
+    let [a, b, p] = [Vec3::ZERO, Vec3::ZERO, v(12.0, 16.0, 0.0)].map(|p| {
+        let id = sk.add_drawn_wire_in(&[p], WireSpace::Component).unwrap();
+        sk.wire_point(&id).unwrap()
+    });
+    for q in [a, b] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: q.clone(), at: Vec3::ZERO, exprs: None }).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Distance { a: q, b: p.clone(), value: 20.0 }).unwrap();
+    }
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && rep.dof == 2, "{rep:?}");
+}
+
+/// From either side and from the middle: 25 mm keeps the side it is on (z² = 625 - 400), 20 mm
+/// ends in the middle with nothing left free, and 19.999 mm cannot be.
+#[test]
+fn a_distance_near_its_shortest_solves_from_both_sides() {
+    for z in [15.0, 3.0, 0.01, 1e-5, 1e-7, 0.0, -1e-7, -1e-5, -0.01, -3.0, -15.0] {
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(25.0));
+        let rep = sk.solve_wires(None);
+        let height = sk.wire_point_at(&b).unwrap().z;
+        assert!(rep.ok && rep.dof == 0, "from {z}: {rep:?}");
+        assert!((height.abs() - 15.0).abs() < 1e-6 && (z == 0.0 || height * z > 0.0), "from {z}: {height}");
+
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(20.0));
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok && rep.dof == 0, "from {z}: {rep:?}");
+        let end = sk.wire_point_at(&b).unwrap();
+        // 1e-5 mm up the distance is 2.5e-12 mm too long, which holds: the point stays.
+        let off = if z.abs() > 1e-5 { 1e-6 } else { z.abs() };
+        assert!(end.dist(v(12.0, 16.0, 0.0)) <= off, "from {z}: {end:?}");
+
+        let (mut sk, _, b) = raised_point(Vec3::ZERO, z, Some(19.999));
+        assert!(!sk.solve_wires(None).ok, "from {z}");
+        assert_eq!(sk.wire_point_at(&b).unwrap(), v(12.0, 16.0, z), "a refused distance moves nothing");
+    }
 }
