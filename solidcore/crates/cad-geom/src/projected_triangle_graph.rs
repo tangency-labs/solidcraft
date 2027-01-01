@@ -31,10 +31,13 @@ pub fn winding_matches([p, q, r]: [[f64; 3]; 3], packed_normal: [f32; 3]) -> boo
 // dyadic quantum >=2^-252; triple determinants are multiples of
 // 2^-756, and their magnitude and splitter intermediates fit f64.
 fn exact_plane_range(triangle: [[f64; 3]; 3]) -> bool {
+    // Exact powers of two: binary64 exponent fields 1023 - 200 and 1023 + 200.
+    const MIN: f64 = f64::from_bits(0x3370_0000_0000_0000);
+    const MAX: f64 = f64::from_bits(0x4c70_0000_0000_0000);
     triangle
         .into_iter()
         .flatten()
-        .all(|v| v == 0.0 || (v.abs() >= 2.0f64.powi(-200) && v.abs() <= 2.0f64.powi(200)))
+        .all(|v| v == 0.0 || (MIN..=MAX).contains(&v.abs()))
 }
 
 /// Exact inclusion in a nondegenerate reference plane. Call after checking
@@ -44,11 +47,7 @@ pub fn plane_contains(plane: [[f64; 3]; 3], triangle: [[f64; 3]; 3]) -> bool {
     if !exact_plane_range(plane) || !exact_plane_range(triangle) {
         return false;
     }
-    let point = |p: [f64; 3]| robust::Coord3D {
-        x: p[0],
-        y: p[1],
-        z: p[2],
-    };
+    let point = |[x, y, z]: [f64; 3]| robust::Coord3D { x, y, z };
     let [a, b, c] = plane.map(point);
     triangle
         .into_iter()
@@ -326,11 +325,11 @@ fn nodes_for(n: usize) -> Option<usize> {
 pub fn scratch_bytes(n: usize) -> Option<usize> {
     let d = depth(n)?;
     let bytes = n
-        .checked_mul(std::mem::size_of::<Item>())?
-        .checked_add(nodes_for(n)?.checked_mul(std::mem::size_of::<Node>())?)?
-        .checked_add(d.checked_mul(std::mem::size_of::<BuildTask>())?)?
-        .checked_add(d.checked_mul(std::mem::size_of::<usize>())?)?;
-    (bytes <= isize::MAX as usize).then_some(bytes)
+        .checked_mul(size_of::<Item>())?
+        .checked_add(nodes_for(n)?.checked_mul(size_of::<Node>())?)?
+        .checked_add(d.checked_mul(size_of::<BuildTask>())?)?
+        .checked_add(d.checked_mul(size_of::<usize>())?)?;
+    isize::try_from(bytes).is_ok().then_some(bytes)
 }
 /// Conservative work units, derived from actual count, not a triangle cap.
 /// A node of m items scans at most m items and its fallible selection uses
@@ -816,10 +815,10 @@ mod capacity_tests {
         // A 32-bit process could represent this length and allocate the
         // conservative heap payload. The worst-case WORK bound, however,
         // needs more than 32 bits. Do not truncate or reject it.
-        assert!(scratch_bytes(n as usize).unwrap() as u64 <= i32::MAX as u64);
+        assert!(i32::try_from(scratch_bytes(n as usize).unwrap()).is_ok());
         let work = work_bound(n as usize).unwrap();
         assert_eq!(work, 12_800_640_000u64);
-        assert!(work > u32::MAX as u64);
+        assert!(work > u64::from(u32::MAX));
         assert!(u32::try_from(work).is_err());
         let expected = 8u128 * u128::from(n).pow(2) + 16 * u128::from(n);
         assert_eq!(u128::from(work), expected);
