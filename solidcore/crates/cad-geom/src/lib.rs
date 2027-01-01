@@ -81,6 +81,7 @@ pub mod emboss_patch;
 pub mod endpoint_incidence;
 pub mod exact;
 pub mod expected_measure;
+pub mod export_mesh;
 pub mod extrude;
 pub mod facet_side;
 pub mod facing;
