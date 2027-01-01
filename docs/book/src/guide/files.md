@@ -338,8 +338,8 @@ their own inside the file (the 3MF Production extension): each object on the bui
 one mesh body, with all its volumes merged where the slicer placed them. Each body is named after
 its object: the name in the model, else the one the slicer keeps in its project settings (Bambu
 Studio's `Metadata/model_settings.config`), else Mesh1, Mesh2, … Volumes the file marks as not
-part of what is built (3MF objects of type `other`, as Bambu Studio writes modifiers, negative
-parts and support blockers) are left out, and a warning says how many. Other slicer-only data
+part of what is built (3MF objects of type `other`, such as a slicer's modifiers, negative parts
+and support blockers) are left out, and a warning says how many. Other slicer-only data
 (painting, per-object settings) is not read: a modifier or negative volume that only the slicer's
 own settings mark as one comes in as ordinary solid geometry.
 
