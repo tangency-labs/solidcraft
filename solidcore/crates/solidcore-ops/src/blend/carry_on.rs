@@ -204,6 +204,25 @@ pub enum StepCause<E> {
     AddsNone,
 }
 
+/// The solid between two outlines of as many sides on parallel planes ([`CarryOnOps::between`]): each
+/// side runs straight to the one in its place on the other, flat between two parallel lines.
+///
+/// # Errors
+/// [`crate::Error::Argument`] for outlines with holes or with a side that is no curve; those of
+/// [`crate::sweep::loft`].
+pub fn between_outlines(ends: &[(Plane, Region2); 2]) -> crate::Result<crate::Body> {
+    let sections = ends.each_ref().map(|(plane, region)| {
+        let sides = region.outer.segs.iter();
+        let curves = sides.map(|s| crate::sweep::Curve::from_seg2(s, plane));
+        let curves: Option<Vec<crate::sweep::Curve>> = curves.collect();
+        curves.filter(|_| region.holes.is_empty())
+    });
+    let [Some(low), Some(high)] = sections else {
+        return Err(crate::Error::Argument);
+    };
+    crate::sweep::loft(&[low, high], 1, true)
+}
+
 /// A step of [`carry_on`] or [`fill_past_rim`] that failed: what the step does, and why.
 #[derive(Debug)]
 pub struct StepFailure<E> {
@@ -1018,8 +1037,13 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&rounded, &carried, CarryOnBool::Cut)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
+        let bounds = ops
+            .exact_bounds(&fill)
+            .map_err(failed("measuring the added material's box"))?;
+        // the holes whose walls lean are carried on as high as this blend stands
+        let [_, high] = span_along(&plane, &bounds, 0.0);
         let (sheet, raised) = ops
-            .face_sheet(c)
+            .face_sheet(&CarriedFace { high, ..*c })
             .map_err(failed("taking the flat face's sheet"))?;
         // A smooth boundary changes the support the blend must touch. Extending the plane
         // across it and clipping back builds a different blend (a full-radius toe and a
@@ -1031,9 +1055,6 @@ pub fn carry_on<O: CarryOnOps>(
         }
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
-        let bounds = ops
-            .exact_bounds(&fill)
-            .map_err(failed("measuring the added material's box"))?;
         let room = solidcore::blend::carried_face::keep_room(
             [bounds.min.x, bounds.min.y, bounds.min.z],
             [bounds.max.x, bounds.max.y, bounds.max.z],

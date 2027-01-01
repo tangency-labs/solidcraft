@@ -1630,9 +1630,10 @@ with round corners, one wholly under the blend) is refused, and an application m
 carried on (`carry_on`). That face counts as whole over an opening whose flat walls lean, and the body
 between the opening's outlines just under the face and past the blend's top is cut out of what the
 blend adds, so it ends on those walls there too (`carried_face.rs`
-`a_bent_mouth_moves_out_by_the_lean_of_each_of_its_walls`). A chamfer or a countersink round a mouth is
-no wall of the opening: over it the blend is open straight up. The crease and the crossed rim edges
-bound the extension of the wall. A closed strip
+`a_bent_mouth_moves_out_by_the_lean_of_each_of_its_walls`). Not where a wall or a round corner runs out
+below the blend's top, or a round wall meets a flat one at a corner: the blend is open straight up from
+the mouth there. So it is over a chamfer or a countersink round a mouth, which is no wall of the opening.
+The crease and the crossed rim edges bound the extension of the wall. A closed strip
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.

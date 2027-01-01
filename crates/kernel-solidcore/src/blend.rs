@@ -1762,7 +1762,9 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn between(&self, ends: &[(solidcore_record::Plane, solidcore_record::Region2); 2]) -> Result<Traced> {
-        crate::build::loft_regions(ends).map(Traced::made)
+        let made = solidcore_ops::between_outlines(ends).map_err(|e| crate::body::ops_failure("carrying a leaning hole on", e))?;
+        let (record, _) = made.to_record().map_err(|e| crate::body::ops_failure("carrying a leaning hole on", e))?;
+        Body::from_record(record).map(Traced::made)
     }
 
     fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Traced> {

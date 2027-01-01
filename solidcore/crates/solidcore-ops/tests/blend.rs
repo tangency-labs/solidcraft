@@ -44707,6 +44707,28 @@ fn a_foot_round_over_a_slot_ends_on_its_leaning_sides() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The area inside `region`'s outline of lines and arcs, by Green's theorem.
+fn outline_area(region: &RecordRegion) -> f64 {
+    let sides = region.outer.segs.iter().map(|s| match *s {
+        solidcore_record::Seg2::Line { a, b } => a.x * b.y - a.y * b.x,
+        solidcore_record::Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => {
+            let end = start + sweep;
+            let (x, y) = (
+                det::sin(end) - det::sin(start),
+                det::cos(end) - det::cos(start),
+            );
+            radius * (radius * sweep + center.x * x - center.y * y)
+        }
+        ref other => panic!("{other:?}"),
+    });
+    0.5 * sides.sum::<f64>()
+}
+
 /// What stands open over the floor carried on beside a wall's foot: a pocket with upright walls is open
 /// straight over its mouth, one whose walls lean is not (tangency-labs/solidcraft#44952). There the
 /// floor counts as whole over all edges of the mouth, and its opening is given with its walls. A bent
@@ -44763,6 +44785,26 @@ fn a_pocket_with_leaning_walls_is_not_open_straight_over_its_mouth() {
             assert_eq!(raised.open.len(), straight, "{what}");
             assert_eq!(raised.rims.len(), mouth, "{what}");
             assert!(!raised.unopened && raised.lids.len() == 1, "{what}");
+            // the opening from just under the floor to over a blend of 6, each wall moved out by the
+            // draft's lean for each unit up
+            assert_eq!(raised.leaning.len(), usize::from(draft != 0.0), "{what}");
+            for ends in &raised.leaning {
+                let [low, high] = ends.each_ref().map(|(plane, _)| plane.origin.z);
+                assert!(low < 0.0 && low > -0.1, "{what}: {low}");
+                assert!(high > 6.0 && high < 6.1, "{what}: {high}");
+                for (plane, region) in ends {
+                    let q = det::tan(draft) * plane.origin.z;
+                    let want = if what.starts_with("bent") {
+                        (8.0 + 2.0 * q) * (7.0 + 2.0 * q) + 5.0 * (5.0 + 2.0 * q)
+                    } else {
+                        let r = 2.0 + q;
+                        (8.0 + 2.0 * q) * (12.0 + 2.0 * q) - 2.0 * r * r * (1.0 - PI / 4.0)
+                    };
+                    assert_eq!(region.outer.segs.len(), 6, "{what}");
+                    let area = outline_area(region);
+                    assert!((area - want).abs() < 1e-6, "{what}: {area} for {want}");
+                }
+            }
         }
     }
 }
