@@ -76,7 +76,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
     SeamSplit as Split,
 };
-use solidcore::blend::cut_apart::only_cut_apart;
+use solidcore::blend::cut_apart::{only_cut_apart, takes_too_much};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -12678,13 +12678,14 @@ fn blend_session(
         // (not upstream, solidcraft#45899) what is no result without another edge's blend is kept
         // aside and the body put back, until that blend is added
         let mut unfinished = None;
-        let mut apart = false;
+        let (mut apart, mut strip) = (false, false);
         let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
             // (a body that can't be copied is chamfered without that check)
             let asked = (kind == Blend::Chamfer)
                 .then(|| b.clone_standing_for_self().ok())
                 .flatten();
+            let held = held_chamfers();
             let made = blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
@@ -12693,9 +12694,14 @@ fn blend_session(
             if let (Some(asked), Ok(_)) = (&asked, &made) {
                 if let Some(picked) = asked_edges_on(asked, order, edges) {
                     apart = only_cut_apart(k, asked, b, &picked, each)?;
+                    strip = !apart
+                        && keeps_the_strip(k, asked, b, &picked, each, held_chamfers() != held)?;
                 }
                 if apart {
                     return Ok(Err(cut_apart()));
+                }
+                if strip {
+                    return Ok(Err(strip_kept()));
                 }
             }
             let must_have = match &*trim.left_without.borrow() {
@@ -12724,10 +12730,10 @@ fn blend_session(
         all.at |= noted.at;
         all.near |= noted.near;
         limit.set(all);
-        if apart {
+        if apart || strip {
             crate::session::note_back(before.0);
             crate::session::failure_back(before.1);
-            return Err(cut_apart());
+            return Err(if apart { cut_apart() } else { strip_kept() });
         }
         if let Some(Unfinished {
             body: blended,
@@ -12918,6 +12924,48 @@ fn cut_apart() -> Error {
         class: solidcore::error::ErrorKind::Failed,
         status: solidcore::error::SM_ERR,
         phrase: "the chamfer's face would cut the body into pieces with nothing taken off".into(),
+    }
+}
+
+/// The most faces of a body whose volume is measured after every chamfer ([`keeps_the_strip`]).
+const FEW_FACES: usize = 60;
+
+/// How many chamfers were held at every station or by their edges' own sections so far: refused,
+/// either is built another way ([`held_or_one_offset`]).
+fn held_chamfers() -> (u64, u64) {
+    use solidcore::blend::fillet_executive::session::{
+        chains_by_own_sections, open_chains_held_stationwise,
+    };
+    (open_chains_held_stationwise(), chains_by_own_sections())
+}
+
+/// Not upstream (solidcraft#43332): whether the chamfer `after` of the edges `picked` on `before`, by
+/// `sizes`, kept the strip beside it instead of the body ([`takes_too_much`]). One that was `held` can
+/// be built another way, so taking too much is enough; another has to have lost most of the body. The
+/// volume of a body of many faces is measured only for one held, or that lost half of its faces: a
+/// strip has few.
+fn keeps_the_strip(
+    k: &Kernel,
+    before: &Brep,
+    after: &Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+    held: bool,
+) -> solidcore::Result<bool> {
+    let (was, now) = (before.face_list().len(), after.face_list().len());
+    if !held && was > FEW_FACES && 2 * now >= was {
+        return Ok(false);
+    }
+    let taken = takes_too_much(k, before, after, picked, sizes)?;
+    Ok(taken.is_some_and(|share| held || share > 0.5))
+}
+
+/// The refusal of a chamfer that [`keeps_the_strip`].
+fn strip_kept() -> Error {
+    Error::BlendFailed {
+        class: solidcore::error::ErrorKind::Failed,
+        status: solidcore::error::SM_ERR,
+        phrase: "the chamfer would take the body away, not the strip at its edge".into(),
     }
 }
 
@@ -19248,6 +19296,7 @@ fn chamfer_sides_session(
         let made = with_body("chamfer_sides", body, |k, b| {
             k.trying_size |= trial.is_some();
             let held_before = open_chains_held_stationwise();
+            let held = held_chamfers();
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
                 Ok(p) => p,
@@ -19267,6 +19316,8 @@ fn chamfer_sides_session(
                     Some((kept, faces)) => (kept.into_iter().map(|(_, e)| e).collect(), faces),
                     None => (picked, faces),
                 };
+            // (a body that can't be copied is chamfered without that check)
+            let asked = b.clone_standing_for_self().ok();
             let p = Pass {
                 edges: &picked,
                 section: Section::Chamfer {
@@ -19318,6 +19369,17 @@ fn chamfer_sides_session(
                 return Ok(Err(e));
             }
             let made = done(k, b, expect, contract)?;
+            // (not upstream, solidcraft#43332) refused, so the body is put back
+            if let (Some(asked), Ok(())) = (&asked, &made) {
+                let most = match second {
+                    ChamferSecond::Distance(other) => distance.max(other),
+                    ChamferSecond::Angle(_) => distance,
+                };
+                let sizes = vec![most; picked.len()];
+                if keeps_the_strip(k, asked, b, &picked, &sizes, held_chamfers() != held)? {
+                    return Ok(Err(strip_kept()));
+                }
+            }
             if let (Some(trial), Ok(())) = (trial, &made) {
                 if open_chains_held_stationwise() != held_before {
                     trial.built.set(true);
