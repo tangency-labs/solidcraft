@@ -29,7 +29,7 @@ const RECENT: &str = "menu.file.recent";
 const OPEN_RECENT: &str = "ui.file.open_recent";
 /// Recent designs listed.
 #[cfg(target_os = "macos")]
-const RECENT_COUNT: usize = 32;
+const RECENT_COUNT: usize = solidcraft_ui_egui::home::MENU_RECENT;
 
 /// File > Insert entries.
 const INSERTS: [(&str, FileAction); 3] = [
