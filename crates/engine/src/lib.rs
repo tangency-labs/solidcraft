@@ -962,15 +962,13 @@ impl CopiedModel {
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
 /// nothing else: each one's material (a material the design defines with its definition), the mass it
-/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
-/// weighs and looks like that.
+/// is given (`body.mass`), its look, its own or else its component's, and its visual style and edge
+/// lines. A pasted body is made of, weighs and looks like that.
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
     for name in names {
-        if let Some(style) = session.doc.body_visual_styles.get(name) {
-            doc.body_visual_styles.insert(name.clone(), *style);
-        }
+        cmd::BodyDisplay::of(&session.doc, name).give(&mut doc, name);
         if let Some(material) = session.doc.resolved_body_material(name) {
             if let Some(defined) = session.doc.user_material(material)
                 && !doc.user_materials.iter().any(|m| m.name == defined.name)

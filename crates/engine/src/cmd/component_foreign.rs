@@ -96,13 +96,12 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the pasted bodies didn't import: {error}")));
     }
     // Each body is made of and looks like what it was in its design: its material (one that design
-    // defines comes along), the mass it is given, and its look, its own or else its component's.
+    // defines comes along), the mass it is given, its look, its own or else its component's, and its
+    // visual style and edge lines.
     let mut assigned = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
         let (Some(old), Some(new)) = (copy.names.get(i), names.get(i)) else { continue };
-        if let Some(style) = copy.doc.body_visual_styles.get(old) {
-            scratch.doc_mut().body_visual_styles.insert(new.clone(), *style);
-        }
+        crate::cmd::BodyDisplay::of(&copy.doc, old).give(scratch.doc_mut(), new);
         if let Some(material) = copy.doc.resolved_body_material(old) {
             scratch.doc_mut().materials.insert(new.clone(), material.to_string());
             assigned.push((new.clone(), material.to_string()));

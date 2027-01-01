@@ -220,6 +220,7 @@ pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
+pub(crate) use features::BodyDisplay;
 pub(crate) use features::EdgeRefForm;
 pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;

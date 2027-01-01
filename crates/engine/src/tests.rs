@@ -6271,6 +6271,75 @@ fn a_piece_keeps_its_own_settings_when_its_split_or_cut_is_redefined() {
     assert_eq!(shapes(&s), [("Cable".to_string(), CollisionShape::Box), ("Cable (1)".to_string(), CollisionShape::Box)]);
 }
 
+/// #46532: the pieces of a body take its visual style: those of Split Body and of a cut. A style set on a piece, or
+/// taken off it, stays when the split or cut is redefined, also with the history rolled back to before it. A piece
+/// that first appears with the edit takes the body's.
+#[test]
+fn pieces_of_a_body_take_its_visual_style_and_keep_their_own() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+    let cable = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+        run(&mut s, "body.visual_style", json!({"body": "Cable", "style": "wireframe"}));
+        s
+    };
+    let styles = |s: &Session| {
+        let state = s.model.state();
+        state.bodies.iter().map(|b| (b.name.clone(), s.doc.body_visual_styles.get(&b.name).copied())).collect::<Vec<_>>()
+    };
+    let both = |piece| vec![("Cable".to_string(), Some(Wireframe)), ("Cable (1)".to_string(), piece)];
+    let split = |x: i32| json!({"body": "Cable", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+    let cut = |x: i32, z: i32| json!({"corner": [x, -1, z], "length": 2, "width": 12, "height": 12, "operation": "cut", "targets": "Cable"});
+    for (command, made, moved) in [("solid.split_body", split(5), split(4)), ("solid.box", cut(4, -1), cut(3, -1))] {
+        for (chosen, own) in [("shaded", Some(Shaded)), ("inherit", None)] {
+            for rolled_back in [false, true] {
+                let what = format!("{command}, {chosen}, rolled back {rolled_back}");
+                let mut s = cable();
+                let feature = run(&mut s, command, made.clone())["feature"].clone();
+                assert_eq!(styles(&s), both(Some(Wireframe)), "{what}");
+                run(&mut s, "body.visual_style", json!({"body": "Cable (1)", "style": chosen}));
+                if rolled_back {
+                    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+                }
+                run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": moved.clone()}));
+                run(&mut s, "timeline.roll_to", json!({}));
+                assert_eq!(styles(&s), both(own), "{what}");
+            }
+        }
+    }
+
+    // A slot 5 mm deep splits nothing until it goes right through.
+    let mut s = cable();
+    let feature = run(&mut s, "solid.box", cut(4, 5))["feature"].clone();
+    assert_eq!(styles(&s), both(None)[..1]);
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"corner": [4, -1, -1]}}));
+    assert_eq!(styles(&s), both(Some(Wireframe)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.body_visual_styles.contains_key("Cable (1)"), "undone");
+}
+
+/// #46532: a pasted feature's body has the visual style of its original, as it has its edge lines.
+#[test]
+fn a_pasted_features_body_takes_the_visual_style_and_edge_lines_of_its_original() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box", "body_name": "Housing"}));
+    for pastes in 1..=2 {
+        // Plain the second time.
+        let (style, show) = if pastes == 1 { ("wireframe", false) } else { ("inherit", true) };
+        run(&mut s, "body.visual_style", json!({"body": "Housing", "style": style}));
+        run(&mut s, "body.edge_lines", json!({"body": "Housing", "show": show}));
+        run(&mut s, "timeline.copy", json!({"features": ["Box"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [20 * pastes, 0, 0]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1 + pastes);
+        let pasted = &state.bodies.last().unwrap().name;
+        assert_ne!(pasted, "Housing");
+        assert_eq!(s.doc.body_visual_styles.get(pasted), s.doc.body_visual_styles.get("Housing"), "{style}");
+        assert_eq!(s.doc.body_visual_styles.contains_key(pasted), pastes == 1);
+        assert_eq!(s.doc.edgeless_bodies.contains(pasted), pastes == 1);
+    }
+}
+
 /// The pieces a cut leaves of a body are made of what the body was: each takes its physical
 /// material and appearance. Before, a piece past the first came out with neither.
 #[test]

@@ -3963,6 +3963,23 @@ fn body_visual_style_follows_a_body_pasted_into_another_design() {
     assert!(dest.doc.body_visual_styles.is_empty());
 }
 
+/// #46532: hidden edge lines follow a body there too.
+#[test]
+fn hidden_edge_lines_follow_a_body_pasted_into_another_design() {
+    let mut source = Session::default();
+    let mut dest = Session::default();
+    let cube = json!({"length":2,"width":2,"height":2,"body_name":"Cube"});
+    run(&mut source, "solid.box", cube.clone());
+    run(&mut source, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[5,0,0],"body_name":"Plain","operation":"new"}));
+    run(&mut source, "body.edge_lines", json!({"body":"Cube","show":false}));
+    let copy = crate::ForeignCopy::of(&source, vec!["Cube".into(), "Plain".into()], Vec::new()).unwrap();
+    run(&mut dest, "solid.box", cube);
+    dest.foreign_copy = Some(std::sync::Arc::new(copy));
+    let result = run(&mut dest, "component.paste_from_design", json!({"component":0}));
+    assert_eq!(result["bodies"], json!(["Cube (2)", "Plain"]));
+    assert_eq!(dest.doc.edgeless_bodies.iter().collect::<Vec<_>>(), ["Cube (2)"]);
+}
+
 /// A body pasted from another design while an exploded view moves the target component is at
 /// the world coordinates it had there once the target is shown assembled again.
 #[test]
