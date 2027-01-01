@@ -1,8 +1,10 @@
 //! Where a new body's faces come from, as scx's changes tell it.
 
-use scx_brep::{Changes, Entity, Origin, Origins};
+use scx_brep::{Changes, EdgeId, Entity, FaceId, Operand, Origin, Origins, Touch, VertexId};
+use solidcraft_kernel_api::{Loop2, Region2, Vec2};
 
 use super::*;
+use crate::drawn::{Profile, numbered};
 
 /// A round comes from its edge, a wall from the face it is offset from, a face between two rounds from
 /// both edges, and one at a corner from the edges there that were rounded, or from all of them.
@@ -75,4 +77,105 @@ fn two_steps_have_one_history() {
     }
     // Each cut takes one edge away and leaves two walls of its tool; no face of the block goes.
     assert_eq!(from, [6, 2, 2]);
+}
+
+/// A prism 10 high on a polygon of 256 corners, `radius` from the middle, with its lower cap.
+fn many_sided(radius: f64) -> (ScxBody, FaceId) {
+    const SIDES: u32 = 256;
+    let corner = |i: u32| {
+        let turn = f64::from(i) / f64::from(SIDES) * std::f64::consts::TAU;
+        Vec2::new(radius * turn.det_cos(), radius * turn.det_sin())
+    };
+    let region = Region2 { outer: Loop2::polygon(&(0..SIDES).map(corner).collect::<Vec<_>>()), holes: Vec::new() };
+    let profile = Profile::read("extrude", &numbered(&region).unwrap().oriented()).unwrap();
+    let mm = scx_num::units::Length::from_mm;
+    let made = with_cx("extrude", &Document::default(), |cx| {
+        let (frame, span) = (crate::frame::upright(Vec3::ZERO)?, scx_make::Span::new(mm(0.0), mm(10.0)));
+        Ok(scx_make::extrude_drawn(&profile.drawn, &frame, span, cx).unwrap().body)
+    });
+    let body = ScxBody::hold(made.unwrap());
+    let brep = body.brep();
+    let low = |f: &scx_brep::Face<'_>| f.uses().count() == SIDES as usize && f.uses().all(|u| u.edge().start().point().z == 0.0);
+    let cap = brep.faces().find(low).unwrap().id();
+    (body, cap)
+}
+
+fn edges_and_corners(body: &ScxBody, face: FaceId) -> (Vec<EdgeId>, Vec<VertexId>) {
+    let edges: Vec<_> = body.brep().face(face).unwrap().uses().map(|u| u.edge()).collect();
+    let mut corners: Vec<_> = edges.iter().flat_map(|e| e.ends()).collect();
+    corners.sort();
+    corners.dedup();
+    (edges.iter().map(|e| e.id()).collect(), corners)
+}
+
+fn change_of(face: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> Result<Change, BackendError> {
+    let told = history::of(made, changes, operands, |_| None)?;
+    Ok(told.faces[made.ids().face(face)? as usize].1.change)
+}
+
+/// A face with many edges is known to bound what it did, where its boundary was only touched and where
+/// each of its edges is new, a piece of the one it was.
+#[test]
+fn a_face_of_many_edges_keeps_its_region() {
+    let (body, cap) = many_sided(100.0);
+    let mut changes = Changes::default();
+    changes.faces.replaced = vec![(cap, Touch::Boundary)];
+    assert_eq!(change_of(cap, &body, &changes, &[&body]), Ok(Change::Kept));
+    changes.edges.created = edges_and_corners(&body, cap).0.into_iter().map(|e| (e, Origins::new(vec![Origin::Edge(e)]))).collect();
+    assert_eq!(change_of(cap, &body, &changes, &[&body]), Ok(Change::Kept));
+}
+
+/// Only the first operand's ids live on in the result. A face that comes from the second, with every
+/// corner it had there, is bounded by edges of the first here that have the same ids as its old ones, and
+/// lie elsewhere.
+#[test]
+fn an_edge_of_the_second_operand_is_not_known_by_its_id_alone() {
+    let ((made, cap), (second, its_cap)) = (many_sided(100.0), many_sided(50.0));
+    let (edges, corners) = edges_and_corners(&made, cap);
+    assert_eq!((cap, &edges, &corners), (its_cap, &edges_and_corners(&second, cap).0, &edges_and_corners(&second, cap).1));
+    let surface = |body: &ScxBody| body.brep().face(cap).unwrap().surface().clone();
+    assert_eq!(surface(&made), surface(&second));
+    let from = |entity| Origins::new(vec![Origin::Operand(Operand::from_raw(1), entity)]);
+    let mut changes = Changes::default();
+    changes.faces.created = vec![(cap, from(Entity::Face(cap)))];
+    changes.vertices.created = corners.into_iter().map(|v| (v, from(Entity::Vertex(v)))).collect();
+    assert_eq!(change_of(cap, &made, &changes, &[&made, &second]), Ok(Change::Modified));
+}
+
+/// The look at a face's edges asks the stop it is given: once that is set, it ends at the first edge it has to
+/// measure, and the face isn't known to be as it was.
+#[test]
+fn a_stop_ends_the_look_at_a_face() {
+    let (body, cap) = many_sided(100.0);
+    let mut changes = Changes::default();
+    changes.edges.created = edges_and_corners(&body, cap).0.into_iter().map(|e| (e, Origins::new(vec![Origin::Edge(e)]))).collect();
+    changes.faces.replaced = vec![(cap, Touch::Boundary)];
+    let stop = scx_num::budget::Stop::new();
+    let change = || {
+        let told = history::told(&body, &changes, &[&body], |_| None, &stop).unwrap();
+        told.faces[body.ids().face(cap).unwrap() as usize].1.change
+    };
+    assert_eq!(change(), Change::Kept);
+    stop.set();
+    assert_eq!(change(), Change::Modified);
+}
+
+/// A cancel ends the look, and what it had found by then is not taken for an answer.
+#[test]
+fn a_cancelled_history_is_no_history() {
+    struct Told;
+    impl watch::Watch for Told {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn on_cancel(&self, hook: &Arc<dyn Fn() + Send + Sync>) {
+            hook();
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let (body, cap) = many_sided(100.0);
+    let mut changes = Changes::default();
+    changes.faces.replaced = vec![(cap, Touch::Boundary)];
+    let told = watch::watching(Arc::new(Told), || change_of(cap, &body, &changes, &[&body]));
+    assert!(matches!(told, Err(BackendError::Cancelled(_))), "{told:?}");
 }
