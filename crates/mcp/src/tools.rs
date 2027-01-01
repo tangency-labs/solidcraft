@@ -1,8 +1,9 @@
 //! MCP tool definitions and dispatch. Every tool is a thin wrapper over engine commands
 //! (`engine.execute`) and the inspection / rendering control methods.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::io::vfs;
@@ -133,6 +134,34 @@ pub const CONJURE_TOOLS: &[&str] = &[
 /// desktop app for external MCP clients.
 pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
 
+/// Cached built-in tool definitions indexed by `(compact << 1) | effective_step_mode`.
+struct CachedToolDefs {
+    defs: Vec<Value>,
+    by_name: HashMap<String, usize>,
+}
+
+static TOOL_DEFS_CACHE: [OnceLock<CachedToolDefs>; 4] = [const { OnceLock::new() }; 4];
+
+fn cached_entry(opts: Options) -> &'static CachedToolDefs {
+    let idx = (usize::from(opts.compact) << 1) | usize::from(opts.effective_step_mode());
+    TOOL_DEFS_CACHE[idx].get_or_init(|| {
+        let defs = build_tool_definitions(opts);
+        let by_name = defs.iter().enumerate().filter_map(|(i, def)| def["name"].as_str().map(|n| (n.to_owned(), i))).collect();
+        CachedToolDefs { defs, by_name }
+    })
+}
+
+/// Borrow the cached built-in tool definitions for `opts` without cloning.
+pub(crate) fn cached_tool_definitions(opts: Options) -> &'static [Value] {
+    &cached_entry(opts).defs
+}
+
+/// Look up one cached built-in tool definition by `name` in O(1).
+pub(crate) fn cached_tool_definition(opts: Options, name: &str) -> Option<&'static Value> {
+    let entry = cached_entry(opts);
+    entry.by_name.get(name).and_then(|&i| entry.defs.get(i))
+}
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {
@@ -142,6 +171,10 @@ pub fn tool_definitions() -> Vec<Value> {
 /// Every tool, with its JSON schema, for these [`Options`] (`compact` changes `inspect_design`'s
 /// arguments).
 pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
+    cached_tool_definitions(opts).to_vec()
+}
+
+fn build_tool_definitions(opts: Options) -> Vec<Value> {
     let mut defs = vec![
         tool(
             "version",
@@ -1660,12 +1693,12 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
         let mut args = args.clone();
         // A plugin's tool is not among the built-in ones: its own entry says which are flags.
-        let definitions = if crate::plugin_tools::is_plugin_tool(name) {
-            crate::plugin_tools::definition_for(b, name).into_iter().collect()
+        if crate::plugin_tools::is_plugin_tool(name) {
+            let definitions: Vec<Value> = crate::plugin_tools::definition_for(b, name).into_iter().collect();
+            solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
         } else {
-            tool_definitions_with(opts)
-        };
-        solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
+            solidcraft_mcp_server::read_quoted_booleans(cached_tool_definitions(opts), name, &mut args);
+        }
         args
     });
     let args = read.as_ref().unwrap_or(args);
@@ -2404,13 +2437,19 @@ fn command_error(command: &str, error: String) -> String {
     let verb = id.rsplit(['.', ' ', '-']).find(|s| !s.is_empty());
     let words: Vec<_> = id.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
     let primary_verbs = ["assign", "set", "create", "add", "edit", "apply", "new"];
+    let mut candidate = String::with_capacity(64);
     let mut closest: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
         .filter_map(|spec| {
-            let candidate = normalize(spec.id);
+            candidate.clear();
+            for c in spec.id.chars() {
+                if c.is_ascii_alphanumeric() {
+                    candidate.push(c.to_ascii_lowercase());
+                }
+            }
             let distance = command_distance(&normalized, &candidate);
-            let cand_words: Vec<&str> = spec.id.split(['.', '_']).filter(|w| !w.is_empty()).collect();
-            let shared = cand_words.iter().filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
+            let shared =
+                spec.id.split(['.', '_']).filter(|w| !w.is_empty()).filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
             let last_seg = spec.id.rsplit('.').next();
             let first_seg = spec.id.split('.').next();
             let exact_verb = verb.is_some_and(|v| last_seg.is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
@@ -2476,7 +2515,7 @@ fn command_error(command: &str, error: String) -> String {
 /// Whether `name` is exactly a registered MCP tool name, read from the tool definitions
 /// themselves so the two namespaces can never drift apart.
 fn is_tool_name(name: &str) -> bool {
-    tool_definitions().iter().any(|t| t["name"].as_str() == Some(name))
+    cached_tool_definition(Options::default(), name).is_some()
 }
 
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
@@ -2516,11 +2555,26 @@ fn describe_error(id: &str, error: String) -> String {
 }
 
 fn command_distance(a: &str, b: &str) -> usize {
-    let mut row: Vec<usize> = (1..=b.len()).collect();
+    let b_bytes = b.as_bytes();
+    let m = b_bytes.len();
+    if m == 0 {
+        return a.len();
+    }
+    let mut stack = [0usize; 128];
+    let mut heap = Vec::new();
+    let row: &mut [usize] = if m <= stack.len() {
+        for (i, cell) in stack[..m].iter_mut().enumerate() {
+            *cell = i + 1;
+        }
+        &mut stack[..m]
+    } else {
+        heap.extend(1..=m);
+        &mut heap[..]
+    };
     for (i, ca) in a.bytes().enumerate() {
         let mut diagonal = i;
         let mut left = i + 1;
-        for (cell, cb) in row.iter_mut().zip(b.bytes()) {
+        for (cell, &cb) in row.iter_mut().zip(b_bytes) {
             let next = (diagonal + usize::from(ca != cb)).min(*cell + 1).min(left + 1);
             diagonal = *cell;
             *cell = next;
@@ -3276,21 +3330,21 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
 /// `args` as tool `name` takes them, a quoted boolean read as the boolean
 /// ([`solidcraft_mcp_server::read_quoted_booleans`]), when its schema accepts them.
 pub(crate) fn checked_arguments(opts: Options, name: &str, mut args: Value) -> Option<Value> {
-    let defs = tool_definitions_with(opts);
-    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
-    solidcraft_mcp_server::check_arguments(&defs, name, &args).ok().map(|()| args)
+    let defs = cached_tool_definitions(opts);
+    solidcraft_mcp_server::read_quoted_booleans(defs, name, &mut args);
+    solidcraft_mcp_server::check_arguments(defs, name, &args).ok().map(|()| args)
 }
 
 /// A step that names a tool, with the quoted booleans in its `params` read as that tool's own
 /// call reads them. `None`: the step has none, or names no tool, and goes as it is.
-fn step_with_booleans(step: &Value, opts: Options, defs: &mut Option<Vec<Value>>) -> Option<Value> {
+fn step_with_booleans(step: &Value, opts: Options) -> Option<Value> {
     let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
     let params = step.get("params").filter(|p| solidcraft_mcp_server::has_quoted_boolean(p))?;
     if tool.contains('.') || !TOOL_STEPS.contains(&tool) {
         return None;
     }
     let mut params = params.clone();
-    solidcraft_mcp_server::read_quoted_booleans(defs.get_or_insert_with(|| tool_definitions_with(opts)), tool, &mut params);
+    solidcraft_mcp_server::read_quoted_booleans(cached_tool_definitions(opts), tool, &mut params);
     let mut step = step.clone();
     step.as_object_mut()?.insert("params".into(), params);
     Some(step)
@@ -4154,16 +4208,14 @@ fn batch_run(
     // fails the batch before anything is sent.
     let mut mapped: Vec<Value> = Vec::with_capacity(steps.len());
     let mut narrows: Vec<(usize, Narrow)> = Vec::new();
-    // The tools' schemas, built when the first step names a tool.
-    let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
-        let read = step_with_booleans(step, opts, &mut tool_defs);
+        let read = step_with_booleans(step, opts);
         let step = read.as_ref().unwrap_or(step);
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
             if !command.is_empty() {
-                tool_step_arguments(step, tool_defs.get_or_insert_with(|| tool_definitions_with(opts)))?;
+                tool_step_arguments(step, cached_tool_definitions(opts))?;
             }
             let (id, command_params) = if command.is_empty() {
                 (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params"))

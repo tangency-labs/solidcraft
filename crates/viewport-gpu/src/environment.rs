@@ -11,6 +11,7 @@
 //! eye): a direction `(x, y, z)` sits at `u = 0.5 + atan2(x, -z) / 2π`, `v = acos(y) / π`.
 
 use std::f32::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 /// The studio's map width, sampled 2 × 2 per texel: twice the specular map's, as `prefilter` reads.
 const STUDIO_WIDTH: usize = 2 * SPECULAR_WIDTH;
@@ -28,6 +29,39 @@ const IRRADIANCE_WIDTH: usize = 32;
 /// GGX samples per texel of each rough level.
 const SAMPLES: u32 = 128;
 
+/// Run `fill_row(y, row)` for every `row` of length `row_len` in `out`, parallelized on native
+/// targets when `rows` is large enough to amortize spawning worker threads.
+fn fill_rows<T: Send>(out: &mut [T], row_len: usize, parallel_min_rows: usize, fill_row: impl Fn(usize, &mut [T]) + Sync) {
+    if row_len == 0 {
+        return;
+    }
+    let rows = out.len() / row_len;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(rows);
+        if workers > 1 && rows >= parallel_min_rows {
+            let chunk_rows = rows.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, chunk) in out.chunks_mut(chunk_rows * row_len).enumerate() {
+                    let y0 = chunk_idx * chunk_rows;
+                    let fill = &fill_row;
+                    scope.spawn(move || {
+                        for (dy, row) in chunk.chunks_mut(row_len).enumerate() {
+                            fill(y0 + dy, row);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel_min_rows;
+    for (y, row) in out.chunks_mut(row_len).enumerate() {
+        fill_row(y, row);
+    }
+}
+
 /// An equirectangular image in linear RGB, `width` × `width / 2`.
 #[derive(Clone)]
 pub(crate) struct Equirect {
@@ -40,63 +74,112 @@ impl Equirect {
         self.width / 2
     }
 
-    fn at(&self, x: usize, y: usize) -> [f32; 3] {
-        self.rgb.get(y.min(self.height() - 1) * self.width + x % self.width).copied().unwrap_or([0.0; 3])
-    }
-
     /// Half the size, each texel the mean of four.
     fn halved(&self) -> Equirect {
         let width = (self.width / 2).max(2);
-        let mut rgb = Vec::with_capacity(width * width / 2);
-        for y in 0..width / 2 {
+        let height = width / 2;
+        let sw = self.width;
+        let sh = self.height();
+        let mut rgb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let y0 = (2 * y).min(sh - 1) * sw;
+            let y1 = (2 * y + 1).min(sh - 1) * sw;
             for x in 0..width {
-                let q = [self.at(2 * x, 2 * y), self.at(2 * x + 1, 2 * y), self.at(2 * x, 2 * y + 1), self.at(2 * x + 1, 2 * y + 1)];
-                rgb.push(std::array::from_fn(|c| q.iter().map(|t| t[c]).sum::<f32>() / 4.0));
+                let x0 = (2 * x) % sw;
+                let x1 = (2 * x + 1) % sw;
+                let a = self.rgb.get(y0 + x0).copied().unwrap_or([0.0; 3]);
+                let b = self.rgb.get(y0 + x1).copied().unwrap_or([0.0; 3]);
+                let c = self.rgb.get(y1 + x0).copied().unwrap_or([0.0; 3]);
+                let d = self.rgb.get(y1 + x1).copied().unwrap_or([0.0; 3]);
+                rgb.push([0.25 * (a[0] + b[0] + c[0] + d[0]), 0.25 * (a[1] + b[1] + c[1] + d[1]), 0.25 * (a[2] + b[2] + c[2] + d[2])]);
             }
         }
         Equirect { width, rgb }
     }
 
     /// Bilinear radiance along the unit direction `d`.
+    #[inline]
     fn sample(&self, d: [f32; 3]) -> [f32; 3] {
         let (u, v) = uv(d);
-        let (w, h) = (self.width as f32, self.height() as f32);
-        let (fx, fy) = (u * w - 0.5, (v * h - 0.5).clamp(0.0, h - 1.0));
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let x0 = (x0 as i64).rem_euclid(self.width as i64) as usize;
-        let y0 = y0 as usize;
-        let (a, b, c, e) = (self.at(x0, y0), self.at(x0 + 1, y0), self.at(x0, y0 + 1), self.at(x0 + 1, y0 + 1));
-        std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + e[i] * tx) * ty)
+        let w = self.width;
+        let h = self.height();
+        let (wf, hf) = (w as f32, h as f32);
+        let (fx, fy) = (u * wf - 0.5, (v * hf - 0.5).clamp(0.0, hf - 1.0));
+        let (x0f, y0f) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0f, fy - y0f);
+        let mut xi = x0f as isize;
+        let wi = w as isize;
+        if xi < 0 {
+            xi += wi;
+        } else if xi >= wi {
+            xi -= wi;
+        }
+        let x0 = (xi.rem_euclid(wi)) as usize;
+        let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+        let y0 = (y0f as usize).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let row0 = y0 * w;
+        let row1 = y1 * w;
+        let a = self.rgb.get(row0 + x0).copied().unwrap_or([0.0; 3]);
+        let b = self.rgb.get(row0 + x1).copied().unwrap_or([0.0; 3]);
+        let c = self.rgb.get(row1 + x0).copied().unwrap_or([0.0; 3]);
+        let e = self.rgb.get(row1 + x1).copied().unwrap_or([0.0; 3]);
+        let om_tx = 1.0 - tx;
+        let om_ty = 1.0 - ty;
+        [
+            (a[0] * om_tx + b[0] * tx) * om_ty + (c[0] * om_tx + e[0] * tx) * ty,
+            (a[1] * om_tx + b[1] * tx) * om_ty + (c[1] * om_tx + e[1] * tx) * ty,
+            (a[2] * om_tx + b[2] * tx) * om_ty + (c[2] * om_tx + e[2] * tx) * ty,
+        ]
     }
 }
 
 /// Where the unit direction `d` lands on an equirectangular map, in 0..1 (see the module).
+#[inline]
 fn uv(d: [f32; 3]) -> (f32, f32) {
-    (0.5 + d[0].atan2(-d[2]) / (2.0 * PI), d[1].clamp(-1.0, 1.0).acos() / PI)
+    const INV_2PI: f32 = 0.5 / PI;
+    const INV_PI: f32 = 1.0 / PI;
+    (0.5 + d[0].atan2(-d[2]) * INV_2PI, d[1].clamp(-1.0, 1.0).acos() * INV_PI)
 }
 
 /// The direction at the centre of texel (`x`, `y`) of a `width` × `width / 2` map.
+#[cfg(test)]
 fn direction(x: usize, y: usize, width: usize) -> [f32; 3] {
     let phi = ((x as f32 + 0.5) / width as f32 - 0.5) * 2.0 * PI;
     let theta = (y as f32 + 0.5) / (width / 2) as f32 * PI;
-    [theta.sin() * phi.sin(), theta.cos(), -theta.sin() * phi.cos()]
+    let (sin_t, cos_t) = theta.sin_cos();
+    let (sin_p, cos_p) = phi.sin_cos();
+    [sin_t * sin_p, cos_t, -sin_t * cos_p]
 }
 
+/// Precomputed `(sin_phi, cos_phi)` and `(sin_theta, cos_theta)` tables for an equirectangular grid.
+fn grid_trig(width: usize) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    let height = width / 2;
+    let inv_w = 1.0 / width as f32;
+    let inv_h = 1.0 / height as f32;
+    let phi: Vec<(f32, f32)> = (0..width).map(|x| (((x as f32 + 0.5) * inv_w - 0.5) * 2.0 * PI).sin_cos()).collect();
+    let theta: Vec<(f32, f32)> = (0..height).map(|y| ((y as f32 + 0.5) * inv_h * PI).sin_cos()).collect();
+    (phi, theta)
+}
+
+#[inline]
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[inline]
 fn normalized(a: [f32; 3]) -> [f32; 3] {
     let l = dot(a, a).sqrt().max(1e-12);
     a.map(|c| c / l)
 }
 
+#[inline]
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// The `i`-th of `n` points of the Hammersley set in the unit square.
+#[inline]
 fn hammersley(i: u32, n: u32) -> (f32, f32) {
     (i as f32 / n as f32, i.reverse_bits() as f32 * (1.0 / 4_294_967_296.0))
 }
@@ -105,40 +188,62 @@ fn hammersley(i: u32, n: u32) -> (f32, f32) {
 /// direction (the split-sum's prefiltered radiance, with n = v = r), at `width`.
 fn prefiltered(source: &Equirect, rough: f32, width: usize) -> Equirect {
     let a = (rough * rough).max(1e-4);
-    let mut rgb = Vec::with_capacity(width * width / 2);
-    for y in 0..width / 2 {
-        for x in 0..width {
-            let n = direction(x, y, width);
+    let a2_m1 = a * a - 1.0;
+    let height = width / 2;
+    // Since `(t, b, n)` is orthonormal, `n·h = hz` and `l = 2*hz*h - n` has tangent-space
+    // coordinates `(2*hz*hx, 2*hz*hy, 2*hz*hz - 1)` with `n·l = 2*hz*hz - 1`. Precompute those
+    // once per mip level and drop samples with `n·l <= 0` up front.
+    let lobe: Vec<[f32; 3]> = (0..SAMPLES)
+        .filter_map(|i| {
+            let (e1, e2) = hammersley(i, SAMPLES);
+            let cos = ((1.0 - e2) / (1.0 + a2_m1 * e2)).sqrt();
+            let nl = 2.0 * cos * cos - 1.0;
+            if nl <= 0.0 {
+                return None;
+            }
+            let (sin_p, cos_p) = (2.0 * PI * e1).sin_cos();
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            let two_cos_sin = 2.0 * cos * sin;
+            Some([two_cos_sin * cos_p, two_cos_sin * sin_p, nl])
+        })
+        .collect();
+    let inv_weight = 1.0 / lobe.iter().map(|s| s[2]).sum::<f32>().max(1e-6);
+    let (phi, theta) = grid_trig(width);
+    let mut rgb = vec![[0.0f32; 3]; width * height];
+    fill_rows(&mut rgb, width, 8, |y, row| {
+        let (sin_t, cos_t) = theta[y];
+        for (x, out) in row.iter_mut().enumerate() {
+            let (sin_p, cos_p) = phi[x];
+            let n = [sin_t * sin_p, cos_t, -sin_t * cos_p];
             let helper = if n[1].abs() < 0.999 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
             let t = normalized(cross(helper, n));
             let b = cross(n, t);
-            let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
-            for i in 0..SAMPLES {
-                let (e1, e2) = hammersley(i, SAMPLES);
-                let phi = 2.0 * PI * e1;
-                let cos = ((1.0 - e2) / (1.0 + (a * a - 1.0) * e2)).sqrt();
-                let sin = (1.0 - cos * cos).max(0.0).sqrt();
-                let h: [f32; 3] = std::array::from_fn(|c| t[c] * sin * phi.cos() + b[c] * sin * phi.sin() + n[c] * cos);
-                let nh = dot(n, h);
-                let l: [f32; 3] = std::array::from_fn(|c| 2.0 * nh * h[c] - n[c]);
-                let nl = dot(n, l);
-                if nl > 0.0 {
-                    let s = source.sample(l);
-                    for c in 0..3 {
-                        sum[c] += s[c] * nl;
-                    }
-                    weight += nl;
-                }
+            let (mut sum0, mut sum1, mut sum2) = (0.0f32, 0.0f32, 0.0f32);
+            for &[lx, ly, nl] in &lobe {
+                let l = [t[0] * lx + b[0] * ly + n[0] * nl, t[1] * lx + b[1] * ly + n[1] * nl, t[2] * lx + b[2] * ly + n[2] * nl];
+                let s = source.sample(l);
+                sum0 += s[0] * nl;
+                sum1 += s[1] * nl;
+                sum2 += s[2] * nl;
             }
-            rgb.push(sum.map(|s| s / weight.max(1e-6)));
+            *out = [sum0 * inv_weight, sum1 * inv_weight, sum2 * inv_weight];
         }
-    }
+    });
     Equirect { width, rgb }
 }
 
 /// `source` read (bilinear) at each texel's direction of a `width` map: a mirror's view.
 fn resampled(source: &Equirect, width: usize) -> Equirect {
-    let rgb = (0..width / 2).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| source.sample(direction(x, y, width))).collect();
+    let height = width / 2;
+    let (phi, theta) = grid_trig(width);
+    let mut rgb = vec![[0.0f32; 3]; width * height];
+    fill_rows(&mut rgb, width, 32, |y, row| {
+        let (sin_t, cos_t) = theta[y];
+        for (x, out) in row.iter_mut().enumerate() {
+            let (sin_p, cos_p) = phi[x];
+            *out = source.sample([sin_t * sin_p, cos_t, -sin_t * cos_p]);
+        }
+    });
     Equirect { width, rgb }
 }
 
@@ -146,30 +251,39 @@ fn resampled(source: &Equirect, width: usize) -> Equirect {
 /// each texel's direction, from `source` (summed over its texels with their solid angles).
 fn irradiance(source: &Equirect, width: usize) -> Equirect {
     let sw = source.width;
-    let texels: Vec<([f32; 3], f32)> = (0..sw / 2)
-        .flat_map(|y| (0..sw).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            let theta = (y as f32 + 0.5) / (sw / 2) as f32 * PI;
-            (direction(x, y, sw), (2.0 * PI / sw as f32) * (PI / (sw / 2) as f32) * theta.sin())
-        })
-        .collect();
-    let mut rgb = Vec::with_capacity(width * width / 2);
-    for y in 0..width / 2 {
-        for x in 0..width {
-            let n = direction(x, y, width);
-            let mut sum = [0.0f32; 3];
-            for (k, (d, omega)) in texels.iter().enumerate() {
-                let c = dot(n, *d);
-                if c > 0.0 {
-                    let l = source.at(k % sw, k / sw);
-                    for i in 0..3 {
-                        sum[i] += l[i] * c * omega;
-                    }
-                }
-            }
-            rgb.push(sum.map(|s| s / PI));
+    let sh = sw / 2;
+    let (s_phi, s_theta) = grid_trig(sw);
+    let d_omega_base = (2.0 * PI / sw as f32) * (PI / sh as f32);
+    let mut texels = Vec::with_capacity(sw * sh);
+    for (y, &(sin_t, cos_t)) in s_theta.iter().enumerate() {
+        let omega = d_omega_base * sin_t;
+        let row = y * sw;
+        for (x, &(sin_p, cos_p)) in s_phi.iter().enumerate() {
+            let l = source.rgb.get(row + x).copied().unwrap_or([0.0; 3]);
+            texels.push(([sin_t * sin_p, cos_t, -sin_t * cos_p], [l[0] * omega, l[1] * omega, l[2] * omega]));
         }
     }
+    let height = width / 2;
+    let (phi, theta) = grid_trig(width);
+    let inv_pi = 1.0 / PI;
+    let mut rgb = vec![[0.0f32; 3]; width * height];
+    fill_rows(&mut rgb, width, 8, |y, row| {
+        let (sin_t, cos_t) = theta[y];
+        for (x, out) in row.iter_mut().enumerate() {
+            let (sin_p, cos_p) = phi[x];
+            let n = [sin_t * sin_p, cos_t, -sin_t * cos_p];
+            let (mut s0, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
+            for &(d, lw) in &texels {
+                let c = dot(n, d);
+                if c > 0.0 {
+                    s0 += lw[0] * c;
+                    s1 += lw[1] * c;
+                    s2 += lw[2] * c;
+                }
+            }
+            *out = [s0 * inv_pi, s1 * inv_pi, s2 * inv_pi];
+        }
+    });
     Equirect { width, rgb }
 }
 
@@ -204,25 +318,11 @@ const CLASSIC_PANELS: [(f32, f32, [f32; 2], f32); 3] =
 /// Their edges fade over this much (in the panel's own measure) so the mirror map has no stair steps.
 const CLASSIC_SOFT: f32 = 0.03;
 
-/// The radiance the classic studio shows along the unit direction `d`.
-fn classic_radiance(d: [f32; 3]) -> [f32; 3] {
-    let inside = |t: f32, [lo, hi]: [f32; 2], soft: f32| {
-        let ramp = |e: f32| (e / soft + 0.5).clamp(0.0, 1.0);
-        ramp(t - lo) * ramp(hi - t)
-    };
-    let mut l = if d[1] < 0.0 { CLASSIC_FLOOR } else { CLASSIC_WALL };
-    if d[1] > 1e-3 {
-        let (x, z) = (d[0] / d[1], d[2] / d[1]);
-        l += CLASSIC_SOFTBOX.2 * inside(x, CLASSIC_SOFTBOX.0, CLASSIC_SOFT * 4.0) * inside(z, CLASSIC_SOFTBOX.1, CLASSIC_SOFT * 4.0);
-    }
-    // The map runs once round from behind the part, so the angles follow from the place in it.
-    let (u, v) = uv(d);
-    let (azimuth, elevation) = (360.0 - 360.0 * u, 90.0 - 180.0 * v);
-    for (centre, half, el, glow) in CLASSIC_PANELS {
-        let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
-        l += glow * inside(off, [-half, half], CLASSIC_SOFT * 60.0) * inside(elevation, el, CLASSIC_SOFT * 60.0);
-    }
-    [l; 3]
+#[inline]
+fn classic_inside(t: f32, [lo, hi]: [f32; 2], inv_soft: f32) -> f32 {
+    let a = ((t - lo) * inv_soft + 0.5).clamp(0.0, 1.0);
+    let b = ((hi - t) * inv_soft + 0.5).clamp(0.0, 1.0);
+    a * b
 }
 
 /// The room around the part: grey at the ceiling, brighter toward the horizon, a light floor that
@@ -263,49 +363,170 @@ const SOFTBOXES: [SoftBox; 4] = [
 ];
 
 /// 0 below `lo`, 1 above `hi`, smooth between (WGSL's `smoothstep`).
+#[inline]
 fn smoothstep(lo: f32, hi: f32, t: f32) -> f32 {
     let t = ((t - lo) / (hi - lo)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-impl SoftBox {
-    /// How much of its light is seen along the unit direction `d` (0 to 1).
+struct PreparedSoftBox {
+    centre: [f32; 3],
+    across: [f32; 3],
+    up: [f32; 3],
+    half: [f32; 2],
+    soft: f32,
+    radiance_tint: [f32; 3],
+}
+
+impl PreparedSoftBox {
+    fn from(b: &SoftBox) -> Self {
+        let centre = normalized(b.toward);
+        let across = normalized(cross([0.0, 1.0, 0.0], centre));
+        let up = cross(centre, across);
+        Self {
+            centre,
+            across,
+            up,
+            half: b.half,
+            soft: b.soft,
+            radiance_tint: [b.radiance * b.tint[0], b.radiance * b.tint[1], b.radiance * b.tint[2]],
+        }
+    }
+
+    #[inline]
     fn seen(&self, d: [f32; 3]) -> f32 {
-        let centre = normalized(self.toward);
-        let facing = dot(d, centre);
+        let facing = dot(d, self.centre);
         if facing <= 1e-3 {
             return 0.0;
         }
-        let across = normalized(cross([0.0, 1.0, 0.0], centre));
-        let side = |axis: [f32; 3], half: f32| 1.0 - smoothstep(half - self.soft, half + self.soft, (dot(d, axis) / facing).abs());
-        side(across, self.half[0]) * side(cross(centre, across), self.half[1])
+        let inv_f = 1.0 / facing;
+        let sx = 1.0 - smoothstep(self.half[0] - self.soft, self.half[0] + self.soft, (dot(d, self.across) * inv_f).abs());
+        if sx == 0.0 {
+            return 0.0;
+        }
+        let sy = 1.0 - smoothstep(self.half[1] - self.soft, self.half[1] + self.soft, (dot(d, self.up) * inv_f).abs());
+        sx * sy
     }
-}
-
-/// The radiance the studio shows along the unit direction `d` (the view's frame, see the module).
-fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
-    let wall = HORIZON + (CEILING - HORIZON) * d[1].max(0.0).powf(0.6);
-    let floor = FLOOR_EDGE + (FLOOR_BELOW - FLOOR_EDGE) * (-d[1]).max(0.0).sqrt();
-    let above = smoothstep(-0.06, 0.06, d[1]);
-    let lights = SOFTBOXES.each_ref().map(|b| (b.radiance * b.seen(d), b.tint));
-    std::array::from_fn(|c| {
-        let room = above * wall * ROOM_TINT[c] + (1.0 - above) * floor * FLOOR_TINT[c];
-        STUDIO_GAIN * (room + lights.iter().map(|(l, tint)| l * tint[c]).sum::<f32>())
-    })
 }
 
 /// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
 fn studio(light: Light) -> Equirect {
-    let radiance = match light {
-        Light::Studio => studio_radiance,
-        Light::Classic => classic_radiance,
-    };
     let fine = 2 * STUDIO_WIDTH;
-    let mut rgb = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
-    for y in 0..STUDIO_WIDTH / 2 {
-        for x in 0..STUDIO_WIDTH {
-            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| radiance(direction(2 * x + i, 2 * y + j, fine)));
-            rgb.push(std::array::from_fn(|c| seen.iter().map(|l| l[c]).sum::<f32>() / 4.0));
+    let (phi, theta) = grid_trig(fine);
+    let height = STUDIO_WIDTH / 2;
+    let mut rgb = vec![[0.0f32; 3]; STUDIO_WIDTH * height];
+    match light {
+        Light::Studio => {
+            let boxes = SOFTBOXES.each_ref().map(PreparedSoftBox::from);
+            // Room radiance depends only on elevation (`d[1] = cos_theta[fy]`), so compute it once per fine row.
+            let room_row: Vec<[f32; 3]> = theta
+                .iter()
+                .map(|&(_, d1)| {
+                    let wall = HORIZON + (CEILING - HORIZON) * d1.max(0.0).powf(0.6);
+                    let floor = FLOOR_EDGE + (FLOOR_BELOW - FLOOR_EDGE) * (-d1).max(0.0).sqrt();
+                    let above = smoothstep(-0.06, 0.06, d1);
+                    let below = 1.0 - above;
+                    [
+                        above * wall * ROOM_TINT[0] + below * floor * FLOOR_TINT[0],
+                        above * wall * ROOM_TINT[1] + below * floor * FLOOR_TINT[1],
+                        above * wall * ROOM_TINT[2] + below * floor * FLOOR_TINT[2],
+                    ]
+                })
+                .collect();
+            fill_rows(&mut rgb, STUDIO_WIDTH, 16, |y, row| {
+                let fy0 = 2 * y;
+                let fy1 = fy0 + 1;
+                let (st0, ct0) = theta[fy0];
+                let (st1, ct1) = theta[fy1];
+                let r0 = room_row[fy0];
+                let r1 = room_row[fy1];
+                let scale = 0.25 * STUDIO_GAIN;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let fx0 = 2 * x;
+                    let fx1 = fx0 + 1;
+                    let (sp0, cp0) = phi[fx0];
+                    let (sp1, cp1) = phi[fx1];
+                    let dirs = [
+                        ([st0 * sp0, ct0, -st0 * cp0], r0),
+                        ([st0 * sp1, ct0, -st0 * cp1], r0),
+                        ([st1 * sp0, ct1, -st1 * cp0], r1),
+                        ([st1 * sp1, ct1, -st1 * cp1], r1),
+                    ];
+                    let (mut c0, mut c1, mut c2) = (0.0f32, 0.0f32, 0.0f32);
+                    for (d, room) in dirs {
+                        let (mut l0, mut l1, mut l2) = (room[0], room[1], room[2]);
+                        for b in &boxes {
+                            let s = b.seen(d);
+                            if s > 0.0 {
+                                l0 += s * b.radiance_tint[0];
+                                l1 += s * b.radiance_tint[1];
+                                l2 += s * b.radiance_tint[2];
+                            }
+                        }
+                        c0 += l0;
+                        c1 += l1;
+                        c2 += l2;
+                    }
+                    *out = [c0 * scale, c1 * scale, c2 * scale];
+                }
+            });
+        }
+        Light::Classic => {
+            const INV_SOFT_BOX: f32 = 1.0 / (CLASSIC_SOFT * 4.0);
+            const INV_SOFT_PANEL: f32 = 1.0 / (CLASSIC_SOFT * 60.0);
+            // Precompute panel azimuth factor per fine column and elevation factor per fine row.
+            let inv_fine = 1.0 / fine as f32;
+            let az_terms: Vec<[f32; 3]> = (0..fine)
+                .map(|fx| {
+                    let u = (fx as f32 + 0.5) * inv_fine;
+                    let azimuth = 360.0 - 360.0 * u;
+                    std::array::from_fn(|p| {
+                        let (centre, half, _, glow) = CLASSIC_PANELS[p];
+                        let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
+                        glow * classic_inside(off, [-half, half], INV_SOFT_PANEL)
+                    })
+                })
+                .collect();
+            let el_terms: Vec<[f32; 3]> = (0..fine / 2)
+                .map(|fy| {
+                    let v = (fy as f32 + 0.5) / (fine / 2) as f32;
+                    let elevation = 90.0 - 180.0 * v;
+                    std::array::from_fn(|p| classic_inside(elevation, CLASSIC_PANELS[p].2, INV_SOFT_PANEL))
+                })
+                .collect();
+            fill_rows(&mut rgb, STUDIO_WIDTH, 16, |y, row| {
+                let fy0 = 2 * y;
+                let fy1 = fy0 + 1;
+                let (st0, ct0) = theta[fy0];
+                let (st1, ct1) = theta[fy1];
+                let el0 = el_terms[fy0];
+                let el1 = el_terms[fy1];
+                let sample_one = |st: f32, ct: f32, sp: f32, cp: f32, az: [f32; 3], el: [f32; 3]| -> f32 {
+                    let mut l = if ct < 0.0 { CLASSIC_FLOOR } else { CLASSIC_WALL };
+                    if ct > 1e-3 {
+                        let inv_y = st / ct;
+                        let (px, pz) = (sp * inv_y, -cp * inv_y);
+                        l += CLASSIC_SOFTBOX.2
+                            * classic_inside(px, CLASSIC_SOFTBOX.0, INV_SOFT_BOX)
+                            * classic_inside(pz, CLASSIC_SOFTBOX.1, INV_SOFT_BOX);
+                    }
+                    l + az[0] * el[0] + az[1] * el[1] + az[2] * el[2]
+                };
+                for (x, out) in row.iter_mut().enumerate() {
+                    let fx0 = 2 * x;
+                    let fx1 = fx0 + 1;
+                    let (sp0, cp0) = phi[fx0];
+                    let (sp1, cp1) = phi[fx1];
+                    let az0 = az_terms[fx0];
+                    let az1 = az_terms[fx1];
+                    let l = 0.25
+                        * (sample_one(st0, ct0, sp0, cp0, az0, el0)
+                            + sample_one(st0, ct0, sp1, cp1, az1, el0)
+                            + sample_one(st1, ct1, sp0, cp0, az0, el1)
+                            + sample_one(st1, ct1, sp1, cp1, az1, el1));
+                    *out = [l; 3];
+                }
+            });
         }
     }
     Equirect { width: STUDIO_WIDTH, rgb }
@@ -322,58 +543,108 @@ pub(crate) fn prefilter(studio: Equirect) -> (Vec<Equirect>, Equirect) {
     }
     // The source a level reads: twice its width where there is one, so a lobe narrower than
     // a texel of the level still averages several.
-    let source = |width: usize| {
-        pyramid
-            .iter()
-            .rev()
-            .find(|e| e.width >= 2 * width)
-            .or(pyramid.first())
-            .cloned()
-            .unwrap_or_else(|| Equirect { width: 4, rgb: vec![[0.0; 3]; 8] })
-    };
-    let mut levels = Vec::new();
+    let source = |width: usize| -> &Equirect { pyramid.iter().rev().find(|e| e.width >= 2 * width).or(pyramid.first()).unwrap_or(&pyramid[0]) };
+    let mut levels = Vec::with_capacity(SPECULAR_LEVELS as usize);
     for k in 0..SPECULAR_LEVELS {
         let width = (SPECULAR_WIDTH >> k).max(4);
-        let level =
-            if k == 0 { resampled(&source(width), width) } else { prefiltered(&source(width), k as f32 / (SPECULAR_LEVELS - 1) as f32, width) };
+        let level = if k == 0 { resampled(source(width), width) } else { prefiltered(source(width), k as f32 / (SPECULAR_LEVELS - 1) as f32, width) };
         levels.push(level);
     }
-    let diffuse = irradiance(&source(IRRADIANCE_WIDTH / 2), IRRADIANCE_WIDTH);
+    let diffuse = irradiance(source(IRRADIANCE_WIDTH / 2), IRRADIANCE_WIDTH);
     (levels, diffuse)
 }
 
 /// The split-sum environment BRDF at (`nv`, perceptual `roughness`): the scale A and bias B on
 /// F0 (Khronos glTF-IBL-Sampler `LUT`, GGX with height-correlated Smith visibility), `samples`
 /// Hammersley GGX half vectors.
+#[cfg(test)]
 fn dfg_at(nv: f32, roughness: f32, samples: u32) -> [f32; 2] {
-    let v = [(1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv];
+    let vx = (1.0 - nv * nv).max(0.0).sqrt();
     let alpha = roughness * roughness;
     let a2 = alpha * alpha;
+    let one_minus_a2 = 1.0 - a2;
+    let a2_m1 = a2 - 1.0;
+    let nv_sqrt = (nv * nv * one_minus_a2 + a2).sqrt();
     let (mut a, mut b) = (0.0f32, 0.0f32);
     for i in 0..samples {
         let (e1, e2) = hammersley(i, samples);
-        let phi = 2.0 * PI * e1;
-        let cos = ((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)).sqrt();
+        let cos = ((1.0 - e2) / (1.0 + a2_m1 * e2)).sqrt();
         let sin = (1.0 - cos * cos).max(0.0).sqrt();
-        let h = [sin * phi.cos(), sin * phi.sin(), cos];
-        let vh = dot(v, h);
-        let nl = (2.0 * vh * h[2] - v[2]).clamp(0.0, 1.0);
+        let hx = sin * (2.0 * PI * e1).cos();
+        let vh = vx * hx + nv * cos;
+        let nl = (2.0 * vh * cos - nv).clamp(0.0, 1.0);
         if nl > 0.0 {
-            let visibility = 0.5 / (nl * (nv * nv * (1.0 - a2) + a2).sqrt() + nv * (nl * nl * (1.0 - a2) + a2).sqrt());
-            let v_pdf = visibility * vh.clamp(0.0, 1.0) * nl / cos.max(1e-6);
-            let fc = (1.0 - vh.clamp(0.0, 1.0)).powi(5);
+            let vh_c = vh.clamp(0.0, 1.0);
+            let visibility = 0.5 / (nl * nv_sqrt + nv * (nl * nl * one_minus_a2 + a2).sqrt());
+            let v_pdf = visibility * vh_c * nl / cos.max(1e-6);
+            let u = 1.0 - vh_c;
+            let u2 = u * u;
+            let fc = u2 * u2 * u;
             a += (1.0 - fc) * v_pdf;
             b += fc * v_pdf;
         }
     }
-    [4.0 * a / samples as f32, 4.0 * b / samples as f32]
+    let scale = 4.0 / samples as f32;
+    [scale * a, scale * b]
 }
 
 /// The environment-BRDF table: row `y` at roughness `(y + ½) / DFG_SIZE`, column `x` at n·v
 /// `(x + ½) / DFG_SIZE`, (A, B, 0) per texel.
 fn dfg() -> Vec<[f32; 3]> {
     let at = |i: usize| (i as f32 + 0.5) / DFG_SIZE as f32;
-    (0..DFG_SIZE).flat_map(|y| (0..DFG_SIZE).map(move |x| (x, y))).map(|(x, y)| dfg_at(at(x), at(y), DFG_SAMPLES)).map(|[a, b]| [a, b, 0.0]).collect()
+    let nvs: Vec<(f32, f32)> = (0..DFG_SIZE)
+        .map(|x| {
+            let nv = at(x);
+            (nv, (1.0 - nv * nv).max(0.0).sqrt())
+        })
+        .collect();
+    // Precompute sample azimuth cosines and van der Corput `e2` once across all 16,384 texels.
+    let samples_pre: Vec<(f32, f32)> = (0..DFG_SAMPLES)
+        .map(|i| {
+            let (e1, e2) = hammersley(i, DFG_SAMPLES);
+            ((2.0 * PI * e1).cos(), e2)
+        })
+        .collect();
+    let scale = 4.0 / DFG_SAMPLES as f32;
+    let mut out = vec![[0.0f32; 3]; DFG_SIZE * DFG_SIZE];
+    fill_rows(&mut out, DFG_SIZE, 8, |y, row| {
+        let roughness = at(y);
+        let alpha = roughness * roughness;
+        let a2 = alpha * alpha;
+        let one_minus_a2 = 1.0 - a2;
+        let a2_m1 = a2 - 1.0;
+        // Precompute the GGX half-vector `(hx, hz, 0.5 / hz.max(1e-6))` once per roughness row
+        // in structure-of-arrays form so the branchless inner loop auto-vectorizes cleanly.
+        let mut hxs = [0.0f32; DFG_SAMPLES as usize];
+        let mut hzs = [0.0f32; DFG_SAMPLES as usize];
+        let mut half_inv_cos = [0.0f32; DFG_SAMPLES as usize];
+        for (i, &(cos_phi, e2)) in samples_pre.iter().enumerate() {
+            let cos = ((1.0 - e2) / (1.0 + a2_m1 * e2)).sqrt();
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            hxs[i] = sin * cos_phi;
+            hzs[i] = cos;
+            half_inv_cos[i] = 0.5 / cos.max(1e-6);
+        }
+        for (x, texel) in row.iter_mut().enumerate() {
+            let (nv, vx) = nvs[x];
+            let nv_sqrt = (nv * nv * one_minus_a2 + a2).sqrt();
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            for i in 0..DFG_SAMPLES as usize {
+                let vh = vx * hxs[i] + nv * hzs[i];
+                let nl = (2.0 * vh * hzs[i] - nv).clamp(0.0, 1.0);
+                let vh_c = vh.clamp(0.0, 1.0);
+                let denom = nl * nv_sqrt + nv * (nl * nl * one_minus_a2 + a2).sqrt();
+                let v_pdf = half_inv_cos[i] * vh_c * nl / denom;
+                let u = 1.0 - vh_c;
+                let u2 = u * u;
+                let fc = u2 * u2 * u;
+                a += (1.0 - fc) * v_pdf;
+                b += fc * v_pdf;
+            }
+            *texel = [scale * a, scale * b, 0.0];
+        }
+    });
+    out
 }
 
 /// The IEEE half-float bits nearest `f` (non-negative radiance; past the largest half, the
@@ -392,23 +663,48 @@ fn half(f: f32) -> u16 {
 
 /// The texels as RGBA half floats (alpha 1).
 fn half_bytes(rgb: &[[f32; 3]]) -> Vec<u8> {
-    rgb.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).flat_map(|c| half(c).to_le_bytes()).collect()
+    let mut out = Vec::with_capacity(rgb.len() * 8);
+    let one = half(1.0).to_le_bytes();
+    for p in rgb {
+        out.extend_from_slice(&half(p[0]).to_le_bytes());
+        out.extend_from_slice(&half(p[1]).to_le_bytes());
+        out.extend_from_slice(&half(p[2]).to_le_bytes());
+        out.extend_from_slice(&one);
+    }
+    out
+}
+
+/// Cached studio maps per light (constant for the lifetime of the process).
+fn cached_light(light: Light) -> Arc<(Vec<Equirect>, Equirect)> {
+    static STUDIO: OnceLock<Arc<(Vec<Equirect>, Equirect)>> = OnceLock::new();
+    static CLASSIC: OnceLock<Arc<(Vec<Equirect>, Equirect)>> = OnceLock::new();
+    let slot = match light {
+        Light::Studio => &STUDIO,
+        Light::Classic => &CLASSIC,
+    };
+    Arc::clone(slot.get_or_init(|| Arc::new(prefilter(studio(light)))))
+}
+
+/// Cached environment-BRDF table (constant for the lifetime of the process).
+fn cached_dfg() -> Arc<Vec<[f32; 3]>> {
+    static DFG: OnceLock<Arc<Vec<[f32; 3]>>> = OnceLock::new();
+    Arc::clone(DFG.get_or_init(|| Arc::new(dfg())))
 }
 
 /// What the studio's textures hold: the specular mips, the irradiance map and the BRDF table.
 pub(crate) struct Tables {
     light: Light,
-    levels: Vec<Equirect>,
-    diffuse: Equirect,
-    dfg: Vec<[f32; 3]>,
+    maps: Arc<(Vec<Equirect>, Equirect)>,
+    dfg: Arc<Vec<[f32; 3]>>,
 }
 
-/// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
-/// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
+/// Draw and prefilter the studio and build the environment-BRDF table, cached per process after
+/// the first build so subsequent renderers reuse them without recomputing.
 pub(crate) fn tables() -> Tables {
     let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
-    let (levels, diffuse) = prefilter(studio(light));
-    Tables { light, levels, diffuse, dfg: dfg() }
+    let maps = cached_light(light);
+    let dfg = cached_dfg();
+    Tables { light, maps, dfg }
 }
 
 /// Whether [`tables`] builds the classic light ([`expect_classic`]).
@@ -491,10 +787,11 @@ impl Environment {
             return;
         }
         let (maps, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
-            Some(t) => ((light == t.light).then_some((t.levels, t.diffuse)), Some(t.dfg)),
+            Some(t) => ((light == t.light).then_some(t.maps), Some(t.dfg)),
             None => (None, None),
         };
-        let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
+        let maps = maps.unwrap_or_else(|| cached_light(light));
+        let (levels, diffuse) = &*maps;
         let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgb: &[[f32; 3]]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -509,7 +806,8 @@ impl Environment {
         write(&self.diffuse_t, 0, diffuse.width, diffuse.height(), &diffuse.rgb);
         // The table is the same in every light.
         if before == 0 {
-            write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &table.unwrap_or_else(dfg));
+            let dfg_table = table.unwrap_or_else(cached_dfg);
+            write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &dfg_table);
         }
     }
 

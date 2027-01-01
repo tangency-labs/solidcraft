@@ -628,8 +628,16 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
     if specs.len() != joints.len() {
         return Err(Refused::argument(OP));
     }
-    // (joint, slot plate, P, slot outline) of every made joint's slots.
-    let mut cuts: Vec<(usize, usize, Plane, Region2)> = Vec::new();
+    // Per-joint made slots with enclosing 2D AABBs for O(1) joint- and slot-level broadphase.
+    struct JointCuts {
+        joint: usize,
+        slot_plate: usize,
+        plane: Plane,
+        bbox: Option<[f64; 4]>,
+        slots: Vec<(Region2, Option<[f64; 4]>)>,
+    }
+
+    let mut cuts: Vec<JointCuts> = Vec::new();
     // The direction each plate takes and the joint that gave it.
     let mut dirs: Vec<Option<(Vec3, usize)>> = vec![None; plates.len()];
     let mut out = Vec::with_capacity(joints.len());
@@ -667,30 +675,64 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
             out.push((Some(JointSkip::OtherDirection(by)), Vec::new()));
             continue;
         }
-        let mine: Vec<Region2> = plan
+        let mine: Vec<(Region2, Option<[f64; 4]>)> = plan
             .iter()
             .filter_map(|st| st.tabs.as_ref().ok())
             .flatten()
             .filter(|tp| tp.skip.is_none() && tp.tab.is_ok())
-            .map(|tp| tp.slot.clone())
+            .map(|tp| {
+                let b = ts::region_aabb(&tp.slot, tol);
+                (tp.slot.clone(), b)
+            })
             .collect();
+        let mine_bbox = mine
+            .iter()
+            .try_fold(None, |acc: Option<[f64; 4]>, (_, b)| {
+                let b = (*b)?;
+                Some(Some(acc.map_or(b, |a| ts::union_aabb(a, b))))
+            })
+            .flatten();
         let mut meets = None;
-        'earlier: for (other, _, q, cut) in cuts.iter().filter(|c| c.1 == s) {
-            // A cut on the other face of S (opposite normal, same frame x) is read in p's frame
-            // with its y turned; a cut on a face in another direction is not compared.
-            let cut = if *q == p {
-                cut.clone()
-            } else {
-                match pc::bearing(q.normal, p.normal)? {
-                    pc::Bearing::Same => cut.clone(),
-                    pc::Bearing::Opposite => flip_y(cut),
-                    _ => continue,
+        if !mine.is_empty() {
+            'earlier: for earlier in cuts.iter().filter(|c| c.slot_plate == s) {
+                // A cut on the other face of S (opposite normal, same frame x) is read in p's frame
+                // with its y turned; a cut on a face in another direction is not compared.
+                let flipped = if earlier.plane == p {
+                    false
+                } else {
+                    match pc::bearing(earlier.plane.normal, p.normal)? {
+                        pc::Bearing::Same => false,
+                        pc::Bearing::Opposite => true,
+                        _ => continue,
+                    }
+                };
+                ts::check_apart_args(spec.min_land, tol)?;
+                if let (Some(eb), Some(mb)) = (earlier.bbox, mine_bbox) {
+                    let eb = if flipped { ts::flip_y_aabb(eb) } else { eb };
+                    if ts::aabbs_apart(eb, mb, spec.min_land, tol) {
+                        continue;
+                    }
                 }
-            };
-            for o in &mine {
-                if ts::apart(&[cut.clone(), o.clone()], spec.min_land, tol)?.is_some() {
-                    meets = Some(*other);
-                    break 'earlier;
+                for (cut, cut_box) in &earlier.slots {
+                    let cut_box = cut_box.map(|b| if flipped { ts::flip_y_aabb(b) } else { b });
+                    if let (Some(cb), Some(mb)) = (cut_box, mine_bbox)
+                        && ts::aabbs_apart(cb, mb, spec.min_land, tol)
+                    {
+                        continue;
+                    }
+                    let owned_cut;
+                    let cut_ref = if flipped {
+                        owned_cut = flip_y(cut);
+                        &owned_cut
+                    } else {
+                        cut
+                    };
+                    for (o, o_box) in &mine {
+                        if ts::pair_meets(cut_ref, cut_box, o, *o_box, spec.min_land, tol)? {
+                            meets = Some(earlier.joint);
+                            break 'earlier;
+                        }
+                    }
                 }
             }
         }
@@ -700,7 +742,9 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
         }
         // A joint that cuts nothing (every tab refused) holds no direction on its plates.
         let cuts_something = !mine.is_empty();
-        cuts.extend(mine.into_iter().map(|o| (j, s, p, o)));
+        if cuts_something {
+            cuts.push(JointCuts { joint: j, slot_plate: s, plane: p, bbox: mine_bbox, slots: mine });
+        }
         for (plate, dir) in [(s, p.normal), (t, m)].into_iter().filter(|_| cuts_something) {
             if let Some(d @ None) = dirs.get_mut(plate) {
                 *d = Some((dir, j));
@@ -1219,14 +1263,36 @@ mod tests {
         let dog = 27.0 * (PI / 2.0 - 1.0);
         let tbone = 13.5 * PI;
         assert!((dog - 15.4115).abs() < 1e-4 && (tbone - 42.4115).abs() < 1e-4);
-        for (style, root) in [(Style::Normal, dog), (Style::TBone { side: Side::Longer }, tbone), (Style::TBone { side: Side::Shorter }, tbone)] {
-            let spec = TabSlotSpec { relief: Some(relief(3.0, style)), ..spec2() };
-            let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
+        let cases = [(Style::Normal, dog), (Style::TBone { side: Side::Longer }, tbone), (Style::TBone { side: Side::Shorter }, tbone)];
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|&(style, root)| {
+                    let s = &s;
+                    let wall = &wall;
+                    let h_on = std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let spec = TabSlotSpec { relief: Some(relief(3.0, style)), ..spec2() };
+                            wall.tab_slot_cut(s, p, spec, TOL).unwrap().expect("joint")
+                        })
+                        .unwrap();
+                    let h_off = std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let off = TabSlotSpec { relief: Some(SlotRelief { tab_roots: false, ..relief(3.0, style) }), ..spec2() };
+                            wall.tab_slot_cut(s, p, off, TOL).unwrap().expect("joint")
+                        })
+                        .unwrap();
+                    (style, root, h_on, h_off)
+                })
+                .collect();
+            handles.into_iter().map(|(style, root, h_on, h_off)| (style, root, h_on.join().unwrap(), h_off.join().unwrap())).collect()
+        });
+        for (style, root, cut, plain) in results {
             let t = v(&cut.tab_plate);
             let want = 44040.0 - 2.0 * root;
             assert!((t - want).abs() < 1e-6, "{style:?} {t} {want}");
-            let off = TabSlotSpec { relief: Some(SlotRelief { tab_roots: false, ..relief(3.0, style) }), ..spec2() };
-            let plain = wall.tab_slot_cut(&s, p, off, TOL).unwrap().expect("joint");
             let (a, b) = (v(&cut.slot_plate), v(&plain.slot_plate));
             assert!((a - b).abs() < 1e-6, "{style:?} {a} {b}");
         }
@@ -1598,12 +1664,21 @@ mod tests {
             joints.push((w + 1, 0, p));
         }
         let spec = TabSlotSpec { layout: Layout::Spacing(2.0), width: 1.0, end_distance: 0.0, clearance: 0.0, thickness_clearance: 0.0, ..spec2() };
-        let (skips, faces) = tab_slot_tool_faces(&plates, &joints, spec, TOL).unwrap();
+        let ((skips, faces), without_cap) = std::thread::scope(|scope| {
+            let plates_ref = &plates;
+            let joints_ref = &joints;
+            let h_capped = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, move || tab_slot_tool_faces(plates_ref, joints_ref, spec, TOL).unwrap())
+                .unwrap();
+            let without_cap = tab_slot_joints(&plates[..6], &joints[..5], spec, TOL).unwrap();
+            (h_capped.join().unwrap(), without_cap)
+        });
         assert_eq!(skips, vec![None; 4]);
         assert_eq!(&faces[..6], &[2_400, 600, 600, 600, 600, 0]);
         assert_eq!(check_tool_faces(&faces, MAX_TOOL_FACES, SLOW_TOOL_FACES), Some(ToolFaceCap::TooMany { plate: 0, faces: 2_400 }));
         // Without the face count (`tab_slot_joints`) every joint is still planned and made.
-        assert_eq!(tab_slot_joints(&plates[..6], &joints[..5], spec, TOL).unwrap(), vec![None; 5]);
+        assert_eq!(without_cap, vec![None; 5]);
     }
 
     /// Design 5.6 per tab: S (0,0,0)-(160,100,12) with x > 80 stepped up to z 6, Wall on its

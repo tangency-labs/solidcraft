@@ -173,8 +173,22 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 }
 
 /// The library, read without changing anything: the gallery needs it before its dialog exists.
+/// The catalog returned by `parts.library` with empty parameters is static for the lifetime of the
+/// process once registered, so cache the first non-empty reading instead of rebuilding and parsing
+/// the full JSON table on every dialog or gallery open.
 pub(crate) fn library_read(app: &SolveApp) -> Vec<Family> {
-    app.session.scratch().execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default()
+    if solidcraft_engine::find_command("parts.library").is_none() {
+        return Vec::new();
+    }
+    static CACHE: std::sync::OnceLock<Vec<Family>> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return cached.clone();
+    }
+    let lib = app.session.scratch().execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default();
+    if !lib.is_empty() {
+        let _ = CACHE.set(lib.clone());
+    }
+    lib
 }
 
 /// The `picks` a call makes of the faces and edges the dialog has selected: one per pick, with
@@ -426,12 +440,35 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
         return;
     }
     // Show the catalog shape head up with a cosmetic thread, independent of placement.
+    // The thumbnail depends only on the canonical recipe and the registered `parts.insert`
+    // command, so cache up to 64 rendered previews across dialog reopenings and windows.
     recipe["point"] = json!([0.0, 0.0, 0.0]);
     recipe["direction"] = json!([0.0, 0.0, 1.0]);
-    let mut session = Session::default();
-    let image = session.execute("parts.insert", &recipe).ok().and_then(|_| crate::home::thumbnail(&session));
+    let image = cached_part_preview(&resource, &recipe);
     crate::tool_form::register_model_preview(ctx, &resource, image);
     ctx.data_mut(|d| d.insert_temp(slot, resource));
+}
+
+fn cached_part_preview(resource: &str, recipe: &Value) -> Option<crate::ui_kit::PreviewImage> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    solidcraft_engine::find_command("parts.insert")?;
+    const MAX_CACHED_PREVIEWS: usize = 64;
+    static CACHE: OnceLock<Mutex<HashMap<String, crate::ui_kit::PreviewImage>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(resource).cloned() {
+        return Some(hit);
+    }
+    let mut session = Session::default();
+    let image = session.execute("parts.insert", recipe).ok().and_then(|_| crate::home::thumbnail(&session));
+    if let Some(ref img) = image {
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_CACHED_PREVIEWS {
+            guard.insert(resource.to_owned(), img.clone());
+        }
+    }
+    image
 }
 
 pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: &mut impl crate::dialogs::tool_body::ToolBody) {

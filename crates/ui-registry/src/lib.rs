@@ -9,27 +9,88 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+enum HandleKey {
+    Arena(usize, usize),
+    Shared(Arc<str>),
+}
+
+#[derive(Default)]
+struct HandleStore {
+    arena: String,
+    entries: Vec<(HandleKey, egui::Pos2)>,
+}
+
+impl HandleStore {
+    fn key_str<'a>(&'a self, key: &'a HandleKey) -> &'a str {
+        match key {
+            HandleKey::Arena(start, end) => self.arena.get(*start..*end).unwrap_or(""),
+            HandleKey::Shared(s) => s,
+        }
+    }
+
+    fn push_str(&mut self, name: &str, at: egui::Pos2) {
+        let start = self.arena.len();
+        self.arena.push_str(name);
+        let end = self.arena.len();
+        self.entries.push((HandleKey::Arena(start, end), at));
+    }
+
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.entries.clear();
+    }
+}
+
+struct ArenaStore<T> {
+    arena: String,
+    entries: Vec<(usize, usize, T)>,
+}
+
+impl<T> Default for ArenaStore<T> {
+    fn default() -> Self {
+        Self { arena: String::new(), entries: Vec::new() }
+    }
+}
+
+impl<T> ArenaStore<T> {
+    fn push(&mut self, name: &str, value: T) {
+        let start = self.arena.len();
+        self.arena.push_str(name);
+        let end = self.arena.len();
+        self.entries.push((start, end, value));
+    }
+
+    fn key_str(&self, start: usize, end: usize) -> &str {
+        self.arena.get(start..end).unwrap_or("")
+    }
+
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.entries.clear();
+    }
+}
+
 thread_local! {
     /// Drag handles drawn this frame (name, screen point): manipulators publish theirs so
     /// scenarios (and the control channel's `ui.at {handle}`) can grab them.
-    static HANDLES: RefCell<Vec<(Arc<str>, egui::Pos2)>> = const { RefCell::new(Vec::new()) };
+    static HANDLES: RefCell<HandleStore> = const { RefCell::new(HandleStore { arena: String::new(), entries: Vec::new() }) };
     /// Painted parts with no widget of their own (the toolbar, the workspace switcher…): rects
     /// and counts by name, for checks.
-    static RECTS: RefCell<Vec<(String, egui::Rect)>> = const { RefCell::new(Vec::new()) };
-    static COUNTS: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
+    static RECTS: RefCell<ArenaStore<egui::Rect>> = const { RefCell::new(ArenaStore { arena: String::new(), entries: Vec::new() }) };
+    static COUNTS: RefCell<ArenaStore<f64>> = const { RefCell::new(ArenaStore { arena: String::new(), entries: Vec::new() }) };
 }
 
 /// A manipulator's handle drawn this frame at `at` (screen), by name: "arrow" (a dialog's value
 /// arrow), "triad_x"… Call it from the code that draws the handle, every frame it shows.
 pub fn publish_handle(name: &str, at: egui::Pos2) {
     // The latest wins (lookups search from the end), so publishing is cheap for browser rows.
-    HANDLES.with(|h| h.borrow_mut().push((Arc::from(name), at)));
+    HANDLES.with(|h| h.borrow_mut().push_str(name, at));
 }
 
 /// A handle as [`publish_handle`] publishes it, for a caller that keeps its name between frames
 /// (the History bar's long rows of steps): publishing then copies no text.
 pub fn publish_shared_handle(name: &Arc<str>, at: egui::Pos2) {
-    HANDLES.with(|h| h.borrow_mut().push((Arc::clone(name), at)));
+    HANDLES.with(|h| h.borrow_mut().entries.push((HandleKey::Shared(Arc::clone(name)), at)));
 }
 
 /// Publish a rectangle and its centered interaction handle with the same explicit identity.
@@ -45,44 +106,73 @@ pub fn publish_target_as(handle: &str, rect_name: &str, rect: egui::Rect) {
 
 /// Where a handle was drawn last frame.
 pub fn handle_at(name: &str) -> Option<egui::Pos2> {
-    HANDLES.with(|h| h.borrow().iter().rfind(|(n, _)| &**n == name).map(|x| x.1))
+    HANDLES.with(|h| {
+        let store = h.borrow();
+        store.entries.iter().rfind(|(k, _)| store.key_str(k) == name).map(|x| x.1)
+    })
 }
 
 /// Every handle drawn last frame whose name starts with `prefix`.
 pub fn handles(prefix: &str) -> Vec<(String, egui::Pos2)> {
-    HANDLES.with(|h| h.borrow().iter().filter(|(n, _)| n.starts_with(prefix)).map(|(n, at)| (n.to_string(), *at)).collect())
+    HANDLES.with(|h| {
+        let store = h.borrow();
+        store
+            .entries
+            .iter()
+            .filter_map(|(k, at)| {
+                let s = store.key_str(k);
+                s.starts_with(prefix).then(|| (s.to_owned(), *at))
+            })
+            .collect()
+    })
 }
 
 /// A painted part's rect this frame, by name ("toolbar", "workspace_switcher").
 pub fn publish_rect(name: &str, r: egui::Rect) {
-    RECTS.with(|h| h.borrow_mut().push((name.to_string(), r)));
+    RECTS.with(|h| h.borrow_mut().push(name, r));
 }
 
 /// A painted part's rect, by name (the latest published).
 pub fn rect_of(name: &str) -> Option<egui::Rect> {
-    RECTS.with(|h| h.borrow().iter().rfind(|(n, _)| n == name).map(|x| x.1))
+    RECTS.with(|h| {
+        let store = h.borrow();
+        store.entries.iter().rfind(|(s, e, _)| store.key_str(*s, *e) == name).map(|x| x.2)
+    })
 }
 
 /// Every rect published this frame whose name starts with `prefix`, in publish order (for checks).
 pub fn rects(prefix: &str) -> Vec<(String, egui::Rect)> {
-    RECTS.with(|r| r.borrow().iter().filter(|(name, _)| name.starts_with(prefix)).cloned().collect())
+    RECTS.with(|r| {
+        let store = r.borrow();
+        store
+            .entries
+            .iter()
+            .filter_map(|(s, e, rect)| {
+                let name = store.key_str(*s, *e);
+                name.starts_with(prefix).then(|| (name.to_owned(), *rect))
+            })
+            .collect()
+    })
 }
 
 /// A number about this frame's drawing, by name ("axis_view_highlights": the axis view's highlighted tips).
 pub fn publish_count(name: &str, v: f64) {
-    COUNTS.with(|h| h.borrow_mut().push((name.to_string(), v)));
+    COUNTS.with(|h| h.borrow_mut().push(name, v));
 }
 
 /// A published number, by name (the latest published).
 pub fn count_of(name: &str) -> Option<f64> {
-    COUNTS.with(|h| h.borrow().iter().rfind(|(n, _)| n == name).map(|x| x.1))
+    COUNTS.with(|h| {
+        let store = h.borrow();
+        store.entries.iter().rfind(|(s, e, _)| store.key_str(*s, *e) == name).map(|x| x.2)
+    })
 }
 
 /// Publish and query another viewport's widgets without exposing their local
 /// coordinates to the root viewport's scenario and control-channel lookups.
 pub fn isolated<R>(paint: impl FnOnce() -> R) -> R {
-    struct Restore<T: 'static>(&'static std::thread::LocalKey<RefCell<Vec<T>>>, Vec<T>);
-    impl<T> Drop for Restore<T> {
+    struct Restore<T: Default + 'static>(&'static std::thread::LocalKey<RefCell<T>>, T);
+    impl<T: Default + 'static> Drop for Restore<T> {
         fn drop(&mut self) {
             self.0.with(|items| items.replace(std::mem::take(&mut self.1)));
         }

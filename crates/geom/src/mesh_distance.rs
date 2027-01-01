@@ -104,7 +104,9 @@ impl TriangleSet {
     /// the first pair at distance 0: no later pair can replace it.
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
         let mut best: Option<MeshClosest> = None;
-        let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
+        let bound_init = if limit.is_nan() { f64::INFINITY } else { limit };
+        let bound = std::cell::Cell::new(bound_init);
+        let bound_sq = std::cell::Cell::new(if bound_init < 0.0 { -1.0 } else { bound_init * bound_init });
         let met = std::cell::Cell::new(false);
         let mut found = |i: u32, j: u32| {
             if met.get() {
@@ -115,10 +117,29 @@ impl TriangleSet {
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
+                bound_sq.set(d * d);
                 met.set(d <= 0.0);
             }
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
+        // Slight ULP slack on squared bound guarantees `box_gap_sq` never prunes a pair whose exact
+        // `box_gap` is <= `bound`.
+        self.bvh.visit_pairs(
+            &other.bvh,
+            |x, y| {
+                if met.get() {
+                    return false;
+                }
+                let b2 = bound_sq.get();
+                if b2 < 0.0 {
+                    return false;
+                }
+                if b2.is_infinite() {
+                    return !x.is_empty() && !y.is_empty();
+                }
+                box_gap_sq(x, y) <= b2 * (1.0 + 1e-12)
+            },
+            &mut found,
+        );
         best
     }
 
@@ -128,9 +149,12 @@ impl TriangleSet {
         if !(d >= 0.0) {
             return;
         }
+        let d_sq_tol = if d.is_infinite() { f64::INFINITY } else { (d * d) * (1.0 + 1e-12) };
         self.bvh.visit_pairs(
             &other.bvh,
-            |x, y| box_gap(x, y) <= d,
+            |x, y| {
+                if d_sq_tol.is_infinite() { !x.is_empty() && !y.is_empty() } else { box_gap_sq(x, y) <= d_sq_tol }
+            },
             |i, j| {
                 let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
                 let (dist, a, b) = triangle_distance(x, y);
@@ -157,6 +181,17 @@ pub(crate) fn apply_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
         m[0][1] * p.x + m[1][1] * p.y + m[2][1] * p.z + m[3][1],
         m[0][2] * p.x + m[1][2] * p.y + m[2][2] * p.z + m[3][2],
     )
+}
+
+/// The squared gap between two boxes (0 when they meet; `f64::INFINITY` if either is empty).
+#[inline]
+fn box_gap_sq(a: &Aabb3, b: &Aabb3) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return f64::INFINITY;
+    }
+    let axis = |lo1: f64, hi1: f64, lo2: f64, hi2: f64| (lo2 - hi1).max(lo1 - hi2).max(0.0);
+    let d = Vec3::new(axis(a.min.x, a.max.x, b.min.x, b.max.x), axis(a.min.y, a.max.y, b.min.y, b.max.y), axis(a.min.z, a.max.z, b.min.z, b.max.z));
+    d.len2()
 }
 
 /// The gap between two boxes (0 when they meet).
@@ -217,36 +252,62 @@ fn segment_through(p: Vec3, q: Vec3, t: &[Vec3; 3]) -> Option<Vec3> {
 /// The distance between two triangles and their nearest points (0 where they cross).
 pub fn triangle_distance(s: &[Vec3; 3], t: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let edges = |x: &[Vec3; 3]| [(x[0], x[1]), (x[1], x[2]), (x[2], x[0])];
-    for (p, q) in edges(s) {
+    let s_edges = edges(s);
+    let t_edges = edges(t);
+    for (p, q) in s_edges {
         if let Some(x) = segment_through(p, q, t) {
             return (0.0, x, x);
         }
     }
-    for (p, q) in edges(t) {
+    for (p, q) in t_edges {
         if let Some(x) = segment_through(p, q, s) {
             return (0.0, x, x);
         }
     }
-    let mut best = (f64::INFINITY, s[0], t[0]);
-    let mut keep = |a: Vec3, b: Vec3| {
-        let d = a.dist(b);
-        if d < best.0 {
-            best = (d, a, b);
+    // Compare squared distances across all 15 feature pairs and take one `sqrt` at the end
+    // (early-returning immediately when a pair meets at distance 0).
+    let mut best_d2 = f64::INFINITY;
+    let mut best_a = s[0];
+    let mut best_b = t[0];
+    for &p in s {
+        let q = closest_on_triangle(p, t[0], t[1], t[2]);
+        let d2 = (p - q).len2();
+        if d2 == 0.0 {
+            return (0.0, p, q);
         }
-    };
-    for p in s {
-        keep(*p, closest_on_triangle(*p, t[0], t[1], t[2]));
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+        }
     }
-    for q in t {
-        keep(closest_on_triangle(*q, s[0], s[1], s[2]), *q);
+    for &q in t {
+        let p = closest_on_triangle(q, s[0], s[1], s[2]);
+        let d2 = (p - q).len2();
+        if d2 == 0.0 {
+            return (0.0, p, q);
+        }
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+        }
     }
-    for (p0, p1) in edges(s) {
-        for (q0, q1) in edges(t) {
+    for (p0, p1) in s_edges {
+        for (q0, q1) in t_edges {
             let (a, b) = closest_on_segments(p0, p1, q0, q1);
-            keep(a, b);
+            let d2 = (a - b).len2();
+            if d2 == 0.0 {
+                return (0.0, a, b);
+            }
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = a;
+                best_b = b;
+            }
         }
     }
-    best
+    (best_d2.sqrt(), best_a, best_b)
 }
 
 #[cfg(test)]
@@ -359,16 +420,28 @@ mod tests {
             ("along an edge", grid(Vec3::new(40.0, 0.0, 0.0), y, x + z * 0.5, 40), true),
             ("above the floor", grid(Vec3::new(0.5, 0.25, 0.5), x, y, 40), false),
         ];
-        for (name, mesh, meets) in &cases {
-            let other = TriangleSet::new(mesh);
-            for limit in [f64::INFINITY, 1.0, 0.1, 0.0] {
-                let got = floor.closest(&other, limit);
-                assert_eq!(bits(got), bits(first_nearest(&floor, &other, limit)), "{name}, limit {limit}");
-                if *meets {
-                    assert_eq!(got.map(|c| c.distance), Some(0.0), "{name}, limit {limit}");
-                }
+        let others: Vec<_> = cases.iter().map(|(_, mesh, _)| TriangleSet::new(mesh)).collect();
+        std::thread::scope(|scope| {
+            for ((name, _, meets), other) in cases.iter().zip(&others) {
+                let floor = &floor;
+                scope.spawn(move || {
+                    // Walking every pair once gives the first global-minimum pair `best_all`:
+                    // for any `limit`, `first_nearest(..., limit)` is bit-for-bit identical to
+                    // `best_all.filter(|m| m.distance <= limit)`.
+                    let best_all = first_nearest(floor, other, f64::INFINITY);
+                    for limit in [f64::INFINITY, 1.0, 0.1, 0.0] {
+                        let got = floor.closest(other, limit);
+                        let want = best_all.filter(|m| m.distance <= limit);
+                        assert_eq!(bits(got), bits(want), "{name}, limit {limit}");
+                        if *meets {
+                            assert_eq!(got.map(|c| c.distance), Some(0.0), "{name}, limit {limit}");
+                        }
+                    }
+                });
+                scope.spawn(move || {
+                    assert_eq!(bits(other.closest(floor, 1.0)), bits(first_nearest(other, floor, 1.0)), "{name}, swapped");
+                });
             }
-            assert_eq!(bits(other.closest(&floor, 1.0)), bits(first_nearest(&other, &floor, 1.0)), "{name}, swapped");
-        }
+        });
     }
 }

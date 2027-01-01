@@ -21,7 +21,9 @@ use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
-use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+use crate::tools::{
+    ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, cached_tool_definition, cached_tool_definitions, call_tool_with_context,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::{call_tool_with, text_result};
 
@@ -921,20 +923,27 @@ impl Tools for Agent {
         if crate::plugin_tools::is_plugin_tool(name) {
             crate::plugin_tools::definition_for(self.backend.as_mut(), name)
         } else {
-            tool_definitions_with(self.listed).into_iter().find(|t| t["name"].as_str() == Some(name))
+            cached_tool_definition(self.listed, name).cloned()
         }
     }
 
     fn builtin_definitions(&mut self) -> Vec<Value> {
-        let mut tools = tool_definitions_with(self.listed);
+        let all = cached_tool_definitions(self.listed);
         if self.listed.conjure && self.listed.core_tools {
             let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CONJURE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+            all.iter()
+                .filter(|t| t["name"].as_str().is_some_and(|n| CONJURE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))))
+                .cloned()
+                .collect()
         } else if self.listed.core_tools {
             let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+            all.iter()
+                .filter(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))))
+                .cloned()
+                .collect()
+        } else {
+            all.to_vec()
         }
-        tools
     }
 
     fn set_session(&mut self, session: &str) {

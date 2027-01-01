@@ -108,13 +108,20 @@ impl GroundAo {
     }
 }
 
+struct AoPipelines {
+    prepass: OpaquePipelines,
+    term: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+}
+
 pub(super) struct Resources {
     pub layout: wgpu::BindGroupLayout,
     pub maps: Maps,
     size: [u32; 2],
-    prepass: OpaquePipelines,
-    term: wgpu::RenderPipeline,
-    blur: wgpu::RenderPipeline,
+    uniform: wgpu::BindGroupLayout,
+    module: wgpu::ShaderModule,
+    reversed: bool,
+    pipelines: Option<AoPipelines>,
 }
 
 fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -> Maps {
@@ -218,7 +225,8 @@ impl Resources {
         })
     }
 
-    /// The passes' pipelines and 1 x 1 stand-in maps, bound with `layout` ([`Resources::layout`]).
+    /// The 1 x 1 stand-in maps, bound with `layout` ([`Resources::layout`]); the six AO render
+    /// pipelines are compiled lazily on the first frame that actually enables ambient occlusion.
     pub fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -227,6 +235,15 @@ impl Resources {
         reversed: bool,
     ) -> Self {
         let layout = layout.clone();
+        let maps = maps(device, &layout, [1, 1]);
+        Self { layout, maps, size: [1, 1], uniform: uniform.clone(), module: module.clone(), reversed, pipelines: None }
+    }
+
+    fn build_pipelines(&self, device: &wgpu::Device) -> AoPipelines {
+        let layout = &self.layout;
+        let uniform = &self.uniform;
+        let module = &self.module;
+        let reversed = self.reversed;
         let prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sc_ao_prepass"),
             bind_group_layouts: &[Some(uniform)],
@@ -234,7 +251,7 @@ impl Resources {
         });
         let term_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sc_ao_term"),
-            bind_group_layouts: &[Some(uniform), None, Some(&layout)],
+            bind_group_layouts: &[Some(uniform), None, Some(layout)],
             immediate_size: 0,
         });
         let built = [Some(tri_layout())];
@@ -242,49 +259,39 @@ impl Resources {
         let placed = [Some(shared_layout()), Some(instance_layout())];
         let target = |format| [Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::RED })];
         let depth_and_normal = prepass_targets();
-        let opaque = |label, layout: &wgpu::PipelineLayout, fragment: &str, depth_write_enabled, compare| {
-            let pipeline = |source: TriSource| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module,
-                        entry_point: Some(source.entry()),
-                        buffers: match source {
-                            TriSource::Built => &built[..],
-                            TriSource::Planned => &evaluated[..],
-                            TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
-                        },
-                        compilation_options: Default::default(),
+        let make_prepass = |source: TriSource| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sc_ao_prepass"),
+                layout: Some(&prepass_layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(source.entry()),
+                    buffers: match source {
+                        TriSource::Built => &built[..],
+                        TriSource::Planned => &evaluated[..],
+                        TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
                     },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(depth_write_enabled),
-                        depth_compare: Some(depth_compare(reversed, compare)),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module,
-                        entry_point: Some(&source.fragment(fragment)),
-                        targets: &depth_and_normal,
-                        compilation_options: Default::default(),
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-            OpaquePipelines {
-                built: pipeline(TriSource::Built),
-                planned: pipeline(TriSource::Planned),
-                instanced: pipeline(TriSource::Instanced),
-                instanced_flat: pipeline(TriSource::InstancedFlat),
-            }
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::Less)),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(&source.fragment("fs_ao_depth")),
+                    targets: &depth_and_normal,
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         };
-        let prepass = opaque("sc_ao_prepass", &prepass_layout, "fs_ao_depth", true, wgpu::CompareFunction::Less);
-        // The term once per pixel of the maps, from the depth and normal the prepass left there.
         let screen = |label, fragment| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -303,10 +310,24 @@ impl Resources {
                 cache: None,
             })
         };
-        let term = screen("sc_ao_term", "fs_ao_term_screen");
-        let blur = screen("sc_ao_blur", "fs_ao_blur");
-        let maps = maps(device, &layout, [1, 1]);
-        Self { layout, maps, size: [1, 1], prepass, term, blur }
+        crate::concurrent::scope(device, |jobs| {
+            let p_built = jobs.spawn(|| make_prepass(TriSource::Built));
+            let p_planned = jobs.spawn(|| make_prepass(TriSource::Planned));
+            let p_inst = jobs.spawn(|| make_prepass(TriSource::Instanced));
+            let p_flat = jobs.spawn(|| make_prepass(TriSource::InstancedFlat));
+            let term = jobs.spawn(|| screen("sc_ao_term", "fs_ao_term_screen"));
+            let blur = jobs.spawn(|| screen("sc_ao_blur", "fs_ao_blur"));
+            AoPipelines {
+                prepass: OpaquePipelines {
+                    built: p_built.join(),
+                    planned: p_planned.join(),
+                    instanced: p_inst.join(),
+                    instanced_flat: p_flat.join(),
+                },
+                term: term.join(),
+                blur: blur.join(),
+            }
+        })
     }
 
     pub fn prepare(
@@ -328,6 +349,12 @@ impl Resources {
         }
         // The blur reads the frame's uniform through the first scene's bind (the model's).
         let Some(&(first, _)) = layers.first().filter(|_| enabled) else {
+            return;
+        };
+        if self.pipelines.is_none() {
+            self.pipelines = Some(self.build_pipelines(device));
+        }
+        let Some(pipelines) = self.pipelines.as_ref() else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -359,7 +386,7 @@ impl Resources {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        draw_opaque(&mut pass, &self.prepass, layers);
+        draw_opaque(&mut pass, &pipelines.prepass, layers);
         drop(pass);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sc_ao_term"),
@@ -369,7 +396,7 @@ impl Resources {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.term);
+        pass.set_pipeline(&pipelines.term);
         pass.set_bind_group(0, first, &[]);
         pass.set_bind_group(2, &self.maps.bind, &[]);
         pass.draw(0..3, 0..1);
@@ -382,7 +409,7 @@ impl Resources {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.blur);
+        pass.set_pipeline(&pipelines.blur);
         pass.set_bind_group(0, first, &[]);
         pass.set_bind_group(2, &self.maps.blur_bind, &[]);
         pass.draw(0..3, 0..1);

@@ -305,29 +305,92 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
             }
         }
     };
-    let mut pieces = Vec::new();
-    let sides = [(SpotSide::Upper, t_u, 1.0), (SpotSide::Lower, -first, -1.0)];
-    for (side, level, sense) in sides.into_iter().filter(|_| marks) {
-        let lift = scale(n, level);
-        let up = scale(n, sense);
-        let mut solids = Vec::new();
-        for &r in radii.iter().take(if edge_drawn { 3 } else { 2 }) {
-            let bodies =
-                loops(r, lift)?.iter().map(|outline| profiles::extrude_curves(outline, up, h, true)).collect::<std::result::Result<Vec<_>, _>>()?;
-            solids.push(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?);
+    let build_marks = || -> Result<Vec<SpotPiece>> {
+        if !marks {
+            return Ok(Vec::new());
         }
+        let lift = scale(n, t_u);
+        let zone_radii = &radii[..if edge_drawn { 3 } else { 2 }];
+        let build_zone = |r: f64| -> Result<Body> {
+            let bodies =
+                loops(r, lift)?.iter().map(|outline| profiles::extrude_curves(outline, n, h, true)).collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let solids: Vec<Body> = {
+            let mut results: Vec<Result<Body>> = Vec::with_capacity(zone_radii.len());
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(zone_radii.len());
+                for &r in zone_radii {
+                    let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, move || build_zone(r));
+                    handles.push((r, h));
+                }
+                for (r, h) in handles {
+                    match h {
+                        Ok(join) => match join.join() {
+                            Ok(res) => results.push(res),
+                            Err(_) => results.push(bad("a seam zone worker panicked")),
+                        },
+                        Err(_) => results.push(build_zone(r)),
+                    }
+                }
+            });
+            results.into_iter().collect::<Result<Vec<_>>>()?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let solids: Vec<Body> = zone_radii.iter().map(|&r| build_zone(r)).collect::<Result<Vec<_>>>()?;
+
         let mut solids = solids.into_iter();
         let (Some(core), Some(band)) = (solids.next(), solids.next()) else {
             return bad("a seam zone not built");
         };
-        let band_only = less(&band, &core)?;
-        pieces.push(SpotPiece { body: core, zone: SpotZone::Core, side });
-        pieces.push(SpotPiece { body: band_only, zone: SpotZone::Band, side });
-        if let Some(edge) = solids.next() {
-            pieces.push(SpotPiece { body: less(&edge, &band)?, zone: SpotZone::Edge, side });
+        let edge = solids.next();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (band_only, edge_only) = match edge.as_ref() {
+            Some(edge_body) => {
+                let mut band_res: Option<Result<Body>> = None;
+                let mut edge_res: Option<Result<Body>> = None;
+                std::thread::scope(|scope| {
+                    let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || less(edge_body, &band));
+                    band_res = Some(less(&band, &core));
+                    edge_res = Some(match h {
+                        Ok(join) => match join.join() {
+                            Ok(res) => res,
+                            Err(_) => bad("a seam zone cut worker panicked"),
+                        },
+                        Err(_) => less(edge_body, &band),
+                    });
+                });
+                let b = band_res.unwrap_or_else(|| bad("missing band cut"))?;
+                let e = edge_res.unwrap_or_else(|| bad("missing edge cut"))?;
+                (b, Some(e))
+            }
+            None => (less(&band, &core)?, None),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (band_only, edge_only) = (less(&band, &core)?, edge.as_ref().map(|e| less(e, &band)).transpose()?);
+
+        // Lower marks span [-first - h, -first] along n, an exact rigid translation of Upper
+        // ([t_u, t_u + h]) by -(t_u + first + h) * n.
+        let to_lower = affine::translation(scale(n, -(t_u + first + h)))?;
+        let lower_core = solidcraft_kernel::transform_matrix(&core, to_lower)?;
+        let lower_band = solidcraft_kernel::transform_matrix(&band_only, to_lower)?;
+        let lower_edge = edge_only.as_ref().map(|e| solidcraft_kernel::transform_matrix(e, to_lower)).transpose()?;
+
+        let mut out = Vec::with_capacity(if edge_only.is_some() { 6 } else { 4 });
+        out.push(SpotPiece { body: core, zone: SpotZone::Core, side: SpotSide::Upper });
+        out.push(SpotPiece { body: band_only, zone: SpotZone::Band, side: SpotSide::Upper });
+        if let Some(e) = edge_only {
+            out.push(SpotPiece { body: e, zone: SpotZone::Edge, side: SpotSide::Upper });
         }
-    }
-    if let Some(depths) = depths {
+        out.push(SpotPiece { body: lower_core, zone: SpotZone::Core, side: SpotSide::Lower });
+        out.push(SpotPiece { body: lower_band, zone: SpotZone::Band, side: SpotSide::Lower });
+        if let Some(e) = lower_edge {
+            out.push(SpotPiece { body: e, zone: SpotZone::Edge, side: SpotSide::Lower });
+        }
+        Ok(out)
+    };
+    let build_nugget = |depths: [f64; 2]| -> Result<SpotPiece> {
         let lens = Lens { n, quarter, a: radii[1], depths };
         let bodies = match seam.look {
             SeamLook::Band => lens.along(&laid, &notices)?,
@@ -337,8 +400,41 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
             }
         };
         let body = solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?;
-        pieces.push(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through });
-    }
+        Ok(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through })
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut pieces = match (marks, depths) {
+        (true, Some(d)) => {
+            let mut m_res: Option<Result<Vec<SpotPiece>>> = None;
+            let mut n_res: Option<Result<SpotPiece>> = None;
+            std::thread::scope(|scope| {
+                let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || build_nugget(d));
+                m_res = Some(build_marks());
+                n_res = Some(match h {
+                    Ok(join) => match join.join() {
+                        Ok(res) => res,
+                        Err(_) => bad("a seam nugget worker panicked"),
+                    },
+                    Err(_) => build_nugget(d),
+                });
+            });
+            let mut out = m_res.unwrap_or_else(|| bad("missing seam marks"))?;
+            out.push(n_res.unwrap_or_else(|| bad("missing seam nugget"))?);
+            out
+        }
+        (true, None) => build_marks()?,
+        (false, Some(d)) => vec![build_nugget(d)?],
+        (false, None) => Vec::new(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut pieces = {
+        let mut out = build_marks()?;
+        if let Some(d) = depths {
+            out.push(build_nugget(d)?);
+        }
+        out
+    };
+    let _ = &mut pieces;
     Ok(Seam { pieces, notices })
 }
 
@@ -885,33 +981,97 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam>
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };
-    let mut pieces = Vec::new();
-    for (side, s, face) in [(SpotSide::Upper, upper, upper.far), (SpotSide::Lower, lower, lower.near)] {
+    let mut active_zones: Vec<(SpotZone, f64)> = Vec::with_capacity(3);
+    let mut prev_r = 0.0_f64;
+    for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
+        if outer - prev_r >= tol {
+            active_zones.push((zone, outer));
+            prev_r = outer;
+        }
+    }
+    // Build the widest column and every active zone column once, shared by both outer faces.
+    let mut col_radii = Vec::with_capacity(active_zones.len() + 1);
+    col_radii.push(radii[2] + h);
+    for &(_, outer) in &active_zones {
+        col_radii.push(outer);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut cols: Vec<Body> = {
+        let laid_ref: &[Laid] = &laid;
+        let q_ref = &quarter;
+        let mut results: Vec<Result<Body>> = Vec::with_capacity(col_radii.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(col_radii.len());
+            for &r in &col_radii {
+                let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, move || column(laid_ref, u, q_ref, r, reach));
+                handles.push((r, h));
+            }
+            for (r, h) in handles {
+                match h {
+                    Ok(join) => match join.join() {
+                        Ok(res) => results.push(res),
+                        Err(_) => results.push(bad("a seam column worker panicked")),
+                    },
+                    Err(_) => results.push(column(laid_ref, u, q_ref, r, reach)),
+                }
+            }
+        });
+        results.into_iter().collect::<Result<Vec<_>>>()?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut cols: Vec<Body> = col_radii.iter().map(|&r| column(&laid, u, &quarter, r, reach)).collect::<Result<Vec<_>>>()?;
+    let wide_col = cols.remove(0);
+    let zone_cols: Vec<(SpotZone, Body)> = active_zones.into_iter().map(|(z, _)| z).zip(cols).collect();
+
+    let build_side = |side: SpotSide, s: &SpotSheet, face: usize| -> Result<Vec<SpotPiece>> {
         let Some(&b) = sheets.get(s.sheet) else {
             return bad("a sheet of the site not in the list");
         };
         let sheet = face_sheet(b, face, tol)?;
-        let Some(patch) = solidcraft_kernel::boolean(&sheet, &column(&laid, u, &quarter, radii[2] + h, reach)?, BoolOp::Intersect)? else {
+        let Some(patch) = solidcraft_kernel::boolean(&sheet, &wide_col, BoolOp::Intersect)? else {
             return bad("a seam's part of a face that came out empty");
         };
         let mut rest = thicken(&patch, h, false)?;
-        let (mut inside, mut inner): (Option<Body>, f64) = (None, 0.0);
-        for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
-            // an edge zone held to the band's width (no room past it) is not drawn
-            if outer - inner < tol {
-                continue;
+        let mut inside: Option<&Body> = None;
+        let mut out = Vec::with_capacity(zone_cols.len());
+        for (zone, col) in &zone_cols {
+            if let Some(prev) = inside.take() {
+                rest = less(&rest, prev)?;
             }
-            if let Some(col) = inside.take() {
-                rest = less(&rest, &col)?;
-            }
-            let col = column(&laid, u, &quarter, outer, reach)?;
-            let Some(body) = solidcraft_kernel::boolean(&rest, &col, BoolOp::Intersect)? else {
+            let Some(body) = solidcraft_kernel::boolean(&rest, col, BoolOp::Intersect)? else {
                 return bad("a seam mark zone that came out empty");
             };
-            pieces.push(SpotPiece { body, zone, side });
-            (inside, inner) = (Some(col), outer);
+            out.push(SpotPiece { body, zone: *zone, side });
+            inside = Some(col);
         }
-    }
+        Ok(out)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let pieces = {
+        let mut upper_res: Option<Result<Vec<SpotPiece>>> = None;
+        let mut lower_res: Option<Result<Vec<SpotPiece>>> = None;
+        std::thread::scope(|scope| {
+            let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || build_side(SpotSide::Lower, lower, lower.near));
+            upper_res = Some(build_side(SpotSide::Upper, upper, upper.far));
+            lower_res = Some(match h {
+                Ok(join) => match join.join() {
+                    Ok(res) => res,
+                    Err(_) => bad("a seam side worker panicked"),
+                },
+                Err(_) => build_side(SpotSide::Lower, lower, lower.near),
+            });
+        });
+        let mut out = upper_res.unwrap_or_else(|| bad("missing upper seam marks"))?;
+        out.extend(lower_res.unwrap_or_else(|| bad("missing lower seam marks"))?);
+        out
+    };
+    #[cfg(target_arch = "wasm32")]
+    let pieces = {
+        let mut out = build_side(SpotSide::Upper, upper, upper.far)?;
+        out.extend(build_side(SpotSide::Lower, lower, lower.near)?);
+        out
+    };
     Ok(Seam { pieces, notices })
 }
 

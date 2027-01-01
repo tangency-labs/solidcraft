@@ -234,10 +234,13 @@ impl Resources {
                     cache: None,
                 })
             };
-        let mask_pipeline = make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(tri_layout())]);
-        let planned_pipeline = make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(planned_layout()), Some(color_layout())]);
-        let instanced_pipeline = make(&mask_layout, &mask_shader, "vs_mask_inst", "fs_mask", &[Some(shared_layout()), Some(instance_layout())]);
-        let blur = make(&blur_layout, &blur_shader, "vs_blur", "fs_blur", &[]);
+        let (mask_pipeline, planned_pipeline, instanced_pipeline, blur) = crate::concurrent::scope(device, |jobs| {
+            let m = jobs.spawn(|| make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(tri_layout())]));
+            let p = jobs.spawn(|| make(&mask_layout, &mask_shader, "vs_mask", "fs_mask", &[Some(planned_layout()), Some(color_layout())]));
+            let i = jobs.spawn(|| make(&mask_layout, &mask_shader, "vs_mask_inst", "fs_mask", &[Some(shared_layout()), Some(instance_layout())]));
+            let b = jobs.spawn(|| make(&blur_layout, &blur_shader, "vs_blur", "fs_blur", &[]));
+            (m.join(), p.join(), i.join(), b.join())
+        });
         Some(Self {
             #[cfg(test)]
             generation: 0,

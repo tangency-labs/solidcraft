@@ -8,7 +8,7 @@
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 mod accent;
 mod palettes;
@@ -38,9 +38,11 @@ thread_local! {
     static VISION: Cell<ColorVision> = const { Cell::new(ColorVision::Off) };
     /// The palette of a theme file (`theme_files`) in place of the built-in one of its base
     /// (dark or light), per thread like the rest. `None`: the built-in palettes.
-    static CUSTOM: Cell<Option<Custom>> = const { Cell::new(None) };
+    static CUSTOM: RefCell<Option<Custom>> = const { RefCell::new(None) };
+    /// Fast flag guarding `PANEL_TOKENS` so the 99.9% common path never borrows or copies `Tokens`.
+    static HAS_PANEL_TOKENS: Cell<bool> = const { Cell::new(false) };
     /// Paint-only panel palette. It never changes authored theme state or cache generations.
-    static PANEL_TOKENS: Cell<Option<Tokens>> = const { Cell::new(None) };
+    static PANEL_TOKENS: RefCell<Option<Tokens>> = const { RefCell::new(None) };
     static CUSTOM_GENERATION: Cell<u64> = const { Cell::new(0) };
     /// The application bar's logo in the theme's accent instead of its own logo colours
     /// (Preferences › Interface › Logo), per thread like the rest.
@@ -55,7 +57,12 @@ thread_local! {
     static CLASSIC_VIEW: Cell<bool> = const { Cell::new(false) };
     /// The last published frame, guarded by every palette input so another app/context cannot
     /// reuse it after changing the thread's theme. Resolution/fade state lives in that context.
-    static PUBLISHED: Cell<Option<PublishedTab>> = const { Cell::new(None) };
+    static PUBLISHED: RefCell<Option<PublishedTab>> = const { RefCell::new(None) };
+    /// Per-thread cache of [`Tokens::base_in`] keyed by `(Environment, ColorVision)` so repeated
+    /// lookups without a published tab avoid recomputing themed/vision/viewport palettes.
+    static BASE_CACHE: RefCell<Option<(Environment, ColorVision, Tokens)>> = const { RefCell::new(None) };
+    /// Per-thread cache of [`Tokens::view`] fallback keyed by `Environment`.
+    static VIEW_CACHE: RefCell<Option<(Environment, Tokens)>> = const { RefCell::new(None) };
 }
 
 /// Every input of the thread's theme state: a palette resolved under one is stale under another.
@@ -395,7 +402,15 @@ pub struct Custom {
 /// that changed anything (the visuals follow on the next [`apply`]). This sets tokens only: a host with an icon
 /// renderer sets that renderer's palette with it (SolidCraft: `theme::set_file_palette`).
 pub fn set_custom(custom: Option<Custom>) -> bool {
-    let changed = CUSTOM.with(|c| c.replace(custom) != custom);
+    let changed = CUSTOM.with(|c| {
+        let mut slot = c.borrow_mut();
+        if *slot == custom {
+            false
+        } else {
+            *slot = custom;
+            true
+        }
+    });
     if changed {
         CUSTOM_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
     }
@@ -476,7 +491,7 @@ pub fn file_view_from_theme(t: &mut Tokens, dark: bool, set: impl Fn(&str) -> bo
 
 /// The theme file palette [`set_custom`] last set on this thread.
 pub fn custom() -> Option<Custom> {
-    CUSTOM.get()
+    CUSTOM.with(|c| *c.borrow())
 }
 
 /// Draw with `tokens` as the theme's palette for the current base until the returned guard drops, which restores the
@@ -489,7 +504,7 @@ pub fn scoped_tokens(tokens: Tokens) -> impl Drop {
             set_custom(self.0);
         }
     }
-    let restore = Restore(CUSTOM.get());
+    let restore = Restore(custom());
     set_custom(Some(Custom { dark: is_dark(), tokens }));
     restore
 }
@@ -507,10 +522,13 @@ pub fn scoped_panel_tokens(tokens: Tokens) -> impl Drop {
     }
     impl Drop for Restore {
         fn drop(&mut self) {
-            PANEL_TOKENS.set(self.previous);
+            HAS_PANEL_TOKENS.set(self.previous.is_some());
+            PANEL_TOKENS.with(|p| *p.borrow_mut() = self.previous);
         }
     }
-    Restore { previous: PANEL_TOKENS.replace(Some(tokens)), _thread: std::marker::PhantomData }
+    let previous = PANEL_TOKENS.with(|p| p.borrow_mut().replace(tokens));
+    HAS_PANEL_TOKENS.set(true);
+    Restore { previous, _thread: std::marker::PhantomData }
 }
 
 /// A tab's selection colours. This is deliberately separate from the global widget style:
@@ -952,13 +970,14 @@ pub fn viewport_background() -> Option<ViewBackground> {
 
 /// Publish this frame's tab palettes, or forget them (`None`) when the host's theme changes.
 pub fn set_published(published: Option<PublishedTab>) {
-    PUBLISHED.set(published);
+    PUBLISHED.with(|p| *p.borrow_mut() = published);
 }
 
 /// Whether the published theme opts into per-tab surfaces. Render's unauthored preview uses
 /// this cached policy; it must retain its existing scene backplate when the option is absent/off.
 pub fn tab_surfaces_enabled() -> bool {
-    PUBLISHED.get().is_some_and(|p| p.environment == Environment::current() && p.tab_surfaces)
+    let env = Environment::current();
+    PUBLISHED.with(|p| p.borrow().as_ref().is_some_and(|p| p.environment == env && p.tab_surfaces))
 }
 
 /// A kind of line on a drawing sheet that has its own screen colour (#18989): its place in
@@ -1591,39 +1610,62 @@ impl Tokens {
     /// [`Tokens::get`] in another colour vision mode: the Colour vision preference previews the
     /// mode being chosen before it is applied (#7152).
     pub fn get_in(mode: ColorVision) -> Tokens {
-        if let Some(tokens) = PANEL_TOKENS.get() {
+        if HAS_PANEL_TOKENS.get()
+            && let Some(tokens) = PANEL_TOKENS.with(|p| *p.borrow())
+        {
             return tokens;
         }
-        if let Some(published) = PUBLISHED.get().filter(|p| p.environment == Environment::current()) {
-            if mode == published.environment.vision {
-                return published.tokens;
+        let env = Environment::current();
+        if let Some(tokens) = PUBLISHED.with(|p| {
+            let guard = p.borrow();
+            let published = guard.as_ref().filter(|p| p.environment == env && mode == p.environment.vision)?;
+            Some(published.tokens)
+        }) {
+            return tokens;
+        }
+        let mut tokens = Self::base_in_env(env, mode);
+        PUBLISHED.with(|p| {
+            if let Some(published) = p.borrow().as_ref().filter(|p| p.environment == env) {
+                Surfaces::of(published.tokens).apply(&mut tokens);
             }
-            let mut tokens = Self::base_in(mode);
-            Surfaces::of(published.tokens).apply(&mut tokens);
-            return tokens;
-        }
-        Self::base_in(mode)
+        });
+        tokens
     }
 
     /// Unanimated colours for geometry cache keys: fading backgrounds must not rebuild bodies.
     pub fn base() -> Tokens {
-        Self::base_in(vision())
+        let env = Environment::current();
+        Self::base_in_env(env, env.vision)
     }
 
-    fn base_in(mode: ColorVision) -> Tokens {
-        let window = Tokens::themed(is_dark(), mode);
+    fn base_in_env(env: Environment, mode: ColorVision) -> Tokens {
+        if let Some(tokens) = BASE_CACHE.with(|c| {
+            let guard = c.borrow();
+            guard.as_ref().filter(|(e, m, _)| *e == env && *m == mode).map(|(_, _, t)| *t)
+        }) {
+            return tokens;
+        }
+        let window = Tokens::themed(env.dark, mode);
         let tokens = Tokens::viewport_own(mode).map_or(window, |view| window.with_viewport(view));
-        tokens.with_background(viewport_background())
+        let tokens = tokens.with_background(env.background);
+        BASE_CACHE.with(|c| *c.borrow_mut() = Some((env, mode, tokens)));
+        tokens
     }
 
     /// The tokens of the 3D view's side (#4146), for a window colour drawn straight onto the view
     /// with nothing behind it (a status line, a label or a warning beside the geometry), so it
     /// reads on the view's background. As [`Tokens::get`] unless the view has its own side.
     pub fn view() -> Tokens {
-        if let Some(published) = PUBLISHED.get().filter(|p| p.environment == Environment::current()) {
-            return published.view;
+        let env = Environment::current();
+        if let Some(view) = PUBLISHED.with(|p| p.borrow().as_ref().filter(|p| p.environment == env).map(|p| p.view)) {
+            return view;
         }
-        Tokens::viewport_own(vision()).unwrap_or_else(|| Tokens::themed(is_dark(), vision())).with_background(viewport_background())
+        if let Some(view) = VIEW_CACHE.with(|c| c.borrow().as_ref().filter(|(e, _)| *e == env).map(|(_, t)| *t)) {
+            return view;
+        }
+        let view = Tokens::viewport_own(env.vision).unwrap_or_else(|| Tokens::themed(env.dark, env.vision)).with_background(env.background);
+        VIEW_CACHE.with(|c| *c.borrow_mut() = Some((env, view)));
+        view
     }
 
     /// The fill behind quiet text drawn straight onto the view, and the text's colour (#36534): the
@@ -1870,8 +1912,8 @@ impl Tokens {
     /// The tokens of a theme and colour vision mode: a theme file's palette when one is on for
     /// that base ([`set_custom`]), else the built-in one; the colour vision mode on top.
     pub fn themed(dark: bool, mode: ColorVision) -> Tokens {
-        let custom = CUSTOM.get().filter(|c| c.dark == dark).map(|c| c.tokens);
-        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() }).with_classic_view(dark);
+        let custom = CUSTOM.with(|c| c.borrow().as_ref().filter(|c| c.dark == dark).map(|c| c.tokens));
+        let t = custom.unwrap_or_else(|| if dark { Tokens::dark() } else { Tokens::light() }).with_classic_view(dark);
         let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
         t.with_vision(dark, mode)
     }

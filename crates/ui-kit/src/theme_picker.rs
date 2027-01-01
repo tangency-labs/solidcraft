@@ -291,22 +291,24 @@ pub fn theme_slot(ui: &mut Ui, slot: &ThemeSlot<'_>) -> Response {
         return super::settings_search::hidden_response(ui);
     }
     let (r, response) = ui.allocate_exact_size(vec2(slot.width.max(0.0), t.space_24 * 2.0 + t.space_16), Sense::click());
-    ui.painter().rect(
-        r,
-        t.radius_lg,
-        if slot.aimed { t.selected_bg } else { t.control_fill },
-        Stroke::new(if slot.aimed { 2.0 } else { 1.0 }, if slot.aimed { t.form_primary } else { t.dialog_border }),
-        StrokeKind::Inside,
-    );
-    let thumbnail = Rect::from_min_size(r.min + vec2(t.space_10, t.space_10), vec2(t.space_24 * 2.0 + t.space_16, t.space_24 * 2.0 - t.space_8));
-    paint_theme_thumbnail_rounded(ui.painter(), thumbnail, &slot.sample, (f32::from(t.radius_lg) - if slot.aimed { 2.0 } else { 1.0 }).max(0.0));
-    let x = thumbnail.right() + t.space_10;
-    let icon = Rect::from_min_size(pos2(x, r.top() + t.space_10), vec2(t.space_12, t.space_12));
-    glyph(ui.painter(), icon, if slot.night { ThemeGlyph::Moon } else { ThemeGlyph::Sun }, t.form_dim);
-    let p = ui.painter().with_clip_rect(r.shrink(t.space_8).intersect(ui.clip_rect()));
-    p.text(pos2(icon.right() + t.space_4, icon.center().y), Align2::LEFT_CENTER, slot.title, FontId::proportional(t.font_small), t.form_dim);
-    p.text(pos2(x, r.bottom() - t.space_16 - t.space_4), Align2::LEFT_CENTER, slot.name, crate::type_face::semibold(t.font_label), t.form_ink);
-    p.text(pos2(r.right() - t.space_10, r.center().y), Align2::RIGHT_CENTER, slot.hint, FontId::proportional(t.font_small), t.form_dim);
+    if ui.is_rect_visible(r) {
+        ui.painter().rect(
+            r,
+            t.radius_lg,
+            if slot.aimed { t.selected_bg } else { t.control_fill },
+            Stroke::new(if slot.aimed { 2.0 } else { 1.0 }, if slot.aimed { t.form_primary } else { t.dialog_border }),
+            StrokeKind::Inside,
+        );
+        let thumbnail = Rect::from_min_size(r.min + vec2(t.space_10, t.space_10), vec2(t.space_24 * 2.0 + t.space_16, t.space_24 * 2.0 - t.space_8));
+        paint_theme_thumbnail_rounded(ui.painter(), thumbnail, &slot.sample, (f32::from(t.radius_lg) - if slot.aimed { 2.0 } else { 1.0 }).max(0.0));
+        let x = thumbnail.right() + t.space_10;
+        let icon = Rect::from_min_size(pos2(x, r.top() + t.space_10), vec2(t.space_12, t.space_12));
+        glyph(ui.painter(), icon, if slot.night { ThemeGlyph::Moon } else { ThemeGlyph::Sun }, t.form_dim);
+        let p = ui.painter().with_clip_rect(r.shrink(t.space_8).intersect(ui.clip_rect()));
+        p.text(pos2(icon.right() + t.space_4, icon.center().y), Align2::LEFT_CENTER, slot.title, FontId::proportional(t.font_small), t.form_dim);
+        p.text(pos2(x, r.bottom() - t.space_16 - t.space_4), Align2::LEFT_CENTER, slot.name, crate::type_face::semibold(t.font_label), t.form_ink);
+        p.text(pos2(r.right() - t.space_10, r.center().y), Align2::RIGHT_CENTER, slot.hint, FontId::proportional(t.font_small), t.form_dim);
+    }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), slot.aimed, slot.title));
     super::settings_search::remember(ui, slot.title, r);
     super::settings_search::follow(ui, slot.title, r);
@@ -345,34 +347,40 @@ pub fn theme_card(ui: &mut Ui, card: &ThemeCard<'_>, width: f32) -> Response {
         return response;
     }
     let r = response.rect;
+    let visible = ui.is_rect_visible(r);
     let size = t.space_16 + t.space_2;
-    let badge_width = if card.high { t.space_10 * 2.0 + t.space_2 + t.space_4 * 2.0 } else { size };
-    let badge = Rect::from_min_size(r.min + vec2(t.space_8, t.space_8), vec2(badge_width, size));
-    let dark = Tokens::dark();
-    ui.painter().rect_filled(badge, size / 2.0, dark.panel.gamma_multiply(0.85));
-    let tone = Rect::from_center_size(pos2(badge.left() + t.space_4 + t.space_10 / 2.0, badge.center().y), vec2(t.space_10, t.space_10));
-    glyph(ui.painter(), tone, if card.dark { ThemeGlyph::Moon } else { ThemeGlyph::Sun }, dark.text);
-    if card.high {
-        glyph(ui.painter(), tone.translate(vec2(t.space_12, 0.0)), ThemeGlyph::Contrast, dark.text);
-    }
-    let mut x = r.right() - t.space_8 - size / 2.0;
-    for kind in [
-        card.night.then_some(ThemeGlyph::Moon),
-        card.day.then_some(ThemeGlyph::Sun),
-        (card.selected && !card.day && !card.night).then_some(ThemeGlyph::Check),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let centre = pos2(x, badge.center().y);
-        ui.painter().circle_filled(centre, size / 2.0, t.form_primary);
-        glyph(ui.painter(), Rect::from_center_size(centre, vec2(t.space_10 + 1.0, t.space_10 + 1.0)), kind, t.on_accent);
-        x -= size + t.space_2;
+    if visible {
+        const DARK_PANEL: Color32 = Tokens::dark().panel;
+        const DARK_TEXT: Color32 = Tokens::dark().text;
+        let badge_width = if card.high { t.space_10 * 2.0 + t.space_2 + t.space_4 * 2.0 } else { size };
+        let badge = Rect::from_min_size(r.min + vec2(t.space_8, t.space_8), vec2(badge_width, size));
+        ui.painter().rect_filled(badge, size / 2.0, DARK_PANEL.gamma_multiply(0.85));
+        let tone = Rect::from_center_size(pos2(badge.left() + t.space_4 + t.space_10 / 2.0, badge.center().y), vec2(t.space_10, t.space_10));
+        glyph(ui.painter(), tone, if card.dark { ThemeGlyph::Moon } else { ThemeGlyph::Sun }, DARK_TEXT);
+        if card.high {
+            glyph(ui.painter(), tone.translate(vec2(t.space_12, 0.0)), ThemeGlyph::Contrast, DARK_TEXT);
+        }
+        let mut x = r.right() - t.space_8 - size / 2.0;
+        for kind in [
+            card.night.then_some(ThemeGlyph::Moon),
+            card.day.then_some(ThemeGlyph::Sun),
+            (card.selected && !card.day && !card.night).then_some(ThemeGlyph::Check),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let centre = pos2(x, badge.center().y);
+            ui.painter().circle_filled(centre, size / 2.0, t.form_primary);
+            glyph(ui.painter(), Rect::from_center_size(centre, vec2(t.space_10 + 1.0, t.space_10 + 1.0)), kind, t.on_accent);
+            x -= size + t.space_2;
+        }
     }
     if let Some(help) = card.options {
-        let centre = pos2(r.right() - t.space_8 - size / 2.0, r.top() + t.space_4 + (width - t.space_8) * 76.0 / 124.0 - size / 2.0);
-        ui.painter().circle_filled(centre, size / 2.0, t.form_primary);
-        crate::icons::paint_ink(ui.painter(), Rect::from_center_size(centre, vec2(t.space_12, t.space_12)), "settings", t.on_accent);
+        if visible {
+            let centre = pos2(r.right() - t.space_8 - size / 2.0, r.top() + t.space_4 + (width - t.space_8) * 76.0 / 124.0 - size / 2.0);
+            ui.painter().circle_filled(centre, size / 2.0, t.form_primary);
+            crate::icons::paint_ink(ui.painter(), Rect::from_center_size(centre, vec2(t.space_12, t.space_12)), "settings", t.on_accent);
+        }
         return response.backing_on_hover_text(help);
     }
     response

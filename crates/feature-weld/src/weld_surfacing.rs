@@ -222,10 +222,12 @@ pub fn surfacing(
             Some(b) => solidcraft_kernel::boolean(&reach, b, BoolOp::Cut)?.ok_or(SurfacingRefusal::Invalid("a surfacing layer left empty"))?,
             None => reach.clone(),
         };
-        below = Some(match below {
-            Some(b) => solidcraft_kernel::union_all(&[&b, &layer])?,
-            None => reach,
-        });
+        if !top {
+            below = Some(match below {
+                Some(b) => solidcraft_kernel::union_all(&[&b, &layer])?,
+                None => reach,
+            });
+        }
         layers.push(layer);
     }
     Ok(Surfacing { layers, notices })
@@ -295,6 +297,17 @@ fn snapped(prism: Body, outer: &Body, t: f64, settings: &WeldSettings, level: Le
     let Ok(grown) = solidcraft_kernel::offset_faces(&prism, &at, within) else {
         return Ok(Some(prism));
     };
+    let (rb, gb) = (rest.exact_bounds()?, grown.exact_bounds()?);
+    let slack = tol.max(1e-3);
+    if rb.min.x < gb.min.x - slack
+        || rb.max.x > gb.max.x + slack
+        || rb.min.y < gb.min.y - slack
+        || rb.max.y > gb.max.y + slack
+        || rb.min.z < gb.min.z - slack
+        || rb.max.z > gb.max.z + slack
+    {
+        return Ok(Some(prism));
+    }
     if solidcraft_kernel::boolean(&rest, &grown, BoolOp::Cut)?.is_none() {
         notices.push(SurfacingNotice::RegionSnapped { within });
         return Ok(None);
