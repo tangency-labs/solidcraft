@@ -743,8 +743,8 @@ fn a_fillet_is_reduced_on_the_designs_own_kernel() {
     }
 }
 
-/// The probe, with a limit on the work of one call that a cylinder is past, and a box 7 long too where
-/// `tired` (an older version of it made that one).
+/// The probe, with a limit on the work of one call that a cylinder is past, and the box that ends at
+/// x = 107 too where `tired` (an older version of it made that one).
 #[derive(Debug)]
 struct LimitedProbe {
     tired: bool,
@@ -759,7 +759,7 @@ impl solidcraft_kernel::api::HeldKernel for LimitedProbe {
     }
     fn primitive(&self, p: &solidcraft_kernel::api::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         let past = match p {
-            Primitive::Box { a, b } => self.tired && (b.x - a.x).abs() == 7.0,
+            Primitive::Box { b, .. } => self.tired && b.x == 107.0,
             _ => true,
         };
         if past {
@@ -800,7 +800,8 @@ fn a_step_out_of_work_opens_the_design_with_its_saved_bodies() {
 }
 
 /// A design saved on a kernel whose later version runs out of work on one of its steps keeps that
-/// step's body as it was saved, and the open says so, with the limit. The body is a box of 7 x 5 x 5 = 175 mm³.
+/// step's body as it was saved, and the open says so, with the limit. The body is a box of 7 x 5 x 5 mm
+/// from (100, 0, 0).
 #[test]
 fn a_step_out_of_work_keeps_the_body_the_kernel_saved() {
     use solidcraft_doc::kernel_stamp::DesignKernel;
@@ -823,5 +824,5 @@ fn a_step_out_of_work_keeps_the_body_the_kernel_saved() {
     let state = s.model.state();
     let small = state.body("Small").unwrap_or_else(|| panic!("the saved body is kept: {said}"));
     let bounds = small.body.exact_bounds().unwrap();
-    assert_eq!(<[f64; 3]>::from(bounds.max - bounds.min), [7.0, 5.0, 5.0], "{said}");
+    assert_eq!([bounds.min, bounds.max].map(<[f64; 3]>::from), [[100.0, 0.0, 0.0], [107.0, 5.0, 5.0]], "{said}");
 }
