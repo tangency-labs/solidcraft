@@ -3912,6 +3912,78 @@ mod export_rows {
         }
     }
 
+    /// The view from above with whole bodies picked in it, for [`right_click_pin`].
+    fn from_above() -> Design {
+        let mut d = design();
+        d.h.app.ui.show_browser = true;
+        d.h.app.ui.pick_mode = solidcraft_engine::PickMode::Bodies;
+        d.h.call("ui.view", json!({"view": "top"}));
+        d.h.call("ui.view", json!({"view": "fit"}));
+        d.h.settle();
+        d
+    }
+
+    /// Right-click the body Pin in the view, which opens the view's menu.
+    fn right_click_pin(d: &mut Design) {
+        d.h.step(&json!({"click": {"world": [45, 5, 10]}, "button": "right"})).unwrap();
+        d.h.frames(3);
+        let open = d.h.app.viewport.context_menu.is_some();
+        assert!(open && d.h.app.menu.target == Target::Viewport, "{:?}", d.h.app.menu.target);
+        assert_eq!(d.h.app.session.selection, [body("Pin")]);
+    }
+
+    /// A right-click in the view on a body that isn't selected is about that body alone, as a click
+    /// on it is: the design or a component picked in the Browser before lets go.
+    #[test]
+    fn a_right_click_in_the_view_writes_only_the_body_it_is_on() {
+        let mut d = from_above();
+        for picked in [0, d.bracket] {
+            d.h.app.run("select.clear", json!({})).unwrap();
+            if picked == 0 {
+                d.h.step(&json!({"click": {"handle": "row:Assembly"}})).unwrap();
+                d.h.frames(2);
+            } else {
+                d.h.app.tree.picked_components = vec![picked];
+            }
+            assert_eq!((d.h.app.session.selection.len(), d.h.app.tree.picked_components.as_slice()), (0, &[picked][..]));
+            right_click_pin(&mut d);
+            for id in ["ui.saveMesh", "ui.sendToSlicer"] {
+                assert_eq!(row(&d, &Target::Viewport, id).params.unwrap()["bodies"], json!(["Pin"]), "{id} with {picked}");
+            }
+            assert_eq!(d.export(&Target::Viewport), ("Pin.step".to_string(), written(&[("Pin", 40)])), "with {picked}");
+            assert!(d.h.app.tree.picked_components.is_empty(), "{picked} let go");
+            context_menu::close(&mut d.h.app);
+            d.h.frames(2);
+        }
+    }
+
+    /// A right-click in the view on a selected body keeps the whole selection, the components
+    /// picked in the Browser with it: all of them go into the file.
+    #[test]
+    fn a_right_click_on_a_selected_body_keeps_the_component_picked_with_it() {
+        let mut d = from_above();
+        d.select(&[body("Pin")]);
+        d.h.app.tree.picked_components = vec![d.bracket];
+        right_click_pin(&mut d);
+        assert_eq!(d.h.app.tree.picked_components, [d.bracket]);
+        assert_eq!(d.export(&Target::Viewport), ("Assembly.step".to_string(), written(&[&[("Pin", 40)], &PLACED[..]].concat())));
+    }
+
+    /// Select Other picks instead of the right-click: what was selected before is back, and with it
+    /// the components picked in the Browser.
+    #[test]
+    fn select_other_picks_the_components_again_that_the_right_click_let_go() {
+        let mut d = from_above();
+        d.select(&[body("Lid")]);
+        d.h.app.tree.picked_components = vec![d.bracket];
+        right_click_pin(&mut d);
+        assert!(d.h.app.tree.picked_components.is_empty());
+        context_menu::pick(&mut d.h.app, "Select Other…").unwrap();
+        d.h.frames(2);
+        assert!(crate::select_other::is_open(&d.h.app));
+        assert_eq!((d.h.app.session.selection.as_slice(), d.h.app.tree.picked_components.as_slice()), (&[body("Lid")][..], &[d.bracket][..]));
+    }
+
     /// Below a placement a row takes that placement only, however deep: Bracket holds the component
     /// Clip in a group, and Clip holds one body. A group takes the groups inside it.
     #[test]

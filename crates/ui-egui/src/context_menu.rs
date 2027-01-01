@@ -4310,7 +4310,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         // The mark took the selection's place: Select Other goes back to what was selected before.
         if picks {
-            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+            app.menu.picked =
+                Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default(), components: Vec::new() });
         }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
@@ -4411,7 +4412,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
 }
 
 /// A right-click on something not selected selects it first, so the menu is about what is under
-/// the cursor; something already in the selection keeps the whole selection.
+/// the cursor; something already in the selection keeps the whole selection. Components picked in the
+/// Browser let go with the selection replaced, as on a click. A sheet's menu leaves them picked.
 fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
     if !in_selection(app, &sel) {
         let ink_paths = app
@@ -4422,8 +4424,10 @@ fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
             .map(|(key, path)| (key.clone(), path.clone()))
             .collect();
         let items = crate::sketch_group_tree::whole_groups(&app.session, vec![sel]);
-        let _ = app.run("select.set", json!({ "items": items }));
-        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
+        let replaced = app.run("select.set", json!({ "items": items })).is_ok();
+        let components =
+            if replaced && !crate::drawing_workspace::active(app) { std::mem::take(&mut app.tree.picked_components) } else { Vec::new() };
+        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths, components });
     }
 }
 
@@ -4432,6 +4436,8 @@ struct MenuSelection {
     before: Vec<Sel>,
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
+    /// The components picked in the Browser that let go.
+    components: Vec<u64>,
 }
 
 /// [`open`] in the Drawing workspace: `under` is what the sheet page found under the pointer, or
@@ -4463,7 +4469,8 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.radial = false;
 }
 
-/// Restore the selection made automatically when opening a right-click menu at `at`.
+/// Restore the selection a right-click menu opened at `at` replaced, with the components picked in the
+/// Browser then.
 pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
     if let Some(picked) = app.menu.picked.take()
         && picked.at == at
@@ -4471,6 +4478,7 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        app.tree.picked_components.extend(picked.components);
         if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
             crate::drawing_sheet_page::auto_marks::clear(app);
         }

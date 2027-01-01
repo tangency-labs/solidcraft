@@ -829,8 +829,10 @@ fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one()
     };
     let undo = h.app.session.undo.len();
 
+    h.app.tree.picked_components = vec![0];
     right_click(&mut h, at, false);
     assert_eq!(picked(&h), [note], "the right-click selects the note, the smaller of the two");
+    assert_eq!(h.app.tree.picked_components, [0], "what is picked in the model's Browser stays");
     assert_eq!(others(&mut h), ["Note 1".to_owned(), view_name.clone()]);
     assert!(picked(&h).is_empty(), "the list picks instead of the right-click");
     // The row under the pointer lights its object alone.
