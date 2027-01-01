@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/graze-cylinder-slope-join-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a triangular prism joined with a cylinder that barely passes one of its faces, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/shell-spline-joint-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: an outline of two cubic curves and two lines, extruded and shelled, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

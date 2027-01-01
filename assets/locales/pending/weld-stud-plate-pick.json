@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.weld.pick.plate": "Pick the plate's face"
+  },
+  "ar": {
+    "ui.weld.pick.plate": "حدد وجه اللوح"
+  },
+  "de": {
+    "ui.weld.pick.plate": "Fläche der Platte wählen"
+  },
+  "he": {
+    "ui.weld.pick.plate": "בחירת פאת הלוח"
+  },
+  "ja": {
+    "ui.weld.pick.plate": "板の面を選択"
+  },
+  "ko": {
+    "ui.weld.pick.plate": "플레이트 면 선택"
+  },
+  "vi": {
+    "ui.weld.pick.plate": "Chọn mặt tấm"
+  },
+  "zh": {
+    "ui.weld.pick.plate": "选择板的面"
+  }
+}

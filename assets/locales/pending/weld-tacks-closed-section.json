@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.weld.notice.said_tacks_closed_section": "هذا المقطع المجوف مغلق، لذلك لا يمكن الوصول إلى داخله لوضع لحامات التثبيت: اختر جهة السهم"
+  },
+  "de": {
+    "ui.weld.notice.said_tacks_closed_section": "dieses Hohlprofil ist geschlossen, sein Inneres ist zum Heften nicht erreichbar: Pfeilseite wählen"
+  },
+  "en": {
+    "ui.weld.notice.said_tacks_closed_section": "this hollow section is closed, so its inside cannot be reached to tack it: pick the arrow side"
+  },
+  "he": {
+    "ui.weld.notice.said_tacks_closed_section": "הפרופיל החלול הזה סגור, ולכן אי אפשר להגיע לתוכו כדי להצמיד אותו: בחרו את צד החץ"
+  },
+  "ja": {
+    "ui.weld.notice.said_tacks_closed_section": "この中空材は閉じているため、内側に手が届かずタックを置けません。矢の側を選んでください"
+  },
+  "ko": {
+    "ui.weld.notice.said_tacks_closed_section": "이 중공 단면은 막혀 있어 안쪽에 가용접을 할 수 없습니다. 화살표 쪽을 선택하세요"
+  },
+  "vi": {
+    "ui.weld.notice.said_tacks_closed_section": "tiết diện rỗng này bị bịt kín, nên không thể với vào trong để hàn đính: hãy chọn phía mũi tên"
+  },
+  "zh": {
+    "ui.weld.notice.said_tacks_closed_section": "此空心型材是封闭的，无法进入内部进行定位焊：请选择箭头侧"
+  }
+}
