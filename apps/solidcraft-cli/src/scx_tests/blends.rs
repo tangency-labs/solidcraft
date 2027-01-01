@@ -157,14 +157,6 @@ fn blends() -> Vec<Blend> {
             volume: 5910.0,
             faces: 7,
         },
-        // The chamfer takes the hole's whole mouth, 3 deep at the hole's axis.
-        Blend {
-            what: "a chamfer over a hole's mouth",
-            part: bored,
-            blend: |b| chamfer(b, &[ALONG_Y], 8.0),
-            volume: 6000.0 - 120.0 * PI - 640.0 + 12.0 * PI,
-            faces: 8,
-        },
         Blend {
             what: "a chamfer of a distance and an angle",
             part: block,
@@ -189,7 +181,7 @@ fn blends() -> Vec<Blend> {
 /// Each face of `made` by the middle of its area, to a thousandth, with what was done to it and the
 /// faces and edges of `part` it came from, by where they are: the two kernels number those of the part
 /// each in its own order.
-fn came_from(part: &Body, made: &Body) -> Vec<([i64; 3], String)> {
+pub(super) fn came_from(part: &Body, made: &Body) -> Vec<([i64; 3], String)> {
     let thousandths = |p: [f64; 3]| p.map(|c| (c * 1e3).round() as i64);
     let middle = |b: &Body, face: usize| {
         let (_, at) = b.face_centroid(face).unwrap().unwrap();
@@ -260,4 +252,18 @@ fn a_round_with_no_room_is_too_large_on_both() {
     for (whose, made) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
         assert!(matches!(&made, Err(KernelError::TooLarge(_))), "{whose}: {:?}", made.map(|b| b.face_count()));
     }
+}
+
+/// A chamfer that takes the whole mouth of a hole, 3 deep at the hole's axis, leaves the hole's wall the
+/// wall it was, and the box's sides too (solidcore calls them made along the edge, so it is no measure).
+#[test]
+fn a_chamfer_over_a_holes_mouth_keeps_the_names() {
+    let part = by_scx(bored).unwrap();
+    let made = by_scx(|| chamfer(&part, &[ALONG_Y], 8.0)).unwrap();
+    let volume = measure_mass(&made).unwrap().volume;
+    assert!((volume - (5360.0 - 108.0 * PI)).abs() < 1e-6, "{volume}");
+    let from = came_from(&part, &made);
+    let made_along = from.iter().filter(|(_, from)| from.starts_with("Generated from the edge")).count();
+    let wall = from.iter().filter(|(_, from)| from == "Modified from the face at [5000, 10000, 15000]").count();
+    assert_eq!((from.len(), made_along, wall), (8, 1, 1), "{from:?}");
 }

@@ -14,11 +14,13 @@ mod warned;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_blend::{BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice};
+use scx_bodyq::tight_body_box;
 use scx_brep::op::{NotHonoured, WarningKind};
-use scx_brep::{Document, EdgeId, Entity, FaceId, Origin};
+use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin};
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_surface::blend::Section;
+use scx_surface::same_surface;
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 use solidcraft_kernel_api::{
@@ -132,7 +134,7 @@ pub(crate) fn chamfer_sides(
 /// leans most along the direction `first` names (up, where it names none), or the other one with `flip`.
 /// Along a chain of tangent edges, and across a face that edges with no such lean share, the distance
 /// stays on one side, and where nothing else says it, it goes to the first of an edge's two faces in
-/// scx's order, which is solidcore's.
+/// scx's order, which is solidcore's but for an enclosed hollow.
 fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<Vec<(EdgeId, FaceId)>, BackendError> {
     let FirstFace { along, flip, sewn_from } = first;
     if sewn_from.is_some() {
@@ -147,10 +149,10 @@ fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<V
         let kept = scx_blend::sides_kept_along_chains(body.brep(), &leans).map_err(failed)?;
         Ok((leans, kept))
     })?;
-    // Along a direction of its own, two faces that lean alike are told apart by the surfaces they were
-    // sewn from, which isn't read here.
-    let alike = |(_, [(_, a), (_, b)]): &(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
-    if along.is_some() && leans.iter().any(alike) {
+    // Two faces that lean alike are told apart by the surfaces they were sewn from, where a direction is
+    // given, and round an enclosed hollow by how solidcore's record lists the edge. Neither is read here.
+    let alike = |&&(_, [(_, a), (_, b)]): &&(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
+    if leans.iter().filter(alike).any(|&(edge, _)| along.is_some() || in_a_hollow(body.brep(), edge)) {
         return Err(not_asked(CHAMFER, "both faces at an edge lean alike, so which of them takes the first distance can't be told"));
     }
     Ok(leans
@@ -158,6 +160,17 @@ fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<V
         .zip(kept)
         .map(|((edge, [(f0, _), (f1, _)]), face)| (edge, if flip { if face == f0 { f1 } else { f0 } } else { face }))
         .collect())
+}
+
+/// Whether `edge` is on the wall of a hollow that the material encloses.
+fn in_a_hollow(body: &Brep, edge: EdgeId) -> bool {
+    let mut faces = body.edge(edge).into_iter().flat_map(|e| e.fins()).filter_map(|fin| body.face(fin.face));
+    faces.any(|face| {
+        [FaceSide::Front, FaceSide::Back].into_iter().any(|side| {
+            let region = face.shell(side).region();
+            !region.is_solid() && !region.is_outside()
+        })
+    })
 }
 
 /// What every blend takes besides its edges and sizes: the user's choices, and where there is none,
@@ -257,13 +270,10 @@ impl Made {
         }
         let mut notes = said;
         notes.extend(warned::notes(self.what, body, &done.body, &done.report.warnings, self.gave_up_edge)?);
-        // Where the blend is wider than a face beside it, scx cuts the body with a tool: the changes then
-        // say of its face only that it is new, and the blend itself which edge it was made along.
-        let along: BTreeMap<FaceId, EdgeId> = self.blended.made.iter().map(|m| (m.face(), m.edge())).collect();
+        let put_back = put_back(self.what, body, &done.body, &done.changes)?;
         let own = |f: FaceId| {
-            let untold = done.changes.faces.origins(f)?.iter().all(|o| matches!(o, Origin::Free));
-            let edge = body.ids().edge(*along.get(&f).filter(|_| untold)?).ok()?;
-            Some(FaceProv { origins: vec![FaceOrigin::Edge { operand: 0, edge: usize::try_from(edge).ok()? }], change: Change::Generated })
+            let origins = vec![FaceOrigin::Face { operand: 0, face: *put_back.get(&f)? }];
+            Some(FaceProv { origins, change: Change::Modified })
         };
         let made = ScxBody::from_operands(done.body, &done.changes, &[body], own)?;
         // A surface that can't be handed on would leave a body that nothing can show or measure.
@@ -272,6 +282,38 @@ impl Made {
         }
         Ok(made.with_notes(notes))
     }
+}
+
+/// The faces of `made` that scx names no origin of, each with the face of `body` it was, by number. scx
+/// takes a hole or a boss that a wide blend runs over off the body and puts it back, and then calls its
+/// faces new (<https://github.com/tangency-labs/scx/issues/1077>). Such a face is the one of `body` on the
+/// same surface, or of several there the one that is gone; where that is none or not one, it is left out.
+fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Result<BTreeMap<FaceId, usize>, BackendError> {
+    let faces = &changes.faces;
+    let unnamed = |f: FaceId| faces.origins(f).is_some_and(|from| from.iter().all(|o| matches!(o, Origin::Free)));
+    let new: Vec<_> = made.faces().filter(|f| unnamed(f.id())).collect();
+    let mut was = BTreeMap::new();
+    if new.is_empty() {
+        return Ok(was);
+    }
+    let doc = Document::default();
+    let over = with_cx(what, &doc, |cx| tight_body_box(body.brep(), cx).map_err(|e| sorted(what, e.kind(), e)))?;
+    let gone: BTreeSet<FaceId> = faces.removed.iter().copied().collect();
+    for face in new {
+        let there: Vec<FaceId> =
+            body.brep().faces().filter(|old| same_surface(old.surface(), face.surface(), &over, doc.resolution())).map(|old| old.id()).collect();
+        let old = if let [one] = there[..] {
+            Some(one)
+        } else {
+            let mut went = there.into_iter().filter(|f| gone.contains(f));
+            went.next().filter(|_| went.next().is_none())
+        };
+        if let Some(old) = old {
+            let number = usize::try_from(body.ids().face(old)?).map_err(|_| fault(what, "a body with too many faces to number"))?;
+            was.insert(face.id(), number);
+        }
+    }
+    Ok(was)
 }
 
 /// Each of `edges` once, in the order first named.

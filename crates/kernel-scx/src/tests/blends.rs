@@ -106,6 +106,17 @@ fn the_first_distance_runs_along_the_face_asked() {
     assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{e:?}");
 }
 
+/// Round an enclosed hollow solidcore doesn't take the first of scx's two faces, so a chamfer of two
+/// distances is refused there where both lean alike, and built where one leans more.
+#[test]
+fn in_a_hollow_the_first_distance_needs_a_face_that_leans_more() {
+    let inner = Primitive::Box { a: v(4.0, 7.0, 8.0), b: v(8.0, 17.0, 28.0) };
+    let body = combined(BOX, inner, BoolOp::Cut).unwrap().unwrap();
+    let e = sides(&*body, v(4.0, 7.0, 18.0), FirstFace::default()).unwrap_err();
+    assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{e:?}");
+    sides(&*body, v(4.0, 12.0, 28.0), FirstFace::default()).unwrap();
+}
+
 /// A round of half the rod's radius touches the rod's axis. The neutral model has no form for that
 /// surface, so the round is refused, and no body comes out that nothing could show.
 #[test]
