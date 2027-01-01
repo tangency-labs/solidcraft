@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.weld.fuse_checked": "Placing the weld once it is known to cover the weld it takes in…",
+    "ui.weld.fuse_from_to": "Fuse makes one weld of both: {weld}, from {from} to {to} along the joint."
+  },
+  "ar": {
+    "ui.weld.fuse_checked": "سيوضع اللحام بعد التأكد من أنه يغطي اللحام المدمج فيه…",
+    "ui.weld.fuse_from_to": "الدمج يجعل اللحامين لحامًا واحدًا: {weld}، من {from} إلى {to} على طول الوصلة."
+  },
+  "de": {
+    "ui.weld.fuse_checked": "Die Naht wird gesetzt, sobald feststeht, dass sie die verbundene Naht ganz abdeckt…",
+    "ui.weld.fuse_from_to": "Verbinden macht aus beiden eine Schweißnaht: {weld}, von {from} bis {to} entlang des Stoßes."
+  },
+  "he": {
+    "ui.weld.fuse_checked": "הריתוך ימוקם לאחר שייבדק שהוא מכסה את הריתוך שמאוחד לתוכו…",
+    "ui.weld.fuse_from_to": "איחוד הופך את שני הריתוכים לריתוך אחד: {weld}, מ-{from} עד {to} לאורך המחבר."
+  },
+  "ja": {
+    "ui.weld.fuse_checked": "結合する溶接を覆うことを確認してから、この溶接を配置します…",
+    "ui.weld.fuse_from_to": "結合すると 2 つの溶接が 1 つになります: {weld}、継手に沿って {from} から {to} まで。"
+  },
+  "ko": {
+    "ui.weld.fuse_checked": "합치는 용접을 모두 덮는지 확인한 뒤 이 용접을 배치합니다…",
+    "ui.weld.fuse_from_to": "합치면 두 용접이 하나가 됩니다: {weld}, 이음을 따라 {from}부터 {to}까지."
+  },
+  "vi": {
+    "ui.weld.fuse_checked": "Mối hàn sẽ được đặt khi đã rõ nó phủ hết mối hàn được gộp vào…",
+    "ui.weld.fuse_from_to": "Gộp biến hai mối hàn thành một: {weld}, từ {from} đến {to} dọc theo mối nối."
+  },
+  "zh": {
+    "ui.weld.fuse_checked": "确认此焊缝覆盖被合并的焊缝后即放置…",
+    "ui.weld.fuse_from_to": "合并后两条焊缝成为一条：{weld}，沿接头从 {from} 到 {to}。"
+  }
+}

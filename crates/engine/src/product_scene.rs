@@ -1,5 +1,8 @@
 //! Product extraction shares evaluated placement and appearance resolution, not viewport policy.
 
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, Weak};
+
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_kernel::history::FaceOrigin;
 
@@ -7,33 +10,147 @@ use crate::geom::{Aabb3, Mesh};
 use crate::render::{FaceAppearance, ProductMesh, ProductScene};
 use crate::{EngineError, Result, Session};
 use solidcraft_geom::MeshGeom;
-use std::sync::Arc;
 
 pub const MAX_PRODUCT_BODIES: usize = solidcraft_render::job::MAX_CPU_BODIES;
 
-/// Extract authoritative, visible geometry. Does not settle a live gesture implicitly.
-/// `render.scene` is the explicit model-reading command for that boundary.
-pub fn extract(s: &Session) -> Result<ProductScene> {
-    extract_where(s, |b| s.body_visible(&b.name))
-}
+/// The shown welds' beads as the design view draws them: no bodies of the model, for pictures only.
+/// Equal, and hashed alike, while they are the same beads in the same colours (they are held, so
+/// no other mesh can take the place of one of theirs).
+#[derive(Clone, Default)]
+pub struct ShownBeads(Vec<ModelBody>);
 
-/// [`extract`] for the bodies `keep` picks, whatever the browser shows: a drawing view draws every
-/// body the design places.
-pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
-    extract_with(s, keep, crate::view::picture_mesh)
+impl ShownBeads {
+    /// The beads on `world` as they are there. Those to be built again are built first, and waited for
+    /// ([`Session::with_weld_beads_soon`]): built in place they would hold what the window thread asks
+    /// for at every frame, which a render's preparation shares with it.
+    pub fn of(s: &Session, world: Arc<ModelState>) -> Self {
+        // (one turn for a build that runs already, one for what it leaves to be built)
+        for _ in 0..2 {
+            let _ = s.with_weld_beads_soon(world.clone());
+            while s.weld_beads_building() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Self::after(s, world.bodies.len(), &s.with_weld_beads(world))
+    }
+
+    /// [`ShownBeads::of`] for the window thread ([`Session::with_weld_beads_soon`]).
+    pub fn of_soon(s: &Session, world: Arc<ModelState>) -> Self {
+        Self::after(s, world.bodies.len(), &s.with_weld_beads_soon(world))
+    }
+
+    fn after(s: &Session, bodies: usize, drawn: &ModelState) -> Self {
+        Self(drawn.bodies.iter().skip(bodies).filter(|b| s.body_visible(&b.name)).cloned().collect())
+    }
+
+    /// Take these beads out of `scene`, where they are the last meshes. Whether it had them.
+    pub fn take_out(&self, scene: &mut ProductScene) -> bool {
+        let parts = scene.meshes.len().saturating_sub(self.0.len());
+        if self.0.is_empty() || !scene.meshes.iter().skip(parts).map(|m| &m.name).eq(self.0.iter().map(|b| &b.name)) {
+            return false;
+        }
+        scene.meshes.truncate(parts);
+        scene.bounds = scene.meshes.iter().fold(Aabb3::EMPTY, |bounds, m| bounds.union(&m.mesh.bounds()));
+        true
+    }
+
+    /// [`ShownBeads::take_out`] when `scene` has more than `triangles` triangles or edges, or more than
+    /// `bodies` bodies, with them: a design whose parts fit a picture is still drawn.
+    pub(crate) fn take_out_over(&self, scene: &mut ProductScene, triangles: u64, bodies: usize) -> bool {
+        let count: usize = scene.meshes.iter().map(|m| m.mesh.triangle_count()).sum();
+        let edges: usize = scene.meshes.iter().map(|m| m.mesh.edges.len() + m.mesh.edge_faces.len()).sum();
+        (count.max(edges) as u64 > triangles || scene.meshes.len() > bodies) && self.take_out(scene)
+    }
+
+    /// Whether `scene` was made without these beads, for want of room.
+    pub fn missing_from(&self, scene: &ProductScene) -> bool {
+        self.0.first().is_some_and(|bead| scene.meshes.iter().all(|m| m.name != bead.name))
+    }
+
+    /// Each bead's name, colour and mesh.
+    fn seen(&self) -> impl Iterator<Item = (&str, Option<[u32; 3]>, usize)> {
+        self.0.iter().map(|b| (b.name.as_str(), b.body.color().map(|c| c.map(f32::to_bits)), Arc::as_ptr(&b.mesh()) as usize))
+    }
 }
 
 /// Shaded drawings choose parts by their world indices, independently of browser visibility.
 /// Leave a failed part's slot empty so that later parts still get their own roles and colours.
 /// The display reader reports a failure once per definition and never retries it on a frame.
 pub(crate) fn for_drawing(s: &Session) -> Result<ProductScene> {
-    extract_with(s, |_| true, |body| Ok(body.mesh()))
+    extract_read(s, |_| true, |body| Ok(body.mesh()))
 }
 
-fn extract_with(s: &Session, keep: impl Fn(&ModelBody) -> bool, read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>) -> Result<ProductScene> {
+impl PartialEq for ShownBeads {
+    fn eq(&self, other: &Self) -> bool {
+        self.seen().eq(other.seen())
+    }
+}
+
+impl Hash for ShownBeads {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for bead in self.seen() {
+            bead.hash(state);
+        }
+    }
+}
+
+/// `mesh`, a bead's, as the design view draws it ([`solidcraft_doc::weld_contact::bead_mesh`]): made
+/// once for each mesh, since the Render workspace may extract its scene at every frame.
+fn bead_skin(mesh: &Arc<Mesh>) -> Arc<Mesh> {
+    // (a weak hold keeps the address from being another mesh's)
+    static SKINS: Mutex<Vec<(Weak<Mesh>, Arc<Mesh>)>> = Mutex::new(Vec::new());
+    if let Ok(skins) = SKINS.lock()
+        && let Some((_, skin)) = skins.iter().find(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(mesh)))
+    {
+        return skin.clone();
+    }
+    let skin = Arc::new(solidcraft_doc::weld_contact::bead_mesh(mesh, true));
+    if let Ok(mut skins) = SKINS.lock() {
+        skins.retain(|(of, _)| of.strong_count() > 0);
+        skins.push((Arc::downgrade(mesh), skin.clone()));
+    }
+    skin
+}
+
+/// Extract authoritative, visible geometry, with the shown welds' beads after the bodies: while the
+/// window has them built again, those it draws until then, as this may be asked on its thread. Does
+/// not settle a live gesture implicitly.
+/// `render.scene` is the explicit model-reading command for that boundary.
+pub fn extract(s: &Session) -> Result<ProductScene> {
+    settled(s)?;
+    let world = s.world_state()?;
+    let beads = if s.weld_beads_building() { ShownBeads::of_soon(s, world) } else { ShownBeads::of(s, world) };
+    extract_with(s, &beads)
+}
+
+/// [`extract`] with `beads` as the welds', or with none where they are more bodies than a scene may have
+/// ([`ShownBeads::missing_from`]).
+pub fn extract_with(s: &Session, beads: &ShownBeads) -> Result<ProductScene> {
+    let mut scene = extract_where(s, |b| s.body_visible(&b.name))?;
+    if scene.meshes.len().saturating_add(beads.0.len()) > MAX_PRODUCT_BODIES {
+        return Ok(scene);
+    }
+    for bead in &beads.0 {
+        add(s, &mut scene, bead, None, bead_skin(&crate::view::picture_mesh(bead)?))?;
+    }
+    Ok(scene)
+}
+
+fn settled(s: &Session) -> Result<()> {
     if s.model.is_stale() {
         return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
     }
+    Ok(())
+}
+
+/// [`extract`] for the bodies `keep` picks, whatever the browser shows: a drawing view draws every
+/// body the design places. No welds' beads: they are no bodies.
+pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
+    extract_read(s, keep, crate::view::picture_mesh)
+}
+
+fn extract_read(s: &Session, keep: impl Fn(&ModelBody) -> bool, read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>) -> Result<ProductScene> {
+    settled(s)?;
     let world = s.world_state()?;
     extract_bodies(s, &world, None, keep, read)
 }
@@ -84,43 +201,51 @@ fn extract_bodies(
     keep: impl Fn(&ModelBody) -> bool,
     read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>,
 ) -> Result<ProductScene> {
-    if s.model.is_stale() {
-        return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
-    }
+    settled(s)?;
     let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
     for (index, body) in world.bodies.iter().enumerate().filter(|(_, b)| keep(b)) {
         if scene.meshes.len() >= MAX_PRODUCT_BODIES {
             return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
         }
         let mesh = read(body)?;
-        scene.bounds = scene.bounds.union(&mesh.bounds());
-        let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
-        let faces = face_looks(s, body, original.and_then(|state| state.bodies.get(index)))
-            .into_iter()
-            .map(|(face, look)| {
-                Ok(FaceAppearance {
-                    face: u32::try_from(face).map_err(|_| EngineError::Other("render face index exceeds the mesh contract".into()))?,
-                    color: look.color,
-                    opacity: look.opacity.clamp(0.0, 1.0),
-                    surface: look.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?,
-                    transmission: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let surface = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.flatten();
-        scene.meshes.try_reserve(1).map_err(|_| EngineError::Other("could not reserve captured render bodies".into()))?;
-        scene.meshes.push(ProductMesh {
-            name: body.name.clone(),
-            mesh,
-            color,
-            opacity: s.doc.model_body_opacity(body).clamp(0.0, 1.0),
-            surface,
-            transmission: None,
-            faces,
-        });
+        add(s, &mut scene, body, original.and_then(|state| state.bodies.get(index)), mesh)?;
     }
     Ok(scene)
+}
+
+/// Add `body` to `scene`, drawn as `mesh`, in the looks the design gives it: those of `original`,
+/// where it is cut from that ([`face_looks`]).
+fn add(s: &Session, scene: &mut ProductScene, body: &ModelBody, original: Option<&ModelBody>, mesh: Arc<Mesh>) -> Result<()> {
+    if scene.meshes.len() >= MAX_PRODUCT_BODIES {
+        return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
+    }
+    scene.bounds = scene.bounds.union(&mesh.bounds());
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
+    let faces = face_looks(s, body, original)
+        .into_iter()
+        .map(|(face, look)| {
+            Ok(FaceAppearance {
+                face: u32::try_from(face).map_err(|_| EngineError::Other("render face index exceeds the mesh contract".into()))?,
+                color: look.color,
+                opacity: look.opacity.clamp(0.0, 1.0),
+                surface: look.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?,
+                transmission: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let surface = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.flatten();
+    scene.meshes.try_reserve(1).map_err(|_| EngineError::Other("could not reserve captured render bodies".into()))?;
+    scene.meshes.push(ProductMesh {
+        name: body.name.clone(),
+        mesh,
+        color,
+        opacity: s.doc.model_body_opacity(body).clamp(0.0, 1.0),
+        surface,
+        transmission: None,
+        faces,
+    });
+    Ok(())
 }
 
 /// For each of `scene`'s meshes, the shared mesh it is drawn from and the placement that moves

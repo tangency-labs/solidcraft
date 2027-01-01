@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centers of its curves do not count, nor do points hidden with the sketch or with Show Points off.",
+    "ui.weld.all_points.picked": "All points of this sketch: they are all picked already."
+  },
+  "ar": {
+    "ui.weld.all_points.none": "كل نقاط هذا الرسم: لا يعرض الرسم أي نقاط خاصة به. لا تُحتسب نهايات منحنياته ومراكزها، ولا النقاط المخفية مع الرسم أو بإيقاف إظهار النقاط.",
+    "ui.weld.all_points.picked": "كل نقاط هذا الرسم: جميعها محددة بالفعل."
+  },
+  "he": {
+    "ui.weld.all_points.none": "כל נקודות הסקיצה הזו: הסקיצה אינה מציגה נקודות משלה. הקצוות והמרכזים של העקומות שלה אינם נחשבים, וגם לא נקודות שמוסתרות עם הסקיצה או כשהצגת הנקודות כבויה.",
+    "ui.weld.all_points.picked": "כל נקודות הסקיצה הזו: כולן כבר נבחרו."
+  },
+  "ja": {
+    "ui.weld.all_points.none": "このスケッチのすべての点: スケッチには表示中の独立した点がありません。曲線の端点と中心は対象外です。スケッチごと非表示の点や、点の表示をオフにして隠れている点も対象外です。",
+    "ui.weld.all_points.picked": "このスケッチのすべての点: すでにすべて選択されています。"
+  },
+  "vi": {
+    "ui.weld.all_points.none": "Tất cả điểm của phác thảo này: phác thảo không hiện điểm riêng nào. Đầu mút và tâm của các đường cong không được tính, các điểm bị ẩn cùng phác thảo hoặc do tắt hiển thị điểm cũng vậy.",
+    "ui.weld.all_points.picked": "Tất cả điểm của phác thảo này: tất cả đã được chọn."
+  },
+  "zh": {
+    "ui.weld.all_points.none": "此草图的所有点：草图没有显示自己的点。其曲线的端点和圆心不计入，随草图隐藏或因关闭点显示而隐藏的点也不计入。",
+    "ui.weld.all_points.picked": "此草图的所有点：均已选中。"
+  },
+  "en-GB": {
+    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centres of its curves do not count, nor do points hidden with the sketch or with Show Points off."
+  }
+}

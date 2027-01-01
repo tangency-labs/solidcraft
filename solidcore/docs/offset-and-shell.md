@@ -607,6 +607,29 @@ the meridian lines (`closed_section`) and it is mated and its ends squeezed out 
 the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
 sides meet in a sharp corner and the bottom's arc is squeezed into it.
 
+A chamfer beside curved faces that are not turned about one axis (round a slanted corner, along a
+curved top) closes by the same event, but not everywhere at one distance. It is decided along its
+edge (`curved_strip::closes`): across the chamfer the depth below N1 grows from one rail to the
+other and the depth below N2 falls, so at the inset P' the lesser of the two is greatest where
+they are equal, and no point of P' is left there where that depth is d or less. Each station's
+place of equal depth is found on the faces' own surfaces. Stations from end to end are asked, some
+in every span of the rails and of the three faces, and from each one nearer to staying open than
+the two beside it the widest place is searched for between them: a bulge in a wall leaves the
+chamfer wider there (`a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there`, the engine's tests).
+That is a sampled check, not a certificate. All must have closed. Then the strip is
+mated as above and the cavity is the unchamfered body's
+(`a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow`, the engine's tests).
+Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, so a
+strip is taken out only where all it runs on into have closed too (`closes_on_both_ways`). Only a
+shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in. A
+shell refused with strips taken out, or that then fails the validity check or whose wall is thinner
+than asked somewhere, is made again with them left in, as it was made before. The wall is measured
+at places a sixteenth of it apart along the hollow's edges (`wall_kept_closely`). That matters where a
+neighbour of the strip is the wall of a hole: it grows in the inset while every other face moves in,
+and can swallow the inset of the strip's other neighbour too. The two then share no edge, and the
+hollow ran on into the wall round the hole, in one plate by 0.05 mm between two quarters of an edge
+(solidcraft#46038).
+
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two
 opposite planes N1 and N2 are its rails and the other two cap its ends. Inset by d, the ball has
@@ -1734,6 +1757,17 @@ the pieces joined, and with the seams turned clear, is made again with the piece
 two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
+`solidcore-ops/src/offset/tests.rs`).
+
+A sphere read back from a record can end a rounding short of its poles, and two pieces of a dome
+split near a pole are not merged on it. Where a wall still lacks its crossing, they are joined on
+that sphere made exact. And where seams and splits cut a dome's rim in four pieces or more, a piece
+across from the one looked at, which it does not touch, is part of that rim and no edge in its way
+(`rim_pieces`, `reach/opening.rs`). Both are asked for by a shell alone (`Kernel::whole_rims`). One
+that is refused where either changed something is made again without them, and what comes of that is
+the answer, its refusal too: the ways tried next in `thin_features.rs` hang on the reason
+(`a_dome_split_upright_at_any_angle_keeps_its_rim`,
+`a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
 `solidcore-ops/src/offset/tests.rs`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first

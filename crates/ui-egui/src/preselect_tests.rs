@@ -3913,6 +3913,24 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// #45357: a tool has grown over the point that picked the filled cell. The edit window ticks the
+/// cell that is filled, not the one the point is in by now.
+#[test]
+fn boundary_fill_edit_ticks_the_cell_that_was_picked() {
+    let mut app = app_with(json!([
+        {"command": "parameters.add", "params": {"name": "W", "expression": "40 mm"}},
+        {"command": "solid.box", "params": {"length": "W", "width": 30, "height": 10, "body_name": "Block"}},
+        {"command": "solid.box", "params": {"length": 50, "width": 10, "height": 20, "corner": [10, 5, 5], "operation": "new", "body_name": "Post"}},
+        {"command": "solid.boundary_fill", "params": {"tools": ["Block", "Post"], "cells": [[50, 10, 7]], "operation": "new", "body_name": "Fill", "name": "F"}}
+    ]));
+    app.run("parameters.change", json!({"name": "W", "expression": "52 mm"})).unwrap();
+    let id = app.session.doc.find_feature("F").unwrap().id;
+    app.edit_feature(id);
+    let Some(Kind::BoundaryFill { cells, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("open") };
+    let ticked: Vec<&str> = cells.iter().filter(|c| c.2).map(|c| c.1.as_str()).collect();
+    assert_eq!(ticked, ["Inside Post"], "{cells:?}");
+}
+
 /// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
 /// found again, so OK never fills a cell of the tools as they were.
 #[test]
@@ -8046,8 +8064,16 @@ fn every_construct_tool_opens_a_dialog_instead_of_failing() {
     // A body, so the tools that need one are enabled.
     h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
     let commands = h.app.session.execute("engine.commands", &json!({})).unwrap();
-    let ids: Vec<String> =
-        commands.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).filter(|id| id.starts_with("construct.")).map(String::from).collect();
+    // The best-fit plane is for scripts and agents so far: it has no dialog to open.
+    let by_command_only = ["construct.plane.best_fit"];
+    let ids: Vec<String> = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| id.starts_with("construct.") && !by_command_only.contains(id))
+        .map(String::from)
+        .collect();
     assert!(ids.len() >= 17, "{ids:?}");
     for id in &ids {
         h.app.session.selection.clear();
@@ -8791,6 +8817,50 @@ fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     assert_eq!(h.app.session.doc.to_json(), before, "the saved snap reference is kept");
+}
+
+/// #14695: Plane Along Path and Plane Through Point, Square To Line have a Distance, left out of the
+/// command while it is empty; Edit on a plane with one opens on its picks and its distance.
+#[test]
+fn planes_along_a_path_and_square_to_a_line_take_a_distance() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let edge = json!({"edge": [20, 0, 0]});
+    for (command, picks) in [
+        ("construct.plane.along_path", json!({"path": edge, "t": 0})),
+        ("construct.plane.square_to_line", json!({"line": edge, "point": {"vertex": [40, 30, 0]}})),
+    ] {
+        let mut p = picks.clone();
+        p["distance"] = json!("8 mm");
+        let id = h.app.run(command, p).unwrap()["feature"].as_u64().unwrap();
+        let at = |h: &crate::scenario::Harness| {
+            solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|x| x.0 == id).unwrap().2.origin.x
+        };
+        let first = at(&h);
+        h.app.edit_feature(id);
+        h.frames(1);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.inputs.iter().filter(|i| i.accept != 0).take(2).all(|i| !i.items.is_empty()), "{command}: its picks are shown: {:?}", d.inputs);
+        let distance = match &mut d.kind {
+            Kind::PathPlane { distance, .. } | Kind::Construct { distance: Some(distance), .. } => distance,
+            other => panic!("{command}: {other:?}"),
+        };
+        assert_eq!(distance, "8 mm", "{command}");
+        *distance = "3 mm".into();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert!(((at(&h) - first).abs() - 5.0).abs() < 1e-9, "{command}: from {first} to {}", at(&h));
+        h.app.edit_feature(id);
+        h.frames(1);
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::PathPlane { distance, .. } | Kind::Construct { distance: Some(distance), .. } => distance.clear(),
+            other => panic!("{command}: {other:?}"),
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let saved = serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+        assert!(saved["plane"].get("distance").is_none(), "{command}: {saved}");
+        assert!(((at(&h) - first).abs() - 8.0).abs() < 1e-9, "{command}: {}", at(&h));
+    }
 }
 
 /// Point Along Path asks for its position too, and a missing pick names the input.

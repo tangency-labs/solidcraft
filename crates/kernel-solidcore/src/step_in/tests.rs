@@ -1845,21 +1845,18 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         ("one blind hole along -z", origin, vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
     ];
     let mut failed = Vec::new();
-    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
-    {
+    let mut check = |case: &str, text: String, faces: usize, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text) {
         Err(e) => failed.push(format!("{case}: {e}")),
         Ok(imp) => {
             let body = imp.bodies.first();
             let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
             let m = body.and_then(|b| measure(&b.body).ok());
             let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
-            // The sphere's face is given its seam where its bounds are the pole and patches, and
-            // nothing is left for a repair.
-            let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
-            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
-            if !closed || !fits || noted != completed || !sound {
+            // The file says all there is to know of the sphere's face: its seam is no repair, and
+            // nothing is left to tell of.
+            if !closed || !fits || !imp.warnings.is_empty() {
                 failed.push(format!(
-                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    "{case}: closed {closed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
                     m.map(|m| (m.faces, m.volume, m.area)),
                     imp.warnings
                 ));
@@ -1871,14 +1868,14 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         for (d, x, floor) in bores {
             file.bore(d, x, r, floor);
         }
-        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+        check(case, file.file(), faces, bounds);
     }
     let s = (radius * radius - 8.0).sqrt();
     let mut file = PoleLoopBall::new(origin, radius);
     file.square_pocket(2.0, 6.0);
     let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
-    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    check("a square pocket along -y", file.file(), 6, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -3520,6 +3517,31 @@ fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
     let (kept, _) = validating(Validation::EachFeature, || fillet(&made_here, &edge, 1.0));
     let said = check_kept(&kept.unwrap()).unwrap_err().to_string();
     assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
+}
+
+/// The note on a loose edge from a file stands where a step chooses among results
+/// (`crate::validation::Candidate`), however often one is judged, and where the part is an open sheet.
+#[test]
+fn a_loose_edge_is_named_when_a_choice_is_refused_and_on_an_imported_sheet() {
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let note = "the edge at (10.000, 0.000, 10.000) meets its faces only to within ";
+    let made = crate::validation::Candidate::of(|| fillet(&part, &edge, 1.0)).unwrap();
+    for _ in 0..2 {
+        let said = made.passes().unwrap_err().to_string();
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+    // The block without its floor, its faces still the file's: that fillet does not build.
+    let rec = part.record();
+    let low = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|&v| rec.vertices[v as usize].point[2] < 1.0);
+    let floor = (0..rec.faces.len()).find(|&f| rec.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == f)).all(low)).unwrap();
+    let mut sources = part.face_sources().unwrap().to_vec();
+    sources.remove(floor);
+    let sheet = crate::remove_faces(&part, &[floor]).unwrap().with_face_sources(Some(std::sync::Arc::new(sources)));
+    assert!(sheet.is_surface());
+    let said = fillet(&sheet, &edge, 1.0).unwrap_err().to_string();
+    assert_eq!(said.matches(note).count(), 1, "{said}");
 }
 
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
@@ -8514,8 +8536,9 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
 
 /// `tiny_rounds_stepped_bar` (tests/step-regressions): a stepped bar 1 mm deep with two of its
 /// edges rounded 0.008 mm through 45 degrees, in a file stating 0.01 mm. The round's arcs are
-/// 0.0061 mm long, and at the stated tolerance a round's loop encloses no (u, v) area, so the bar
-/// came in as open surfaces. It is read again at a quarter of that arc, as one closed solid with
+/// 0.0061 mm long, shorter than the stated tolerance, which put both ends of a round on one quarter
+/// line of its cylinder, where its loop encloses no (u, v) area, so the bar came in as open
+/// surfaces. It is read again at a quarter of that arc, as one closed solid with
 /// all 11 faces and the profile's area times the depth: 8 + 3.5 u - u^2 with sharp corners, where
 /// u = r (sqrt 2 - 1) is the height of the middle step, less r^2 (tan(pi / 8) - pi / 8) for each
 /// round.
@@ -8526,7 +8549,7 @@ fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
     let body = &imp.bodies[0];
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 11);
-    let note = "the file states a tolerance of 0.01 mm, but at it a face with edges as short as 6.123e-3 mm encloses no area: read at 1.531e-3 mm";
+    let note = "the file states a tolerance of 0.01 mm, but the part has edges as short as 6.123e-3 mm: read at 1.531e-3 mm";
     assert!(imp.warnings.iter().any(|w| w.ends_with(note)), "{:?}", imp.warnings);
     assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     let r = 0.008;
@@ -9838,6 +9861,70 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     kept.sort_unstable();
     assert_eq!(kept[..2], [15, 20], "{kept:?}");
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
+}
+
+/// A ball whose holes lie across the line where the sphere's angle starts is written with a point
+/// at a pole and a bound for each hole, and no edge along that line. Written as one loop out and
+/// back along it, Open CASCADE read the first ball as the drill's core, 1219 mm³ of 57,560
+/// (#38427), one with a corner cut off as more than twice itself (#38628), and one with a second
+/// ball cut out of it a tenth too large (#38729). Read back, each has the volume it had. With the
+/// holes' rims alone for bounds, the two holes straight across from each other came back refused.
+#[test]
+fn a_ball_with_holes_across_its_seam_is_written_with_a_pole_and_a_bound_for_each() {
+    let ball = |c: [f64; 3], r: f64| crate::sphere(Vec3::from(c), r).unwrap();
+    let drill = |b: [f64; 3], a: [f64; 3], r: f64, h: f64| cylinder(Vec3::from(b), Vec3::from(a), r, h).unwrap();
+    let through = |r: f64, [x, y]: [f64; 2], tilt: f64, hole: f64| (r, vec![drill([x, y, -2.0 * r], [tilt, 0.0, 1.0], hole, 4.0 * r)]);
+    let along_x = |z: f64| drill([-20.0, 0.0, z], [1.0, 0.0, 0.0], 2.0, 40.0);
+    // Each ball's radius and what is cut from it, and the bounds of each of its sphere faces.
+    let cases: Vec<((f64, Vec<Body>), &[usize])> = vec![
+        (through(24.12, [6.03, 2.1708], 0.0, 2.8944), &[3]),
+        (through(9.81, [0.8829, -0.3924], 0.16, 1.4715), &[3]),
+        (through(12.8, [2.816, -2.176], 0.04, 3.328), &[3]),
+        (through(20.51, [2.051, 5.9479], 0.07, 5.9479), &[3]),
+        ((10.0, vec![along_x(4.0), along_x(-4.0)]), &[5]),
+        (
+            (
+                6.4992,
+                vec![ball([3.0511, -4.0263, -1.1059], 2.0823), drill([11.11392, 1.20084, 3.93766], [-0.93184, -0.09398, -0.35048], 1.2504, 20.7974)],
+            ),
+            &[2, 4],
+        ),
+    ];
+    for (k, ((r, cuts), bounds)) in cases.into_iter().enumerate() {
+        let part = cuts.iter().fold(ball([0.0; 3], r), |b, cut| boolean(&b, cut, BoolOp::Cut).unwrap().unwrap());
+        let text =
+            crate::step_export_bodies(&[crate::ExportBody { name: "Ball".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
+        let entity = |id: &str| {
+            let start = text.find(&format!("\n#{id}=")).unwrap() + id.len() + 3;
+            text[start..].split(';').next().unwrap()
+        };
+        let refs = |e: &str| -> Vec<String> { e.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect()).collect() };
+        // The sphere faces' bounds: one of them a point, and no edge of the others run both ways.
+        let mut found = Vec::new();
+        for face in text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1)) {
+            let (surface, of_face) = face.split_last().unwrap();
+            if !entity(surface).starts_with("SPHERICAL_SURFACE") {
+                continue;
+            }
+            let loops: Vec<&str> = of_face.iter().map(|b| entity(&refs(entity(b))[0])).collect();
+            assert_eq!(loops.iter().filter(|l| l.starts_with("VERTEX_LOOP")).count(), 1, "ball {k}: {loops:?}");
+            let mut edges: Vec<String> =
+                loops.iter().filter(|l| l.starts_with("EDGE_LOOP")).flat_map(|l| refs(l)).flat_map(|o| refs(entity(&o))).collect();
+            let count = edges.len();
+            edges.sort();
+            edges.dedup();
+            assert_eq!(edges.len(), count, "ball {k}: an edge along the sphere's seam");
+            found.push(loops.len());
+        }
+        found.sort_unstable();
+        assert_eq!(found, bounds, "ball {k}");
+
+        let back = step_import(&text).unwrap();
+        assert_eq!(back.bodies.len(), 1, "ball {k}: {:?}", back.warnings);
+        assert!(back.bodies[0].closed && back.warnings.is_empty(), "ball {k}: {:?}", back.warnings);
+        let (was, now) = (measure(&part).unwrap().volume, measure(&back.bodies[0].body).unwrap().volume);
+        assert!(rel(now, was) < 1e-6, "ball {k}: {now} vs {was}");
+    }
 }
 
 /// A ring of an elliptic tube (half-axes 1 and 0.6 mm, 3 mm from the axis) as two half-turn

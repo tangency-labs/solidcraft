@@ -173,9 +173,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
             "centerline?: {sketch, curves: [ids in order]} or {curves: [{edge: [x,y,z], body?}]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
-            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; an end whose continuity is above g0 takes a strength and no angle: 1 is the loft without it, less turns towards the next section sooner, more runs on along the end's direction for longer; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors, an end angle, or a strength at the other end while that is at g0); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -2018,6 +2018,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let lacks_rim_anchors = s.model.lacks_rim_anchors();
+    let edited_fill = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. })).cloned();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -2042,6 +2043,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.piece_face_names = one_piece;
         f.exact_box_pick = false;
         f.profile_frame = profile_frame;
+    }
+    // Made before the history marker, it would stay where a plane on a face that comes after the
+    // marker was saved, not follow the plane. An edit checks its own (`edit::refuse_later_face_plane`).
+    if s.redefining.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && let Some(plane) = s.doc.later_face_plane(f.kind.referenced_features(), id)
+    {
+        return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
+    }
+    if let Some(cells) = super::features_more::picked_fill_cells(s, &s.doc, &before, id, edited_fill.as_ref()) {
+        super::features_more::keep_fill_cells(s.doc_mut().feature_mut(id), cells);
     }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
@@ -2075,6 +2087,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
         for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
             let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if free.chars().count() > super::browser::MAX_BODY_NAME {
+                return Err(EngineError::Other(format!(
+                    "body name `{n}` is kept for another body of the history, and with a number it is longer than {} characters; choose a shorter name",
+                    super::browser::MAX_BODY_NAME
+                )));
+            }
             if gone.contains(n) {
                 renumbered
                     .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));
@@ -2243,6 +2261,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let pieces: Vec<(String, String)> =
         st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
+    carry_plastic_rules(s, &pieces);
     let taken_in = taken_in_by_join(s, id, before, &changes.removed);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
@@ -2508,6 +2527,9 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
     let design = s.doc.clone();
+    // One a feature had stored the name of is back, not new: its rule may have been taken off.
+    let new: Vec<_> = pieces.iter().filter(|(piece, _)| !doc.features.iter().any(|f| f.stored_body_names().any(|n| n == piece))).cloned().collect();
+    carry_plastic_rules(s, &new);
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
@@ -2528,24 +2550,29 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
+/// The physical material a piece of body `from` takes, if any.
+fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
+    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+}
+
+/// Whether a cell of the active configuration says what the piece is made of, Default and none included.
+fn configured(doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column) -> bool {
+    doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+}
+
+fn takes_material(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+}
+
+fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
 /// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
-    let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
-        doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
-    };
-    // A cell of the active configuration says what the piece is made of, Default and none included.
-    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
-        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
-    };
-    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
-    };
-    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
-    };
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -2555,10 +2582,13 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
                 .any(|set| set.contains(from) && !set.contains(piece))
             || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
-    if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
-        return;
+    if pieces.iter().any(|(piece, from)| needs(piece, from)) {
+        give_looks(s.doc_mut(), pieces);
     }
-    let doc = s.doc_mut();
+}
+
+/// [`carry_looks`] in `doc`, whether or not a piece needs any.
+pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, String)]) {
     for (piece, from) in pieces {
         if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
@@ -2581,6 +2611,71 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(shape) = doc.collision_shapes.get(from).copied() {
             doc.collision_shapes.entry(piece.clone()).or_insert(shape);
         }
+    }
+}
+
+/// Give each new piece (`(piece, body)`) the plastic rule of its body ([`take_plastic_rule`]). While a feature is
+/// redefined, a piece it made before is not new: it keeps the rule it has, or none.
+fn carry_plastic_rules(s: &mut Session, pieces: &[(String, String)]) {
+    let had: Vec<String> = s.redefining.and_then(|id| s.doc.feature(id)).into_iter().flat_map(|f| f.stored_body_names()).cloned().collect();
+    for (piece, from) in pieces.iter().filter(|(piece, _)| !had.contains(piece)) {
+        take_plastic_rule(s, piece, from);
+    }
+}
+
+/// Give `to`, a copy or a piece of body `from`, the plastic rule of `from`, unless it has one of its own (#44913). It
+/// gets none where a boss or another plastic feature stands on it already, as in a design made before copies took the
+/// rule: the feature would get another draft. True when it was given.
+pub(crate) fn take_plastic_rule(s: &mut Session, to: &str, from: &str) -> bool {
+    let assigned = &s.doc.plastic.assigned;
+    let Some(rule) = assigned.get(from).filter(|_| !assigned.contains_key(to)).cloned() else { return false };
+    let stands = |f: &solidcraft_doc::Feature| {
+        let (FeatureKind::Boss { body, position: at, .. }
+        | FeatureKind::Lip { body, face: at, .. }
+        | FeatureKind::SnapFit { body, position: at, .. }
+        | FeatureKind::Rest { body, position: at, .. }) = &f.kind
+        else {
+            return false;
+        };
+        // One that names no body stands on the one it changed, or, while it isn't built, may on one with a face there.
+        match (body, s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped)) {
+            (Some(body), _) => body.0 == to,
+            (None, Some(built)) => built.state.body(to).is_some_and(|now| {
+                let before = s.model.state_before(f.id);
+                before.body(to).is_none_or(|was| !was.body.same_shape(&now.body))
+            }),
+            (None, None) => s.model.state_before(f.id).body(to).is_some_and(|b| solidcraft_doc::appearance::face_index_at(b, at.0).is_some()),
+        }
+    };
+    if s.doc.features.iter().any(stands) {
+        return false;
+    }
+    s.doc_mut().plastic.assigned.insert(to.to_string(), rule);
+    true
+}
+
+/// A Move with Copy that isn't built now (past the history marker, or suppressed) was edited from `old`: a copy that
+/// is of another body now, under the name it had, has the plastic rule of that one, or none. Nothing pairs the copies
+/// with their bodies once the Move is built again. The copies of a pattern or mirror of another body get new names.
+pub(super) fn unbuilt_copies_take_plastic_rules(s: &mut Session, old: &solidcraft_doc::Feature) {
+    if s.model.result(old.id).is_some_and(|r| r.error.is_none() && !r.skipped) {
+        return;
+    }
+    let Some(new) = s.doc.feature(old.id) else { return };
+    let bodies = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::Move { copy: true, bodies, body_features, .. } if body_features.is_empty() => solidcraft_doc::plain(bodies),
+        _ => Vec::new(),
+    };
+    let copies = old.body_names.iter().zip(&new.body_names).zip(bodies(old).into_iter().zip(bodies(new)));
+    let moved: Vec<(String, String)> = copies
+        .filter(|((was, name), (from, to))| was == name && !name.is_empty() && from != to)
+        .map(|((_, name), (_, to))| (name.clone(), to))
+        .collect();
+    for (copy, source) in moved {
+        match s.doc.plastic.assigned.get(&source).cloned() {
+            Some(rule) => s.doc_mut().plastic.assigned.insert(copy, rule),
+            None => s.doc_mut().plastic.assigned.remove(&copy),
+        };
     }
 }
 
@@ -2772,6 +2867,10 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
         }
         if let Some(shape) = from.collision_shapes.get(original) {
             doc.collision_shapes.insert(body.clone(), *shape);
+        }
+        // The rule goes by its name: a design without one of that name keeps its active rule.
+        if let Some(rule) = from.plastic.assigned.get(original).filter(|rule| doc.plastic_rule(rule).is_some()) {
+            doc.plastic.assigned.insert(body.clone(), rule.clone());
         }
     }
 }
@@ -6753,7 +6852,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
 /// the sources' order.
 fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd: &str) -> Result<()> {
     let id = reply.get("feature").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no feature id"))?;
-    copy_keeps_appearance_for(s, id, sources, None, cmd)
+    copy_keeps_appearance_for(s, id, sources, None, &[], cmd)
 }
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
@@ -6828,12 +6927,14 @@ pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option
 /// feature `id`. Physical material is inherited dynamically via
 /// [`solidcraft_doc::Document::resolved_body_material`], so copies only carry an entry in
 /// `doc.materials` when explicitly overridden; re-seeding a copy clears any stale override from
-/// its previous seed so it and its downstream copies inherit from the new seed.
+/// its previous seed so it and its downstream copies inherit from the new seed. `stored` are the
+/// names the feature had stored before its edit: a copy of such a name is back, not new.
 pub(super) fn copy_keeps_appearance_for(
     s: &mut Session,
     id: u64,
     sources: &[String],
     previous_sources: Option<&std::collections::HashMap<String, String>>,
+    stored: &[String],
     cmd: &str,
 ) -> Result<()> {
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
@@ -6864,6 +6965,15 @@ pub(super) fn copy_keeps_appearance_for(
         // A new copy, or one whose source changed, takes the source's visual style, edge lines,
         // triangle edges and mass setting. A copy rebuilt from the same body keeps its overrides.
         if !same_source {
+            // A copy of another body now has that one's plastic rule, or none.
+            if previous_sources.is_some_and(|prev| prev.contains_key(&copy)) {
+                match s.doc.plastic.assigned.get(&source).cloned() {
+                    Some(rule) => s.doc_mut().plastic.assigned.insert(copy.clone(), rule),
+                    None => s.doc_mut().plastic.assigned.remove(&copy),
+                };
+            } else if !stored.contains(&copy) {
+                take_plastic_rule(s, &copy, &source);
+            }
             let mass = s.doc.mass_choice(&source);
             s.doc_mut().set_mass_choice(&copy, mass);
             if let Some(style) = s.doc.body_visual_styles.get(&source).copied() {
@@ -8618,6 +8728,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
         }
     }
     for (copy, from) in &pairs {
+        take_plastic_rule(s, copy, from);
         let mass = s.doc.mass_choice(from);
         if s.doc.mass_choice(copy) != mass {
             s.doc_mut().set_mass_choice(copy, mass);
@@ -8795,7 +8906,7 @@ impl Session {
 type BodyFrameEntry = (String, String, u64, Vec<u64>, solidcraft_doc::Mat);
 
 /// Attach a command-level warning to a feature reply without overwriting an evaluator warning.
-fn append_reply_warning(reply: &mut Value, note: &str) {
+pub(crate) fn append_reply_warning(reply: &mut Value, note: &str) {
     let Some(obj) = reply.as_object_mut() else { return };
     match obj.get("warning").and_then(Value::as_str) {
         Some(existing) if !existing.is_empty() => {
@@ -9594,6 +9705,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(body) = str_(p, "body") {
         let pieces = carry_looks_to_created(s, &reply, body);
         carry_painted_faces(s, &before, &pieces, &[])?;
+        carry_plastic_rules(s, &pieces);
     }
     Ok(reply)
 }
