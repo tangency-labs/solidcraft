@@ -484,3 +484,24 @@ fn bench_import_fingerprints() {
         );
     }
 }
+
+/// Setting a step's material changes no fingerprint, so nothing is evaluated for it: a frame's, and
+/// one a damaged design holds on an import or a mesh.
+#[test]
+fn the_material_of_a_step_is_not_in_its_fingerprint() {
+    let steps = ImportDigests::default();
+    let mut doc = Document::new("fingerprint");
+    let frame =
+        crate::end_plate::tests::add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], crate::end_plate::tests::tube(), "T", serde_json::json!({}));
+    for f in [doc.feature(frame).unwrap().clone(), linked_import(4)] {
+        let print = |f: &Feature| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let written = hash_feature_json(f, &steps, &mut h);
+            (written.is_some(), feature_json(f, &steps), h.finish())
+        };
+        let before = print(&f);
+        for material in [crate::FeatureMaterial::Named("S355J2".into()), crate::FeatureMaterial::Member] {
+            assert_eq!(print(&Feature { material: Some(material), ..f.clone() }), before, "{}", f.name);
+        }
+    }
+}
