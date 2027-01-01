@@ -5613,7 +5613,7 @@ fn a_line_from_the_corner_an_arc_starts_short_of_keeps_both_profiles_in_any_orde
     // Between an arc and its chord.
     let bulge = |o: Vec2, p: Vec2, q: Vec2| {
         let turn = 2.0 * (p.dist(q) / (2.0 * o.dist(p))).det_asin();
-        0.5 * o.dist(p).powi(2) * (turn - turn.det_sin())
+        0.5 * o.dist(p).det_powi(2) * (turn - turn.det_sin())
     };
     let mut want = [triangle(a, b, d), triangle(b, c, d) + bulge(c1, start, c) + bulge(c2, c, d)];
     want.sort_by(f64::total_cmp);
