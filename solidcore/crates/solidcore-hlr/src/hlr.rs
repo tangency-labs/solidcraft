@@ -1130,6 +1130,8 @@ struct Track<'a> {
     /// Per sample chord: the distance of the exact projected curve from it at its middle.
     sags: Vec<f64>,
     splits: Vec<f64>,
+    /// Where it is hidden by its own surface too close to it for `own_eps` ([`behind_cusps`]).
+    behind: Vec<[f64; 2]>,
 }
 
 impl Track<'_> {
@@ -1662,6 +1664,7 @@ fn lines_of_within(
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
+                    behind: Vec::new(),
                 });
             }
         }
@@ -1686,6 +1689,18 @@ fn lines_of_within(
                 continue;
             };
             for s in sils {
+                let own_eps = match s.acc {
+                    CurveAccuracy::Sampled {
+                        max_sample_deviation_mm: dev,
+                    } => (1e-9 * ctx.scale)
+                        .max(1e-6 * size)
+                        .max(far)
+                        .max(2. * (2. * size * dev).sqrt()),
+                    _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
+                };
+                let dl = p.local_dir(view.d);
+                let group = f.group.iter().filter_map(|g| def.faces.get(*g));
+                let behind = behind_cusps(s, &group.collect::<Vec<_>>(), dl, own_eps);
                 for r in &s.ranges {
                     stats.silhouettes += 1;
                     tracks.push(Track {
@@ -1696,19 +1711,12 @@ fn lines_of_within(
                         acc: s.acc,
                         own: f.group.clone(),
                         bound: *bound,
-                        own_eps: match s.acc {
-                            CurveAccuracy::Sampled {
-                                max_sample_deviation_mm: dev,
-                            } => (1e-9 * ctx.scale)
-                                .max(1e-6 * size)
-                                .max(far)
-                                .max(2. * (2. * size * dev).sqrt()),
-                            _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
-                        },
+                        own_eps,
                         own_tol: 0.,
                         samples: Vec::new(),
                         sags: Vec::new(),
                         splits: s.turns.clone(),
+                        behind: behind.clone(),
                     });
                 }
             }
@@ -1991,6 +1999,7 @@ fn silhouettes_needed(
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
+                    behind: Vec::new(),
                 });
             }
         }
@@ -4935,6 +4944,9 @@ fn classify(t: &Track, x: f64, ctx: &Ctx) -> Result<Visibility, HlrError> {
         .scene
         .get(t.placement)
         .ok_or(HlrError::Invalid("placement"))?;
+    if t.behind.iter().any(|r| x > r[0] && x < r[1]) {
+        return Ok(Visibility::Hidden);
+    }
     Ok(classify_point(
         ctx,
         t.placement,
@@ -4942,6 +4954,58 @@ fn classify(t: &Track, x: f64, ctx: &Ctx) -> Result<Visibility, HlrError> {
         [t.own_eps, t.own_tol],
         own.apply(t.c3().at(x)),
     ))
+}
+
+/// The parts of a traced outline just behind its `cusps`, seen along `d` in the body's frame, as
+/// far as the surface in front of them is nearer than twice `own_eps`. Along the sight line, `s`
+/// from the cusp's depth, the distance from the surface is (s - z)^2 (s + 2 z) to third order for
+/// the outline's point at depth `z`: where z > 0 the ray toward the viewer runs inside the body
+/// until it leaves through the surface at -2 z, or meets the surface there from outside. The point
+/// is hidden either way, by a face 3 z in front of it.
+/// A face within a bound of the surface has a cusp of its own, as near this one as the curve is to
+/// its outline. The outline's own faces, `faces`, may end short of the surface in front, so each
+/// point is asked for the sheet there ([`S3::sheet_in_front`]); from the first without one on, the
+/// rays decide.
+fn behind_cusps(
+    outline: &silhouette::Sil,
+    faces: &[&FaceData],
+    d: Vec3,
+    own_eps: f64,
+) -> Vec<[f64; 2]> {
+    let covered = |cusp: Vec3, p: Vec3| {
+        faces.iter().any(|f| {
+            let uv = f.surface.sheet_in_front(cusp, p, d);
+            uv.is_some_and(|uv| f.trim.contains(uv) == Some(true))
+        })
+    };
+    let C3::Polyline(pts) = &outline.curve else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &cusp in &outline.cusps {
+        let k = cusp as usize;
+        let Some(at) = pts.get(k) else {
+            continue;
+        };
+        let reach = |points: &mut dyn Iterator<Item = &Vec3>| {
+            let (mut last, mut n) = (0., 0usize);
+            for p in points {
+                let z = (*p - *at).dot(d);
+                if z <= last || !covered(*at, *p) {
+                    break;
+                }
+                (last, n) = (z, n + 1);
+                if 3. * z >= 2. * own_eps {
+                    break;
+                }
+            }
+            n as f64
+        };
+        let after = reach(&mut pts.iter().skip(k + 1));
+        let before = reach(&mut pts.iter().take(k).rev());
+        out.push([cusp - before, cusp + after]);
+    }
+    out
 }
 
 /// Visibility of a world point on placement `placement` lying on its faces `own`, within

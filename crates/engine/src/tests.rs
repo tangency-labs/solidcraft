@@ -7821,6 +7821,7 @@ mod bore_rim_box_side;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
+mod boundary_fill_keeps_its_cell;
 mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
@@ -7847,6 +7848,7 @@ mod conic_profile_member_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
+mod copied_plastic_rule;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
@@ -7881,6 +7883,7 @@ mod fillet_inside_out_saved;
 mod fillet_keep_edges_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
+mod fillet_post_on_rounded_rim_saved;
 mod fillet_recess_corner_saved;
 mod fillet_reduce_failed;
 mod fillet_rib_top_and_foot_saved;
@@ -9108,12 +9111,14 @@ fn hostile_params_never_panic() {
         "bodies",
         "body",
         "body_name",
+        "bolt",
         "bore_face",
         "center",
         "chain",
         "clip",
         "closed",
         "comment",
+        "company",
         "configuration",
         "construction",
         "continuity",
@@ -9142,9 +9147,11 @@ fn hostile_params_never_panic() {
         "drills",
         "drills_text",
         "driven",
+        "edge_cut",
         "edges",
         "effort",
         "end",
+        "end_clearance",
         "entities",
         "entity",
         "entry",
@@ -9159,7 +9166,9 @@ fn hostile_params_never_panic() {
         "features",
         "filter",
         "first_end",
+        "fit_holes",
         "fixed",
+        "fixing",
         "format",
         "frame",
         "friction",
@@ -9170,6 +9179,8 @@ fn hostile_params_never_panic() {
         "head_gap",
         "height",
         "hide_bodies",
+        "hole_chamfer",
+        "hole_diameter",
         "id",
         "ids",
         "infer",
@@ -9184,6 +9195,7 @@ fn hostile_params_never_panic() {
         "line_group",
         "lines",
         "link",
+        "loaded",
         "major",
         "make",
         "margin",
@@ -9211,9 +9223,14 @@ fn hostile_params_never_panic() {
         "p2",
         "pairs",
         "parallel_to",
+        "params",
         "path",
+        "pilot_depth",
+        "pilot_diameter",
+        "pitch",
         "place",
         "plane",
+        "plate",
         "point",
         "points",
         "position",
@@ -9236,6 +9253,7 @@ fn hostile_params_never_panic() {
         "reverse",
         "revision",
         "rho",
+        "rules",
         "scale",
         "seam",
         "second_end",
@@ -9262,6 +9280,7 @@ fn hostile_params_never_panic() {
         "terminator",
         "text",
         "thickness",
+        "thread",
         "thread_symbols",
         "through",
         "through_all",
@@ -9285,6 +9304,7 @@ fn hostile_params_never_panic() {
         "view",
         "visual_style",
         "web",
+        "weld",
         "width",
         "with",
     ];
