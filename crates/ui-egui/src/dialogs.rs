@@ -16298,6 +16298,7 @@ fn sheet_picks_now(s: &Session, kind: &FeatureKind, names: &[String]) -> Feature
     let mut kind = kind.clone();
     let (body, picks): (_, Vec<_>) = match &mut kind {
         FeatureKind::SheetConvert { body, face, faces, engrave, .. } => (body, std::iter::once(face).chain(faces).chain(engrave).collect()),
+        FeatureKind::SheetSurfaceConvert { body, skip, engrave, .. } => (body, skip.iter_mut().chain(engrave).collect()),
         FeatureKind::SheetRecognize { body, face, skip, .. } => (body, face.iter_mut().chain(skip).collect()),
         _ => return kind,
     };

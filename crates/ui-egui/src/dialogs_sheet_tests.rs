@@ -4485,3 +4485,29 @@ fn convert_and_recognize_edit_windows_keep_a_face_an_earlier_change_moved() {
         }
     }
 }
+
+/// The same for a whole body converted with a face left out, which is its own feature kind.
+#[test]
+fn convert_edit_window_keeps_a_skipped_face_an_earlier_change_moved() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name":"h","expression":"30 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"S","distance":"h","body_name":"Block"})).unwrap();
+    let bends = json!([[50, 0, 0], [50, 60, 0], [0, 30, 0], [100, 30, 0]]);
+    h.app.run("sheet.convert", json!({"body":"Block","skip":[[50,30,30]],"bends":bends})).unwrap();
+    h.app.run("parameters.change", json!({"changes":{"h":"40 mm"}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+    let before = volume(&mut h);
+
+    h.app.edit_feature(id);
+    h.frames(5);
+    let shown = h.app.dialog.as_ref().expect("the window opens").inputs[2].items.len();
+    assert_eq!(shown, 1, "the skipped face is shown");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(5);
+    assert!(h.app.dialog.is_none(), "OK closes the window, {:?}", h.app.status);
+    assert_eq!(volume(&mut h), before);
+}
