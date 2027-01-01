@@ -14331,17 +14331,35 @@ fn a_call_goes_back_in_its_own_design_after_a_tab_change() {
 /// made with the second in front still goes there.
 #[test]
 fn a_script_or_batch_stays_in_the_copy_shown_of_a_file_open_twice() {
-    for (name, args) in [("run_script", json!({"source": cylinder_line("First")})), ("batch", json!({"commands": [cylinder_step("First")]}))] {
+    let copies = || {
         let (addr, app) = two_designs("never", Person::Watches, false);
         {
             let mut app = app.lock().unwrap();
             app.tabs[1].session.document_id = app.tabs[0].session.document_id.clone();
         }
+        (addr, app)
+    };
+    for (name, args) in [("run_script", json!({"source": cylinder_line("First")})), ("batch", json!({"commands": [cylinder_step("First")]}))] {
+        let (addr, app) = copies();
         let reply = raw_tool(&mut server_of(&addr), name, args);
         assert_ne!(reply["result"]["isError"], true, "{reply}");
         let app = app.lock().unwrap();
         assert_eq!(names_in(&app.tabs[0]), ["A"], "{reply}");
         assert_eq!(names_in(&app.tabs[1]), ["B", "First"], "{reply}");
+    }
+
+    // A dry run leaves both as they were either way: what it measured says which one it ran in.
+    let measured = format!("{}\ninspect.measure({{}});", cylinder_line("First"));
+    let steps = json!([cylinder_step("First"), {"command": "inspect.measure", "params": {}}]);
+    for (name, args) in [("run_script", json!({"source": measured, "dry_run": true})), ("batch", json!({"commands": steps, "dry_run": true}))] {
+        let (addr, app) = copies();
+        let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+        let before = states(&app.lock().unwrap());
+        let body = tool_body(&raw_tool(&mut server_of(&addr), name, args));
+        assert_eq!(body["rolled_back"], true, "{name}: {body}");
+        assert!(states(&app.lock().unwrap()) == before, "{name}: {body}");
+        let said = body.to_string();
+        assert!(said.contains(r#""name":"B""#) && !said.contains(r#""name":"A""#), "{name}: {body}");
     }
 }
 
