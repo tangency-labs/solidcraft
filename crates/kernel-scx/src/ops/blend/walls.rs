@@ -8,12 +8,13 @@
 use std::collections::BTreeSet;
 
 use scx_blend::{BlendAsk, Blended, WallFoot};
-use scx_bodyq::{Convexity, convex_mid, edge_middle};
+use scx_bodyq::{Convexity, convex_mid, edge_middle, outward_normal};
 use scx_brep::op::{NotHonoured, Warning, WarningKind};
 use scx_brep::{Brep, EdgeId, EdgeShape, Entity, Face, FaceId, Origin, VertexId};
 use scx_curve::Curve;
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
-use scx_surface::Surface;
+use scx_surface::{Surface, same_surface};
 
 use crate::picks::SMOOTH;
 
@@ -30,14 +31,15 @@ pub(super) struct Asked {
 /// one solidcore makes. `None` where it can't be told.
 ///
 /// - Of one edge alone at one distance, with its edges kept, it ends at the foot of a wall that stands along
-///   the whole floor.
+///   the whole floor, where that foot is straight or closed. Under half a shaft's shoulder it cuts on.
 /// - Otherwise it cuts on under flat walls, a cone and a lying rod, and under
 ///   any wall along the whole floor.
 /// - The wall of a round boss in the middle of the floor grows down to it. Solidcore refuses one that stands at
 ///   the floor's rim, so that isn't chosen here either.
 pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &Blended, under: &Blended) -> Option<WallFoot> {
     let picks = picks(asks);
-    if asked.keeps && !asked.two_sizes && picks.len() == 1 && feet(stopped).difference(&feet(under)).any(|(at, _)| picks.contains(at)) {
+    let ends_at = |&(at, foot): &(EdgeId, EdgeId)| picks.contains(&at) && straight_or_closed(body, foot);
+    if asked.keeps && !asked.two_sizes && picks.len() == 1 && feet(stopped).difference(&feet(under)).any(ends_at) {
         return Some(WallFoot::Stop);
     }
     let ends = made_corners(under);
@@ -102,9 +104,39 @@ pub(super) fn takes_the_floor(body: &Brep, asks: &[BlendAsk], asked: Asked, stop
     let left = |floor: FaceId| {
         stopped.done.body.faces().any(|f| changes.origins(f.id()).map_or(f.id() == floor, |from| from.iter().any(|o| *o == Origin::Face(floor))))
     };
-    feet(stopped).iter().filter(|(at, _)| picks.contains(at)).any(|&(at, foot)| {
+    feet(stopped).iter().filter(|&&(at, foot)| picks.contains(&at) && straight_or_closed(body, foot)).any(|&(at, foot)| {
         let mut floors = faces(at).intersection(&faces(foot)).copied().collect::<Vec<_>>().into_iter();
         floors.next().is_some_and(|floor| floors.next().is_none() && !left(floor))
+    })
+}
+
+/// Whether edge `e` is a straight line or ends where it begins.
+fn straight_or_closed(body: &Brep, e: EdgeId) -> bool {
+    body.edge(e).is_some_and(|e| {
+        let [a, b] = e.ends();
+        a == b || matches!(e.shape(), EdgeShape::Curve { curve: Curve::Line(_), .. })
+    })
+}
+
+/// Whether `made`, a round or a chamfer of the edges of `asks` on `body`, took the whole foot of something that stands on
+/// the floor and is held elsewhere too, and left the rest of it hanging over the cut: its underside is bare, and
+/// the blend doesn't end in it. scx does that with either [`WallFoot`], without a warning.
+pub(super) fn leaves_hanging(body: &Brep, asks: &[BlendAsk], made: &Blended) -> bool {
+    let picks = picks(asks);
+    let after = &made.done.body;
+    let (Some(region), before) = (body.bounding_box(), Places::of(body)) else { return false };
+    let up = |body: &Brep, f: Face<'_>| outward_normal(body, f.id(), Point2::new(0.0, 0.0)).ok().flatten();
+    let is_flat = |f: &Face<'_>| matches!(f.surface(), Surface::Plane(_));
+    let cut: BTreeSet<EdgeId> = made.made.iter().filter_map(|m| after.face(m.face())).flat_map(|f| f.uses()).map(|u| u.edge().id()).collect();
+    body.faces().filter(|f| is_flat(f) && f.uses().any(|u| picks.contains(&u.edge().id()))).any(|floor| {
+        let rim = Places(floor.uses().filter_map(|u| places(body, u.edge().id())).collect());
+        after.faces().filter(is_flat).any(|f| {
+            let at = |e: EdgeId, all: &Places| places(after, e).is_some_and(|p| all.has(&p));
+            same_surface(floor.surface(), f.surface(), &region, body.resolution())
+                && matches!((up(body, floor), up(after, f)), (Some(a), Some(b)) if a.dot(b) < 0.0)
+                && f.uses().any(|u| at(u.edge().id(), &rim))
+                && !f.uses().any(|u| cut.contains(&u.edge().id()) && !at(u.edge().id(), &before))
+        })
     })
 }
 

@@ -345,6 +345,11 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     if let Some(e) = refusal::at_another_size(body, &blended.done.report.warnings) {
         return Err(e);
     }
+    if walls::leaves_hanging(body.brep(), asks, &blended) {
+        let name = if what == FILLET { "round" } else { what };
+        let why = format!("the {name} takes the whole foot of something on the face beside its edge, and would leave the rest of it hanging");
+        return Err(not_asked(what, &why));
+    }
     let taken: BTreeSet<EdgeId> = blended
         .done
         .report

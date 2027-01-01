@@ -415,6 +415,64 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     }
 }
 
+/// A rib, a lying rod and a boss that a side wall holds too, with their whole foot inside the blend: scx would
+/// leave them hanging from the wall, so they are refused. A rib that the chamfer ends under is built.
+#[test]
+fn a_blend_that_would_leave_something_hanging_from_a_wall_is_refused() {
+    let walled = |what: solidcraft_kernel::Result<Body>| {
+        let plate = boolean(&box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0))?, &box_solid(v(0.0, -5.0, 0.0), v(20.0, 0.0, 20.0))?, BoolOp::Union)?;
+        Ok::<_, solidcraft_kernel::KernelError>(boolean(&plate.expect("one body"), &what?, BoolOp::Union)?.expect("one body"))
+    };
+    let rib = |to: f64| box_solid(v(3.0, 0.0, 10.0), v(to, 6.0, 20.0));
+    let parts = WorkKernel::solidcore().run(|| {
+        [rib(6.0), cylinder(v(4.0, -2.0, 12.0), Vec3::Y, 2.5, 8.0), cylinder(v(3.5, 1.0, 9.0), Vec3::Z, 2.0, 11.0)].map(|what| walled(what).unwrap())
+    });
+    let edge = [v(0.0, 10.0, 10.0)];
+    for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
+        let ask = |blend: &dyn Fn() -> solidcraft_kernel::Result<Body>| {
+            let _how = fillet_overflow_scope(how);
+            asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), blend))
+        };
+        for (i, part) in parts.iter().enumerate() {
+            let sides = || chamfer_sides(part, &edge, 7.0, ChamferSide::Distance(8.0), false);
+            for made in [ask(&|| chamfer(part, &edge, 7.0)), ask(&sides), ask(&|| fillet(part, &edge, 7.0))] {
+                let e = made.unwrap_err().to_string();
+                assert!(e.contains("would leave the rest of it hanging"), "{i} {how:?}: {e}");
+            }
+        }
+        let part = WorkKernel::solidcore().run(|| walled(rib(9.0))).unwrap();
+        let made = ask(&|| chamfer(&part, &edge, 7.0)).unwrap();
+        let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
+        assert!((taken - 490.0).abs() < 1e-4, "{how:?}: {taken}");
+    }
+}
+
+/// With edges kept, a chamfer wider than the shoulder of a stepped shaft ends at the thinner part's foot, but
+/// on a shaft cut in half along its axis it cuts on under it, as on solidcore.
+#[test]
+fn a_wide_chamfer_on_a_shoulder_goes_by_whether_it_runs_all_round() {
+    use std::f64::consts::PI;
+    let shaft = || {
+        let thin = cylinder(v(0.0, 0.0, 7.0), Vec3::Z, 6.0, 9.0)?;
+        boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 8.0)?, &thin, BoolOp::Union)
+    };
+    let half = || boolean(&shaft()?.expect("one body"), &box_solid(v(-11.0, 0.0, -1.0), v(11.0, 11.0, 20.0))?, BoolOp::Intersect);
+    let run = |part: &Body| {
+        let _how = fillet_overflow_scope(FilletOverflow::KeepEdges);
+        chamfer(part, &[v(0.0, 10.0, 8.0)], 5.0)
+    };
+    // Turned about the axis: a triangle of 5 by 5, and one of 4 by 5 where the chamfer ends at the foot.
+    let whole = PI * 2.0 * 10.0 * (10.0 - 4.0 / 3.0);
+    for (part, off) in [(WorkKernel::solidcore().run(shaft), whole), (WorkKernel::solidcore().run(half), PI * 12.5 * (10.0 - 5.0 / 3.0))] {
+        let part = part.unwrap().expect("one body");
+        for (whose, made) in [("scx", by_scx_of_solidcores(|| run(&part))), ("solidcore", WorkKernel::solidcore().run(|| run(&part)).unwrap())] {
+            let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
+            assert!((taken - off).abs() < 1e-4, "{whose}: {taken} for {off}");
+            assert!(made.validity().is_empty(), "{whose}: {:?}", made.validity());
+        }
+    }
+}
+
 /// A small chamfer on a hole's rim in a slanted wall reaches no wall, so nothing has to be told apart and it is
 /// built, asked either way. scx measures along the hole's wall, so the volume is its own by a little.
 #[test]
