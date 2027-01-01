@@ -1005,6 +1005,39 @@ fn a_step_file_marks_what_is_left_of_a_pocket_and_nothing_else() {
     assert_eq!(marked[1].areas(RED).len(), 6, "{:?}", marked[1]);
 }
 
+/// #45755: a red body joined to one without a mark, into either of them: the faces it brought are red
+/// in the file and the others keep their finish. Without the option the marks leave no trace.
+#[test]
+fn a_step_file_marks_only_the_faces_a_marked_body_brought_into_a_join() {
+    for (target, tool) in [("Plate", "Tool"), ("Tool", "Plate")] {
+        let mut files = Vec::new();
+        for marked in [false, true] {
+            let mut s = crate::session();
+            let script = json!([
+                {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Plate"}},
+                {"command": "solid.box", "params": {"length": 12, "width": 10, "height": 10, "corner": [10, 10, 5], "body_name": "Tool"}},
+                {"command": "appearance.assign", "params": {"bodies": ["Plate", "Tool"], "color": "#124578"}},
+            ]);
+            run(&mut s, script);
+            if marked {
+                s.execute("appearance.identification_color", &json!({"body": "Tool", "color": "#ff0000"})).unwrap();
+            }
+            s.execute("solid.combine", &json!({"operation": "join", "target": target, "tools": [tool]})).unwrap();
+            files.push(step_text(&mut s, "file.export_step", json!({})).0);
+            files.push(step_text(&mut s, "file.export_step", json!({"identification_colors": true})).0);
+        }
+        let [plain, plain_on, off, on] = files.as_slice() else { panic!("four files") };
+        assert_eq!((plain_on, off), (plain, plain), "into {target}");
+        let (finish, read) = (read_bodies(off), read_bodies(on));
+        assert_eq!((finish.len(), finish[0].faces.len(), finish[0].areas(BLUE).len()), (1, 11, 11));
+        // The four sides of the tool above the plate, and its top.
+        assert_eq!(read[0].areas(RED), ["120.0", "50.0", "50.0", "60.0", "60.0"], "into {target}: {:?}", read[0]);
+        assert_eq!((read[0].areas(BLUE).len(), read[0].color), (6, BLUE), "into {target}");
+        assert_eq!((&read[0].name, &read[0].volume), (&finish[0].name, &finish[0].volume));
+        assert_eq!(shape_records(on), shape_records(off));
+    }
+}
+
 /// #45755: a part placed twice is marked at both placements and stays one part in the file. The
 /// mark of a feature wins over its body's, that over the component's and the assembly's, unless
 /// one of those shows one color. The colours Component Colors picks by itself are not written.

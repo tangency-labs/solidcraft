@@ -10877,7 +10877,7 @@ Shape { geometry Box { size 2 2 2 } }",
             #90003=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.E-5),#90004,'size','');\n\
             #90004=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n",
         );
-        let delivery = StepDelivery { stamp: false, check_uncertainty: Some(solidcraft_kernel::Ap242Edition::Fourth) };
+        let delivery = StepDelivery { check_uncertainty: Some(solidcraft_kernel::Ap242Edition::Fourth), ..StepDelivery::default() };
         let err = delivery.write(&s, cmd, path.to_str().unwrap(), bad.into_bytes(), vec![], vec![]).unwrap_err().to_string();
         assert!(err.contains("consistent_uncertainty WR1") && err.contains("#90002 and #90003"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);

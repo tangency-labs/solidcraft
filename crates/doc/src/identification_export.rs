@@ -17,7 +17,8 @@ impl Document {
 
     /// [`Self::painted`], with the identification colours given to components, bodies and features
     /// in place of the finish they cover, as Component Colors shows them. What has none keeps its
-    /// finish, an imported face colour included.
+    /// finish, an imported face colour included: also the rest of a body that a marked one was
+    /// joined to, whose marked faces are painted one by one.
     pub fn painted_with_identification(&self, state: &ModelState) -> ModelState {
         let mut painted = self.painted(state);
         for body in &mut painted.bodies {
