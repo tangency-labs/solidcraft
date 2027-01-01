@@ -157,8 +157,8 @@ fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
 enum Strip {
     /// Every other edge of the open face is clear of it.
     Clear,
-    /// Edges may run into it: the faces beyond them.
-    Near(BTreeSet<FaceId>),
+    /// Edges may run into it: the faces beyond them, and the edges.
+    Near(BTreeSet<FaceId>, BTreeSet<EdgeId>),
     /// An edge may run into it that has no face beyond it, or no enclosure.
     Cut,
 }
@@ -180,55 +180,33 @@ enum Strip {
 ///   whether it meets `e` or not: a whole rim in four pieces (the seams of the wall and of the
 ///   open face, and a split's two ends) has one across from each that does not. In a rim that a
 ///   notch breaks, a piece that does not meet `e` is still in the way, and so is any where the
-///   kernel does not take such rims whole ([`crate::kernel::WholeRims`]);
-/// - where the kernel takes them so ([`crate::kernel::SplitRims`]), a split that ends the rim
-///   ([`rim_to_splits`]) is a side of the strip, and no edge in its way. How far the split's other
-///   end is from `e` in a straight line says less: the top of a half ball is as far from the rim as
-///   the ball's radius, and for a wall of half that the crossing is too, though it lies well below
-///   (solidcraft#46125).
+///   kernel does not take such rims whole ([`crate::kernel::WholeRims`]).
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
-/// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]).
-///
-/// With it, whether the strip was found so by the splits at the rim's ends.
+/// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]), nor where it is a
+/// split that ends the rim ([`SplitAt::end_the_rim`]).
 fn holds(
     k: &Kernel,
     b: &Brep,
     open_use: EdgeuseId,
     e: EdgeId,
     face: FaceId,
-    section: &Section,
-    open: &[FaceId],
-    inset: InsetOf<'_>,
     reach: f64,
     tolerance: f64,
-) -> Result<(Strip, bool)> {
+) -> Result<Strip> {
     let (Some(of_e), Some(faceuse)) = (edge_box(b, e)?, eu::faceuse(b, open_use)?) else {
-        return Ok((Strip::Cut, false));
+        return Ok(Strip::Cut);
     };
     let wall = match eu::radial(b, open_use)? {
         Some(r) if r != open_use => eu::face(b, r)?,
         _ => None,
     };
-    let mut rim = BTreeSet::new();
-    let mut splits = BTreeSet::new();
-    if let Some(wall) = wall.filter(|_| k.whole_rims.taken()) {
-        rim = rim_pieces(k, b, faceuse, e, face, wall)?;
-        if rim.is_empty() && k.split_rims.taken() {
-            let at = SplitAt {
-                face,
-                wall,
-                open,
-                section,
-                inset,
-                tolerance,
-            };
-            (rim, splits) = rim_to_splits(k, b, faceuse, e, &at)?;
-        }
-    }
-    let mut by_splits = false;
-    let mut near = BTreeSet::new();
+    let rim = match wall {
+        Some(wall) if k.whole_rims.taken() => rim_pieces(k, b, faceuse, e, face, wall)?,
+        _ => BTreeSet::new(),
+    };
+    let (mut near, mut in_the_way) = (BTreeSet::new(), BTreeSet::new());
     let (e0, e1) = edge::start_end_vertices(b, e)?;
     let clear = reach + tolerance;
     for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
@@ -255,7 +233,7 @@ fn holds(
                         continue;
                     }
                     let Some(v) = v else {
-                        return Ok((Strip::Cut, by_splits));
+                        return Ok(Strip::Cut);
                     };
                     let p = vertex::point(b, v)?;
                     let at = ([p.x, p.y, p.z], [p.x, p.y, p.z]);
@@ -263,7 +241,7 @@ fn holds(
                 }
             } else {
                 let Some(of_g) = edge_box(b, g)? else {
-                    return Ok((Strip::Cut, by_splits));
+                    return Ok(Strip::Cut);
                 };
                 clear_of_it = box_gap(&of_g, &of_e) > clear;
             }
@@ -275,27 +253,23 @@ fn holds(
                 if meets {
                     continue;
                 }
-                if splits.contains(&g) || (rim.contains(&g) && !splits.is_empty()) {
-                    by_splits = true;
-                    continue;
-                }
                 if rim.contains(&g) {
                     k.whole_rims.note();
                     continue;
                 }
                 match beyond {
                     Some(beyond) => near.insert(beyond),
-                    None => return Ok((Strip::Cut, by_splits)),
+                    None => return Ok(Strip::Cut),
                 };
+                in_the_way.insert(g);
             }
         }
     }
-    let strip = if near.is_empty() {
+    Ok(if near.is_empty() {
         Strip::Clear
     } else {
-        Strip::Near(near)
-    };
-    Ok((strip, by_splits))
+        Strip::Near(near, in_the_way)
+    })
 }
 
 /// The pieces of the rim that the edge `e` between the open face `face`, of face use `faceuse`,
@@ -318,39 +292,6 @@ fn rim_pieces(
     wall: FaceId,
 ) -> Result<BTreeSet<EdgeId>> {
     follow_rim(k, b, faceuse, e, [face, wall], &mut |_, _, _| Ok(false))
-}
-
-/// The pieces of the rim that `e` is one of, as [`rim_pieces`], where that rim ends at splits of
-/// the open face ([`SplitAt::ends`]) instead of going all the way round, and those splits. Neither
-/// where it ends otherwise at any vertex.
-///
-/// # Errors
-///
-/// Those of [`follow_rim`] and of [`SplitAt::ends`].
-fn rim_to_splits(
-    k: &Kernel,
-    b: &Brep,
-    faceuse: FaceuseId,
-    e: EdgeId,
-    at: &SplitAt<'_>,
-) -> Result<(BTreeSet<EdgeId>, BTreeSet<EdgeId>)> {
-    let mut splits = BTreeSet::new();
-    let rim = follow_rim(
-        k,
-        b,
-        faceuse,
-        e,
-        [at.face, at.wall],
-        &mut |piece, v, edges| {
-            let found = at.ends(k, b, piece, v, edges)?;
-            splits.extend(&found);
-            Ok(!found.is_empty())
-        },
-    )?;
-    if rim.is_empty() {
-        splits.clear();
-    }
-    Ok((rim, splits))
 }
 
 /// The edges between the open face `face`, of face use `faceuse`, and `wall`, or another face on
@@ -419,9 +360,8 @@ fn follow_rim(
 /// What is asked of a split that ends the rim between an open face and a wall
 /// (solidcraft#46125).
 struct SplitAt<'a> {
-    /// The open face, and the wall.
+    /// The open face.
     face: FaceId,
-    wall: FaceId,
     /// The open faces that may go on past a split.
     open: &'a [FaceId],
     /// The sections along the rim, or a piece of it.
@@ -431,8 +371,50 @@ struct SplitAt<'a> {
 }
 
 impl SplitAt<'_> {
-    /// The splits of the open face that end its rim at the vertex `v` of `piece`, a piece of it;
-    /// `edges` are those at the vertex. None unless all of this holds there:
+    /// Whether nothing is in the way of the strip along `e`, the edge of `open_use`, but the ends of
+    /// its rim: every edge of `in_the_way` ([`Strip::Near`]) is a split of the open face that the
+    /// rim ends at ([`Self::ends`]), or another piece of that rim.
+    ///
+    /// A split that ends the rim is a side of the strip. How far its other end is from `e` in a
+    /// straight line says less: the top of a half ball is as far from the rim as the ball's radius,
+    /// and for a wall of half that the crossing is too, though it lies well below
+    /// (solidcraft#46125).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`follow_rim`] and of [`Self::ends`].
+    fn end_the_rim(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        open_use: EdgeuseId,
+        e: EdgeId,
+        in_the_way: &BTreeSet<EdgeId>,
+    ) -> Result<bool> {
+        let wall = match eu::radial(b, open_use)? {
+            Some(r) if r != open_use => eu::face(b, r)?,
+            _ => None,
+        };
+        let (Some(faceuse), Some(wall)) = (eu::faceuse(b, open_use)?, wall) else {
+            return Ok(false);
+        };
+        let mut splits = BTreeSet::new();
+        let mut ends = |piece: EdgeId, v: VertexId, edges: &[EdgeId]| -> Result<bool> {
+            let found = self.ends(k, b, wall, piece, v, edges)?;
+            splits.extend(&found);
+            Ok(!found.is_empty())
+        };
+        let rim = follow_rim(k, b, faceuse, e, [self.face, wall], &mut ends)?;
+        // (a rim with no end goes all the way round, and one that ends otherwise has no pieces)
+        Ok(!rim.is_empty()
+            && !splits.is_empty()
+            && in_the_way
+                .iter()
+                .all(|g| splits.contains(g) || rim.contains(g)))
+    }
+
+    /// The splits of the open face that end its rim with `wall` at the vertex `v` of `piece`, a
+    /// piece of it; `edges` are those at the vertex. None unless all of this holds there:
     ///
     /// - only the open face's surface and the wall's come to the vertex, and every other face on
     ///   the open face's surface is in `open` or a wall with an inset of its own;
@@ -451,6 +433,7 @@ impl SplitAt<'_> {
         &self,
         k: &Kernel,
         b: &Brep,
+        wall: FaceId,
         piece: EdgeId,
         v: VertexId,
         edges: &[EdgeId],
@@ -461,7 +444,7 @@ impl SplitAt<'_> {
             let faces = edge::faces(b, x, None)?;
             let mut goes_on = false;
             for &f in &faces {
-                if f == self.face || one_surface(k, b, f, self.wall)? {
+                if f == self.face || one_surface(k, b, f, wall)? {
                     continue;
                 }
                 let bounded = self.open.contains(&f) || (self.inset)(b, f)?.is_some();
@@ -810,8 +793,6 @@ pub(in crate::offset) struct Crossing {
     pub(in crate::offset) reach: f64,
     /// Whether the open face holds it.
     pub(in crate::offset) held: Held,
-    /// Whether that was found by the splits at the rim's ends ([`rim_to_splits`]).
-    pub(in crate::offset) by_splits: bool,
 }
 
 /// Whether an open face holds a wall's crossing.
@@ -822,6 +803,10 @@ pub(in crate::offset) enum Held {
     /// The walls beyond the tangent edge's ends cut it off there
     /// ([`super::opening_sides::cut_off_at_both_ends`]).
     CutOff,
+    /// Nothing but the splits at the rim's ends and the rim's other pieces is in the way of that
+    /// strip ([`SplitAt::end_the_rim`]). Said only where the kernel asks for such rims
+    /// ([`crate::kernel::SplitRims`]).
+    BySplits,
     /// Not proved either way: the edge is bridged.
     No,
 }
@@ -837,9 +822,9 @@ pub(in crate::offset) enum Held {
 /// edge's ends do not cut the crossing off, [`cut_off_at_both_ends`]). The last is a crossing
 /// that is not [`Crossing::held`].
 ///
-/// `open` are the open faces that may take the crossing on from this one, each holding the strip
-/// of its own pieces of the rim: all the shell keeps open, or none where the question is whether
-/// this face holds it alone.
+/// `open` are the open faces that may take the crossing on from this one past a split
+/// ([`Held::BySplits`]), each holding the strip of its own pieces of the rim: all the shell keeps
+/// open, or none where the question is whether this face holds it alone.
 ///
 /// # Errors
 ///
@@ -887,21 +872,27 @@ pub(in crate::offset) fn opening_crossing(
         Some((reach, false, true)) if reach.is_finite() => reach,
         _ => return Ok(None),
     };
-    let (strip, by_splits) = holds(
-        k, b, open_use, e, face, &section, open, inset, reach, tolerance,
-    )?;
-    let held = match strip {
+    let held = match holds(k, b, open_use, e, face, reach, tolerance)? {
         Strip::Clear => Held::Clear,
-        Strip::Near(near) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
+        Strip::Near(near, _) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
             Held::CutOff
         }
-        Strip::Near(_) | Strip::Cut => Held::No,
+        Strip::Near(_, in_the_way) if k.split_rims.sought() => {
+            let at = SplitAt {
+                face,
+                open,
+                section: &section,
+                inset,
+                tolerance,
+            };
+            match crate::error::ignored(at.end_the_rim(k, b, open_use, e, &in_the_way))? {
+                Some(true) => Held::BySplits,
+                _ => Held::No,
+            }
+        }
+        Strip::Near(..) | Strip::Cut => Held::No,
     };
-    Ok(Some(Crossing {
-        reach,
-        held,
-        by_splits,
-    }))
+    Ok(Some(Crossing { reach, held }))
 }
 
 /// An edge where a wall of a shell runs smoothly into a face it keeps open.

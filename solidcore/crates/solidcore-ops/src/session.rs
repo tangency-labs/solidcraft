@@ -1026,15 +1026,16 @@ pub(crate) fn note_narrow_gaps() {
 
 /// `attempt`, an operation that makes one shell, with the rim of an open dome kept up to the splits
 /// past which the dome goes on, closed or open ([`solidcore::kernel::SplitRim`],
-/// tangency-labs/solidcraft#46125). Where the shell has such a rim and the answer does not stand
-/// (`stands`), the shell is made by the next way the kernel names, at last by the one from before
-/// such rims were kept. That answer is the operation's, a refusal too, with its failure's words:
-/// what was built then still is, with the same faces and names.
+/// tangency-labs/solidcraft#46125). First the shell is made without, where one of the tries at it
+/// needs none. Where it has such a rim and the answer does not stand (`stands`), the shell is made by
+/// the next way the kernel names, at last by the one from before such rims were kept. That answer is
+/// the operation's, a refusal too, with its failure's words: what was built then still is, and
+/// with the same faces and names where it had its rims.
 ///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again. Outside
 /// this no shell keeps such a rim.
 ///
-/// Bounds: each round takes a later way, of three.
+/// Bounds: each round takes a later way, of four.
 pub fn settling_split_rims<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     struct Restore((SplitRim, Option<SplitRim>));
     impl Drop for Restore {
@@ -1047,7 +1048,7 @@ pub fn settling_split_rims<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T
         let answer = attempt();
         (answer, SPLIT_RIMS.with(Cell::get).1)
     };
-    let (mut answer, mut next) = by(SplitRim::AsItLies);
+    let (mut answer, mut next) = by(SplitRim::Unneeded);
     while let Some(way) = next {
         if stands(&answer) {
             break;

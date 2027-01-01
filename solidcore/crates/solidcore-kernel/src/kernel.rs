@@ -2028,12 +2028,16 @@ pub enum SplitRim {
     Placed,
     /// The rim is kept up to its splits, on the dome as it lies.
     AsItLies,
+    /// The split is in the rim's way, and a try at the shell that would cut the rim off for it is
+    /// refused. What another try makes, with its seams elsewhere, was made so before any such rim
+    /// was kept, and has the same faces and names.
+    Unneeded,
 }
 
 /// How this kernel's shells take such rims ([`SplitRim`]), and how to make the last one where it
-/// does not stand. Only a caller that makes the shell again so asks for anything but the first way
-/// (`solidcore_ops::session::settling_split_rims`): what was made before such rims were kept is then
-/// made as it was.
+/// does not stand. Only a caller that makes the shell again so asks for anything but
+/// [`SplitRim::InTheWay`] (`solidcore_ops::session::settling_split_rims`): what was made before such
+/// rims were kept is then made as it was.
 #[derive(Debug, Default)]
 pub struct SplitRims {
     way: Cell<SplitRim>,
@@ -2050,10 +2054,16 @@ impl SplitRims {
         self.way.get()
     }
 
+    /// Whether they are looked for, kept or not.
+    #[must_use]
+    pub fn sought(&self) -> bool {
+        self.way.get() != SplitRim::InTheWay
+    }
+
     /// Whether they are kept up to their splits.
     #[must_use]
     pub fn taken(&self) -> bool {
-        self.way.get() != SplitRim::InTheWay
+        matches!(self.way.get(), SplitRim::Placed | SplitRim::AsItLies)
     }
 
     /// Takes them by `way` from here on, in a shell begun now.
@@ -2069,7 +2079,13 @@ impl SplitRims {
         self.met.set(true);
     }
 
-    /// Notes that one was kept, in the try at hand.
+    /// Whether it has one.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.get()
+    }
+
+    /// Notes that one is kept, in the try at hand.
     pub fn keep(&self) {
         self.met.set(true);
         self.kept.set(true);
@@ -2086,23 +2102,23 @@ impl SplitRims {
         self.kept.set(false);
     }
 
-    /// Whether the try at hand kept none, where the body has one.
+    /// Whether the try at hand keeps none, where the shell is made to keep one. What it makes is no
+    /// answer: without the rim the shell is made by the ways that keep none.
     #[must_use]
     pub fn given_up(&self) -> bool {
-        self.met.get() && !self.kept.get()
+        self.taken() && !self.kept.get()
     }
 
     /// The way to make the shell begun last by, where it does not stand; `None` where it met no such
     /// rim, and no other way makes another shell. It is always a later one than the shell's own.
     #[must_use]
     pub fn next_way(&self) -> Option<SplitRim> {
-        let placing = self.leans.get() && self.way.get() == SplitRim::AsItLies;
-        let next = if placing {
-            SplitRim::Placed
-        } else {
-            SplitRim::InTheWay
-        };
-        (self.met.get() && self.taken()).then_some(next)
+        match self.way.get() {
+            SplitRim::Unneeded => self.met.get().then_some(SplitRim::AsItLies),
+            SplitRim::AsItLies if self.leans.get() => Some(SplitRim::Placed),
+            SplitRim::AsItLies | SplitRim::Placed => Some(SplitRim::InTheWay),
+            SplitRim::InTheWay => None,
+        }
     }
 
     /// Ends a shell that `next` is the next way of; the shells after it are taken by `way`.

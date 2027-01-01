@@ -31,8 +31,10 @@
 //! was before.
 //!
 //! Where only some pieces of the dome are open, they keep their part of the rim as it ends at the
-//! splits ([`super::reach::opening_crossing`]). Where a shell of the dome as it lies is refused, its
-//! pieces are placed about the wall's axis too ([`place`]), as pieces that are joined are.
+//! splits ([`Held::BySplits`]), all of them or none ([`kept_to_splits`]). A try at the shell that
+//! holds every rim without that comes first, and is made as it was before
+//! ([`SplitRim::Unneeded`]). Where a shell of the dome as it lies is refused, its pieces are placed
+//! about the wall's axis too ([`place`]), as pieces that are joined are.
 //!
 //! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
 //! and a group is tried on the surface of each of its pieces at most once, and on the whole
@@ -92,7 +94,8 @@ struct Met {
 ///
 /// Those of listing `source`'s edges and copying it, of the tangency test and of the surfaces'
 /// comparison; a cancellation, or an unported step, of a join, whose other failures leave the
-/// faces as they were.
+/// faces as they were; [`not_kept`] where the joined face's own seam parts it again, in a dome that
+/// goes on closed, and the kernel has another way to make the shell ([`SplitRim::Unneeded`]).
 pub(super) fn join(
     k: &mut Kernel,
     source: &mut Brep,
@@ -124,20 +127,27 @@ pub(super) fn join(
             .map(|cone| cone.axis);
         // the pieces are joined on the surface of one of them, and which one decides where the
         // joined face's seam runs: another's is tried while a wall still lacks its crossing, so
-        // the order the pieces were picked in decides nothing
+        // the order the pieces were picked in decides nothing. Last, where rims are kept up to
+        // their splits, the seam goes to a split (solidcraft#46125)
         let others = pieces.iter().copied().filter(|&f| f != met.open);
-        let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
-        let own = std::iter::once(met.open).chain(others);
-        let tries = own.map(|on| (on, false)).chain([(met.open, true)]);
+        let mut best: Option<(usize, Brep, Vec<FaceId>, bool)> = None;
+        let own: Vec<FaceId> = std::iter::once(met.open).chain(others).collect();
+        let usual = own.iter().map(|&on| (on, false)).chain([(met.open, true)]);
+        let at_a_split = usual.clone().filter(|_| k.split_rims.taken());
+        let tries: Vec<((FaceId, bool), bool)> = usual
+            .map(|at| (at, false))
+            .chain(at_a_split.map(|at| (at, true)))
+            .collect();
         let exact = k.whole_rims.taken() && !lacking(&before, &pieces).is_empty();
-        for (on, whole) in tries {
+        for ((on, whole), to_split) in tries {
             k.check_cancelled(OP)?;
             // where the pieces hold every crossing apart, nothing asks for the exact sphere
             if whole && !exact {
                 continue;
             }
             let mut trial = source.clone_standing_for_self_keeping_definitions()?;
-            if !ignored(joined(k, &mut trial, open, on, whole, axis))?.unwrap_or(false) {
+            let made = joined(k, &mut trial, open, on, whole, axis, to_split);
+            if !ignored(made)?.unwrap_or(false) {
                 continue;
             }
             let now: Vec<FaceId> = open
@@ -145,28 +155,124 @@ pub(super) fn join(
                 .copied()
                 .filter(|&f| trial.face(f).is_ok())
                 .collect();
+            // (solidcraft#46125) a seam turned into the joined face of a dome that goes on closed
+            // parts it again, and the part past the seam is in no list of open faces
+            let gone = open.len() - now.len();
+            let parted = trial.face_list().len() + gone > source.face_list().len();
+            if parted && k.split_rims.taken() {
+                continue;
+            }
             let after = crossings(k, &mut trial, &now, wall)?;
             if !improves(&before, &after, &pieces) {
                 continue;
             }
             let lack = lacking(&after, &pieces).len();
+            if to_split && lack > 0 {
+                continue;
+            }
             if best.as_ref().is_none_or(|&(least, ..)| lack < least) {
                 if whole {
                     k.whole_rims.note();
                 }
-                best = Some((lack, trial, now));
+                best = Some((lack, trial, now, parted));
             }
             if lack == 0 {
+                if to_split {
+                    k.split_rims.keep();
+                }
                 break;
             }
         }
-        if let Some((_, trial, now)) = best {
+        if let Some((_, trial, now, parted)) = best {
+            if parted && k.split_rims.way() == SplitRim::Unneeded {
+                k.split_rims.meet();
+                return Err(not_kept());
+            }
             *source = trial;
             *open = now;
             changed = true;
         }
     }
     Ok(changed)
+}
+
+/// The open faces of `held` (each open face beside a wall it crosses, with how it holds that wall's
+/// crossing) whose rims are kept up to their splits: those with a crossing held so
+/// ([`Held::BySplits`]), but for the pieces of a dome of which one does not hold a crossing of its
+/// own, by [`Held::No`]. The open faces of `open` that follow each other on one surface are such
+/// pieces. With the rim kept beside one of them and cut off flat beside the next, the two do not
+/// close, and the tries to make them took several times as long as the shell with all of it flat.
+///
+/// # Errors
+///
+/// Those of listing `b`'s edges and of the surfaces' comparison; a cancellation.
+fn kept_to_splits(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    held: &[(FaceId, Held)],
+) -> Result<BTreeSet<FaceId>> {
+    let with = |how: Held| held.iter().filter(move |&&(_, own)| own == how);
+    let mut kept: BTreeSet<FaceId> = with(Held::BySplits).map(|&(face, _)| face).collect();
+    if kept.is_empty() || with(Held::No).next().is_none() {
+        return Ok(kept);
+    }
+    let splits = splits(k, b, open)?;
+    for &(face, _) in with(Held::No) {
+        for beside in piece(&splits, face).0 {
+            kept.remove(&beside);
+        }
+    }
+    Ok(kept)
+}
+
+/// [`kept_to_splits`] of the shell at hand, and what it says of the way the kernel makes that shell
+/// ([`SplitRim`]), noted there.
+///
+/// # Errors
+///
+/// Those of [`kept_to_splits`]; [`not_kept`], before anything is built, where the shell is no answer
+/// by that way: it needs such a rim kept and is to have none, or cuts one off that an earlier try
+/// needed kept, or it is to keep one and has none to keep, as another way made it.
+pub(super) fn keep_to_splits(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    held: &[(FaceId, Held)],
+) -> Result<BTreeSet<FaceId>> {
+    let rims = &k.split_rims;
+    if !rims.sought() {
+        return Ok(BTreeSet::new());
+    }
+    let kept = kept_to_splits(k, b, open, held)?;
+    if !kept.is_empty() {
+        rims.keep();
+    }
+    let answers = if rims.taken() {
+        !rims.given_up() || !on_a_parted_dome(k, b, held.iter().map(|&(face, _)| face))?
+    } else {
+        let cut = held.iter().filter(|&&(_, how)| how == Held::No);
+        kept.is_empty() && !(rims.met() && on_a_parted_dome(k, b, cut.map(|&(face, _)| face))?)
+    };
+    if answers {
+        Ok(kept)
+    } else {
+        Err(not_kept())
+    }
+}
+
+/// Whether any of `faces` is on a sphere that goes on past one of its edges, in another face.
+///
+/// # Errors
+///
+/// Those of listing `b`'s edges and of the surfaces' comparison.
+fn on_a_parted_dome(k: &Kernel, b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<bool> {
+    for face in faces {
+        if is_sphere(b, face)? && pieces_of(k, b, face)?.len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Places the pieces of a dome of `source` about the axis of the wall below it, which runs through
@@ -183,8 +289,8 @@ pub(super) fn join(
 /// # Errors
 ///
 /// Those of the tangency test, of `source`'s faces and of copying it; those of a turn. Where no seam
-/// keeps the pieces whole, which of them are open is not said by `open`: [`OffsetFailure::Unsound`],
-/// for the shell to be made in another way.
+/// keeps the pieces whole, which of them are open is not said by `open`: [`not_kept`], for the shell
+/// to be made in another way.
 pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f64) -> Result<bool> {
     if !k.split_rims.taken() {
         return Ok(false);
@@ -199,8 +305,7 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
         return Ok(false);
     }
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
-    let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
-    let mut turns = BTreeMap::new();
+    let mut leaning = Vec::new();
     for at in smooth_openings(k, source, &domes, tangency)? {
         k.check_cancelled(OP)?;
         let wall_axis = source
@@ -209,7 +314,7 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
             .as_ref()
             .and_then(cone_equation)
             .map(|cone| cone.axis);
-        let (Some(axis), false) = (wall_axis, turns.contains_key(&at.open)) else {
+        let Some(axis) = wall_axis else {
             continue;
         };
         let pieces = pieces_of(k, source, at.open)?;
@@ -220,32 +325,26 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
             defined |= surface.is_some_and(|s| s.procedural_definition().is_some());
         }
         // (a procedural definition is kept, and so the placement it was made with)
-        if !leans || defined {
-            continue;
+        if leans && !defined {
+            leaning.push((at.open, axis, pieces));
         }
-        let Some(moved) = inset(source, at.wall)? else {
-            continue;
-        };
-        let met = ignored(opening_crossing(
-            k,
-            source,
-            at.open_use,
-            &moved,
-            open,
-            &inset,
-        ))?;
-        if !met
-            .flatten()
-            .is_some_and(|met| met.by_splits && met.held != Held::No)
-        {
+    }
+    if leaning.is_empty() {
+        return Ok(false);
+    }
+    let (held, _) = held_crossings(k, source, &domes, open, open, wall)?;
+    let kept = kept_to_splits(k, source, open, &held)?;
+    let mut turns = BTreeMap::new();
+    for (face, axis, pieces) in leaning {
+        if turns.contains_key(&face) || !kept.contains(&face) {
             continue;
         }
         k.split_rims.lean();
         if k.split_rims.way() != SplitRim::Placed {
             return Ok(false);
         }
-        let Some(x) = way_to_a_split(k, source, at.open, open, axis)? else {
-            return Err(not_placed());
+        let Some(x) = way_to_a_split(k, source, face, open, axis)? else {
+            return Err(not_kept());
         };
         for piece in pieces {
             let surface = source.face(piece)?.surface.as_ref();
@@ -264,14 +363,16 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
         }
     }
     if trial.face_list().len() != source.face_list().len() {
-        return Err(not_placed());
+        return Err(not_kept());
     }
     *source = trial;
     Ok(true)
 }
 
-/// The refusal of a dome that cannot be placed about its wall's axis ([`place`]).
-fn not_placed() -> SolidError {
+/// The refusal of a shell that the kernel makes by another way ([`SplitRim`]): one whose rim is not
+/// kept as the way at hand asks ([`keep_to_splits`]), or whose dome cannot be placed about its
+/// wall's axis ([`place`]).
+fn not_kept() -> SolidError {
     let what = Unsoundness::NotManifoldSolid;
     Failure::new(OP, OffsetFailure::Unsound { what }).into_error()
 }
@@ -336,8 +437,7 @@ fn way_to_a_split(
 }
 
 /// The sphere of `face` placed about `axis` as [`sphere_about`], with its seam at a split
-/// ([`way_to_a_split`]), where the kernel keeps rims up to their splits and the dome goes on closed
-/// past one. `None` where either gives none.
+/// ([`way_to_a_split`]), where the dome goes on closed past one. `None` where either gives none.
 ///
 /// # Errors
 ///
@@ -349,7 +449,7 @@ fn about_at_a_split(
     open: &[FaceId],
     axis: Vec3,
 ) -> Result<Option<Surface>> {
-    if !k.split_rims.taken() || sphere_about(k, b, face, axis)?.is_none() {
+    if sphere_about(k, b, face, axis)?.is_none() {
         return Ok(None);
     }
     if pieces_of(k, b, face)?.iter().all(|f| open.contains(f)) {
@@ -427,31 +527,58 @@ fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
 /// is certified to cross that face's surface on the face's side ([`opening_crossing`]), edge by
 /// edge.
 fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<Met>> {
+    // whether the face holds it alone: where another open face takes it on, they are to be joined
+    let (held, walls) = held_crossings(k, b, open, open, &[], wall)?;
+    // (where the shell is to have no rim up to splits, one is not held so)
+    let kept = if k.split_rims.taken() {
+        kept_to_splits(k, b, open, &held)?
+    } else {
+        BTreeSet::new()
+    };
+    let met = held.into_iter().zip(walls).map(|((open, how), wall)| Met {
+        open,
+        wall,
+        held: match how {
+            Held::Clear | Held::CutOff => true,
+            Held::BySplits => kept.contains(&open),
+            Held::No => false,
+        },
+    });
+    Ok(met.collect())
+}
+
+/// The faces of `beside`, of those the shell of `b` with the wall `wall` keeps open (`open`), with
+/// how each holds the crossing of a wall that runs smoothly into it, edge by edge, where the faces of
+/// `past` may take it on ([`opening_crossing`]); and those walls, one for each.
+///
+/// # Errors
+///
+/// Those of the tangency test; a cancellation, or an unported step, of a crossing.
+fn held_crossings(
+    k: &Kernel,
+    b: &mut Brep,
+    beside: &[FaceId],
+    open: &[FaceId],
+    past: &[FaceId],
+    wall: f64,
+) -> Result<(Vec<(FaceId, Held)>, Vec<FaceId>)> {
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
-    let mut found = Vec::new();
-    for at in smooth_openings(k, b, open, tangency)? {
+    let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
+    let (mut held, mut walls) = (Vec::new(), Vec::new());
+    for at in smooth_openings(k, b, beside, tangency)? {
         k.check_cancelled(OP)?;
         // a wall that has no offset, or whose crossing is not decided, has none to hold: the
         // offset itself refuses the one and bridges the other
-        let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
         let Some(moved) = inset(b, at.wall)? else {
             continue;
         };
-        // whether the face holds it alone: where another open face takes it on, they are to be
-        // joined
-        let met = opening_crossing(k, b, at.open_use, &moved, &[], &inset);
+        let met = opening_crossing(k, b, at.open_use, &moved, past, &inset);
         if let Some(Some(met)) = ignored(met)? {
-            if met.by_splits {
-                k.split_rims.meet();
-            }
-            found.push(Met {
-                open: at.open,
-                wall: at.wall,
-                held: met.held != Held::No,
-            });
+            held.push((at.open, met.held));
+            walls.push(at.wall);
         }
     }
-    Ok(found)
+    Ok((held, walls))
 }
 
 /// The inset by `wall` of the face `face` of `b`; `None` for one of `open`, and where it has none.
@@ -483,8 +610,9 @@ fn inset_of_wall(
 /// `face`'s sphere, and so its seam; with `whole`, that sphere made exact from pole to pole, and
 /// `false` where it is so already or is no sphere ([`whole_sphere`]). The joined sphere is then
 /// placed about `axis`, the axis of the wall, which runs through its centre: with a pole beside the
-/// rim the offset's rim can pass over it. Where the dome goes on closed past a split, the seam goes
-/// there ([`about_at_a_split`]): one inside the joined face would part it again.
+/// rim the offset's rim can pass over it. With `to_split` its seam goes to a split past which the
+/// dome goes on closed ([`about_at_a_split`]), as one inside the joined face parts it again, and
+/// `false` where no seam can.
 fn joined(
     k: &mut Kernel,
     b: &mut Brep,
@@ -492,6 +620,7 @@ fn joined(
     face: FaceId,
     whole: bool,
     axis: Option<Vec3>,
+    to_split: bool,
 ) -> Result<bool> {
     let (pieces, _) = piece(&splits(k, b, open)?, face);
     let tolerances: BTreeMap<EdgeId, f64> =
@@ -542,18 +671,15 @@ fn joined(
         .filter(|&f| b.face(f).is_ok())
         .collect();
     for &f in &left {
-        if let Some(axis) = axis {
-            if let Some(placed) = about_at_a_split(k, b, f, open, axis)? {
-                // (a shell with it that does not stand is made again without)
-                k.split_rims.meet();
-                let count = b.face_list().len();
-                turn_seam(k, b, f, placed)?;
-                if b.face_list().len() != count {
-                    return Ok(false);
-                }
-            } else if let Some(placed) = sphere_about(k, b, f, axis)? {
-                turn_seam(k, b, f, placed)?;
-            }
+        let placed = match axis {
+            Some(axis) if to_split => about_at_a_split(k, b, f, open, axis)?,
+            Some(axis) => sphere_about(k, b, f, axis)?,
+            None => None,
+        };
+        if let Some(placed) = placed {
+            turn_seam(k, b, f, placed)?;
+        } else if to_split {
+            return Ok(false);
         }
         let tolerance = b.face(f)?.tolerance;
         check_face(k, b, f, tolerance, None, false)?;

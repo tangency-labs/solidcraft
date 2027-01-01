@@ -33,15 +33,16 @@ fn a_panic_is_an_error_and_the_kernel_is_fresh_after() {
     assert!(inside);
 }
 
-/// A shell that keeps a dome's rim up to its splits and does not stand is made by the next way the
-/// kernel names, at last by the one from before such rims were kept, and that is the answer, a
-/// refusal too; no other shell is made twice (tangency-labs/solidcraft#46125).
+/// A shell with a dome's rim that ends at splits is made first as it was before such rims were kept,
+/// where a try at it holds every rim so; one that does not stand is made by the next way the kernel
+/// names, at last by the one from before, and that is the answer, a refusal too. No other shell is
+/// made twice (tangency-labs/solidcraft#46125).
 #[test]
 fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
-    use SplitRim::{AsItLies, InTheWay, Placed};
-    // the ways asked for, and the answer, for a shell that comes out by `builds` alone and where
-    // the kernel names `next` after the first way
-    let tries = |next: Option<SplitRim>, builds: Option<SplitRim>| {
+    use SplitRim::{AsItLies, InTheWay, Placed, Unneeded};
+    // the ways asked for, and the answer, for a shell that comes out by `builds` alone, on a body
+    // with no such rim, or with one on a dome placed about its wall's axis (`Some(false)`) or not
+    let tries = |leans: Option<bool>, builds: Option<SplitRim>| {
         let mut asked = Vec::new();
         let answer = settling_split_rims(
             || {
@@ -49,10 +50,10 @@ fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
                 asked.push(way);
                 let rims = solidcore::kernel::SplitRims::default();
                 rims.begin(way);
-                if way != InTheWay && next.is_some() {
+                if rims.sought() && leans.is_some() {
                     rims.keep();
                 }
-                if way != InTheWay && next == Some(Placed) {
+                if rims.taken() && leans == Some(true) {
                     rims.lean();
                 }
                 if let Some(next) = rims.next_way() {
@@ -69,35 +70,22 @@ fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
         assert_eq!(split_rim_way(), InTheWay, "left on");
         (asked, answer)
     };
-    let upright = Some(InTheWay);
-    let lying = Some(Placed);
-    assert_eq!(
-        tries(upright, Some(AsItLies)),
-        (vec![AsItLies], Ok(AsItLies))
-    );
-    assert_eq!(
-        tries(upright, Some(InTheWay)),
-        (vec![AsItLies, InTheWay], Ok(InTheWay))
-    );
-    assert_eq!(
-        tries(upright, None),
-        (vec![AsItLies, InTheWay], Err(InTheWay))
-    );
-    assert_eq!(tries(lying, Some(AsItLies)), (vec![AsItLies], Ok(AsItLies)));
-    assert_eq!(
-        tries(lying, Some(Placed)),
-        (vec![AsItLies, Placed], Ok(Placed))
-    );
-    assert_eq!(
-        tries(lying, Some(InTheWay)),
-        (vec![AsItLies, Placed, InTheWay], Ok(InTheWay))
-    );
-    assert_eq!(
-        tries(lying, None),
-        (vec![AsItLies, Placed, InTheWay], Err(InTheWay))
-    );
-    // no such rim: the one try, whatever comes of it
-    assert_eq!(tries(None, None), (vec![AsItLies], Err(AsItLies)));
+    for (leans, ways) in [
+        // no such rim: the one try, whatever comes of it
+        (None, vec![Unneeded]),
+        (Some(false), vec![Unneeded, AsItLies, InTheWay]),
+        (Some(true), vec![Unneeded, AsItLies, Placed, InTheWay]),
+    ] {
+        for (i, &way) in ways.iter().enumerate() {
+            assert_eq!(
+                tries(leans, Some(way)),
+                (ways[..=i].to_vec(), Ok(way)),
+                "{leans:?}"
+            );
+        }
+        let last = ways[ways.len() - 1];
+        assert_eq!(tries(leans, None), (ways, Err(last)), "{leans:?}");
+    }
 }
 
 /// After a panic the kernel is replaced (a mark the panicking call left on it is gone, and the

@@ -6456,6 +6456,13 @@ pub struct SimpleShell {
 /// before: a hollow without the chamfer need not close where one with it does. That shell, or its
 /// refusal, stands.
 ///
+/// (not upstream, solidcraft#46125) An inward shell open at a part of a dome, whose rim ends at
+/// splits, is made in all of these ways by one way to take that rim after the other, as the kernel
+/// says ([`crate::kernel::SplitRims`]): at last as it was before such rims were kept, with nothing
+/// left of what the ways before that one noted.
+///
+/// Bounds: each round takes a later way ([`SplitRim`]), of four.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6468,6 +6475,37 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    let asked = kernel.split_rims.way();
+    let (closing, gap_met) = (kernel.narrow_gaps.closing(), kernel.narrow_gaps.met());
+    let mut way = asked;
+    loop {
+        kernel.split_rims.begin(way);
+        let made = shell_by_its_way(kernel, original, options, faces);
+        match (made, kernel.split_rims.next_way()) {
+            (Err(e), Some(next)) if !e.is_cancelled() => {
+                // (every other mark is taken back where a shell by it begins)
+                kernel.narrow_gaps.close(closing);
+                if gap_met {
+                    kernel.narrow_gaps.note();
+                }
+                way = next;
+            }
+            (made, next) => {
+                kernel.split_rims.end(asked, next);
+                return made;
+            }
+        }
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the rims of domes of which a part is open
+/// taken as the kernel says: with the chamfers that close up beside curved faces left out, then in.
+fn shell_by_its_way(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.curved_strips.take_out(true);
     let made = shell_or_completed(kernel, original, options, faces);
     if !kernel.curved_strips.take_out(false) {
@@ -6834,38 +6872,9 @@ fn shell_trying_splits(
     })
 }
 
-/// The shell `make` gives with the rims of open domes taken whole, and those that end at splits past
-/// which the dome goes on as the kernel says ([`crate::kernel::SplitRims`]). Where such a rim is met
-/// and no shell with it comes of it, the shell is made by the next way ([`SplitRim`]), and last as it
-/// was before any was kept.
-///
-/// Bounds: each round takes a later way, of three.
-///
-/// # Errors
-///
-/// Those of `make`; of the last time, where it is made more than once.
-fn taking_rims_whole(
-    kernel: &mut Kernel,
-    make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
-) -> Result<SimpleShell> {
-    let asked = kernel.split_rims.way();
-    let mut way = asked;
-    loop {
-        kernel.split_rims.begin(way);
-        let made = taking_closed_rims_whole(kernel, &make);
-        match (made, kernel.split_rims.next_way()) {
-            (Err(e), Some(next)) if !e.is_cancelled() => way = next,
-            (made, next) => {
-                kernel.split_rims.end(asked, next);
-                return made;
-            }
-        }
-    }
-}
-
 /// Whether a shell refused now is made next with the pieces of a dome placed about its wall's axis
-/// ([`taking_rims_whole`]). That turns their seams: turning them in another way first, or taking
-/// the open pieces apart, is left to that shell.
+/// ([`shell_brep_simple_reporting`], solidcraft#46125). That turns their seams: turning them in
+/// another way first, or taking the open pieces apart, is left to that shell.
 fn places_a_dome_next(kernel: &Kernel) -> bool {
     kernel.split_rims.next_way() == Some(SplitRim::Placed)
 }
@@ -6876,9 +6885,9 @@ fn places_a_dome_next(kernel: &Kernel) -> bool {
 /// # Errors
 ///
 /// Those of `make`; of the second time, where it is made twice.
-fn taking_closed_rims_whole(
+fn taking_rims_whole(
     kernel: &mut Kernel,
-    make: &impl Fn(&mut Kernel) -> Result<SimpleShell>,
+    make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
 ) -> Result<SimpleShell> {
     kernel.whole_rims.take(true);
     let first = make(kernel);
@@ -7088,9 +7097,9 @@ fn cleared_source(
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn. Where
-/// a try before this one kept a dome's rim up to its splits ([`crate::kernel::SplitRims`]) and this
-/// one cut it off: that shell is made as it was before such rims were kept
-/// ([`taking_rims_whole`]), not with the seams turned.
+/// the shell is made to keep a dome's rim up to its splits ([`crate::kernel::SplitRims`]) and this
+/// try keeps none, the refusal of what it made: a shell without is made by another way
+/// ([`shell_brep_simple_reporting`]).
 fn shell_of_cleared(
     kernel: &mut Kernel,
     source: &mut Brep,

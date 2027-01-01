@@ -1766,7 +1766,10 @@ less. The top of a half ball is r from its rim and the crossing sqrt(2 r t), so 
 top reads as nearer, though it lies above. The side may start at any piece of the rim, as a seam of
 the wall parts it too (`one_open_half_of_a_split_dome_keeps_its_rim`). Open pieces that were not
 joined, as the two on either side of the ball's own seam, are such sides to each other, and each is
-mated over its own part of the rim.
+mated over its own part of the rim. They keep their rims together or not at all
+(`open_splits::kept_to_splits`): where a flat or a hole in one of them is in the way of its crossing,
+the rim is cut off beside the others too, as a rim kept beside one and cut off beside the next do not
+close (`a_half_dome_cut_on_one_side_of_its_seam_is_shelled_as_before`).
 
 Splits are taken so only where the rim ends at one at both its ends, and only where they run square
 to it (`SplitAt::ends`, `reach/opening.rs`). One beside the dome's axis runs past the end of the
@@ -1775,16 +1778,21 @@ wall below is split there too and the next piece of each is open: nothing past i
 (`a_split_that_ends_no_rim_is_shelled_as_before`).
 
 The shell with such a rim is asked for by the caller that checks it (`session::settling_split_rims`),
-and made in up to three ways (`kernel::SplitRim`), the next where one is refused, by the kernel, by
+and made in up to four ways (`kernel::SplitRim`), the next where one is refused, by the kernel, by
 that check, or for want of the rim once the seams are turned:
 
-1. on the dome as it lies;
-2. with the dome's pieces placed about the wall's axis on the shell's own copy
+1. without, where a try at the shell holds every rim as before any was kept: the seams of the side and
+   of the dome, and which pieces are joined, differ from try to try, and with them what is in a rim's
+   way. A try that would cut a rim off for a split is refused before anything is built. What the others
+   make was made so before, and keeps its faces and their names, which a saved design's later steps
+   refer to (`a_fillet_in_a_shell_below_half_a_dome_saved_by_0_80_0_keeps_its_edge`);
+2. on the dome as it lies;
+3. with the dome's pieces placed about the wall's axis on the shell's own copy
    (`open_splits::place`), where they are not about it yet. A ball's poles are along Z, on the rim of
    a pin that lies, and at some angles of the split the steps beside the open piece then fail the body
    check (`one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans`). The seam goes to a
    split: one inside an open piece parts it in two, and only one of them would be open;
-3. without the rim, as before any was kept. That is the answer then, a refusal too, so what was built
+4. without the rim, as before any was kept. That is the answer then, a refusal too, so what was built
    before still is, with the same faces.
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
