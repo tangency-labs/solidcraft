@@ -2247,6 +2247,15 @@ mod tests {
                         let edge = 40.0 * half.det_sin();
                         let want = 2.0 * f64::from(sides) * (edge + 2.0 * out * half.det_tan());
                         assert!(rel(area(&s), want) < 1e-9, "{told}: {} vs {want}", area(&s));
+                        // Round, each strip ends square and the corners between are sectors of a cone as high
+                        // as the strips, 2 along its side: together once round it, π · (2 · cos 20°) · 2.
+                        let r = Ruled { corners: RuledCorners::Round, ..ruled(angle, 2.0, face) };
+                        let s = ruled_surface(&prism, edges, &r).unwrap_or_else(|e| panic!("{told}, round: {e}"));
+                        let bb = measure(&s).unwrap().bbox;
+                        assert!((bb.max.z - 10.0 - rise).abs() < 1e-4 && (bb.min.z - 10.0).abs() < 1e-6, "{told}, round: {bb:?}");
+                        assert_eq!((s.face_count(), on_edges_of(&s, &prism)), (2 * edges.len(), edges.len()), "{told}, round");
+                        let want = 2.0 * f64::from(sides) * edge + 4.0 * PI * out;
+                        assert!(rel(area(&s), want) < 2e-3, "{told}, round: {} vs {want}", area(&s)); // (measured on meshes)
                     }
                 }
             }
