@@ -2038,7 +2038,7 @@ mod tests {
 
     /// A key bound to Dialog Apply (#24180), pressed in the dialog's own window, makes the feature and
     /// leaves the window open for the next one, as it does for a docked dialog: the window hands the key
-    /// on, and it is one of the commands that run from there.
+    /// on, and it is one of the commands that run from there. Extrude, as a Box has no Apply.
     #[test]
     fn dialog_apply_runs_from_the_window_and_keeps_it() {
         let mut h = crate::scenario::Harness::new();
@@ -2046,21 +2046,26 @@ mod tests {
         h.ctx.set_embed_viewports(false);
         h.os_windows.push(viewport());
         crate::keymap::bind(&mut h.app, "ui.dialog_apply", "F9", false).expect("F9 is free");
-        h.app.start("solid.box");
+        let sketch = h.app.run("sketch.create", serde_json::json!({"plane": "XY"})).expect("a sketch")["sketch"].as_u64().expect("its id");
+        h.app.run("sketch.rectangle.two_point", serde_json::json!({"p0": [0, 0], "p1": [20, 10]})).expect("a rectangle");
+        h.app.run("sketch.finish", serde_json::json!({})).expect("the sketch is finished");
+        crate::dialogs::start_from_sketch(&mut h.app, "solid.extrude", sketch);
         h.frames(2);
-        let d = h.app.dialog.as_ref().expect("the Box dialog");
+        let d = h.app.dialog.as_ref().expect("the Extrude dialog");
         assert!(crate::dialog_drag_undo::chords(&h.app, d).commands.contains(&"F9".to_string()), "the window takes the key");
         h.app.start("ui.dialog_pop_out");
         h.frames(2);
+        let features = h.app.session.doc.features.len();
         h.app.dialog_window.keys_out.push("F9".into());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while h.app.session.doc.features.is_empty() || h.app.applying.is_some() {
+        while h.app.session.doc.features.len() == features || h.app.applying.is_some() {
             let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone());
-            assert!(refused.is_none() && std::time::Instant::now() < deadline, "Dialog Apply did not finish: {refused:?}");
+            let status = h.app.status.as_ref().map(|(text, _, _)| text.clone());
+            assert!(refused.is_none() && std::time::Instant::now() < deadline, "Dialog Apply did not finish: {refused:?}, {status:?}");
             h.frames(1);
         }
         h.frames(2);
-        assert_eq!(h.app.session.doc.features.len(), 1, "one box, not one for each frame");
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "one extrusion, not one for each frame");
         assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "open for the next one, in its window");
     }
 }

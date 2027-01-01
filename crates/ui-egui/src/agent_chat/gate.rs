@@ -1351,6 +1351,34 @@ mod tests {
         }
     }
 
+    /// (#12266) Pop Out Dialog is the agent's to run, as Dialog OK is: moving the open dialog into its own
+    /// window and back writes none of the user's preferences, and the same command puts it back.
+    #[test]
+    fn popping_the_dialog_out_sets_no_preference() {
+        solidcraft_engine_app::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.os_windows.push(crate::dialog_window::viewport());
+        h.app.start("solid.box");
+        h.frames(2);
+        // The preferences as the app would save them now.
+        let saved = |h: &crate::scenario::Harness| serde_json::from_str::<Value>(&h.app.prefs()).unwrap()["preferences"].clone();
+        let before = saved(&h);
+        assert!(before.is_object(), "the preferences are read");
+        for out in [true, false] {
+            h.app.start("ui.dialog_pop_out");
+            h.frames(2);
+            let d = h.app.dialog.as_ref().expect("the Box dialog stays open");
+            assert_eq!(crate::dialog_window::shows(&h.app.dialog_window, d), out);
+            assert!(saved(&h) == before, "a preference changed, in its own window: {out}");
+        }
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            let verdict = request_as("engine.execute", &json!({"command": "ui.dialog_pop_out", "params": {}}), 5, reach);
+            assert!(runs(&verdict), "{verdict:?}");
+        }
+    }
+
     /// #39375: goes through every registered command that is no undo step and does not only read.
     /// One outside the areas of the design must be refused, or be listed here as changing only
     /// what the window shows, so a new command that changes the app can't be missed.
@@ -1477,6 +1505,7 @@ mod tests {
             "ui.assistant",
             "ui.dialog_apply",
             "ui.dialog_ok",
+            "ui.dialog_pop_out",
             "ui.palette",
             "ui.toggle_visibility",
             "view.apply",
