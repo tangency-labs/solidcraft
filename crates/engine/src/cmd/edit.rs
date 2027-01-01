@@ -83,6 +83,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_apply", "Dialog Apply", crate::checked!("ui.dialog_apply", dialog_apply))
+        .icon("finish")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_APPLY_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogApplyResult>)
+        .params("Runs Apply in the feature dialog open in the app, which stays open for the next feature; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -556,6 +563,16 @@ fn toggle_visibility(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other("ui.toggle_visibility acts on the app's selection; use browser.visibility in a headless session".into()))
 }
 
+const DIALOG_APPLY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogApplyParams> = crate::schema::TypedContract::new();
+
+/// Dialog Apply (#24180) runs Apply in the app's open dialog, as [`dialog_ok`] runs OK: the app does so in
+/// `SolveApp::start` and it never reaches this.
+fn dialog_apply(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_apply runs Apply in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
 const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogOkParams> = crate::schema::TypedContract::new();
 
 /// Dialog OK (#17416) confirms the app's open dialog, which only the app has: it does so in
@@ -981,7 +998,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && s.doc.marker.is_none();
+    let defer = s.defers_change_refresh() && s.doc.marker.is_none();
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);

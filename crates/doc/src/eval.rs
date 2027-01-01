@@ -7944,6 +7944,23 @@ impl Document {
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
         val(vals, e, kind)
     }
+
+    /// An expression read as one typed in a design in `unit` is ([`Document::eval_as_features`]), whatever this one is in
+    /// now; an empty `unit` is mm.
+    ///
+    /// # Errors
+    /// A `unit` that is no length, and as [`Document::eval`].
+    pub fn eval_typed_in(&self, unit: &str, e: &str, kind: Kind) -> Result<f64> {
+        if unit.trim().is_empty() {
+            return self.eval(e, kind);
+        }
+        let Some((Kind::Length, scale)) = expr::unit_info(unit.trim()) else {
+            return Err(DocError::Expr(format!("`{unit}` is not a length unit")));
+        };
+        let (mut vals, _) = self.param_values();
+        vals.insert(DESIGN_LEN.into(), Value::num(scale));
+        val(&vals, e, kind)
+    }
 }
 
 /// The values features are evaluated with: the parameters, and the design's length unit.
@@ -30956,7 +30973,7 @@ pub fn edge_path_points(doc: &Document, st: &ModelState, f: &Feature) -> Vec<Vec
 }
 
 /// What a floating weld follows in `st` (T79): the curves `path` names chained from the first one's
-/// start as a sweep's path is, then the outline of each contour it names, found again as a
+/// start as a sweep's path is, each run of them that meets a path of its own (B27-U5), then the outline of each contour it names, found again as a
 /// feature's profiles are; and the sketch's normal, the weld's up (Q19). 3D curves come as the arcs
 /// and splines they are, where a sweep's path takes their chords.
 pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result<crate::weld_float::FloatPath> {
@@ -30964,17 +30981,31 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     let up = ss.plane.normal();
     let mut found = crate::weld_float::FloatPath { paths: Vec::new(), regions: Vec::new(), up: [up.x, up.y, up.z] };
-    // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
-    let start = ids
-        .first()
-        .and_then(|id| ss.sketch.curve_index(id))
-        .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
-        .unwrap_or(ss.plane.origin);
-    if !ids.is_empty() {
-        found.paths.push(match path_points(&curves_in(ss, ids), start)? {
+    let chained = |ids: &[String]| -> Result<Vec<kernel::PathSeg>> {
+        // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
+        let start = ids
+            .first()
+            .and_then(|id| ss.sketch.curve_index(id))
+            .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
+            .unwrap_or(ss.plane.origin);
+        Ok(match path_points(&curves_in(ss, ids), start)? {
             Some(path) => kernel::path_segs(&path)?,
             None => path_segments(ss, ids, start)?,
-        });
+        })
+    };
+    if !ids.is_empty() {
+        match chained(ids) {
+            Ok(path) => found.paths.push(path),
+            Err(why) => {
+                let chains = crate::weld_path::end_to_end(ss, ids);
+                if chains.len() < 2 {
+                    return Err(why);
+                }
+                for chain in &chains {
+                    found.paths.push(chained(chain)?);
+                }
+            }
+        }
     }
     for contour in &path.contours {
         for region in

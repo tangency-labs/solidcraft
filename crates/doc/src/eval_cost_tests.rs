@@ -13102,6 +13102,8 @@ fn beside_a_plane_joint(what: &str) {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
+            tests: Vec::new(),
         });
         doc.weld_touches.lock().unwrap().insert(900, ["X", "Y"].map(String::from).into());
     } else {
