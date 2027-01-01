@@ -586,43 +586,36 @@ pub(crate) fn onto_face(m: &Mesh, f: u32, pts: &[Vec3], dir: Vec3) -> Vec<Vec<Ve
     out
 }
 
-/// Outline of a body spun about the axis `origin + t·dir`: the largest distance from the axis
-/// at each station along it, laid into the sketch plane on the side of the axis the plane's
-/// in-plane perpendicular points to.
-pub(crate) fn spun_outline(m: &Mesh, origin: Vec3, dir: Vec3, plane: &Plane) -> Vec<Vec2> {
-    let Some(d) = dir.normalized() else { return Vec::new() };
-    let Some(u) = plane.normal().cross(d).normalized() else { return Vec::new() };
-    let ax = |p: Vec3| (p - origin).dot(d);
-    let rad = |p: Vec3| {
-        let v = p - origin;
-        (v - d * v.dot(d)).len()
-    };
-    let (t0, t1) = m.positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(ax(*p)), b.max(ax(*p))));
-    if !(t0.is_finite() && t1 > t0) {
-        return Vec::new();
-    }
-    let n = 240;
+/// Fit the body's outer radii about `origin + t·dir` into sketch curves.
+pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, plane: &Plane) -> crate::Result<Vec<solidcraft_sketch::LinkGeom>> {
+    use cad_geom::axis_geom::{spun_in_plane, spun_mesh_samples};
+
+    const INTERVALS: u16 = 240;
     let mut out = Vec::new();
-    for i in 0..=n {
-        let t = t0 + (t1 - t0) * i as f64 / n as f64;
-        let mut r = f64::NEG_INFINITY;
-        for tri in &m.triangles {
-            let Some(p) = m.tri(tri) else { continue };
-            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
-                let (ha, hb) = (ax(a) - t, ax(b) - t);
-                if ha.abs() < 1e-12 {
-                    r = r.max(rad(a));
-                }
-                if (ha > 0.0) != (hb > 0.0) && (ha - hb).abs() > 1e-15 {
-                    r = r.max(rad(a.lerp(b, ha / (ha - hb))));
-                }
+    let Some(runs) = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, INTERVALS)? else {
+        if let Some(place) = spun_in_plane(plane, origin, dir) {
+            let mesh = body.mesh();
+            let stop = crate::kernel::stop_token();
+            let samples = spun_mesh_samples(&mesh, origin, dir, INTERVALS, || stop.as_ref().is_some_and(|token| token.is_cancelled()))
+                .ok_or_else(|| crate::kernel::KernelError::Stopped("Spun Profile: cancelled".into()))?;
+            let points: Vec<_> = samples.into_iter().map(place).collect();
+            let tolerance = mesh.bounds().diagonal().max(1e-9) * 2e-3;
+            crate::project::fit_chain(&points, Some(tolerance), &mut out);
+        }
+        return Ok(out);
+    };
+    if !runs.is_empty() {
+        // Keep the sketch fitting tolerance, scaled by the body's own size.
+        let tolerance = body.body.exact_bounds()?.diagonal().max(1e-9) * 2e-3;
+        for points in runs {
+            if body.body.is_mesh() {
+                crate::project::fit_chain(&points, Some(tolerance), &mut out);
+            } else {
+                crate::project::fit_spun_chain(&points, tolerance, &mut out);
             }
         }
-        if r.is_finite() {
-            out.push(plane.to_local(origin + d * t + u * r));
-        }
     }
-    out
+    Ok(out)
 }
 
 /// An isoparametric curve of face `f` through `p`: the face cut by a plane through `p`. For
@@ -755,6 +748,37 @@ mod tests {
 
     use super::WireCurve;
     use crate::kernel::MeetingEdge;
+
+    #[test]
+    fn spun_outline_uses_the_display_mesh_for_a_large_tilted_wheel() {
+        use crate::kernel::profiles::{ProfileCurve, extrude_curves};
+        use cad_values::Plane;
+        use std::f64::consts::TAU;
+
+        for (teeth, tilt, use_mesh) in [(200_u16, 0.0, false), (60, 20.0, false), (200, 20.0, true)] {
+            let pitch = TAU / f64::from(teeth);
+            let points: Vec<_> = (0..teeth)
+                .flat_map(|tooth| {
+                    [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
+                        let angle = (f64::from(tooth) + offset) * pitch;
+                        let (sin, cos) = cad_geom::det::sin_cos(angle);
+                        [r * cos, r * sin, 0.0]
+                    })
+                })
+                .collect();
+            let sides: Vec<_> = points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| ProfileCurve::Line { start, end }).collect();
+            let wheel = extrude_curves(&sides, [0.0, 0.0, 1.0], 15.0, true).unwrap();
+            let angle = f64::to_radians(tilt);
+            let (sin, cos) = cad_geom::det::sin_cos(angle);
+            let axis = Vec3::new(sin, 0.0, cos);
+            let body = crate::ModelBody::new("Wheel".into(), wheel, 1);
+            assert_eq!(body.body.face_count(), usize::from(teeth) * 4 + 2);
+            assert!(body.cached_mesh().is_none());
+            let outline = super::spun_outline(&body, Vec3::ZERO, axis, &Plane::XZ).unwrap();
+            assert!(!outline.is_empty());
+            assert_eq!(body.cached_mesh().is_some(), use_mesh, "{teeth} teeth at {tilt} degrees");
+        }
+    }
 
     /// A straight meeting edge from `a` to `b` in z = 0.
     fn edge(a: [f64; 2], b: [f64; 2], on_own_edge: bool) -> MeetingEdge {

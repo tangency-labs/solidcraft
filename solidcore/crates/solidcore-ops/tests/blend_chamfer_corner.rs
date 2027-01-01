@@ -3124,22 +3124,85 @@ fn stepped_cylinder() -> Body {
     })
 }
 
+/// What the concave line and the convex upright of a step on a cylinder (#42911) gain together,
+/// chamfered `c` and `s`, where the edge left sharp is the arc of the low top. In the frame of
+/// the stepped cylinder (radius `r` about the z axis, the riser on x = 0 with the high part, 10
+/// high, at x > 0 and the low top on z = 0 at x < 0, the upright at y = r):
+/// - the concave chamfer's rails are z = c on the riser and x = -c on the low top, the convex
+///   one's y = r - s on the riser and the upright line through P, at the chord s from the
+///   corner V = (0, r, 0) on the cylinder; the rails cross on the riser at X = (0, r - s, c);
+/// - the corner's face is the cone from X over the arc from P through V to R = (-c, sqrt(r^2 -
+///   c^2)), where the concave chamfer's rail on the low top meets it: above the plan point a
+///   fraction t of the way from X's foot to the circle its height is c (1 - t). In polar
+///   coordinates about X's foot, out to the circle at the distance rho, the material it holds
+///   above z = 0 is the integral of c rho^2 / 6 over the angle from P's direction to R's;
+/// - the high part's 10 above the same sector at x > 0 (from P's direction to the riser's) is
+///   gone: 10 times the integral of rho^2 / 2;
+/// - beside the sector the concave chamfer's wedge, of the height c + x, runs from the line X R
+///   to `y_far` (none: to the cylinder).
+fn step_corner_gains(r: f64, c: f64, s: f64, y_far: Option<f64>) -> f64 {
+    let xh = r - s;
+    let half = det::asin(s / (2.0 * r));
+    let p = [r * det::sin(2.0 * half), r * det::cos(2.0 * half)];
+    let rp = [-c, det::sqrt(r * r - c * c)];
+    let towards = |q: [f64; 2]| det::atan2(q[1] - xh, q[0]);
+    let rho = |f: f64| {
+        let b = xh * det::sin(f);
+        -b + det::sqrt(b * b - (xh * xh - r * r))
+    };
+    let cone = simpson(|f| c * rho(f) * rho(f) / 6.0, towards(p), towards(rp));
+    let high = 10.0
+        * simpson(
+            |f| rho(f) * rho(f) / 2.0,
+            towards(p),
+            std::f64::consts::FRAC_PI_2,
+        );
+    let line = |x: f64| xh + x / -c * (rp[1] - xh);
+    let far = |x: f64| y_far.unwrap_or_else(|| -det::sqrt(r * r - x * x));
+    let wedge = simpson(|x| (c + x) * (line(x) - far(x)), -c, 0.0);
+    wedge + cone - high
+}
+
 /// The stepped cylinder's concave line and its upright, a convex line of the cylinder: the
-/// edge left sharp is then the arc, which no plane through the corner's points holds, and
-/// the corner is refused as before, the body left as it was.
+/// edge left sharp is then the arc, which no plane through the corner's points holds (#42911).
+/// The corner's face is the cone from the rails' crossing over the arc, and the arc keeps its
+/// place on the cylinder.
 #[test]
-fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_still_refused() {
+fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_closed_by_a_cone() {
     all_fixes();
     let b = stepped_cylinder();
-    let (counts, before) = (b.counts().unwrap(), b.volume(1e-10).unwrap());
-    let e = [[0.0, 0.0, 0.0], [0.0, 28.0, 5.0]].map(|p| edge_at(&b, p));
-    let r = blend(&b, Blend::Chamfer, &e, &[0.5], &[], Corners::Filled);
-    assert!(r.is_err(), "{r:?}");
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    assert_eq!(
-        (b.counts().unwrap(), b.volume(1e-10).unwrap()),
-        (counts, before)
-    );
+    for (c, s) in [
+        (0.2, 0.2),
+        (0.5, 0.5),
+        (1.0, 1.0),
+        (2.0, 2.0),
+        (1.5, 0.5),
+        (0.5, 1.5),
+    ] {
+        let want = step_corner_gains(28.0, c, s, None);
+        chamfer_arc_and_line(&b, [0.0, 0.0, 0.0], [0.0, 28.0, 5.0], c, s, 1, want);
+    }
+}
+
+/// #42911's part: the 40 x 40 x 10 plate with the 20 x 40 x 10 block on its half x < 20, cut by
+/// the cylinder of radius 60 about the upright through (20, 60), whose front touches y = 0 at x
+/// = 20 only. Its step's concave line and the convex upright at the front, chamfered together:
+/// the stepped cylinder's corner, turned about the upright through (10, 30) and raised 10, with
+/// the radius 60 and the concave chamfer running to the back face y = 40 (y = 20 there).
+#[test]
+fn the_step_of_an_l_block_cut_by_a_cylinder_is_chamfered_at_its_front() {
+    all_fixes();
+    let b = built(|k| {
+        let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 10.0)?;
+        let block = create_box(k, Point3::new(0.0, 0.0, 10.0), 20.0, 40.0, 10.0)?;
+        let l = boolean_union(k, plate, block)?;
+        let round = create_cylinder(k, Point3::new(20.0, 60.0, 0.0), 60.0, 20.0)?;
+        boolean_intersection(k, l, round)
+    });
+    for (c, s) in [(0.5, 0.5), (1.0, 1.0), (2.0, 2.0), (1.5, 0.5)] {
+        let want = step_corner_gains(60.0, c, s, Some(20.0));
+        chamfer_arc_and_line(&b, [20.0, 20.0, 10.0], [20.0, 0.0, 15.0], c, s, 1, want);
+    }
 }
 
 /// What the chamfers `c` of a pocket's floor add, where the pocket (radius 10, its axis 24 from

@@ -96,7 +96,8 @@ fn show(r: &Option<Roles>) -> String {
 /// Runs both implementations and asserts the same answer; returns whether there was one.
 fn same(old: &Scene, fresh: &Scene, named: bool) -> bool {
     let want = reference_roles(&old.curves, &old.pts, &fresh.curves, &fresh.pts, named);
-    let got = roles(&old.curves, &old.pts, &fresh.curves, &fresh.pts, named);
+    let now: Vec<Option<usize>> = if named { (0..old.curves.len()).map(Some).collect() } else { Vec::new() };
+    let got = roles(&old.curves, &old.pts, &fresh.curves, &fresh.pts, &now);
     assert_eq!(show(&want), show(&got), "named_order={named}");
     got.is_some()
 }
