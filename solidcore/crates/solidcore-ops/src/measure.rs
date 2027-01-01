@@ -2201,8 +2201,7 @@ impl Body {
         axis: [f64; 3],
     ) -> Result<Option<MembersClosest>> {
         let start = point(on)?;
-        point(axis)?;
-        let (_, along) = Vec3::from(axis).length_and_unit().ok_or(Error::Argument)?;
+        let along = solidcore::query::line_unit_direction(point(axis)?).ok_or(Error::Argument)?;
         let found = with_body("farthest_from_axis", self, |k, b| match farthest_from_axis(
             k, b, start, along,
         ) {

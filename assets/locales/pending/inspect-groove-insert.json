@@ -25,6 +25,8 @@
     "dialog.groove_insert_setback_help": "How far behind the insert's cutting edge the shank starts",
     "dialog.groove_insert_shank": "Give the shank's width, above zero, and its setback, zero or more",
     "dialog.groove_insert_shank_help": "The shank's size along the shaft's axis, centered on the insert",
+    "dialog.groove_insert_way_blocked": "The insert fits here. Material in its way keeps it from covering the whole floor",
+    "dialog.groove_insert_way_unchecked": "The insert fits here. Whether it can cover the whole floor could not be checked",
     "dialog.groove_insert_width": "Give the insert's width, above zero",
     "help.inspect.groove_insert": "Measures a groove turned into a shaft and checks whether a square-ended insert fits between its shoulders, with or without its holder. Use it to check that a grooving tool can make the groove before the shaft is released."
   },
@@ -57,6 +59,8 @@
     "dialog.groove_insert_setback_help": "المسافة التي تبدأ عندها الساق خلف حافة القطع",
     "dialog.groove_insert_shank": "أدخل عرض الساق أكبر من صفر، وتراجعها صفرًا أو أكثر",
     "dialog.groove_insert_shank_help": "مقاس الساق على طول محور العمود، متمركزًا مع اللقمة",
+    "dialog.groove_insert_way_blocked": "اللقمة مناسبة في هذا الموضع، لكن مادة في طريقها تمنعها من الوصول إلى القاع كله",
+    "dialog.groove_insert_way_unchecked": "اللقمة مناسبة في هذا الموضع. تعذّر فحص إمكانية وصولها إلى القاع كله",
     "dialog.groove_insert_width": "أدخل عرض اللقمة أكبر من صفر",
     "help.inspect.groove_insert": "يقيس أخدودًا مخروطًا في عمود ويفحص هل تدخل لقمة مربعة الطرف بين كتفيه، مع الحامل أو بدونه. استخدمه للتأكد من أن أداة الأخاديد تستطيع تصنيع الأخدود قبل إصدار العمود."
   },
@@ -86,6 +90,8 @@
     "dialog.groove_insert_setback_help": "Wie weit der Schaft hinter der Schneide der Stechplatte beginnt",
     "dialog.groove_insert_shank": "Schaftbreite größer als null und Rückversatz von null oder mehr angeben",
     "dialog.groove_insert_shank_help": "Die Größe des Schafts entlang der Wellenachse, mittig zur Stechplatte",
+    "dialog.groove_insert_way_blocked": "Die Stechplatte passt an dieser Stelle, aber Material im Weg hält sie vom ganzen Grund ab",
+    "dialog.groove_insert_way_unchecked": "Die Stechplatte passt an dieser Stelle. Ob sie den ganzen Grund erreicht, konnte nicht geprüft werden",
     "dialog.groove_insert_width": "Eine Schneidenbreite größer als null angeben",
     "help.inspect.groove_insert": "Misst eine in eine Welle gedrehte Nut und prüft, ob eine Stechplatte mit gerader Schneide zwischen ihre Schultern passt, mit oder ohne Halter. Damit prüfen Sie vor der Freigabe der Welle, ob ein Stechwerkzeug die Nut fertigen kann."
   },
@@ -115,6 +121,8 @@
     "dialog.groove_insert_setback_help": "כמה מאחורי להב התותב מתחיל הקנה",
     "dialog.groove_insert_shank": "הזן רוחב קנה גדול מאפס ונסיגה של אפס או יותר",
     "dialog.groove_insert_shank_help": "מידת הקנה לאורך ציר הגל, ממורכז לתותב",
+    "dialog.groove_insert_way_blocked": "התותב מתאים במקום זה, אך חומר בדרך מונע ממנו להגיע לכל הקרקעית",
+    "dialog.groove_insert_way_unchecked": "התותב מתאים במקום זה. לא ניתן היה לבדוק אם הוא יכול להגיע לכל הקרקעית",
     "dialog.groove_insert_width": "הזן רוחב תותב גדול מאפס",
     "help.inspect.groove_insert": "מודד חריץ שנחרט בגל ובודק אם תותב בעל קצה ישר נכנס בין כתפיו, עם המחזיק או בלעדיו. השתמש בו כדי לוודא שכלי חריצה יכול לייצר את החריץ לפני שחרור הגל."
   },
@@ -144,6 +152,8 @@
     "dialog.groove_insert_setback_help": "チップの切れ刃からシャンクの先端までの距離",
     "dialog.groove_insert_shank": "シャンク幅はゼロより大きく、後退量はゼロ以上で入力してください",
     "dialog.groove_insert_shank_help": "シャフト軸方向のシャンクの寸法。チップの中央に揃います",
+    "dialog.groove_insert_way_blocked": "チップはこの位置では入りますが、途中にある材料のため溝底全体には届きません",
+    "dialog.groove_insert_way_unchecked": "チップはこの位置では入ります。溝底全体に届くかどうかは確認できませんでした",
     "dialog.groove_insert_width": "チップ幅をゼロより大きく入力してください",
     "help.inspect.groove_insert": "シャフトに旋削された溝を測定し、角形の溝入れチップが両肩の間に入るかを、ホルダーあり、またはなしで確認します。シャフトを出図する前に、溝入れ工具でその溝を加工できるか確認するのに使います。"
   },
@@ -173,6 +183,8 @@
     "dialog.groove_insert_setback_help": "인서트의 절삭날 뒤로 생크가 시작되는 거리",
     "dialog.groove_insert_shank": "생크 너비는 0보다 크게, 후퇴량은 0 이상으로 입력하세요",
     "dialog.groove_insert_shank_help": "샤프트 축 방향의 생크 크기이며 인서트 중앙에 맞춥니다",
+    "dialog.groove_insert_way_blocked": "인서트가 이 위치에는 들어가지만, 경로에 있는 재료 때문에 바닥 전체에 닿을 수 없습니다",
+    "dialog.groove_insert_way_unchecked": "인서트가 이 위치에는 들어갑니다. 바닥 전체에 닿을 수 있는지는 확인할 수 없습니다",
     "dialog.groove_insert_width": "인서트 너비를 0보다 크게 입력하세요",
     "help.inspect.groove_insert": "샤프트에 선삭된 홈을 측정하고 각진 홈 인서트가 양쪽 숄더 사이에 들어가는지 홀더를 포함하거나 제외하고 검사합니다. 샤프트를 출도하기 전에 홈 가공 공구로 그 홈을 만들 수 있는지 확인할 때 사용하세요."
   },
@@ -202,6 +214,8 @@
     "dialog.groove_insert_setback_help": "Thân dao bắt đầu cách lưỡi cắt của mảnh dao bao xa về phía sau",
     "dialog.groove_insert_shank": "Nhập chiều rộng thân dao lớn hơn 0 và khoảng lùi từ 0 trở lên",
     "dialog.groove_insert_shank_help": "Kích thước thân dao dọc theo trục, căn giữa với mảnh dao",
+    "dialog.groove_insert_way_blocked": "Mảnh dao vừa ở vị trí này, nhưng vật liệu trên đường đi khiến nó không tới được hết đáy rãnh",
+    "dialog.groove_insert_way_unchecked": "Mảnh dao vừa ở vị trí này. Không thể kiểm tra xem nó có tới được hết đáy rãnh hay không",
     "dialog.groove_insert_width": "Nhập chiều rộng mảnh dao lớn hơn 0",
     "help.inspect.groove_insert": "Đo rãnh tiện trên trục và kiểm tra xem mảnh dao đầu vuông có vừa giữa hai vai hay không, có hoặc không có cán dao. Dùng để kiểm tra dao cắt rãnh có thể gia công rãnh đó trước khi phát hành trục."
   },
@@ -231,6 +245,8 @@
     "dialog.groove_insert_setback_help": "刀柄从刀片切削刃后方多远处开始",
     "dialog.groove_insert_shank": "请输入大于零的刀柄宽度，以及不小于零的后移量",
     "dialog.groove_insert_shank_help": "刀柄沿轴线方向的尺寸，与刀片居中对齐",
+    "dialog.groove_insert_way_blocked": "刀片在此位置可以进入，但途中的材料使其无法到达整个槽底",
+    "dialog.groove_insert_way_unchecked": "刀片在此位置可以进入。无法检查其是否能到达整个槽底",
     "dialog.groove_insert_width": "请输入大于零的刀片宽度",
     "help.inspect.groove_insert": "测量轴上车削的槽，并检查方头切槽刀片能否进入两个轴肩之间，可包含或不包含刀杆。用于在发布轴之前确认切槽刀具能否加工该槽。"
   }

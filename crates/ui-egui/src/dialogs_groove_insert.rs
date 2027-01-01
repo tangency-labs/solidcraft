@@ -9,11 +9,13 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::selection::{SelInput, items as sel_items, point_value as pt};
 use crate::tool_form::Field;
 use crate::viewport::Proj;
+use cad_geom::about_line;
 use cad_values::Vec3;
 use egui::{Color32, Stroke};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::expr::Kind as ExprKind;
+use solidcraft_engine::doc::joints::PlacedPose;
+use solidcraft_engine::doc::{Mat, ModelState};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::kernel;
 use solidcraft_engine::{Sel, Session};
@@ -21,6 +23,7 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
 use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -110,6 +113,17 @@ pub struct GrooveInsertForm {
     pub shown: Option<(String, Result<Answer, String>)>,
     /// The last check started: it replaces `shown` once it is in.
     checking: Option<Arc<Checking>>,
+    /// Where the parts show that both are for, and how often that changed.
+    shown_at: Option<ShownAt>,
+    moved: u64,
+}
+
+#[cfg(test)]
+impl GrooveInsertForm {
+    /// The answer of the last check started, once in.
+    pub fn started(&self) -> Option<Arc<OnceLock<Result<Answer, String>>>> {
+        self.checking.as_ref().map(|c| c.answer.clone())
+    }
 }
 
 pub fn start(s: &Session) -> (GrooveInsertForm, Vec<SelInput>) {
@@ -120,6 +134,8 @@ pub fn start(s: &Session) -> (GrooveInsertForm, Vec<SelInput>) {
         setback: String::new(),
         shown: None,
         checking: None,
+        shown_at: None,
+        moved: 0,
     };
     (form, vec![SelInput::new("Groove", crate::selection::FACES, false), SelInput::axis("Shaft axis (optional)")])
 }
@@ -253,7 +269,7 @@ fn drawn(world: &ModelState, reply: &Value) -> Option<Answer> {
     let (mut swept, mut overlaps) = (Vec::new(), Vec::new());
     for (tool, from, to) in tools {
         let Some(width) = tool["width_mm"].as_f64().or_else(|| tool["shank_width_mm"].as_f64()) else { continue };
-        let Some(ring) = ring(center - axis * (width / 2.0), axis, [from, to], width) else { continue };
+        let Some(ring) = ring(about_line::start_of(center, axis, width), axis, [from, to], width) else { continue };
         swept.extend(ring.mesh(&chord(&ring)).ok());
         if tool["clearance"] == "blocked"
             && let Ok(Some(inside)) = kernel::boolean(&ring, shaft, kernel::BoolOp::Intersect)
@@ -275,9 +291,10 @@ fn begin(app: &SolveApp, p: &Value, key: &str) -> Checking {
     let checking = Checking { key: key.to_string(), started: crate::now_ms(), answer: Default::default(), stop: Default::default() };
     let world = crate::open_meshing::session_world(&app.session);
     let runs_on = app.session.doc.runs_on.clone();
+    let scratch = || shown_copy(&app.session, checking.stop.clone());
     #[cfg(not(target_arch = "wasm32"))]
     if app.apply_off_thread.is_some() {
-        let (scratch, p, answer) = (app.session.scratch_until(checking.stop.clone()), p.clone(), checking.answer.clone());
+        let (scratch, p, answer) = (scratch(), p.clone(), checking.answer.clone());
         let (world, its_kernel) = (world.clone(), runs_on.clone());
         #[cfg(test)]
         let gate = app.apply_gate.clone();
@@ -288,7 +305,9 @@ fn begin(app: &SolveApp, p: &Value, key: &str) -> Checking {
                 if let Some(gate) = gate {
                     let _ = gate.lock().unwrap().recv();
                 }
-                its_kernel.run(|| check_now(scratch, &world, &p))
+                // The kernel stops for the token over it, not for the session's: a check no longer
+                // wanted ends at the kernel's next look.
+                scratch.stop_token().within(|| its_kernel.run(|| check_now(scratch, &world, &p)))
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
             let _ = answer.set(r.unwrap_or_else(|_| Err(tr!("dialog.groove_insert_failed").to_string())));
@@ -297,8 +316,37 @@ fn begin(app: &SolveApp, p: &Value, key: &str) -> Checking {
             return checking;
         }
     }
-    let _ = checking.answer.set(runs_on.run(|| check_now(app.session.scratch(), &world, p)));
+    let _ = checking.answer.set(runs_on.run(|| check_now(scratch(), &world, p)));
     checking
+}
+
+/// A copy of `session` to check on until `stop`, with the parts where they show: the groove was
+/// picked there.
+fn shown_copy(session: &Session, stop: kernel::Stop) -> Session {
+    let mut copy = session.scratch_until(stop);
+    copy.pending_poses.clone_from(&session.pending_poses);
+    copy.drag_preview.clone_from(&session.drag_preview);
+    copy
+}
+
+/// Where the parts show: the moves not captured, a drag's frame over them and a previewed motion's
+/// poses. A check holds while this and the design stay the same.
+#[derive(Clone, Debug)]
+struct ShownAt {
+    moves: [BTreeMap<u64, Mat>; 2],
+    poses: Option<Vec<PlacedPose>>,
+}
+
+impl ShownAt {
+    fn of(s: &Session) -> ShownAt {
+        ShownAt { moves: [s.pending_moves.clone(), s.drag_moves().clone()], poses: s.pending_poses.clone() }
+    }
+
+    /// Whether `s` still shows them there.
+    fn holds(&self, s: &Session) -> bool {
+        let [moved, dragged] = &self.moves;
+        *moved == s.pending_moves && dragged == s.drag_moves() && self.poses == s.pending_poses
+    }
 }
 
 /// Show the check `p` (the one `key` names) once it is in. One runs at a time: one no longer
@@ -338,9 +386,12 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut GrooveInsertForm, 
         return enter;
     };
     // Not `revision`: selecting or hiding an item moves it too.
-    let design = format!("{:?}:{}:", app.session.design_token(), app.session.model_revision());
+    if !f.shown_at.as_ref().is_some_and(|at| at.holds(&app.session)) {
+        (f.shown_at, f.moved) = (Some(ShownAt::of(&app.session)), f.moved.wrapping_add(1));
+    }
+    let design = format!("{:?}:{}:{}:", app.session.design_token(), app.session.model_revision(), f.moved);
     let key = format!("{design}{p:?}");
-    // The design changed: the check shown is not its.
+    // The design changed, or a part moved: the check shown is not its.
     f.shown.take_if(|(k, _)| !k.starts_with(&design));
     let is_in = |f: &GrooveInsertForm| f.shown.as_ref().is_some_and(|(k, _)| *k == key);
     let was_in = is_in(f);
@@ -394,9 +445,19 @@ fn result(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     } else if insert["clearance"] == "blocked" {
         let why = if insert["material_radius_mm"].is_null() { tr!("dialog.groove_insert_blocked") } else { tr!("dialog.groove_insert_material") };
         host.show([Field::warning("groove_insert_blocked", why)]);
-    } else if insert["width_fit"] == "narrower" {
-        let travel = mm(number(&insert["travel_mm"]));
-        host.show([Field::hint("groove_insert_narrow", &tr!("dialog.groove_insert_narrower", travel = &travel))]);
+    } else if insert["width_fit"] == "narrower" && number(&insert["travel_mm"]) > 0.0 {
+        // The whole floor is promised only where nothing stands in the way of the insert or of its
+        // shank. A shank that is stopped where it stands has said so above.
+        let held = holder["clearance"] == "blocked";
+        let way = |clearance: &str| insert["travel_clearance"] == clearance || (!held && holder["travel_clearance"] == clearance);
+        if way("blocked") {
+            host.show([Field::warning("groove_insert_way", tr!("dialog.groove_insert_way_blocked"))]);
+        } else if way("unchecked") {
+            host.show([Field::warning("groove_insert_way", tr!("dialog.groove_insert_way_unchecked"))]);
+        } else {
+            let travel = mm(number(&insert["travel_mm"]));
+            host.show([Field::hint("groove_insert_narrow", &tr!("dialog.groove_insert_narrower", travel = &travel))]);
+        }
     } else {
         host.show([Field::hint("groove_insert_same", tr!("dialog.groove_insert_same"))]);
     }

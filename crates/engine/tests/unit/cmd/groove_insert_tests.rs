@@ -52,6 +52,19 @@ fn assert_numbers(reply: &Value, want: &[(&str, f64)]) {
     }
 }
 
+/// `s`'s shaft inserted from its STEP file (`name`), changed by `edit`.
+fn imported(s: &mut Session, name: &str, edit: impl Fn(String) -> String) -> Session {
+    let dir = std::env::temp_dir().join(format!("solidcraft-groove-insert-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shaft.step");
+    run(s, "file.export", json!({"path": path, "bodies": ["Shaft"]}));
+    std::fs::write(&path, edit(std::fs::read_to_string(&path).unwrap())).unwrap();
+    let mut imported = crate::session();
+    run(&mut imported, "file.insert_step", json!({"path": path}));
+    let _ = std::fs::remove_dir_all(&dir);
+    imported
+}
+
 /// The room on each side and whether the insert cuts in there, in order along the axis.
 fn sides(reply: &Value) -> [(f64, f64, bool); 2] {
     [0, 1].map(|i| {
@@ -97,6 +110,8 @@ fn three_inserts_in_the_issues_groove() {
             );
             assert_eq!(sides(&r), [(room, room, room < 0.0); 2], "{width} mm at {pick}: {r}");
             assert_eq!((r["insert"]["width_fit"].as_str(), r["insert"]["clearance"].as_str()), (Some(fit), Some(clearance)), "{r}");
+            // only the narrower one has a way to go, and nothing stands on it
+            assert_eq!(r["insert"]["travel_clearance"].as_str(), (travel > 0.0).then_some("clear"), "{r}");
             // without a holder its clearance is unchecked, whatever the insert
             assert_eq!(r["holder"], json!({"clearance": "unchecked", "reason": "no holder given"}), "{r}");
         }
@@ -214,13 +229,7 @@ fn an_imported_shaft_with_root_rounds_and_chamfers() {
     let mut s = shaft();
     run(&mut s, "solid.fillet", json!({"edges": [[19, 0, 12], [19, 0, 15]], "radius": 0.2}));
     run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 12], [20, 0, 15]], "distance": 0.3}));
-    let dir = std::env::temp_dir().join(format!("solidcraft-groove-insert-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("shaft.step");
-    run(&mut s, "file.export", json!({"path": path, "bodies": ["Shaft"]}));
-    let mut imported = crate::session();
-    run(&mut imported, "file.insert_step", json!({"path": path}));
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut imported = imported(&mut s, "rounds", |step| step);
     for s in [&mut s, &mut imported] {
         for pick in [json!([19, 0, 13.5]), json!([0, -19, 13.5]), json!([19.5, 0, 15])] {
             let r = check(s, 3.0, json!({"groove": pick}));
@@ -233,6 +242,80 @@ fn an_imported_shaft_with_root_rounds_and_chamfers() {
         assert_eq!((sides(&r), r["insert"]["clearance"].as_str()), ([(0.2, 0.0, false); 2], Some("clear")), "{r}");
         assert_numbers(&check(s, 2.0, json!({})), &[("/insert/travel_mm", 0.6)]);
     }
+}
+
+/// A STEP file may give the edge between two faces a little off one of them: a circle of 19 mm
+/// round the end of the floor, 0.00005 larger or smaller than its cylinder. The import keeps the
+/// edge with a tolerance that covers it, and the two faces are one corner of the groove within it:
+/// 3 wide and 1 deep as ever, from the floor and from either shoulder, and nothing stands over
+/// the floor.
+#[test]
+fn faces_that_meet_within_an_imported_edges_tolerance_are_one_groove() {
+    let mut s = shaft();
+    for off in [5e-5_f64, -5e-5] {
+        let mut edges = 0;
+        let mut imported = imported(&mut s, "edge", |step| {
+            let (mut lines, mut left) = (Vec::new(), 1);
+            for line in step.lines() {
+                let radius = line.contains("=CIRCLE(").then(|| line.rsplit_once(',')).flatten();
+                let radius = radius.and_then(|(head, last)| Some((head, last.strip_suffix(");")?.parse::<f64>().ok()?)));
+                match radius.filter(|(_, r)| (r - 19.0).abs() < 1e-9 && left > 0) {
+                    Some((head, _)) => {
+                        left -= 1;
+                        lines.push(format!("{head},{});", 19.0 + off));
+                    }
+                    None => lines.push(line.to_string()),
+                }
+            }
+            assert_eq!(left, 0, "no circle of 19 mm in the file");
+            lines.join("\n")
+        });
+        let state = imported.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        while body.edge_tolerance(edges).is_some_and(|t| t < off.abs()) {
+            edges += 1;
+        }
+        assert!(body.edge_tolerance(edges).is_some(), "an edge stands off its face");
+        assert!(body.tolerance() < off.abs());
+        for pick in [json!([19, 0, 13.5]), json!([19.5, 0, 12]), json!([0, 19.5, 15])] {
+            let r = check(&mut imported, 3.0, json!({"groove": pick}));
+            assert_numbers(&r, &[("/groove/width_mm", 3.0), ("/groove/radial_depth_mm", 1.0), ("/groove/root_radius_mm", 19.0)]);
+            assert_eq!((sides(&r), r["insert"]["clearance"].as_str()), ([(0.0, 0.0, false); 2], Some("clear")), "{off} at {pick}: {r}");
+            let r = check(&mut imported, 2.0, json!({"groove": pick}));
+            assert_eq!(r["insert"]["travel_clearance"], "clear", "{off} at {pick}: {r}");
+        }
+    }
+}
+
+/// A block on the floor beside the lower shoulder, from 12 to 12.5 along the axis and up to 19.5:
+/// a 1 mm insert in the middle (13 to 14) is clear of it and has 2 mm to move, but not over the
+/// whole floor. Without the block it can. Behind it a shank 3 wide and 0.6 back is over the floor
+/// alone where it stands (12 to 15), and over the shoulders of 20 with its front at 19.6 as it
+/// moves (11 to 16): the insert's way is clear and the holder's is not, nor is it short of the
+/// floor where it stands. 1.5 back it clears them all the way.
+#[test]
+fn the_whole_floor_is_promised_only_where_the_way_is_clear() {
+    let mut s = shaft();
+    let pick = json!([0, 19, 13.5]);
+    let way = |r: &Value| ["insert", "holder"].map(|tool| r[tool]["travel_clearance"].as_str().unwrap_or("none").to_string());
+    let r = check(&mut s, 1.0, json!({"groove": pick}));
+    assert_eq!(way(&r), ["clear", "none"], "{r}");
+    for (setback, there, over) in [(0.6, "clear", "blocked"), (1.5, "clear", "clear")] {
+        let r = check(&mut s, 1.0, json!({"groove": pick, "holder": {"shank_width": 3, "setback": setback}}));
+        assert_eq!((way(&r), r["holder"]["clearance"].as_str()), (["clear".to_string(), over.to_string()], Some(there)), "{r}");
+    }
+    // no way to go for an insert as wide as the groove, nor for its holder
+    let r = check(&mut s, 3.0, json!({"holder": {"shank_width": 3, "setback": 0.6}}));
+    assert_eq!(way(&r), ["none", "none"], "{r}");
+
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 0.5, "corner": [15.5, -1, 12], "operation": "join", "targets": ["Shaft"]}));
+    for offset in [0.0, 0.75] {
+        let r = check(&mut s, 1.0, json!({"groove": pick, "offset": offset}));
+        assert_eq!((r["insert"]["clearance"].as_str(), way(&r)), (Some("clear"), ["blocked", "none"].map(String::from)), "{r}");
+        assert_numbers(&r, &[("/insert/travel_mm", 2.0)]);
+    }
+    let r = check(&mut s, 1.0, json!({"groove": pick, "offset": -1}));
+    assert_eq!((r["insert"]["clearance"].as_str(), way(&r)), (Some("blocked"), ["blocked", "none"].map(String::from)), "{r}");
 }
 
 /// A block left standing on the floor, 1 along the axis from 13 to 14, 2 across and up to 19.5
@@ -272,6 +355,37 @@ fn a_placed_shaft_is_checked_where_it_stands() {
     let r = check(&mut s, 4.0, json!({"groove": [69, 0, 13.5], "holder": {"shank_width": 5, "setback": 0.6}}));
     assert_eq!(sides(&r), [(-0.5, -0.5, true); 2], "{r}");
     assert_numbers(&r, &[("/groove/center/0", 50.0), ("/groove/center/2", 13.5), ("/holder/clearance_mm", -0.4)]);
+}
+
+/// The same shaft where only the view has it, 100 mm along X: an exploded view, then the frame of a
+/// joint drag. The groove is picked there, so the axis is found there too, as an edge, a face, the
+/// part's own Z axis or none given.
+#[test]
+fn the_axis_is_found_where_the_shaft_shows() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    for (z, height, radius) in [(0, 12, 20), (12, 3, 19), (15, 15, 20)] {
+        let operation = if z == 0 { "new" } else { "join" };
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, z], "height": height, "radius": radius, "operation": operation}));
+    }
+    // a second part: an exploded view needs two placements
+    run(&mut s, "component.create", json!({"name": "Other"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (part, mut pose) = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+    let there = |s: &mut Session, shown: &str| {
+        for axis in [Value::Null, json!({"edge": [120, 0, 30]}), json!({"face": [100, 20, 5]}), json!(format!("o:{part}/origin/Z"))] {
+            let r = check(s, 2.0, json!({"groove": [119, 0, 13.5], "axis": axis}));
+            assert_eq!((sides(&r), &r["axis"]["direction"]), ([(0.5, 0.5, false); 2], &json!([0.0, 0.0, 1.0])), "{shown}, {axis}: {r}");
+            assert_numbers(&r, &[("/groove/center/0", 100.0), ("/groove/center/2", 13.5)]);
+        }
+    };
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": part, "translate": [100, 0, 0]}]}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": view}));
+    there(&mut s, "exploded");
+    run(&mut s, "explode.show", json!({}));
+    pose[3][0] += 100.0;
+    s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(part, pose)].into() });
+    there(&mut s, "dragged");
 }
 
 #[test]

@@ -64,6 +64,27 @@ pub fn beside_bar(
     Some([under, under + out * (radius + past)])
 }
 
+/// The place `along` from `origin` on the line that runs along `axis`.
+#[must_use]
+pub fn place(origin: Vec3, axis: Vec3, along: f64) -> Vec3 {
+    origin + axis * along
+}
+
+/// Where something `length` long along `axis` starts that has its middle at `middle`.
+#[must_use]
+pub fn start_of(middle: Vec3, axis: Vec3, length: f64) -> Vec3 {
+    place(middle, axis, -length / 2.0)
+}
+
+/// The round slab about the line through `origin` along `axis`, between the two places `span`
+/// along it, that holds everything there within `reach` of the line with room to spare: where it
+/// starts, its radius and its length.
+#[must_use]
+pub fn slab(origin: Vec3, axis: Vec3, span: [f64; 2], reach: f64) -> (Vec3, f64, f64) {
+    let [from, to] = span;
+    (place(origin, axis, from), 1.5 * reach + 1.0, to - from)
+}
+
 /// How far `v` reaches along `line`.
 #[must_use]
 pub fn lean(v: Vec3, line: Vec3) -> f64 {
@@ -226,6 +247,18 @@ mod tests {
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).len() < 1e-12
+    }
+
+    /// On the line through (1, 2, 3) along Y: 4 along it is (1, 6, 3); 5 long about that it starts
+    /// at 3.5; the slab from 4 to 6 along it starts there, is 2 long and holds a reach of 10.
+    #[test]
+    fn places_along_a_line_and_the_slab_about_it() {
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let at = place(origin, Vec3::Y, 4.0);
+        assert!(near(at, Vec3::new(1.0, 6.0, 3.0)));
+        assert!(near(start_of(at, Vec3::Y, 5.0), Vec3::new(1.0, 3.5, 3.0)));
+        let (start, radius, length) = slab(origin, Vec3::Y, [4.0, 6.0], 10.0);
+        assert!(near(start, at) && radius > 10.0 && length == 2.0);
     }
 
     #[test]

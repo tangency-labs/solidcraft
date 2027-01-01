@@ -1164,6 +1164,17 @@ impl Session {
         self.occurrence_placement_among(path, moves, &self.doc.assembly.poses)
     }
 
+    /// [`Session::occurrence_placement`] with the frame of a joint drag over it
+    /// ([`Session::drag_moves`]): where [`Session::world_state`] has the placement's bodies.
+    pub(crate) fn shown_placement(&self, path: &[u64]) -> Result<OccurrencePlacement> {
+        let drag = self.drag_moves();
+        if drag.is_empty() {
+            return self.occurrence_placement(path);
+        }
+        let moves = self.pending_moves.iter().chain(drag).map(|(id, m)| (*id, *m)).collect();
+        self.occurrence_placement_among(path, &moves, &self.shown_poses())
+    }
+
     /// The walk of `path` with the occurrences moved by `moves`, and with the copies that
     /// flexible occurrences of linked subassemblies have of their parts in `poses`: the ones
     /// shown, or the design's own.

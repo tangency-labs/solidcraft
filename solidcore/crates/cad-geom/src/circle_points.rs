@@ -105,6 +105,23 @@ pub fn arc_round(p: Vec2, q: Vec2, corner: Vec2, reach: f64) -> Option<Seg2> {
     })
 }
 
+/// The arc counter-clockwise about `center` from `from` to where the ray through `to` meets its
+/// circle. `None` where either stands on the centre or a number is not finite.
+#[must_use]
+pub fn arc_about(center: Vec2, from: Vec2, to: Vec2) -> Option<Seg2> {
+    let (radius, other) = (from.dist(center), to.dist(center));
+    if !(radius > 0.0 && radius.is_finite() && other > 0.0 && other.is_finite()) {
+        return None;
+    }
+    let start = (from - center).angle();
+    Some(Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep: ((to - center).angle() - start).rem_euclid(TAU),
+    })
+}
+
 /// Whether every one of `points` stands within `tol` of the line through `a` and `b`. False where
 /// those two coincide or a point is not finite.
 #[must_use]
@@ -615,6 +632,35 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counter-clockwise from 3 o'clock to 12 is a quarter turn, the other way round three; the
+    /// radius is the start's. No arc from or to the centre, or to a place that isn't finite.
+    #[test]
+    fn an_arc_about_a_centre_runs_counter_clockwise() {
+        let centre = Vec2::new(1.0, 2.0);
+        let (right, top) = (Vec2::new(3.0, 2.0), Vec2::new(1.0, 7.0));
+        for (from, to, radius, quarters, start) in
+            [(right, top, 2.0, 1.0, 0.0), (top, right, 5.0, 3.0, 1.0)]
+        {
+            let Some(Seg2::Arc {
+                center,
+                radius: r,
+                start: s,
+                sweep,
+            }) = arc_about(centre, from, to)
+            else {
+                panic!("no arc from {from:?}");
+            };
+            assert_eq!((center, r), (centre, radius));
+            let quarter = std::f64::consts::FRAC_PI_2;
+            assert!(
+                (sweep - quarters * quarter).abs() < 1e-12 && (s - start * quarter).abs() < 1e-12
+            );
+        }
+        assert_eq!(arc_about(centre, centre, top), None);
+        assert_eq!(arc_about(centre, right, centre), None);
+        assert_eq!(arc_about(centre, right, Vec2::new(f64::NAN, 0.0)), None);
+    }
 
     /// A circle's sides along x, along y and along a slant, each a radius from the centre; no sides
     /// for a way of no length, a rim on the centre, or a value that isn't finite.

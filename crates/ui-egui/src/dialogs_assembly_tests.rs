@@ -8925,7 +8925,15 @@ mod groove_insert_dialog {
     impl Opened {
         /// The dialog with the groove's floor picked.
         fn new() -> Opened {
+            Opened::in_part(false)
+        }
+
+        /// The shaft in a component of its own, when `part`.
+        fn in_part(part: bool) -> Opened {
             let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
+            if part {
+                app.run("component.create", json!({"name": "Part"})).unwrap();
+            }
             for (z, height, radius) in [(0, 12, 20), (12, 3, 19), (15, 15, 20)] {
                 let mut p = json!({"base": [0, 0, z], "height": height, "radius": radius});
                 if z == 0 {
@@ -8935,14 +8943,32 @@ mod groove_insert_dialog {
                 }
                 app.run("solid.cylinder", p).unwrap();
             }
+            if part {
+                app.run("component.activate", json!({"component": "root"})).unwrap();
+            }
             app.start("inspect.groove_insert");
             let d = app.dialog.take().expect("the dialog opens");
             let Kind::Assembly(Asm::GrooveInsert(f)) = d.kind else { panic!("no Check Groove Insert") };
             let mut o = Opened { app, f, inputs: d.inputs, host: Host::default() };
             o.frame();
             assert!(o.f.shown.is_none(), "nothing to check before a pick");
-            o.inputs[0].items = vec![face_sel(&o.app.session, Vec3::new(19.0, 0.0, 13.5)).unwrap()];
+            o.pick([19.0, 0.0, 13.5]);
             o
+        }
+
+        /// Pick the face at a point of what the view shows.
+        fn pick(&mut self, [x, y, z]: [f64; 3]) {
+            self.inputs[0].items = vec![face_sel(&self.app.session, Vec3::new(x, y, z)).unwrap()];
+        }
+
+        /// Frames until the check wanted is in.
+        fn settle(&mut self) {
+            let until = Instant::now() + Duration::from_secs(60);
+            while self.host.again.get() {
+                assert!(Instant::now() < until, "the check never came in");
+                std::thread::yield_now();
+                self.frame();
+            }
         }
 
         fn frame(&mut self) {
@@ -9036,25 +9062,113 @@ mod groove_insert_dialog {
         o.f.width = "2".into();
         o.frame();
         drop(release);
-        let settle = |o: &mut Opened| {
-            let until = Instant::now() + Duration::from_secs(60);
-            while o.host.again.get() {
-                assert!(Instant::now() < until, "the check never came in");
-                std::thread::yield_now();
-                o.frame();
-            }
-        };
-        settle(&mut o);
+        o.settle();
         assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
         o.app.run("solid.cylinder", json!({"base": [0, 0, 17], "height": 3, "radius": 25, "operation": "join", "targets": ["Shaft"]})).unwrap();
         o.frame();
         assert!(o.f.shown.is_none(), "the answer was for the design before");
-        settle(&mut o);
+        o.settle();
         assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
-        o.inputs[0].items = vec![face_sel(&o.app.session, Vec3::new(5.0, 0.0, 0.0)).unwrap()];
+        o.pick([5.0, 0.0, 0.0]);
         o.frame();
-        settle(&mut o);
+        o.settle();
         assert!(o.row("groove_insert_error").contains("no round floor"), "{:?}", o.host.rows);
         assert_eq!(o.row("groove_insert_width"), "", "no numbers beside a refusal");
+    }
+
+    /// A check no longer wanted stops in the kernel: of two held at the gate, the one for the width
+    /// before finds no material once let go, as its stopped cut gives none, and the one for the
+    /// width now is whole.
+    #[test]
+    fn a_check_no_longer_wanted_stops_in_the_kernel() {
+        let mut o = Opened::new();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        o.app.apply_off_thread = Some(Duration::ZERO);
+        o.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        o.f.width = "1".into();
+        o.frame();
+        let before = o.f.started().expect("a check started");
+        o.f.width = "2".into();
+        o.frame();
+        drop(release);
+        o.settle();
+        assert_eq!(o.answer().reply["insert"]["clearance"], "clear");
+        let stopped = before.get().expect("the one before has ended");
+        let clear = stopped.as_ref().is_ok_and(|a| a.reply["insert"]["clearance"] == "clear");
+        assert!(!clear, "it ran to its end: {stopped:?}");
+    }
+
+    /// The whole floor is promised only where the way to it is clear. 1 mm wide in the middle of
+    /// the groove the insert has 2 mm to move. A shank 3 wide and 0.6 back is clear there and meets
+    /// the shoulders on the way; a block on the floor beside the lower shoulder, 12 to 12.5 along
+    /// the axis, is clear of the insert there and in its way.
+    #[test]
+    fn the_whole_floor_is_promised_only_where_the_way_is_clear() {
+        let mut o = Opened::new();
+        o.f.width = "1".into();
+        o.frame();
+        assert!(o.row("groove_insert_narrow").contains("2 mm"), "{:?}", o.host.rows);
+        assert_eq!(o.row("groove_insert_way"), "", "{:?}", o.host.rows);
+        let in_the_way = |o: &Opened| {
+            assert!(o.row("groove_insert_way").contains("keeps it from covering the whole floor"), "{:?}", o.host.rows);
+            assert_eq!((o.row("groove_insert_narrow"), o.row("groove_insert_blocked")), ("", ""), "{:?}", o.host.rows);
+            assert_eq!(o.row("groove_insert_side_0"), "1 mm clearance");
+        };
+        (o.f.holder, o.f.shank_width, o.f.setback) = (true, "3".into(), "0.6".into());
+        o.frame();
+        in_the_way(&o);
+        assert_eq!(o.row("groove_insert_holder"), "0.6 mm clearance");
+        o.f.holder = false;
+        o.frame();
+        assert_eq!(o.row("groove_insert_way"), "", "{:?}", o.host.rows);
+        let block = json!({"length": 4, "width": 2, "height": 0.5, "corner": [15.5, -1, 12], "operation": "join", "targets": ["Shaft"]});
+        o.app.run("solid.box", block).unwrap();
+        o.pick([0.0, 19.0, 13.5]);
+        o.frame();
+        in_the_way(&o);
+    }
+
+    /// Between root rounds of 0.2 an insert of 2.6 mm stands on all the floor there is: it has
+    /// nowhere to move, and is not told to.
+    #[test]
+    fn an_insert_as_wide_as_the_flat_floor_covers_it() {
+        let mut o = Opened::new();
+        o.app.run("solid.fillet", json!({"edges": [[19, 0, 12], [19, 0, 15]], "radius": 0.2})).unwrap();
+        o.f.width = "2.6".into();
+        o.frame();
+        assert!(o.row("groove_insert_same").contains("covers the whole floor"), "{:?}", o.host.rows);
+        assert_eq!(o.row("groove_insert_narrow"), "", "{:?}", o.host.rows);
+    }
+
+    /// A shaft that a drag shows 100 mm further on is picked and checked there, in the frame and
+    /// off the window thread, and the shapes drawn stand there too. When the drag moves on, its
+    /// answer goes with the next frame.
+    #[test]
+    fn a_shaft_shown_elsewhere_is_checked_where_it_shows() {
+        for off_thread in [None, Some(Duration::ZERO)] {
+            let mut o = Opened::in_part(true);
+            o.app.apply_off_thread = off_thread;
+            let (id, pose) = o.app.session.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+            let drag = |o: &mut Opened, x: f64| {
+                let mut pose = pose;
+                pose[3][0] += x;
+                let design = o.app.session.doc.clone();
+                o.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design, moves: [(id, pose)].into() });
+            };
+            drag(&mut o, 100.0);
+            o.pick([119.0, 0.0, 13.5]);
+            o.f.width = "4".into();
+            o.frame();
+            o.settle();
+            let at = o.answer().reply["groove"]["center"].clone();
+            assert!((at[0].as_f64().unwrap() - 100.0).abs() < 1e-6, "{off_thread:?}: {at}");
+            assert!(o.answer().overlaps.iter().flat_map(|m| &m.positions).all(|p| (p.x - 100.0).abs() < 21.0));
+            assert!((volume(&o.answer().overlaps[0]) - 39.0 * std::f64::consts::PI).abs() < 1.0);
+            drag(&mut o, 200.0);
+            o.frame();
+            assert!(!matches!(o.f.shown, Some((_, Ok(_)))), "{off_thread:?}: the answer was for the place before");
+            o.settle();
+            assert!(o.row("groove_insert_error").contains("no face"), "{off_thread:?}: {:?}", o.host.rows);
+        }
     }
 }

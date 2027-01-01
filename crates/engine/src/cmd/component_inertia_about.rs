@@ -113,7 +113,7 @@ impl About {
     /// whose edge or vertex is gone is never read as another one near it.
     pub(super) fn read(s: &Session, p: &Value, path: &[u64], cmd: &str) -> Result<Option<About>> {
         let Some(form) = p.get("about").map(about_form).transpose().map_err(|why| bad(cmd, why))?.flatten() else { return Ok(None) };
-        let place = Place { s, path, cmd, param: "about" };
+        let place = Place { s, path, shown: false, cmd, param: "about" };
         Ok(Some(match form {
             AboutForm::Point(at) => About::Point(at),
             AboutForm::PointRef(point) => About::Point(place.point(point)?),
@@ -147,9 +147,10 @@ impl About {
 }
 
 /// The line `axis` names, a point on it and its unit direction in world coordinates, for the
-/// parameter `param` of another measurement: every form [`crate::schema::types::PatternAxis`] takes.
+/// parameter `param` of a measurement of the bodies where they show ([`Session::world_state`]):
+/// every form [`crate::schema::types::PatternAxis`] takes.
 pub(crate) fn line(s: &Session, axis: &Value, cmd: &str, param: &str) -> Result<(Vec3, Vec3)> {
-    Place { s, path: &[], cmd, param }.axis(axis)
+    Place { s, path: &[], shown: true, cmd, param }.axis(axis)
 }
 
 /// Finds what `about` names in the design placed as the properties commands measure it.
@@ -157,6 +158,9 @@ struct Place<'a> {
     s: &'a Session,
     /// The placement measured: occurrence ids from the top of the design.
     path: &'a [u64],
+    /// Find it where the view shows it, an exploded view, a dragged joint and a previewed motion
+    /// with it, instead of where the design has it.
+    shown: bool,
     cmd: &'a str,
     /// The parameter read, for a refusal.
     param: &'a str,
@@ -177,9 +181,12 @@ impl Place<'_> {
 
     /// The bodies, sketches and construction geometry where the design has them, with the moves not
     /// captured yet and without what only the view shows (an exploded view, a dragged joint, a
-    /// previewed motion), as the bodies are measured.
+    /// previewed motion), as the bodies are measured. Where the view shows them for [`Place::shown`].
     fn world(&self) -> Result<Arc<ModelState>> {
         let s = self.s;
+        if self.shown {
+            return s.world_state();
+        }
         let moves = s.uncaptured_moves();
         if s.drag_moves().is_empty() && s.pending_poses.is_none() && moves.len() == s.pending_moves.len() {
             return s.world_state();
@@ -343,7 +350,8 @@ impl Place<'_> {
         if datum.path.is_empty() {
             return Ok(geom);
         }
-        let placement = self.s.occurrence_placement_with(&datum.path, &self.s.uncaptured_moves()).map_err(|e| self.refuse(e))?;
-        Ok(geom.placed(&placement.world))
+        let placement =
+            if self.shown { self.s.shown_placement(&datum.path) } else { self.s.occurrence_placement_with(&datum.path, &self.s.uncaptured_moves()) };
+        Ok(geom.placed(&placement.map_err(|e| self.refuse(e))?.world))
     }
 }

@@ -2713,6 +2713,14 @@ pub fn axis_farthest(_on: Vec3, _axis: Vec3, _b: &Body) -> Result<Option<BodyDis
     refused("farthest point from an axis")
 }
 
+/// How far `b` reaches from the axis through `on` along `axis` between two places along it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn axis_reach(_on: Vec3, _axis: Vec3, _span: [f64; 2], _b: &Body) -> Result<Option<f64>> {
+    refused("reach from an axis")
+}
+
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors

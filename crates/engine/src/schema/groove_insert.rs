@@ -188,12 +188,17 @@ pub struct InsertResult {
     pub center: [f64; 3],
     /// Its width against the groove's.
     pub width_fit: WidthFit,
-    /// `clear`: it cuts neither a shoulder nor a root corner, and nothing stands over the floor
-    /// on its way in.
+    /// Where it stands. `clear`: it cuts neither a shoulder nor a root corner, and nothing stands
+    /// over the floor on its way in.
     pub clearance: Clearance,
     /// How far it can move along the axis at the floor without cutting a shoulder or a root
     /// corner, in mm. An insert narrower than the groove has to move to cover the whole floor.
     pub travel_mm: f64,
+    /// Over the whole of that way, where there is one. `clear`: nothing stands over any of the
+    /// floor between the shoulders' corners, so the insert can cover all of it. `blocked`: material
+    /// over the floor is in its way somewhere, though it may be clear where it stands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub travel_clearance: Option<Clearance>,
     /// Where it clears the shoulders and is still blocked: the radius the material over the
     /// floor reaches out to, in mm.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,7 +208,7 @@ pub struct InsertResult {
     pub reason: Option<String>,
 }
 
-/// The holder's shank with the insert at the groove's floor.
+/// The holder's shank with the insert at the groove's floor, where the insert stands.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HolderResult {
     /// `unchecked` without a holder.
@@ -222,6 +227,10 @@ pub struct HolderResult {
     /// whole depth when it doesn't, 0 when the insert doesn't get into the groove.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_reached_mm: Option<f64>,
+    /// Whether the shank clears the material wherever the insert can move at the floor
+    /// (`insert.travel_mm`), where it can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub travel_clearance: Option<Clearance>,
     /// The radius the shaft's material reaches out to under the shank, anywhere round the axis,
     /// in mm.
     #[serde(skip_serializing_if = "Option::is_none")]

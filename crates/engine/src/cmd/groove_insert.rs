@@ -33,8 +33,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Groove Inse
          body?: name (where bodies touch at the point) \
          → body, axis: {origin, direction}, groove: {width_mm, radial_depth_mm, root_radius_mm, center, shoulders: [{faces, point, on_axis, outer_radius_mm, root_corner_mm, \
          clearance_mm (0 where the insert meets it, < 0 where it cuts into it), root_clearance_mm, conflict} ×2, in order along the axis]}, \
-         insert: {width_mm, offset_mm, center, width_fit: wider | same | narrower (than the groove), clearance: clear | blocked | unchecked, travel_mm (how far it can move at the floor), \
-         material_radius_mm?, reason?}, holder: {clearance: clear | blocked | unchecked, shank_width_mm?, setback_mm?, clearance_mm?, depth_reached_mm?, material_radius_mm?, reason?}. \
+         insert: {width_mm, offset_mm, center, width_fit: wider | same | narrower (than the groove), clearance: clear | blocked | unchecked (where it stands), \
+         travel_mm (its room to move along the floor between the shoulders), travel_clearance?: clear | blocked | unchecked (over the whole of that way: clear, it can cover the whole floor), \
+         material_radius_mm?, reason?}, holder: {clearance: clear | blocked | unchecked, shank_width_mm?, setback_mm?, clearance_mm?, depth_reached_mm?, travel_clearance?, material_radius_mm?, reason?}. \
          Measured on the exact faces of a solid body, imported or modelled; grooves in a bore, sides not square to the axis and mesh bodies are refused. \
          The holder is checked against the shaft's own body. For milling, see inspect.machinability. Nothing is added to the design",
     )];
@@ -68,6 +69,7 @@ fn groove_insert(s: &mut Session, p: &Value) -> Result<Value> {
     let only = given("body").map(|b| b.as_str().ok_or_else(|| bad(CMD, "`body` must be a body's name"))).transpose()?;
     let axis = given("axis").map(|axis| super::component::inertia_about::line(s, axis, CMD, "axis")).transpose()?;
 
+    // The bodies where they show, as the axis is found.
     let st = s.world_state()?;
     if let Some(name) = only.filter(|n| st.body(n).is_none()) {
         return Err(bad(CMD, format!("no body `{name}`")));
@@ -98,6 +100,7 @@ fn reply(body: String, found: &check::Checked, insert: &check::Insert) -> Groove
         root_clearance_mm: side.room.corner,
         conflict: side.room.cuts(),
     });
+    let over_floor = |reach: &Reach| cleared(reach, |r| !found.groove.above_root(r));
     let (clearance, material_radius_mm, reason) = match &found.under_insert {
         None => (Clearance::Blocked, None, None),
         Some(Reach::Radius(r)) if found.groove.above_root(*r) => (Clearance::Blocked, Some(*r), None),
@@ -125,10 +128,21 @@ fn reply(body: String, found: &check::Checked, insert: &check::Insert) -> Groove
             },
             clearance,
             travel_mm: found.insert.travel,
+            travel_clearance: found.way.as_ref().map(over_floor),
             material_radius_mm,
             reason,
         },
         holder: holder_reply(found, insert),
+    }
+}
+
+/// Whether material that reaches as far as `reach` leaves a tool its way, as `clears` says of a
+/// radius.
+fn cleared(reach: &Reach, clears: impl Fn(f64) -> bool) -> Clearance {
+    match reach {
+        Reach::Radius(radius) if clears(*radius) => Clearance::Clear,
+        Reach::Radius(_) => Clearance::Blocked,
+        Reach::Unknown(_) => Clearance::Unchecked,
     }
 }
 
@@ -139,15 +153,18 @@ fn holder_reply(found: &check::Checked, insert: &check::Insert) -> HolderResult 
         setback_mm: insert.shank.map(|s| s.behind),
         clearance_mm: None,
         depth_reached_mm: None,
+        travel_clearance: None,
         material_radius_mm: None,
         reason: Some(reason),
     };
-    let Some(shank) = &found.shank else { return unchecked("no holder given".into()) };
+    let (Some(shank), Some(given)) = (&found.shank, &insert.shank) else { return unchecked("no holder given".into()) };
+    let over_way = |reach: &Reach| cleared(reach, |r| found.groove.shank(r, given.behind).room >= 0.0);
     match (&shank.reach, shank.fit) {
         (Reach::Radius(radius), Some(fit)) => HolderResult {
             clearance: if fit.room < 0.0 { Clearance::Blocked } else { Clearance::Clear },
             clearance_mm: Some(fit.room),
             depth_reached_mm: Some(fit.depth),
+            travel_clearance: shank.way.as_ref().map(over_way),
             material_radius_mm: Some(*radius),
             reason: None,
             ..unchecked(String::new())

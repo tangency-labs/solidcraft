@@ -1663,7 +1663,6 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.edges"
                 | "model.faces"
                 | "model.select"
-                | "inspect.groove_insert"
                 | "inspect.machinability"
                 | "inspect.undercuts"
         )
@@ -1676,6 +1675,9 @@ pub(crate) struct ReadAnswers {
     doc: Arc<solidcraft_engine::doc::Document>,
     /// The design's revision then, which a tab switch moves on ([`ControlJob::view_changed`]).
     revision: std::sync::atomic::AtomicU64,
+    /// The moves not captured then, an exploded view's with them: the copy has the parts there, and
+    /// without a drag or a previewed motion.
+    moves: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     /// Each reading's command id, its parameters, its answer and the time it took on the copy
     /// (its kernel share too).
     answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Value, solidcraft_engine::timing::Step)>>,
@@ -1687,7 +1689,14 @@ pub(crate) struct ReadAnswers {
 
 impl ReadAnswers {
     fn new(session: &solidcraft_engine::Session, timed: bool) -> Self {
-        ReadAnswers { doc: session.doc.clone(), revision: session.revision.into(), answers: Default::default(), taken: Default::default(), timed }
+        ReadAnswers {
+            doc: session.doc.clone(),
+            revision: session.revision.into(),
+            moves: session.pending_moves.clone(),
+            answers: Default::default(),
+            taken: Default::default(),
+            timed,
+        }
     }
 
     /// Run `reads` on `copy` in turn (`step`: the one running, from 1), keeping the answers of
@@ -1730,6 +1739,7 @@ impl ReadAnswers {
         let mut answers = self.answers.lock().ok()?;
         let same = Arc::ptr_eq(&session.doc, &self.doc)
             && session.revision == self.revision.load(Ordering::Relaxed)
+            && session.pending_moves == self.moves
             && session.pending_poses.is_none()
             && session.drag_preview.is_none();
         let next = answers.front().is_some_and(|(next, given, ..)| next == id && given == params);
@@ -4268,6 +4278,42 @@ mod tests {
         ] {
             assert_eq!(placed(&copy_session_for_read(&s, read, &json!({}))), placed(&s), "{read}");
         }
+    }
+
+    /// A batch that starts with a groove check takes the copy's answer, which is the window's own,
+    /// while the shaft shows where the copy had it. Where a move not captured or a drag shows it
+    /// elsewhere, and for another insert, the window computes it.
+    #[test]
+    fn a_groove_check_ahead_is_taken_only_where_the_copy_read_it() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        for (z, height, radius) in [(0, 12, 20), (12, 3, 19), (15, 15, 20)] {
+            let operation = if z == 0 { "new" } else { "join" };
+            s.execute("solid.cylinder", &json!({"base": [0, 0, z], "height": height, "radius": radius, "operation": operation})).unwrap();
+        }
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let (command, params) = ("inspect.groove_insert", json!({"groove": [19, 0, 13.5], "insert_width": 2}));
+        let batch = json!({"commands": [{"command": command, "params": params}]});
+        let reads = reads_ahead("engine.batch", &batch);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        let ahead = |s: &solidcraft_engine::Session| {
+            let answers = ReadAnswers::new(s, false);
+            assert!(answers.compute(&mut s.scratch(), &reads, &AtomicUsize::new(0)));
+            answers
+        };
+        let taken = ahead(&s).take(&s, command, &params).expect("the copy's answer");
+        assert!(taken["insert"]["travel_mm"].as_f64().is_some_and(|travel| (travel - 1.0).abs() < 1e-6), "{taken}");
+        assert_eq!(taken, s.execute(command, &params).unwrap());
+        assert!(ahead(&s).take(&s, command, &json!({"groove": [19, 0, 13.5], "insert_width": 3})).is_none());
+        let (id, mut pose) = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+        pose[3][0] += 50.0;
+        let answers = ahead(&s);
+        s.pending_moves.insert(id, pose);
+        assert!(answers.take(&s, command, &params).is_none(), "moved since");
+        s.pending_moves.clear();
+        let answers = ahead(&s);
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert!(answers.take(&s, command, &params).is_none(), "dragged since");
     }
 
     /// An agent's measure of a cut face runs on a copy, alone and in a dry run's batch, and the
