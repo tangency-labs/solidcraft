@@ -1520,6 +1520,85 @@ fn milling_a_reachable_plate_still_shows_both_sides_of_the_thin_wall() {
     assert!(milling(&h).result().is_none(), "a cutter edit expires even a clean report");
 }
 
+/// Every limit the findings of `kind` were judged against.
+#[cfg(feature = "solidcore")]
+fn milling_limits(report: &Value, kind: &str) -> Vec<f64> {
+    report["issues"].as_array().unwrap().iter().filter(|row| row["kind"] == kind).map(|row| row["limit"].as_f64().unwrap()).collect()
+}
+
+/// Sizes are shown and typed in the design's unit and reach the check in millimetres. A blank
+/// radius or wall is 1.5 mm in every design, and the depth limit is a plain ratio.
+#[cfg(feature = "solidcore")]
+#[test]
+fn milling_fields_follow_the_design_unit_and_reach_the_check_in_millimetres() {
+    // The blank fields show 3, 6, 10 and 1.5 mm, in inches divided by 25.4. Typed: cutters, radius
+    // and wall, and then the smallest cutter, the radius and the wall in millimetres.
+    let cases = [
+        ("mm", "3.00 6.00 10.00", "1.50", ["8 12", "5", "7"], [8.0, 5.0, 7.0], ["19.00 mm", "1.00 mm", "7.00 mm"]),
+        (
+            "in",
+            "0.1181 0.2362 0.3937",
+            "0.0591",
+            ["1/4 0.5", "0,2", "3/8"],
+            [0.25 * 25.4, 0.2 * 25.4, 0.375 * 25.4],
+            ["0.748 in", "0.0394 in", "0.375 in"],
+        ),
+    ];
+    for (unit, tools_hint, minimum_hint, typed, mm, [depth, floor, wall_limit]) in cases {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.length_decimals = 2;
+        h.app.run("document.units", json!({"units":unit})).unwrap();
+        // A pocket 19 mm deep over a 1 mm floor, its corners rounded to 1 mm.
+        h.app.run("solid.box", json!({"length":"60 mm","width":"40 mm","height":"20 mm","body_name":"Plate"})).unwrap();
+        let pocket = json!({"length":"40 mm","width":"20 mm","height":"30 mm","corner":[10,10,1],"operation":"cut","targets":["Plate"]});
+        h.app.run("solid.box", pocket).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[10,10,10],[50,10,10],[50,30,10],[10,30,10]],"radius":"1 mm"})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+        h.app.start("inspect.measure");
+        h.frames(4);
+        press(&mut h, "dialog:section:Check Machinability");
+        for (key, label, hint) in [
+            ("dialog:mill_tools", tr!("mill.tools", unit = unit), tools_hint),
+            ("dialog:mill_radius", tr!("mill.radius", unit = unit), minimum_hint),
+            ("dialog:mill_wall", tr!("mill.wall", unit = unit), minimum_hint),
+        ] {
+            press_in_measure(&mut h, key);
+            let shown = painted_text(&mut h);
+            assert!(shown.contains(&label), "{unit}: no label {label} in {shown:?}");
+            assert!(shown.iter().any(|text| text == hint), "{unit}: {label} does not show {hint} in {shown:?}");
+        }
+
+        let blank = check_milling(&mut h);
+        for (kind, limit) in [("small_internal_radius", 1.5), ("thin_wall", 1.5), ("high_ld_ratio", 5.0)] {
+            let limits = milling_limits(blank, kind);
+            assert!(!limits.is_empty() && limits.iter().all(|l| *l == limit), "{unit}: blank {kind} {limits:?}");
+        }
+        assert!(milling_limits(blank, "no_matching_tool").is_empty(), "{unit}: the cutters are only a hint");
+
+        let [tools, radius, wall] = typed;
+        for (key, text) in [("dialog:mill_tools", tools), ("dialog:mill_radius", radius), ("dialog:mill_wall", wall), ("dialog:mill_depth", "3.5")] {
+            press_in_measure(&mut h, key);
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":text})).unwrap();
+            h.frames(3);
+        }
+        let report = check_milling(&mut h);
+        let [cutter, radius, wall] = mm;
+        for (kind, limit) in [("no_matching_tool", cutter), ("small_internal_radius", radius), ("thin_wall", wall), ("high_ld_ratio", 3.5)] {
+            let limits = milling_limits(report, kind);
+            assert!(!limits.is_empty() && limits.iter().all(|l| (l - limit).abs() < 1e-9), "{unit}: {kind} {limits:?}, not {limit}");
+        }
+        // The findings are read in the design's unit: a depth of 19 mm and a 1 mm floor against the wall
+        // limit. The depth over the 2 mm corner diameter, 9.5, and its limit are plain numbers.
+        h.frames(3);
+        let shown = painted_text(&mut h);
+        for text in [tr!("mill.ratio", size = depth, ratio = "9.5000", limit = "3.5000"), tr!("mill.size", size = floor, limit = wall_limit)] {
+            assert!(shown.contains(&text), "{unit}: no {text} in {shown:?}");
+        }
+    }
+}
+
 #[cfg(feature = "solidcore")]
 #[test]
 fn milling_and_kept_measurements_give_the_highlight_to_the_last_row_clicked() {

@@ -103,6 +103,7 @@ mod tests {
 
     #[test]
     fn milling_converts_sizes_but_keeps_depth_ratios_unitless() {
+        crate::i18n::install();
         let mut doc = Document::new("Plate");
         doc.units = "in".into();
         let mut i = Inputs::new("Part".into());
