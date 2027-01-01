@@ -2605,6 +2605,57 @@ impl Assembly<'_> {
         Ok(Bound::Edges(vec![(ring, true), (tube, true), (ring, false), (tube, false)]))
     }
 
+    /// The whole of a spline closed on itself both ways with no pole, a ring torus written as a
+    /// spline (#45099): its loop round a seam on each of its first control lines, as
+    /// [`Self::torus_seams`] goes, and each use's pcurve, the side of the parameter box it runs
+    /// along (a closed surface has no closed form for them). `None` for any other surface, with
+    /// nothing added.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ring_spline(&mut self, surface: &BSurface) -> R<Option<(Vec<Bound>, Vec<Vec<Option<Curve2>>>)>> {
+        let closed = crate::topology::closed_within(surface, self.tol).unwrap_or_else(|| surface.clone());
+        let both = SurfaceEval::new(&closed).is_ok_and(|e| e.domain().period.iter().all(Option::is_some));
+        let (u_knots, v_knots, rows, rational): (_, _, Vec<Vec<[f64; 4]>>, _) = match &closed {
+            BSurface::Spline { u_knots, v_knots, points } => {
+                (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
+            }
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone(), true),
+            _ => return Ok(None),
+        };
+        let Some(first_row) = rows.first().filter(|_| both) else { return Ok(None) };
+        let Some(first_column) = rows.iter().map(|r| r.first().copied()).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        // A side drawn to a point is a pole, not a seam.
+        let pole = |line: &[[f64; 4]]| line.first().is_some_and(|p| line.iter().all(|h| point(h).dist(point(p)) <= self.tol));
+        if pole(first_row) || pole(&first_column) {
+            return Ok(None);
+        }
+        // The knots are clamped ([`spline_surface`]), so a first control line is an isocurve.
+        let range = |knots: &[f64], count: usize| -> Option<[f64; 2]> {
+            let degree = knots.len().checked_sub(count + 1)?;
+            Some([*knots.get(degree)?, *knots.get(count)?]).filter(|[lo, hi]| lo < hi)
+        };
+        let (Some(u), Some(v)) = (range(u_knots, rows.len()), range(v_knots, first_row.len())) else { return Ok(None) };
+        let isocurve = |knots: &[f64], line: &[[f64; 4]]| {
+            if rational {
+                BCurve::RationalSpline { knots: knots.to_vec(), homogeneous: line.to_vec() }
+            } else {
+                BCurve::Spline { knots: knots.to_vec(), points: line.iter().map(|h| [h[0], h[1], h[2]]).collect() }
+            }
+        };
+        let corner = first_row.first().map(point).ok_or("seam point")?;
+        let vertex = self.add_vertex([corner.x, corner.y, corner.z])?;
+        let a = self.new_edge(isocurve(u_knots, &first_column), u, [vertex, vertex])?;
+        let b = self.new_edge(isocurve(v_knots, first_row), v, [vertex, vertex])?;
+        let line = |[t0, t1]: [f64; 2], from: [f64; 2], to: [f64; 2]| Some(Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![from, to] });
+        let pcurves = vec![
+            line(u, [u[0], v[0]], [u[1], v[0]]),
+            line(v, [u[1], v[0]], [u[1], v[1]]),
+            line(u, [u[0], v[1]], [u[1], v[1]]),
+            line(v, [u[0], v[0]], [u[0], v[1]]),
+        ];
+        Ok(Some((vec![Bound::Edges(vec![(a, true), (b, true), (a, false), (b, false)])], vec![pcurves])))
+    }
+
     /// Turn each torus face whose bounds hold a seam round the axis (a full circle about it,
     /// used both ways) off its tube start so the tube starts there, and one whose bounds hold a
     /// seam round the tube off its frame's x axis so the frame starts there: a face's (u, v) box

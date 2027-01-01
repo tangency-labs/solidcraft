@@ -5243,6 +5243,330 @@ fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
     assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
 }
 
+/// #10843: the slab 40 x 3 x 10 at the origin with `end` united at its +x end.
+fn slab_ending_in(
+    end: impl FnOnce(&mut solidcore::Kernel) -> solidcore::Result<solidcore::Brep>,
+) -> Body {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::primitive::api_primitives::create_box;
+    built(|k| {
+        let slab = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 3.0, 10.0)?;
+        let end = end(k)?;
+        boolean_union(k, slab, end)
+    })
+}
+
+/// #10843: the slab's front top edge rounded `r` with its failures given a size
+/// ([`with_failures_sized`]), refused as too large: the size it names, which ops built at, and why.
+fn round_front_top_refused(b: &Body, r: f64) -> (f64, Option<RoomReason>) {
+    let e = edge_at(b, [10.0, 0.0, 10.0]);
+    match with_failures_sized(|| blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled)) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why,
+            builds: true,
+            ..
+        }) => (size, why),
+        other => panic!("r {r}: not refused with a size that builds: {other:?}"),
+    }
+}
+
+/// #10843: the slab ending in a round end of radius 1.5, as wide as the strip and tangent to
+/// its front and back, standing 16 high, above the slab's top. The front face runs on smoothly
+/// into the end, and past 3 (the strip's width) the round's top rail leaves the top face. At
+/// 3.5 and 5 the End's rail runs on past its side edge onto the face the end runs into, which
+/// was refused naming no size; it now names the size under 3, which builds (2.99 builds,
+/// 2.995 does not). On the old code both are refused with no size.
+#[test]
+fn a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_primitives::create_cylinder;
+    all_fixes();
+    for r in [3.5, 5.0] {
+        let b = slab_ending_in(|k| create_cylinder(k, Vec3::new(40.0, 1.5, 0.0), 1.5, 16.0));
+        let (size, why) = round_front_top_refused(&b, r);
+        assert_eq!(why, Some(RoomReason::RailLeavesFaceAtEnd), "r {r}");
+        assert!(2.98 < size && size < 3.0, "r {r}: {size}");
+    }
+}
+
+/// #10843: the slab ending in a ball of radius 3 about (40, 1.5, 7), whose top just touches
+/// the slab's top. The ball meets the front face y = 0 in a circle up to z = 7 + sqrt(6.75),
+/// so the round's front rail, at z = 10 - r, stays off the ball only while
+/// r <= 3 - sqrt(6.75) = 0.4019. At 6 the rail runs past the sphere, a face that is not
+/// planar, into the material, which the trim refused naming no size (5 already names one).
+/// It now names the size under that bound, which builds. On the old code: "not refused with a
+/// size that builds".
+#[test]
+fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_primitives::create_sphere;
+    all_fixes();
+    let limit = 3.0 - det::sqrt(6.75);
+    let b = slab_ending_in(|k| create_sphere(k, Vec3::new(40.0, 1.5, 7.0), 3.0));
+    let (size, why) = round_front_top_refused(&b, 6.0);
+    assert_eq!(why, Some(RoomReason::PastFaces));
+    assert!(limit - 0.011 < size && size < limit, "{size} vs {limit}");
+}
+
+/// #10843: the overflow of a round past its faces whose trim fails names the size at which the
+/// round stays on them, which builds: a box whose end a ball hollows out and a box cut by a cone.
+/// Each round is wider than the part, so its rail leaves the top face at the far side, and its size
+/// there is the part's width, less the fit margin. On the old
+/// code each is a failure with no size ("a blend past its faces would take off part of the body
+/// beyond its sheet"), as it still is to a caller that does not ask ([`with_failures_sized`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_box, create_cone, create_sphere};
+    all_fixes();
+    let hollowed = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 39.0, 8.0, 12.0)?;
+        let ball = create_sphere(k, Vec3::new(39.0, 0.0, 4.0), 11.0)?;
+        boolean_difference(k, block, ball)
+    });
+    let coned = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 33.0, 9.0, 7.0)?;
+        let cone = create_cone(k, Vec3::new(35.0, 1.0, -1.0), 12.0, 4.0, 9.0)?;
+        boolean_difference(k, block, cone)
+    });
+    for (what, b, at, r, width) in [
+        ("hollowed", hollowed, [12.0, 0.0, 12.0], 16.0, 8.0),
+        ("coned", coned, [10.0, 0.0, 7.0], 24.0, 9.0),
+    ] {
+        let e = edge_at(&b, at);
+        let round = || blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        let plain = round();
+        assert!(
+            matches!(plain, Err(Error::BlendFailed { .. })),
+            "{what}, not asked for a size: {plain:?}"
+        );
+        match with_failures_sized(round) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::PastFacesNotBuilt),
+                builds: true,
+                ..
+            }) => assert!(size > 0.5 * width && size < width, "{what}: {size}"),
+            other => panic!("{what}: not refused with a size that builds: {other:?}"),
+        }
+    }
+}
+
+/// A bar 5 wide and 25 high whose end is a leaning arc, rounded wider than its top at the front:
+/// the round rolls past the top and takes all of it. The bar is `x(y) = 28.25 + sqrt(8.125 - (y -
+/// 2.25)^2)` long at `y`, and what is left under the ball is `h(y) = 25 - r + sqrt(r^2 - (r - y)^2)`
+/// high, so its volume is the integral of `h(y) x(y)` over `y` from 0 to 5. With `y = t^2` that is
+/// smooth at the front too, where the round stands upright.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn a_round_wider_than_a_bars_top_builds_to_its_end_that_is_a_leaning_arc() {
+    use solidcore::primitive::api_curves::create_arc;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let bar = built(|k| {
+        // through (30, 0), (31, 3) and (29, 5)
+        let from = det::atan2(-2.25, 1.75).to_degrees();
+        let to = det::atan2(2.75, 0.75).to_degrees();
+        let line = |a, b| create_line_segment(a, b).map(Curve::from);
+        let sides = [
+            line(p(0.0, 0.0), p(30.0, 0.0))?,
+            Curve::from(create_arc(p(28.25, 2.25), det::sqrt(8.125), from, to)?),
+            line(p(29.0, 5.0), p(0.0, 5.0))?,
+            line(p(0.0, 5.0), p(0.0, 0.0))?,
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 25.0, true)
+    });
+    for r in [5.1, 7.5, 10.0, 24.0] {
+        let slice = |t: f64| {
+            let y = t * t;
+            let long = 28.25 + det::sqrt(8.125 - (y - 2.25) * (y - 2.25));
+            let high = 25.0 - r + det::sqrt(y * (2.0 * r - y));
+            2.0 * t * high * long
+        };
+        // Simpson's rule
+        let steps = 4000;
+        let step = det::sqrt(5.0) / f64::from(steps);
+        let inner: f64 = (1..steps)
+            .map(|i| f64::from(2 + 2 * (i % 2)) * slice(f64::from(i) * step))
+            .sum();
+        let want = step / 3.0 * (slice(0.0) + inner + slice(f64::from(steps) * step));
+        let b = bar.copy().unwrap();
+        let e = edge_at(&b, [9.0, 0.0, 25.0]);
+        if let Err(e) = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+            panic!("r {r}: {e:?}");
+        }
+        let left = b.volume(1e-12).unwrap();
+        assert!(
+            (left - want).abs() < 1e-9 * want,
+            "r {r}: {left}, want {want}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// #36093: a chamfer wider than the top of a block whose end wall is an arc drawn into it, from one
+/// side to the other. The chamfer runs past the top's far side, and the arc's wall ends exactly at
+/// both sides. It built up to 0.71.0 and then gave a body that does not close, so the chamfer was
+/// refused. The volumes are worked out by hand: with the wall at x(y), a chamfer of `d` leaves the
+/// block's height times the area under x(y), less the integral of (d - y) x(y) over its width.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn a_chamfer_past_its_face_builds_on_a_block_whose_end_is_an_arc_drawn_in() {
+    use solidcore::primitive::api_curves::create_arc;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    // the wall's x at the front, at the back, its arc's centre and radius, the width and the height
+    for (front, back, centre, r, width, height, sizes) in [
+        (
+            41.0,
+            40.3,
+            (41.05577319587626, 2.4591752577319426),
+            2.4598076342712694,
+            4.8,
+            15.4,
+            [
+                (4.9, 2419.929887, 2420.759919),
+                (6.2, 2176.019161, 2176.849193),
+                (8.0, 1838.296616, 1839.126648),
+            ],
+        ),
+        (
+            41.4,
+            37.3,
+            (43.362213740457996, 5.884732824427473),
+            6.203254240971935,
+            7.2,
+            14.0,
+            [
+                (7.5, 2755.651896, 2785.349628),
+                (7.8, 2673.359794, 2703.057526),
+                (10.0, 2069.884380, 2099.582113),
+            ],
+        ),
+    ] {
+        let block = built(|k| {
+            let angle = |x: f64, y: f64| det::atan2(y - centre.1, x - centre.0).to_degrees();
+            // counterclockwise from the back to the front, then turned round to follow the outline
+            let (from, to) = (angle(back, width), angle(front, 0.0) + 360.0);
+            let mut wall = Curve::from(create_arc(p(centre.0, centre.1), r, from, to)?);
+            let along = wall.natural_interval();
+            wall.reverse_parameterization(k, &along)?;
+            let line = |a, b| create_line_segment(a, b).map(Curve::from);
+            let sides = [
+                line(p(0.0, 0.0), p(front, 0.0))?,
+                wall,
+                line(p(back, width), p(0.0, width))?,
+                line(p(0.0, width), p(0.0, 0.0))?,
+            ];
+            let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+            create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), height, true)
+        });
+        for (d, near, far) in sizes {
+            for (y, want) in [(0.0, near), (width, far)] {
+                let e = edge_at(&block, [8.0, y, height]);
+                let b = block.copy().unwrap();
+                if let Err(e) = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled) {
+                    panic!("{width} wide, {d} at y = {y}: {e:?}");
+                }
+                let left = volume(&b);
+                assert!(
+                    (left - want).abs() < 1e-6 * want,
+                    "{width} wide, {d} at y = {y}: {left}, want {want}"
+                );
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            }
+        }
+    }
+}
+
+/// #10843: a strip 40 x 6 x 10 whose end is a wall drawn with a spline. The round's end there has
+/// no flat face to be cut by, one of the two open ends the issue names; past the strip's width it
+/// is refused, naming the size under that width, which builds.
+#[test]
+fn a_round_past_a_spline_wall_at_its_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let b = built(|k| {
+        let line = |a, b| create_line_segment(a, b).map(Curve::from);
+        let wall = [
+            (40.0, 0.0),
+            (41.5, 1.5),
+            (38.5, 3.0),
+            (41.0, 4.5),
+            (40.0, 6.0),
+        ];
+        let wall: Vec<Vec3> = wall.iter().map(|&(x, y)| p(x, y)).collect();
+        let sides = [
+            line(p(0.0, 0.0), p(40.0, 0.0))?,
+            Curve::from(create_curve(&wall)?),
+            line(p(40.0, 6.0), p(0.0, 6.0))?,
+            line(p(0.0, 6.0), p(0.0, 0.0))?,
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 10.0, true)
+    });
+    for r in [6.5, 8.0, 9.5] {
+        let (size, _) = round_front_top_refused(&b, r);
+        assert!(5.9 < size && size < 6.0, "r {r}: {size}");
+    }
+}
+
+/// #36093 review: the edge of a 32.3 x 2.24 x 9 box whose end a ball of radius 1.9936 hollows out,
+/// rounded 1.792. Past 1.6493, the hollow's depth on the front face, the front rail runs on under
+/// the hollow to the box's end. The ball's round builds there; the curvature-continuous one is
+/// refused, for its end and not for its size: its rails stay on their faces up to the box's
+/// thickness, 2.24, and the size under that was named as the largest that fits, to a round
+/// smaller than it. Whatever the refusal says, it names no size the round is already within. On
+/// the old code: "a round of 1.792 is told 2.2".
+#[test]
+fn a_round_within_the_size_its_rails_allow_is_not_told_that_size() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    all_fixes();
+    let body = || {
+        built(|k| {
+            let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 32.3, 2.24, 9.0)?;
+            let ball = create_sphere(k, Vec3::new(32.3, 1.12, 9.0), 1.9936)?;
+            boolean_difference(k, block, ball)
+        })
+    };
+    let round = |b: &Body, kind: Blend, r: f64| {
+        let e = edge_at(b, [9.69, 0.0, 9.0]);
+        with_failures_sized(|| blend(b, kind, &[e], &[r], &[], Corners::Filled))
+    };
+    for r in [1.7, 1.792, 2.2] {
+        let b = body();
+        round(&b, Blend::Round, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let b = body();
+        match round(&b, Blend::Curvature, r) {
+            Ok(_) => assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}"),
+            Err(Error::TooLarge { size, below, .. }) => {
+                let told = below.unwrap_or(size).max(size);
+                assert!(told < r, "a round of {r} is told {told}");
+            }
+            Err(_) => {}
+        }
+    }
+    // past the thickness the size is the cause: the thickness is still named as its bound, though
+    // the round is refused right under it too, so no size is named as one that builds
+    match round(&body(), Blend::Curvature, 2.5) {
+        Err(Error::TooLarge {
+            size: 0.0,
+            below: Some(bound),
+            ..
+        }) => assert!((bound - 2.24).abs() < 1e-6, "{bound}"),
+        other => panic!("2.5 on a 2.24 strip: {other:?}"),
+    }
+}
+
 /// A 20 cube's top front and right edges and its front-right upright edge, that upright edge cut
 /// `c` back along both sides by a vertical face, rounded `r` all five (the top's three, the cut's
 /// two uprights): the corner of three rounds the executives refused (the corner not built, or
@@ -7640,6 +7964,69 @@ fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion()
         assert!(
             (got - want).abs() < 1e-6,
             "{overflow:?}: volume {got} vs {want}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#45133: a blend of a bar's top edge that ends at a round notch, 1.5
+/// deep and leaning 10 degrees along the edge, ends at the notch's wall, continued below its floor.
+/// The line at `y` behind the front and `t` below the top meets that cylinder, of radius 5 about
+/// an axis through `(40, 0)` in the top, at `x = 40 - sqrt(25 - y^2) / cos 10 - t tan 10`. Summed
+/// over `t` to the section's depth `h(y)` that is `(40 - sqrt(25 - y^2) / cos 10) h - tan 10 h^2 / 2`,
+/// and Simpson's rule sums it over `y = r (1 - sin p)`, which takes the round's root out. The wall
+/// used to be continued only past the blend's corners at the notch, which lie high up on the
+/// leaning axis, and the blend ran on across the notch's floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge() {
+    all_fixes();
+    let (sin, cos) = (10.0_f64.to_radians().sin(), 10.0_f64.to_radians().cos());
+    for (kind, r) in [
+        (Blend::Chamfer, 1.0),
+        (Blend::Chamfer, 1.5),
+        (Blend::Chamfer, 2.0),
+        (Blend::Chamfer, 3.0),
+        (Blend::Round, 2.0),
+        (Blend::Round, 3.0),
+    ] {
+        let notch = make_cylinder([0.0, 0.0, -1.5], 5.0, 10.0).unwrap();
+        let notch = placed(notch, [40.0, 0.0, 20.0], [sin, 0.0, cos]);
+        let bar = make_box([0.0; 3], [60.0, 20.0, 20.0]).unwrap();
+        let b = with_tool(bar, notch, BooleanOp::Subtract);
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [20.0, 0.0, 20.0]);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {r}: {report}");
+        let got = before - b.volume(1e-12).unwrap();
+
+        let slice = |p: f64| {
+            let y = r * (1.0 - p.sin());
+            let h = match kind {
+                Blend::Round => r * (1.0 - p.cos()),
+                _ => r - y,
+            };
+            let wall = 40.0 - (25.0 - y * y).sqrt() / cos;
+            (wall * h - 0.5 * h * h * sin / cos) * r * p.cos()
+        };
+        let steps = 400;
+        let step = std::f64::consts::FRAC_PI_2 / f64::from(steps);
+        let want = (0..=steps)
+            .map(|i| {
+                let weight = match i {
+                    _ if i == 0 || i == steps => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * slice(f64::from(i) * step)
+            })
+            .sum::<f64>()
+            * step
+            / 3.0;
+        assert!(
+            (got - want).abs() < 1e-6 * want,
+            "{kind:?} {r}: took off {got}, not {want}"
         );
     }
 }

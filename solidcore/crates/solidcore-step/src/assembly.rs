@@ -3987,6 +3987,15 @@ fn seam_only(uses: &[(u32, bool)]) -> bool {
     !uses.is_empty() && ways.values().all(|n| *n == [1, 1])
 }
 
+/// `loops` is one loop going round two circular seams, `a b a⁻¹ b⁻¹`, each closed on the one
+/// vertex they share: on a surface closed both ways it leaves out nothing but those two circles.
+pub(crate) fn is_circle_seams(loops: &[Bound], asm: &Assembly) -> bool {
+    let [Bound::Edges(uses)] = loops else { return false };
+    let [(a, _), (b, _), (c, _), (d, _)] = uses.as_slice() else { return false };
+    let seam = |e: &u32| asm.edges.get(*e as usize).filter(|x| matches!(x.curve, BCurve::Circle { .. })).map(|x| x.vertices);
+    a == c && b == d && a != b && seam_only(uses) && seam(a).is_some_and(|[s, t]| s == t && seam(b) == Some([s, t]))
+}
+
 /// The loop run the other way.
 pub(crate) fn reverse(uses: &mut [(u32, bool)]) {
     uses.reverse();
