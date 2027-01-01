@@ -50,7 +50,7 @@ pub(crate) fn fillet_removing(
     let asks = [BlendAsk { edges: once(&each), size: Size::Radius(Length::from_mm(radius)), section: Section::Circle }];
     let made = blend(FILLET, body, &asks, &round_options(turn, choices)?)?;
     let gone = edges.iter().zip(&each).filter(|(_, e)| made.taken.contains(*e)).map(|(p, _)| *p).collect();
-    Ok((made.finish(body, Vec::new())?, gone))
+    Ok((made.finish(body, Taken::HandedBack)?, gone))
 }
 
 /// [`fillet_removing`] for a caller that isn't told of the edges taken away: the body says it.
@@ -76,13 +76,7 @@ pub(crate) fn fillet_each(body: &ScxBody, edges: &[Vec3], radii: &[f64], turn: F
         .map(|(radius, edges)| BlendAsk { edges, size: Size::Radius(Length::from_mm(f64::from_bits(radius))), section: Section::Circle })
         .collect();
     let made = blend(FILLET, body, &asks, &round_options(turn, choices)?)?;
-    let taken = made.taken.iter().map(|&e| warned::edge(body, e)).collect::<Vec<_>>();
-    let said = if taken.is_empty() {
-        Vec::new()
-    } else {
-        vec![Note { text: "a larger round took a picked edge away whole, so that edge has no round of its own".into(), at: taken }]
-    };
-    made.finish(body, said)
+    made.finish(body, Taken::Said)
 }
 
 /// The edges nearest `edges` chamfered by `distance` along both faces.
@@ -90,7 +84,7 @@ pub(crate) fn chamfer(body: &ScxBody, edges: &[Vec3], distance: f64, choices: &B
     sizes_ok(CHAMFER, edges, &[distance])?;
     let edges = picks::edges(CHAMFER, body, edges)?;
     let asks = [BlendAsk { edges, size: Size::Chamfer(Chamfer::Equal(Length::from_mm(distance))), section: Section::Chord }];
-    blend(CHAMFER, body, &asks, &options(choices)?)?.finish(body, Vec::new())
+    blend(CHAMFER, body, &asks, &options(choices)?)?.finish(body, Taken::Said)
 }
 
 /// The edges nearest `edges` chamfered by `d1` along the face `first` says, and as `side` says on the
@@ -131,14 +125,14 @@ pub(crate) fn chamfer_sides(
             BlendAsk { edges, size: Size::Chamfer(size), section: Section::Chord }
         })
         .collect();
-    blend(CHAMFER, body, &asks, &options(choices)?)?.finish(body, Vec::new())
+    blend(CHAMFER, body, &asks, &options(choices)?)?.finish(body, Taken::Said)
 }
 
 /// Each of `edges` with the face its chamfer's first distance runs along: the one whose outward normal
 /// leans most along the direction `first` names (up, where it names none), or the other one with `flip`.
 /// Along a chain of tangent edges, and across a face that edges with no such lean share, the distance
 /// stays on one side, and where nothing else says it, it goes to the first of an edge's two faces in
-/// scx's order, which is solidcore's but for an enclosed hollow.
+/// scx's order, which was solidcore's wherever we compared them, but for an enclosed hollow.
 fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<Vec<(EdgeId, FaceId)>, BackendError> {
     let FirstFace { along, flip, sewn_from } = first;
     if sewn_from.is_some() {
@@ -215,12 +209,23 @@ fn round_options(turn: FilletTurn, choices: &BlendChoices) -> Result<BlendOption
     Ok(BlendOptions { turn, ..options(choices)? })
 }
 
+/// Who tells of the picks that a larger one of the same blend took away whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// The body, in a note.
+    Said,
+    /// The caller, which gets them back.
+    HandedBack,
+}
+
 /// A blend scx made, before it is taken over.
 struct Made {
     what: &'static str,
     blended: Blended,
-    /// The asked edges that a larger round of the same blend took away whole.
+    /// The asked edges that a larger one of the same blend took away whole.
     taken: BTreeSet<EdgeId>,
+    /// The asked edges that are gone without a face of their own, and scx doesn't say why.
+    lost: Vec<EdgeId>,
     /// Whether an edge was asked kept and had to be given up.
     gave_up_edge: bool,
 }
@@ -256,26 +261,37 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
             _ => None,
         })
         .collect();
-    // An edge that got no face is gone with a larger blend, or is a piece of an edge that got one.
-    // One that is still there was passed over, which nothing may hide.
+    // An edge that got no face is gone with a larger blend, and scx says so. One that is still there was
+    // passed over, which is a fault; one that is gone without a word is told of with the body.
     let faced: BTreeSet<EdgeId> = blended.made.iter().map(MadeFace::edge).collect();
-    let passed_over = |e: &&EdgeId| !faced.contains(*e) && !taken.contains(*e) && blended.done.body.edge(**e).is_some();
-    let left = asks.iter().flat_map(|a| &a.edges).filter(passed_over).count();
-    if left > 0 || faced.is_empty() {
-        return Err(fault(what, format_args!("{left} of the picked edges are as they were")));
+    let without = asks.iter().flat_map(|a| &a.edges).copied().filter(|e| !faced.contains(e) && !taken.contains(e));
+    let (left, lost): (Vec<EdgeId>, Vec<EdgeId>) = without.partition(|&e| blended.done.body.edge(e).is_some());
+    if !left.is_empty() || faced.is_empty() {
+        return Err(fault(what, format_args!("{} of the picked edges are as they were", left.len())));
     }
-    Ok(Made { what, blended, taken, gave_up_edge })
+    Ok(Made { what, blended, taken, lost, gave_up_edge })
 }
 
 impl Made {
-    /// The body made from `body`, with its history and what is to be said of it: `said` first, then
-    /// scx's own warnings.
-    fn finish(self, body: &ScxBody, said: Vec<Note>) -> Result<ScxBody, BackendError> {
+    /// The body made from `body`, with its history and what is to be said of it: the picks with no blend
+    /// of their own first, then scx's own warnings.
+    fn finish(self, body: &ScxBody, taken: Taken) -> Result<ScxBody, BackendError> {
+        let what = self.what;
+        let name = if what == FILLET { "round" } else { what };
+        let places = |edges: &mut dyn Iterator<Item = EdgeId>| edges.map(|e| warned::edge(body, e)).collect::<Vec<_>>();
+        let mut notes = Vec::new();
+        if taken == Taken::Said && !self.taken.is_empty() {
+            let text = format!("a larger {name} took a picked edge away whole, so that edge has no {name} of its own");
+            notes.push(Note { text, at: places(&mut self.taken.iter().copied()) });
+        }
+        if !self.lost.is_empty() {
+            let text = format!("a picked edge is gone without a {name} of its own");
+            notes.push(Note { text, at: places(&mut self.lost.iter().copied()) });
+        }
         let done = self.blended.done;
         if done.body.faces().len() == 0 {
             return Err(BackendError::Invalid(format!("the {} leaves nothing of the body", self.what)));
         }
-        let mut notes = said;
         notes.extend(warned::notes(self.what, body, &done.body, &done.report.warnings, self.gave_up_edge)?);
         let put_back = put_back(self.what, body, &done.body, &done.changes)?;
         let own = |f: FaceId| {
