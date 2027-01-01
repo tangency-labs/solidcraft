@@ -801,6 +801,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 pmi: bool,
                 /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
                 edition: usize,
+                /// The length unit the file is written in: an index into `LengthUnit::ALL`.
+                unit: usize,
                 /// Write the curves of the visible sketches beside the bodies.
                 sketch_curves: bool,
             },
@@ -1129,7 +1131,8 @@ pub struct Dialog {
     pub(crate) confirm: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
-    reset_scroll: bool,
+    /// The form starts at its top in the next frame, not where the last window's was scrolled to.
+    pub(crate) reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
     /// Which snap markers to offer for successive point picks in this dialog.
@@ -1675,7 +1678,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
         // An annotation plane's dimension, never a constraint of the open sketch.
         Sel::SketchConstraint { .. } => a & selection::DIMENSIONS != 0 && crate::model_gdt::plane_dimension(s).is_some(),
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchPattern { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -6817,6 +6820,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             Some(plane) => format!("{} · {}", tr!("ui.model_gdt.dimension_title"), plane.name),
             None => tr!("dialog.selection_constraint", id = id),
         },
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(s, id),
         Sel::Profile { sketch, index } => {
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
@@ -9852,10 +9856,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // room it was given, so History does not shorten it.
     let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
     let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
-    let reset_scroll = d.reset_scroll;
-    let panel = panel.reset_scroll(
-        reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
-    );
+    let panel = panel.reset_scroll(std::mem::take(&mut d.reset_scroll));
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
         solidcraft_engine::find_command("solid.press_pull")
@@ -9967,7 +9968,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             {
                 resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
             }
-            d.reset_scroll = false;
             d.collapsed = collapsed;
             cancel |= closed;
             if app.issue_report.draft.is_none() {
@@ -12163,8 +12163,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
         match d.kind {
-            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
-                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            Kind::StepExport { named_selections, pmi, edition, unit, sketch_curves } => {
+                crate::toolbar::export_step(app, named_selections, pmi, edition, unit, sketch_curves);
             }
             Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
             _ => {}
@@ -12661,6 +12661,19 @@ pub(crate) fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p:
     cad_geom::plane_geom::same_half_space((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
 }
 
+/// The plane of the saved section `name` that the section's plane `id` is, when it has others:
+/// what saving that plane again gives as `save_plane`, so the others stay in the section.
+pub(crate) fn saved_plane_of(app: &SolveApp, name: &str, id: u64) -> Option<u64> {
+    let saved = app.session.doc.saved_sections.iter().find(|x| x.name == name).filter(|x| x.planes.len() > 1)?;
+    if let Some(&(of, plane)) = app.session.section_sources.get(&id)
+        && of == saved.id
+    {
+        return Some(plane);
+    }
+    let c = app.session.section.iter().chain(&app.session.section_hidden).find(|c| c.id == id)?;
+    saved.planes.iter().find(|p| p.attachment.is_none() && same_plane(app, c, p)).map(|p| p.id)
+}
+
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
 pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
     if let Some(&(id, _)) = app.session.section_sources.get(&c.id) {
@@ -12735,6 +12748,10 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             section_box::open(&app.session, &mut d, b);
         }
         d.extra.insert("saved".into(), json!(name));
+        // A box opens as one: saved by a plane instead, it is the one plane the window shows.
+        if saved.planes.len() > 1 && boxed.is_none() {
+            d.extra.insert("saved_plane".into(), json!(p.id));
+        }
     }
     app.dialog = Some(d);
 }
@@ -14717,6 +14734,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             match edit {
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
+            }
+            // A saved section of several planes keeps the others.
+            let over = match edit {
+                Some(id) => saved_plane_of(app, &name, *id),
+                None => d.extra.get("saved_plane").and_then(Value::as_u64),
+            };
+            if let Some(over) = over {
+                p["save_plane"] = json!(over);
             }
             ("inspect.section", p)
         }
