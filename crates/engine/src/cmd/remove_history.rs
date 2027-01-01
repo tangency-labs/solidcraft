@@ -160,6 +160,8 @@ const SAVED_GAP: f64 = 0.01;
 /// One whose STEP text is no single body, as of a body in two pieces that fails a check
 /// (#40692), is frozen as its own record where that comes back as it was saved: it is what the
 /// design was saved with, and the choice left is to show another body in its place.
+/// A surface whose STEP copy differs keeps its own records, including any repair issues, only
+/// where the records read back as the saved shape. Its tolerances are left as saved.
 pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let frozen = freeze(s, body);
     let back = match &frozen {
@@ -169,8 +171,23 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         }
         Err(_) => false,
     };
-    if back || body.body.is_surface() {
+    if back {
         return frozen;
+    }
+    if body.body.is_surface() {
+        let kept = || {
+            let issues = super::component_link::record_issues(&s.model, &body.name, &body.body, true);
+            let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues };
+            let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+            let read = solidcraft_kernel::records_import(&records).ok()?;
+            // A repair warning belongs to the saved surface too. The record reader checks its
+            // structure and geometry; the full comparison must still find the saved shape.
+            matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body)).then_some(FrozenPayload::Records(records))
+        };
+        return match kept() {
+            Some(payload) => Ok(as_records(s, body, payload)),
+            None => frozen,
+        };
     }
     let stated = || {
         let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
@@ -586,9 +603,12 @@ fn trial(
             _ => name.to_string(),
         };
         f.closed_surface_models = records.is_none();
+        f.complex_unit_factors = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
+        // The names below give each face of the frozen body its place in it.
+        f.link_face_numbers = Default::default();
         (orig_id, None)
     } else {
         // The body's creator stays: its body goes just before the base brings the frozen one in.

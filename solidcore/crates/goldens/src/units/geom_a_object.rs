@@ -678,8 +678,7 @@ impl RustRun {
     fn records(&self) -> Vec<i64> {
         self.rec
             .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default()
+            .map_or_default(|mut v| std::mem::take(&mut *v))
     }
 
     fn live(&self, c: Option<CacheId>) -> bool {

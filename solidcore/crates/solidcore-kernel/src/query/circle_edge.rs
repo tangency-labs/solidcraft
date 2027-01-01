@@ -7,6 +7,7 @@
 //! |--------------------------|----------|
 //! | [`edge_circle`]          | (none)   |
 //! | [`axis_out_of_material`] | (none)   |
+//! | [`flat_support`]         | (none)   |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -88,9 +89,179 @@ pub fn axis_out_of_material(axis: Vec3, normals: &[(Vec3, f64)]) -> Result<Optio
     })
 }
 
+/// A whole circular rim measured from an exact boundary edge.
+#[derive(Clone, Copy, Debug)]
+pub struct SupportRim {
+    /// The boundary edge's index.
+    pub edge: usize,
+    /// A point on the rim.
+    pub point: Point3,
+    /// The circle's centre.
+    pub center: Point3,
+    /// The circle's radius.
+    pub radius: f64,
+}
+
+/// A measured circle whose boundary edge closes within the body's tolerance.
+pub fn whole_support_rim(
+    edge: usize,
+    start: Point3,
+    end: Point3,
+    center: Point3,
+    radius: f64,
+    tolerance: f64,
+) -> Option<SupportRim> {
+    (start.distance(end) <= tolerance).then_some(SupportRim {
+        edge,
+        point: start,
+        center,
+        radius,
+    })
+}
+
+/// A surface the outward walk can cross, measured with its material side.
+#[derive(Clone, Copy, Debug)]
+pub enum SupportSurface {
+    /// An internal cone's unit axis, pointing in the direction it widens.
+    WideningCone(Vec3),
+    /// A plane's unit normal out of the material.
+    Plane(Vec3),
+}
+
+/// The flat face reached from a cylindrical wall's rim, possibly across widening cones.
+#[derive(Clone, Copy, Debug)]
+pub struct FlatSupport {
+    /// The flat face's index.
+    pub face: usize,
+    /// The rim on that face.
+    pub rim: SupportRim,
+    /// The direction out of the material.
+    pub outward: Vec3,
+    /// Whether the walk crossed any cone.
+    pub widened: bool,
+}
+
+/// Walk from the whole rim of `wall` nearest `near`, over internal cones that widen, to a
+/// flat face square to their axis. With no cone the wall's own rim is returned. The callbacks
+/// supply exact topology and measured whole circles/surfaces; no mesh is read. A strictly
+/// increasing radius and a visited-face check bound the walk even on malformed topology.
+/// `None` for an interrupted rim, a narrowing cone or a non-planar/slanted support.
+pub fn flat_support(
+    wall: usize,
+    near: Point3,
+    tolerance: f64,
+    rims: impl Fn(usize) -> Vec<SupportRim>,
+    across: impl Fn(usize, usize) -> Option<usize>,
+    surface: impl Fn(usize) -> Option<SupportSurface>,
+) -> Option<FlatSupport> {
+    let mut rim = rims(wall)
+        .into_iter()
+        .min_by(|a, b| a.center.distance(near).total_cmp(&b.center.distance(near)))?;
+    let mut face = wall;
+    let mut outward: Option<Vec3> = None;
+    let mut visited = vec![wall];
+    loop {
+        let next = across(rim.edge, face)?;
+        if visited.contains(&next) {
+            return None;
+        }
+        visited.push(next);
+        match surface(next)? {
+            SupportSurface::Plane(normal) => {
+                if outward.is_some_and(|axis| normal.distance(axis) > 1e-6) {
+                    return None;
+                }
+                return Some(FlatSupport {
+                    face: next,
+                    rim,
+                    outward: normal,
+                    widened: outward.is_some(),
+                });
+            }
+            SupportSurface::WideningCone(axis) => {
+                let wide = rims(next)
+                    .into_iter()
+                    .max_by(|a, b| a.radius.total_cmp(&b.radius))?;
+                if !wide.radius.is_finite() || wide.radius <= rim.radius + tolerance {
+                    return None;
+                }
+                face = next;
+                rim = wide;
+                outward = Some(axis);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Topology with measured whole circles: wall r=3.3 ends at z=19, then two widening
+    /// cones reach r=4.3 at z=20 and r=4.6 at z=20.3. The flat rim is therefore z=20.3.
+    /// Without those cones, a thicker wall ends directly on the flat at z=28.
+    #[test]
+    fn a_flat_support_walk_crosses_widening_cones_or_ends_at_the_wall() {
+        let ring = |edge, radius, z| SupportRim {
+            edge,
+            point: Point3::new(radius, 0.0, z),
+            center: Point3::new(0.0, 0.0, z),
+            radius,
+        };
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let near = Point3::new(3.3, 0.0, 18.0);
+        let walk = |second_radius, tilted| {
+            flat_support(
+                0,
+                near,
+                1e-6,
+                |f| match f {
+                    0 => vec![ring(0, 3.3, 0.0), ring(1, 3.3, 19.0)],
+                    1 => vec![ring(1, 3.3, 19.0), ring(2, 4.3, 20.0)],
+                    2 => vec![ring(2, 4.3, 20.0), ring(3, second_radius, 20.3)],
+                    _ => Vec::new(),
+                },
+                |e, f| match (e, f) {
+                    (1, 0) => Some(1),
+                    (2, 1) => Some(2),
+                    (3, 2) => Some(3),
+                    _ => None,
+                },
+                |f| match f {
+                    1 | 2 => Some(SupportSurface::WideningCone(up)),
+                    3 => Some(SupportSurface::Plane(if tilted { -up } else { up })),
+                    _ => None,
+                },
+            )
+        };
+        let support = walk(4.6, false).unwrap();
+        assert_eq!(support.face, 3);
+        assert_eq!(support.rim.center.z, 20.3);
+        assert_eq!(support.rim.radius, 4.6);
+        assert_eq!(support.outward, up);
+        assert!(support.widened);
+        assert!(
+            walk(4.0, false).is_none(),
+            "a narrowing cone is not a support"
+        );
+        assert!(
+            walk(4.6, true).is_none(),
+            "the flat must face out along the cone"
+        );
+        let plain = flat_support(
+            0,
+            near,
+            1e-6,
+            |_| vec![ring(0, 3.3, 0.0), ring(1, 3.3, 28.0)],
+            |_, _| Some(3),
+            |_| Some(SupportSurface::Plane(up)),
+        )
+        .unwrap();
+        assert_eq!(plain.face, 3);
+        assert_eq!(plain.rim.center.z, 28.0);
+        assert!(!plain.widened);
+        assert!(whole_support_rim(1, near, near + up, near, 3.3, 1e-6).is_none());
+    }
 
     /// A cylinder r 5, h 10 about +z from the origin: its two rims are circles of radius 5 about
     /// the z axis at z = 0 and z = 10; its seam is no circle.

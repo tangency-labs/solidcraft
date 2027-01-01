@@ -775,7 +775,7 @@ impl OffsetExecutive {
             })?
             .copy(kernel)?;
         let surface = self
-            .get_create_extended_surface(kernel, key, &own, margin)?
+            .extended_offset_face(kernel, key, f, &own, margin)?
             .copy(kernel)?;
         let domain = surface.natural_uv_domain_with_nurb(kernel)?;
         Ok((surface, domain))

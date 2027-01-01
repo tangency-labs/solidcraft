@@ -1,0 +1,11 @@
+{
+  "en": { "render.welds_left_out": "The welds are left out of the render: with them the design is more than it can take. Hide parts or welds in Design, or for a CPU picture choose a larger CPU profile." },
+  "ar": { "render.welds_left_out": "تُركت اللحامات خارج العرض: معها يتجاوز التصميم ما يمكنه استيعابه. أخفِ أجزاءً أو لحامات في مساحة التصميم، أو اختر ملف CPU أكبر لصورة CPU." },
+  "de": { "render.welds_left_out": "Die Schweißnähte fehlen im Rendering: mit ihnen ist die Konstruktion zu groß dafür. Teile oder Nähte in der Konstruktion ausblenden oder für ein CPU-Bild ein größeres CPU-Profil wählen." },
+  "he": { "render.welds_left_out": "הריתוכים הושמטו מהרינדור: איתם התכן גדול ממה שהוא יכול להכיל. הסתר חלקים או ריתוכים בתכן, או בחר פרופיל CPU גדול יותר לתמונת CPU." },
+  "ja": { "render.welds_left_out": "溶接はレンダリングから省かれています。溶接を含めると設計が上限を超えます。デザインで部品か溶接を非表示にするか、CPU 画像ではより大きい CPU プロファイルを選んでください。" },
+  "ko": { "render.welds_left_out": "용접이 렌더링에서 제외되었습니다. 용접을 포함하면 설계가 한도를 넘습니다. 디자인에서 부품이나 용접을 숨기거나, CPU 그림이면 더 큰 CPU 프로필을 선택하세요." },
+  "nl": { "render.welds_left_out": "De lassen zijn weggelaten uit de render: met de lassen is het ontwerp te groot. Verberg onderdelen of lassen in Ontwerp, of kies voor een CPU-afbeelding een groter CPU-profiel." },
+  "vi": { "render.welds_left_out": "Các mối hàn bị bỏ khỏi bản kết xuất: có chúng thì thiết kế vượt quá mức cho phép. Hãy ẩn chi tiết hoặc mối hàn trong Thiết kế, hoặc chọn cấu hình CPU lớn hơn cho ảnh CPU." },
+  "zh": { "render.welds_left_out": "渲染中省略了焊缝：加上焊缝后设计超出其上限。请在设计中隐藏零件或焊缝，或为 CPU 图片选择更大的 CPU 配置。" }
+}

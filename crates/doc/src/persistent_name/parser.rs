@@ -13,12 +13,12 @@ impl FaceName {
     pub fn parse(s: &str) -> Result<FaceName, NameError> {
         #[cfg(test)]
         FACE_PARSES.with(|c| c.set(c.get() + 1));
-        Self::parse_at(s, 0)
+        Self::parse_at(s, 0, 1)
     }
 
-    /// The name in `s`, its nesting `depth` deep.
-    pub(super) fn parse_at(s: &str, depth: usize) -> Result<FaceName, NameError> {
-        let mut p = Parser::new(s)?;
+    /// The name in `s`, its nesting `depth` deep, in a text of `sides` names.
+    fn parse_at(s: &str, depth: usize, sides: usize) -> Result<FaceName, NameError> {
+        let mut p = Parser::new(s, sides)?;
         let f = p.face(depth)?;
         p.end()?;
         Ok(f)
@@ -27,12 +27,12 @@ impl FaceName {
 
 impl EdgeName {
     pub fn parse(s: &str) -> Result<EdgeName, NameError> {
-        Self::parse_at(s, 0)
+        Self::parse_at(s, 0, 1)
     }
 
-    /// The edge in `s`, its nesting `depth` deep.
-    pub(super) fn parse_at(s: &str, depth: usize) -> Result<EdgeName, NameError> {
-        let mut p = Parser::new(s)?;
+    /// The edge in `s`, its nesting `depth` deep, in a text of `sides` names.
+    fn parse_at(s: &str, depth: usize, sides: usize) -> Result<EdgeName, NameError> {
+        let mut p = Parser::new(s, sides)?;
         // A `~k` ending the text numbers this edge, not a blend's edge inside it: the text
         // before it is read without it, and it goes back on the edge being read.
         let tie = match p.toks.last() {
@@ -46,6 +46,35 @@ impl EdgeName {
         let e = p.edge(depth, usize::MAX)?;
         p.end()?;
         Ok(EdgeName { tie, ..e })
+    }
+
+    /// Each `|` of `s` that has the name of a face before it and one after it, by its byte. That is the
+    /// one between an edge's two faces. A blend in the older form doesn't say where its own edge ends:
+    /// `F5:blend:A|B` is the blend of the edge `A|B`, and an edge between `F5:blend:A` and `B` too, so
+    /// there it is each `|` that such a blend may end at.
+    ///
+    /// One reading of the name gives the places, no more than names nest, and each side is then read by
+    /// itself, so it is as long and nests as deep as a name may, whatever the other one is.
+    pub(crate) fn splits(s: &str) -> Vec<usize> {
+        let reads = |side: Option<&str>| side.is_some_and(|side| FaceName::parse(side).is_ok());
+        Self::may_split(s).into_iter().filter(|at| reads(s.get(..*at)) && reads(s.get(at + 1..))).collect()
+    }
+
+    /// Each `|` of `s` between two faces of [`EdgeName::splits`], and those where a side is too long or
+    /// nests too deep. The second face reads here as one of the first one's blends, up to [`MAX_DEPTH`]
+    /// deep already, so the two together are twice as long and nest twice as deep as a name may.
+    fn may_split(s: &str) -> Vec<usize> {
+        let Ok(mut p) = Parser::new(s, 2) else { return Vec::new() };
+        if p.face(0).is_err() {
+            return Vec::new();
+        }
+        let between = p.peek(0).filter(|t| t.kind == Kind::Pipe).map(|t| t.start);
+        let Some(between) = between else {
+            // One face to the end: what it splits at is in its own edges, read from the innermost out.
+            return if p.end().is_ok() { p.last_pipes.into_iter().rev().collect() } else { Vec::new() };
+        };
+        p.at += 1;
+        if p.face(0).is_ok() && p.end().is_ok() { vec![between] } else { Vec::new() }
     }
 }
 
@@ -122,14 +151,20 @@ struct Parser<'a> {
     s: &'a str,
     toks: Vec<Tok>,
     at: usize,
+    /// How many names the text read holds, each as long and as deep as one may be: two when the name of an
+    /// edge is read for its sides ([`EdgeName::splits`]), else one.
+    sides: usize,
+    /// The `|` before each face that an edge read at the end of the text ([`EdgeName::splits`]).
+    last_pipes: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(s: &'a str) -> Result<Parser<'a>, NameError> {
-        if s.len() > MAX_NAME_LEN {
+    fn new(s: &'a str, sides: usize) -> Result<Parser<'a>, NameError> {
+        // With the `|` between them.
+        if s.len() >= sides * (MAX_NAME_LEN + 1) {
             return Err(NameError::TooLong);
         }
-        Ok(Parser { s, toks: lex(s), at: 0 })
+        Ok(Parser { s, toks: lex(s), at: 0, sides, last_pipes: Vec::new() })
     }
 
     fn peek(&self, ahead: usize) -> Option<Tok> {
@@ -160,9 +195,14 @@ impl<'a> Parser<'a> {
     /// An edge: its faces joined by `|`, at most `max` of them.
     fn edge(&mut self, depth: usize, max: usize) -> Result<EdgeName, NameError> {
         let mut faces = vec![self.face(depth + 1)?];
-        while faces.len() < max && self.peek(0).map(|t| t.kind) == Some(Kind::Pipe) {
+        while faces.len() < max
+            && let Some(pipe) = self.peek(0).filter(|t| t.kind == Kind::Pipe)
+        {
             self.at += 1;
             faces.push(self.face(depth + 1)?);
+            if self.peek(0).is_none() {
+                self.last_pipes.push(pipe.start);
+            }
         }
         let tie = match self.peek(0).map(|t| t.kind) {
             Some(Kind::Tie(k)) => {
@@ -175,7 +215,7 @@ impl<'a> Parser<'a> {
     }
 
     fn face(&mut self, depth: usize) -> Result<FaceName, NameError> {
-        if depth > MAX_DEPTH {
+        if depth > self.sides * MAX_DEPTH {
             return Err(NameError::TooDeep);
         }
         let mut face = match (self.peek(0).map(|t| t.kind), self.peek(1).map(|t| t.kind)) {
@@ -188,13 +228,13 @@ impl<'a> Parser<'a> {
                     let (inner, close) = self.nested_text(at + "blend(".len())?;
                     let rounds = match number::<u32>(inner) {
                         Some(k) => Rounds::Index(k),
-                        None => Rounds::Edge(Box::new(EdgeName::parse_at(inner, depth + 1)?)),
+                        None => Rounds::Edge(Box::new(EdgeName::parse_at(inner, depth + 1, self.sides)?)),
                     };
                     self.skip_past(close)?;
                     FaceName { base: Base::Blend { feature, rounds }, suffixes: Vec::new() }
                 } else if rest.starts_with("inner(") {
                     let (inner, close) = self.nested_text(at + "inner(".len())?;
-                    let offsets = FaceName::parse_at(inner, depth + 1)?;
+                    let offsets = FaceName::parse_at(inner, depth + 1, self.sides)?;
                     self.skip_past(close)?;
                     FaceName { base: Base::Inner { feature, offsets: Box::new(offsets) }, suffixes: Vec::new() }
                 } else if let Some((opening, _)) = super::nested_edge_role(rest) {
@@ -202,7 +242,7 @@ impl<'a> Parser<'a> {
                     // stand, or a converted rim, after the edge of the body it was: the edge must
                     // read, and the role is kept as written.
                     let (inner, close) = self.nested_text(at + opening.len())?;
-                    EdgeName::parse_at(inner, depth + 1)?;
+                    EdgeName::parse_at(inner, depth + 1, self.sides)?;
                     self.skip_past(close)?;
                     let role = self.s.get(at..=close).ok_or(NameError::Expected { at, what: "a name" })?;
                     FaceName { base: Base::Made { feature, role: Role::Other(role.to_string()) }, suffixes: Vec::new() }

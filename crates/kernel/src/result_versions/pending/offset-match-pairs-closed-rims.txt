@@ -1,1 +1,0 @@
-offset: a closed wall matched to a closed rim is not twisted where the two rims start at different points, and leaves the rim towards the wall's far one all the way round (#41929)

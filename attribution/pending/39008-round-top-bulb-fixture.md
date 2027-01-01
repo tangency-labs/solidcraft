@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/transform-face-round-top-bulb-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated wall with an arc top and a Transform Face (issue #39008), saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

@@ -10,7 +10,7 @@ use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
-use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
+use super::{LCurve, Layout, PointIndex, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
@@ -315,6 +315,23 @@ fn circle_map(
     out
 }
 
+/// A point on spline `c` near its middle, evaluated on the curve itself rather than at a
+/// control-point index (which shifts when knots are inserted or degree changes).
+fn spline_middle(c: &LCurve, pts: &[Vec2]) -> Option<Vec2> {
+    let LCurve::Spline(a, b, f, n, control, degree, periodic, nurbs) = c else { return None };
+    let mut cp = Vec::with_capacity(*n + 2);
+    cp.push(*pts.get(*a)?);
+    for i in *f..*f + *n {
+        cp.push(*pts.get(i)?);
+    }
+    cp.push(*pts.get(*b)?);
+    if *control && let Some(nu) = nurbs {
+        return nu.point(&cp, *degree, 0.5);
+    }
+    let poly = crate::curves::spline_polyline_mode(&cp, *control, *degree, *periodic, nurbs.as_ref());
+    poly.get(poly.len() / 2).copied()
+}
+
 /// The new curve (an index into `lay.curves`) old curve `k` of `cur` becomes, and whether it is
 /// only a piece of the line it was: for a circle the one `circles` gives it ([`circle_map`]);
 /// else the curve of the same kind on the points its points became, for an arc without one the
@@ -369,12 +386,42 @@ fn match_curve(
     best.map(|(j, _)| (j, true))
 }
 
+/// The one spline of a link that nothing else matched, and the one new spline left for it: `old_left`
+/// are the old curves still without a new one, `taken` the new ones that have an old one. A spline
+/// read again after an edit can have another number of points, so no match by its points finds it
+/// (#41430). With two or more left on either side none is taken: which is which would be a guess.
+/// Nor is one that is no longer closed, or no longer open, or that runs the other way (by
+/// the way a closed one turns, by the angle between an open one's ends), or that lies elsewhere in
+/// the link's box.
+fn last_spline(cur: &[LCurve], old: &[Vec2], old_left: impl Iterator<Item = usize>, lay: &Layout, taken: &BTreeSet<usize>) -> Option<(usize, usize)> {
+    let is_spline = |c: Option<&LCurve>| matches!(c, Some(LCurve::Spline(..)));
+    let k = only(old_left.filter(|k| is_spline(cur.get(*k))))?;
+    let j = only((0..lay.curves.len()).filter(|j| !taken.contains(j) && is_spline(lay.curves.get(*j))))?;
+    let (c, n) = (cur.get(k)?, lay.curves.get(j)?);
+    let (LCurve::Spline(a, b, ..), LCurve::Spline(na, nb, ..)) = (c, n) else { return None };
+    let (p0, p1, q0, q1) = (*old.get(*a)?, *old.get(*b)?, *lay.pts.get(*na)?, *lay.pts.get(*nb)?);
+    let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+    let closed = near(p0, p1);
+    if closed != near(q0, q1) {
+        return None;
+    }
+    let same_way = if closed {
+        spline_turn(c, old).zip(spline_turn(n, &lay.pts)).is_some_and(|(was, now)| was * now > 0.0)
+    } else {
+        turned(p1 - p0, q1 - q0) == Some(false)
+    };
+    let (old_box, new_box): (Aabb2, Aabb2) = (old.iter().copied().collect(), lay.pts.iter().copied().collect());
+    let apart = |p: Vec2, q: Vec2| old_box.relative(p).dist(new_box.relative(q));
+    let in_place = apart(p0, q0) < 0.1 && apart(p1, q1) < 0.1 && apart(spline_middle(c, old)?, spline_middle(n, &lay.pts)?) < 0.25;
+    (same_way && in_place).then_some((k, j))
+}
+
 /// Does `k` depend on where line `c` ends, not only on the line it lies on? It cannot move to a
 /// piece of `c` then.
 fn needs_whole_line(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
-        Midpoint { l, .. } | Length { l, .. } => l == c,
+        Midpoint { l, .. } | Length { l, .. } | EqualLineArc { a: l, .. } => l == c,
         Equal { a, b } | Smooth { a, b } | SlotOverallLength { a, b, .. } => a == c || b == c,
         _ => false,
     }
@@ -386,7 +433,7 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
         Midpoint { l, .. } => l == c,
-        ArcSweep { c: x, .. } | ArcLength { c: x, .. } | PointAlong { c: x, .. } => x == c,
+        ArcSweep { c: x, .. } | ArcLength { c: x, .. } | PointAlong { c: x, .. } | EqualLineArc { b: x, .. } => x == c,
         Smooth { a, b } | SlotOverallLength { a, b, .. } => a == c || b == c,
         _ => false,
     }
@@ -396,8 +443,8 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
 /// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
 /// it does not have.
 pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
-    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
-    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let LCurve::Spline(a, b, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).chain((b != a).then_some(b)).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
     let next = ring.iter().skip(1).chain(ring.first());
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
@@ -442,7 +489,8 @@ fn named_curve_identities(
                 // wherever its ends lie: the way its control polygon turns says whether the fresh
                 // reading runs the other way.
                 let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
-                if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
+                let periodic = |c: &LCurve| matches!(c, LCurve::Spline(.., true, _));
+                if (near(old[0], old[1]) && near(fresh[0], fresh[1])) || (periodic(a) && periodic(b)) {
                     if let (Some(was), Some(now)) = (spline_turn(a, old_all), spline_turn(b, &lay.pts))
                         && (was * now).abs() > 0.0
                     {
@@ -460,6 +508,106 @@ fn named_curve_identities(
             same_shape(a, b).then_some((i, (j, None)))
         })
         .collect()
+}
+
+/// The ends of an open curve, in the order it runs.
+fn open_ends(c: &LCurve) -> Option<[usize; 2]> {
+    match *c {
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, _, _, _, _, false, _) if a != b => Some([a, b]),
+        _ => None,
+    }
+}
+
+/// The points of `pts` that are one place, within the tolerance linked points are merged at: for
+/// each point the place it is, and where the places are. Two curves of a section that meet need not
+/// share a point: a spline keeps its own ends beside a line's.
+fn places(pts: &[Vec2]) -> (Vec<usize>, Vec<Vec2>) {
+    let mut index = PointIndex::with_capacity(pts.len());
+    let of = pts.iter().map(|p| index.pt(*p)).collect();
+    (of, index.pts)
+}
+
+/// The curves of `known` that end at each place, given each curve as its two places.
+fn curves_at<'a>(known: impl Iterator<Item = (usize, &'a [usize; 2])>) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut at: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (j, ends) in known {
+        for p in ends {
+            at.entry(*p).or_default().insert(j);
+        }
+    }
+    at
+}
+
+/// The curves of a section by how they are joined, beside those `identities` has already
+/// (#30888): the walls of a body have names, but the round between two of them may have none, and
+/// a spline read again after an edit may have another number of points, so no match of all its
+/// points finds it. An open arc, conic or spline is the new one of its kind between the same two
+/// curves of `identities`, wherever they moved to; else the one between the places its two ends
+/// became ([`match_points`]). Where more than one new curve fits, or one fits more than one old
+/// curve, none is taken, nor any past [`MAX_MATCH_WORK`]. The way a new curve runs follows from
+/// its ends in the same way, for the named ones too where nothing told it yet.
+fn joined_curve_identities(
+    cur: &[LCurve],
+    old: &[Vec2],
+    lay: &Layout,
+    identities: &BTreeMap<usize, (usize, Option<bool>)>,
+) -> BTreeMap<usize, (usize, Option<bool>)> {
+    let mut found = identities.clone();
+    if cur.len().saturating_mul(lay.curves.len()) > MAX_MATCH_WORK {
+        return found;
+    }
+    let ((old_of, old_places), (new_of, new_places)) = (places(old), places(&lay.pts));
+    let ends = |c: &LCurve, of: &[usize]| {
+        let [a, b] = open_ends(c)?;
+        Some([*of.get(a)?, *of.get(b)?]).filter(|[a, b]| a != b)
+    };
+    let was: BTreeMap<usize, [usize; 2]> = cur.iter().enumerate().filter_map(|(k, c)| Some((k, ends(c, &old_of)?))).collect();
+    let now: BTreeMap<usize, [usize; 2]> = lay.curves.iter().enumerate().filter_map(|(j, c)| Some((j, ends(c, &new_of)?))).collect();
+    // Whether the new curve on `b` is the old one on `a` run the other way, where `is` pairs both
+    // ends in one of the two ways only.
+    let runs = |is: &dyn Fn(usize, usize) -> bool, a: &[usize; 2], b: &[usize; 2]| {
+        let [a0, a1] = *a;
+        let [b0, b1] = *b;
+        match (is(a0, b0) && is(a1, b1), is(a0, b1) && is(a1, b0)) {
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            _ => None,
+        }
+    };
+    let take = |found: &mut BTreeMap<usize, (usize, Option<bool>)>, is: &dyn Fn(usize, usize) -> bool| {
+        let taken: BTreeSet<usize> = found.values().map(|(j, _)| *j).collect();
+        let mut claims: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+        for (k, a) in was.iter().filter(|(k, _)| !found.contains_key(k)) {
+            let Some(c) = cur.get(*k).filter(|c| !matches!(c, LCurve::Line(..))) else { continue };
+            let like = now.iter().filter(|(j, _)| !taken.contains(j) && lay.curves.get(**j).is_some_and(|n| same_shape(c, n)));
+            if let Some((j, reversed)) = only(like.filter_map(|(j, b)| Some((*j, runs(is, a, b)?)))) {
+                claims.entry(j).or_default().push((*k, reversed));
+            }
+        }
+        for (j, olds) in claims {
+            if let [(k, reversed)] = olds.as_slice() {
+                found.insert(*k, (j, Some(*reversed)));
+            }
+        }
+        for (k, (j, way)) in found.iter_mut().filter(|(_, (_, way))| way.is_none()) {
+            *way = was.get(k).zip(now.get(j)).and_then(|(a, b)| runs(is, a, b));
+        }
+    };
+    // Twice: a round found between two walls tells which end of each wall is which.
+    for _ in 0..2 {
+        let at_old = curves_at(found.iter().filter_map(|(k, (j, _))| Some((*j, was.get(k)?))));
+        let at_new = curves_at(found.values().filter_map(|(j, _)| Some((*j, now.get(j)?))));
+        take(&mut found, &|p, q| at_old.get(&p).is_some_and(|on| at_new.get(&q) == Some(on)));
+    }
+    let left: BTreeSet<usize> = was.iter().filter(|(k, _)| found.get(k).is_none_or(|(_, way)| way.is_none())).flat_map(|(_, a)| *a).collect();
+    if !left.is_empty() {
+        // Only where curves end: a spline's inner points are no candidates.
+        let ends_now: BTreeSet<usize> = now.values().flatten().copied().collect();
+        let new_kinds: Vec<u8> = (0..new_places.len()).map(|q| u8::from(!ends_now.contains(&q))).collect();
+        let map = match_points(&old_places, &vec![0; old_places.len()], &new_places, &new_kinds, &left.into_iter().collect::<Vec<_>>());
+        take(&mut found, &|p, q| map.get(p).copied().flatten() == Some(q));
+    }
+    found
 }
 
 /// Whether a line that ran `was` runs the other way now that it runs `now`: whether the angle
@@ -508,6 +656,24 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
                 }
                 (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..)) => Some((i, (j, Some(false)))),
                 (LCurve::Arc(..), LCurve::Arc(..)) | (LCurve::Conic(..), LCurve::Conic(..)) => Some((i, (j, Some(false)))),
+                (LCurve::Spline(a0, a1, ..), LCurve::Spline(b0, b1, ..)) => {
+                    let (p0, p1) = (*old.get(*a0)?, *old.get(*a1)?);
+                    let (q0, q1) = (*lay.pts.get(*b0)?, *lay.pts.get(*b1)?);
+                    let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+                    let (a_closed, b_closed) = (near(p0, p1), near(q0, q1));
+                    if a_closed != b_closed {
+                        return None;
+                    }
+                    let reverse = if a_closed {
+                        spline_turn(a, old)
+                            .zip(spline_turn(b, &lay.pts))
+                            .filter(|(was, now)| (was * now).abs() > 0.0)
+                            .map(|(was, now)| was * now < 0.0)
+                    } else {
+                        turned(p1 - p0, q1 - q0)
+                    };
+                    Some((i, (j, reverse)))
+                }
                 _ => None,
             }
         })
@@ -528,6 +694,8 @@ fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identiti
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
             (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
             (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
+            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
+            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
             _ => Vec::new(),
         };
         for (old, new) in pairs {
@@ -613,6 +781,9 @@ impl Sketch {
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
         let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by_face);
+        if let Some(cur) = cur.filter(|_| self.link(id).is_some_and(|l| l.kind == crate::LinkKind::Intersect)) {
+            identities = joined_curve_identities(cur, &old_pos, lay, &identities);
+        }
         let named_old: BTreeSet<usize> = identities.keys().copied().collect();
         let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
@@ -658,7 +829,7 @@ impl Sketch {
                 } else {
                     BTreeMap::new()
                 };
-                let curve_map: BTreeMap<usize, (usize, bool)> = needed_geom
+                let mut curve_map: BTreeMap<usize, (usize, bool)> = needed_geom
                     .iter()
                     .filter_map(|k| {
                         let (j, piece) = match_curve(*k, cur, &circles, &old_pos, &map, lay, &same_loop)?;
@@ -700,6 +871,16 @@ impl Sketch {
                 for (_, k, j) in found {
                     if taken.insert(j) {
                         id_curves.insert(k, j);
+                    }
+                }
+                if within && within_held {
+                    let old_left = (0..cur.len()).filter(|k| !(named_old.contains(k) || curve_map.contains_key(k) || id_curves.contains_key(k)));
+                    if let Some((k, j)) = last_spline(cur, &old_pos, old_left, lay, &taken).filter(|(k, j)| same_loop(*k, *j)) {
+                        if needed_curves.contains(&k) {
+                            curve_map.insert(k, (j, false));
+                        } else {
+                            id_curves.insert(k, j);
+                        }
                     }
                 }
                 (map, curve_map, id_points, id_curves)
@@ -751,10 +932,6 @@ impl Sketch {
         // Resolve unknown directions on named open curves from endpoint matches or adjacency to
         // already-oriented named curves (such as CCW arcs).
         if let Some(cur) = cur {
-            let open_ends = |c: &LCurve| match *c {
-                LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) if a != b => Some([a, b]),
-                _ => None,
-            };
             let mut witnessed_pts: BTreeMap<usize, usize> = BTreeMap::new();
             for (&k, &(j, dir)) in &identities {
                 let Some(rev) = dir else { continue };

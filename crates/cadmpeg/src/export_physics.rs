@@ -76,7 +76,20 @@ pub(crate) struct Physics {
     /// Solver settings: the mimic constraints, each as PhysX's and, between joints of one kind, as
     /// Newton's with MuJoCo's equality parameters.
     pub settings: Vec<SolverSettings>,
+    /// The design's joints written.
+    pub written: Vec<Written>,
     pub warnings: Vec<String>,
+}
+
+/// A joint of the design that was written.
+pub(crate) struct Written {
+    /// The design's joint.
+    pub joint: u64,
+    pub feature: FeatureId,
+    /// The joint its limits come from through a motion link, when it saves none.
+    pub limits_from: Option<u64>,
+    /// A motion link that was written, as a mimic or a coupling joint, drives it.
+    pub linked: bool,
 }
 
 /// An id of this design's model, as [`crate::export_build`] makes them.
@@ -244,6 +257,19 @@ fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool)
     Ok(out)
 }
 
+/// Joint `j` as feature `key` holds it: its kind, with its limits and drive, and the solver
+/// settings of its saved dynamics. `None` for a joint OpenUSD has no form of, with a warning.
+pub(crate) fn joint_record(key: usize, j: &Joint, warnings: &mut Vec<String>) -> Result<Option<(DesignKind, Vec<SolverSettings>)>, String> {
+    let Some(kind) = design_kind(j, warnings) else { return Ok(None) };
+    let settings = if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
+        let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
+        joint_settings(key, &id::<FeatureId>("joint", key)?, &dynamics, j.kind == JointKind::Revolute)?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((kind, settings)))
+}
+
 /// `min..max` as limits of quantities `value` makes, when both are finite and in order.
 fn bounds<Q>((min, max): (f64, f64), value: impl Fn(f64) -> Option<Q>) -> Option<Bounds<Q>> {
     if !(min.is_finite() && max.is_finite() && min <= max) {
@@ -266,6 +292,14 @@ pub(crate) fn build(
 ) -> Result<Physics, String> {
     let mut out = Physics::default();
     let all = &physics.joints;
+    // The base frame's point: what the placement's frame moves by (mm), for its mass and joints.
+    let shift = |path: &[u64]| -> Mat {
+        let mut m = IDENTITY;
+        if let Some((_, [x, y, z])) = physics.base_frame.as_ref().filter(|(p, _)| p.as_slice() == path) {
+            m[3] = [-x, -y, -z, 1.0];
+        }
+        m
+    };
     // The mimic constraints, worked out before the joints so a follower's limits come from them.
     let mimics = match simulation.couplings {
         CouplingForm::Mimic => mimics(physics, simulation.follower_margin, &mut out.warnings),
@@ -308,8 +342,8 @@ pub(crate) fn build(
             }
             _ => j,
         };
-        let Some(kind) = design_kind(j, &mut out.warnings) else { continue };
-        let sides = match (connectors(e), end(&e.a), end(&e.b)) {
+        let Some((kind, settings)) = joint_record(out.joints.len(), j, &mut out.warnings)? else { continue };
+        let sides = match (connectors(e, &shift(&e.a.path), &shift(&e.b.path)), end(&e.a), end(&e.b)) {
             (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => {
                 connector(a, fa).zip(connector(b, fb)).map(|(ca, cb)| ([ca, cb], (last(a), last(b))))
             }
@@ -323,11 +357,11 @@ pub(crate) fn build(
             continue;
         };
         let joint = feature(out.joints.len(), root, j.name.clone(), kind, connectors)?;
-        if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
-            let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
-            out.settings.extend(joint_settings(out.joints.len(), &joint.id, &dynamics, j.kind == JointKind::Revolute)?);
-        }
+        out.settings.extend(settings);
         written.insert(j.id, (joint.id.clone(), j.kind));
+        let own_limits = e.joint.limits.first().copied().flatten().is_some();
+        let leader = mimics.iter().find(|m| m.follower == j.id && m.limits.is_some() && !own_limits).map(|m| m.leader);
+        out.written.push(Written { joint: j.id, feature: joint.id.clone(), limits_from: leader, linked: false });
         out.joints.push(joint);
         edge_of.insert(j.id, edges.len());
         edges.push((a, b, j.name.clone()));
@@ -377,7 +411,7 @@ pub(crate) fn build(
             starts_asleep: false,
         });
         let bodies: Vec<solidcraft_geom::inertia::BodyMass> = bodies.iter().map(|m| (m.mass, m.centre, m.inertia)).collect();
-        let Some(inertial) = solidcraft_geom::inertia::combine(&bodies, &IDENTITY) else { continue };
+        let Some(inertial) = solidcraft_geom::inertia::combine(&bodies, &shift(path)) else { continue };
         // kg m² back to kg mm².
         let tensor = inertial.inertia.map(|row| row.map(|x| x * 1e6));
         let inertia = principal(tensor).and_then(|(moments, axes)| match moments.map(|m| NonNegativeReal::new(m.max(0.0))) {
@@ -401,6 +435,8 @@ pub(crate) fn build(
     // beside them instead, where it has one.
     let articulation_of = |joint: u64| edge_of.get(&joint).and_then(|&k| roots.get(k)).cloned().flatten();
     let mut apart: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // The joints a link that is written drives.
+    let mut linked: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for m in &mimics {
         let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
             out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
@@ -418,6 +454,7 @@ pub(crate) fn build(
             (Some(f), Some(l)) if f == l => {
                 let settings = m.settings(out.settings.len(), follower, leader)?;
                 out.settings.extend(settings);
+                linked.insert(m.follower);
             }
             _ => {
                 out.warnings.push(format!(
@@ -470,6 +507,10 @@ pub(crate) fn build(
         let kind = DesignKind::Coupling { coupling: coupled, joints: selection };
         let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
         out.joints.push(joint);
+        linked.insert(link.b);
+    }
+    for w in &mut out.written {
+        w.linked = linked.contains(&w.joint);
     }
     if let Some(on) = simulation.self_collision {
         for (k, a) in out.articulations.iter().enumerate() {
@@ -815,10 +856,11 @@ fn fallback_coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, Joint
 }
 
 /// The two connector frames of `j`, each in its placement's component frame: A's frame with its
-/// lateral offset, and B's frame with the mate taken off, so the two coincide at the joint's zero.
-fn connectors(e: &crate::ExportJoint) -> Option<[Transform; 2]> {
+/// lateral offset, and B's frame with the mate taken off, so the two coincide at the joint's zero;
+/// each taken by its side's base-frame shift (`shift_a`, `shift_b`).
+fn connectors(e: &crate::ExportJoint, shift_a: &Mat, shift_b: &Mat) -> Option<[Transform; 2]> {
     let [a, b] = e.frames.as_ref()?;
-    Some([transform(a)?, transform(b)?])
+    Some([transform(&solidcraft_doc::mat_mul(shift_a, a))?, transform(&solidcraft_doc::mat_mul(shift_b, b))?])
 }
 
 /// The CADIR form of `j`'s kind, about its frames' z axis, or `None` with a warning when it has
@@ -832,8 +874,9 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         limit(i).and_then(|l| bounds(l, Length::new)).map(|limits| AxisLimits::Translation { axis: FrameAxis::Z, limits: Some(limits), rest: None })
     };
     let limited = j.limits.iter().any(Option::is_some);
-    let mut unlimited = |kind: &str| {
-        if limited {
+    // What a joint of more than one value loses: its dynamics, and its limits unless the form `holds_limits`.
+    let mut loses = |kind: &str, holds_limits: bool| {
+        if limited && !holds_limits {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
         }
         if j.dynamics.iter().flatten().any(|d| *d != JointDynamics::default()) {
@@ -857,15 +900,15 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
             DesignKind::Motion { motion, axes: None, offset: JointOffset { x: None, y: None, z: None, angle: None }, limits, drives }
         }
         JointKind::Cylindrical => {
-            unlimited("cylindrical");
+            loses("cylindrical", true);
             motion(JointMotion::Cylindrical { axis: FrameAxis::Z }, rotation(0).into_iter().chain(translation(1)).collect())
         }
         JointKind::Planar => {
-            unlimited("planar");
+            loses("planar", false);
             motion(JointMotion::Planar { axis: FrameAxis::Z }, Vec::new())
         }
         JointKind::Ball => {
-            unlimited("ball");
+            loses("ball", false);
             motion(JointMotion::Ball, Vec::new())
         }
         other => {

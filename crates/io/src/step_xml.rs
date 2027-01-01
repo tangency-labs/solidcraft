@@ -3,8 +3,9 @@
 //! into plain values and nothing else: it opens no file, builds no body and works out no placement.
 //! The caller finds the files and places the parts.
 //!
-//! AP242 Edition 3 is read; the other schemas are told apart by name ([`Schema`]) and refused. How
-//! the elements are used is taken from the MBx-IF recommended practices "AP242 Domain Model XML
+//! Assemblies require AP242 Edition 3. [`read_inspections`] reads a separate view of numerical
+//! measurements and evaluations in Editions 2, 3 and 4. The assembly reader follows the
+//! MBx-IF recommended practices "AP242 Domain Model XML
 //! Product & Assembly Structure" 4.0; the section numbers below are that document's. Version 3.1,
 //! which was written for Edition 3, has the same elements and the same rules for a placement.
 //!
@@ -25,9 +26,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::safe_zip::MAX_PATH_BYTES;
 
+mod inspection;
 mod schema;
 mod tree;
 
+pub use inspection::{Inspections, Measurement, read_inspections};
 pub use schema::Schema;
 use tree::Tree;
 
@@ -63,6 +66,8 @@ pub enum Error {
     TooManyElements,
     #[error("the STEP XML file nests its elements more than {0} deep")]
     TooDeep(usize),
+    #[error("cannot read STEP XML inspection data: {0}")]
+    Inspection(String),
     #[error("the assembly contains itself: {0}")]
     Cycle(String),
     #[error("the assembly nests more than {MAX_LEVELS} levels deep")]
@@ -244,8 +249,16 @@ pub fn is_xml(bytes: &[u8]) -> bool {
 /// [`Error`]: another schema, XML that is broken or asks for what is not read, or an assembly that
 /// can't be one.
 pub fn read(bytes: &[u8]) -> Result<Read> {
-    let tree = Tree::read(&decoded(bytes))?;
-    Reading::new(&tree).run()
+    let text = decoded(bytes);
+    let tree = Tree::read(&text)?;
+    let mut read = Reading::new(&tree).run()?;
+    if tree.has_evaluations {
+        // Inspection records may be inside objects the assembly reader skips. Release its table
+        // before following their references. An unsupported reading must not hide valid geometry.
+        drop(tree);
+        read.warnings.push(inspection::report(&text));
+    }
+    Ok(read)
 }
 
 /// The file's text, in the encoding its byte order mark or its XML declaration names; UTF-8 without.
@@ -1033,6 +1046,7 @@ impl<'a> Reading<'a> {
     fn documents(&mut self, view: &View) -> Vec<Vec<Vec<usize>>> {
         let tree = self.tree;
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for assignment in tree.each(view.node, "DocumentAssignment") {
             let mandatory = tree.child(assignment, "Role").and_then(|r| self.class(r)).is_none_or(|r| r.eq_ignore_ascii_case("mandatory"));
             let document = tree.child(assignment, "AssignedDocument").and_then(|d| self.referred(d));
@@ -1040,6 +1054,10 @@ impl<'a> Reading<'a> {
                 self.skip(self.kind(assignment));
                 continue;
             };
+            // A second assignment to the same document would turn its alternative shapes into pieces of one shape.
+            if seen.contains(&document) {
+                continue;
+            }
             let definitions = |v: usize| tree.each(v, "Views").flat_map(|w| tree.each(w, "DocumentDefinition")).collect::<Vec<_>>();
             out.push(match tree.name(document) {
                 "File" | "DocumentDefinition" => self.models(vec![document]),
@@ -1058,9 +1076,10 @@ impl<'a> Reading<'a> {
                 }
                 _ => {
                     self.skip(self.kind(assignment));
-                    Vec::new()
+                    continue;
                 }
             });
+            seen.insert(document);
         }
         out
     }
