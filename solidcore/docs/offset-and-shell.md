@@ -1814,6 +1814,16 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+A round hole in a part of the body that the wall fills keeps that part from coming off: the bore up
+into a narrow boss, or through the thin floor of a counterbore. Such a hole is filled first, the body
+without it is shelled, and the hole is cut out again (`offset/filled_holes.rs`,
+`shell_filling_holes`). A hole with a hollow beside it is not filled, because the hollow has to go
+round it (`beside_a_hollow`, which only guesses; what it gets wrong the measuring refuses). The result is measured: no
+point tested of the hollow may lie within the wall of the hole (`reaches_into`) or of another closed
+face (`wall_kept`), else the first refusal stands. Only holes of one radius are taken, through or
+with a flat floor; a stepped one goes a step at a time
+(`a_counterbored_block_whose_floor_stays_solid_is_shelled`, `a_boss_with_a_hole_in_its_end_stays_solid`).
+
 Round bosses that overlap keep their hollows joined only while the wall leaves their insets
 crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
 each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
