@@ -537,10 +537,13 @@ fn a_measurement_nobody_waits_for_is_told_to_stop() {
     assert!(signal.is_cancelled(), "the window is gone");
 }
 
-/// A measurement that was stopped leaves nothing behind on the body it shares with the window: the
-/// next one gives the exact sizes (#46269). The side along a spline has to be integrated.
+/// A measurement that was stopped leaves nothing behind on the body it shares with the window,
+/// which has no display mesh yet: the next one gives the exact sizes, and the body is drawn
+/// (#46269). A spline's side and edge have to be integrated.
 #[test]
 fn a_stopped_measurement_leaves_the_next_one_exact() {
+    use solidcraft_engine::doc::progress::Progress;
+    // No frame draws it, so nothing but the measurement asks for its mesh.
     let wall = || {
         let mut h = harness();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -548,32 +551,32 @@ fn a_stopped_measurement_leaves_the_next_one_exact() {
         h.app.run("sketch.line", json!({"points": [[30, 5], [30, 40], [0, 40], [0, 0]]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
-        h.frames(2);
         h
     };
-    let side = |h: &Harness| {
-        let st = crate::open_meshing::session_world(&h.app.session);
-        let body = st.body("Body1").unwrap();
-        let index = solidcraft_kernel::face_kinds(&body.body)
-            .iter()
-            .position(|f| !matches!(f, solidcraft_kernel::FaceKind::Plane))
-            .expect("the spline's side");
-        let m = body.mesh();
-        let (t, _) = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == index).unwrap();
-        let ps = m.tri(t).unwrap();
-        vec![Sel::Face { body: "Body1".into(), index, point: (ps[0] + ps[1] + ps[2]) * (1.0 / 3.0) }]
-    };
-    let area = |v: Option<serde_json::Value>| v.expect("measured")["items"][0]["area_mm2"].as_f64().unwrap();
-    let running = || std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    let body = |h: &Harness| h.app.session.model.state().body("Body1").unwrap().clone();
+    let running = || std::sync::Arc::new(Progress::default());
+    let size = |v: Option<serde_json::Value>, key: &str| v.and_then(|v| v["items"][0][key].as_f64());
+    // The picks, from a wall of its own: finding them makes its mesh.
     let fresh = wall();
-    let want = area(crate::quick_measure::measured(&fresh.app, &side(&fresh), running()));
+    let shown = body(&fresh);
+    let m = shown.mesh();
+    let side = solidcraft_kernel::face_kinds(&shown.body).iter().position(|f| !matches!(f, solidcraft_kernel::FaceKind::Plane)).expect("the side");
+    let (t, _) = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == side).unwrap();
+    let ps = m.tri(t).unwrap();
+    let face = Sel::Face { body: "Body1".into(), index: side, point: (ps[0] + ps[1] + ps[2]) * (1.0 / 3.0) };
+    let index = m.edges.iter().position(|e| e.len() > 2).expect("the spline's edge");
+    let edge = Sel::Edge { body: "Body1".into(), index, point: m.edges[index][1] };
 
-    let h = wall();
-    let stopped = running();
-    stopped.cancel();
-    let cut_short = crate::quick_measure::measured(&h.app, &side(&h), stopped);
-    if let Some(v) = cut_short {
-        assert_ne!(area(Some(v)).to_bits(), want.to_bits(), "the exact area was worked out after all: the signal is not read");
+    for (pick, key) in [(face, "area_mm2"), (edge, "length_mm")] {
+        let pick = [pick];
+        let want = size(crate::quick_measure::measured(&fresh.app, &pick, running()), key).expect("measured");
+        let h = wall();
+        assert!(body(&h).cached_mesh().is_none(), "{key}: no mesh yet, or this test shows nothing");
+        let stopped = running();
+        stopped.cancel();
+        crate::quick_measure::measured(&h.app, &pick, stopped);
+        assert!(!body(&h).mesh().triangles.is_empty(), "{key}: the body is drawn");
+        let after = size(crate::quick_measure::measured(&h.app, &pick, running()), key).expect("measured");
+        assert_eq!(after.to_bits(), want.to_bits(), "{key}: {after} after a stop, {want} without");
     }
-    assert_eq!(area(crate::quick_measure::measured(&h.app, &side(&h), running())).to_bits(), want.to_bits());
 }
