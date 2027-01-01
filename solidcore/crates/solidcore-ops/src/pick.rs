@@ -10,6 +10,8 @@
 //!   surface continues.
 //! - [`stored_face`] and [`stored_edge`]: whether a saved record index and approximate hit
 //!   still name that exact face or edge, without choosing a replacement entity.
+//! - [`circle_centres_may_reach`]: whether a record's edge can have its circle's centre by a point,
+//!   before its kernel body is made.
 //! - [`chain_gap`]: where picked edges stop running on from one another, and the unpicked edges
 //!   that join them across the gap.
 //!
@@ -36,7 +38,7 @@ use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects};
 use solidcore::query::faces_continue::{faces_continue, Continues};
 use solidcore::topology::{edge, face, BrepId, EdgeId, FaceId};
 use solidcore::{Brep, Kernel, Point3};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Curve};
 
 use crate::body::Body;
 use crate::measure::box_max_distance_to_point;
@@ -318,6 +320,43 @@ impl Body {
 fn stored_tolerance(body: &Body, record_tolerance: f64) -> Result<f64> {
     let (lo, hi) = body.bounds()?;
     stored_allowance(lo, hi, record_tolerance)
+}
+
+/// Whether the centre of a circular edge of `record`, as [`Body::circle_edge_at`] reads it, may lie
+/// within `reach` of one of `picks`: `false` only when none does. Read from the record, so asking
+/// makes no kernel body. An edge labelled a circle is asked by its label's centre, whatever its
+/// NURBS form is; and one on a rational spline by the kernel's
+/// [`spline_circle_centre_may_reach`](solidcore::eval::circle::spline_circle_centre_may_reach),
+/// a label its form does not prove being dropped when the body is made.
+///
+/// For a record placed by a rigid move not made yet, the picks are the point where the record is
+/// (moved back) and the point itself.
+#[must_use]
+pub fn circle_centres_may_reach(record: &Record, picks: &[[f64; 3]], reach: f64) -> bool {
+    let points: Vec<Point3> = picks
+        .iter()
+        .map(|&[x, y, z]| Point3::new(x, y, z))
+        .collect();
+    record.edges.iter().any(|e| {
+        let labelled = match &e.curve {
+            Curve::Circle { frame, .. } => picks
+                .iter()
+                .any(|&p| crate::affine::point_may_reach_box(frame.origin, frame.origin, p, reach)),
+            _ => false,
+        };
+        labelled
+            || match e.parameters() {
+                Curve::RationalSpline { knots, homogeneous } => {
+                    solidcore::eval::circle::spline_circle_centre_may_reach(
+                        knots,
+                        homogeneous,
+                        &points,
+                        reach,
+                    )
+                }
+                _ => false,
+            }
+    })
 }
 
 /// The allowance of an approximate stored hit (a stored face or edge pick) on a body boxed

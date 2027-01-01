@@ -87,6 +87,38 @@ An explicit plane's `origin` takes numbers or length expressions over the design
 `sketch.create {"plane": {"origin": [0, "station + 2 mm", 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}`.
 An origin whose expressions name parameters is kept, so the sketch moves when they change.
 
+**Positioning a sketch or construction plane from references**
+
+Scripts can pass an optional `attachment` to `sketch.create`, `sketch.redefine` and
+the `construct.plane.*` commands. To put the sketch origin over one construction
+point and aim its X axis at another, use these inputs with `sketch.create`.
+
+```json
+{
+  "plane": "XY",
+  "attachment": {
+    "origin": {"construct_point": "Pin"},
+    "toward": {"construct_point": "Target"},
+    "offset": ["gap", 0, 0],
+    "rotation": [0, 0, "15 deg"]
+  }
+}
+```
+
+Define the points and the length parameter `gap` first. The support sets the plane,
+including its own offset, flip or reversal. SolidCraft projects the origin and
+direction onto that plane each time the model changes. To align Y with an edge,
+use `"axis": "y"` and `"along": {"edge": [20, 0, 0]}` in place of `toward`.
+A direction perpendicular to the support has no in-plane direction and is refused.
+
+The local offset moves the origin along the aligned X, Y and normal directions.
+Rotations then turn the frame around its new origin, about local X, then the
+rotated Y, then the rotated Z. Each triple accepts numbers or expressions.
+Bare lengths use the design unit and bare angles use degrees.
+Omit either triple for zero movement. To share the frame, give the attachment to
+a named construction plane and select that plane in each sketch. When redefining
+a sketch or construction plane, omit `attachment` to keep it or pass `"attachment": null` to clear it.
+
 **Plane Through Axis And Point** (Model > Construct) creates a plane containing an
 origin or construction axis, straight model edge or sketch line, and a point off that
 line. Pick the axis first, then a vertex, sketch point or construction point. A point
@@ -139,6 +171,11 @@ boxes show, until you type a value: then the box takes them as typing. They are 
 you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
+To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
+down, the snap doesn't jump to a neighbour, however far you move: on a curve, or on a line level
+with or parallel to something, the point slides along it; anything else stays where it is. Click to
+place the point, or release the key to let go. A click also ends the hold: press the key again to hold the next snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -171,6 +208,23 @@ because a smaller radius later does not bring the line back. Where the line ende
 construction line takes its place, and points held on the line stay held on it, unless holding them
 would stop the sketch from solving or move its geometry. The message names the kinds of constraint
 that were removed with the line.
+
+Set **Continuity** to **Curvature (G2)** in the Fillet window for a corner that flows out of its
+lines instead of an arc that starts at once. The curvature climbs gradually from each line to the
+middle, where the round touches the arc of the same **Radius**. In a square or sharper corner that is
+its one peak; in a more open corner the curvature dips a little in the middle. That needs room: the
+round starts 1.91 times as far along the lines as the arc would, so a 10 mm radius reaches 19.1 mm
+along each side of a square corner. The radius is an ordinary dimension: change it, or the angle of
+the corner, and the round follows. Equal, Mirror and patterns take the round as they take an arc. It
+works between two straight lines on the sketch plane, and each line has to keep a part of its
+length. **Lead-in** makes the round start closer in where a line has no room for that: at 0.5 it
+starts 1.46 times as far out as the arc, at 0.2 it starts 1.18 times as far. For an arc, a conic or a
+spline side, use an arc, or join the two curves with **Blend Curve** at Curvature (G2). Scripts pass
+`type: "curvature"` and `lead_in` to `sketch.fillet`.
+
+Scripts can change a round that is already in the sketch with `sketch.fillet.edit`: from an arc to a
+curvature-continuous round and back, or to another lead-in. The round keeps its radius dimension and
+whatever is built from it, and the lines beside it get longer or shorter to meet it.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -296,11 +350,16 @@ segment is a normal sketch line, ready to close a profile.
 
 Tangents through an external point take a circle or circular arc, the external point, and a
 click choosing the desired preview. A common tangent takes two circles/arcs and a click choosing
-the solution. Contacts outside an arc's drawn sweep are excluded. A tangent at a curve point
-takes a circle/arc and a contact point, or an endpoint of an open spline or conic. Interior
-free-form contacts and ellipse tangents are not supported by these tools yet. A bisector takes
-two intersecting straight lines; click near the desired one of the two preview lines. Parallel
-or coincident references have no unique angle bisector and are refused.
+the solution. Contacts outside an arc's drawn sweep are excluded. With the Sketch Palette's Line
+Type at Infinite it is an infinite line; with any other type it is a segment of that type that
+ends at the two touching points and follows them as the curves change (`bounded` in a command
+call). With Preferences › Sketch › **Classic construction line tools** on, the Line Type leaves this
+tool alone and the line is always infinite. Like any point held on an arc, an end stays on the arc's
+circle when the arc is shortened past it later. A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
+open spline or conic. Interior free-form contacts and ellipse tangents are not supported by these
+tools yet. A bisector takes two intersecting straight lines; click near the desired one of the
+two preview lines. Parallel or coincident references have no unique angle bisector and are
+refused.
 
 Each placement is one undo step. Direction, parallel, perpendicular, tangency and bisector
 relations are kept as ordinary sketch constraints; the reference geometry follows later edits
@@ -415,7 +474,10 @@ they bound no profile but stay linked and keep following their source.
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
-into the sketch first (the status line says so) and uses the projection. Projected points
+into the sketch first (the status line says so) and uses the projection. An origin or
+construction plane seen edge-on, a line in the view, can be picked by Coincident, Collinear,
+Parallel, Perpendicular, Tangent, Symmetry and Dimension: it stands for the line where it cuts
+the sketch, and what you hold to it follows the plane. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
 projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
@@ -540,6 +602,12 @@ open chain, get a sharp corner too where the offset uses up a fillet. There the 
 out for good: the corner follows a new distance, but a distance that would leave the arc
 room again is refused, and the offset has to be deleted and made again.
 
+**Ends** closes an offset of an open chain, with straight lines (**Line**) or half circles
+(**Arc**) at both ends. A one-sided offset is joined to the curves you picked, a symmetric or
+two-sided one to its other side. The new curves are ordinary sketch geometry and follow the
+distance. **Open** leaves the ends as they are. With **Free endpoints**, a half circle keeps
+the two ends it joins straight across from each other; a line lets them slide.
+
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
 distance for the whole offset, and other constraints set that distance: a dimension to
@@ -621,6 +689,14 @@ hint shows **X**. The new point stays on both curves when either one moves. Hold
 to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default suppress chord)
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
+
+**Line** also snaps parallel or perpendicular to other lines. A line started at the end of a
+slanted line snaps straight on from it. A dashed guide and the constraint's icon show the snap, and
+the click adds the constraint: Parallel, Perpendicular or, straight on, Collinear.
+
+A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
+meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
+click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.
 
 To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
 Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
@@ -833,6 +909,12 @@ text there and keeps the value box focused; a click on another point or line mak
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
 
+To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
+Palette. The value then goes halfway between the ends of its dimension line, or halfway round an
+angle or arc, and the cursor sets only how far out it goes. A radius or diameter still goes where
+the cursor is. The option starts off and is kept for the next time. It moves no dimension you
+already have, and you can still drag a value along its line afterwards.
+
 To change a dimension you already have, double-click it, or, with Sketch Dimension on and
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
@@ -935,6 +1017,16 @@ shows the remaining degrees of freedom. A constraint or dimension that would ove
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
 
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
+
+If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
+draws them up to three times as thick, in the open sketch and in finished ones. The colours come
+from the theme (Preferences › Appearance).
+
 A sketch's constraints can still come to conflict through a change elsewhere: a parameter, or an
 earlier sketch that projected geometry follows. While they do, the curves and points a failing
 constraint holds, and that constraint's glyph or dimension, are drawn in the conflict colour (red;
@@ -961,7 +1053,10 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. With fewer copies the feature gives a
+warning that names the curves that are gone, because a curve you deleted looks the same. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.
@@ -986,6 +1081,16 @@ until the Measure dialog closes. To hide these extra lines and labels, turn off
 Drag the distance or an X, Y or Z label to move it away from the part; a moved label keeps a
 line to what it measures. Double-click a label to put it back. Measuring other items starts the
 labels in their own places again.
+
+### Mirroring while you draw
+
+Select a straight line or a sketch axis, then turn on **Mirror while drawing** under **More** in
+the Sketch Palette. Every curve and point you draw next also appears on the other side of that
+line, tied to the original by symmetry as Mirror ties it, and one undo takes both away. Lines
+drawn one after another join up on the other side too. A curve that is its own mirror image, such
+as a circle on the line, is not doubled. Text, projected edges and 3D lines and points are not
+mirrored. Turn the option off to draw on one side only. It ends when you finish the sketch, delete the
+line or go to another design, and is off in every sketch until you turn it on.
 
 ### Reviewing mirror, pattern, and offset results
 

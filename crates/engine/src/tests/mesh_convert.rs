@@ -800,6 +800,78 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn checking_a_damaged_mesh_previews_fills_without_consuming_the_source() {
+    let mut s = damaged_box();
+    s.selection = vec![crate::Sel::Body { name: "Mesh".into() }];
+    let before = s.doc.to_json();
+    let recomputed = s.model.recomputed;
+    let r = run(&mut s, "mesh.check", json!({}));
+    assert_eq!(r["body"], "Mesh");
+    assert_eq!(r["closed"], false);
+    assert_eq!(r["triangles"], r["repair"]["triangles_before"]);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["open_edges"], 0);
+    assert_eq!(r["repair"]["crowded_edges"], 0);
+    assert!(r["repair"]["holes_filled"].as_u64().unwrap() >= 1);
+    assert!(r["repair"]["triangles_added"].as_u64().unwrap() >= 2);
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.recomputed, recomputed);
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+}
+
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn mesh_check_reports_a_closed_source_and_keeps_cancellation_distinct_from_damage() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    let p = json!({"body":"Mesh"});
+    let r = run(&mut s, "mesh.check", p.clone());
+    assert_eq!(r["closed"], true);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["holes_filled"], 0);
+    assert_eq!(r["repair"]["triangles_added"], 0);
+    for invalid in [json!({"body":"Missing"}), json!({"body":false})] {
+        assert!(s.execute("mesh.check", &invalid).is_err());
+    }
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("mesh.check", &p)).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The window's `mesh.check` takes the report of the copy that repaired the mesh beside it. A mesh
+/// that moved is another mesh. A refusal is taken once, as the repair can also be refused for want
+/// of memory: the check after it tries again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_mesh_checked_on_a_copy_is_not_repaired_again() {
+    let mut s = damaged_box();
+    let p = json!({"body": "Mesh"});
+    let repairs = |s: &Session| s.mesh_checks.lock().unwrap().repairs;
+    let beside = run(&mut s.scratch(), "mesh.check", p.clone());
+    assert_eq!(beside["repair"]["closed"], true);
+    assert!(s.has_mesh_check("Mesh"));
+    assert_eq!(run(&mut s, "mesh.check", p.clone()), beside);
+    assert_eq!(repairs(&s), 1, "the copy's repair alone");
+
+    run(&mut s, "solid.move", json!({"bodies": ["Mesh"], "translate": [5, 0, 0]}));
+    assert!(!s.has_mesh_check("Mesh"));
+    run(&mut s, "mesh.check", p.clone());
+    assert_eq!(repairs(&s), 2, "the mesh where it stands now");
+
+    let mut s = damaged_box();
+    let key = s.model.state().body("Mesh").unwrap().geometry_key().unwrap();
+    s.mesh_checks.lock().unwrap().keep(key, &Err("no memory".into()), true);
+    let refused = s.execute("mesh.check", &p).unwrap_err().to_string();
+    assert!(refused.contains("no memory"), "{refused}");
+    assert_eq!(repairs(&s), 0, "the copy's refusal, not another try");
+    assert_eq!(run(&mut s, "mesh.check", p)["repair"]["closed"], true);
+    assert_eq!(repairs(&s), 1);
+}
+
 /// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
 /// mesh cannot close it either, so the refusal does not send the user to that option: it is
 /// refused unchanged, and the repair on is refused too.
@@ -823,6 +895,13 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
         let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
         assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
     }
+    let before = s.doc.to_json();
+    let checked = run(&mut s, "mesh.check", json!({"body":"Sheet"}));
+    assert_eq!(checked["closed"], false);
+    assert_eq!(checked["repair"]["closed"], false);
+    assert_eq!(checked["repair"]["open_edges"], 4);
+    assert_eq!(checked["repair"]["holes_filled"], 0);
+    assert_eq!(s.doc.to_json(), before);
     assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 
@@ -893,6 +972,34 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     }
     run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
     assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
+/// Where finding out whether Repair mesh would close the mesh takes most of the repair's own work,
+/// the refusal names the option and promises nothing: a hundred long facets with an open edge each
+/// along the open edge of a strip of a thousand facets.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_whose_repair_is_long_work_says_repair_mesh_first_may_close_it() {
+    let mut s = cube_mesh(|positions, triangles| {
+        positions.clear();
+        triangles.clear();
+        let strip = 1_000_u32;
+        for i in 0..=strip {
+            positions.extend([0.1 * f64::from(i), 0., 0.]);
+        }
+        for i in 0..strip {
+            triangles.extend([i + 1, i, strip + 1 + i]);
+            positions.extend([0.1 * f64::from(i) + 0.05, 3., 0.]);
+        }
+        for i in 0..100_u32 {
+            let (first, by) = (2 * strip + 1 + 3 * i, f64::from(i));
+            let past = 0.005 * (by + 1.);
+            positions.extend([-past, 0., 0., 100. + past, 0., 0., 50., -10. - 0.01 * by, 5. + 0.02 * by]);
+            triangles.extend([first, first + 1, first + 2]);
+        }
+    });
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(refused.ends_with("; Repair mesh first (under Options) may close this mesh: turn it on and convert again"), "{refused}");
 }
 
 /// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
@@ -2380,6 +2487,31 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::write(&other, b"someone").unwrap();
     let error = Session::default().execute("doc.open", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
     assert!(error.contains("can't open .lock files"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #36432: opening or inserting an elevation map (.tif) says that a mesh of the terrain can be
+/// inserted instead, not to export STEP from the program that made it.
+#[test]
+fn a_tiff_points_at_a_mesh_of_the_terrain() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-tiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hill.tif", "hill.TIFF"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"II*\0\x08\0\0\0\0\0").unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let error = Session::default().execute(command, &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("GeoTIFF") && error.contains("Insert Mesh"), "{command}: {error}");
+            assert!(!error.contains("export STEP"), "{command}: {error}");
+        }
+    }
+    let error = Session::default().execute("doc.open", &json!({"path": dir.join("gone.tif").to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("file not found"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": dir.join("hill.tif").to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && !refused.contains("GeoTIFF"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

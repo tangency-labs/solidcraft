@@ -8,6 +8,7 @@
 //! [`from_str_bounded`] / [`deserialize_bounded_map`] so crafted inputs cannot exhaust memory.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -34,6 +35,12 @@ pub const MAX_SMALL_VALUE_BYTES: usize = 4 << 20;
 /// Sized so any valid options payload up to the 1 MiB plugin JSON write limit (`MAX_JSON_BYTES`)
 /// always reopens even under worst-case `BTreeMap` `LeafNode` expansion (~100× for 1-entry objects).
 pub const MAX_OPTIONS_VALUE_BYTES: usize = 128 << 20;
+
+/// Estimated heap memory budget for everything opaque one design file keeps, all together: the
+/// `metadata` of the design, its components, its links and its drawings, importer options and named
+/// selections. Each has a budget of its own too, but a design may hold thousands of them, and what
+/// they take is kept for as long as the design is open.
+pub const MAX_SHARED_VALUE_BYTES: usize = 1 << 30;
 
 /// The error of a value past its budget; [`is_past_budget`] tells it from text that isn't JSON.
 const PAST_BUDGET: &str = "JSON expands past its memory budget";
@@ -85,10 +92,44 @@ pub fn deserialize_bounded_value<'de, D: Deserializer<'de>>(deserializer: D, bud
     BoundedValueSeed(&mut remaining).deserialize(deserializer)
 }
 
+thread_local! {
+    /// What is left of the budget the opaque values of the file being read share ([`share_budget`]).
+    static SHARED_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Puts back the shared budget there was before [`share_budget`].
+pub(crate) struct SharedBudget(Option<usize>);
+
+impl Drop for SharedBudget {
+    fn drop(&mut self) {
+        SHARED_BUDGET.set(self.0);
+    }
+}
+
+/// Until the guard is dropped, every opaque value this thread reads that the design keeps
+/// ([`within_shared`]) comes out of one `budget`, beside the one each has.
+#[must_use]
+pub(crate) fn share_budget(budget: usize) -> SharedBudget {
+    SharedBudget(SHARED_BUDGET.replace(Some(budget)))
+}
+
+/// Read a value the design keeps in at most `budget` estimated heap bytes, and in what is left of
+/// the shared budget ([`share_budget`]), from which what it took is taken off.
+fn within_shared<T, E>(budget: usize, read: impl FnOnce(&mut usize) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    let Some(shared) = SHARED_BUDGET.get() else {
+        let mut remaining = budget;
+        return read(&mut remaining);
+    };
+    let start = budget.min(shared);
+    let mut remaining = start;
+    let value = read(&mut remaining)?;
+    SHARED_BUDGET.set(Some(shared - (start - remaining)));
+    Ok(value)
+}
+
 /// Deserialize a `serde_json::Map<String, Value>` with an explicit estimated heap byte budget.
 pub fn deserialize_bounded_map<'de, D: Deserializer<'de>>(deserializer: D, budget: usize) -> std::result::Result<Map<String, Value>, D::Error> {
-    let mut remaining = budget;
-    deserializer.deserialize_map(BoundedMapVisitor(&mut remaining))
+    within_shared(budget, |remaining| deserializer.deserialize_map(BoundedMapVisitor(remaining)))
 }
 
 /// Deserialize a typed value directly from JSON text while bounding any untyped `deserialize_any`
@@ -104,7 +145,18 @@ pub fn from_str_bounded_typed<'de, T: de::Deserialize<'de>>(s: &'de str, budget:
 
 /// Serde `deserialize_with` helper for [`crate::LinkImporter::options`].
 pub(crate) fn deserialize_options_value<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Value, D::Error> {
-    deserialize_bounded_value(deserializer, MAX_OPTIONS_VALUE_BYTES)
+    within_shared(MAX_OPTIONS_VALUE_BYTES, |remaining| {
+        charge::<D::Error>(remaining, VALUE_SIZE)?;
+        BoundedValueSeed(remaining).deserialize(deserializer)
+    })
+}
+
+/// Serde `deserialize_with` helper for [`crate::NamedSelection::items`].
+pub(crate) fn deserialize_items<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Value>, D::Error> {
+    match within_shared(MAX_VALUE_MEMORY_BYTES, |remaining| deserializer.deserialize_seq(BoundedValueSeed(remaining)))? {
+        Value::Array(items) => Ok(items),
+        _ => Err(de::Error::custom("expected a list")),
+    }
 }
 
 struct BoundedValueSeed<'a>(&'a mut usize);
@@ -1751,6 +1803,46 @@ mod tests {
         s.push(']');
         assert!(s.len() <= 1024 * 1024);
         assert!(from_str_bounded(&s, MAX_OPTIONS_VALUE_BYTES).is_ok());
+    }
+
+    #[test]
+    fn opaque_values_of_one_file_share_a_budget() {
+        let part = format!(r#"{{"a.b":[{}]}}"#, vec![r#"{"a":1}"#; 100].join(","));
+        let read = |json: &str| serde_json::from_str::<Vec<crate::Metadata>>(json);
+        let parts = |count: usize| format!("[{}]", vec![part.as_str(); count].join(","));
+
+        // One of them takes about 80 kB, so ten fit in 1 MB and fifty don't.
+        let budget = share_budget(1 << 20);
+        assert_eq!(read(&parts(10)).unwrap().len(), 10);
+        drop(budget);
+        let budget = share_budget(1 << 20);
+        assert!(is_past_budget(&read(&parts(50)).unwrap_err()));
+
+        // A file read meanwhile has a budget of its own, and leaves this one as it was.
+        let inner = share_budget(1 << 20);
+        assert!(read(&parts(10)).is_ok());
+        drop(inner);
+        assert!(read(&parts(50)).is_err());
+        drop(budget);
+        assert!(read(&parts(50)).is_ok(), "nothing is shared when no design is being read");
+    }
+
+    #[test]
+    fn named_selections_and_importer_options_share_the_budget_too() {
+        let objects = vec![r#"{"a":1}"#; 1000].join(",");
+        let selections = format!("[{}]", vec![format!(r#"{{"name":"s","items":[{objects}]}}"#); 4].join(","));
+        let importers = format!("[{}]", vec![format!(r#"{{"format":"x","options":[{objects}]}}"#); 4].join(","));
+        let read = || {
+            let selections = serde_json::from_str::<Vec<crate::NamedSelection>>(&selections);
+            (selections.map(|s| s[0].items.len()), serde_json::from_str::<Vec<crate::LinkImporter>>(&importers).map(|i| i.len()))
+        };
+        let (selections, importers) = read();
+        assert_eq!((selections.unwrap(), importers.unwrap()), (1000, 4));
+        let _budget = share_budget(2 << 20);
+        let (selections, importers) = read();
+        assert!(is_past_budget(&selections.unwrap_err()));
+        assert!(is_past_budget(&importers.unwrap_err()));
+        assert!(serde_json::from_str::<crate::NamedSelection>(r#"{"name":"s","items":"x"}"#).is_err());
     }
 
     #[test]

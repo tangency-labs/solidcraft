@@ -254,6 +254,91 @@ fn edit_reopens_the_offset_curve_and_ok_changes_it_in_place() {
     assert!((ys.clone().fold(f64::INFINITY, f64::min)).abs() < 1e-9 && (ys.fold(f64::NEG_INFINITY, f64::max) - 30.0).abs() < 1e-9);
 }
 
+/// Edit Offset Curve in a component that has been moved (#45515), far away and by less than the plate's
+/// size (where the stored points still lie over it as it is shown), and at a second placement, offset
+/// from an edge and from another sketch's line: the dialog opens with its picks where they are shown, on
+/// the placement being edited, and OK leaves the curve as it was.
+#[test]
+fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_curve() {
+    let (far, near) = ([100.0, 0.0, 20.0], [8.0, -5.0, 0.0]);
+    for (second, by, from_edge) in [(false, far, true), (false, far, false), (false, near, true), (false, near, false), (true, far, true)] {
+        let case = format!("second placement: {second}, moved {by:?}, from an edge: {from_edge}");
+        let mut h = Harness::new();
+        let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut h, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+        run(&mut h, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+        run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+        let mark = h.app.session.active_sketch.unwrap();
+        let line = run(&mut h, "sketch.line", json!({"points": [[20, 0], [20, 30]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        if second {
+            run(&mut h, "occurrence.copy", json!({"component": "Part", "translate": by}));
+        } else {
+            run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": by}));
+            run(&mut h, "component.capture_position", json!({}));
+        }
+        run(&mut h, "component.activate", json!({"component": "Part", "occurrence": if second { "Part:2" } else { "Part:1" }}));
+        run(&mut h, "sketch.create", json!({"plane": "XZ", "name": "Offsets"}));
+        let shown = |p: [f64; 3]| Vec3::new(p[0] + by[0], p[1] + by[1], p[2] + by[2]);
+        let (face, on_edge) = (shown([15.0, 15.0, 0.0]), shown([20.0, 0.0, 0.0]));
+        let from =
+            if from_edge { json!({"edge": [on_edge.x, on_edge.y, on_edge.z], "body": "Plate"}) } else { json!({"sketch": mark, "curve": line}) };
+        let given = json!({"face": [face.x, face.y, face.z], "body": "Plate", "from": from, "distance": 5});
+        let made = run(&mut h, "surface.offset_curve", given);
+        h.settle();
+        let (link, wire) = (made["link"].as_str().unwrap().to_string(), made["wires"][0].as_str().unwrap().to_string());
+        // The part's own frame: the line y = 5 from the edge, x = 15 from the line, toward the picked point.
+        let in_place = |h: &Harness| {
+            let off = |q: &Vec3| if from_edge { q.y - 5.0 } else { q.x - 15.0 };
+            wire_points(h, &wire).iter().all(|q| off(q).abs() < 1e-9 && q.z.abs() < 1e-9)
+        };
+        assert!(in_place(&h), "{case}: {:?}", wire_points(&h, &wire));
+        let curve = wire_points(&h, &wire);
+        assert!(curve.len() >= 2, "{case}: {curve:?}");
+
+        assert!(edit(&mut h.app, &link));
+        settle_preview(&mut h);
+        let on_plate = if second { "Plate (Part:2)" } else { "Plate" };
+        let inputs = &h.app.dialog.as_ref().unwrap().inputs;
+        assert!(
+            matches!(&inputs[0].items[..], [Sel::Face { body, point, .. }] if body == on_plate && point.dist(face) < 1e-9),
+            "{case}: {:?}",
+            inputs[0].items
+        );
+        if from_edge {
+            let shown_there = crate::dialogs::edge_sel_on(&h.app.session, Some(on_plate), on_edge);
+            let Some(Sel::Edge { index: expected, .. }) = shown_there else { panic!("{case}: the edge is shown there") };
+            assert!(
+                matches!(&inputs[1].items[..], [Sel::Edge { body, index, point }] if body == on_plate && *index == expected && point.dist(on_edge) < 1e-9),
+                "{case}: {:?}",
+                inputs[1].items
+            );
+        } else {
+            assert_eq!(inputs[1].items, vec![Sel::ExternalSketchCurve { sketch: mark, id: line.clone() }], "{case}");
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.status);
+        let now = links(&h);
+        assert_eq!(now.len(), 1, "{case}");
+        assert_eq!((now[0].0.as_str(), now[0].2.as_slice()), (link.as_str(), [wire.clone()].as_slice()), "{case}");
+        let LinkSource::FaceOffset { body, at, from, .. } = &now[0].1 else { panic!("{case}: an offset curve") };
+        assert!(body == "Plate" && at.dist(Vec3::new(15.0, 15.0, 0.0)) < 1e-9, "{case}: {body} {at:?}");
+        if from_edge {
+            assert!(
+                matches!(from.as_ref(), LinkSource::Edge { body, at } if body == "Plate" && at.dist(Vec3::new(20.0, 0.0, 0.0)) < 1e-9),
+                "{case}: {from:?}"
+            );
+        }
+        let now = wire_points(&h, &wire);
+        assert!(now.len() == curve.len() && now.iter().zip(&curve).all(|(a, b)| a.dist(*b) < 1e-9), "{case}: {now:?}, before {curve:?}");
+    }
+}
+
 /// The status line's words for a reply, and none for a reply without a deviation.
 #[test]
 fn the_status_line_gives_the_deviation_and_a_cut() {
