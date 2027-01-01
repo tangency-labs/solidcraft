@@ -3593,7 +3593,10 @@ fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
         let bored = PI * b * b * (10.0 - (b - tip)) + PI / 3.0 * (b.powi(3) - tip.powi(3));
         let want = closed_form(1.5, 1.0, 10.0, 8.0, 1.0) - bored;
         let got = common::volume(&holed);
-        assert!((got - want).abs() < 1e-6, "bore past the cone: {got} vs {want}");
+        assert!(
+            (got - want).abs() < 1e-6,
+            "bore past the cone: {got} vs {want}"
+        );
     }
 
     // #34410 review: a boss standing on the end face flush with the flat cut must not be cut
