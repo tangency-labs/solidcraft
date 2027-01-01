@@ -124,7 +124,7 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
+pub(crate) fn centroidal_properties(
     measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
 ) -> solidcore::Result<EstimatedMassProperties> {
     let store = AttributeStore::default();
@@ -1382,6 +1382,18 @@ pub fn coaxial_overlap(
 #[must_use]
 pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
     solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far two round bars that join have to be lengthened, both by as much, for their flat ends to
+/// stand a wall apart, where the edge the ends share lies in a hollow's `wall` alone; `None` for any
+/// other two ends. Each end is its centre, the unit axis out of the bar and the bar's radius
+/// (`query::edge_turn::bar_ends_part_after`).
+#[must_use]
+pub fn bar_ends_part_after(ends: [([f64; 3], [f64; 3], f64); 2], wall: f64) -> Option<f64> {
+    let end = |(centre, axis, radius): ([f64; 3], [f64; 3], f64)| {
+        (Vec3::from(centre), Vec3::from(axis), radius)
+    };
+    solidcore::query::edge_turn::bar_ends_part_after(ends.map(end), wall)
 }
 
 /// How far point `p` lies from the line through `origin` along the direction `dir`
