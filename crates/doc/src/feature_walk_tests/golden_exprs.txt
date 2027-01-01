@@ -106,12 +106,21 @@ frame_joint_plate
     Thickness = jp.thickness (Length)
     Corner Cut-back = jp.cutback (Length)
     Edge Set-back = jp.setback (Length)
-    Hole Diameter = jp.hole_diameter (Length)
+    Plate hole diameter = jp.hole_diameter (Length)
     Edge Distance = jp.edge_distance (Length)
     Pitch = jp.pitch (Length)
     Gauge = jp.gauge (Length)
     End Clearance = jp.end_clearance (Length)
-  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, 0, 0, 0
+    Pilot Depth = jp.pilot_depth (Length)
+    Pilot Diameter = jp.pilot_diameter (Length)
+    Fillet Leg = jp.leg (Length)
+    Bevel Angle = jp.bevel_angle (Angle)
+    Bevel Land = jp.land (Length)
+    Top Edge Chamfer = jp.top_chamfer (Length)
+    Hole Chamfer = jp.hole_chamfer (Length)
+    Sharp corner < Angle = 0 deg (Angle)
+    Sharp corner Cut-back = 0 mm (Length)
+  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, jp.pilot_depth, jp.pilot_diameter, jp.leg, jp.bevel_angle, jp.land, jp.top_chamfer, jp.hole_chamfer, 0 deg, 0 mm, 0, 0, 0
 body_transfer
 sketch
   inputs:

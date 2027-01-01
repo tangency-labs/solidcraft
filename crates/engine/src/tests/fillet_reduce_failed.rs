@@ -120,7 +120,8 @@ fn a_round_whose_second_try_fails_the_check_is_reduced() {
     assert!((added - STEM_FILL).abs() < 1e-3, "0.502 as asked: added {added}");
     run(&mut s, "edit.undo", json!({}));
     let exact = s.execute("solid.fillet", &json!({"edges": [STEM_EDGE], "radius": 1})).unwrap_err().to_string();
-    assert!(exact.contains("not a closed solid"), "refused as in 0.75.0: {exact}");
+    // (closed, so called faulty and not open: #40400)
+    assert!(exact.contains("the result has a faulty face or edge"), "refused as in 0.75.0: {exact}");
 }
 
 /// `stem-round-reduced-0.75.0.sc`, saved by the 0.75.0 release: the part above with one edge rounded

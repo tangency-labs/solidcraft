@@ -110,6 +110,35 @@ fn with_no_package_installed_there_is_nothing_to_insert() {
     assert!(apply_commands(&app, &d).is_err());
 }
 
+/// #45612: with no generator installed, OK asked to choose one first and offered to report it. It
+/// says that none is installed, as guidance with nothing to report.
+#[test]
+fn ok_with_no_generator_installed_says_so_and_offers_nothing_to_report() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.start("generator.insert");
+    let Some(Kind::Generator(g)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("wrong dialog") };
+    // Whatever this computer has installed.
+    g.packages = Some(Vec::new());
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    let error = h.app.dialog.as_ref().and_then(|d| d.error.clone());
+    assert_eq!(error.as_deref(), Some("No part generators are installed."));
+    let shown: Vec<&str> = h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
+    assert!(shown.contains(&"No part generators are installed."), "{shown:?}");
+    assert!(shown.iter().any(|t| t.contains("from the Parts Library")), "how to get one: {shown:?}");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "nothing went wrong that could be reported");
+}
+
+/// #45612: a browser has no folder to keep generators in, so the hint names the desktop app there
+/// and not a folder with an empty name.
+#[test]
+fn where_generators_come_from_is_the_desktop_app_in_a_browser() {
+    let app = SolveApp::new(Session::default(), Services::default());
+    assert_eq!(where_from(&app, true), "Part generators need the desktop app.");
+    assert!(where_from(&app, false).contains("Parts Library"));
+}
+
 #[test]
 fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
     solidcraft_ui_registry::isolated(|| {

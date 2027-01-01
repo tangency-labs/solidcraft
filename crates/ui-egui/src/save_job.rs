@@ -783,6 +783,13 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+/// The warnings of a save's `reply` that the window shows. Not that display meshes were left out:
+/// the window asks for them with every save, and the design is complete without them.
+fn save_warnings(reply: &Value) -> impl Iterator<Item = &str> {
+    let preview = reply.get("preview_not_saved").and_then(Value::as_str);
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(move |w| Some(*w) != preview)
+}
+
 /// Report Save All, and say what each saved design's reply warned of, as a single Save does, with
 /// the design's name. A failed save stays on the status line.
 fn report_save_all(
@@ -804,7 +811,7 @@ fn report_save_all(
         }
     }
     for (name, reply) in saved {
-        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for warning in save_warnings(reply) {
             app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
         }
     }
@@ -1280,7 +1287,8 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
 }
 
 /// Show the save's first warning as an error. An incomplete link check is not one: the save
-/// already said it as a Design links notice. Print faces the file left out (#30189) are said
+/// already said it as a Design links notice. Nor are display meshes left out
+/// ([`save_warnings`]). Print faces the file left out (#30189) are said
 /// first, and on the status line only in place of the plain "Saved" status: a signed or
 /// earlier-signature save, a Design links notice and "saved earlier" keep it, as does a warning
 /// said after it.
@@ -1296,7 +1304,7 @@ pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
         crate::print_face_ui::say_left_out(app, text, show);
     }
     let links = v.get("link_warning").and_then(Value::as_str);
-    if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
+    if let Some(first) = save_warnings(v).find(|w| Some(*w) != links) {
         app.set_status(first, true);
     }
 }
@@ -2522,6 +2530,16 @@ mod tests {
         h.app.status = None;
         super::show_warning(&mut h.app, &Ok(json!({"warnings": [links], "link_warning": links})));
         assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        let preview = "The 3D preview for file browsers was not saved: Body1 was not drawn yet.";
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": [preview], "preview_not_saved": preview})));
+        assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        // Nor does Save All show it, while it still shows what else a design's save warned of.
+        let saved = [("Plain".to_string(), json!({"warnings": [preview], "preview_not_saved": preview}))];
+        super::report_save_all(&mut h.app, &saved, &["Plain.sc".into()], &[], &[], 0);
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| !error && !text.contains("preview")), "{:?}", h.app.status);
+        let saved = [("Plain".to_string(), json!({"warnings": ["Model cache not saved.", preview], "preview_not_saved": preview}))];
+        super::report_save_all(&mut h.app, &saved, &["Plain.sc".into()], &[], &[], 0);
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("cache")), "{:?}", h.app.status);
         super::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved.", links], "link_warning": links})));
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Model cache not saved.", true)));
     }

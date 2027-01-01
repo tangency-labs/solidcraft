@@ -24,6 +24,7 @@ pub mod profile_extrusion;
 pub mod profile_revolution;
 pub mod projection;
 pub mod pull;
+pub mod slide;
 pub mod smooth;
 pub mod spin;
 pub mod stable_extrusion;
