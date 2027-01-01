@@ -64,19 +64,25 @@ pub(super) enum Primitive {
 }
 
 impl Primitive {
-    fn independent(f: &Feature, vals: &BTreeMap<String, Value>) -> Option<Self> {
+    fn independent(f: &Feature, previous: Option<&Feature>, vals: &BTreeMap<String, Value>) -> Option<Self> {
         use super::{Kind, Operation, Vec3, box_low_corner, direction, point, val};
         if f.suppressed {
             return None;
         }
         let length_mm = |e: &str| val(vals, e, Kind::Length).ok();
         match &f.kind {
-            FeatureKind::Box { corner, length, width, height, operation: Operation::NewBody, centred, turn: None } => {
+            FeatureKind::Box { corner, length, width, height, operation: Operation::NewBody | Operation::Cut, centred, turn: None } => {
                 let size = Vec3::new(length_mm(length)?, length_mm(width)?, length_mm(height)?);
                 let lo = box_low_corner(point(vals, corner).ok()?, size, *centred);
                 Some(Self::Box(lo, lo + size))
             }
-            FeatureKind::Cylinder { base, axis, radius, height, references, operation: Operation::NewBody } if references.is_empty() => {
+            FeatureKind::Cylinder { base, axis, radius, height, references, operation } if references.is_empty() => {
+                // Leave adjacent cylinder bores to pair(), which prepares both the
+                // tool and the cut. A second job here could overwrite that result.
+                let paired = previous.is_some_and(|p| matches!(p.kind, FeatureKind::Cylinder { operation: Operation::NewBody, .. }));
+                if *operation == Operation::Intersect || (*operation == Operation::Cut && paired) {
+                    return None;
+                }
                 Some(Self::Cylinder(point(vals, base).ok()?, direction(vals, axis, "axis").ok()?, length_mm(radius)?, length_mm(height)?))
             }
             _ => None,
@@ -329,8 +335,14 @@ impl PrimitiveWave {
                 .iter()
                 .enumerate()
                 .filter_map(|(j, f)| {
-                    let job =
-                        if super::extrude_inputs::candidate(doc, i + j) { Job::Extrusion } else { Job::Primitive(Primitive::independent(f, vals)?) };
+                    // A tool can be built before its target exists. Its arguments
+                    // are checked bit for bit and the boolean still runs in order.
+                    let job = if super::extrude_inputs::candidate(doc, i + j) {
+                        Job::Extrusion
+                    } else {
+                        let previous = (i + j).checked_sub(1).and_then(|k| doc.features.get(k));
+                        Job::Primitive(Primitive::independent(f, previous, vals)?)
+                    };
                     Some((i + j, job))
                 })
                 .collect();
@@ -1531,7 +1543,7 @@ mod tests {
         };
         let (serial, serial_count) = run(1);
         let (mut parallel, taken) = run(4);
-        assert_eq!((serial_count, taken), (0, 2), "only the block and the new cylinder");
+        assert_eq!((serial_count, taken), (0, 3), "the block, its drill and the new cylinder");
         assert!(serial.results.iter().all(|r| r.error.is_none()));
         assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
         for (s, p) in serial.results.iter().zip(&parallel.results) {
@@ -1553,6 +1565,38 @@ mod tests {
             assert!(serial.results[0].error.is_some());
             assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
         });
+    }
+
+    #[test]
+    fn tools_for_sequential_cuts_do_not_reorder_their_targets() {
+        let mut doc = Document::new("Sequential drills and slots");
+        let target = doc.add_component(Some("Other"), 0).unwrap();
+        drilled_block(&mut doc, 0, 0.0, 0);
+        let slot = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::new(1.0, 1.0, -1.0)),
+            length: "2".into(),
+            width: "2".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(slot, None).unwrap();
+        doc.feature_mut(id).unwrap().participants = vec!["Block0".into()];
+        drilled_block(&mut doc, 0, 40.0, 1);
+        doc.add_feature_in(
+            FeatureKind::BodyTransfer { bodies: vec![BodyName("Block0".into())], from: 0, to: target, transform: crate::IDENTITY },
+            None,
+            target,
+        )
+        .unwrap();
+        let (serial, _) = evaluate_pairs(&doc, 1);
+        SOLIDS_TAKEN.with(|c| c.set(0));
+        let (parallel, pairs) = evaluate_pairs(&doc, 4);
+        assert!(serial.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(pairs, 0);
+        assert_eq!(SOLIDS_TAKEN.with(|c| c.get()), 5);
+        assert_same_pair_results(&serial, &parallel);
     }
 
     fn cylinder_pairs() -> (Document, Vec<u64>) {
