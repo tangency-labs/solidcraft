@@ -41,6 +41,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.camera",
+            reason: "reads where the view looks from and to, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "view.roll_left",
             reason: "turns the view one step and opens nothing",
         })
@@ -73,6 +79,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.set",
             reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.components",
+            reason: "it selects at once, from the component given or the selection",
         })
     },
     || {
@@ -151,6 +163,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "file.export_parts",
             reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.fillet.edit",
+            reason: "takes rounds already in the sketch and has no window yet",
         })
     },
     || {
@@ -1284,6 +1302,7 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         // type while retaining the draw's undo history, including at the history limit.
         let history = std::mem::take(&mut app.session.undo);
         crate::sketch_palette::apply_mode(app, t.cmd, &result);
+        crate::sketch_palette::apply_mirror(app, t.cmd, None, &result);
         app.session.undo = history;
         // A box typed `name = expression` defined the parameter `name` (#7567).
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();
