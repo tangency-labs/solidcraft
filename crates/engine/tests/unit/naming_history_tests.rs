@@ -383,9 +383,9 @@ fn the_edges_a_round_used_are_those_its_names_find() {
     assert_eq!(error(&s, "Round"), None);
     assert!(!solid_at(&s, [39.0, 0.1, 9.9]) && solid_at(&s, [27.0, 0.1, 9.9]) && !solid_at(&s, [0.1, 15.0, 9.9]));
     near(used(&s), &[(0, [38.0, 40.0]), (1, [0.0, 30.0])]);
-    // The slot takes the block's left end away: the edge there is gone, and the other pick still has its own.
-    change(&mut s, "slot_x", "-2 mm");
-    near(used(&s).into_iter().filter(|(pick, _)| *pick == 0).collect(), &[(0, [8.0, 40.0])]);
+    // The slot, from 28 to 42, takes the block's right end away: no edge is left there, and the other pick still has its own.
+    change(&mut s, "slot_w", "14 mm");
+    near(used(&s).into_iter().filter(|(pick, _)| *pick == 1).collect(), &[(1, [0.0, 30.0])]);
 }
 
 /// A face merged into another is not the face that was picked: the feature on it fails, asking
