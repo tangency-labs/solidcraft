@@ -1555,6 +1555,18 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
     run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [105, 0, 0]}}));
     assert_copy_at(&s, &copy, [[200.0, 210.0], [-36.0, -30.0], [0.0, 4.0]], "made in a second placement, the post moved far");
 
+    // The same about the block's own edge at y = 26, which goes to y = 6: y 12 - (0 to 6).
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let block = s.doc.find_feature("Block box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"width": 26}}));
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 26], "180 deg");
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"width": 6}}));
+    assert_copy_at(&s, &copy, [[10.0, 20.0], [-24.0, -18.0], [0.0, 4.0]], "made in a second placement, its own edge moved far");
+
     // The same of a block of the root, and the post goes 20 mm back along Y: y -40 - (0 to 6).
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));

@@ -47987,29 +47987,28 @@ fn copied_from(
     if in_made_in && (now.is_none() || component == 0) {
         return *copied_at;
     }
+    // `copied_at` is from the placement of the component the Move is made in that was edited, and the
+    // line from its first one. The placement of `source` that `copied_at` is of, while neither has
+    // moved since; `None` where one has, or where several could be.
+    let mut copied: Vec<&Mat> = Vec::new();
+    if made_in != 0 {
+        for (_, _, edited) in doc.placements_as_designed().iter().filter(|(c, ..)| *c == made_in) {
+            let Some(from_edited) = crate::mat_inverse(edited).map(|inverse| crate::mat_mul(&inverse, found_frame)) else { continue };
+            copied.extend(placed.iter().map(|(_, m)| m).filter(|m| copied_here(&crate::mat_mul(&from_edited, m))));
+        }
+    }
+    let copied = copied.split_first().filter(|(first, rest)| rest.iter().all(|m| m == *first)).map(|(first, _)| **first);
     if let Some(now) = now {
         // A component finds a line on the copied part at the part's first placement for every one it
         // can have been picked on: the nearer to the saved line is the one.
-        return if placed.len() > 1 && off(copied_at) < off(&now) { *copied_at } else { now };
+        let copied = copied.unwrap_or(*copied_at);
+        return if placed.len() > 1 && off(&copied) < off(&now) { copied } else { now };
     }
     if made_in == 0 {
         return *copied_at;
     }
-    // A line on another part, seen from a component: `copied_at` is from the placement of it that
-    // was edited, and the line from its first one. The placement of `source` that `copied_at` is of,
-    // while neither has moved since; where several could be, or one has moved, the nearest to the
-    // saved line.
-    let mut copied: Vec<&Mat> = Vec::new();
-    for (_, _, edited) in doc.placements_as_designed().iter().filter(|(c, ..)| *c == made_in) {
-        let Some(from_edited) = crate::mat_inverse(edited).map(|inverse| crate::mat_mul(&inverse, found_frame)) else { continue };
-        copied.extend(placed.iter().map(|(_, m)| m).filter(|m| copied_here(&crate::mat_mul(&from_edited, m))));
-    }
-    if let [first, rest @ ..] = copied.as_slice()
-        && rest.iter().all(|m| m == first)
-    {
-        return **first;
-    }
-    placed.iter().fold(*copied_at, |best, (_, m)| if off(m) < off(&best) { *m } else { best })
+    // A line on another part. Not knowing the placement, the nearest to the saved line.
+    copied.unwrap_or_else(|| placed.iter().fold(*copied_at, |best, (_, m)| if off(m) < off(&best) { *m } else { best }))
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
