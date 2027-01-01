@@ -2542,7 +2542,8 @@ fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
 /// `12-34`).
 fn bare_number(n: &str) -> bool {
     let n = n.trim();
-    n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
+    // `all` first: it stops at the first letter, and a name from a file can be many megabytes long.
+    n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' ')) && n.chars().any(|c| c.is_ascii_digit())
 }
 
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
