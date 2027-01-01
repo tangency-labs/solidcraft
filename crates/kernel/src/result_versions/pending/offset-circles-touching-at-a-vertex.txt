@@ -1,1 +1,0 @@
-offset: where two nested circles touch by the contact rule, the sector a curve leaves a vertex on them into is read from each circle's own end there, so a hole a hair wider than a round pocket and beside it no longer keeps the pocket's wall and floor (#42187)

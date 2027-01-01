@@ -132,6 +132,7 @@ use crate::query::api_queries::surface_closest_point;
 use crate::query::edge as qe;
 use crate::query::face::{p1 as qf1, p3 as qf3};
 use crate::query::faces_continue::void_side_orientation;
+use crate::surface::procedural_blend::exact::circle_round_crossings;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
@@ -1409,6 +1410,64 @@ pub fn face_hits_lent(
     ray: Ray,
     kept: &mut KeptRays,
 ) -> Result<Vec<FaceHit>> {
+    hits_with_ends(k, b, ray, kept, false)
+}
+
+/// [`face_hits_lent`], and also each place where a stretch of the ray along a face ends at an
+/// edge or a vertex, as a hit of that face: the free edge of a sheet, or the edge at a round the
+/// ray only touches, which no other face is crossed at.
+///
+/// # Errors
+///
+/// [`face_hits`]'.
+pub(crate) fn face_hits_and_ends(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    ray: Ray,
+) -> Result<Vec<FaceHit>> {
+    hits_with_ends(k, b, ray, &mut KeptRays::default(), true)
+}
+
+/// The parts of `segment` that lie on face `f`, cut where the face ends, as ranges of its
+/// parameter in order; parts that meet are one ([`curve_face_contacts`]).
+///
+/// # Errors
+///
+/// [`curve_face_contacts`]'.
+///
+/// [`curve_face_contacts`]: crate::intersect::api_intersectors::curve_face_contacts
+fn stretches_on_face(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    segment: &Curve,
+    f: FaceId,
+    tolerance: f64,
+) -> Result<Vec<[f64; 2]>> {
+    let contacts = crate::intersect::api_intersectors::curve_face_contacts(
+        k,
+        segment,
+        b.edit()?,
+        f,
+        tolerance,
+    )?;
+    let mut on: Vec<[f64; 2]> = Vec::new();
+    for [s, t] in contacts.into_iter().map(|c| c.t).filter(|[s, t]| t > s) {
+        match on.last_mut() {
+            Some([_, end]) if s <= *end => *end = end.max(t),
+            _ => on.push([s, t]),
+        }
+    }
+    Ok(on)
+}
+
+/// [`face_hits_lent`]; with `every_end`, [`face_hits_and_ends`].
+fn hits_with_ends(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    ray: Ray,
+    kept: &mut KeptRays,
+    every_end: bool,
+) -> Result<Vec<FaceHit>> {
     let faces = bp1::faces(b, None)?;
     let body = b.value_identity();
     if kept.body.as_ref() != Some(&body) || kept.faces != faces {
@@ -1443,11 +1502,14 @@ pub fn face_hits_lent(
     let far = 2.0 * reach;
     let segment: Curve = create_line_segment(ray.origin, ray.origin + ray.direction * far)?.into();
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
-    // each point found, with the face it was found on and whether in closed form (a plane's)
-    let mut points: Vec<(FaceId, Point3, bool)> = Vec::new();
+    // each point found, with the face it was found on, whether in closed form (a plane's), and
+    // the face's class of it where that is told already
+    let mut points: Vec<(FaceId, Point3, bool, FaceClass)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
+    // the faces the solve at the zone tolerance was asked of
+    let mut solved_on: Vec<FaceId> = Vec::new();
     // how far from a face a point either solve gives can lie: the larger of their tolerances
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
     let far_end = ray.origin + ray.direction * far;
@@ -1466,12 +1528,31 @@ pub fn face_hits_lent(
             PlaneCrossing::Solve => {}
             PlaneCrossing::Clear => continue,
             PlaneCrossing::At(at) => {
-                points.extend(at.into_iter().map(|p| (f, p, true)));
+                points.extend(at.into_iter().map(|p| (f, p, true, None)));
                 continue;
             }
             PlaneCrossing::OnSphere(at) => {
-                points.extend(at.into_iter().map(|p| (f, p, false)));
+                points.extend(at.into_iter().map(|p| (f, p, false, None)));
                 continue;
+            }
+            PlaneCrossing::OnWhole(at) => {
+                let query = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
+                let mut on = Vec::new();
+                let mut told = true;
+                for p in at {
+                    match round_place(k, b, query, f, p, (tolerance, solve_reach))? {
+                        RoundPlace::On(class) => on.push((f, p, true, class)),
+                        RoundPlace::Off => {}
+                        RoundPlace::NearItsEnd => {
+                            told = false;
+                            break;
+                        }
+                    }
+                }
+                if told {
+                    points.extend(on);
+                    continue;
+                }
             }
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
@@ -1490,6 +1571,9 @@ pub fn face_hits_lent(
             )
         };
         let found = if within { solve(tolerance)? } else { None };
+        if within {
+            solved_on.push(f);
+        }
         if let Some(found) = found {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
@@ -1503,13 +1587,31 @@ pub fn face_hits_lent(
                     }
                 }
             }
-            points.extend(found.points.into_iter().map(|p| (f, p, false)));
+            points.extend(found.points.into_iter().map(|p| (f, p, false, None)));
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
         if plain {
             if let Some(found) = solve(CURVE_TOLERANCE)? {
-                points.extend(found.points.into_iter().map(|p| (f, p, false)));
+                points.extend(found.points.into_iter().map(|p| (f, p, false, None)));
+            }
+        }
+    }
+    // the solve runs a stretch on to the end of the face's surface, past the face's own edges, and
+    // leaves it out where its middle is off the face
+    if every_end {
+        stretches.clear();
+        ends.clear();
+        for f in solved_on {
+            for [s, t] in stretches_on_face(k, b, &segment, f, tolerance)? {
+                let (p, q) = (segment.evaluate_point(k, s)?, segment.evaluate_point(k, t)?);
+                let (s, t) = (along_ray(p), along_ray(q));
+                stretches.push((f, s.min(t), s.max(t)));
+                for (end, at) in [(p, s), (q, t)] {
+                    if at > tolerance && at < far - tolerance {
+                        ends.push((f, end));
+                    }
+                }
             }
         }
     }
@@ -1545,6 +1647,7 @@ pub fn face_hits_lent(
         } else {
             match entity {
                 Some(EntityRef::Face(g)) => g == f,
+                Some(EntityRef::Edge(_) | EntityRef::Vertex(_)) if every_end => true,
                 // a rim grazed: the face beyond the edge lies along the ray there too
                 Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?
                     .into_iter()
@@ -1556,10 +1659,14 @@ pub fn face_hits_lent(
             add_hit(&mut hits, &faces, (f, None), end, at, tolerance);
         }
     }
-    for (found_on, point, closed_form) in points {
+    for (found_on, point, closed_form, class) in points {
         let distance = hit_distance(along_ray(point))?;
         let mut enters = None;
-        let entity = match face_class(k, b, found_on, point, tolerance)? {
+        let class = match class {
+            Some(class) => Some(class),
+            None => face_class(k, b, found_on, point, tolerance)?,
+        };
+        let entity = match class {
             Some((PointClassType::Face, uv)) => {
                 enters = goes_in(k, b, found_on, uv, ray)?;
                 Some(EntityRef::Face(found_on))
@@ -1644,6 +1751,69 @@ fn face_class(
     Ok(classified.map(|()| (pc.point_class(), uv)))
 }
 
+/// The class of a point by a face's own classifier, with the point's parameters on the face's
+/// surface ([`face_class`]); `None` where that is not told.
+type FaceClass = Option<(PointClassType, Point2)>;
+
+/// Where a crossing of a whole torus or cone lies against the face on it ([`round_place`]).
+enum RoundPlace {
+    /// On the face, away from its ends, with its class there.
+    On(FaceClass),
+    /// Off the face: none of its hits.
+    Off,
+    /// At an end of the face or a little beyond it: the solves, which keep to the face, decide.
+    NearItsEnd,
+}
+
+/// Where `point`, a crossing of the whole torus or cone that face `f` is part of, lies against
+/// the face. A round runs into its neighbours without a corner, so a little past its end the
+/// torus is still within `tolerance` of the face beside it: taken as a hit, a crossing there
+/// would be a second one a hair from that face's own. `tolerance` is the B-rep's and `reach` that
+/// of the solves; a point within ten times `reach` of the face's surface, but not on it, counts
+/// as near its end.
+///
+/// # Errors
+///
+/// A cancellation, and a failure of the B-rep's boundary solve.
+fn round_place(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    query: &BrepQuery<'static>,
+    f: FaceId,
+    point: Point3,
+    (tolerance, reach): (f64, f64),
+) -> Result<RoundPlace> {
+    let class = face_class(k, b, f, point, tolerance)?;
+    match class {
+        Some((PointClassType::Face, _)) => return Ok(RoundPlace::On(class)),
+        Some((PointClassType::Unknown, _)) => return Ok(RoundPlace::Off),
+        // the seam of a round that goes all the way round is no end of it
+        Some(_) => {
+            if let Some(EntityRef::Edge(e)) = query.entity_at(k, b, point, tolerance)? {
+                if edge::face_on_both_sides(b, e, f)? {
+                    return Ok(RoundPlace::On(class));
+                }
+            }
+            return Ok(RoundPlace::NearItsEnd);
+        }
+        None => {}
+    }
+    // the surface a round is held on ends with the round, so a point past its end is off it
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(RoundPlace::NearItsEnd);
+    };
+    let nearest = qf1::probe(surface_closest_point(k, surface, point))?;
+    let Some(&uv) = nearest.as_ref().and_then(|n| n.uvs.first()) else {
+        return Ok(RoundPlace::NearItsEnd);
+    };
+    let on_surface = qf1::probe(surface.evaluate_point(k, uv))?;
+    if on_surface.is_some_and(|p| p.distance(point) > 10.0 * reach) {
+        Ok(RoundPlace::Off)
+    } else {
+        Ok(RoundPlace::NearItsEnd)
+    }
+}
+
 /// Whether `ray` goes into the material (`true`) or out of it where it crosses face `f` at the
 /// parameters `uv` ([`FaceHit::enters`]): the ray against the face's normal on its void side.
 /// `None` for a face with material on both sides or on neither, a crossing at less than about 3°
@@ -1677,12 +1847,16 @@ enum PlaneCrossing {
     Solve,
     /// The ray's segment passes the plane farther off than the reach: no point.
     Clear,
-    /// The segment crosses the surface at these points (a plane once, a cylinder's side at
-    /// most twice), none of them within the reach of the segment's ends.
+    /// The segment crosses the surface at these points (a plane once, a cylinder's or a cone's
+    /// side at most twice, a torus at most four times), none of them within the reach of the
+    /// segment's ends.
     At(Vec<Point3>),
     /// As [`Self::At`], on a sphere. At a pole the face's own classifier may not place a point,
     /// so one it does not know is the B-rep's boundary solve to place, as a solve's is.
     OnSphere(Vec<Point3>),
+    /// As [`Self::At`], on the whole of a torus or of a cone that leans, which the face may be a
+    /// part of: each point still has to be placed against the face ([`round_place`]).
+    OnWhole(Vec<Point3>),
 }
 
 /// The crossings `at`, distances along `ray`, of a round side in closed form, as
@@ -1717,14 +1891,17 @@ fn round_crossing(
     }
 }
 
-/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, in closed form, for a
-/// plane, a cylinder or a sphere: [`PlaneCrossing::Clear`] when it does not come within `reach` of it
-/// there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
-/// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
-/// cylinder's axis, or passing within `reach` of a cylinder's side without crossing it clearly,
-/// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
-/// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
-/// is the face's to say ([`face_class`]).
+/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, without a solve, for a
+/// plane, a cylinder, a cone, a sphere, a torus or the round of a circular edge
+/// ([`circle_round_crossings`]): [`PlaneCrossing::Clear`] when it does not come within `reach`
+/// of it there, [`PlaneCrossing::At`] the crossings ([`PlaneCrossing::OnWhole`] on a torus, a
+/// cone that leans, or such a round).
+/// [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface; a ray lying
+/// within about 3° of a plane (`|n·d| < 0.05`), of a cylinder's axis or of a cone's side, or
+/// passing within `reach` of a round side without crossing it clearly, where the solves find
+/// stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]); and a crossing within
+/// `reach` of either end of the segment. Whether a crossing is on the face is the face's to say
+/// ([`face_class`]).
 ///
 /// # Errors
 ///
@@ -1737,13 +1914,32 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
         SurfaceKind::Plane(plane) => plane,
         SurfaceKind::Cone(cone) => {
             let at = cone.line_crossings(ray.origin, ray.direction, reach);
-            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::At));
+            let found = if cone.is_cylinder() {
+                PlaneCrossing::At
+            } else {
+                PlaneCrossing::OnWhole
+            };
+            return Ok(round_crossing(at, ray, far, reach, found));
         }
         SurfaceKind::Sphere(sphere) => {
             let at = sphere.line_crossings(ray.origin, ray.direction, reach);
             return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnSphere));
         }
-        _ => return Ok(PlaneCrossing::Solve),
+        SurfaceKind::Torus(torus) => {
+            let at = torus.line_crossings(ray.origin, ray.direction, reach);
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnWhole));
+        }
+        // a fillet round a circular edge is the revolved arc it was made as, with its torus
+        _ => {
+            let at = qf1::probe(circle_round_crossings(
+                surface,
+                ray.origin,
+                ray.direction,
+                reach,
+            ))?
+            .flatten();
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnWhole));
+        }
     };
     let (origin, normal, _) = plane.is_planar();
     let across = normal.dot(ray.direction);
@@ -4193,6 +4389,113 @@ mod tests {
             }
         }
         assert!(told > 60, "{told}");
+    }
+
+    /// A leaning side is crossed in closed form too: rays through the frustum of radii 6 at z = 0
+    /// and 2 at z = 8 go in and out where its circles say, level ones at `±√(R² - y²)` with
+    /// `R = 6 - z / 2`, and ones along the axis from the side to the base or the other way.
+    #[test]
+    fn rays_enter_and_leave_a_leaning_side_where_its_circles_say() {
+        let mut k = Kernel::default();
+        let mut frustum =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 6.0, 2.0, 8.0)
+                .unwrap();
+        for i in 1..=15 {
+            let z = 0.5 * f64::from(i);
+            let r = 6.0 - 0.5 * z;
+            let half = (r * r - 1.21).sqrt();
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 1.1, z),
+                    Vec3::X,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (
+                    Point3::new(1.1, 30.0, z),
+                    Vec3::Y * -1.0,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (Point3::new(0.0, r, 20.0), Vec3::Z * -1.0, [20.0 - z, 20.0]),
+                (Point3::new(-r, 0.0, -20.0), Vec3::Z, [20.0, 20.0 + z]),
+            ] {
+                let hits = face_hits(&k, &mut frustum, Ray::new(o, d).unwrap()).unwrap();
+                assert_eq!(hits.len(), 2, "{o:?} {d:?}: {hits:?}");
+                for (hit, want) in hits.iter().zip(want) {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                }
+                assert_eq!((hits[0].enters, hits[1].enters), (Some(true), Some(false)));
+            }
+        }
+        // level with the cone's missing tip, where the side carried on is crossed: nothing
+        let over = Ray::new(Point3::new(-30.0, 0.0, 9.0), Vec3::X).unwrap();
+        assert!(face_hits(&k, &mut frustum, over).unwrap().is_empty());
+    }
+
+    /// A torus is crossed without a solve (`Torus::line_crossings`): rays through a ring of radii
+    /// 10 and 3 enter and leave it where its section's circle says, across it at `10 ± √(9 - z²)`
+    /// on both sides of the axis (its seam among them) and along the axis at `±√(9 - (x - 10)²)`.
+    #[test]
+    fn rays_enter_and_leave_a_ring_where_its_section_says() {
+        let mut k = Kernel::default();
+        let mut ring =
+            crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+                .unwrap();
+        let mut told = 0;
+        for i in -11..=11 {
+            let z = f64::from(i) * 0.25;
+            let half = (9.0 - z * z).sqrt();
+            let across = [20.0 - half, 20.0 + half, 40.0 - half, 40.0 + half];
+            let along = [20.0 - half, 20.0 + half];
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 0.0, z),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, 30.0, z),
+                    Vec3::new(0.0, -1.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(10.0 + z, 0.0, 20.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    along.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, -10.0 + z, -20.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    along.as_slice(),
+                ),
+            ] {
+                let ray = Ray::new(o, d).unwrap();
+                let face = bp1::faces(&ring, None).unwrap()[0];
+                assert!(matches!(
+                    plane_crossing(&ring, face, ray, 80.0, 1e-3).unwrap(),
+                    PlaneCrossing::OnWhole(at) if at.len() == want.len()
+                ));
+                let hits = face_hits(&k, &mut ring, ray).unwrap();
+                assert_eq!(hits.len(), want.len(), "{o:?} {d:?}: {hits:?}");
+                for (n, (hit, want)) in hits.iter().zip(want).enumerate() {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                    assert!(
+                        hit.enters.is_none_or(|e| e == (n % 2 == 0)),
+                        "{o:?} {d:?}: {hits:?}"
+                    );
+                    told += usize::from(hit.enters.is_some());
+                }
+            }
+        }
+        assert!(told > 60, "{told}");
+        // beside the ring, over it and through its hole: nothing
+        for (o, d) in [
+            (Point3::new(-30.0, 13.5, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(-30.0, 0.0, 3.5), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(2.0, 1.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
+        ] {
+            let hits = face_hits(&k, &mut ring, Ray::new(o, d).unwrap()).unwrap();
+            assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}");
+        }
     }
 
     /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the

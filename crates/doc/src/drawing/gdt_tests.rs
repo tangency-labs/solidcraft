@@ -346,8 +346,8 @@ fn a_diameter_is_a_cylinders_or_a_circular_edges() {
     let face = || ModelFace { body: "Part".into(), origin_feature: 1, name: "side".into(), path: Vec::new() };
     let rim = || ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     assert!(is_diameter(&DimensionKind::Cylinder { face: face() }));
-    assert!(is_diameter(&DimensionKind::Radial { edge: rim(), diameter: true }));
-    assert!(!is_diameter(&DimensionKind::Radial { edge: rim(), diameter: false }));
+    assert!(is_diameter(&DimensionKind::Radial { edge: rim(), diameter: true, linear: None }));
+    assert!(!is_diameter(&DimensionKind::Radial { edge: rim(), diameter: false, linear: None }));
     for other in [DimensionKind::Sphere { face: face() }, DimensionKind::Cone { face: face() }, DimensionKind::Torus { face: face() }] {
         assert!(!is_diameter(&other), "{other:?}");
     }
@@ -446,4 +446,37 @@ fn model_annotations_keep_the_gdt_rules_and_list_what_needs_attention_per_compon
     let mut doc = crate::Document::new("Plate");
     doc.annotations = bad;
     assert!(serde_json::from_str::<crate::Document>(&serde_json::to_string(&doc).unwrap()).is_err());
+}
+
+#[test]
+fn newly_refused_frames_come_in_plane_order_without_those_refused_before() {
+    use crate::annotations::{Annotations, ModelControls};
+    // On a size dimension ISO takes a symmetry and ASME refuses it. On an edge both refuse it.
+    let symmetry = |id: u64, on_size: bool| {
+        let mut frame = model_plane().frames.remove(0);
+        (frame.id, frame.characteristic) = (id, Characteristic::Symmetry);
+        if on_size {
+            frame.controls = ModelControls::Dimension { constraint: "d1".into() };
+        }
+        frame
+    };
+    // The first plane has the higher ids, so plane order is not id order.
+    let (mut first, mut second) = (model_plane(), model_plane());
+    first.frames = vec![symmetry(41, true), symmetry(42, false), symmetry(43, true)];
+    (second.id, second.frames[0].id) = (20, 31);
+    second.frames.push(symmetry(32, true));
+    second.datums.clear();
+    let a = Annotations { planes: vec![first, second], ..Annotations::default() };
+    let refused = |units: &str| -> Vec<u64> {
+        a.findings(units)
+            .into_iter()
+            .filter_map(|f| match f {
+                Attention::InvalidFrame { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!((refused("mm"), refused("in")), (vec![42], vec![41, 42, 43, 32]));
+    assert_eq!(a.newly_refused("mm", &a, "in"), vec![41, 43, 32]);
+    assert!(a.newly_refused("in", &a, "mm").is_empty());
 }

@@ -1,1 +1,0 @@
-make: a Midsurface of a drafted wall has a flat-sided hole cut by a tapered extrude as wide as it is halfway through the wall, where it was as narrow as what both faces show open

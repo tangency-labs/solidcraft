@@ -41,17 +41,21 @@ use crate::boolean::apart_across::{apart_across, Side};
 use crate::boolean::api_brep::{glue_self_touching_edges, Cracks};
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{with_mark_lock, ALL_MARKS};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::query::face::p1::{probe, proved_face_box, proved_face_box_as_stored};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots;
+use crate::query::face::p1::{probe, proved_face_box};
+use crate::query::faces_continue::outward_orientation;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
 use crate::topology::face::p2 as face;
 use crate::topology::shell::{shell_set_faceuses, ShellMembers, ShellType};
 use crate::topology::topology_traverser::{collect_faces, faceuse_traversal, Marks};
-use crate::topology::{loopuse, vertex, Brep, FaceId, RegionId};
+use crate::topology::{loopuse, vertex, Brep, FaceId};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const OP: &str = "boolean::apart";
@@ -401,61 +405,14 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
     Ok(Some(boxes))
 }
 
-/// Certified box of one material region, including every cavity shell. Uses the same
-/// face enclosures as [`certified_union_box`], without copying or preparing the body.
-/// `None` means separation cannot be proved, never that the region is empty.
-///
-/// # Errors
-/// A cancellation; invalid region or shell links.
-pub fn certified_region_box(k: &Kernel, b: &Brep, region: RegionId) -> Result<Option<Extent3d>> {
-    let mut faces = Vec::new();
-    for id in b.region(region)?.get_shells(None, |_, _| Ok(false))? {
-        let shell = b.shell(id)?;
-        if !matches!(shell.shell_type, ShellType::Faceuse) {
-            return Ok(None);
-        }
-        let uses = shell.get_faceuses()?;
-        if uses.is_empty() {
-            return Ok(None);
-        }
-        for fu in uses {
-            let Some(face) = b.faceuse(fu)?.face else {
-                return Ok(None);
-            };
-            faces.push(face);
-        }
-    }
-    certified_faces_box(k, b, &faces)
-}
-
-/// A certified enclosure of a boundary selected before its shells are assigned to regions.
-/// Uses the stored face domains and the same margins as [`certified_region_box`]. A missing
-/// certificate gives `None`, never evidence of separation.
-///
-/// # Errors
-/// A cancellation.
-pub fn certified_faces_box(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<Extent3d>> {
-    let mut held = Extent3d::new();
-    for &face in faces {
-        k.check_cancelled(OP)?;
-        let Some(bounds) = proved_face_box_as_stored(k, b, face)? else {
-            return Ok(None);
-        };
-        held = held.union(&bounds);
-    }
-    held.expand_absolute(brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize));
-    Ok((!faces.is_empty() && !held.has_negative_volume()).then_some(held))
-}
-
 /// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and
 /// whether two groups touch at a face of each. Two groups whose boxes are disjoint lie farther
 /// apart than `b`'s intersection tolerance. `None` for a group with a face that has no such box
 /// ([`proved_face_box`]): it may touch any other. To find faces that touch, such a face counts with
 /// the box of its vertices.
 ///
-/// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
-/// torus, and their boxes have more than a line in common. Faces on other surfaces are not
-/// compared.
+/// Two faces touch where they are on one plane, cone, sphere or torus, facing each other, and
+/// their boxes have more than a line in common. Faces on other surfaces are not compared.
 ///
 /// # Errors
 /// A cancellation; those of comparing two faces.
@@ -553,22 +510,70 @@ fn more_than_a_line(a: &Extent3d, b: &Extent3d, margin: f64) -> bool {
     common.iter().all(|&c| c > -margin) && common.iter().filter(|&&c| c > 10.0 * margin).count() > 1
 }
 
-/// Whether `f` and `g` lie on one plane and face each other, or lie on one curved analytic
-/// surface.
+/// Whether `f` and `g` lie on one plane, cone, sphere or torus and face each other. On a curved one
+/// they count as facing each other where the side of one is not known ([`faces_away`]).
 fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
     use crate::boolean::merge::coincident_edges::{
         faces_back_to_back_coincident, same_analytic_faces_coincide,
     };
-    use crate::surface::surface::SurfaceKind;
     let flat = matches!(
         b.face(f)?.surface.as_ref().map(Surface::kind),
         Some(SurfaceKind::Plane(_))
     );
     if flat {
-        faces_back_to_back_coincident(k, b, f, g)
-    } else {
-        same_analytic_faces_coincide(k, b, f, b, g)
+        return faces_back_to_back_coincident(k, b, f, g);
     }
+    if !same_analytic_faces_coincide(k, b, f, b, g)? {
+        return Ok(false);
+    }
+    // two walls of one round: a rod's in a bore faces the bore's, two pieces of one rod do not
+    Ok(match (faces_away(k, b, f)?, faces_away(k, b, g)?) {
+        (Some(ours), Some(theirs)) => ours != theirs,
+        _ => true,
+    })
+}
+
+/// Whether the outward side of face `f` is away from the axis of its cylinder or cone, the centre
+/// of its sphere, or the middle of its ring torus's tube (`false`: towards it). That is the same
+/// for every face on one such surface whose material is on the same side, however the surface is
+/// parameterised. `None` for another surface, for a face with material on both sides, and where
+/// the surface has no normal in the middle of the face's domain.
+fn faces_away(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<bool>> {
+    let face = b.face(f)?;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(None);
+    };
+    let uv = face.uv_domain.evaluate(0.5, 0.5);
+    let Some(p) = probe(surface.evaluate_point(k, uv))? else {
+        return Ok(None);
+    };
+    let off_axis = |at: &Axis2Placement| {
+        let off = p - at.origin();
+        off - at.z_axis() * off.dot(at.z_axis())
+    };
+    let away = match surface.kind() {
+        SurfaceKind::Cone(c) => off_axis(&c.rev.position),
+        SurfaceKind::Sphere(s) => p - s.base.position.origin(),
+        SurfaceKind::Torus(t) if t.minor_radius < t.major_radius => {
+            let at = &t.base.position;
+            let Some(out) = probe(off_axis(at).unitize())? else {
+                return Ok(None);
+            };
+            p - (at.origin() + out * t.major_radius)
+        }
+        _ => return Ok(None),
+    };
+    let at = knots::Side::Right;
+    let Some(normal) = probe(surface.evaluate_normal(k, uv, at, at))? else {
+        return Ok(None);
+    };
+    let along = normal.dot(away);
+    let outward = match outward_orientation(b, f)? {
+        Some(OrientType::Same) => along,
+        Some(OrientType::Opposite) => -along,
+        _ => return Ok(None),
+    };
+    Ok((outward != 0.0 && outward.is_finite()).then_some(outward > 0.0))
 }
 
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified

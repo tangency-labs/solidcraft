@@ -161,6 +161,7 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
+        cancel,
     )
     .map_err(core_setup_error)?;
     Ok((run, studio, sun, rgb, glass))
@@ -169,7 +170,6 @@ fn prepare_run(
 // Tiled Final is opt-in. The shared native memory ledger, the local
 // working/encode estimate and each negotiated GPU binding still apply.
 pub(super) const TILED_WORK_LIMIT: u64 = 2048 << 20;
-pub(super) const TILED_GEOMETRY_TRIANGLES: u64 = 1_250_000;
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
@@ -231,7 +231,9 @@ impl ImageExecutor for TiledExecutor {
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
-        a.estimated_total_bytes = a.geometry_bytes + a.pixel_scratch_bytes + a.preparation_bytes + a.encoded_limit + full_exr;
+        a.estimated_total_bytes =
+            super::geometry_admission::total_bytes([a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr])
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
         if a.estimated_total_bytes > TILED_WORK_LIMIT {
             return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
         }

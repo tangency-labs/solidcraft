@@ -93,6 +93,19 @@ fn a_face_shows_its_area_and_perimeter() {
     assert_eq!(readout(&mut h), vec![row("Area", crate::prefs::show_mm(&h.app, 200.0, 2)), row("Perimeter", crate::prefs::show_mm(&h.app, 60.0, 1))]);
 }
 
+/// A pin's flat end says its size before its area and perimeter (#37720).
+#[test]
+fn a_flat_round_end_shows_its_diameter_and_radius() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.frames(2);
+    h.app.session.selection = vec![face_at_height(&h, 10.0)];
+    let mm = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+    let tau = std::f64::consts::TAU;
+    let want = vec![row("⌀", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
+    assert_eq!(readout(&mut h), want);
+}
+
 #[test]
 fn a_sketch_line_shows_its_length() {
     let mut h = harness();
@@ -153,6 +166,34 @@ fn a_point_and_a_plane_show_the_distance_to_the_plane() {
     assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
 }
 
+/// A whole body, as its row in the Browser selects it: its volume alone, and its distance to a
+/// face, an edge, a sketch line or another body, in either pick order. It used to show nothing.
+#[test]
+fn a_body_shows_its_volume_and_its_distance_to_another_item() {
+    let mut h = block();
+    let body = |name: &str| Sel::Body { name: name.into() };
+    h.app.session.selection = vec![body("Body1")];
+    assert_eq!(readout(&mut h), vec![row("Volume", crate::prefs::show_mm(&h.app, 6000.0, 3))]);
+
+    // A second block 7 mm above the first, and a line 4 mm in front of the first.
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 0, 37], "body_name": "Lid"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -4], [10, -4]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(2);
+    let top = face_at_height(&h, 30.0);
+    let rim = edge(&h, Vec3::new(5.0, 0.0, 30.0));
+    let line = Sel::ExternalSketchCurve { sketch, id: "l1".into() };
+    for (a, b, want) in [(body("Lid"), top, 7.0), (body("Lid"), rim, 7.0), (body("Body1"), line, 4.0), (body("Body1"), body("Lid"), 7.0)] {
+        let distance = row("Distance", crate::prefs::show_mm(&h.app, want, 1));
+        for pair in [[a.clone(), b.clone()], [b, a]] {
+            h.app.session.selection = pair.to_vec();
+            let rows = readout(&mut h);
+            assert!(rows.contains(&distance), "{:?}: {rows:?}", h.app.session.selection);
+        }
+    }
+}
+
 /// A circle and a line: the distance from the line to the circle's centre is named so.
 #[test]
 fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
@@ -176,6 +217,18 @@ fn several_edges_show_their_count_and_total_length() {
     let mut h = block();
     h.app.session.selection = [[5.0, 0.0, 0.0], [5.0, 20.0, 0.0], [5.0, 0.0, 30.0]].map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
+}
+
+#[test]
+fn a_missing_curve_never_gives_a_partial_length_total() {
+    let mut h = harness();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,40]]})).unwrap();
+    let curves = ["l1", "l2", "missing"].map(|id| Sel::SketchCurve { id: id.into(), sketch: None });
+    let total = crate::quick_measure::length_total(&h.app.session, &curves[..2]).unwrap();
+    assert_eq!(total["count"], 2);
+    assert_eq!(total["total_length_mm"], 70.0);
+    assert!(crate::quick_measure::length_total(&h.app.session, &curves).is_none());
 }
 
 /// Edges that close a flat loop show the area inside as well, in any order (#37717).
@@ -287,7 +340,8 @@ fn quick_measurement_is_off_until_turned_on() {
 }
 
 /// Nothing shows with the preference off, with nothing selected, for something with nothing to
-/// measure (a body) or while the Measure tool, which says the same, is open.
+/// measure (an open surface alone, which has no volume, or three bodies) or while the Measure
+/// tool, which says the same, is open.
 #[test]
 fn the_readout_stays_away_when_it_has_nothing_to_add() {
     let mut h = block();
@@ -301,9 +355,18 @@ fn the_readout_stays_away_when_it_has_nothing_to_add() {
     h.app.session.selection.clear();
     h.frames(2);
     assert!(h.app.quick_measure.lines(&h.app).is_empty(), "nothing selected");
-    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Wall"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -4], [10, -4]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "Wall", "curves": ["l1"], "distance": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Third"})).unwrap();
     h.frames(2);
-    assert!(readout(&mut h).is_empty(), "a body");
+    let names: Vec<String> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).collect();
+    let surface = names.iter().find(|n| *n != "Body1" && *n != "Third").expect("the surface body").clone();
+    h.app.session.selection = vec![Sel::Body { name: surface }];
+    assert!(readout(&mut h).is_empty(), "an open surface alone");
+    h.app.session.selection = names.into_iter().map(|name| Sel::Body { name }).collect();
+    assert!(readout(&mut h).is_empty(), "three bodies");
     h.app.session.selection = vec![e];
     h.app.start("inspect.measure");
     h.frames(2);

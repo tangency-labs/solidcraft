@@ -1,0 +1,1 @@
+blend: a distance-and-angle chamfer along a curved edge whose faces meet at a changing angle (a slanted cut through a cylinder or cone, a cross hole) holds both all along it; it was sized once, where the faces meet most sharply, and came out wrong everywhere else (#20162)

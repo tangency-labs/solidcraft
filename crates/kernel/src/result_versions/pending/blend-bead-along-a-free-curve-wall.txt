@@ -1,1 +1,0 @@
-blend: a bead along a free-curve (S-shaped) wall is built instead of refused as not certified

@@ -456,10 +456,26 @@ fn marks(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         check(ui, "sketch_state_marks", "prefs.sketch_state_marks", Some("prefs.sketch_state_marks_note"), &mut app.preferences.sketch_state_marks);
         // Larger constraint glyphs, readable at any zoom (#10794).
-        let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.constraint_glyph_size"));
+        let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.constraint_glyph_size"))
+            .max(ui_kit::ContentWidth::label(ui, tr!(app, "prefs.sketch_line_thickness")) + t.space_16 + t.space_4);
         ui_kit::settings_form(ui, label_width, |ui| {
             setting::constraint_glyph_scale(app, ui).backing_on_hover_text(tr!(app, "prefs.constraint_glyph_size_note"));
+            sketch_line_thickness(app, ui);
         });
+    });
+}
+
+/// How thick sketch curves are drawn, in percent, for screens the usual width is hard to see on (#12374).
+fn sketch_line_thickness(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.sketch_line_thickness"), tr!(app, "prefs.sketch_line_thickness_note"), |ui| {
+        let scales = crate::prefs::SKETCH_LINE_SCALE;
+        let mut percent = app.preferences.sketch_line_scale * 100.0;
+        let options = ui_kit::Slider { step: Some(25.0), format: |v| format!("{v:.0}%"), ..Default::default() };
+        let response = ui_kit::slider(ui, &mut percent, scales.start() * 100.0..=scales.end() * 100.0, options);
+        if response.changed() {
+            app.preferences.sketch_line_scale = (percent / 100.0).clamp(*scales.start(), *scales.end());
+        }
+        crate::scenario::publish_rect("prefs:sketch_line_thickness", response.rect);
     });
 }
 
@@ -536,6 +552,7 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
         );
         check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points)
             .backing_on_hover_text(tr!(app, "prefs.sketch.prefer_free_points_tip"));
+        selection_distance(app, ui);
         check(
             ui,
             "select_hidden_edges",
@@ -564,6 +581,21 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
             Some("ui.manipulator_free_alt_tip"),
             &mut app.preferences.manipulator_free_alt,
         );
+    });
+}
+
+/// How near the pointer must be to an edge or a sketch curve to select it (#42042).
+fn selection_distance(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let label = tr!(app, "prefs.selection_distance");
+    // The label's column holds the help icon as well.
+    let label_width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
+    ui_kit::settings_form(ui, label_width, |ui| {
+        ui_kit::settings_row_help(ui, label, tr!(app, "prefs.selection_distance_help"), |ui| {
+            let options = ui_kit::Slider { step: Some(1.0), format: |v| format!("{v:.0} px"), ..Default::default() };
+            let response = ui_kit::slider(ui, &mut app.preferences.selection_distance, crate::prefs::SELECTION_DISTANCE, options);
+            crate::scenario::publish_rect("prefs:selection_distance", response.rect);
+        });
     });
 }
 

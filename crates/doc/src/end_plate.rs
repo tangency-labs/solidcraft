@@ -318,12 +318,14 @@ const PLATES_KEPT: usize = 64;
 static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(Recent::new(PLATES_KEPT));
 
 /// What a plate solid is built from: every number of the plate and its holes, exactly, and the
-/// kernel's rigor and healing, so a plate built fast is never given to certified work (nor the
-/// reverse), as the evaluation's own cache keeps them apart. In tests also the thread, so tests
+/// kernel with its rigor and healing, so a plate built fast is never given to certified work (nor
+/// the reverse), nor one kernel's plate to a design on another, as the evaluation's own cache
+/// keeps them apart. In tests also the thread, so tests
 /// running side by side never see each other's plates (they count the plates built).
 #[derive(PartialEq)]
 struct PlateKey {
     bits: Vec<u64>,
+    made_by: crate::kernel_stamp::KernelKey,
     rigor: kernel::rigor::Rigor,
     heals: bool,
     #[cfg(test)]
@@ -340,6 +342,7 @@ impl PlateKey {
         }
         PlateKey {
             bits,
+            made_by: crate::kernel_stamp::KernelKey::here(),
             rigor: kernel::rigor::rigor(),
             heals: kernel::heals_tolerance_defects(),
             #[cfg(test)]
@@ -823,7 +826,8 @@ pub fn next_mark(doc: &Document) -> String {
     next_mark_beside(doc, &[])
 }
 
-/// [`next_mark`] for one of the connectors `ids`, whose own plates' names don't count.
+/// [`next_mark`] for one of the features `ids`, copied together: the names of its connectors' own plates don't
+/// count, those of the other bodies copied with them do.
 fn next_mark_beside(doc: &Document, ids: &[u64]) -> String {
     let mut taken: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for f in &doc.features {
@@ -835,7 +839,7 @@ fn next_mark_beside(doc: &Document, ids: &[u64]) -> String {
             FeatureKind::FrameMember { names: members, .. } => names.extend(members.values()),
             _ => {}
         }
-        if !ids.contains(&f.id) {
+        if !ids.contains(&f.id) || !matches!(f.kind, FeatureKind::FrameEndPlate { .. }) {
             taken.extend(names.into_iter().filter_map(|name| mark_of_plate(name)));
         }
     }
@@ -1377,6 +1381,18 @@ pub(crate) mod tests {
 
     pub(crate) fn volume(b: &solidcraft_kernel::Body) -> f64 {
         b.volume_at(1e-6).unwrap()
+    }
+
+    /// The same plate for two designs on two kernels is each kernel's own, whichever was built
+    /// first, and is kept for each.
+    #[test]
+    fn a_plate_kept_for_one_kernel_is_not_given_to_another() {
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let plain = PlateNums { ch: [0.0; 5], ..nums(0.0) };
+        let holder = || plate_solid(&plain, &[]).unwrap().held_body().map(|h| h.backend().0);
+        let probe = kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        assert_eq!([probe.run(holder), holder(), probe.run(holder)], [Some(NAME), None, Some(NAME)]);
+        assert_eq!(PLATE_SOLIDS.get(), 2, "one for each kernel");
     }
 
     #[test]
@@ -1983,6 +1999,22 @@ pub(crate) mod tests {
             doc.feature_mut(other).unwrap().body_names = vec![name.to_string()];
             assert_eq!(next_mark(&doc), next, "{name}");
         }
+        // Copied together with a connector, such a body still counts; the connector's own plates don't.
+        let mut fresh = |plate: &str, body: &str| {
+            for (id, name) in [(copies[0], plate), (other, body)] {
+                doc.feature_mut(id).unwrap().body_names = vec![name.to_string()];
+            }
+            if let FeatureKind::FrameEndPlate { mark, .. } = &mut doc.feature_mut(copies[0]).unwrap().kind {
+                *mark = "EP-1".into();
+            }
+            fresh_marks(&mut doc, &[copies[0], other]);
+            match &doc.feature(copies[0]).unwrap().kind {
+                FeatureKind::FrameEndPlate { mark, .. } => mark.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        assert_eq!(fresh("EP-2.1", "Box"), "EP-2");
+        assert_eq!(fresh("EP-2.1", "EP-2.3"), "EP-4");
     }
 
     #[test]

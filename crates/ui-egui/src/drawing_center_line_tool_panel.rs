@@ -4,8 +4,8 @@
 //!
 //! It is a placing tool (D08): the picked holes are on the sheet as they are clicked. Apply keeps
 //! them and starts the next line or circle; Finish does too, or with none started puts the tool
-//! away. The Holes selector is the shared `Control::Pick`: it shows how
-//! many holes are picked, waits for picks while the tool is in hand, and its × drops them.
+//! away. The Holes or edges selector is the shared `Control::Pick`: it shows how many holes or
+//! edges are picked, waits for picks while the tool is in hand, and its × drops them.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -30,7 +30,7 @@ pub(crate) struct Rows<'a> {
     pub(crate) overshoot: &'a mut String,
     /// A pitch circle's radial lines start at its centre.
     pub(crate) from_centre: &'a mut bool,
-    /// Set when the Holes selector's × is pressed.
+    /// Set when the Holes or edges selector's × is pressed.
     pub(crate) clear: &'a mut bool,
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
         // The tool picks from the sheet while it is in hand, so the selector is always waiting.
         let mut pick = false;
         let holes_pick = Control::Pick {
-            label: tr!("Holes"),
+            label: tr!("ui.drawing_centre_line_tool.holes_or_edges"),
             text,
             active: true,
             filled: holes > 0,
