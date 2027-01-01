@@ -2762,7 +2762,8 @@ fn build_to(
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`
-/// such that replaying the active cloned `CapturePosition` steps arrives at its copied pose.
+/// such that replaying the active cloned `CapturePosition` steps arrives at its copied pose. One that
+/// a joint moved starts where its original does, and the last of the steps has its copied pose.
 fn seed_cloned_capture_bases(
     scratch: &mut Session,
     source: &Document,
@@ -2774,13 +2775,10 @@ fn seed_cloned_capture_bases(
     let mut touched = BTreeSet::new();
     for f in &scratch.doc.features {
         if cloned_feature_ids.contains(&f.id)
-            && let FeatureKind::CapturePosition { moves, .. } = &f.kind
+            && let FeatureKind::CapturePosition { moves, placed, .. } = &f.kind
         {
-            for m in moves {
-                if Some(m.occurrence) != skip_occurrence && reverse.contains_key(&m.occurrence) {
-                    touched.insert(m.occurrence);
-                }
-            }
+            let parts = moves.iter().map(|m| m.occurrence).chain(placed.iter().map(|p| p.occurrence));
+            touched.extend(parts.filter(|id| Some(*id) != skip_occurrence && reverse.contains_key(id)));
         }
     }
     if touched.is_empty() {
@@ -2800,6 +2798,7 @@ fn seed_cloned_capture_bases(
         targets.insert(new_id, target);
         bases.insert(new_id, seed);
     }
+    let jointed: BTreeSet<u64> = scratch.doc.all_placed_by_joints().into_keys().filter(|id| touched.contains(id)).collect();
     let vals = scratch.doc.evaluation_values();
     let marker = scratch.doc.marker.unwrap_or(usize::MAX);
     let mat_close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-10);
@@ -2824,7 +2823,7 @@ fn seed_cloned_capture_bases(
             }
         }
         converged = true;
-        for &id in &touched {
+        for &id in touched.iter().filter(|id| !jointed.contains(id)) {
             let (Some(&base), Some(&target)) = (bases.get(&id), targets.get(&id)) else {
                 continue;
             };
@@ -2849,6 +2848,11 @@ fn seed_cloned_capture_bases(
         if let Some(&base) = bases.get(&o.id) {
             o.base_transform = Some(base);
         }
+    }
+    let marker = scratch.doc.marker.unwrap_or(usize::MAX);
+    let last = scratch.doc.features.iter().take(marker).rev().find(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }));
+    if let Some(step) = last.map(|f| f.id).filter(|_| !jointed.is_empty()) {
+        crate::joint_places::place_parts(scratch.doc_mut(), step, &jointed.into_iter().collect());
     }
     Ok(())
 }

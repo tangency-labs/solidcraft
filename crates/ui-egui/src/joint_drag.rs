@@ -2150,12 +2150,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Save As and a modeling tool ask Capture Position about a move still computing, as about one
-    /// that landed: a file can't hold it uncaptured.
+    /// Outside Assemble mode Save As and a modeling tool ask Capture Position about a move still
+    /// computing, as about one that landed: a file can't hold it uncaptured.
     #[test]
     fn a_slow_release_is_asked_about_before_a_save_or_a_tool() {
         for save in [true, false] {
-            let (mut h, end, _, _, gate) = computing_release();
+            let mut arm = hinged_arm();
+            run(&mut arm.0, "assemble.finish", json!({}));
+            let (mut h, end, _, _, gate) = computing_release_of(arm);
             assert!(!h.app.session.has_uncaptured_positions());
             gate.send(()).unwrap();
             if save {
@@ -2167,6 +2169,19 @@ mod tests {
             assert!(!h.app.file_picker_busy() && h.app.dialog.is_none());
             assert!(arm_at(&h, end).dist(end) > 1.0);
         }
+    }
+
+    /// In Assemble mode a drag is captured where it is let go (#43507), one still computing too: a
+    /// modeling tool has nothing to ask about.
+    #[test]
+    fn a_slow_release_in_assemble_mode_is_captured_and_not_asked_about() {
+        let (mut h, end, _, _, gate) = computing_release();
+        gate.send(()).unwrap();
+        h.app.start("sketch.create");
+        settle(&mut h);
+        assert!(h.app.tree.capture_prompt.is_none() && !h.app.session.has_uncaptured_positions());
+        assert!(arm_at(&h, end).dist(end) > 1.0);
+        assert!(h.app.session.doc.find_feature("CapturePosition1").is_some(), "the drag's step");
     }
 
     /// The last frame stays over a design changed meanwhile, until the release computed again for

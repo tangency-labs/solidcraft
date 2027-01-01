@@ -2239,7 +2239,8 @@ impl Session {
         }
         if !self.pending_joint_bases.is_empty() {
             let joints: std::collections::HashSet<u64> = self.doc.assembly.joints.iter().map(|j| j.id).collect();
-            self.pending_joint_bases.retain(|id, _| joints.contains(id));
+            self.pending_joint_bases.joints.retain(|id, _| joints.contains(id));
+            self.forget_starts_of_loose_parts();
         }
         if self.active_component != 0 && !self.doc.components.iter().any(|c| c.id == self.active_component) {
             self.active_component = 0;

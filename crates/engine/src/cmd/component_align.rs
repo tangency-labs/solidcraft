@@ -293,10 +293,11 @@ fn apply_motion(s: &mut Session, paths: &[Vec<u64>], capture: bool, world_move: 
             for (id, next, _) in updates {
                 placed.push((id, next));
                 s.clear_pending_move(id);
+                let by = s.doc.placed_by_joints(id).copied();
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     let prev = x.transform;
                     x.transform = next;
-                    x.adjust_base_for_direct_move(&prev, &next);
+                    x.adjust_base_under(by.as_ref(), &prev, &next);
                 }
             }
         }

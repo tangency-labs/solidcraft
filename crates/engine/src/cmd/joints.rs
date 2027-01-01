@@ -18,6 +18,7 @@ use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
 use super::motion::FrameChecks;
+use crate::joint_places::JointsStood;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
@@ -943,9 +944,11 @@ fn moved_by_solution(
     // carries onto the part's new placement (#25873). Both maps move together, so the
     // entry still reads as the view's display-only one (#9736).
     let mut follow = Vec::new();
+    // A part whose place a Capture Position keeps starts where it stood whatever its joints do.
+    let kept = if adjust_base { s.doc.all_placed_by_joints() } else { Default::default() };
     for (n, (id, transform)) in next.iter_mut().zip(before) {
         if n.id == id && n.transform != transform {
-            if adjust_base {
+            if adjust_base && !kept.contains_key(&n.id) {
                 let next_transform = n.transform;
                 n.adjust_base_for_direct_move(&transform, &next_transform);
             } else if carried.contains(&n.id) {
@@ -4112,17 +4115,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     // What the other joints of its loops stand at, to say which of them followed. Not for a drag's
     // frames: nobody reads their replies.
     let was = (!hold && bool_(p, "continuous") != Some(true)).then(|| active_joint_values(&s.doc));
-    let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = if hold {
-        Vec::new()
-    } else {
-        s.doc
-            .assembly
-            .joints
-            .iter()
-            .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
-            .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
-            .collect()
-    };
+    let stood = (!hold).then(|| JointsStood::of(&s.doc));
     let before = super::motion::positions(s);
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
@@ -4138,18 +4131,8 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         s.joints_placed();
         (r, Some(sol))
     };
-    if !hold {
-        let mut pending = std::mem::take(&mut s.pending_joint_bases);
-        for (jid, old_vals, old_exprs) in before_vals {
-            if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
-                let dofs = j.kind.dofs().len();
-                let cur_exprs = crate::normalize_joint_exprs(&j.exprs.values, dofs);
-                if j.values != old_vals || cur_exprs != old_exprs {
-                    pending.entry(jid).or_insert((old_vals, old_exprs));
-                }
-            }
-        }
-        s.pending_joint_bases = pending;
+    if let Some(stood) = stood {
+        s.joints_moved(&stood)?;
     }
     let analysis = response_analysis(p);
     let sol = match drive_sol {
@@ -4485,14 +4468,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             Some(usize::try_from(n).unwrap_or(usize::MAX))
         }
     });
-    let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
-        .doc
-        .assembly
-        .joints
-        .iter()
-        .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
-        .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
-        .collect();
+    let stood = JointsStood::of(&s.doc);
     let before = super::motion::positions(s);
     // Only the joints that start elsewhere than the design has them: a `from` that names where
     // they are already changes nothing (and so adds no undo step).
@@ -4570,17 +4546,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     s.carried_layout = layout.carry().map(|c| (std::sync::Arc::downgrade(&s.doc), c));
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
-    let mut pending = std::mem::take(&mut s.pending_joint_bases);
-    for (jid, old_vals, old_exprs) in before_vals {
-        if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
-            let dofs = j.kind.dofs().len();
-            let cur_exprs = crate::normalize_joint_exprs(&j.exprs.values, dofs);
-            if j.values != old_vals || cur_exprs != old_exprs {
-                pending.entry(jid).or_insert((old_vals, old_exprs));
-            }
-        }
-    }
-    s.pending_joint_bases = pending;
+    s.joints_moved(&stood)?;
     // The exact placement, when the reach is for one: a part inside a flexible occurrence is
     // where that occurrence shows it.
     let placed = if path.is_empty() { None } else { s.doc.path_placement(&path).map(|(_, m)| m) };
@@ -6309,7 +6275,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             reset_session_captures(s, id, was_kind, k);
             warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
         }
-        s.pending_joint_bases.remove(&id);
+        s.pending_joint_bases.joints.remove(&id);
         let sol = resolve(s);
         let mut reply = sol_json(&sol, p);
         if let Some(o) = reply.as_object_mut() {
@@ -6448,7 +6414,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && !tilt_only
         && (kind.is_some() || offset.is_some() || offset_x.is_some() || offset_y.is_some() || angle.is_some() || p.get("flip").is_some() || sides);
     if reseat || turns_other_way || kind.is_some() {
-        s.pending_joint_bases.remove(&id);
+        s.pending_joint_bases.joints.remove(&id);
     }
     if reseat {
         let edited = s.doc.assembly.joints.iter().find(|j| j.id == id).filter(|j| j.starts_where_it_is()).cloned();
@@ -6508,9 +6474,9 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
         doc.assembly.joints.iter().filter(|j| ids_set.contains(&j.id)).filter_map(|j| j.starts_at).collect();
     let mut emptied = Vec::new();
     for f in doc.features.iter_mut() {
-        if let solidcraft_doc::FeatureKind::CapturePosition { moves, joints } = &mut f.kind {
+        if let solidcraft_doc::FeatureKind::CapturePosition { moves, joints, placed } = &mut f.kind {
             joints.retain(|cj| !ids_set.contains(&cj.joint));
-            if markers.contains(&f.id) && moves.is_empty() && joints.is_empty() {
+            if markers.contains(&f.id) && moves.is_empty() && joints.is_empty() && placed.is_empty() {
                 emptied.push(f.id);
             }
         }
@@ -6857,7 +6823,7 @@ pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {
 /// Revert Position: every joint with a captured position (or pre-capture driven baseline in
 /// `pending_joint_bases`) goes back to it, clamped to its limits. Returns how many joints went back.
 pub(in crate::cmd) fn revert_values(s: &mut Session) -> usize {
-    let mut pending = std::mem::take(&mut s.pending_joint_bases);
+    let mut pending = std::mem::take(&mut s.pending_joint_bases).joints;
     let has_captured = s.doc.assembly.joints.iter().any(|j| j.captured.is_some() && j.kind != JointKind::Rigid);
     if !has_captured && pending.is_empty() {
         return 0;

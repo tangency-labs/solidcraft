@@ -1433,7 +1433,13 @@ fn exploded_views_show_without_changing_the_design() {
     run(&mut s, "explode.show", json!({"view": "Apart"}));
     assert!((centre(&mut s) - placed).abs() < 1e-9, "{} shown, {placed} placed", centre(&mut s));
     assert_eq!(run(&mut s, "component.capture_position", json!({}))["captured"], 0);
-    assert_eq!(s.doc.occurrences, before, "the exploded view is never captured");
+    // Of B it keeps where it stood before `rail` drove it, 10 mm nearer A (#43507); of the view
+    // nothing.
+    let start = s.doc.occurrences[1].base_transform.expect("B has its timeline start");
+    assert!((start[3][0] - (before[1].transform[3][0] - 10.0)).abs() < 1e-9 && (start[3][1] - before[1].transform[3][1]).abs() < 1e-9, "{start:?}");
+    let mut kept = before.clone();
+    kept[1].base_transform = Some(start);
+    assert_eq!(s.doc.occurrences, kept, "the exploded view is never captured");
     assert!((bb(&mut s, &names[1]) - 30.0).abs() < 1e-6, "still shown");
     run(&mut s, "explode.show", json!({"view": null}));
     assert!(bb(&mut s, &names[0]).abs() < 1e-6);
@@ -3592,7 +3598,7 @@ fn motion_play_records_pending_joint_bases_across_steps_contact_and_errors() {
     run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
     assert!((s.doc.assembly.joints[0].values[0] - 2.5).abs() < 1e-6);
     assert!((b_x(&s) - 12.5).abs() < 1e-6);
-    assert_eq!(s.pending_joint_bases.get(&jid), Some(&(vec![10.0], Vec::new())));
+    assert_eq!(s.pending_joint_bases.joints.get(&jid), Some(&(vec![10.0], Vec::new())));
 
     let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
     assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![10.0]));

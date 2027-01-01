@@ -182,7 +182,7 @@ fn every_source() -> Document {
     sketch.points[b].exprs = Some(Box::new(solidcraft_sketch::PointExprs { x: Some("sketch_x + 1".into()), y: None }));
     doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
     let joints = vec![crate::CapturedJoint { joint: 77, values: vec![0.0], exprs: vec![Some("capture_joint".into())] }];
-    doc.add_feature(crate::FeatureKind::CapturePosition { moves: Vec::new(), joints }, None).unwrap();
+    doc.add_feature(crate::FeatureKind::CapturePosition { moves: Vec::new(), joints, placed: Vec::new() }, None).unwrap();
     doc.assembly.studies.push(MotionStudy {
         id: 1,
         name: "S".into(),

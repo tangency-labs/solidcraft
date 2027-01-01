@@ -45,6 +45,7 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+mod joint_places;
 pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
@@ -1186,7 +1187,7 @@ pub struct Snapshot {
     /// The view shown last ([`Session::exploded_view`]), so Undo and Redo name the view they bring back.
     pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
-    pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    pub(crate) pending_joint_bases: joint_places::JointBases,
     pub(crate) last_capture_state:
         Option<(std::collections::BTreeMap<u64, solidcraft_doc::Mat>, std::collections::BTreeMap<u64, solidcraft_doc::CapturedJoint>)>,
     /// What was hidden or shown then (`browser.visibility`). It is saved with the design, so
@@ -1399,7 +1400,7 @@ pub(crate) struct SketchEntry {
     /// The view shown then ([`Session::exploded_view`]), so the step folded at Finish names it.
     pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
-    pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    pub(crate) pending_joint_bases: joint_places::JointBases,
     pub(crate) last_capture_state:
         Option<(std::collections::BTreeMap<u64, solidcraft_doc::Mat>, std::collections::BTreeMap<u64, solidcraft_doc::CapturedJoint>)>,
     pub(crate) visibility: Visibility,
@@ -2241,8 +2242,12 @@ pub struct Session {
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     /// Chronological expression-preserving move records matching `pending_moves`.
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
-    /// Pre-drive/reach baselines for non-rigid joints before any `CapturePosition` takes ownership.
-    pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    /// Pre-drive/reach baselines for non-rigid joints, and for the parts they moved, before any
+    /// `CapturePosition` takes ownership.
+    pub(crate) pending_joint_bases: joint_places::JointBases,
+    /// The Capture Positions that go in the command that runs, with a joint it deletes first: no
+    /// place is kept on them for a part the joint lets go of.
+    pub(crate) captures_going: std::collections::BTreeSet<u64>,
     /// Last synced `CapturePosition` resolved state (`Model::resolved_occurrences/joints`), runtime only.
     pub(crate) last_capture_state:
         Option<(std::collections::BTreeMap<u64, solidcraft_doc::Mat>, std::collections::BTreeMap<u64, solidcraft_doc::CapturedJoint>)>,
@@ -2624,7 +2629,7 @@ pub(crate) struct Checkpoint {
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
-    pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    pub(crate) pending_joint_bases: joint_places::JointBases,
     pub(crate) last_capture_state:
         Option<(std::collections::BTreeMap<u64, solidcraft_doc::Mat>, std::collections::BTreeMap<u64, solidcraft_doc::CapturedJoint>)>,
     pub visibility: Visibility,
@@ -3788,6 +3793,7 @@ impl Session {
             pending_moves: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
+            captures_going: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
             exploded_view: None,
@@ -4141,7 +4147,7 @@ impl Session {
         let resolved_joints = self.doc.has_capture_position_timeline().then(|| self.model.resolved_joints());
         let mut count = 0usize;
         for j in self.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
-            if self.pending_joint_bases.contains_key(&j.id) {
+            if self.pending_joint_bases.joints.contains_key(&j.id) {
                 count += 1;
                 continue;
             }
@@ -5619,18 +5625,10 @@ impl Session {
             prev != next || (prev.is_none() && next.is_none() && j.base_values.is_some() && j.captured.is_some())
         });
         if need_occ_sync || need_joint_sync {
-            let mut pending_bases = std::mem::take(&mut self.pending_joint_bases);
+            let mut pending_bases = std::mem::take(&mut self.pending_joint_bases.joints);
             let doc = self.doc_mut();
             if need_occ_sync {
-                let in_capture_moves: std::collections::BTreeSet<u64> = doc
-                    .features
-                    .iter()
-                    .filter_map(|f| match &f.kind {
-                        solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => Some(moves.iter().map(|m| m.occurrence)),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect();
+                let in_capture_moves = doc.moved_by_captures();
                 // A part the joints carry along with a captured one, in a group nothing fixed
                 // holds, keeps where it started too: replayed from where the captures left it, it
                 // took the parts it is joined to further on each evaluation (#32931).
@@ -5704,7 +5702,7 @@ impl Session {
                     }
                 }
             }
-            self.pending_joint_bases = pending_bases;
+            self.pending_joint_bases.joints = pending_bases;
         }
         self.last_capture_state = Some((resolved_occs, resolved_joints));
         start_moved
@@ -5740,8 +5738,9 @@ impl Session {
         self.doc.find_sheet_holds(&self.model, &mut self.sheet_holds);
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
+        self.keep_places_of_gone_joints();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = self.evaluate_with_drag();
+        let evaluated = self.evaluate_keeping_joint_places();
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -8550,6 +8549,9 @@ impl Session {
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
+                    if !render_only && !Arc::ptr_eq(&previous_doc, &self.doc) {
+                        self.model.forget_joint_places();
+                    }
                     self.visibility = before.visibility;
                     self.bodies_hidden_together = before.bodies_hidden_together;
                     if render_only {
@@ -8871,6 +8873,7 @@ impl Session {
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
+        self.forget_joint_places_of(&before);
         self.visibility = c.visibility;
         self.bodies_hidden_together = c.bodies_hidden_together;
         self.undo = c.undo;
@@ -9103,6 +9106,7 @@ impl Session {
             pending_moves: self.pending_moves.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
+            captures_going: Default::default(),
             last_capture_state: self.last_capture_state.clone(),
             exploded: self.exploded.clone(),
             exploded_view: self.exploded_view,
@@ -9432,6 +9436,7 @@ impl Session {
             pending_moves: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
+            captures_going: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
             exploded_view: None,

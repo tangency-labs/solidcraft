@@ -1197,7 +1197,7 @@ fn reach_with_from_and_joint_exprs_preserves_baselines_across_capture_position_a
     let tip = Vec3::new(100.0, 0.0, 0.0);
     let _ = reach(&mut s, "Fore", tip, json!({"point": [50, 50, 0], "from": [{"joint": "Shoulder", "values": [40]}]}));
     assert!(close(value(&mut s, "Shoulder"), 10.0), "got {}", value(&mut s, "Shoulder"));
-    assert!(!s.pending_joint_bases.contains_key(&shoulder_id));
+    assert!(!s.pending_joint_bases.joints.contains_key(&shoulder_id));
 
     // 2. Multi-DOF cylindrical joint with DOF 0 expressed ("ang0") and DOF 1 unexpressed:
     //    joint.reach(from:) moves DOF 1 while preserving "ang0" and recording pre-reach baseline.

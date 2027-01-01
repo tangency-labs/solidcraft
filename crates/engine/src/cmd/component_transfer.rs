@@ -121,10 +121,11 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
     }
     drop(doc);
     for (id, transform) in captures {
+        let placed = s.doc.placed_by_joints(id).copied();
         if let Some(occurrence) = s.doc_mut().occurrences.iter_mut().find(|occurrence| occurrence.id == id) {
             let prev = occurrence.transform;
             occurrence.transform = transform;
-            occurrence.adjust_base_for_direct_move(&prev, &transform);
+            occurrence.adjust_base_under(placed.as_ref(), &prev, &transform);
         }
         s.clear_pending_move(id);
     }

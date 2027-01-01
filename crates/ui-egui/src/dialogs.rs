@@ -20013,7 +20013,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
             d
         }
-        FeatureKind::CapturePosition { moves, joints } => {
+        FeatureKind::CapturePosition { moves, joints, .. } => {
             let (kind, inputs, extra) = crate::dialogs_capture::for_feature(&s.doc, moves, joints)?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;

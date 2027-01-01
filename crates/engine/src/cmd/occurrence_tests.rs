@@ -5178,9 +5178,13 @@ fn capture_position_joint_driven_20644_isolation_across_suppress_rollback_and_re
     let base_z = plane_z(&s, "PreArmTop");
 
     // Drive Rail by +20 mm and capture in timeline.
+    let arm = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == arm_occ).unwrap().clone();
+    let stood = arm(&s).transform;
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 20}));
     let cp1 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
-    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == arm_occ).unwrap().base_transform, None);
+    // The timeline starts with the arm where it stood before the drive (#43507).
+    let start = arm(&s).base_transform.expect("the arm has its timeline start");
+    assert!(!solidcraft_doc::joints::placement_moved(&start, &stood), "{start:?} vs {stood:?}");
 
     // #20644 isolation: pre-capture Plate cut and PreArmTop must keep pre-capture pose while CP1 is active.
     assert!((plate_vol(&s) - base_vol).abs() < 1e-4, "active CP1 leaked joint pose into pre-capture Plate: {} vs {base_vol}", plate_vol(&s));
@@ -5422,6 +5426,7 @@ fn capture_position_session_new_syncs_unsynced_document_moves_and_joints() {
                 path: None,
             }],
             joints: vec![solidcraft_doc::CapturedJoint { joint: jid, values: vec![20.0], exprs: Vec::new() }],
+            placed: Vec::new(),
         },
         None,
     )

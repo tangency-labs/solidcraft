@@ -333,6 +333,17 @@ impl Document {
                 "component supplies a recorded body transfer outside this subtree; remove that transfer history before deleting its source".into(),
             ));
         }
+        // A Capture Position made while one of these was active holds other parts' places too: it
+        // stays, in the design itself, or they would go back to where they were before it.
+        let goes: BTreeSet<u64> =
+            self.occurrences.iter().filter(|o| removed_components.contains(&o.component) || inside.contains(&o.parent)).map(|o| o.id).collect();
+        for f in self.features.iter_mut().filter(|f| inside.contains(&f.component)) {
+            if let FeatureKind::CapturePosition { moves, placed, .. } = &f.kind
+                && moves.iter().map(|m| m.occurrence).chain(placed.iter().map(|p| p.occurrence)).any(|o| !goes.contains(&o))
+            {
+                f.component = 0;
+            }
+        }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
             self.features.iter().map(|f| (f.id, f.stored_body_names().cloned().collect::<Vec<_>>())).filter(|(_, names)| !names.is_empty()).collect();

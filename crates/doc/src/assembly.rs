@@ -459,9 +459,20 @@ impl Occurrence {
     /// Keep `base_transform` consistent when a direct `capture: true` command or joint solve
     /// moves this occurrence from `old_resolved` to `new_resolved`.
     pub fn adjust_base_for_direct_move(&mut self, old_resolved: &Mat, new_resolved: &Mat) {
+        self.adjust_base_under(None, old_resolved, new_resolved);
+    }
+
+    /// [`Self::adjust_base_for_direct_move`] of a part that a Capture Position keeps a place of
+    /// (`placed`, [`Document::placed_by_joints`]).
+    pub fn adjust_base_under(&mut self, placed: Option<&Mat>, old_resolved: &Mat, new_resolved: &Mat) {
         if let Some(base) = self.base_transform {
-            self.base_transform =
-                mat_inverse(old_resolved).map(|inv| mat_mul(&base, &mat_mul(&inv, new_resolved))).filter(is_placement).or(Some(*new_resolved));
+            let moved = mat_inverse(old_resolved).map(|inv| mat_mul(&inv, new_resolved));
+            // `placed` goes on top of the start: the start moves so that the part does by as much.
+            let moved = match placed {
+                Some(by) => moved.zip(mat_inverse(by)).map(|(moved, inv)| mat_mul(&mat_mul(by, &moved), &inv)),
+                None => moved,
+            };
+            self.base_transform = moved.map(|moved| mat_mul(&base, &moved)).filter(is_placement).or(Some(*new_resolved));
         }
     }
 }
@@ -2513,10 +2524,21 @@ impl Document {
         vals: &std::collections::BTreeMap<String, crate::expr::Value>,
         moves: &[crate::CapturedOccurrenceMove],
     ) -> Result<Vec<(usize, Mat)>> {
+        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        self.apply_captured_moves(vals, moves, &mut transforms)
+    }
+
+    /// [`Self::compute_capture_position_step`] on `transforms`, one per occurrence in document
+    /// order, which a step that fails leaves partly moved.
+    pub(crate) fn apply_captured_moves(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        moves: &[crate::CapturedOccurrenceMove],
+        transforms: &mut [Mat],
+    ) -> Result<Vec<(usize, Mat)>> {
         if moves.len() > MAX_PLACEMENTS {
             return Err(DocError::Invalid("too many captured occurrence moves".into()));
         }
-        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
         let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
         let mut first_of = std::collections::HashMap::with_capacity(self.occurrences.len());
         for (idx, occ) in self.occurrences.iter().enumerate() {
@@ -2525,7 +2547,7 @@ impl Document {
         }
         let mut changed: std::collections::BTreeMap<usize, Mat> = std::collections::BTreeMap::new();
         for m in moves {
-            if let Some((idx, next)) = self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)? {
+            if let Some((idx, next)) = self.apply_captured_move(vals, m, transforms, &by_id, &first_of)? {
                 changed.insert(idx, next);
             }
         }
@@ -2710,7 +2732,7 @@ impl Document {
                 let Some(o) = self.occurrences.iter_mut().find(|o| o.id == *occurrence) else { continue };
                 if let (Some(_), Some(moved)) = (o.base_transform, moved.get(occurrence)) {
                     o.base_transform = Some(IDENTITY);
-                    o.adjust_base_for_direct_move(moved, place);
+                    o.adjust_base_under(from_origin.placed_by_joints(*occurrence), moved, place);
                 }
                 o.transform = *place;
             }
@@ -2753,7 +2775,7 @@ impl Document {
             if i >= marker || f.suppressed {
                 continue;
             }
-            if let FeatureKind::CapturePosition { moves, joints: step_joints } = &f.kind {
+            if let FeatureKind::CapturePosition { moves, joints: step_joints, .. } = &f.kind {
                 working.apply_capture_position_step(&vals, moves)?;
                 for cj in step_joints {
                     let resolved = eval_captured_joint(&working, &vals, cj)?;
@@ -2761,14 +2783,65 @@ impl Document {
                 }
             }
         }
-        let occs = working.occurrences.into_iter().map(|o| (o.id, o.transform)).collect();
+        let placed = self.all_placed_by_joints();
+        let place = |o: &Occurrence| placed.get(&o.id).map_or(o.transform, |by| mat_mul(&o.transform, by));
+        let occs = working.occurrences.iter().map(|o| (o.id, place(o))).collect();
         Ok((occs, joints))
+    }
+
+    /// The active Capture Positions, in timeline order, with their index.
+    pub(crate) fn active_captures(&self) -> impl DoubleEndedIterator<Item = (usize, &crate::Feature)> {
+        let marker = self.marker.unwrap_or(usize::MAX);
+        let captures = self.features.iter().enumerate().take(marker);
+        captures.filter(|(_, f)| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
+    }
+
+    /// Where its joints had `occurrence` at the last active Capture Position that keeps it
+    /// ([`crate::CapturedPlacement::by`]).
+    pub fn placed_by_joints(&self, occurrence: u64) -> Option<&Mat> {
+        self.active_captures().rev().find_map(|(_, f)| match &f.kind {
+            FeatureKind::CapturePosition { placed, .. } => placed.iter().rfind(|p| p.occurrence == occurrence).map(|p| &p.by),
+            _ => None,
+        })
+    }
+
+    /// [`Self::placed_by_joints`] of every occurrence that has one.
+    pub fn all_placed_by_joints(&self) -> std::collections::HashMap<u64, &Mat> {
+        let placed = self.active_captures().filter_map(|(_, f)| match &f.kind {
+            FeatureKind::CapturePosition { placed, .. } => Some(placed.iter().map(|p| (p.occurrence, &p.by))),
+            _ => None,
+        });
+        placed.flatten().collect()
+    }
+
+    /// Where the captured moves alone leave every occurrence (in document order) at each active
+    /// Capture Position, for `at`: its index in the timeline, the step and the placements. What a
+    /// [`crate::CapturedPlacement`] is measured from, whatever the joints did meanwhile. Returns
+    /// the placements after the last one.
+    pub fn replay_captured_moves(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        mut at: impl FnMut(usize, &crate::Feature, &[Mat]),
+    ) -> Vec<Mat> {
+        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.base_transform.unwrap_or(o.transform)).collect();
+        for (i, f) in self.active_captures() {
+            if let FeatureKind::CapturePosition { moves, joints, .. } = &f.kind {
+                // As the timeline has it: a step that fails, by a move or a joint, moves nothing.
+                let mut next = transforms.clone();
+                if self.apply_captured_moves(vals, moves, &mut next).is_ok() && joints.iter().all(|cj| eval_captured_joint(self, vals, cj).is_ok()) {
+                    transforms = next;
+                }
+            }
+            at(i, f, &transforms);
+        }
+        transforms
     }
 }
 
-/// Whether `f` is a Capture Position entry that moves `occurrence`.
+/// Whether `f` is a Capture Position entry that moves `occurrence`, or keeps where its joints had it.
 fn captures(f: &crate::Feature, occurrence: u64) -> bool {
-    matches!(&f.kind, FeatureKind::CapturePosition { moves, .. } if moves.iter().any(|m| m.occurrence == occurrence))
+    matches!(&f.kind, FeatureKind::CapturePosition { moves, placed, .. }
+        if moves.iter().any(|m| m.occurrence == occurrence) || placed.iter().any(|p| p.occurrence == occurrence))
 }
 
 fn transform_through_slice(component: u64, occurrences: &[Occurrence], transforms: &[Mat], first_of: &std::collections::HashMap<u64, usize>) -> Mat {

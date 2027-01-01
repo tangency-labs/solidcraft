@@ -147,7 +147,13 @@ pub(crate) struct Entry {
     pub(crate) plane: Option<u64>,
     /// The placements not captured yet then (moved but not written to the design), for Cancel.
     pub(crate) pending: Pending,
+    /// What the timeline came to then, for Cancel: without it the next evaluation takes the steps
+    /// Cancel drops for a changed capture, and puts the joints driven before the mode back to it.
+    capture_state: CaptureState,
 }
+
+/// [`Session::last_capture_state`].
+type CaptureState = Option<(std::collections::BTreeMap<u64, solidcraft_doc::Mat>, std::collections::BTreeMap<u64, solidcraft_doc::CapturedJoint>)>;
 
 /// The placements not captured yet, kept beside the design (`Session::pending_moves` and its
 /// records).
@@ -156,7 +162,7 @@ pub(crate) struct Pending {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     records: Vec<crate::PendingMoveRecord>,
-    joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+    joint_bases: crate::joint_places::JointBases,
 }
 
 impl Pending {
@@ -191,6 +197,7 @@ impl Session {
             undo_len: self.undo.len(),
             plane,
             pending: Pending::of(self),
+            capture_state: self.last_capture_state.clone(),
         });
         self.revision += 1;
     }
@@ -281,7 +288,6 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         // One step that Undo brings back: the design as the mode left it.
         let left = Snapshot::of(s, label);
         s.undo.truncate(start);
-        s.undo.push(left);
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
         s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
@@ -289,6 +295,9 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.exploded = entry.pending.exploded;
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
+        s.last_capture_state = entry.capture_state;
+        s.forget_joint_places_of(&left);
+        s.undo.push(left);
         s.selection.clear();
     }
     s.revision += 1;
