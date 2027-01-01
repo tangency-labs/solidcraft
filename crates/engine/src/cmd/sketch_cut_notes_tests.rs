@@ -652,6 +652,23 @@ fn a_copy_of_a_flange_on_a_broken_side_is_whole() {
     assert_same_sheet(&mut s, &was, "mirrored");
 }
 
+/// A mirrored flange has each bend of the one it is copied from, also where a piece is bent on its own.
+#[test]
+fn a_copy_of_a_flange_has_the_bend_of_each_piece() {
+    let mut s = sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Lip"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    for (line, x, out) in [("r", 100, 5), ("l", 0, -5)] {
+        let reply = break_at(&mut s, "Outline", line, [x, 40]);
+        run(&mut s, "sketch.move", json!({"entities": [reply["created"]["points"][0]], "translate": [out, 0]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    all_built(&s);
+    let lengths = bends(&mut s);
+    assert!(lengths.len() == 4 && lengths[0] == lengths[1] && lengths[2] == lengths[3], "{lengths:?}");
+}
+
 /// Two edges in one line that were picked by hand stay two bends, as a design saved before has them.
 #[test]
 fn edges_picked_on_both_pieces_stay_two_bends() {

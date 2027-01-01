@@ -3329,6 +3329,8 @@ pub(super) struct FlangeSource {
     body: String,
     component: u64,
     edges: Vec<FlangeSourceEdge>,
+    /// The flange with the edges it is built on, where a side of it runs on along further lines (see [`on_whole_sides`]).
+    built: Option<Feature>,
 }
 
 /// One edge of a [`FlangeSource`]: the point of it picked, the way it runs, and its start and end.
@@ -3351,13 +3353,13 @@ struct FlangeSourceEnd {
 /// Where edge flange `src` found its edges on `before`, the model as it was before it: on the
 /// sheet's own straight edges, wherever an earlier edit has moved them since they were picked.
 pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, src: &Feature) -> Result<FlangeSource> {
-    // A side that runs on along the pieces of a line that was cut is copied whole.
+    // A side that runs on along the pieces of a line that was cut is copied as it is bent: whole, or each piece that is
+    // not in line any more on its own.
     if crate::sheet_side_pieces::runs_on(&src.kind).is_some_and(|sides| !sides.is_empty()) {
         let mut joined = before.clone();
         if let Some(whole) = on_whole_sides(doc, &mut joined, src)? {
-            let mut source = flange_source(doc, vals, &joined, &whole)?;
-            source.edges.truncate(crate::sheet_side_pieces::picks(&src.kind).len());
-            return Ok(source);
+            let source = flange_source(doc, vals, &joined, &whole)?;
+            return Ok(FlangeSource { built: Some(whole), ..source });
         }
     }
     let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, .. } = &src.kind else {
@@ -3382,7 +3384,7 @@ pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, befo
         })
         .collect::<Result<_>>()?;
     let component = before.body(&sheet.body).map_or(src.component, |b| doc.model_body_component(b));
-    Ok(FlangeSource { body: sheet.body.clone(), component, edges: found })
+    Ok(FlangeSource { body: sheet.body.clone(), component, edges: found, built: None })
 }
 
 /// An edge flange's set-backs and extensions, each its start's and its end's.
@@ -3532,16 +3534,16 @@ pub(super) fn replay_sheet_flange(
     warning: &mut Option<String>,
 ) -> Result<()> {
     use solidcraft_kernel::affine;
+    let src = source.built.as_ref().unwrap_or(src);
     let mut copy = src.clone();
     copy.id = f.id;
     // The saved names are the source's edges', not the copies'.
     copy.edge_names.clear();
     let to_own = relative_transform(doc, source.component, own).unwrap_or(crate::IDENTITY);
     let moved = crate::mat_mul(transform, &to_own);
-    let FeatureKind::SheetFlange { edges, height, angle, flip, body, profile, corners, runs_on, .. } = &mut copy.kind else {
+    let FeatureKind::SheetFlange { edges, height, angle, flip, body, profile, corners, .. } = &mut copy.kind else {
         return Ok(());
     };
-    runs_on.clear();
     // The sheet with a free edge at every copied pick, the source's own first; and whether each
     // of those edges runs the other way than the copy of the source's does. An edge runs with the
     // sheet's material on one side of it, so a copy onto the opposite edge of a panel, or a
