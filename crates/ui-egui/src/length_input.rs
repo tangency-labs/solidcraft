@@ -224,10 +224,49 @@ pub(crate) fn shown(doc: &Document, mm: f64) -> String {
 /// well under a nanometre and float noise such as 2.8000000000000003 never shows (#6794).
 pub(crate) fn precise(doc: &Document, mm: f64) -> String {
     let unit = unit(doc);
-    let scale = unit_info(unit).map(|(_, scale)| scale).unwrap_or(1.0);
-    let text = format!("{:.12}", mm / scale);
+    format!("{} {unit}", number(unit, mm))
+}
+
+/// [`precise`] without the unit's name, for a field of `unit` whose label names it.
+pub(crate) fn number(unit: &str, mm: f64) -> String {
+    let text = format!("{:.12}", mm / mm_per(unit));
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    format!("{} {unit}", if text == "-0" || text.is_empty() { "0" } else { text })
+    if text == "-0" || text.is_empty() { "0".to_owned() } else { text.to_owned() }
+}
+
+/// The number a field of `unit` starts with for a default of `mm`, a round one as in [`default`].
+pub(crate) fn starting(unit: &str, mm: f64) -> String {
+    let scale = mm_per(unit);
+    number(unit, if unit == "mm" { mm } else { round_default(mm / scale) * scale })
+}
+
+/// [`starting`] with the unit's name, for a message that asks for a length.
+pub(crate) fn example(unit: &str, mm: f64) -> String {
+    format!("{} {unit}", starting(unit, mm))
+}
+
+/// A length typed in a field of `unit`, in mm, where no design is at hand to read a parameter from: a
+/// bare number is in `unit`, one with a unit keeps its own, and lengths are added up.
+pub(crate) fn typed(unit: &str, text: &str) -> Option<f64> {
+    let scale = mm_per(unit);
+    match crate::ui_kit::parse_number(text) {
+        Some(value) => Some(value * scale),
+        None => crate::prefs::parse_length_mm(text, 1.0 / scale),
+    }
+}
+
+/// `text`, typed in a field of `from`, for the same field in `to`: a length keeps its size, so one
+/// that reads the same in both units, as `0.2 mm` does, stays as typed.
+pub(crate) fn converted(from: &str, to: &str, text: &mut String) {
+    if let Some(mm) = typed(from, text)
+        && typed(to, text) != Some(mm)
+    {
+        *text = number(to, mm);
+    }
+}
+
+fn mm_per(unit: &str) -> f64 {
+    unit_info(unit).map_or(1.0, |(_, scale)| scale)
 }
 
 /// The diameter in a radius worked out from one, `(D) / 2`: what a diameter typed into Cylinder
@@ -588,6 +627,22 @@ mod tests {
         assert_eq!(unit(&mm), "mm");
         assert_eq!(default(&mm, "10"), "10 mm");
         assert_eq!(default(&mm, "0"), "0 mm");
+    }
+
+    #[test]
+    fn a_bare_length_is_in_the_fields_unit_and_one_with_a_unit_keeps_its_own() {
+        let near = |text: &str, mm: f64| assert!(typed("in", text).is_some_and(|read| (read - mm).abs() < 1e-12), "{text}: {:?}", typed("in", text));
+        for (text, mm) in [("0.01", 0.254), ("0,01", 0.254), ("1/2", 12.7), ("0.01 + 0.02", 0.762), ("0.2 mm", 0.2), ("0.01 in", 0.254)] {
+            near(text, mm);
+        }
+        assert!(["", "ten", "1.234,5", "4,0,5", "3 deg"].iter().all(|text| typed("in", text).is_none() && typed("mm", text).is_none()));
+        assert_eq!([number("in", 0.254), number("in", 0.0), number("mm", 0.1)], ["0.01", "0", "0.1"]);
+        assert_eq!([starting("mm", 0.1), starting("in", 0.1), starting("cm", 0.1)], ["0.1", "0.005", "0.01"]);
+        for (text, kept) in [("0.01", "0.254"), ("0.2 mm", "0.2 mm"), ("0", "0"), ("ten", "ten")] {
+            let mut text = text.to_owned();
+            converted("in", "mm", &mut text);
+            assert_eq!(text, kept);
+        }
     }
 
     #[test]

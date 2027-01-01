@@ -31,7 +31,7 @@ use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionToleranc
 use super::CommandSpec;
 use super::annotation::{PlaneNow, TakenFrom, body_maker, plane_now, standard_of, taken_from};
 use super::annotation_check::{kind_of, plane_finding};
-use super::annotation_query::{Findings, Host, Record, Row, body_component, made_by, measured, read_now, standing};
+use super::annotation_query::{Findings, Host, Record, Row, body_component, frame_text, made_by, measured, read_now, standing};
 use super::annotation_rules::{Shape, element, is_square, shape_noun, shown_on, way};
 use super::sketch::line_pts;
 use super::sketch_project::{owner_frame, project_ref};
@@ -246,7 +246,7 @@ fn uses(s: &Session, host: &Host<'_>, constraint: &str) -> Vec<Use> {
                 }
                 Some(datum.letters.clone())
             }
-            Record::Frame(frame) => frame.frame(standard).text().ok(),
+            Record::Frame(frame) => frame_text(s, &frame.frame(standard)),
         };
         let row = Row { host, record, through: Vec::new() };
         out.push(Use { id: row.id(), kind: record.kind(), plane: host.plane.id, text, through: Vec::new() });
@@ -256,7 +256,7 @@ fn uses(s: &Session, host: &Host<'_>, constraint: &str) -> Vec<Use> {
         if let Some(on_it) = out.iter_mut().find(|used| used.id == id_text) {
             on_it.through = through;
         } else if let Some((plane, frame)) = annotations.frame(id) {
-            out.push(Use { id: id_text, kind: KindParam::Frame, plane: plane.id, text: frame.frame(standard).text().ok(), through });
+            out.push(Use { id: id_text, kind: KindParam::Frame, plane: plane.id, text: frame_text(s, &frame.frame(standard)), through });
         }
     }
     out

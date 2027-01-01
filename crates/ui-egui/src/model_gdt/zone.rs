@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use cad_values::Vec3;
-use solidcraft_engine::doc::{apply_point, drawing::dimension::faces_named};
+use solidcraft_engine::doc::{apply_point, display_units::unit_scale, drawing::dimension::faces_named};
+use solidcraft_engine::drawing_scene::gdt::length_text;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::schema::annotation_zone::{ZoneDescription, ZoneFreedom, ZoneParams, ZoneShapeWord};
 use solidcraft_theme::Tokens;
@@ -103,8 +104,15 @@ impl Picture {
     }
 
     fn legend(&self, app: &SolveApp, host: &mut impl ToolBody, factor: u32) {
-        let width = self.zone.width_mm;
-        let total = tr!(app, "ui.model_zone.width", width = &width.to_string(), half = &(width * 0.5).to_string());
+        let (width, half) = (self.zone.width_mm, self.zone.width_mm * 0.5);
+        let total = match unit_scale(&app.session.doc.units) {
+            (_, "mm") => tr!(app, "ui.model_zone.width", width = &width.to_string(), half = &half.to_string()),
+            // As the frame beside it reads.
+            (_, unit) => {
+                let text = |mm| length_text(mm, unit).map(|(text, _)| text).unwrap_or_default();
+                tr!(app, "ui.model_zone.width_unit", width = &text(width), half = &text(half), unit = unit)
+            }
+        };
         host.show([Field::hint("model_zone_width", &total)]);
         if factor != 1 {
             host.show([Field::hint("model_zone_factor", &enlarged(app, factor))]);

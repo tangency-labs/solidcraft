@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.drawing_gdt.projected_length": "أدخل الارتفاع المُسقط كطول، مثل {example}.",
+    "ui.drawing_gdt.tolerance_length": "أدخل التفاوت كطول، مثل {example}.",
+    "ui.model_zone.width_unit": "العرض الكلي {width} {unit} (±{half} {unit})"
+  },
+  "de": {
+    "ui.drawing_gdt.projected_length": "Geben Sie die projizierte Höhe als Länge ein, zum Beispiel {example}.",
+    "ui.drawing_gdt.tolerance_length": "Geben Sie die Toleranz als Länge ein, zum Beispiel {example}.",
+    "ui.model_zone.width_unit": "Gesamtbreite {width} {unit} (±{half} {unit})"
+  },
+  "en": {
+    "ui.drawing_gdt.projected_length": "Enter the projected height as a length, such as {example}.",
+    "ui.drawing_gdt.tolerance_length": "Enter the tolerance as a length, such as {example}.",
+    "ui.model_zone.width_unit": "Total {width} {unit} (±{half} {unit})"
+  },
+  "he": {
+    "ui.drawing_gdt.projected_length": "הזינו את הגובה המוטל כאורך, למשל {example}.",
+    "ui.drawing_gdt.tolerance_length": "הזינו את הסבולת כאורך, למשל {example}.",
+    "ui.model_zone.width_unit": "רוחב כולל {width} {unit} (±{half} {unit})"
+  },
+  "ja": {
+    "ui.drawing_gdt.projected_length": "突出高さを長さで入力してください（例: {example}）。",
+    "ui.drawing_gdt.tolerance_length": "公差を長さで入力してください（例: {example}）。",
+    "ui.model_zone.width_unit": "全幅 {width} {unit}（±{half} {unit}）"
+  },
+  "ko": {
+    "ui.drawing_gdt.projected_length": "돌출 높이를 길이로 입력하세요(예: {example}).",
+    "ui.drawing_gdt.tolerance_length": "공차를 길이로 입력하세요(예: {example}).",
+    "ui.model_zone.width_unit": "전체 너비 {width} {unit} (±{half} {unit})"
+  },
+  "vi": {
+    "ui.drawing_gdt.projected_length": "Nhập chiều cao vùng chiếu dưới dạng chiều dài, ví dụ {example}.",
+    "ui.drawing_gdt.tolerance_length": "Nhập dung sai dưới dạng chiều dài, ví dụ {example}.",
+    "ui.model_zone.width_unit": "Tổng chiều rộng {width} {unit} (±{half} {unit})"
+  },
+  "zh": {
+    "ui.drawing_gdt.projected_length": "请以长度输入延伸高度，例如 {example}。",
+    "ui.drawing_gdt.tolerance_length": "请以长度输入公差，例如 {example}。",
+    "ui.model_zone.width_unit": "总宽度 {width} {unit}（±{half} {unit}）"
+  }
+}

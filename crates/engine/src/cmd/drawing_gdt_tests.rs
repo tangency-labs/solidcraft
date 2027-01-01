@@ -2004,6 +2004,29 @@ fn a_rebind_shows_a_bores_new_size_and_fit_and_what_uses_it_and_changes_nothing(
     assert_eq!(serde_json::to_string(&*s.doc).unwrap(), saved);
 }
 
+/// #46383: what a query and a rebind write of a frame is what the window shows, so it is in the
+/// design's length unit. The values stay in mm.
+#[test]
+fn the_text_of_a_frame_is_in_the_designs_unit() {
+    let frames = |items: &Value| -> Vec<Value> { items.as_array().unwrap().iter().filter(|i| i["kind"] == "frame").cloned().collect() };
+    let texts = |items: &Value| -> Vec<String> { frames(items).iter().map(|i| i["text"].as_str().unwrap().to_owned()).collect() };
+    let (mut s, plane) = bore_fixture();
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    assert_eq!(texts(&run(&mut s, "annotation.query", json!({}))["items"]), ["⌖ | ⌀0.1 | A", "∥ | 0.1 | B"]);
+
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 17.5, 40, "Wider");
+    let asked = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "dry_run": true}));
+    let wall = json!({"name": asked["candidates"][0]["name"], "body": "Box"});
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let asked = run(&mut s, "annotation.query", json!({}));
+    assert_eq!(texts(&asked["items"]), ["⌖ | ⌀0.0039 | A", "∥ | 0.0039 | B"]);
+    assert!(frames(&asked["items"]).iter().all(|i| i["tolerance_mm"] == 0.1), "{asked}");
+    let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": wall, "dry_run": true}));
+    assert_eq!(texts(&shown["uses"]), ["⌖ | ⌀0.0039 | A", "∥ | 0.0039 | B"], "{shown}");
+}
+
 /// #36556: a datum on the size goes with it. The bore's size is datum B, and a parallelism on that size
 /// that names B names its own feature: on the new bore as on the old one.
 #[test]
