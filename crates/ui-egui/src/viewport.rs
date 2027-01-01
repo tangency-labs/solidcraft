@@ -614,6 +614,8 @@ pub struct ViewportState {
 
     /// Snap points woken by the last edge or face hovered (`snap_wake`).
     pub woken: crate::snap_wake::Woken,
+    /// The point-pick hold binding is down over an existing set of snap points.
+    pub(crate) holding_points: bool,
     /// Every point woken while this dialog is open, with the item that woke it, so a pick can
     /// be saved as the snap point it is after other points have woken (`snap_wake::snapped`).
     pub snapped: Vec<(Sel, solidcraft_engine::snap::SnapPoint)>,
@@ -8334,6 +8336,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::dialogs_frame::hash_picks(app, &mut h);
     // Where each woken point shows (a Move preview moves them), on which body and of what kind:
     // a hit of the same place on another body is another hit.
+    crate::snap_wake::pick_through(app).hash(&mut h);
     for (at, p) in crate::snap_wake::shown(app) {
         [at.x, at.y, at.z].map(f64::to_bits).hash(&mut h);
         p.body.hash(&mut h);
@@ -9472,7 +9475,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // sketch curve under the pointer is nearer (a small hole's rim stays pickable).
     let edge_near = beste.v.iter().map(|x| x.0.0).fold(curve_near, f32::min);
     // Like a vertex, a woken point behind the nearest face or cut away by the section is not
-    // picked; a centre inside its own face (a sphere's, a torus's) is, when that face is in front.
+    // picked. A centre inside its own face or an axis midpoint inside its body can
+    // be picked. Only the tool's pick-through option lets held points cross another body.
+    // The clipping plane still applies, as does each body's visibility.
     let own_face_in_front = cap.is_none()
         && matches!(&bestf, Some((_, Hit::Face { body, index, .. })) if [&app.viewport.woken.item, &app.viewport.woken.face].into_iter().flatten().any(|w| matches!(w, Sel::Face { body: wb, index: wi, .. } if body == wb && index == wi)));
     // A body's point lies on the face in front within that body's own slack, as its vertices do;
@@ -9490,17 +9495,28 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .filter(|(_, h)| matches!(h, Hit::Vertex { body, .. } if !body.is_empty() && woken_body.is_some_and(|w| w != body)))
         .map(|x| x.0.2)
         .fold(f32::INFINITY, f32::min);
+    // A held marker directly under the pointer wins even if a vertex projects to
+    // the same spot. Further away, keep the usual edge and point priorities.
+    let through_snap = crate::snap_wake::pick_through(app);
+    let on_held = |dd: f32| through_snap && dd < crate::snap_wake::ON;
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
         .filter(|(dd, h, kind)| {
-            *dd < other_vertex
-                && (*dd < crate::snap_wake::ON || *dd < edge_near)
-                && matches!(h, Hit::Vertex { body, point } if visible(*point, point_slack(body))
-                    || (kept(*point) && own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre))
+            let Hit::Vertex { body, point } = h else { return false };
+            if on_held(*dd) {
+                return kept(*point);
+            }
+            if *dd >= other_vertex || (*dd >= crate::snap_wake::ON && *dd >= edge_near) {
+                return false;
+            }
+            let inside_wall = *kind == solidcraft_engine::snap::SnapKind::AxisMiddle
+                && cap.is_none()
+                && matches!(&bestf, Some((_, Hit::Face { body: front, .. })) if front == body);
+            visible(*point, point_slack(body))
+                || (kept(*point) && (through_snap || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
         })
-        // A sketch or construction point as near (within a point) comes first: a sketch point
-        // on a line's middle stays the sketch point.
-        .partition(|(dd, ..)| *dd + 1.0 < point_near);
+        // A sketch or construction point as near (within a point) normally comes first.
+        .partition(|(dd, ..)| on_held(*dd) || *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
     // Align's From and To mean the face under the pointer when that face's centre, or the
     // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
@@ -10734,11 +10750,33 @@ pub(crate) fn section_clip(
 }
 
 /// Space kept free at the top right of the viewport for the axis view (docked dialogs start below).
-pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle) -> f32 {
-    match style {
+pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle, size: crate::prefs::NavigatorSize) -> f32 {
+    let normal = match style {
         crate::prefs::NavigatorStyle::Axes => 116.0,
         crate::prefs::NavigatorStyle::Custom => navigator_controls::SIZE,
+    };
+    normal * size.scale()
+}
+
+/// The navigator for `view`, in the corner and size its menu sets. Where a larger one would take
+/// more than half of the view's shorter side, or the share a small window leaves it
+/// ([`crate::small_window::navigator_shown`]), the next smaller size stands in, down to Normal: a
+/// navigator hidden for its size would take the menu that sets the size with it.
+pub(crate) fn navigator(app: &SolveApp, ctx: &egui::Context, view: Rect) -> crate::viewport_layout::Navigator {
+    let (window, room) = (ctx.content_rect().size(), crate::shell::panel_bounds(app, view).size());
+    let mut navigator = crate::viewport_layout::Navigator {
+        style: crate::view_gizmo::style(app),
+        position: app.preferences.navigator_position,
+        size: app.preferences.navigator_size,
+    };
+    while let Some(smaller) = navigator.size.smaller() {
+        let extent = navigator.extent();
+        if extent <= room.min_elem() / 2.0 && crate::small_window::navigator_shown(window, room, extent) {
+            break;
+        }
+        navigator.size = smaller;
     }
+    navigator
 }
 // Keep command panels anchored independently of the navigator's display size.
 pub const AXIS_VIEW_CLEARANCE: f32 = 168.0;
@@ -10829,6 +10867,7 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         | Sel::Feature { .. }
         | Sel::Occurrence { .. }
         | Sel::SketchConstraint { .. }
+        | Sel::SketchPattern { .. }
         | Sel::Drawing { .. }
         | Sel::JointOrigin { .. } => return None,
     })
@@ -12048,6 +12087,10 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             cloud.hash(h);
             index.hash(h);
             hash_vec3(*point, h);
+        }
+        Sel::SketchPattern { id } => {
+            23u8.hash(h);
+            id.hash(h);
         }
         Sel::JointOrigin { name } => {
             19u8.hash(h);
@@ -14660,11 +14703,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let freehand = crate::brush_3d::active(app);
     let ink_color_pick = crate::brush_3d::edit_picking(app);
     let brush_pointer = freehand || ink_color_pick;
+    let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(mods, crate::tool_modifiers::Platform::of(ui.ctx())));
+    app.viewport.holding_points = crate::snap_wake::holding(app, keep);
     let picking_pivot = crate::snap_wake::pivot_face(app).is_some();
     if picking_pivot {
         // This input knows its face before hover testing and needs no hover to show its handles.
         crate::snap_wake::update(app, &[], false, None);
     }
+    crate::dialogs::section::offer_next(app, crate::tool_modifiers::Held::from_modifiers(ui.input(|i| i.modifiers)));
     // Where the pick under the pointer runs: nowhere while something else owns the pointer. An
     // empty `hits` means empty space only where it ran (`picked`).
     let picked = hover.filter(|_| {
@@ -14742,11 +14788,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     wake_centre(app, &hits, hover, &proj);
 
     if !picking_pivot {
-        let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(
-            ui.input(|i| i.modifiers),
-            crate::tool_modifiers::Platform::of(ui.ctx()),
-        ));
         crate::snap_wake::update(app, &hits, keep, hover.filter(|_| inside).map(|p| (&proj, p)));
+        // Shift may already be down when the first marker wakes. Show the held
+        // state immediately and pick again with the updated cache key.
+        let holding = crate::snap_wake::holding(app, keep);
+        if app.viewport.holding_points != holding {
+            app.viewport.holding_points = holding;
+            ui.ctx().request_repaint();
+        }
     }
     // Select Other: a press held still opens the list of everything under it; while the list is
     // open its row under the pointer is what lights up. A mode lit in the navigation bar or a
@@ -14817,7 +14866,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !flat
         && !corner_hovered
         && !manipulator_dragging
-        && !design_dragged;
+        && !design_dragged
+        // The first key of a two-key shortcut is named beside the pointer and follows it.
+        && crate::keymap::waiting_first(app).is_none();
     app.viewport.quiet_motion = still.then(|| QuietMotion::record(app, ui, &resp, rect, axes, proj)).flatten();
     // A part dragged in from the parts library: where it lands, and the insert on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);
@@ -15613,7 +15664,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if three_d || crate::sketch_move_ui::enabled(&d.extra))
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
-                if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
+                if add
+                    && !cand.as_ref().is_some_and(|(hit, _)| crate::snap_wake::held_through(app, hit, &hits, proj.ray(p).1))
+                    && crate::dialogs_move::add_body_click(app, &hits, allow_toggle)
+                {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.
                 } else if let Some((Hit::PatternOpening { handle }, None)) = &cand {
                     crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !add || allow_toggle);
@@ -15653,6 +15707,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         d.pick(&app.session, member);
                         app.dialog = Some(d);
                     }
+                } else if let Some((_, Some(sel))) = &cand
+                    && add
+                    && crate::dialogs::section::shift_click(app, sel, held_mods)
+                {
+                    // Apply will start the next cut. Do not also replace the current support.
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
@@ -19116,24 +19175,23 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let style = crate::view_gizmo::style(app);
+            let navigator = navigator(app, ctx, rect);
             // A small window's view shows the navigator only while it takes a third of its shorter side.
             let fits =
-                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), axis_view_size(style));
+                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), navigator.extent());
             let axis = crate::navigation_bar_view::canvas_caps(app).orbit && fits;
-            let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, egui::Vec2::ZERO, navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, navigator, egui::Vec2::ZERO, navigation, axis)
             } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, style, position, confirm, navigation, axis)
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, navigator, confirm, navigation, axis)
             } else {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, navigator, crate::view_confirm::size(app), navigation, axis)
             };
-            let layout = if position == crate::prefs::NavigatorPosition::TopRight {
+            let layout = if navigator.position == crate::prefs::NavigatorPosition::TopRight {
                 let beside = crate::shell::navigator_clears(app)
                     .into_iter()
-                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .chain(crate::shell::collapsed_in_corner(app, rect, navigator.extent()))
                     .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
@@ -19151,8 +19209,7 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             rect,
             &[],
             ctx.pixels_per_point(),
-            app.preferences.navigation.navigator_style,
-            app.preferences.navigator_position,
+            navigator(app, ctx, rect),
             crate::view_confirm::size(app),
             navigation,
         ));
@@ -19170,8 +19227,7 @@ pub(crate) fn axis_home(
 ) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
     // The render workspace keeps its approved fixed layout: the stage's inspector
     // stays level with its browser.
-    let position = app.preferences.navigator_position;
-    if !position.is_top()
+    if !app.preferences.navigator_position.is_top()
         || !compass_enabled(app)
         || !crate::navigation_bar_view::canvas_caps(app).orbit
         || crate::view_tiles::shown(app)
@@ -19181,12 +19237,12 @@ pub(crate) fn axis_home(
     }
     let usable = crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(domain), chrome).ok()?;
     let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, domain).rect } else { Rect::NOTHING };
-    let style = crate::view_gizmo::style(app);
+    let navigator = navigator(app, ctx, domain);
     let corners = [Some(egui::Vec2::ZERO), app.preferences.view_confirm_corner.then(crate::view_confirm::shown_size)];
     let places: Vec<_> = corners
         .into_iter()
         .flatten()
-        .map(|corner| crate::viewport_layout::Layout::host_at(domain, &usable, style, position, corner, navigation).axis_view)
+        .map(|corner| crate::viewport_layout::Layout::host_at(domain, &usable, navigator, corner, navigation).axis_view)
         .filter(|place| place.is_positive() && place.is_finite())
         .collect();
     let alone = *places.first()?;
@@ -19286,19 +19342,25 @@ pub(crate) fn show_card_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
 
 /// Orientation controls share the layout reservation used by model fitting.
 fn axis_center(app: &SolveApp, rect: Rect) -> Pos2 {
-    let c = axis_rect(app, rect).center();
+    let axis = axis_rect(app, rect);
+    let c = axis.center();
     // The compass sits a little closer to the outer vertical edge in its reserved box;
     // the box itself is unchanged.
     if crate::view_gizmo::style(app) == crate::prefs::NavigatorStyle::Axes {
-        let lift = if app.preferences.navigator_position.is_top() { -AXIS_CENTER_LIFT } else { AXIS_CENTER_LIFT };
-        c + vec2(0.0, lift)
+        let lift = AXIS_CENTER_LIFT * compass_scale(axis);
+        c + vec2(0.0, if app.preferences.navigator_position.is_top() { -lift } else { lift })
     } else {
         c
     }
 }
 
-/// How far the signed-axis compass is lifted inside its reserved box.
+/// How far the signed-axis compass is lifted inside its reserved box, at Normal size.
 pub(crate) const AXIS_CENTER_LIFT: f32 = 4.0;
+
+/// How large the signed-axis compass is drawn in its reserved box `axis` (1: Normal size).
+fn compass_scale(axis: Rect) -> f32 {
+    axis.width() / axis_view_size(crate::prefs::NavigatorStyle::Axes, crate::prefs::NavigatorSize::Normal)
+}
 
 fn compass_enabled(app: &SolveApp) -> bool {
     let views = &app.docs.views;
@@ -19316,7 +19378,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
         .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
-            let size = axis_view_size(crate::view_gizmo::style(app));
+            let size = axis_view_size(crate::view_gizmo::style(app), app.preferences.navigator_size);
             let pos = app.preferences.navigator_position;
             let x = if pos.is_left() { rect.left() } else { rect.right() - size };
             let y = if pos.is_top() { rect.top() } else { rect.bottom() - size };
@@ -19325,7 +19387,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
     // The edge bar leaves the native caption controls visible over the canvas.
     app.shell.top_bar_overlays[2].filter(|caption| caption.intersects(axis)).map_or(axis, |caption| {
         let available = (rect.bottom() - axis.bottom()).max(0.0);
-        let offset = (caption.bottom() - axis.top() + AXIS_CENTER_LIFT).clamp(0.0, available);
+        let offset = (caption.bottom() - axis.top() + AXIS_CENTER_LIFT * compass_scale(axis)).clamp(0.0, available);
         axis.translate(vec2(0.0, offset))
     })
 }
@@ -19339,12 +19401,12 @@ fn view_axes(cam: &Camera) -> crate::view_compass::ViewAxes {
 /// Six signed world axes, sorted back to front so overlapping tips have one owner (for checks).
 #[cfg(test)]
 fn axis_tips(cam: &Camera, c: Pos2) -> Vec<crate::view_compass::Tip> {
-    crate::view_compass::tips(&view_axes(cam), c)
+    crate::view_compass::tips(&view_axes(cam), c, 1.0)
 }
 
 #[cfg(test)]
 fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
-    crate::view_compass::hit(tips, p)
+    crate::view_compass::hit(tips, p, 1.0)
 }
 
 /// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
@@ -19434,17 +19496,19 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
 }
 
 fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_view: bool) {
-    if !axis_rect(app, rect).is_positive() || !axis_rect(app, rect).is_finite() {
+    let axis = axis_rect(app, rect);
+    if !axis.is_positive() || !axis.is_finite() {
         app.viewport.axis_drag = None;
         crate::scenario::publish_count("axis_view_highlights", 0.0);
         return;
     }
-    crate::scenario::publish_rect("axis_view:outer", axis_rect(app, rect));
+    crate::scenario::publish_rect("axis_view:outer", axis);
     let orbiting = axis_view_orbit(app, ui, rect, false);
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let compass = crate::view_compass::Compass {
         clip: rect,
         centre: axis_center(app, rect),
+        scale: compass_scale(axis),
         axes: view_axes(&app.cam),
         hover: (!dragging)
             .then(|| ui.input(|i| i.pointer.hover_pos()))

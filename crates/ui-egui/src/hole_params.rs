@@ -205,7 +205,7 @@ pub(crate) fn one_step(undo: &mut Vec<Snapshot>, last: Option<StepId>) {
     let Some(kept) = kept.filter(|kept| undo.len() > kept + 1) else { return };
     let label = undo.last().map(|step| step.label.clone());
     let steps = undo.iter().skip(kept).map(|step| step.steps).sum();
-    undo.truncate(kept + 1);
+    crate::undo_merge::fold_into(undo, kept + 1);
     if let (Some(first), Some(label)) = (undo.last_mut(), label) {
         (first.label, first.steps) = (label, steps);
     }
