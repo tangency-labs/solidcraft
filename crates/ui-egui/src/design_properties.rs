@@ -14,6 +14,7 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+use cad_geom::circle_points::chorded_circle;
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
@@ -368,18 +369,34 @@ pub fn close_object(app: &mut SolveApp) {
 }
 
 /// The principal axis pointed out in the Properties window and in the view at once (#45711), by its
-/// place (from 0): the one whose row or moment is under the pointer or has the keyboard focus, else
-/// the one whose line is under the pointer, else the one kept by a click on its number.
+/// place (from 0): the one whose row, moment or line is under the pointer, else the one whose value
+/// or number has the keyboard focus, else the one kept by a click on its number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AxisFocus {
     row: Option<usize>,
     line: Option<usize>,
+    /// The line under the pointer in the views drawn so far this frame, from the one view that has
+    /// the pointer; `line` follows it when all are drawn ([`views_drawn`]).
+    line_now: Option<usize>,
+    focus: Option<usize>,
     kept: Option<usize>,
 }
 
 impl AxisFocus {
     fn lit(self) -> Option<usize> {
-        self.row.or(self.line).or(self.kept)
+        self.row.or(self.line).or(self.focus).or(self.kept)
+    }
+}
+
+/// After the window drew all its views: the axis whose line is under the pointer is the one a view
+/// found this frame, so none stays when the pointer left them all or its view closed.
+pub(crate) fn views_drawn(app: &mut SolveApp, ctx: &egui::Context) {
+    let axis = &mut app.menu.props_axis;
+    let now = axis.line_now.take();
+    if axis.line != now {
+        // The views drawn before the one with the pointer show the change in the next frame.
+        axis.line = now;
+        ctx.request_repaint();
     }
 }
 
@@ -808,12 +825,7 @@ const CIRCLE_SIDES: usize = 64;
 /// screen: any direction in it is as good as the two the reply names.
 fn shared_circle(principal: &Principal, across: usize, centre: Vec3, reach: f64, proj: &Proj) -> Option<Vec<egui::Pos2>> {
     let [u, v] = [(across + 1) % 3, (across + 2) % 3].map(|n| principal.axes[n] * reach);
-    (0..CIRCLE_SIDES)
-        .map(|i| {
-            let angle = std::f64::consts::TAU * i as f64 / CIRCLE_SIDES as f64;
-            proj.to_screen(centre + u * angle.det_cos() + v * angle.det_sin())
-        })
-        .collect()
+    chorded_circle(centre, u, v, CIRCLE_SIDES).into_iter().map(|p| proj.to_screen(p)).collect()
 }
 
 /// While the Properties window is open: its centre of mass, with each principal axis standing
@@ -830,15 +842,19 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
     let pointer = ctx.input(|i| (!i.pointer.any_down()).then(|| i.pointer.hover_pos()).flatten());
     let pointer = pointer.filter(|p| painter.clip_rect().contains(*p) && ctx.layer_id_at(*p) == Some(painter.layer_id()));
     let tk = solidcraft_theme::Tokens::view();
-    let mut line = None;
     if let Some(principal) = &principal {
         let circle = principal.across().and_then(|across| shared_circle(principal, across, centre, reach, proj));
         let tips = [0, 1, 2].map(|n| principal.is_unique(n).then(|| proj.to_screen(centre + principal.axes[n] * reach)).flatten());
+        let mut line = app.menu.props_axis.line;
+        // Only the view with the pointer says which line is under it.
         if let Some(p) = pointer {
-            let nearest = |line: &[egui::Pos2]| line.windows(2).map(|s| crate::viewport::seg_dist(p, s[0], s[1])).fold(f32::INFINITY, f32::min);
-            let lines = tips.iter().enumerate().filter_map(|(n, tip)| Some((n, nearest(&[at, (*tip)?]))));
-            let circles = circle.iter().zip(principal.across()).map(|(c, across)| ((across + 1) % 3, nearest(c)));
+            let away = |a: egui::Pos2, b: egui::Pos2| crate::viewport::seg_dist(p, a, b);
+            let lines = tips.iter().enumerate().filter_map(|(n, tip)| Some((n, away(at, (*tip)?))));
+            // Its sides, from the last corner back to the first too.
+            let sides = |c: &[egui::Pos2]| c.iter().zip(c.iter().cycle().skip(1)).map(|(a, b)| away(*a, *b)).fold(f32::INFINITY, f32::min);
+            let circles = circle.iter().zip(principal.across()).map(|(c, across)| ((across + 1) % 3, sides(c)));
             line = lines.chain(circles).filter(|(_, d)| *d <= LINE_REACH).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n);
+            app.menu.props_axis.line_now = line;
         }
         let lit = AxisFocus { line, ..app.menu.props_axis }.lit();
         let look = |n: usize| {
@@ -869,11 +885,6 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
             mark.paint(painter, tip, tk.panel);
             named(tip + gap, axis_label(n), mark.colour);
         }
-    }
-    if line != app.menu.props_axis.line {
-        // The window's rows are drawn from it.
-        app.menu.props_axis.line = line;
-        ctx.request_repaint();
     }
     painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
     painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
@@ -1042,7 +1053,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let inertia = inertia_rows(app, &v);
     let principal = Principal::of(&v);
     let mut axis = app.menu.props_axis;
-    let mut pointed = None;
+    let mut pointed = Pointed::default();
     let note = tr!("ui.properties.inertia_note", unit = unit);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
     let unavailable = inertia.is_empty()
@@ -1115,9 +1126,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 });
             }
         });
-    if axis.row != pointed {
+    if (axis.row, axis.focus) != (pointed.pointer, pointed.focus) {
         // The view draws the axis from it, and is drawn before the window.
-        axis.row = pointed;
+        (axis.row, axis.focus) = (pointed.pointer, pointed.focus);
         ctx.request_repaint();
     }
     app.menu.props_axis = axis;
@@ -1126,6 +1137,26 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
+    }
+}
+
+/// The principal axes the rows drawn so far point out: one by the pointer, one by the keyboard
+/// focus. Apart, so a focused row drawn later does not take over from the one under the pointer.
+#[derive(Default)]
+struct Pointed {
+    pointer: Option<usize>,
+    focus: Option<usize>,
+}
+
+impl Pointed {
+    /// `response` is a value or number of the `n`th axis.
+    fn note(&mut self, response: &egui::Response, n: usize) {
+        if response.hovered() {
+            self.pointer = Some(n);
+        }
+        if response.has_focus() {
+            self.focus = Some(n);
+        }
     }
 }
 
@@ -1138,23 +1169,21 @@ fn inertia_row(
     row: &InertiaRow,
     principal: Option<&Principal>,
     axis: &mut AxisFocus,
-    pointed: &mut Option<usize>,
+    pointed: &mut Pointed,
     copy_hint: &str,
 ) -> bool {
     let colours = solidcraft_theme::Tokens::get().principal_axes();
     let lit = axis.lit();
     let marked = principal.is_some_and(Principal::is_shown);
     let mut copied = false;
-    let mut mark = |ui: &mut egui::Ui, n: usize, pointed: &mut Option<usize>| {
+    let mut mark = |ui: &mut egui::Ui, n: usize, pointed: &mut Pointed| {
         let on = principal.is_some_and(|p| p.together(n, lit));
         let look = ui_kit::NumberMark { number: n + 1, colour: colours[n], lit: on, kept: axis.kept == Some(n) };
         let response = ui_kit::number_mark(ui, &look, &axis_label(n), tr!("ui.properties.axis_mark_tip"));
         if response.clicked() {
             axis.kept = (axis.kept != Some(n)).then_some(n);
         }
-        if response.hovered() || response.has_focus() {
-            *pointed = Some(n);
-        }
+        pointed.note(&response, n);
     };
     // Each moment under the number of its axis: beside it, a long value would be cut off.
     if marked && row.marks == Marks::Cells {
@@ -1190,8 +1219,8 @@ fn inertia_row(
                     let name = cell_name(&row.label, count, i, cell);
                     let (response, was_copied) = ui_kit::copy_cell_response(ui, cell, &name, true, copy_hint);
                     copied |= was_copied;
-                    if response.hovered() || response.has_focus() {
-                        *pointed = about.or(*pointed);
+                    if let Some(n) = about {
+                        pointed.note(&response, n);
                     }
                 });
             }
@@ -1202,7 +1231,7 @@ fn inertia_row(
     if let Marks::Row(n) = row.marks
         && ui.rect_contains_pointer(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), area.top()), area.max))
     {
-        *pointed = Some(n);
+        pointed.pointer = Some(n);
     }
     copied
 }
@@ -1671,7 +1700,7 @@ mod tests {
             h.frame_with(key(egui::Key::Tab));
             h.frame_with(vec![egui::Event::PointerGone]);
             h.frames(2);
-            seen.extend(h.app.menu.props_axis.row);
+            seen.extend(h.app.menu.props_axis.focus);
             seen.dedup();
             if seen.len() > 8 {
                 break;
@@ -1679,6 +1708,85 @@ mod tests {
         }
         // The three numbers, the three moments, then the three rows.
         assert!(seen.windows(9).any(|s| s == [0, 1, 2, 0, 1, 2, 0, 1, 2]), "{seen:?}");
+    }
+
+    /// The pointer wins over the keyboard focus, also over one on a row drawn after the one it is on.
+    #[test]
+    fn the_pointer_points_out_an_axis_before_the_focus() {
+        let mut h = measured(&[("solid.box", json!({"length": 10, "width": 20, "height": 30}))], None);
+        let key = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        let focused = |h: &Harness| {
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            tree.nodes.iter().any(|(id, n)| *id == tree.focus && n.label().is_some_and(|l| l.starts_with("Principal axis 3 3:")))
+        };
+        h.frame_with(vec![egui::Event::PointerGone]);
+        for _ in 0..250 {
+            h.frame_with(key(egui::Key::Tab));
+            h.frames(2);
+            if focused(&h) {
+                break;
+            }
+        }
+        assert_eq!((focused(&h), h.app.menu.props_axis.lit()), (true, Some(2)));
+        for (name, n) in [("Principal moments 1:", 0), ("Principal axis 2 2:", 1)] {
+            let value = at(&h, name);
+            point_at(&mut h, value);
+            assert_eq!((focused(&h), h.app.menu.props_axis.lit()), (true, Some(n)), "{name}");
+            assert_eq!(heavy(&h, n).len(), 1, "{name}");
+        }
+        h.frame_with(vec![egui::Event::PointerGone]);
+        h.frames(2);
+        assert_eq!(h.app.menu.props_axis.lit(), Some(2), "the focus again");
+    }
+
+    /// With two views, the one under the pointer says which line is pointed at, whichever is drawn
+    /// last; both show it. It goes when the pointer leaves the views and when its view closes.
+    #[test]
+    fn the_view_with_the_pointer_points_out_the_axis_in_every_view() {
+        let mut h = measured(&[("solid.box", json!({"length": 10, "width": 20, "height": 30}))], None);
+        assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+        h.frames(4);
+        let moment = at(&h, "Principal moments 2:");
+        point_at(&mut h, moment);
+        let lines = heavy(&h, 1);
+        assert_eq!(lines.len(), 2, "one in each view");
+        let card = h.app.viewport.cards[0].1;
+        let on = lines.iter().map(|[from, to]| *from + (*to - *from) * 0.7).collect::<Vec<_>>();
+        assert_eq!(on.iter().filter(|p| card.contains(**p)).count(), 1, "{on:?} {card:?}");
+        for p in &on {
+            point_at(&mut h, *p);
+            assert_eq!((h.app.menu.props_axis.line, heavy(&h, 1).len()), (Some(1), 2), "at {p:?}");
+            h.frame_with(vec![egui::Event::PointerGone]);
+            assert_eq!(h.app.menu.props_axis.line, None, "gone from {p:?}");
+            h.frames(2);
+            assert!(heavy(&h, 1).is_empty());
+        }
+        let in_card = on.into_iter().find(|p| card.contains(*p)).unwrap();
+        point_at(&mut h, in_card);
+        assert_eq!(h.app.menu.props_axis.line, Some(1));
+        crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::Single);
+        h.frames(3);
+        assert!(!crate::view_tiles::shown(&h.app));
+        assert_eq!((h.app.menu.props_axis.lit(), heavy(&h, 1).len()), (None, 0), "its view is closed");
+    }
+
+    /// The circle for two equal moments is pointed at all the way round, its last side too.
+    #[test]
+    fn every_side_of_the_circle_points_out_the_equal_moments() {
+        let mut h = measured(&[("solid.cylinder", json!({"radius": 4, "height": 40}))], None);
+        // From above, close, and to the right of the window.
+        let top = std::f64::consts::FRAC_PI_2;
+        h.call("ui.camera", json!({"target": [-20.0, 0.0, 20.0], "yaw": 0.0, "pitch": top, "distance": 60.0}));
+        h.frames(3);
+        let sides = |p: &egui::epaint::PathShape| p.closed && p.points.len() == super::CIRCLE_SIDES;
+        let corners = h.shapes.iter().find_map(|s| if let egui::Shape::Path(p) = &s.shape { sides(p).then(|| p.points.clone()) } else { None });
+        let corners = corners.unwrap();
+        for (a, b) in [(0, 1), (62, 63), (63, 0)] {
+            let (a, b) = (corners[a], corners[b]);
+            assert!(a.distance(b) > 2.5 * super::LINE_REACH, "only the side itself is in reach: {a:?} {b:?}");
+            point_at(&mut h, a + (b - a) * 0.5);
+            assert_eq!((h.app.menu.props_axis.line, circles(&h)), (Some(1), vec![4.0]), "{a:?} {b:?}");
+        }
     }
 
     /// Two equal moments share a plane: a circle in the view and words in the rows, no axis picked
