@@ -2016,6 +2016,60 @@ fn a_dialog_whose_plane_came_back_under_another_number_keeps_the_saved_planes() 
     }
 }
 
+/// A section saved again under the dialog opened on it, with another cut on show that it takes in, and such
+/// a save undone: its planes get other numbers. Save moves the plane the dialog was opened on, and the
+/// others stay. Opened while it was off show, it put that plane in place of the one taken in.
+#[test]
+fn a_dialog_on_a_section_saved_again_keeps_its_other_planes() {
+    for case in ["saved again", "opened off show, saved again", "save undone"] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15})).unwrap();
+        let show = |h: &mut Harness| crate::browser::set_saved_section_shown(&mut h.app, "Pair", true);
+        let save = |h: &mut Harness| drop(h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap());
+        match case {
+            "saved again" => {
+                show(&mut h);
+                crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+                h.frames(3);
+                save(&mut h);
+            }
+            "opened off show, saved again" => {
+                crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+                h.frames(3);
+                show(&mut h);
+                save(&mut h);
+            }
+            _ => {
+                show(&mut h);
+                save(&mut h);
+                crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+                h.frames(3);
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+        h.frames(3);
+        let before = planes_of(&h, "Pair");
+        assert_eq!(before.len(), if case == "save undone" { 2 } else { 3 }, "{case}");
+        set_offset(&mut h, "4 mm");
+        ok(&mut h);
+        let after = planes_of(&h, "Pair");
+        assert_eq!(after.len(), before.len(), "{case}");
+        for (was, is) in before.iter().zip(&after) {
+            if was.normal.z.abs() > 0.999 {
+                assert!((is.origin.z.abs() - 4.0).abs() < 1e-9 && is.normal.z.abs() > 0.999, "{case}: {is:?}");
+            } else {
+                assert_eq!(was, is, "{case}");
+            }
+        }
+        assert_eq!(saved_names(&h), [("Pair".to_string(), before.len())], "{case}");
+    }
+}
+
 /// The dialog's plane gone from view and its number another cut's, where six cuts are on show, as many as
 /// a section takes: Save says so, and nothing is saved or lost. With one cut less it saves.
 #[test]

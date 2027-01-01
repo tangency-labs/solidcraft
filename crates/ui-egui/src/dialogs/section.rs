@@ -129,9 +129,26 @@ pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft
             std::iter::once(name).chain(before).find_map(|name| sections.iter().filter(same).find(|x| x.name == name))
         }
     }?;
-    let plane = d.extra.get("saved_plane").and_then(Value::as_u64);
-    let opened = plane.is_none_or(|plane| found.planes.iter().any(|p| p.id == plane));
+    let opened = d.extra.get("saved_plane").is_none_or(|kept| plane_now(found, kept).is_some());
     (opened || !matches!(d.kind, Kind::Section { edit: None, .. })).then_some(found)
+}
+
+/// The number that `kept`, a plane of the saved section as the dialog was opened on it, has in the section
+/// now. Saving the section again gives its planes new numbers and Undo the old ones, so it is known by what
+/// it cuts, or by what it follows, which a changed design moves. `None` where the section has it no more.
+fn plane_now(saved: &solidcraft_engine::doc::SavedSection, kept: &serde_json::Value) -> Option<u64> {
+    use solidcraft_engine::doc::SavedSectionPlane;
+    let kept: SavedSectionPlane = serde_json::from_value(kept.clone()).ok()?;
+    let same = |p: &&SavedSectionPlane| {
+        p.slice == kept.slice
+            && match (&p.attachment, &kept.attachment) {
+                (None, None) => cad_geom::plane_geom::same_half_space((p.origin, p.normal), (kept.origin, kept.normal)),
+                (Some(a), Some(b)) => a.support == b.support && a.local == b.local && a.pivot == b.pivot && a.offset == b.offset && a.flip == b.flip,
+                _ => false,
+            }
+    };
+    let planes = || saved.planes.iter().filter(same);
+    planes().find(|p| p.id == kept.id).or_else(|| planes().next()).map(|p| p.id)
 }
 
 pub(super) fn on_show(s: &Session, id: u64) -> bool {
@@ -145,7 +162,8 @@ pub(super) fn on_show(s: &Session, id: u64) -> bool {
 fn edited(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Option<u64> {
     let s = &app.session;
     let edit = edit.filter(|id| on_show(s, *id) || !d.extra.contains_key("saved") || saved_now(s, d).is_some())?;
-    let now = d.extra.get("edited_plane").and_then(serde_json::Value::as_u64).zip(saved_now(s, d)).and_then(|(own, saved)| {
+    let now = d.extra.get("edited_plane").zip(saved_now(s, d)).and_then(|(kept, saved)| {
+        let own = plane_now(saved, kept)?;
         let shown = s.section.iter().chain(&s.section_hidden).map(|c| c.id);
         std::iter::once(edit).chain(shown).find(|id| super::saved_plane_of(app, &saved.name, *id) == Some(own))
     });
@@ -164,16 +182,15 @@ pub(super) struct Target {
 }
 
 pub(super) fn target(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Target {
-    use serde_json::Value;
     let s = &app.session;
     let replace = edited(app, d, edit);
     let saved = saved_now(s, d);
     let over = match replace {
         Some(id) => saved.and_then(|saved| super::saved_plane_of(app, &saved.name, id)),
-        None => saved.and(d.extra.get("saved_plane")).and_then(Value::as_u64),
+        None => saved.zip(d.extra.get("saved_plane")).and_then(|(saved, kept)| plane_now(saved, kept)),
     };
-    let own = d.extra.get("edited_plane").and_then(Value::as_u64).filter(|_| replace.is_some());
-    let other = over.is_none() || own.is_some_and(|own| over != Some(own));
+    let kept = d.extra.get("edited_plane").filter(|_| replace.is_some());
+    let other = over.is_none() || saved.zip(kept).is_some_and(|(saved, kept)| over != plane_now(saved, kept));
     if other && would_drop_planes(s, d, replace) {
         return Target { replace: None, over: None, apart: true };
     }
@@ -191,10 +208,13 @@ fn would_drop_planes(s: &Session, d: &Dialog, edit: Option<u64>) -> bool {
 /// A saved section was deleted in the dialog's list, and its planes left the section with it. A dialog
 /// that was editing one of them goes on as a new plane, and no longer saves over the section it was
 /// opened on if that is gone or has other planes (#32599).
-pub(crate) fn saved_deleted(s: &Session, d: &mut Dialog) {
+pub(crate) fn saved_deleted(app: &SolveApp, d: &mut Dialog) {
+    let s = &app.session;
+    let Kind::Section { edit: now, .. } = &d.kind else { return };
+    let gone = now.is_some() && !edited(app, d, *now).is_some_and(|id| on_show(s, id));
     let mut lost = false;
     if let Kind::Section { edit, .. } = &mut d.kind
-        && edit.is_some_and(|id| !on_show(s, id))
+        && gone
     {
         *edit = None;
         lost = true;

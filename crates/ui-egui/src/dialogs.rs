@@ -12424,12 +12424,16 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     keep_saved_plane(app, d);
 }
 
-/// Keeps which plane of its saved section the dialog edits. The number that plane has on show can go to
-/// another one while the dialog is open.
+/// Keeps which plane of its saved section the dialog edits, as it is saved: the numbers that plane has on
+/// show and in the saved section can go to others while the dialog is open.
 fn keep_saved_plane(app: &SolveApp, d: &mut Dialog) {
     let Kind::Section { edit: Some(edit), .. } = d.kind else { return };
-    if let Some(plane) = section::saved_now(&app.session, d).and_then(|saved| saved_plane_of(app, &saved.name, edit)) {
-        d.extra.insert("edited_plane".into(), json!(plane));
+    let plane = section::saved_now(&app.session, d).and_then(|saved| match &saved.planes[..] {
+        [only] => Some(json!(only)),
+        planes => saved_plane_of(app, &saved.name, edit).and_then(|id| planes.iter().find(|p| p.id == id)).map(|p| json!(p)),
+    });
+    if let Some(plane) = plane {
+        d.extra.insert("edited_plane".into(), plane);
     }
 }
 
@@ -12786,7 +12790,9 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         section::open_saved(&app.session, &mut d, name);
         // A box opens as one: saved by a plane instead, it is the one plane the window shows.
         if saved.planes.len() > 1 && boxed.is_none() {
-            d.extra.insert("saved_plane".into(), json!(p.id));
+            // As the design keeps it, not as it is shown.
+            let kept = app.session.saved_section_plane(saved.id, p.id).unwrap_or(p);
+            d.extra.insert("saved_plane".into(), json!(kept));
         }
     }
     app.dialog = Some(d);

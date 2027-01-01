@@ -3230,7 +3230,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
                     crate::dialogs::section::renamed_without_id(&app.session, d, &name);
                 }
                 if deleted {
-                    crate::dialogs::section::saved_deleted(&app.session, d);
+                    crate::dialogs::section::saved_deleted(app, d);
                 }
             }
             Err(e) => draft.error = e,
