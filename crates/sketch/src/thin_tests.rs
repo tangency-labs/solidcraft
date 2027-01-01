@@ -1121,3 +1121,80 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
         close(a.area(), b.area());
     }
 }
+
+/// Kept along its chain, a wall's `left` is the chain's left whichever way the chain bends, where
+/// [`thin_wall_regions`] turns the chain to bend left; the thickness, area and shape are the same.
+#[test]
+fn a_wall_along_its_chain_keeps_its_side_when_the_bend_turns() {
+    for y in [12.0, 10.0, 8.0] {
+        let bent = vec![line([0.0, 10.0], [20.0, 10.0]), line([20.0, 10.0], [40.0, y])];
+        let left = crate::thin_wall_regions_along(&bent, 2.0, 0.0).unwrap();
+        let right = crate::thin_wall_regions_along(&bent, 0.0, 2.0).unwrap();
+        assert_eq!((left.len(), right.len()), (1, 1));
+        let (above, below) = (Vec2::new(10.0, 11.0), Vec2::new(10.0, 9.0));
+        assert!(left[0].contains(above) && !left[0].contains(below), "y = {y}");
+        assert!(right[0].contains(below) && !right[0].contains(above), "y = {y}");
+        // Turned to bend left, the inside is above only where the chain bends up.
+        let inside = thin_wall_regions(&bent, 2.0, 0.0).unwrap();
+        assert_eq!(inside[0].contains(above), y >= 10.0, "y = {y}");
+        // Both walls together are the wall 2 to each side.
+        let both: f64 = thin_wall_regions(&bent, 2.0, 2.0).unwrap().iter().map(|r| r.area()).sum();
+        close(left[0].area() + right[0].area(), both);
+    }
+}
+
+/// The two sides of a one-sided spline wall are two walls: the piece on the curve itself counts as
+/// the side without thickness, not as whichever side rounding puts it on.
+#[test]
+fn a_one_sided_spline_walls_two_sides_are_told_apart() {
+    let s = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(10.0, 8.0), p2: Vec2::new(20.0, -8.0), p3: Vec2::new(30.0, 0.0) };
+    let curves = [vec![s]];
+    for (left, right) in [(1.0, 0.0), (0.0, 1.0)] {
+        let regions = crate::thin_wall_regions_along(&curves, left, right).unwrap();
+        assert_eq!(regions.len(), 1);
+        let owners = crate::offset_owners_along(&curves, &regions[0], left, right);
+        let mut sides = [0, 0];
+        for (seg, owner) in owners.iter().filter(|(seg, _)| !matches!(seg, Seg2::Line { .. })) {
+            let on_curve = distance(&curves, seg.point_at(0.5)) < 1e-3;
+            assert_eq!(*owner, Some((0, (left > right) != on_curve)), "{left} left, {right} right: {seg:?}");
+            sides[usize::from(on_curve)] += 1;
+        }
+        assert!(sides[0] > 0 && sides[1] > 0, "{sides:?}");
+    }
+}
+
+/// #8649: the boxes a wall's regions close to. A ring in a ring closes the space between them and
+/// leaves its own open; a third ring in there is a box of its own; an open wall inside stands in
+/// the room, one beside goes round nothing.
+#[test]
+fn walls_close_to_boxes_by_what_stands_in_what() {
+    let ring = |r: f64| [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start, sweep: PI }]);
+    let disk = |r: f64| PI * r * r;
+    let boxes = |curves: &[Vec<Seg2>]| crate::closable_walls(&thin_wall_regions(curves, 1.0, 1.0).unwrap());
+    let areas = |curves: &[Vec<Seg2>]| {
+        let mut all: Vec<(f64, Vec<f64>)> = boxes(curves).iter().map(|w| (w.filled.area(), w.rooms.iter().map(|r| r.area()).collect())).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all
+    };
+    let mut curves = ring(30.0).to_vec();
+    curves.extend(ring(20.0));
+    let two = areas(&curves);
+    assert_eq!(two.len(), 1);
+    close(two[0].0, disk(31.0) - disk(19.0));
+    assert_eq!(two[0].1.len(), 1);
+    close(two[0].1[0], disk(29.0) - disk(21.0));
+    curves.extend(ring(10.0));
+    let three = areas(&curves);
+    assert_eq!(three.len(), 2);
+    close(three[1].0, disk(11.0));
+    close(three[1].1[0], disk(9.0));
+    // Two rooms, a wall in one of them and a wall beside.
+    let mut rooms = rectangle();
+    rooms.extend([line([20.0, 0.0], [20.0, 20.0]), line([5.0, 10.0], [15.0, 10.0]), line([60.0, 0.0], [60.0, 20.0])]);
+    let walls = areas(&rooms);
+    assert_eq!(walls.len(), 2);
+    close(walls[0].0, 42.0 * 22.0);
+    close(walls[0].1.iter().sum(), 2.0 * 18.0 * 18.0 - 20.0);
+    close(walls[1].0, 40.0);
+    assert!(walls[1].1.is_empty());
+}

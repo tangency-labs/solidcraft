@@ -153,8 +153,7 @@ pub(crate) fn refresh(app: &mut SolveApp, ctx: &egui::Context, fresh_input: bool
 #[cfg(not(target_arch = "wasm32"))]
 fn ask_beside(mut copy: Session) -> Option<Receiver<Reply>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("link-badges".into())
+    solidcraft_engine::kernel::kernel_thread("link-badges")
         .spawn(move || {
             let _ = tx.send(copy.execute("component.links", &json!({})).map_err(|e| e.to_string()));
         })

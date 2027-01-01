@@ -55,7 +55,7 @@ pub(crate) mod contact_sweep;
 mod route_check;
 #[path = "routes.rs"]
 mod routes;
-pub(crate) use routes::route_id;
+pub(crate) use routes::{CableJunctions, Elsewhere, route_id};
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -253,6 +253,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.guide", "Round the Cable by an Edge", crate::checked!("route.guide", routes::guide))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::routes::RouteGuideReadParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteGuided>)
+        .params(routes::GUIDE_DOC),
     CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
         .icon("checkpoint")
         .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())
@@ -679,7 +685,7 @@ fn keeps_value(doc: &solidcraft_doc::Document, id: u64) -> bool {
 /// `given` values (joint, index) are driven; in a closed loop the others follow. Returns the
 /// answer and the last solve.
 pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], given: &BTreeSet<(u64, usize)>) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default())
+    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default(), None)
 }
 
 enum Drive {
@@ -705,14 +711,17 @@ pub(crate) const FRAME: &str = "frame";
 
 /// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
 /// of samples or work, or `frame` of its checks, as `joint.drive` with `stop_at_budget` does: a
-/// reach's step goes as far as the checks allow, and the next goes on from there.
+/// reach's step goes as far as the checks allow, and the next goes on from there. `layout`: the
+/// joint graph laid out for the reach's step ([`joints::SharedLayout`]), which the drive's positions
+/// are solved on where it serves the design.
 pub(crate) fn drive_with_contact_to_budget(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
     frame: &FrameChecks,
+    layout: &mut joints::SharedLayout,
 ) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::SampleToBudget, frame)
+    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::SampleToBudget, frame, Some(layout))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -730,7 +739,8 @@ pub fn drives_solved() -> usize {
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}. `kept`: the values a closed loop leaves where they are,
 /// though nothing drives them (`joint.drive`'s `keep`). `frame`: the positions it may still check,
-/// as [`drive_with_contact_to_budget`] takes them.
+/// as [`drive_with_contact_to_budget`] takes them; `layout`, the joint graph laid out for the step
+/// it is part of, as that takes it.
 fn drive_with_contact_within(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
@@ -738,6 +748,7 @@ fn drive_with_contact_within(
     kept: &joints::Held,
     drive: Drive,
     frame: &FrameChecks,
+    layout: Option<&mut joints::SharedLayout>,
 ) -> Result<(Value, joints::Solution)> {
     #[cfg(any(test, feature = "test-support"))]
     DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
@@ -790,7 +801,7 @@ fn drive_with_contact_within(
     let state = s.model.state();
     let held_contents = if baseline.assembly.contact_enabled { baseline.held_joints(&state) } else { Vec::new() };
     let prepared = std::cell::RefCell::new(if baseline.assembly.contact_enabled {
-        joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
+        joints::Prepared::new_on(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents, layout)
     } else {
         None
     });
@@ -837,6 +848,8 @@ fn drive_with_contact_within(
     };
     let mut check_connections = apply;
     let mut place = |s: &mut Session, t: f64, cams: &CamTables| {
+        #[cfg(test)]
+        contact_sweep::counts::placed_at(t);
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
@@ -905,6 +918,8 @@ fn drive_with_contact_within(
     let mut ran: Option<&'static str> = None;
     let mut budget_lo: Option<f64> = None;
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
+        // Pairs the session's last drive found clear are not decided again where their bodies still stand.
+        cache.recall(s);
         // Where the joints are driven to: placed on the drive's own design and kept, then the design put
         // back where it starts. Placed on a copy of the session, the copy and its design were made and
         // dropped for that one placement.
@@ -1099,6 +1114,8 @@ fn drive_with_contact_within(
             } else {
                 sol = set(s, 1.0);
             }
+            #[cfg(test)]
+            contact_sweep::counts::spent(checked, &spent);
         } else if ran.is_some() {
             // The check at the start ran out: nothing past it is known clear.
             budget_lo = Some(0.0);
@@ -1106,6 +1123,7 @@ fn drive_with_contact_within(
         } else {
             sol = set(s, 1.0);
         }
+        cache.keep(s);
     } else {
         sol = set(s, 1.0);
     }
@@ -1265,7 +1283,7 @@ pub fn drive_joint(
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
-    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default())
+    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default(), None)
 }
 
 /// Drive exactly one coordinate, letting the other values follow loops (all but the `kept` ones)
@@ -1279,7 +1297,7 @@ pub fn drive_joint_index(
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
     let given = [(id, index)].into_iter().collect();
-    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default())
+    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default(), None)
 }
 
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
@@ -1764,10 +1782,41 @@ pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: 
     false
 }
 
+/// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
+/// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
+#[derive(Default)]
+pub(super) struct Positions {
+    names: String,
+    /// Where each name ends in `names`.
+    ends: Vec<usize>,
+    worlds: Vec<Mat>,
+}
+
+impl Positions {
+    fn len(&self) -> usize {
+        self.worlds.len()
+    }
+
+    fn name(&mut self, name: &str) {
+        self.names.push_str(name);
+        self.ends.push(self.names.len());
+    }
+
+    fn push(&mut self, name: &str, world: Mat) {
+        self.name(name);
+        self.worlds.push(world);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &Mat)> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts.zip(&self.ends).map(|(start, &end)| self.names.get(start..end).unwrap_or_default()).zip(&self.worlds)
+    }
+}
+
 /// Where each occurrence is: (name, world transform).
-pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let worlds = joints::occurrence_worlds(&s.doc);
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
+pub(super) fn positions(s: &Session) -> Positions {
+    let mut all = Positions { worlds: joints::occurrence_worlds(&s.doc), ..Positions::default() };
+    s.doc.occurrences.iter().for_each(|o| all.name(&o.name));
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
@@ -1775,10 +1824,10 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
     if !posed.is_empty() {
         let names: std::collections::HashMap<u64, &str> = s.doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
         let name = |id: u64| names.get(&id).copied().unwrap_or_default();
-        all.extend(posed.into_iter().map(|copy| {
+        for copy in posed {
             let way: Vec<&str> = std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect();
-            (way.join("/"), copy.world)
-        }));
+            all.push(&way.join("/"), copy.world);
+        }
     }
     all
 }
@@ -1786,27 +1835,24 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
 /// The occurrences placed differently `after` than `before` ([`positions`] of one design, so in
 /// the same order even where two share a name), and the copies of flexible occurrences that
 /// are: one of those that `before` has not got was made since, so it moved.
-pub(super) fn moved<'a>(before: &'a [(String, Mat)], after: &'a [(String, Mat)]) -> impl Iterator<Item = &'a (String, Mat)> {
+pub(super) fn moved<'a>(before: &'a Positions, after: &'a Positions) -> impl Iterator<Item = (&'a str, &'a Mat)> {
     let differs = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
     // The same lists: side by side. A copy was made or given up between them: by name.
-    let aligned = before.len() == after.len() && before.iter().zip(after).all(|((a, _), (b, _))| a == b);
-    let was: std::collections::HashMap<&str, Vec<&Mat>> = if aligned {
-        std::collections::HashMap::new()
-    } else {
-        let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
-        for (name, m) in before {
-            was.entry(name.as_str()).or_default().push(m);
+    let aligned = before.ends == after.ends && before.names == after.names;
+    let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
+    if !aligned {
+        for (name, m) in before.iter() {
+            was.entry(name).or_default().push(m);
         }
-        was
-    };
+    }
     after
         .iter()
         .enumerate()
         .filter(move |(i, (name, a))| {
             if aligned {
-                before.get(*i).is_none_or(|(_, b)| differs(a, b))
+                before.worlds.get(*i).is_none_or(|b| differs(a, b))
             } else {
-                !was.get(name.as_str()).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
+                !was.get(name).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
             }
         })
         .map(|(_, a)| a)
@@ -1996,7 +2042,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let want = values_at(s, &m, clamped, cmd)?;
         let given = keyed(&m);
         let (out, sol) =
-            drive_with_contact_within(s, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
+            drive_with_contact_within(s, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default(), None)?;
         Ok((m, out, sol))
     })();
     let (m, out, sol) = match run_play {
@@ -2029,9 +2075,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);
-    let moved: Vec<&(String, Mat)> = moved(&before, &after).collect();
+    let moved: Vec<(&str, &Mat)> = moved(&before, &after).collect();
     let any_moved = !moved.is_empty();
-    let shown: Vec<&(String, Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
+    let shown: Vec<(&str, &Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
     let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
     let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
@@ -2066,8 +2112,15 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
-    let (out, sol) =
-        drive_with_contact_within(&mut sc, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
+    let (out, sol) = drive_with_contact_within(
+        &mut sc,
+        &want,
+        &given,
+        &joints::Held::new(),
+        Drive::Apply { stop_at_budget: false },
+        &FrameChecks::default(),
+        None,
+    )?;
     // Where each occurrence is shown: its move not captured, else the design's placement. A part an
     // exploded view shows apart keeps the view's shift when the joints move it (the solve carries
     // it in the copy's moves), so the frame shows it where an applied step would.
@@ -2302,7 +2355,7 @@ const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 /// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
 /// says whether that left rows out: it does where a sub-assembly is placed more than once.
 /// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
-fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
+fn export_positions(s: &Session, samples: usize) -> (Positions, bool) {
     let mut all = positions(s);
     if !s.doc.placements_complete() {
         // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
@@ -2325,7 +2378,7 @@ fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
         if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
             return (all, true);
         }
-        all.push((names.join("/"), world));
+        all.push(&names.join("/"), world);
     }
     (all, false)
 }
