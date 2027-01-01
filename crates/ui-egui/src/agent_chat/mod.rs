@@ -4877,6 +4877,18 @@ fn pump_tools_for(
             // What runs after the gate is what the gate decided on: the registered command ids.
             gate::canonicalize(&req.method, &mut req.params);
         }
+        // The agent's tools list the installed plugins when they start, before the first message
+        // (#46392). An agent that reads its tool list only once would otherwise never see them.
+        // Listing reads manifests and runs no plugin; a plugin run still needs a message.
+        if chat.turn.is_none()
+            && req.method == "engine.execute"
+            && req.params["command"] == "plugin.tools"
+            && matches!(gate::request(&req.method, &req.params, 0), gate::Verdict::Run { change: false })
+        {
+            req.app_only = chat.running_kind != Some(agents::Kind::Acp);
+            foreground_held.as_deref_mut().unwrap_or(&mut *out_held).push_back(req);
+            continue;
+        }
         let undo_len = session.undo.len();
         // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan
         // approved with "manually approve edits", each change asks.
