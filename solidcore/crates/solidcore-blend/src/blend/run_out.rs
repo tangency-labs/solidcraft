@@ -4119,8 +4119,8 @@ fn narrow_sides(
 /// than a face beside it: asked to keep the far edge, it then either ends on that edge
 /// ([`plan_past_narrow_side`]) or cuts past it. A face is narrower whose far side is, or that
 /// reaches nowhere as far in from the edge as the chamfer does, where no one edge is its far side:
-/// another step covers part of its foot. `false` for a chamfer that fits its faces, and for any
-/// other edge.
+/// under a sloping top the foot runs askew to the edge. `false` for a chamfer that fits its faces,
+/// and for any other edge.
 ///
 /// # Errors
 /// The kernel's errors from the wedge, the topology walks and the bounding box.

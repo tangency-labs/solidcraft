@@ -19294,25 +19294,33 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
 ///
 /// Where it cannot end there it cuts past as `roll_past` does, and says so:
 /// - a step 30 long against a wall 5 x 30 x 8 (900 + 1200), its edge ending at the wall: 8 x 30;
-/// - the pad with a block 6 x 4 and 2 high (48) against the middle of its foot: 8 x 20;
+/// - a pad 20 long whose top slopes from 2 to 3 high (500), its foot askew to the edge: 8 x sqrt(401);
 /// - the rim of a pocket 20 x 10 and 3 deep (-600), its edge ending in the pocket's corners: 8 x 20.
 #[test]
 fn a_chamfer_keeps_the_foot_of_a_step_that_ends_on_its_plate() {
     let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
-    let pad = ([10, 10, 10], [20, 10, 3], "join");
+    let bx = |corner: [i32; 3], size: [i32; 3], operation: &str| {
+        ("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation}))
+    };
+    let sloping = vec![
+        ("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.line", json!({"points": [[10, 10], [30, 10], [30, 13], [10, 12], [10, 10]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 10, "operation": "join"})),
+    ];
     for (what, steps, edge, whole, kept, cut_past) in [
-        ("pad", vec![pad], [20, 10, 13], 12_600.0, Some(120.0), 160.0),
-        ("ends partway", vec![([0, 10, 10], [25, 10, 3], "join")], [12, 10, 13], 12_750.0, Some(150.0), 200.0),
-        ("across the plate", vec![([0, 10, 10], [40, 10, 3], "join")], [20, 10, 13], 13_200.0, Some(240.0), 320.0),
-        ("against a wall", vec![([0, 10, 10], [30, 10, 3], "join"), ([30, 0, 10], [5, 30, 8], "join")], [20, 10, 13], 14_100.0, None, 240.0),
-        ("block at the foot", vec![pad, ([16, 6, 10], [6, 4, 2], "join")], [20, 10, 13], 12_648.0, None, 160.0),
-        ("pocket", vec![([10, 10, 7], [20, 10, 3], "cut")], [20, 10, 10], 11_400.0, None, 160.0),
+        ("pad", vec![bx([10, 10, 10], [20, 10, 3], "join")], [20.0, 10.0, 13.0], 12_600.0, Some(120.0), 160.0),
+        ("ends partway", vec![bx([0, 10, 10], [25, 10, 3], "join")], [12.0, 10.0, 13.0], 12_750.0, Some(150.0), 200.0),
+        ("across the plate", vec![bx([0, 10, 10], [40, 10, 3], "join")], [20.0, 10.0, 13.0], 13_200.0, Some(240.0), 320.0),
+        ("against a wall", vec![bx([0, 10, 10], [30, 10, 3], "join"), bx([30, 0, 10], [5, 30, 8], "join")], [20.0, 10.0, 13.0], 14_100.0, None, 240.0),
+        ("sloping top", sloping, [20.0, 10.0, 12.5], 12_500.0, None, 8.0 * 401_f64.sqrt()),
+        ("pocket", vec![bx([10, 10, 7], [20, 10, 3], "cut")], [20.0, 10.0, 10.0], 11_400.0, None, 160.0),
     ] {
         for overflow in ["keep_edges", "roll_past"] {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
-            for (corner, size, operation) in &steps {
-                run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation}));
+            for (command, params) in &steps {
+                run(&mut s, command, params.clone());
             }
             assert!(rel(volume(&mut s), whole) < 1e-9, "{what}: {}", volume(&mut s));
             run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": 4, "overflow": overflow}));
