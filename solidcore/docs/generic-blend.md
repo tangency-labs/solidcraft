@@ -889,9 +889,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
   The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
-  (between parallel faces, a box end's sides, the full round and the refusal past it stay the
-  executives'). Chamfers are tried so only after every other construction has refused. Rounds are
-  tried so first: between uneven corners the executives can build one of the two rounds and leave
+  (between parallel faces, the executives handle the full round and the refusal past it
+  while both rounds fit their other faces). Chamfers come here last. Rounds come here first
+  because between uneven corners the executives can build one of the two rounds and leave
   the other edge as it was, without a refusal. A prism runs on along its edge's line, so a boss
   within it would be left floating and a part of the edge nobody picked would be cut (#36478).
   Either is therefore planned only where both edges end on the same two flat faces and the part
@@ -914,6 +914,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (strips side by side, a strip a notch splits) is cut together too, each blend no further than
   the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
   plain notched edge's blend ends at the notch.
+  When a round runs off a face, building it first can put another round on its cylinder
+  or remove the other pick. For convex straight edges with square ends, compare each pair
+  of segments, including diagonally opposite picks. Cut the original sections together
+  when their reaches overlap and one overflows, or when a rail reaches the far end of a
+  meeting pick (`blend::run_out::plan_overlapping_rounds`), unless it ends there and the corner
+  still rounds smoothly (`taken_up_smoothly`). Where every edge of a face
+  is picked, the blend executives size its rim and close it where the rails meet, even
+  if a round runs past a neighbouring face. At a three-edge corner, equal rounds
+  still meet on the corner ball. Where two rounds there end at the far end of the third
+  edge, they roll on round its round, and the executives make that corner or refuse it
+  (`rolls_round_a_pick`): cut together, it would have a crease. If the cuts cannot be trimmed together, refuse
+  with `BandsOverlap`.
   A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
   of the edge that was not picked, it stops at the edge's end and that part stays sharp; where
@@ -986,9 +998,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   as far as the other's rail, and the mitre runs from that crossing to the side edge. Two
   equal chamfers `d` in a notch of angle `a` between planes cross `d / tan(a / 2)` behind
   the vertex. Faces that are not planes are continued along the edge as far as twice that
-  distance, taken between the rails' tangent lines at the vertex (`rails_crossing_behind`:
-  a face that ends there runs on along its tangent), not by a share of their own length,
-  which says nothing of where the rails cross.
+  distance, taken between the rails' tangent lines at the vertex
+  (`tangent_lines_crossing_behind`: a face that ends there runs on along its tangent), not by
+  a share of their own length, which says nothing of where the rails cross.
   Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
   an end face lies between them, bounded by the two side edges. The mitre is the same crease,
   from the rails' crossing on the shared face to where it meets the end face, and each round
@@ -1257,8 +1269,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   are the rails' crossings of three chamfers as the third's size goes to 0, so it is the Facet's
   limit. Neither chamfer runs on over the other, so the order of the picks does not matter and
   two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
-  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`); faces
-  that are not planes are not built (SolidCraft #23136).
+  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`)
+  (SolidCraft #23136). The plane holds the sharp edge only where that edge is a line, whatever
+  its faces are (`a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_plane` in
+  `solidcore-ops/tests/blend_chamfer_corner.rs`). Where it is a curve (an arc where a step
+  meets a cylinder wall), the corner is the cone from X over that curve, from the point on its
+  continuation to the point on it (`create_cone_over_curve`): the sharp edge keeps its place,
+  each line from X to the curve's ends runs along a chamfer, and over a line the cone is that
+  plane (`a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_closed_by_a_cone` there). The
+  edge is a line by its whole curve, not by samples, which a narrow bend between them passes.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an

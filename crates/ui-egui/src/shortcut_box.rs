@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 
 #[cfg(test)]
 use crate::modules::command_search::command_score;
-use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
+use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance, fold};
 pub use crate::modules::command_search::{SearchMatch as Row, score, search};
 use crate::ui_intent::{Act, Intent, Module, NodeId, Phase, ValueData};
 use crate::ui_kit::present::command_search::CommandRow;
@@ -350,7 +350,7 @@ pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
 
 /// The label nearest a query that matched nothing, among the commands search lists.
 fn closest(query: &str, hidden: &BTreeSet<&str>) -> Option<&'static str> {
-    let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
+    let q: Vec<_> = fold(query.trim()).chars().take(128).collect();
     let limit = match q.len() {
         0..=2 => return None,
         3..=4 => 1,
@@ -1480,6 +1480,30 @@ mod tests {
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);
         assert!(command_score("ppl", "Press Pull") > 0);
+        // Accents don't count, in the query or in the name, also over several words.
+        for (query, label) in [
+            ("zmenit vlastnosti", "Změnit vlastnosti dílu"),
+            ("primka", "Přímka"),
+            ("conge", "Congé"),
+            ("Congé", "conge"),
+            ("iceri", "İçeri"),
+            ("kirp", "Kırp"),
+            ("wcisnij", "Wciśnij"),
+            ("zaokraglenie", "Zaokrąglenie"),
+            ("εξωθηση", "Εξώθηση"),
+            ("sor", "Sǿr"),
+            ("cara", "C\u{30c}a\u{301}ra"),
+            ("и\u{306}", "й"),
+        ] {
+            assert!(command_score(query, label) >= 600, "{query}: {label}");
+        }
+        // One fold takes off the accent and then the letter's own stroke or join: design names are
+        // folded once, not twice as above.
+        assert_eq!(fold("ǿ ǽ Ǿ"), "o ae o");
+        // Marks that make another letter still count.
+        assert_eq!(command_score("か", "が"), 0);
+        assert_eq!(command_score("и", "й"), 0);
+        assert_eq!(command_score("и\u{306}", "и"), 0);
         assert_eq!(closest("xyzzy nothing", &BTreeSet::new()), None);
         assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
     }

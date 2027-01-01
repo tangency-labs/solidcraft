@@ -3654,7 +3654,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !crate::dialogs_move::placement_input(inp.accept)
             && !crate::dialogs_move::coordinates::pick_active(self)
             && !crate::dialogs_weld::takes_points(self)
         {
@@ -5742,6 +5742,8 @@ mod face_snap_tests {
         }
         let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // The refusal names the pick that doesn't fit, as its chip does.
+        assert!(refused.contains("Sketch1 · curve l2 is a sketch curve among body edges"), "{refused}");
         // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
         // bulging away in between. Either is meant as itself.
         h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
@@ -5753,6 +5755,34 @@ mod face_snap_tests {
             let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
             assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
         }
+    }
+
+    /// A refused path names the pick of the fewer kind, or the odd body's edge (#39616).
+    #[test]
+    fn a_refused_path_names_the_odd_pick() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, y) in [("Box", 0), ("Other", 100)] {
+            h.app
+                .run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, y, 0], "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 60], [60, 60]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 70], [60, 70]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = |body: &str, index: usize, y: f64| Sel::Edge { body: body.into(), index, point: Vec3::new(60.0, y, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let refused = |picks: &[Sel]| put_path(&h.app, picks, &mut json!({})).unwrap_err();
+        // Two curves and one edge: the edge is the odd one.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0), line("l2")]);
+        assert!(e.contains("Box · edge 3 is a body edge among sketch curves"), "{e}");
+        // As many of each: the curve is named, in the order picked or not.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0)]);
+        assert!(e.contains("Sketch1 · curve l1 is a sketch curve among body edges"), "{e}");
+        // Edges of two bodies: the body with fewer of them, wherever it was picked.
+        let e = refused(&[edge("Other", 5, 120.0), edge("Box", 1, 20.0), edge("Box", 2, 20.0)]);
+        assert!(e.contains("must be of one body: Other · edge 5 is on another body"), "{e}");
     }
 
     /// An arc drawn on a round edge is still taken as that edge (#39616).
@@ -7969,13 +7999,15 @@ fn missing_pick(error: &str) -> bool {
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199).
+/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199), or no
+/// part generator is installed (#45612).
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     already_linked(error)
         || command_disabled(app, d, error)
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
         || crate::op_auto::no_shown_body(error)
+        || (matches!(d.kind, Kind::Generator(_)) && crate::dialogs_generator::none_installed(app, error))
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -8967,14 +8999,14 @@ fn fill_signature(indexes: &[solidcraft_engine::geom::InsideIndex<'_>], planes: 
     planes.iter().enumerate().fold(held, |acc, (t, (_, pl))| if pl.height(p) > 0.0 { acc | (1 << (16 + t)) } else { acc })
 }
 
-/// The label of the found cell each stored point lies in: the cell with the point's own signature
-/// (the tools that hold it and its side of each plane), the nearest of those to the point. A point
-/// in no found cell takes the nearest cell.
+/// The label of the found cell each stored point picked: the cell on the sides kept with it (the tools
+/// it is in and its side of each plane), else on the point's own, the nearest of those to the point. A
+/// point in no found cell takes the nearest cell. One whose kept cell is gone takes none.
 pub(crate) fn fill_cells_holding(
     st: &solidcraft_engine::doc::ModelState,
     tools: &[String],
     planes: &[(String, cad_values::Plane)],
-    stored: &[Vec3],
+    stored: &[(Vec3, Option<solidcraft_engine::doc::FillCell>)],
     found: &[(Vec3, String)],
 ) -> Vec<String> {
     let bodies: Vec<_> = tools.iter().filter_map(|n| st.body(n).map(|b| b.mesh())).take(16).collect();
@@ -8982,8 +9014,16 @@ pub(crate) fn fill_cells_holding(
     let reps: Vec<u32> = found.iter().map(|(p, _)| fill_signature(&indexes, planes, *p)).collect();
     stored
         .iter()
-        .filter_map(|c| {
-            let sig = fill_signature(&indexes, planes, *c);
+        .filter_map(|(c, kept)| {
+            let mut sig = fill_signature(&indexes, planes, *c);
+            if let Some(kept) = kept {
+                let named = tools.iter().filter(|n| st.body(n).is_some()).take(16).map(|n| kept.is_inside(n));
+                let sides = planes.iter().enumerate().map(|(i, (_, pl))| kept.is_above(i, pl));
+                let bits = named.enumerate().chain(sides.enumerate().map(|(i, side)| (16 + i, side)));
+                for (bit, side) in bits.filter_map(|(bit, side)| Some((bit, side?))) {
+                    sig = if side { sig | (1 << bit) } else { sig & !(1 << bit) };
+                }
+            }
             let nearest = |same: bool| {
                 found
                     .iter()
@@ -8992,7 +9032,7 @@ pub(crate) fn fill_cells_holding(
                     .min_by(|a, b| a.0.0.dist(*c).total_cmp(&b.0.0.dist(*c)))
                     .map(|(x, _)| x.1.clone())
             };
-            nearest(true).or_else(|| nearest(false))
+            nearest(true).or_else(|| nearest(false).filter(|_| kept.is_none()))
         })
         .collect()
 }
@@ -10230,6 +10270,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
+        && (crate::dialogs_move::travel_mode(&d) == 0 || ok_enabled)
         && missing_primary_pick(&d).is_none()
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
@@ -10503,11 +10544,12 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
             crate::dialogs_move::coordinates::reset(app, &mut d);
-            if d.extra.contains_key(crate::dialogs_move::FROM_PIVOT) {
-                d.inputs = crate::dialogs_move::inputs(crate::dialogs_move::POINT_TO_POINT);
-            }
-            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order");
+            let from_pivot = d.extra.contains_key(crate::dialogs_move::FROM_PIVOT);
+            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order" | "travel");
             d.extra.retain(|key, _| kept(key) || crate::dialogs_move::contact::KEPT.contains(&key.as_str()));
+            if from_pivot {
+                crate::dialogs_move::fresh_points(&mut d);
+            }
         }
         section::reset_after_apply(&mut d);
         let _ = app.session.execute("select.clear", &json!({}));
@@ -10784,6 +10826,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for length in crate::length_input::fields(&app.session.doc, &mut next) {
         crate::length_input::carried(&app.session.doc, &last.unit, length);
     }
+    for length in crate::length_input::remembered_only(&mut next) {
+        crate::length_input::carried(&app.session.doc, &last.unit, length);
+    }
     match (&mut next, &dialog.kind) {
         (Kind::Extrude { smart, to_offset, start, offset_start, .. }, Kind::Extrude { smart: fresh, to_offset: fresh_offset, .. }) => {
             *smart = fresh.clone();
@@ -10891,8 +10936,13 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *direction = *fresh;
             *face_normal = *fresh_normal;
         }
-        (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
+        // Each edge's own angle and height, and the stretches it was split into, belonged to that edge.
+        (
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, segments, .. }),
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, segments: fresh_segments, .. }),
+        ) => {
             *own = fresh.clone();
+            *segments = fresh_segments.clone();
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
@@ -13297,7 +13347,7 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }
-    let held = crate::dialogs_move::coordinates::held_preview(d);
+    let held = crate::dialogs_move::held_travel(app, d).or_else(|| crate::dialogs_move::coordinates::held_preview(d));
     let d = held.as_ref().unwrap_or(d);
     let mut cmds = commands_for_apply(app, d, true)?;
     // An Insert SVG/DXF window previews the drawing once, as drawn (its middle at the sketch's
@@ -13464,7 +13514,7 @@ fn scale_base_sel(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Se
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -14192,7 +14242,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
@@ -16380,7 +16430,7 @@ fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat
         return None;
     }
     let st = s.model.state();
-    Some(s.doc.body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
+    Some(s.placed_document().body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
 }
 
 /// The edge of a visible body through (or nearest) a point.
@@ -16559,7 +16609,7 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     }
     let st = s.model.state();
     let source = st.body(body)?;
-    let placed = s.doc.body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let placed = s.placed_document().body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
     let (own, frame) = match &placed {
         Some((.., frame)) => (apply_point(&mat_inverse(frame)?, shown), Some(*frame)),
         None => (shown, None),
@@ -16569,6 +16619,28 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     let body = placed.map_or_else(|| source.name.clone(), |(world, ..)| world);
     crate::open_meshing::session_world(s).body(&body)?;
     Some(Sel::Face { body, index, point })
+}
+
+/// Convert to Sheet Metal and Recognize find their saved faces by name, but their windows look them
+/// up by point: `kind` with each named face's point as it is now, which an earlier change may have
+/// moved.
+fn sheet_picks_now(s: &Session, kind: &FeatureKind, names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    let (body, picks): (_, Vec<_>) = match &mut kind {
+        FeatureKind::SheetConvert { body, face, faces, engrave, .. } => (body, std::iter::once(face).chain(faces).chain(engrave).collect()),
+        FeatureKind::SheetSurfaceConvert { body, skip, engrave, .. } => (body, skip.iter_mut().chain(engrave).collect()),
+        FeatureKind::SheetRecognize { body, face, skip, .. } => (body, face.iter_mut().chain(skip).collect()),
+        _ => return kind,
+    };
+    let st = s.model.state();
+    for (pick, name) in picks.into_iter().zip(names) {
+        if !name.is_empty()
+            && let Some((_, found)) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body.as_ref(), name, pick.0)
+        {
+            pick.0 = found;
+        }
+    }
+    kind
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
@@ -16663,7 +16735,7 @@ fn world_sel(
     edge: bool,
 ) -> Option<Sel> {
     let (body, point) = s
-        .doc
+        .placed_document()
         .body_frames_with_source(st)
         .into_iter()
         .find(|(_, definition, _, _, _)| definition == source.definition_name())
@@ -16681,6 +16753,41 @@ fn world_sel(
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// The face picks `faces` of feature `f`, on the body the feature takes: the one saved with it, or
+/// the piece split off that body since which holds the points. Found there by their saved names,
+/// else at their points. Another body can have a face of that name (a tool kept after it cut a
+/// pocket) or, in its own frame, at that point, and OK then moved the feature there (#44854): with
+/// the saved body gone there are no picks. A face that moved off its point gets one clear of its
+/// edges, as OK finds the face again by the point alone.
+fn saved_face_sels(s: &Session, f: &solidcraft_engine::doc::Feature, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
+    use solidcraft_engine::doc::naming;
+
+    let st = s.model.state();
+    let Some(saved) = f.kind.face_body() else {
+        // No body saved: wherever the face is found.
+        let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+            let named = f.face_names.get(i).and_then(|name| named_refill(s, None, name, p.0, false));
+            named.or_else(|| face_sel(s, p.0))
+        };
+        return faces.iter().enumerate().filter_map(one).collect();
+    };
+    let points: Vec<Vec3> = faces.iter().map(|p| p.0).collect();
+    let holds =
+        |b: &solidcraft_engine::doc::ModelBody| b.body.points_within_faces(&points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
+    let named = st.body(saved);
+    let piece = || st.bodies.iter().find(|b| b.split_from.as_deref() == Some(saved) && holds(b));
+    let Some(source) = named.filter(|b| holds(b)).or_else(piece).or(named) else { return Vec::new() };
+    let frames = s.doc.body_frames_with_source(&st);
+    let shown = frames.iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let shown = shown.map_or(source.name.as_str(), |(world, ..)| world.as_str());
+    let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+        let named = f.face_names.get(i).filter(|name| !name.is_empty());
+        let named = named.and_then(|name| naming::face_pick_on_body(&st, &source.name, name, p.0));
+        named.and_then(|(index, point)| world_sel(s, &st, source, index, point, false)).or_else(|| face_sel_on(s, Some(shown), p.0))
+    };
+    faces.iter().enumerate().filter_map(one).collect()
 }
 
 /// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
@@ -18648,7 +18755,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
-        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
+        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, cell_sides, operation, remove_tools } => {
             let mut d = start("solid.boundary_fill")?;
             // The cells again, ticked where a stored cell point lies in the same cell. Cells are
             // picked where the tools are shown; the feature keeps them in its component's frame.
@@ -18671,7 +18778,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .find_map(|id| placed.feature_body_names(id.0).into_iter().next())
             });
             let shown = first_tool.and_then(|t| placed.body(t)).and_then(|b| s.doc.body_frame_at(b, &[]).ok());
-            let stored: Vec<Vec3> = cells.iter().map(|c| shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0))).collect();
+            let stored: Vec<(Vec3, Option<solidcraft_engine::doc::FillCell>)> = cells
+                .iter()
+                .map(|c| {
+                    let mut kept = cell_sides.iter().find(|k| k.at == *c).cloned();
+                    if let (Some(m), Some(kept)) = (&shown, &mut kept) {
+                        kept.toward.iter_mut().for_each(|way| way.0 = solidcraft_engine::doc::apply_vector(m, way.0));
+                    }
+                    (shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0)), kept)
+                })
+                .collect();
             let filled: Vec<String> = fill_cells_holding(&before, &tool_names, &fill_on, &stored, &found);
             d.kind = Kind::BoundaryFill {
                 operation: op_index(operation),
@@ -19723,7 +19839,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("face.delete")?;
             d.kind = Kind::DeleteFaces { heal: *heal };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = faces.iter().filter_map(|p| face_sel(s, p.0)).collect();
+                inp.items = saved_face_sels(s, &f, faces);
             }
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
@@ -19775,6 +19891,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         other => {
+            let other = &sheet_picks_now(s, other, &f.face_names);
             let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, other)
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
