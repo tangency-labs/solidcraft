@@ -603,6 +603,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         massless_bodies,
         body_masses,
         user_materials,
+        surface_samples,
         material_contacts,
         appearances,
         body_components,

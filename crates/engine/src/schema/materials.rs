@@ -141,6 +141,28 @@ fn card_or_clear<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Er
     Value::deserialize(d).map(Some)
 }
 
+fn sample_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description":"Directional RGB BRDF. Rows are incident directions and columns outgoing, at 30 then 60 degrees from +Z, azimuths 0, 90, 180, 270 from the tangent. Null cells are missing. See docs/surface-samples.md.",
+        "type":["object","null"], "additionalProperties":false,
+        "required":["source","conditions","kind","permission","unit","frame","tangent_deg","linear_srgb"],
+        "properties":{
+            "source":{"type":"string","minLength":1,"maxLength":256},
+            "conditions":{"type":"string","minLength":1,"maxLength":256},
+            "kind":{"enum":["synthetic","measured"]},
+            "permission":{"const":"embed_and_redistribute"},
+            "unit":{"const":"sr^-1"},
+            "frame":{"const":"z_up_30_60"},
+            "tangent_deg":{"enum":[0,90,180,270]},
+            "linear_srgb":{"type":"array","minItems":8,"maxItems":8,"items":{
+                "type":"array","minItems":8,"maxItems":8,"items":{
+                    "type":["array","null"],"minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1000000}
+                }
+            }}
+        }
+    })
+}
+
 fn card_schema(generator: &mut SchemaGenerator) -> Schema {
     let card = super::material_properties::card_schema(generator);
     json_schema!({
@@ -175,6 +197,10 @@ pub struct MaterialCreateParams {
     #[serde(default, deserialize_with = "card_or_clear")]
     #[schemars(schema_with = "card_schema")]
     pub physical_card: Option<Value>,
+    /// A directional sample. Missing keeps the current one on edit, null removes it.
+    #[serde(default, deserialize_with = "card_or_clear")]
+    #[schemars(schema_with = "sample_schema")]
+    pub surface_sample: Option<Value>,
 }
 
 /// Change a physical material this design defines: its name (its bodies and configuration cells
@@ -209,6 +235,10 @@ pub struct MaterialEditParams {
     #[serde(default, deserialize_with = "card_or_clear")]
     #[schemars(schema_with = "card_schema")]
     pub physical_card: Option<Value>,
+    /// A directional sample. Missing keeps the current one on edit, null removes it.
+    #[serde(default, deserialize_with = "card_or_clear")]
+    #[schemars(schema_with = "sample_schema")]
+    pub surface_sample: Option<Value>,
 }
 
 /// Set how a material, built-in or this design's, touches others in a simulation: its friction
@@ -308,6 +338,13 @@ pub struct MaterialReply {
 /// `null` without a card.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MaterialInspected {
+    /// Original table as supplied, including permission, conditions and tangent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "sample_schema")]
+    pub surface_sample: Option<Value>,
+    /// Discrete checks and analytical probes only. The renderer uses the independent appearance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_analysis: Option<Value>,
     pub name: String,
     /// The assigned density (g/cm³), the one masses use.
     pub density_g_cm3: f64,

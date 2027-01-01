@@ -1,15 +1,16 @@
 //! Design-owned physical materials, edited inside the existing assignment panel.
 //! Drafts never mutate the document; Save is one ordinary material command.
+use cad_geom::surface_sample::Sample;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::physical_material::{
     Conditions, Elasticity, Family, MaterialAxes, MaterialCard, Property, PropertyData, Source, SourceKind,
 };
 use solidcraft_engine::doc::{Document, UserMaterial, appearance::Look};
 
-use crate::SolveApp;
 use crate::dialogs::tool_body::desktop_fields;
 use crate::dialogs_appearance::{LookValues, hex, look_value_rows};
 use crate::tool_form::{Accessory, CatalogItem, Content, Field, Report, render};
+use crate::{SolveApp, ui_kit};
 use solidcraft_ui_intent::form::CardDelete;
 use solidcraft_ui_text::tr_by_id;
 
@@ -114,6 +115,10 @@ pub(crate) struct Draft {
     original: Option<UserMaterial>,
     /// The look the draft began with: the edited material's, or a copy of the duplicated one's.
     first_look: Option<Look>,
+    first_sample: Option<Box<Sample>>,
+    sample_enabled: bool,
+    sample_text: String,
+    sample: Option<Box<Sample>>,
     /// Whether the material has a look of its own, which its bodies show.
     pub(crate) look_enabled: bool,
     pub(crate) look: LookValues,
@@ -133,12 +138,17 @@ impl Draft {
             None => String::new(),
         };
         let first_look = source.and_then(|name| doc.material_look(name));
+        let sample = source.and_then(|name| doc.surface_samples.get(name)).cloned().map(Box::new);
         let saved = user.as_ref().and_then(|m| m.physical_card.as_ref()).map(|card| card.card());
         Self {
             original,
             look_enabled: first_look.is_some(),
             look: first_look.as_ref().map_or_else(|| LookValues::new(FIRST_COLOR, 1.0, None), |l| LookValues::new(l.color, l.opacity, l.pbr)),
             first_look,
+            first_sample: sample.clone(),
+            sample_enabled: sample.is_some(),
+            sample_text: sample.as_ref().and_then(|v| serde_json::to_string(v).ok()).unwrap_or_default(),
+            sample,
             density: source.and_then(|name| doc.material_density(name)).map(|n| n.to_string()).unwrap_or_default(),
             card_enabled: saved.is_some(),
             card: saved.map(CardDraft::from_card).unwrap_or_else(|| CardDraft::empty(&name)),
@@ -176,11 +186,16 @@ impl Draft {
             return Err(tr!("material.editor.density_range").to_string());
         }
         let card = if self.card_enabled { Some(self.card.build()?) } else { None };
+        let sample =
+            if self.sample_enabled { Some(self.sample.as_deref().ok_or_else(|| tr!("material.editor.sample_invalid").to_string())?) } else { None };
         if let Some(original) = &self.original {
-            if doc.user_material(&original.name) != Some(original) {
+            if doc.user_material(&original.name) != Some(original) || doc.surface_samples.get(&original.name) != self.first_sample.as_deref() {
                 return Err(tr!("material.editor.stale").to_string());
             }
             let mut params = json!({"material": original.name});
+            if sample != self.first_sample.as_deref() {
+                params["surface_sample"] = json!(sample);
+            }
             if name != original.name {
                 params["name"] = json!(name);
             }
@@ -199,6 +214,9 @@ impl Draft {
             Ok(Some(("material.edit", params)))
         } else {
             let mut params = json!({"name":name,"density_g_cm3":density});
+            if let Some(sample) = sample {
+                params["surface_sample"] = json!(sample);
+            }
             if let Some(card) = card {
                 params["physical_card"] = json!(card);
             }
@@ -625,6 +643,115 @@ fn card_rows(ui: &mut egui::Ui, card: &mut CardDraft, density_g_cm3: &str) {
     }
 }
 
+/// The display compares sampled radiance with a fit under the same light. Neither
+/// is read from the material's name, its engineering sources or a renderer.
+fn sample_report(ui: &mut egui::Ui, sample: &Sample) {
+    let a = sample.analyze();
+    let number = |x: Option<f64>| x.map_or_else(|| "—".to_owned(), |v| format!("{v:.5}"));
+    let rgb = |v: Option<[f64; 3]>| v.map_or_else(|| "—".to_owned(), |[r, g, b]| format!("{r:.4} {g:.4} {b:.4}"));
+    let mut rows = vec![
+        Report::line("source", format!("{} · {}", tr!("ui.material_review.source"), sample.source())),
+        Report::line("conditions", format!("{} · {}", tr!("ui.material_review.conditions"), sample.conditions())),
+        Report::line("tangent", format!("{} {}° · {}/64", tr!("Tangent"), sample.tangent_deg(), 64 - a.missing.len())),
+        Report::line(
+            "reciprocity",
+            format!("{}  {}/28  Δ {} sr⁻¹", tr!("material.editor.sample_reciprocity"), a.reciprocal_pairs, number(a.max_reciprocity_error)),
+        ),
+        Report::line("error", format!("{}  {}/8  RMSE {} sr⁻¹", tr!("material.editor.sample_holdout"), a.withheld_pairs, number(a.withheld_rmse))),
+    ];
+    if !a.missing.is_empty() {
+        let pairs = a.missing.iter().map(|[i, j]| format!("{i}→{j}")).collect::<Vec<_>>().join(", ");
+        rows.push(Report::line("missing", format!("{}  {pairs}", tr!("material.editor.sample_missing"))));
+    }
+    rows.push(Report::line("energy", tr!("material.editor.sample_energy")));
+    for (i, energy) in a.hemispherical_reflectance.into_iter().enumerate() {
+        rows.push(Report::line(&format!("energy{i}"), format!("{i}   {}", rgb(energy))));
+    }
+    rows.push(Report::line("comparison", tr!("material.editor.sample_compare")));
+    render(ui, [Field::content("material:sample_checks", Content::Report(&rows))]);
+    for (id, label, probes, angles) in [
+        ("flat", tr!("material.editor.sample_flat"), a.flat, [0, 90, 180, 270]),
+        ("edge", tr!("material.editor.sample_edge"), a.edge, [-60, -30, 30, 60]),
+    ] {
+        ui_kit::text(ui, label, ui_kit::Text::Heading(id));
+        for (probe, angle) in probes.iter().zip(angles) {
+            ui_kit::row(ui, &format!("{angle}°").replace('-', "−"), |ui| {
+                for value in [probe.sample, probe.diffuse] {
+                    if let Some(linear) = value {
+                        let [r, g, b] = linear.map(solidcraft_color::srgb::encode8);
+                        ui_kit::patterned_swatch(ui, egui::Color32::from_rgb(r, g, b), false, None);
+                    } else {
+                        ui_kit::text(ui, "—", ui_kit::Text::Inline);
+                    }
+                }
+            });
+            let text = format!("{}  /  {}", rgb(probe.sample), rgb(probe.diffuse));
+            ui_kit::text(ui, &text, ui_kit::Text::MonoNote(&format!("{id}{angle}")));
+        }
+    }
+}
+
+fn show_sample(ui: &mut egui::Ui, sample: &Sample) {
+    let label = if sample.synthetic() { tr!("material.editor.sample_synthetic") } else { tr!("material.editor.sample_supplied") };
+    ui_kit::section(ui, "material:sample_report", label, false, |ui| sample_report(ui, sample));
+    render(ui, [Field::content("material:sample_scope", Content::Note(tr!("material.editor.sample_scope")))]);
+}
+
+fn sample_rows(ui: &mut egui::Ui, draft: &mut Draft) {
+    render(
+        ui,
+        [Field::toggle("material:sample", tr!("material.editor.sample_attach"), &mut draft.sample_enabled)
+            .with_help(tr!("material.editor.sample_policy"))
+            .target("material:sample")],
+    );
+    if !draft.sample_enabled {
+        return;
+    }
+    let mut changed = false;
+    render(
+        ui,
+        [Field::content(
+            "material:sample_table",
+            Content::Multiline {
+                label: tr!("material.editor.sample_policy"),
+                value: &mut draft.sample_text,
+                rows: 3,
+                limit: 8192,
+                changed: &mut changed,
+            },
+        )
+        .target("material:sample_table")],
+    );
+    if changed {
+        draft.sample = serde_json::from_str(&draft.sample_text).ok();
+    }
+    if let Some(sample) = draft.sample.as_deref() {
+        show_sample(ui, sample);
+        if let Some(rho) = sample.analyze().diffuse_reflectance {
+            let color = rho.map(solidcraft_color::srgb::encode8);
+            let mut apply = false;
+            let label = format!("{} {}", tr!("material.editor.sample_fit"), hex(color));
+            render(ui, [Field::action("material:sample_fit", &label, true, &mut apply).target("material:sample_fit")]);
+            if apply {
+                draft.look_enabled = true;
+                draft.look = LookValues::new(color, 1.0, None);
+            }
+        }
+    }
+}
+
+/// Only an enabled appearance has a surface response setting. A draft keeps its
+/// last values when switched off, but those values won't be saved.
+fn appearance_data(ui: &mut egui::Ui, has_pbr: Option<bool>) {
+    let value = match has_pbr {
+        None => tr!("material.editor.appearance_none"),
+        Some(false) => tr!("material.editor.appearance_color"),
+        Some(true) => tr!("material.editor.appearance_pbr"),
+    };
+    let row = Field::value("material:appearance_data", tr!("material.editor.appearance_data"), value);
+    render(ui, [row.with_help(tr!("material.editor.appearance_limits"))]);
+}
+
 pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, editor: &mut Editor) {
     let names = app.session.doc.material_names();
     if editor.draft.is_none() {
@@ -691,6 +818,10 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
         if editor.draft.is_none()
             && let Some(name) = selected
         {
+            appearance_data(ui, app.session.doc.material_look(name).map(|look| look.pbr.is_some()));
+            if let Some(sample) = app.session.doc.surface_samples.get(name) {
+                show_sample(ui, sample);
+            }
             crate::material_card_review::show_saved_material(ui, &app.session.doc, name);
         }
     }
@@ -715,6 +846,8 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
             let caption = named.unwrap_or_else(|| hex(draft.look.color));
             desktop_fields(ui, |host| look_value_rows(host, &mut draft.look, &caption));
         }
+        sample_rows(ui, draft);
+        appearance_data(ui, draft.look_enabled.then_some(draft.look.pbr.is_some()));
         render(ui, [Field::toggle("physical:engineering_card", tr!("material.editor.engineering_card"), &mut draft.card_enabled)]);
         if !card_was_enabled && draft.card_enabled && draft.card.designation.is_empty() {
             draft.card.designation = draft.name.clone();

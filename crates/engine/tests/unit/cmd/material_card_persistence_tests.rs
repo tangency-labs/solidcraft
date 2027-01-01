@@ -284,3 +284,55 @@ fn a_version_2_card_survives_create_edit_undo_save_and_reopen() {
     let missing = &inspected["physical_validation"]["missing_condition_fields"];
     assert_eq!(missing["tensile_strength:z:minimum"], json!(["temperature_k", "state", "strain_rate_per_s"]), "{missing}");
 }
+
+fn surface_table() -> Value {
+    let grid = [[[0.5 / std::f64::consts::PI; 3]; 8]; 8];
+    json!({"kind":"synthetic","source":"Grey coupon","conditions":"white light","permission":"embed_and_redistribute",
+        "unit":"sr^-1","frame":"z_up_30_60","tangent_deg":90,"linear_srgb":grid})
+}
+
+#[test]
+fn surface_sample_follows_the_material_but_never_overrides_its_look_or_card() {
+    let mut s = fixture();
+    let surface = product_scene::extract(&s).unwrap();
+    let mass = s.execute("component.properties", &json!({})).unwrap();
+    let sample = surface_table();
+    s.execute("material.edit", &json!({"material":"Synthetic","surface_sample":sample.clone(),"physical_card":card()})).unwrap();
+    assert_eq!(s.execute("component.properties", &json!({})).unwrap(), mass);
+    assert_eq!(product_scene::extract(&s).unwrap().meshes[0].surface, surface.meshes[0].surface);
+    s.execute("material.edit", &json!({"material":"Synthetic","name":"Panel","color":"#bcbcbc"})).unwrap();
+    assert!(!s.doc.surface_samples.contains_key("Synthetic"));
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut s = crate::session_new(solidcraft_io::read_design(&bytes).unwrap());
+    let info = s.execute("material.inspect", &json!({"material":"panel"})).unwrap();
+    assert_eq!(info["surface_sample"], sample);
+    let export = s.execute("timeline.export_script", &json!({})).unwrap();
+    let mut replayed = crate::session();
+    replayed.run_script(&export["script"]).unwrap();
+    assert_eq!(replayed.doc.surface_samples, s.doc.surface_samples);
+    assert_eq!(info["surface_analysis"]["withheld_pairs"], 8);
+    assert!(info["physical_card"].is_object());
+    s.execute("material.edit", &json!({"material":"Panel","surface_sample":null})).unwrap();
+    assert!(s.doc.surface_samples.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.surface_samples.contains_key("Panel"));
+    s.execute("material.delete", &json!({"material":"Panel","replace":"Copper"})).unwrap();
+    assert!(s.doc.surface_samples.is_empty());
+}
+
+#[test]
+fn surface_sample_refusal_is_atomic_and_also_applies_to_files() {
+    let mut s = fixture();
+    let mut invalid = surface_table();
+    invalid["permission"] = json!("private");
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    assert!(s.execute("material.edit", &json!({"material":"Synthetic","name":"Changed","surface_sample":invalid.clone()})).is_err());
+    assert_eq!(s.undo.len(), undo);
+    assert!(Arc::ptr_eq(&before, &s.doc));
+    let mut saved = serde_json::to_value(&*s.doc).unwrap();
+    saved["surface_samples"] = json!({"Synthetic":invalid});
+    assert!(Document::from_json(&saved.to_string()).is_err());
+    saved["surface_samples"] = json!({"Unknown":surface_table()});
+    assert!(Document::from_json(&saved.to_string()).is_err());
+}

@@ -35,10 +35,13 @@ fn with_timber(level: ParamCheck) -> Session {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<MaterialCreateParams>(), &["appearance", "color", "density_g_cm3", "name", "opacity", "pbr", "physical_card"]);
+    assert_keys(
+        input_schema_for::<MaterialCreateParams>(),
+        &["appearance", "color", "density_g_cm3", "name", "opacity", "pbr", "physical_card", "surface_sample"],
+    );
     assert_keys(
         input_schema_for::<MaterialEditParams>(),
-        &["appearance", "color", "density_g_cm3", "material", "name", "opacity", "pbr", "physical_card"],
+        &["appearance", "color", "density_g_cm3", "material", "name", "opacity", "pbr", "physical_card", "surface_sample"],
     );
     assert_keys(input_schema_for::<MaterialInspectParams>(), &["material"]);
     assert_keys(input_schema_for::<MaterialDeleteParams>(), &["material", "replace"]);
@@ -139,4 +142,21 @@ fn material_commands_reply_with_their_schemas() {
     let mut strict = with_timber(ParamCheck::Strict);
     let error = strict.execute("material.inspect", &json!({"material": "Timber", "materal": "Timber"})).err().map(|e| e.to_string());
     assert!(error.is_some_and(|e| e.contains("`materal`")), "strict refuses the misspelt key");
+}
+
+#[test]
+fn surface_sample_in_strict_material_commands() {
+    let mut s = with_timber(ParamCheck::Strict);
+    let mut grid = [[None; 8]; 8];
+    grid[1][2] = Some([0.25, 0.5, 0.0]);
+    let sample = json!({"source":"Test","conditions":"synthetic white","kind":"synthetic","permission":"embed_and_redistribute",
+        "unit":"sr^-1","frame":"z_up_30_60","tangent_deg":0,"linear_srgb":grid});
+    s.execute("material.create", &json!({"name":"Film","density_g_cm3":1.0,"surface_sample":sample.clone()})).unwrap();
+    let info = s.execute("material.inspect", &json!({"material":"Film"})).unwrap();
+    assert_eq!(info["surface_sample"], sample);
+    assert!(info["appearance"].is_null());
+    assert_eq!(info["surface_analysis"]["missing"].as_array().unwrap().len(), 63);
+    assert!(info["surface_analysis"]["withheld_rmse"].is_null());
+    s.execute("material.edit", &json!({"material":"Film","surface_sample":null})).unwrap();
+    assert!(s.execute("material.inspect", &json!({"material":"Film"})).unwrap().get("surface_sample").is_none());
 }

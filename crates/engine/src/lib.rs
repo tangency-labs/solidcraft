@@ -11578,6 +11578,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         massless_bodies,
         body_masses,
         user_materials,
+        surface_samples,
         material_contacts,
         appearances,
         identification,
@@ -11671,6 +11672,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *massless_bodies == b.massless_bodies
         && *body_masses == b.body_masses
         && *user_materials == b.user_materials
+        && *surface_samples == b.surface_samples
         && *material_contacts == b.material_contacts
         && *appearances == b.appearances
         && *identification == b.identification

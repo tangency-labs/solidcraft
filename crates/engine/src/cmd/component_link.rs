@@ -3991,6 +3991,8 @@ fn forget_contacts(doc: &mut Document, gone: &[String]) {
 
 fn referenced_materials(doc: &Document) -> std::collections::HashSet<String> {
     let mut referenced: std::collections::HashSet<String> = doc.materials.values().map(|m| m.to_ascii_lowercase()).collect();
+    // A locally embedded measurement belongs to its named material even after the link is removed.
+    referenced.extend(doc.surface_samples.keys().map(|name| name.to_ascii_lowercase()));
     for link in doc.links.values() {
         for snap in &link.inherited {
             if !snap.material.is_empty() {
@@ -4062,7 +4064,7 @@ fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
     let mut canonicals: Vec<usize> = Vec::new();
     for (i, m) in doc.user_materials.iter().enumerate() {
         let lower = m.name.to_ascii_lowercase();
-        if !is_linked_copy(&m.name) || !proven.contains(&lower) {
+        if !is_linked_copy(&m.name) || !proven.contains(&lower) || doc.surface_samples.contains_key(&m.name) {
             continue;
         }
         let stem = linked_stem(&m.name);
@@ -4077,7 +4079,7 @@ fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
     let mut removed = vec![false; doc.user_materials.len()];
     let mut remap: std::collections::HashMap<String, (String, Option<String>, Option<String>)> = std::collections::HashMap::new();
     for (i, m) in doc.user_materials.iter().enumerate() {
-        if !is_linked_copy(&m.name) || canonicals.contains(&i) {
+        if !is_linked_copy(&m.name) || canonicals.contains(&i) || doc.surface_samples.contains_key(&m.name) {
             continue;
         }
         let lower = m.name.to_ascii_lowercase();
