@@ -835,6 +835,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     recent.push(Item::sep());
     recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None));
     rows.push(Item::submenu("file.open_recent", tr!(app, "ui.open_recent"), "open", recent));
+    if crate::workshop::web::available(app) {
+        rows.push(row("open_link", tr!(app, "web_open.menu"), "", "open", true));
+    }
     if app.services.browser_files.is_some() {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
     }
@@ -1034,6 +1037,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "new_assembly" => FileAction::NewAssembly.run(app),
         "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
+        "open_link" => crate::workshop::web::start(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
         "file.insert_mesh" => FileAction::Command("file.insert_mesh").run(app),

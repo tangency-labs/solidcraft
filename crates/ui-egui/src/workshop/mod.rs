@@ -15,6 +15,9 @@
 //!   link before looking it up: [`crate::plugin_install::from_addresses`]);
 //! - a parts library unpacks into the data folder (`library`) and the Parts Library panel shows it.
 //!
+//! A link of the second form, `solidcraft://open?url=…`, carries the address of a design on any
+//! site. It goes its own way (`web`, `web_link`): no index, always asked with the site's name.
+//!
 //! Lookups and downloads run on worker threads; the window never waits on the network.
 
 pub mod index;
@@ -22,6 +25,10 @@ pub mod library;
 pub mod link;
 #[cfg(test)]
 mod tests;
+pub mod web;
+pub mod web_link;
+#[cfg(test)]
+mod web_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,6 +89,12 @@ enum Job {
     },
 }
 
+/// Whether `text` could be a link the app opens, of either form: the cheap check the
+/// single-instance channel, macOS and the command line use before handing it on.
+pub fn looks_like_link(text: &str) -> bool {
+    link::looks_like_link(text) || web_link::looks_like_link(text)
+}
+
 /// Whether this build opens Workshop links: the desktop app, with its network services.
 pub fn available(app: &SolveApp) -> bool {
     !cfg!(target_arch = "wasm32") && app.services.workshop_get.is_some() && app.services.http_download.is_some()
@@ -89,6 +102,10 @@ pub fn available(app: &SolveApp) -> bool {
 
 /// Open a `solidcraft://` link: look it up, then ask. A link that doesn't parse is refused at once.
 pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
+    if web_link::looks_like_link(text.trim()) {
+        web::open_link(app, text.trim());
+        return;
+    }
     let Some(link) = link::parse(text.trim()) else {
         refuse(app, &Refusal::BadLink);
         return;
@@ -100,7 +117,7 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
         file_only(app);
         return;
     }
-    if app.workshop.job.is_some() || app.workshop.ask.is_some() {
+    if app.workshop.job.is_some() || app.workshop.ask.is_some() || web::busy(app) {
         app.set_status(tr!("workshop.busy").to_string(), true);
         return;
     }

@@ -40,6 +40,33 @@ in the Workshop's `docs/link-scheme.md`; the app's parser is `crates/ui-egui/src
 If SolidCraft is already running, a link opened from the browser goes to that window
 (`apps/solidcraft/src/single_instance.rs`) instead of starting a second copy.
 
+## Designs on other sites
+
+Any page can carry a second form of the link, which names the address of a design:
+
+```
+solidcraft://open?url=<percent-encoded https address>
+```
+
+`encodeURIComponent` in a page's script writes the address as the link needs it. File › Open from
+Link… takes the same link, or the address itself. The parser is
+`crates/ui-egui/src/workshop/web_link.rs`; `web.rs` beside it asks and downloads.
+
+1. **The address is read strictly.** https only, no user name or password, no `#` part, at most
+   2048 bytes, and a last segment that ends in `.sc`. An internationalized site is written in its
+   `xn--` form. The link takes one parameter. Anything else is refused with a message. An address
+   inside a private network is allowed: the question names the site.
+2. **It always asks first**, showing the file's name and the site, and that SolidCraft hasn't
+   checked the file. Nothing is asked of the site before Open is chosen. Keys are ignored for the
+   first second, as for a Workshop link.
+3. **It downloads that one file**, without cookies or a sign-in, into a new folder only you can
+   read. A design larger than the size limit for designs is refused. Redirects lead to https
+   addresses only, at most five; one to another site asks again, naming that site.
+4. **The design opens read-only**, so Save asks where to keep your copy.
+
+Plugins and parts libraries never open this way; they come from the Workshop, or from the file you
+pick. The web app has its own `?open=` and doesn't take these links.
+
 ## Where the scheme is registered
 
 | Platform | Where |

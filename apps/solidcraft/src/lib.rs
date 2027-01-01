@@ -1543,6 +1543,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),
+        web_fetch: Some(std::sync::Arc::new(web_fetch)),
     }
 }
 
@@ -1588,6 +1589,66 @@ fn workshop_get(url: &str) -> Result<solidcraft_ui_egui::workshop::Signed, Strin
     let (signature, key_id) = (header("x-workshop-signature"), header("x-workshop-key-id"));
     let body = response.body_mut().with_config().limit(32 << 20).read_to_vec().map_err(|e| e.to_string())?;
     Ok(solidcraft_ui_egui::workshop::Signed { body, signature, key_id })
+}
+
+/// HTTPS download of a design from any site, for `solidcraft://open` links and File › Open from
+/// Link… (docs/workshop-links.md): one request with no cookies or sign-in, certificates from the
+/// operating system, and a redirect handed back, never followed, so the window checks where it
+/// leads. `progress` sees the announced size before a byte is written and stops a file that is
+/// too large.
+fn web_fetch(
+    url: &str,
+    to: &std::path::Path,
+    progress: &dyn Fn(u64, Option<u64>) -> bool,
+) -> Result<solidcraft_ui_egui::workshop::web::Fetched, String> {
+    use solidcraft_ui_egui::workshop::web::Fetched;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .https_only(true)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30 * 60)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .user_agent("SolidCraft")
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return header("location").map(Fetched::Redirect).ok_or_else(|| format!("HTTP {status}"));
+    }
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let total = header("content-length").and_then(|v| v.parse::<u64>().ok());
+    if !progress(0, total) {
+        return Err("stopped".into());
+    }
+    let mut body = response.body_mut().with_config().limit(u64::MAX).reader();
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut done = 0u64;
+    loop {
+        let n = body.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        done = done.saturating_add(n as u64);
+        if !progress(done, total) {
+            return Err("stopped".into());
+        }
+        file.write_all(buf.get(..n).unwrap_or_default()).map_err(|e| e.to_string())?;
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(Fetched::Done)
 }
 
 /// Shared `ureq` transport for the agent chat's API agents (OpenAI-compatible and
