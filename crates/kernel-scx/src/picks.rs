@@ -1,20 +1,20 @@
-//! The faces and edges a caller names by points: SolidCraft picks by a point near the thing, and an
-//! operation finds it again on the body it is given.
+//! The faces, edges and corners a caller names by points: SolidCraft picks by a point near the thing,
+//! and an operation finds it again on the body it is given, the first of its call.
 //!
-//! How near is near enough is solidcore's rule for both, so a pick saved on one kernel finds the same
-//! face or edge on the other. No body here has lines that Split Face made yet; once one has, its
+//! How near is near enough is solidcore's rule for each, so a pick saved on one kernel finds the same
+//! thing on the other. No body here has lines that Split Face made yet; once one has, its
 //! two sides are not one face to widen a pick over, and such a line is no smooth join to pass over.
 
 #![cfg_attr(not(test), expect(dead_code, reason = "for the operations that take picks"))]
 
 use std::collections::BTreeSet;
 
-use scx_bodyq::{BodyqError, BodyqRefusal, PickRule, Tie, pick_by_points, tight_body_box};
-use scx_brep::{Brep, Document, EdgeId, Entity, EntityKind, FaceId};
+use scx_bodyq::{BodyqError, BodyqRefusal, MAX_PICK_TOLERANCE, PickRule, PointPicks, Tie, pick_by_points, tight_body_box};
+use scx_brep::{Brep, Document, EdgeId, Entity, EntityKind, FaceId, VertexId};
 use scx_num::units::Length;
 use scx_num::vector3d::Point3;
 use scx_surface::same_surface;
-use solidcraft_kernel_api::{BackendError, Vec3};
+use solidcraft_kernel_api::{BackendError, Place, PlaceOn, Vec3};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -31,10 +31,37 @@ pub(crate) const SMOOTH: f64 = std::f64::consts::PI / 360.0;
 /// # Errors
 /// A point has no edge near it, or the work was cancelled.
 pub(crate) fn edges(what: &str, body: &ScxBody, points: &[Vec3]) -> Result<Vec<EdgeId>, BackendError> {
-    let reach = size(what, body.brep())? * 0.05 + 1e-3;
-    let picked = pick(what, body.brep(), points, EntityKind::Edge, reach, Some(SMOOTH))?;
-    let edge = |e| if let Entity::Edge(e) = e { Ok(e) } else { Err(fault(what, format_args!("a pick of an edge gave {e:?}"))) };
-    picked.into_iter().map(edge).collect()
+    let mut seen = BTreeSet::new();
+    let mut each = edge_of_each(what, body, points)?;
+    each.retain(|&e| seen.insert(e));
+    Ok(each)
+}
+
+/// [`edges`] point by point: the edge each of `points` picks, in their order, so that what the caller
+/// gives with a point (its own radius, its setback) stays with that point's edge. Two points on one
+/// edge give it twice.
+///
+/// # Errors
+/// As [`edges`].
+pub(crate) fn edge_of_each(what: &str, body: &ScxBody, points: &[Vec3]) -> Result<Vec<EdgeId>, BackendError> {
+    let picked = pick(what, body.brep(), points, EntityKind::Edge, reach(what, body.brep())?, Some(SMOOTH))?;
+    let edge = |i| if let Some(Entity::Edge(e)) = picked.entity_of(i) { Ok(e) } else { Err(fault(what, "a pick of an edge gave none")) };
+    (0..points.len()).map(edge).collect()
+}
+
+/// The corner each of `points` picks, in their order: the nearest, as far off as an edge may be.
+///
+/// # Errors
+/// A point has no corner near it, or the work was cancelled.
+pub(crate) fn corner_of_each(what: &str, body: &ScxBody, points: &[Vec3]) -> Result<Vec<VertexId>, BackendError> {
+    let picked = pick(what, body.brep(), points, EntityKind::Vertex, reach(what, body.brep())?, None)?;
+    let corner = |i| if let Some(Entity::Vertex(v)) = picked.entity_of(i) { Ok(v) } else { Err(fault(what, "a pick of a corner gave none")) };
+    (0..points.len()).map(corner).collect()
+}
+
+/// How far a pick may be from its edge or corner, mm.
+fn reach(what: &str, body: &Brep) -> Result<f64, BackendError> {
+    Ok(size(what, body)? * 0.05 + 1e-3)
 }
 
 /// The face nearest each of `points`, each face once, in the order of the first point that picked it.
@@ -45,7 +72,7 @@ pub(crate) fn faces(what: &str, body: &ScxBody, points: &[Vec3]) -> Result<Vec<F
     let reach = 2.0 * (size(what, body.brep())? * 1e-3 + 1e-6);
     let picked = pick(what, body.brep(), points, EntityKind::Face, reach, None)?;
     let face = |f| if let Entity::Face(f) = f { Ok(f) } else { Err(fault(what, format_args!("a pick of a face gave {f:?}"))) };
-    picked.into_iter().map(face).collect()
+    picked.entities.into_iter().map(face).collect()
 }
 
 /// [`faces`], and after them every face joined to one of them on the same surface: both halves of a
@@ -73,26 +100,33 @@ pub(crate) fn whole_faces(what: &str, body: &ScxBody, points: &[Vec3]) -> Result
     Ok(chosen)
 }
 
-fn pick(what: &str, body: &Brep, points: &[Vec3], kind: EntityKind, reach: f64, smooth: Option<f64>) -> Result<Vec<Entity>, BackendError> {
+fn pick(what: &str, body: &Brep, points: &[Vec3], kind: EntityKind, reach: f64, smooth: Option<f64>) -> Result<PointPicks, BackendError> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err(BackendError::Invalid(format!("scx {what}: a pick is no finite point")));
     }
     let at: Vec<Point3> = points.iter().map(|&p| point(p)).collect();
     let rule = PickRule { tie: Tie::First, smooth, splits: &[] };
-    let picked = with_cx(what, &Document::default(), |cx| {
+    let reach = Length::from_mm(reach.min(0.5 * MAX_PICK_TOLERANCE));
+    with_cx(what, &Document::default(), |cx| {
         let mut budget = cx.budget();
-        pick_by_points(body, &at, kind, Length::from_mm(reach), rule, &mut budget, cx.stop).map_err(|e| missed(what, &e, points))
-    })?;
-    Ok(picked.entities)
+        pick_by_points(body, &at, kind, reach, rule, &mut budget, cx.stop).map_err(|e| missed(what, &e, points))
+    })
 }
 
-/// A pick that finds nothing says where it looked, in solidcore's words, which callers read.
+/// A pick that finds nothing says where it looked, in solidcore's words, which callers read, and as a
+/// place on the call's first body.
 fn missed(what: &str, e: &BodyqError, points: &[Vec3]) -> BackendError {
     if let BodyqError::Refused(BodyqRefusal::PickNone { kind, point }) = e
         && let Some(p) = points.get(*point)
     {
-        let nothing = if *kind == EntityKind::Edge { "no edge near the pick" } else { "no face near the pick" };
-        return BackendError::Invalid(format!("{nothing} at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+        let thing = match kind {
+            EntityKind::Edge => "edge",
+            EntityKind::Vertex => "corner",
+            _ => "face",
+        };
+        let error = BackendError::Invalid(format!("no {thing} near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+        let at = Place { on: PlaceOn::Operand(0), point: Some(*p), edge: None, face: None };
+        return BackendError::Located { error: Box::new(error), at: vec![at] };
     }
     sorted(what, e.kind(), e)
 }

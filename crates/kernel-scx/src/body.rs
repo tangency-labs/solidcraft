@@ -81,10 +81,18 @@ impl ScxBody {
     /// `body` made from no other: every edge new, and each face with its roles in `roles` (a wall over
     /// several segments of a profile has one for each).
     pub(crate) fn from_nothing(body: Brep, roles: &[(FaceId, FaceOrigin)]) -> Result<ScxBody, BackendError> {
+        ScxBody::from_nothing_and(body, roles, &[])
+    }
+
+    /// [`ScxBody::from_nothing`] with `bare`, the faces that came from no part of what was drawn.
+    pub(crate) fn from_nothing_and(body: Brep, roles: &[(FaceId, FaceOrigin)], bare: &[FaceId]) -> Result<ScxBody, BackendError> {
         let mut made = ScxBody::hold(body);
         let mut of: HashMap<FaceId, BTreeSet<FaceOrigin>> = HashMap::new();
         for &(face, origin) in roles {
             of.entry(face).or_default().insert(origin);
+        }
+        for &face in bare {
+            of.entry(face).or_default();
         }
         let mut faces = Vec::with_capacity(made.ids.faces.len());
         for (place, id) in (0..).zip(&made.ids.faces) {

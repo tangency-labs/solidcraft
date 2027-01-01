@@ -30,12 +30,12 @@ pub(crate) fn make(p: &Primitive) -> Option<Result<ScxBody, BackendError>> {
 }
 
 /// A face swept from segment `segment` of the profile.
-fn side(face: FaceId, segment: usize) -> (FaceId, FaceOrigin) {
+pub(crate) fn side(face: FaceId, segment: usize) -> (FaceId, FaceOrigin) {
     (face, FaceOrigin::Profile { segment })
 }
 
 /// The cap at the start of the sweep, or at its end.
-fn cap(face: FaceId, end: bool) -> (FaceId, FaceOrigin) {
+pub(crate) fn cap(face: FaceId, end: bool) -> (FaceId, FaceOrigin) {
     (face, FaceOrigin::Cap { end })
 }
 

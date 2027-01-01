@@ -2,6 +2,8 @@
 
 mod bodies;
 mod booleans;
+mod drawn;
+mod histories;
 mod neutral;
 mod picks;
 

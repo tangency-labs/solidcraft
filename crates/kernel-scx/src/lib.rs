@@ -10,7 +10,8 @@
 //!
 //! What every family of operations needs is in a module of its own: a call with its budget and its
 //! cancel (`call`), the sorting of scx's errors (`refusal`), the words for its warnings (`warned`),
-//! a new body's history over its operands (`history`), the faces and edges named by points (`picks`) and positions and axes in scx's types
+//! a new body's history over its operands (`history`), the faces, edges and corners named by points
+//! (`picks`), a sketch's region as a profile to sweep (`drawn`) and positions and axes in scx's types
 //! (`frame`). A family's own errors, warnings and faces stay in its module, which hands them to these.
 //!
 //! Only a build with `solidcraft-cli`'s `kernel-scx` feature, off by default, holds it; there
@@ -24,6 +25,7 @@
 mod body;
 mod boolean;
 mod call;
+mod drawn;
 mod frame;
 mod history;
 mod picks;

@@ -19,10 +19,19 @@ const ALONG: f64 = 1e-7;
 /// The most work one look at an edge may do, in scx's units.
 const LOOK: u64 = 10_000;
 
-/// The history of `made` over `operands`. `own` names where a face comes from that the operation made
-/// itself, such as a round from its edge or a wall from the face it is offset from; `None` leaves the
-/// face to scx's `changes`, and one that comes from no face of the operands is then an error. A face that comes from one face alone, where another of
-/// the result comes from that one too, is a piece of it: also where the other took in more.
+/// The history of `made` over `operands`, as scx's `changes` tell it: a face comes from the faces it is
+/// part of, from the edge or edges it was made along (a round), from the face it is an offset of (a
+/// wall), and one made at a corner from the edges there. A face that comes from one face alone, where
+/// another of the result comes from that one too, is a piece of it: also where the other took in more.
+///
+/// `own` is asked first, for a face of which the operation knows better; `None` leaves it to scx, and
+/// one that scx names no origin of is then an error.
+///
+/// For an operation in steps, `changes` are those of all steps as one: by `scx_brep::op::Done::then`
+/// where every step works on the one body, and by [`Changes::join`] where a step brings in another
+/// ([`Changes::then`] would forget the face of it that lies flush on one an earlier step made). `own`
+/// has to name what a later step made along an edge that an earlier one made: the operands have no
+/// such edge.
 pub(crate) fn of(
     made: &ScxBody,
     changes: &Changes,
@@ -63,30 +72,67 @@ fn number(id: u64) -> Result<usize, BackendError> {
     usize::try_from(id).map_err(|_| fault("history", "a body with too many faces to number"))
 }
 
-/// The operands' entities that `id` of the result is, is a piece of, took in or took the place of.
-fn sources<I: Tracked>(id: I, changes: &EntityChanges<I>) -> impl Iterator<Item = (usize, Entity)> + '_ {
+/// What scx says `id` of the result is, comes from, took in or took the place of.
+fn said<I: Tracked>(id: I, changes: &EntityChanges<I>) -> impl Iterator<Item = Origin> + '_ {
     let own = changes.origins(id).map_or_else(|| vec![id.origin()], |from| from.iter().copied().collect());
     let merges = changes.merged.iter().filter(move |m| m.survivor == id);
     let absorbed = merges.flat_map(|m| m.absorbed.iter().map(|a| a.origin()).chain(m.taken.iter().copied()));
     let under = changes.coincident.iter().filter(move |k| k.onto == id).map(|k| Origin::Operand(k.operand, k.entity.into()));
-    own.into_iter().chain(absorbed).chain(under).filter_map(named)
+    own.into_iter().chain(absorbed).chain(under)
 }
 
-/// Where face `f` of `made` came from: a face of the operands.
+/// The operands' entities that `id` of the result is, is a piece of, took in or took the place of.
+fn sources<I: Tracked>(id: I, changes: &EntityChanges<I>) -> impl Iterator<Item = (usize, Entity)> + '_ {
+    said(id, changes).filter_map(named)
+}
+
+/// The edges at corner `v` of operand `operand` that the operation made a face along, or all of them
+/// where it made none: what a face made at that corner stands in place of.
+fn edges_at(v: VertexId, operand: usize, body: &Brep, changes: &EntityChanges<FaceId>) -> Vec<EdgeId> {
+    let Some(corner) = body.vertex(v) else { return Vec::new() };
+    let all: Vec<EdgeId> = corner.edges().filter(|e| !matches!(e.shape(), EdgeShape::Collapsed)).map(|e| e.id()).collect();
+    let made = |e: &EdgeId| changes.created.iter().any(|(_, from)| from.iter().any(|&o| named(o) == Some((operand, Entity::Edge(*e)))));
+    let along: Vec<EdgeId> = all.iter().copied().filter(made).collect();
+    if along.is_empty() { all } else { along }
+}
+
+/// Where face `f` of `made` came from.
 fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> Result<FaceProv, BackendError> {
     let c = &changes.faces;
     let mut origins = BTreeSet::new();
     let mut from = None;
-    for (operand, entity) in sources(f, c) {
-        if let (Entity::Face(g), Some(body)) = (entity, operands.get(operand)) {
-            origins.insert(FaceOrigin::Face { operand, face: number(body.ids().face(g)?)? });
-            from = Some((operand, *body, g));
+    let mut parts = 0;
+    for origin in said(f, c) {
+        let (offset, whence) = if let Origin::Offset(entity) = origin { (true, Some((0, entity))) } else { (false, named(origin)) };
+        let Some((operand, entity)) = whence else { continue };
+        let Some(body) = operands.get(operand) else { continue };
+        let along = |e: EdgeId| Ok::<_, BackendError>(FaceOrigin::Edge { operand, edge: number(body.ids().edge(e)?)? });
+        match entity {
+            Entity::Face(g) if offset => {
+                origins.insert(FaceOrigin::Offset { operand, face: number(body.ids().face(g)?)? });
+            }
+            Entity::Face(g) => {
+                parts += usize::from(origins.insert(FaceOrigin::Face { operand, face: number(body.ids().face(g)?)? }));
+                from = Some((operand, *body, g));
+            }
+            Entity::Edge(e) => {
+                origins.insert(along(e)?);
+            }
+            Entity::Vertex(v) => {
+                for e in edges_at(v, operand, body.brep(), c) {
+                    origins.insert(along(e)?);
+                }
+            }
+            _ => {}
         }
     }
+    if origins.is_empty() {
+        return Err(fault("history", format_args!("face {} of the result comes from nothing of the bodies it was made from", made.ids().face(f)?)));
+    }
     let Some((operand, body, g)) = from else {
-        return Err(fault("history", format_args!("face {} of the result comes from no face of the bodies it was made from", made.ids().face(f)?)));
+        return Ok(FaceProv { origins: origins.into_iter().collect(), change: Change::Generated });
     };
-    let change = if c.merged.iter().any(|m| m.survivor == f) || origins.len() > 1 {
+    let change = if c.merged.iter().any(|m| m.survivor == f) || parts > 1 {
         Change::Merged
     } else if c.origins(f).is_none() && c.touch(f).is_none()
         || c.touch(f) != Some(Touch::Geometry) && same_region((operand, body.brep()), g, made.brep(), f, changes)

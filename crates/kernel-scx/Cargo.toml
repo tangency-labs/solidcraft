@@ -21,6 +21,7 @@ scx = [
     "dep:scx-cadir",
     "dep:scx-make",
     "dep:scx-num",
+    "dep:scx-planar",
     "dep:scx-record",
     "dep:scx-repair",
     "dep:scx-surface",
@@ -37,6 +38,7 @@ scx-brep = { workspace = true, optional = true }
 scx-cadir = { workspace = true, optional = true }
 scx-make = { workspace = true, optional = true }
 scx-num = { workspace = true, optional = true }
+scx-planar = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }
 scx-repair = { workspace = true, optional = true }
 scx-surface = { workspace = true, optional = true }
