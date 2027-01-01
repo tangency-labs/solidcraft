@@ -1386,11 +1386,19 @@ fn spine_parts_cut(
     let mut rows_x: Vec<Vec<VPoly>> = Vec::new();
     let mut rows_w: Vec<Vec<Poly>> = Vec::new();
     let mut done: Vec<Segment> = Vec::new();
+    let mut done_spans: Vec<f64> = Vec::new();
     let mut turned_back = false;
     for sg in &segs {
-        let mut todo: VecDeque<(Segment, u32)> = VecDeque::new();
-        todo.push_back((sg.clone(), 0));
-        while let Some((ss, depth)) = todo.pop_front() {
+        // Every De Casteljau split halves the parent segment's knot span so subdividing a
+        // segment for positive weights or net unfolding preserves the exact surface
+        // parameterisation (C-infinity across the split knot instead of introducing a
+        // chord-ratio speed jump at the split).
+        let w0 = eval(&sg.w, 0.0);
+        let w1 = eval(&sg.w, 1.0);
+        let chord = (v_eval(&sg.m, 1.0) * (1.0 / w1)).distance(v_eval(&sg.m, 0.0) * (1.0 / w0));
+        let mut todo: VecDeque<(Segment, u32, f64)> = VecDeque::new();
+        todo.push_back((sg.clone(), 0, max2(chord, tol)));
+        while let Some((ss, depth, seg_span)) = todo.pop_front() {
             let (mut sx, mut swr) = round_rows(
                 &contact_of(&oa, ca, &ss),
                 &contact_of(&ob, cb, &ss),
@@ -1445,9 +1453,10 @@ fn spine_parts_cut(
                 let (lw, rw) = split(&ss.w);
                 l.w = lw;
                 rr.w = rw;
+                let half = 0.5 * seg_span;
                 // in order: the left half first
-                todo.push_front((rr, depth + 1));
-                todo.push_front((l, depth + 1));
+                todo.push_front((rr, depth + 1, half));
+                todo.push_front((l, depth + 1, half));
                 continue;
             }
             if ia == 1 {
@@ -1457,6 +1466,7 @@ fn spine_parts_cut(
             rows_x.push(sx);
             rows_w.push(swr);
             done.push(ss);
+            done_spans.push(seg_span);
         }
     }
 
@@ -1483,10 +1493,10 @@ fn spine_parts_cut(
     let mut du = 0.0;
     u_knots.push(du);
     u_mult.push(deg + 1);
-    for (kk, ((rx, rw), sd)) in rows_x
+    for (kk, ((rx, rw), &seg_span)) in rows_x
         .iter()
         .zip(rows_w.iter())
-        .zip(done.iter())
+        .zip(done_spans.iter())
         .enumerate()
     {
         for (j, (x, w)) in rx.iter().zip(rw.iter()).enumerate() {
@@ -1502,10 +1512,7 @@ fn spine_parts_cut(
                 }
             }
         }
-        let w0 = eval(&sd.w, 0.0);
-        let w1 = eval(&sd.w, 1.0);
-        let chord = (v_eval(&sd.m, 1.0) * (1.0 / w1)).distance(v_eval(&sd.m, 0.0) * (1.0 / w0));
-        du += max2(chord, tol);
+        du += max2(seg_span, tol);
         u_knots.push(du);
         u_mult.push(if kk + 1 < nseg { deg } else { deg + 1 });
     }
@@ -3240,6 +3247,106 @@ mod tests {
                     kc.kind
                 );
                 assert!(ok, "e = {e:e}: {used}");
+            }
+        }
+    }
+
+    /// SolidCraft #44305: subdividing a rational spine segment (`unfold = true` in
+    /// `spine_parts_cut`) halves the parent segment's knot span so it is exact De Casteljau knot
+    /// insertion — preserving the UV domain, surface positions and `∂S/∂u` derivatives across the
+    /// split knot instead of introducing a chord-ratio speed jump.
+    #[test]
+    fn subdividing_a_rational_spine_segment_preserves_its_parameterisation() {
+        use crate::blend::fillet_exact::class::{classify_supports, ClassInputs};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::SurfaceKind;
+
+        let k = Kernel::default();
+        let radius = 0.900;
+        let cyl = Surface::from(
+            Cone::create_canonical_cylinder(
+                &k,
+                &Axis2Placement::new(
+                    Point3::new(0.0, 8.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ),
+                5.0,
+            )
+            .unwrap(),
+        );
+        let plane = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 2.0, -1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.948_683_298_050_513_8, -0.316_227_766_016_837_94),
+            ))
+            .unwrap(),
+        );
+        let inputs = ClassInputs {
+            uv: [
+                plane.natural_uv_domain_with_nurb(&k).unwrap().mid(),
+                cyl.natural_uv_domain_with_nurb(&k).unwrap().mid(),
+            ],
+            offsets: [-radius, -radius],
+            centre: Point3::new(3.0, 5.0, -2.9),
+            tol: 1e-6,
+            ball_on_collapsed: false,
+            radii_can_change: false,
+        };
+        let blend = classify_supports(&k, [&plane, &cyl], &inputs).unwrap();
+        assert_eq!(blend.spine, BlendSpine::Conic);
+        let conic = plane_section(blend.point, blend.dir, &blend.offsets[1]).unwrap();
+        assert_eq!(conic.kind, ConicKind::Ellipse);
+        let t_mid = conic_param(&conic, inputs.centre);
+        // Span covering the near-half-turn end where `segment_net_turns_back` triggers unfolding.
+        let segs = vec![
+            conic_segment(&conic, t_mid - 1.1, t_mid),
+            conic_segment(&conic, t_mid, t_mid + 1.1),
+        ];
+        let (plain, turned) =
+            spine_parts_cut(&k, &blend, segs.clone(), true, inputs.tol, false).unwrap();
+        let (cut, _) = spine_parts_cut(&k, &blend, segs, true, inputs.tol, true).unwrap();
+        assert!(turned, "expected at least one segment to trigger unfolding");
+
+        let span_count = |s: &Surface| match s.kind() {
+            SurfaceKind::BSpline(bs) => bs.knots(SurfParamType::U, None).unwrap().0.len(),
+            _ => 0,
+        };
+        assert!(
+            span_count(&cut.surface) > span_count(&plain.surface),
+            "expected unfolded surface to have more u knots"
+        );
+
+        let d_plain = plain.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let d_cut = cut.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!((d_plain.min().x - d_cut.min().x).abs() < 1e-12);
+        assert!((d_plain.max().x - d_cut.max().x).abs() < 1e-12);
+        assert!((d_plain.min().y - d_cut.min().y).abs() < 1e-12);
+        assert!((d_plain.max().y - d_cut.max().y).abs() < 1e-12);
+
+        let flags = EvaluateFlags::default();
+        for iu in 0..=16 {
+            let u = d_plain.min().x + (d_plain.max().x - d_plain.min().x) * f64::from(iu) / 16.0;
+            for iv in 0..=4 {
+                let v = d_plain.min().y + (d_plain.max().y - d_plain.min().y) * f64::from(iv) / 4.0;
+                let a = plain
+                    .surface
+                    .evaluate(&k, Point2::new(u, v), 1, 1, flags)
+                    .unwrap();
+                let b = cut
+                    .surface
+                    .evaluate(&k, Point2::new(u, v), 1, 1, flags)
+                    .unwrap();
+                let pos_err = (a[0][0] - b[0][0]).length();
+                let du_err = (a[1][0] - b[1][0]).length();
+                let dv_err = (a[0][1] - b[0][1]).length();
+                assert!(pos_err < 1e-10, "u={u} v={v}: pos_err={pos_err}");
+                assert!(du_err < 1e-8, "u={u} v={v}: du_err={du_err}");
+                assert!(dv_err < 1e-8, "u={u} v={v}: dv_err={dv_err}");
             }
         }
     }
