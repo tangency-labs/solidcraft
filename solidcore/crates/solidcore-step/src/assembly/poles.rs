@@ -210,9 +210,9 @@ impl Assembly<'_> {
     }
 
     /// Put vertex `v` on the pole of `seat`, the edge ends `ends` (edge, end) at it run to the
-    /// pole; `off_a_face` says that it also bounds a face without the pole. Left as it is where that would leave an edge no length (both its vertices beside one
-    /// pole: a small edge the file keeps there), or put it farther off a curve than a record's
-    /// tolerance covers.
+    /// pole; `off_a_face` says that it also bounds a face without the pole. Left as it is where
+    /// that would leave an edge no length (both its vertices beside one pole: a small edge the file
+    /// keeps there), or put it farther off a curve than a record's tolerance covers.
     fn seat(&mut self, v: u32, seat: &Seat, ends: &[(usize, usize)], seats: &BTreeMap<u32, Seat>, off_a_face: bool) -> R<bool> {
         let mut intervals: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
         let (at, mut before, mut cover) = (self.vertex_at(v)?, 0.0_f64, 0.0_f64);

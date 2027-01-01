@@ -48,7 +48,6 @@ mod exterior_voids;
 mod frames;
 mod hollows;
 mod poles;
-pub use poles::pole_stood_for;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -56,6 +55,8 @@ mod touching;
 mod tracked;
 mod walls;
 mod wound;
+
+pub use poles::pole_stood_for;
 
 /// Most control points in one direction of a schema spline.
 pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;
