@@ -1111,4 +1111,3 @@ mod tests {
         install(Vec::new(), Route::default());
     }
 }
-
