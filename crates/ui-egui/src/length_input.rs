@@ -146,6 +146,14 @@ pub(crate) fn eval_in_sketch(s: &solidcraft_engine::Session, text: &str, kind: K
     read(&s.doc, text, kind)
 }
 
+/// [`eval`] of a size that goes to its sketch command as text: the radius of a fillet, of a rounded
+/// rectangle's corners and of a 2-tangent circle, and the distances of an offset. The command reads a
+/// bare number in the design's unit only where the text names a parameter: the 1/8 of `1 in + 1/8` is
+/// in mm. When #43711 is fixed, [`eval`] takes the place of this.
+pub(crate) fn eval_sketch_size(s: &solidcraft_engine::Session, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    if solidcraft_engine::doc::expr::references(text).is_empty() { eval_bare_mm(&s.doc, text, kind) } else { eval_in_sketch(s, text, kind) }
+}
+
 /// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
 /// the expression parser (#28157).
 pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {

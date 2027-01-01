@@ -1341,6 +1341,12 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     }
 }
 
+/// Whether the window sends its distance or radius as text, which the sketch command then reads
+/// ([`crate::length_input::eval_sketch_size`]). Chamfer sends a number.
+pub(crate) fn sends_size_as_text(kind: &Kind) -> bool {
+    matches!(kind, Kind::SketchModify(Mod::Offset { .. } | Mod::Corner { chamfer: false, .. }))
+}
+
 /// Where Fillet's radius and Chamfer's distance have their drag arrow (#38923): the first picked
 /// corner, pointing into it halfway between its two sides. `None` while the picks make no corner,
 /// or where the sides run straight on into each other.
@@ -1688,12 +1694,11 @@ pub(crate) fn value(app: &SolveApp, text: &str, kind: ValueKind, label: &str) ->
     Ok(v)
 }
 
-/// A typed distance as the command wants it: the field evaluated against the document's
+/// A typed distance as the command reads it: the field evaluated against the document's
 /// parameters, with the sign reversed when Flip is set. A bare number means the design's units,
 /// as a typed sketch value does everywhere else.
 fn signed_length(app: &SolveApp, label: &str, text: &str, flip: bool) -> Result<f64, String> {
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text.trim(), ValueKind::Length).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_sketch_size(&app.session, text.trim(), ValueKind::Length).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() || v.abs() <= 1e-9 {
         return Err(format!("{label} must be a non-zero number"));
     }
@@ -1966,8 +1971,10 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             // The count is not kept in the design, so the command gets the number it evaluates to
             // rather than the text, the way Scale and the pattern spacings send theirs.
             let count = offset_instances(app, instances)?;
+            // The command reads `1/4` in mm, so a text without a unit goes with the design's.
+            let sent = |text: &str| crate::sketch_dims::sent_length(app, text.trim());
             let mut params =
-                json!({"curves": curves, "distance": distance.trim(), "flip": *flip && *mode != SYMMETRIC, "chain": chain, "instances": count});
+                json!({"curves": curves, "distance": sent(distance), "flip": *flip && *mode != SYMMETRIC, "chain": chain, "instances": count});
             if let Value::Object(m) = &mut params {
                 if *free_ends {
                     m.insert("free_ends".into(), json!(true));
@@ -1985,7 +1992,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                         Some((name, rhs)) => format!("{name} = -({rhs})"),
                         None => format!("-({})", distance2.trim()),
                     };
-                    m.insert("distance2".into(), json!(if d2 > 0.0 { distance2.trim().to_string() } else { negated }));
+                    m.insert("distance2".into(), json!(sent(if d2 > 0.0 { distance2 } else { &negated })));
                 }
             }
             ("sketch.offset", params)

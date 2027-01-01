@@ -1489,6 +1489,87 @@ fn two_sided_offset_dimensions_read_a_number_beside_a_parameter_in_the_designs_u
     }
 }
 
+/// #43711: Offset, Fillet and the Rounded Rectangle send a size as text, and their commands read the
+/// 1/8 of `1 in + 1/8` in mm, but that of `w + 1/8` in inches. The arrows and the outline show the size
+/// that is made.
+#[test]
+fn a_sketch_size_sent_as_text_is_shown_as_its_command_reads_it() {
+    use cad_values::Vec2;
+    use solidcraft_engine::sketch::CurveKind;
+    // The radii of the arcs of the open sketch, and how far its level lines are from the bottom one.
+    let sizes = |s: &solidcraft_engine::Session| {
+        let state = s.world_state().unwrap();
+        let sk = &state.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        let (mut radii, mut away) = (Vec::new(), Vec::new());
+        for c in &sk.curves {
+            match c.kind {
+                CurveKind::Arc { c, a, .. } => radii.push(sk.points[c].pos.dist(sk.points[a].pos)),
+                CurveKind::Line { a, b } if (sk.points[a].pos.y - sk.points[b].pos.y).abs() < 1e-9 => away.push(sk.points[a].pos.y.abs()),
+                _ => {}
+            }
+        }
+        (radii, away)
+    };
+    let inches = |h: &mut Harness| {
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    };
+    let tips = |h: &mut Harness, text: &str| {
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::SketchModify(Mod::Offset { distance, distance2, mode, chain, .. })) => {
+                (*mode, *chain, *distance, *distance2) = (1, false, text.into(), text.into());
+            }
+            Some(Kind::SketchModify(Mod::Corner { size, .. })) => *size = text.into(),
+            other => panic!("the window is not open: {other:?}"),
+        }
+        h.settle();
+        ["arrow", "arrow2"].map(crate::scenario::handle_at)
+    };
+    for text in ["1/4", "1 in + 1/8", "w + 1/8"] {
+        for (command, picks) in [("sketch.offset", 1), ("sketch.fillet", 2)] {
+            let mut h = Harness::new();
+            inches(&mut h);
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.view", json!({"view": "fit"}));
+            h.settle();
+            let lines = curve_ids(&h);
+            h.step(&json!({"start": command})).unwrap();
+            h.app.dialog.as_mut().unwrap().inputs[0].items =
+                lines.iter().take(picks).map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+            let shown = tips(&mut h, text);
+            let mut made = h.app.session.scratch();
+            for (id, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+                made.run(&id, params).unwrap();
+            }
+            let (radii, away) = sizes(&made);
+            // Besides the rectangle's own lines at 0 and 150: one each way of the bottom one.
+            let made: Vec<f64> = if picks == 2 { radii } else { away.into_iter().filter(|y| *y > 1e-6 && *y < 149.0).collect() };
+            assert!(made.len() == 3 - picks && made.iter().all(|v| (v - made[0]).abs() < 1e-6), "{command}, {text}: {made:?}");
+            assert!(text != "1/4" || (made[0] - 6.35).abs() < 1e-6, "{command}: {text} made {made:?}");
+            let (want, twice) = (tips(&mut h, &format!("{} mm", made[0])), tips(&mut h, &format!("{} mm", 2.0 * made[0])));
+            for i in 0..made.len() {
+                let [shown, want, twice] = [shown[i], want[i], twice[i]].map(|at| at.expect("the arrow"));
+                assert!(want.distance(twice) > 5.0, "{command}, {text}: the arrow shows its length: {want:?} and {twice:?}");
+                assert!(shown.distance(want) < 0.1, "{command}, {text}: drawn to {shown:?}, and {} mm is at {want:?}", made[0]);
+            }
+        }
+        let mut h = Harness::new();
+        inches(&mut h);
+        let mut tool = crate::tools::Tool::for_command("sketch.rectangle.rounded").unwrap();
+        tool.dims = crate::sketch_dims::boxes_for("sketch.rectangle.rounded", 1);
+        let radius = tool.dims.iter_mut().find(|b| b.label == "Radius").unwrap();
+        (radius.value, radius.locked) = (text.into(), true);
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(200.0, 150.0));
+        let shown = crate::sketch_dims::rounded_radius(&h.app, &tool, a, b);
+        let sent = crate::sketch_dims::rounded_radius_value(&h.app, &tool, a, b);
+        h.app.run("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [200, 150], "radius": sent})).unwrap();
+        let radii = sizes(&h.app.session).0;
+        assert!(radii.len() == 4 && radii.iter().all(|r| (r - shown).abs() < 1e-6), "{text}: drawn with {shown}, made with {radii:?}");
+    }
+}
+
 #[test]
 fn offset_takes_no_curve_on_a_corner_of_a_closed_shape_until_a_pick_opens_it() {
     use crate::sketch_modify_ui::candidate;
