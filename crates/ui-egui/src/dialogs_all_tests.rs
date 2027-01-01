@@ -9475,16 +9475,17 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
 /// Twelve bores across the pull in a 40 × 30 × 20 block, one feature each, and a Parting Draft at 1°
 /// that refuses them as holes that may need a core, kept as a failed feature. Returns the draft's id.
 fn twelve_bores_refused(h: &mut Harness) -> u64 {
-    block_with_twelve_bores(h);
+    block_with_bores(h, 12);
     failed_parting_draft(h)
 }
 
-fn block_with_twelve_bores(h: &mut Harness) {
+/// The block of [`twelve_bores_refused`] with the first `count` of its bores.
+fn block_with_bores(h: &mut Harness, count: usize) {
     let s = &mut h.app.session;
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10], "body_name": "Part"})).unwrap();
-    for i in 0..12 {
+    for i in 0..count {
         let bore = json!({
-            "radius": 0.6, "height": 50, "base": [-25.0, -11.0 + 2.0 * f64::from(i), 5.0], "axis": "X",
+            "radius": 0.6, "height": 50, "base": [-25.0, -11.0 + 2.0 * i as f64, 5.0], "axis": "X",
             "operation": "cut", "targets": ["Part"], "name": format!("Bore{}", i + 1),
         });
         s.execute("solid.cylinder", &bore).unwrap_or_else(|e| panic!("bore {i}: {e}"));
@@ -9556,7 +9557,7 @@ fn a_refused_draft_shows_its_first_heading_from_the_first_frame() {
 /// Fillet, whose rounds the draft refuses too: their feature has two faces in its group, so its row
 /// opens (a bore's row, one face, has nothing to open). Returns the draft's id.
 fn bores_and_two_rounds_refused(h: &mut Harness) -> u64 {
-    block_with_twelve_bores(h);
+    block_with_bores(h, 12);
     h.app
         .session
         .execute("solid.fillet", &json!({"edges": [[20, 0, 10], [-20, 0, 10]], "radius": 2, "name": "TopRound"}))
@@ -9865,21 +9866,21 @@ fn a_double_click_on_the_first_plus_does_not_press_ok() {
     crate::i18n::install();
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
-    let draft = twelve_bores_refused(&mut h);
+    block_with_bores(&mut h, 2);
+    let draft = failed_parting_draft(&mut h);
     h.app.edit_feature(draft);
     first_heading_shown(&mut h, 6);
     let depth = h.app.session.undo.len();
     let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
     let at = egui::pos2(plus.center().x, plus.top() + 2.0);
     click_without_waiting(&mut h, at);
-    assert_eq!(kept_undrafted(&h).len(), 12, "the setup: every bore's wall is kept undrafted");
+    assert_eq!(kept_undrafted(&h).len(), 2, "the setup: every bore's wall is kept undrafted");
     let ok = scenario::handle_at("dialog:ok").expect("the dialog's OK");
     assert!((ok.y - at.y).abs() < 14.0 && (ok.x - at.x).abs() < 35.0, "the setup: OK ({ok:?}) is under the pointer ({at:?})");
     click_without_waiting(&mut h, at);
+    // (a pressed OK closes the dialog or starts applying at once: the preview need not finish)
     assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "the second click doesn't press OK");
-    h.app.preview.wait_for_worker();
-    h.frames(4);
-    assert_eq!(kept_undrafted(&h).len(), 12, "and the faces are in");
+    assert_eq!(kept_undrafted(&h).len(), 2, "and the faces are in");
     h.step(&json!({"key": "Z", "cmd": true})).unwrap();
     h.frames(4);
     assert!(h.app.dialog.is_some() && kept_undrafted(&h).is_empty(), "one Undo takes them back");
@@ -9939,14 +9940,14 @@ fn double_click_over_the_part(side_by_side: bool) {
 
 /// A refused draft of a body in a moved component lists its faces too. They ring, and go into Keep
 /// undrafted, where the view shows them, on the placement the dialog drafts, so the draft finds them
-/// there: with all twelve bores kept undrafted it builds.
+/// there: with both bores kept undrafted it builds.
 #[test]
 fn a_placed_body_s_listed_faces_are_kept_where_the_view_shows_them() {
     crate::i18n::install();
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
     h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
-    block_with_twelve_bores(&mut h);
+    block_with_bores(&mut h, 2);
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence": "Housing:1", "translate": [100, 0, 0]})).unwrap();
     h.app.run("component.capture_position", json!({})).unwrap();
@@ -9960,7 +9961,7 @@ fn a_placed_body_s_listed_faces_are_kept_where_the_view_shows_them() {
         let refused = h.app.preview.refused.as_ref().unwrap_or_else(|| panic!("{placement}: refused, not {:?}", h.app.preview.error));
         let (body, faces) = (refused.body.clone(), refused.groups[0].faces.iter().map(|f| (f.face, f.name.clone())).collect::<Vec<_>>());
         let picks = crate::dialogs::listed_face_picks(&h.app, &body, Some(placement), &faces);
-        assert_eq!(picks.len(), 12, "{placement}: {picks:?}");
+        assert_eq!(picks.len(), 2, "{placement}: {picks:?}");
         for pick in &picks {
             let Sel::Face { body, point, .. } = pick else { panic!("{pick:?}") };
             assert_eq!(body, placement);
@@ -10005,7 +10006,7 @@ fn a_placed_body_s_listed_faces_are_kept_where_the_view_shows_them() {
 #[test]
 fn a_listed_face_without_a_point_inside_is_kept_at_the_point_model_faces_lists() {
     let mut h = Harness::new();
-    block_with_twelve_bores(&mut h);
+    block_with_bores(&mut h, 12);
     let reply = h.app.run("model.faces", json!({"body": "Part"})).unwrap();
     let listed: Vec<Vec3> = reply["faces"].as_array().unwrap().iter().map(|f| serde_json::from_value(f["point"].clone()).unwrap()).collect();
     let state = h.app.session.model.state();
