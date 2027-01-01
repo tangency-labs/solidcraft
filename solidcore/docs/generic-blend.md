@@ -919,7 +919,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   still rounds smoothly (`taken_up_smoothly`). Where every edge of a face
   is picked, the blend executives size its rim and close it where the rails meet, even
   if a round runs past a neighbouring face. At a three-edge corner, equal rounds
-  still meet on the corner ball. If the cuts cannot be trimmed together, refuse
+  still meet on the corner ball. Where two rounds there end at the far end of the third
+  edge, they roll on round its round, and the executives make that corner or refuse it
+  (`rolls_round_a_pick`): cut together, it would have a crease. If the cuts cannot be trimmed together, refuse
   with `BandsOverlap`.
   A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part

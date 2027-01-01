@@ -10560,8 +10560,9 @@ mod tests {
 
     /// A plate's corner whose upright edge is rounded at a hair less than its shorter top edge is long:
     /// the smooth corner of [`a_plates_corner_with_a_radius_per_edge_takes_top_rounds_as_deep_as_the_plate`]
-    /// where 0.000085 mm or more is left of that top edge, and the rounds cut together where
-    /// less is. The smooth corner's volume is the same formula with the upright's radius put in.
+    /// where 0.000085 mm or more is left of that top edge. Where less is, no smooth corner is built
+    /// yet and the fillet is refused, not built with a crease round the upright's arc. The smooth
+    /// corner's volume is the same formula with the upright's radius put in.
     #[test]
     fn a_plates_corner_keeps_its_smooth_round_down_to_a_hair_of_its_top_edge() {
         let (length, width, h) = (26.0, 18.0, 2.0);
@@ -10580,7 +10581,9 @@ mod tests {
             assert!((got - want).abs() < 1e-5 * length * width * h, "{off} left: {got}, not {want}");
         }
         for off in [0.0, 1e-6, 1e-5] {
-            volume(width - off);
+            let made = fillet_each_removing(&body, &picks, &[width - off, h, h], FilletTurn::Mitre);
+            let built = made.map(|(made, _)| crate::measure(&made).unwrap().volume);
+            assert!(built.is_err(), "{off} left: {built:?}");
         }
     }
 

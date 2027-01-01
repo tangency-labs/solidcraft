@@ -1449,68 +1449,57 @@ struct CornerRound {
 /// strip came out wrong up to 1e-5 on blocks from 2 to 400 mm.
 const HAIR_SAG: f64 = 2e-5;
 
-/// The shortest strip, in mm, the two rims of a corner may keep after its
-/// third edge is rounded. The arc between them is rounded with them. That comes
-/// out right from 8.5e-5 up and is refused from 7.5e-5 down, on plates from 3
-/// to 260 mm alike.
-const SHORT_RIM: f64 = 8.4e-5;
-
-/// Whether the rounds `at` one vertex take up a pick there and the corner
-/// still rounds smoothly, so that it is no overlap to cut. One pick is taken
-/// up by all the others there, which have one radius, end at its far end
-/// within `within` and meet no pick at that end: it can be rounded first and
-/// what is left of the others after it. Two picks that take up each other
-/// are none: whichever is rounded first leaves nothing of the other. Nor is
-/// a pick whose own round leaves only a hair of a pick beside it: the second
-/// round would have to be built on that strip. `picks_at` counts the picks at
-/// a vertex.
+/// Whether two rounds `at` one vertex meet there so that one takes up the
+/// other's edge and the corner still rounds smoothly, so that it is no
+/// overlap to cut. The round that takes it up ends at its far end within
+/// `within`, where no other pick is: the edge can be rounded first and what is
+/// left of the other after it. Two picks that take up each other are none:
+/// whichever is rounded first leaves nothing of the other. Nor is a pick whose
+/// own round leaves only a hair of the pick beside it: the second round would
+/// have to be built on that strip. `picks_at` counts the picks at a vertex.
 fn taken_up_smoothly(
     rounds: &[CornerRound],
     at: &[usize],
     [tolerance, within]: [f64; 2],
     picks_at: impl Fn(VertexId) -> usize,
 ) -> bool {
-    let Some(here) = at
-        .iter()
-        .map(|&i| rounds.get(i))
-        .collect::<Option<Vec<_>>>()
-    else {
+    let &[a, c] = at else {
         return false;
     };
-    let others = |c: usize| {
-        here.iter()
-            .enumerate()
-            .filter(move |&(i, _)| i != c)
-            .map(|(_, r)| *r)
+    let (Some(a), Some(c)) = (rounds.get(a), rounds.get(c)) else {
+        return false;
     };
-    let used: Vec<usize> = (0..here.len())
-        .filter(|&c| {
-            here.get(c)
-                .is_some_and(|p| others(c).any(|r| r.reach + tolerance >= p.length))
-        })
-        .collect();
-    let one_radius = |r: &CornerRound, q: &CornerRound| (r.radius - q.radius).abs() <= tolerance;
-    let ends_on = |r: &CornerRound, p: &CornerRound| (r.reach - p.length).abs() <= within;
+    let uses_up = |r: &CornerRound, p: &CornerRound| r.reach + tolerance >= p.length;
+    let (p, r) = match (uses_up(c, a), uses_up(a, c)) {
+        (true, false) => (a, c),
+        (false, true) => (c, a),
+        _ => return false,
+    };
     // Over a strip `w` wide a round leaves its flat side by w^2 / 2r.
-    let hair = |p: &CornerRound, r: &CornerRound| {
-        let left = r.length - p.reach;
-        if here.len() == 2 {
-            left * left <= 2.0 * p.radius * HAIR_SAG
-        } else {
-            left < SHORT_RIM
-        }
-    };
-    let free = |p: &CornerRound| p.vertices.iter().any(|&v| picks_at(v) == 1);
-    if here.iter().any(|r| r.missed) {
-        return false;
-    }
-    let &[c] = used.as_slice() else {
-        return false;
-    };
-    here.get(c).is_some_and(|p| {
-        others(c).all(|r| ends_on(r, p) && !hair(p, r) && others(c).all(|q| one_radius(r, q)))
-            && free(p)
-    })
+    let left = r.length - p.reach;
+    !a.missed
+        && !c.missed
+        && (r.reach - p.length).abs() <= within
+        && left * left > 2.0 * p.radius * HAIR_SAG
+        && p.vertices.iter().any(|&v| picks_at(v) == 1)
+}
+
+/// Whether all the other rounds at a corner of three or more picks end at the
+/// far end of one of them, within `within`. They then roll on round that
+/// pick's own round. Cut together they would meet in a crease there, so the
+/// blend executives make that corner or refuse it. Past that end the crease is
+/// the corner's shape.
+fn rolls_round_a_pick(rounds: &[CornerRound], at: &[usize], within: f64) -> bool {
+    at.len() > 2
+        && at.iter().any(|&c| {
+            rounds.get(c).is_some_and(|p| {
+                at.iter().filter(|&&i| i != c).all(|&i| {
+                    rounds
+                        .get(i)
+                        .is_some_and(|r| (r.reach - p.length).abs() <= within)
+                })
+            })
+        })
 }
 
 /// Convex rounds whose original sections must be cut together. Building
@@ -1526,7 +1515,9 @@ fn taken_up_smoothly(
 /// ([`taken_up_smoothly`]), it is not cut here.
 ///
 /// Without overflow the band check still owns the full round and its
-/// size limit. Equal rounds at a three-edge corner need a corner ball.
+/// size limit. Equal rounds at a three-edge corner need a corner ball, and
+/// where two of them roll on round the third nothing is cut here either
+/// ([`rolls_round_a_pick`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -1573,6 +1564,12 @@ pub fn plan_overlapping_rounds(
             radius,
         })
         .collect();
+    if ends
+        .values()
+        .any(|at| rolls_round_a_pick(&corner, at, within))
+    {
+        return Ok(None);
+    }
     let smooth: std::collections::BTreeSet<VertexId> = ends
         .iter()
         .filter(|(_, at)| {
@@ -1605,7 +1602,7 @@ pub fn plan_overlapping_rounds(
     // An ordinary unequal three-edge corner whose own rounds still fit must
     // also keep its certified setback fill instead of being cut as prisms
     // just because a distant edge overflows.
-    for (v, at) in &ends {
+    for at in ends.values() {
         match at.as_slice() {
             [] | [_] | [_, _] => {}
             [i, j, l] => {
@@ -1625,7 +1622,7 @@ pub fn plan_overlapping_rounds(
                                     })
                             })
                     })
-                }) && !smooth.contains(v);
+                });
                 if equal || !swallows {
                     return Ok(None);
                 }
