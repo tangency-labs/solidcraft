@@ -17754,6 +17754,78 @@ fn block_with_bowed_edges(sides: [f64; 3], bowed: &[[f64; 3]]) -> String {
     out
 }
 
+/// #46356: a 20 x 20 x 10 mm block whose twelve edges bow 0.00725 mm off a face, in a file of
+/// 0.00002 mm accuracy, cut to a step, notched at a corner, joined to a box, held against one and
+/// split level and upright.
+///
+/// Where the tool's side crosses a bowed edge, the straight edge it leaves on the flat face ends on
+/// that edge's trim, off its own line by the bow there: 0.00725 at the middle of the bowed edge,
+/// 0.0061 at 14 of its 20 mm. Twice that is past what the part allows an edge (1000 times the
+/// kernel's tolerance, half the file's: 0.01), and the bow itself is not. The edge kept the file's
+/// tolerance, and Check Body called a body of the right volume bad: "pcurve middle lifts off its
+/// edge's curve". It is now as wide as its gap, with "Certify geometry" on and off. No edge is over
+/// twice as wide as the part's were read (#38224).
+///
+/// By hand, the box of 6 x 20 x 5 mm the tools share with the block is 600 mm³, the corner's of
+/// 6 x 6 x 5 is 180, the joined box is 11 x 30 x 10. The bows move a volume by less than 0.00725 mm
+/// times the edges' length, 320 mm with the new ones, times 20: 47 mm³.
+#[test]
+fn a_cut_or_split_across_bowed_edges_leaves_edges_that_cover_their_trims() {
+    use solidcore_ops::record_check::{Problem, agreement};
+    let sides = [20.0, 20.0, 10.0];
+    let out = 0.0145; // a parabola's middle control point is twice as far out as its middle
+    let mut bowed = Vec::new();
+    for (along, across, other) in [(0, 1, 2), (1, 0, 2), (2, 0, 1)] {
+        for (far, up) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut middle = [0.0; 3];
+            middle[along] = sides[along] / 2.0;
+            middle[across] = if far { sides[across] + out } else { -out };
+            middle[other] = if up { sides[other] } else { 0.0 };
+            bowed.push(middle);
+        }
+    }
+    let imp = step_import(&block_with_bowed_edges(sides, &bowed)).unwrap();
+    let part = &imp.bodies[0].body;
+    agreement(part.record()).unwrap();
+    let widest = |b: &solidcore_record::brep::Brep| b.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let read = widest(part.record());
+    let tool = |far: [f64; 3]| box_solid(Vec3::new(14.0, -5.0, 5.0), Vec3::new(far[0], far[1], far[2])).unwrap();
+    let (past, corner) = (tool([25.0, 25.0, 15.0]), tool([25.0, 6.0, 15.0]));
+    let halves = |at: Vec3, normal: Vec3| crate::split_by_plane(part, &Plane::from_normal(at, normal).unwrap()).unwrap();
+    for certify in [true, false] {
+        solidcore_ops::session::certifying(certify, || {
+            let made = |a: &Body, b: &Body, op: BoolOp| boolean(a, b, op).unwrap().into_iter().collect::<Vec<_>>();
+            for (what, bodies, volume) in [
+                ("step", made(part, &past, BoolOp::Cut), 3400.0),
+                ("corner notch", made(part, &corner, BoolOp::Cut), 3820.0),
+                ("join", made(part, &past, BoolOp::Union), 6700.0),
+                ("box less the block", made(&past, part, BoolOp::Cut), 2700.0),
+                ("what both hold", made(part, &past, BoolOp::Intersect), 600.0),
+                ("split level", halves(Vec3::new(0.0, 0.0, 5.0), Vec3::Z), 4000.0),
+                ("split upright", halves(Vec3::new(13.0, 0.0, 0.0), Vec3::X), 4000.0),
+            ] {
+                let what = format!("{what}, certify {certify}");
+                assert_eq!(bodies.len(), if what.starts_with("split") { 2 } else { 1 }, "{what}");
+                for body in &bodies {
+                    assert_valid_record(&what, body);
+                    agreement(body.record()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(widest(body.record()) <= 2.0 * read, "{what}: {} against {read}", widest(body.record()));
+                }
+                let found: f64 = bodies.iter().map(|b| measure(b).unwrap().volume).sum();
+                assert!((found - volume).abs() < 47.0, "{what}: {found} against {volume}");
+                if what.starts_with("step") {
+                    // The check is as strict as before: a record's tolerance is twice the kernel's, so
+                    // at 0.4 of it an edge as wide as its gap claims 0.8 of it, and is refused.
+                    let mut short = bodies[0].record().clone();
+                    short.edges.iter_mut().for_each(|e| e.tolerance *= 0.4);
+                    let off = agreement(&short).unwrap_err();
+                    assert!(matches!(off.problem, Problem::Off { .. }), "{what}: {off}");
+                }
+            }
+        });
+    }
+}
+
 /// #38294: five edges of a 54.5038 x 25.9084 x 52.6325 mm block bow 0.006 mm off a face, in a file
 /// of 0.00002 mm accuracy, and it is cut from a cylinder of radius 11.2688 and height 69.1667 about
 /// (3.4206, 27.0605). Every edge of the result is within what the cylinder's tolerance allows, so

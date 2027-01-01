@@ -5603,6 +5603,10 @@ pub(crate) fn trim_deviation_bound_if_needed(
     budget: usize,
     needed: crate::query::curve_surface_gap::Needed<'_>,
 ) -> Result<Option<f64>> {
+    if let Some(bound) = edited_line_bound(k, b, eu, trim)? {
+        k.work_counters.add_trim_deviation_bound();
+        return Ok((bound <= enough || needed()?).then_some(bound));
+    }
     let limits = [enough, f64::INFINITY];
     trim_deviation_bound_with(
         k,
@@ -5633,6 +5637,10 @@ pub(crate) fn trim_deviation_within(
     fit: f64,
     tol: f64,
 ) -> Result<bool> {
+    if let Some(bound) = edited_line_bound(k, b, eu, trim)? {
+        k.work_counters.add_trim_deviation_bound();
+        return Ok(bound <= tol);
+    }
     if fit.is_finite() && fit >= 0.0 && tol.is_finite() && tol >= 0.0 {
         if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, tol)? {
             if bound <= tol {
@@ -5979,6 +5987,27 @@ fn closed_trim_gap(
         trim,
         [ivl.min(), ivl.max()],
     )
+}
+
+/// Not upstream (#46356): the bound of an edited trim that is a UV line, where it lies on a plane
+/// and its edge is straight ([`closed_trim_gap`]), for [`trim_deviation_within`] and
+/// [`trim_deviation_bound_if_needed`]: the bisection they use takes no line that is evaluated
+/// analytically. It depends on the trim and its edge alone, so a tolerance raised to it covers the
+/// trim when it is asked again.
+///
+/// `None` for any other trim. Also `None` while a check builds a body's trims on its copy
+/// (`Kernel::with_held_trim_raise`) and on a validate-only B-rep: a check judges the tolerances
+/// the body came with, and a raise there would pass a body it refuses.
+///
+/// # Errors
+///
+/// Those of [`closed_trim_gap`].
+fn edited_line_bound(k: &Kernel, b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Option<f64>> {
+    let held = k.caches.hold_trim_raise.get() || b.validate_only();
+    if held || !matches!(trim.kind(), CurveKind::Line(_)) {
+        return Ok(None);
+    }
+    Ok(closed_trim_gap(k, b, eu, trim)?.map(|gap| gap.most))
 }
 
 /// The edge of `eu` and a copy of its face's surface without owner, as the drops use (its

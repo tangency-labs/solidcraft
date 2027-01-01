@@ -4453,6 +4453,10 @@ fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve
 /// ([`within_edge_tolerance_limit`](crate::topology::edgeuse::p3::within_edge_tolerance_limit))
 /// raises nothing: the edit would be refused with the body.
 ///
+/// A UV line on a plane, the trim of the straight edge two flat faces meet in, is bounded by its
+/// two ends. Where such an edge runs into one that lies off its face, its trim's end is moved
+/// onto that edge's trim, off its own edge by the gap, which it then has to cover (#46356).
+///
 /// A trim the edit left as it was (its geometry the same, bit for bit) at a tolerance not
 /// lowered is not bounded at all: it is covered after the edit exactly where it was before.
 ///
@@ -5729,6 +5733,94 @@ mod tests {
             bounds: k.work_counters.trim_deviation_bounds() - bounds,
             edited,
             was,
+        }
+    }
+
+    /// The edge use of [`box_trims`], its edge an unbounded line as a record's is, with a maker of
+    /// UV lines for it: its straight trim, the start and the end moved off the edge by `off`,
+    /// square to it and toward the middle of the face.
+    fn box_line_trims(k: &mut Kernel) -> (Brep, EdgeuseId, impl Fn([f64; 2]) -> Curve) {
+        use crate::curve::line::Line;
+        let (mut b, eu, trim) = box_trims(k);
+        let straight = trim(0.0, 0.0);
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let ivl = b.edge(e).unwrap().interval;
+        let ends = [ivl.min(), ivl.max()];
+        let [start, end] = ends.map(|t| straight.evaluate_point(k, t).unwrap());
+        let edge = edge_curve(&b, e).unwrap();
+        let [p, q] = ends.map(|t| edge.evaluate_point(k, t).unwrap());
+        let v = (q - p) / ivl.length();
+        let line = Line::infinite(p - v * ivl.min(), v, 3, false);
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(line));
+        let along = (end - start) / end.distance(start);
+        let across = Point3::new(-along.y, along.x, 0.0);
+        let dom = uv_domain(&b, eu1::face(&b, eu).unwrap().unwrap()).unwrap();
+        let middle = (dom.min() + dom.max()) / 2.0;
+        let inward = (middle.x - start.x) * across.x + (middle.y - start.y) * across.y;
+        let aside = across * inward.signum();
+        let line = move |off: [f64; 2]| {
+            let [p, q] = [start + aside * off[0], end + aside * off[1]];
+            Curve::from(Line::create_line_segment(2, p, q, Some(&ivl)).unwrap())
+        };
+        (b, eu, line)
+    }
+
+    /// #46356. The UV line of a box's straight edge, its ends moved off the edge in turn, as a
+    /// corner on an edge that lies off its face moves them. Distances and tolerances are shares of
+    /// what the B-rep check takes as an edge's tolerance, 1000 times the body's.
+    ///
+    /// An edge that covered its line before covers it after: with "Certify geometry" on its
+    /// tolerance is the gap; off, twice the gap while the check takes that (0.3), else the gap
+    /// (0.7 and 0.8). Past what the check takes (1.2) nothing is raised, and the edge, not covering
+    /// its line then, is not raised by the next move either.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_line_trim_moved_off_its_edge_raises_the_edge_to_the_gap() {
+        for certify in [true, false] {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let (mut b, eu, line) = box_line_trims(k);
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+            *held_curve_mut(&mut b, eu).unwrap() = line([0.0; 2]);
+            for (ends, share) in [
+                ([0.3, 0.0], if certify { 0.3 } else { 0.6 }),
+                ([0.3, 0.7], 0.7),
+                ([0.8, 0.7], 0.8),
+                ([1.2, 0.7], 0.8),
+                ([0.9, 0.7], 0.8),
+            ] {
+                let before = trim_before(k, &mut b, eu, eu).unwrap();
+                *held_curve_mut(&mut b, eu).unwrap() = line(ends.map(|x| x * limit));
+                keep_trim_covered(k, &mut b, eu, eu, before.as_ref()).unwrap();
+                let raised = b.edge(e).unwrap().tolerance / limit;
+                assert!(
+                    (raised - share).abs() < 1e-6,
+                    "certify {certify}, {ends:?}: {raised}"
+                );
+            }
+        }
+    }
+
+    /// #46356. A check that builds a body's trims on its copy raises no edge to a moved line's gap:
+    /// it judges the tolerance the edge came with.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_line_trim_moved_by_a_check_leaves_the_edge_its_tolerance() {
+        for certify in [true, false] {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let (mut b, eu, line) = box_line_trims(k);
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+            *held_curve_mut(&mut b, eu).unwrap() = line([0.0; 2]);
+            let before = trim_before(k, &mut b, eu, eu).unwrap();
+            let tolerance = b.edge(e).unwrap().tolerance;
+            *held_curve_mut(&mut b, eu).unwrap() = line([0.7 * limit, 0.0]);
+            k.with_held_trim_raise_ref(|k| keep_trim_covered(k, &mut b, eu, eu, before.as_ref()))
+                .unwrap();
+            let after = b.edge(e).unwrap().tolerance;
+            assert_eq!(after.to_bits(), tolerance.to_bits(), "certify {certify}");
         }
     }
 
