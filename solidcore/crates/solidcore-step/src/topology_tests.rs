@@ -3,6 +3,7 @@
 //! their geometry's sense), each read, validated, spot-checked and its faces' sides checked
 //! against the material; hostile files are errors, never panics. Expected values are analytic.
 
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt::Write as _;
 
 use super::*;
@@ -3456,6 +3457,80 @@ fn a_long_wound_rational_edge_with_coarse_accuracy_is_split_for_its_pcurve_fit()
         }
     }
     assert_eq!(pcurves, s.brep.edges.len(), "every split edge keeps its pcurve");
+}
+
+/// #41474: a cylinder strip of two turns between two helices of quarter arcs that end in one very
+/// short arc, as a coil cut a hair past a quarter line is written. The short arc's knots are
+/// `short` apart for `share` of a quarter turn: where the two differ, the edges' speed steps at
+/// their last joint. The pcurves took one slope there for both sides and left their edges by up to
+/// 0.008 mm in the arc before it; and the face's form ended on the quarter line the edges run
+/// past by nearly the file's 1e-5 mm. Either raised the edges' tolerances, by a proof that takes
+/// most of a long coil's import time. Each edge keeps the file's tolerance.
+#[test]
+fn a_wound_edge_that_ends_in_a_very_short_arc_keeps_its_tolerance() {
+    use std::f64::consts::FRAC_PI_2;
+    let (radius, rise, quarters) = (5.0, 0.225, 8);
+    for (short, share) in [(1e-1, 1e-1), (1.0, 1e-1), (1e-3, 1e-3), (1e-3, 9e-4), (1e-6, 1e-6), (1e-8, 1e-8)] {
+        let mut w = W::default();
+        // The arcs' ends in quarter turns, and their knots.
+        let ends: Vec<f64> = (0..=quarters).map(f64::from).chain([f64::from(quarters) + share]).collect();
+        let knots: Vec<f64> = (0..=quarters).map(f64::from).chain([f64::from(quarters) + short]).collect();
+        let mut helix = |z: f64| {
+            let at = |t: f64, r: f64| [r * det::cos(t * FRAC_PI_2), r * det::sin(t * FRAC_PI_2), z + rise * t];
+            let (mut points, mut weights) = (vec![at(0.0, radius)], vec![1.0]);
+            for e in ends.windows(2) {
+                let weight = det::cos(0.5 * (e[1] - e[0]) * FRAC_PI_2);
+                points.extend([at(0.5 * (e[0] + e[1]), radius / weight), at(e[1], radius)]);
+                weights.extend([weight, 1.0]);
+            }
+            let ids: Vec<u64> = points.iter().map(|p| w.pt(*p)).collect();
+            let multiplicities: Vec<&str> = (0..knots.len()).map(|i| if i == 0 || i + 1 == knots.len() { "3" } else { "2" }).collect();
+            let reals = |v: &[f64]| v.iter().map(|x| real(*x)).collect::<Vec<_>>().join(",");
+            let curve = w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+                list(&ids),
+                multiplicities.join(","),
+                reals(&knots),
+                reals(&weights)
+            ));
+            (curve, [points[0], points[points.len() - 1]])
+        };
+        let (low_curve, [low_start, low_end]) = helix(0.0);
+        let (high_curve, [high_start, high_end]) = helix(0.5);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        // one_solid asserts that import has no refusals and validates the complete record.
+        let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+        assert_eq!(s.brep.faces.len(), 1);
+        let raised: Vec<f64> = s.brep.edges.iter().map(|e| e.tolerance).filter(|t| *t > 1.000_001e-5).collect();
+        assert!(raised.is_empty(), "{short:e} for {share:e}: edges raised to {raised:?}");
+        // Each pcurve's point is under its edge's at the same parameter.
+        let Loop::Edges { edges } = &s.brep.faces[0].loops[0] else { panic!("edge loop") };
+        for u in edges {
+            let edge = &s.brep.edges[u.edge as usize];
+            let BCurve::RationalSpline { .. } = &edge.curve else { continue };
+            let on = crate::kernel::CurveEval::new(&edge.curve).unwrap();
+            let [a, b] = u.pcurve.interval().unwrap();
+            for i in 0..=2000 {
+                let t = a + (b - a) * f64::from(i) / 2000.0;
+                let [turned, z] = solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+                let angle = crate::kernel::form::angle(turned.rem_euclid(4.0));
+                let p = on.point(t).unwrap();
+                let off = det::hypot(det::hypot(p.x - radius * det::cos(angle), p.y - radius * det::sin(angle)), p.z - z);
+                assert!(off <= 5e-6, "{short:e} for {share:e}: {off:e} off at {t}");
+            }
+        }
+    }
 }
 
 /// A ball screw's crest: a cylinder strip of radius 8 between two rational-quadratic helices of
@@ -17404,6 +17479,22 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// solidcore#3780: a ball joined of two parts, as we write it: one sphere face closed by its seam,
+/// a meridian in two exact arcs (rational quadratics that go on from one another in one
+/// parameter). The second is a circle from a point no quarter of the sphere starts at, so its
+/// form's quarters lay beside the sphere's, it had no straight pcurve there, and a face of seam
+/// edges alone was refused. Read, it is the ball of radius 6: 288 pi mm3.
+#[test]
+fn a_sphere_closed_by_a_seam_in_two_arcs_is_the_whole_ball() {
+    let s = one_solid(&p21::parse(include_str!("../tests/fixtures/ball-seam-in-two-arcs.step")).unwrap());
+    assert_eq!(counts(&s.brep), [2, 1, 1, 2, 3]);
+    let (volume, check) = volume_and_check(&s);
+    assert!((volume - 288.0 * PI).abs() < 1e-9 * 288.0 * PI, "{volume}");
+    assert!(check.is_valid(), "{check:?}");
+    // The two arcs lie within the file's own tolerance: nothing was raised to take them.
+    assert!(s.brep.edges.iter().all(|e| e.tolerance <= s.brep.tolerance), "{:?}", s.brep.edges.iter().map(|e| e.tolerance).collect::<Vec<_>>());
+}
+
 /// A solid read from `w`'s closed shell of `faces`: the body, its faces and volume.
 fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64) {
     let shell = closed_shell(&mut w, faces);
@@ -17636,4 +17727,86 @@ fn a_pcurve_that_runs_ahead_of_its_edge_is_made_from_the_healed_sheet() {
     let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
     // 0.001 mm with the healed sheet, 0.22 mm with the sheet as it is.
     assert!(widest < 2e-3, "{widest}");
+}
+
+/// A 10 x 8 x 3 mm plate with one corner cut off by a side 2.8 µm wide, in a file stating
+/// 0.01 mm. With `spline` false the side's top edge is a LINE; otherwise it is a cubic spline
+/// 1 µm long written off that edge: it runs across the edge's direction, from 1 µm inside the
+/// plate to a hair past the edge, so both vertices project just inside one of its ends.
+/// `Some(true)` writes its control points and the edge's sense the other way.
+fn plate_with_a_hair_side(spline: Option<bool>) -> p21::Exchange {
+    const H: f64 = 3.0;
+    let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.002, 8.0], [0.0, 7.998]];
+    let n = corners.len();
+    let at = |i: usize, z: f64| [corners[i % n][0], corners[i % n][1], z];
+    let mut w = W::default();
+    let low: Vec<u64> = (0..n).map(|i| w.vertex(at(i, 0.0))).collect();
+    let high: Vec<u64> = (0..n).map(|i| w.vertex(at(i, H))).collect();
+    let mut bottom = Vec::new();
+    let mut top = Vec::new();
+    let mut up = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        bottom.push(w.line_edge((low[i], at(i, 0.0)), (low[j], at(j, 0.0)), true, 1.0));
+        up.push(w.line_edge((low[i], at(i, 0.0)), (high[i], at(i, H)), true, 1.0));
+        let (a, z) = (at(i, H), at(j, H));
+        let Some(reversed) = spline.filter(|_| i == 3) else {
+            top.push(w.line_edge((high[i], a), (high[j], z), true, 1.0));
+            continue;
+        };
+        // `d` mm from the middle of the edge into the plate.
+        let inward = |d: f64| [0.5 * (a[0] + z[0]) + d * FRAC_1_SQRT_2, 0.5 * (a[1] + z[1]) - d * FRAC_1_SQRT_2, H];
+        let mut points = [1.0e-3, 2.0e-3, 1e-4, -3e-11].map(|d| w.pt(inward(d)));
+        if reversed {
+            points.reverse();
+        }
+        let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&points)));
+        top.push(w.add(format!("EDGE_CURVE('',#{},#{},#{curve},{})", high[i], high[j], b(!reversed))));
+    }
+    let mut faces = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let oes = [w.oe(bottom[i], true), w.oe(up[j], true), w.oe(top[i], false), w.oe(up[i], false)];
+        let along = sub3(at(j, 0.0), at(i, 0.0));
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane(at(i, 0.0), [along[1], -along[0], 0.0], along);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    for (edges, forward, z, normal) in [(&top, true, H, 1.0), (&bottom, false, 0.0, -1.0)] {
+        let mut oes: Vec<u64> = edges.iter().map(|&e| w.oe(e, forward)).collect();
+        if !forward {
+            oes.reverse();
+        }
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, normal], [1.0, 0.0, 0.0]);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('hair side',#{shell})"));
+    w.file_with_uncertainty(&[solid], 0.01)
+}
+
+/// tangency-labs/solidcraft#44361: a spline shorter than the file's tolerance, its ends apart,
+/// between two vertices that project to no run along it, was taken for a piece of a closed
+/// curve and refused ("its length not settled"): the two faces beside it were left out and the
+/// plate had no volume. It is the chord between its vertices, so the plate reads as the one
+/// written with a LINE there.
+#[test]
+fn a_spline_edge_shorter_than_the_tolerance_reads_as_its_chord() {
+    let line = one_solid(&plate_with_a_hair_side(None));
+    for reversed in [false, true] {
+        let s = one_solid(&plate_with_a_hair_side(Some(reversed)));
+        assert!(!s.sheet, "{reversed}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 7, 15, 10], "{reversed}");
+        // Every edge is a line between the same two vertices as in the LINE plate.
+        for (e, l) in s.brep.edges.iter().zip(&line.brep.edges) {
+            assert!(matches!(e.curve, BCurve::Line { .. }), "{reversed}: {:?}", e.curve);
+            assert_eq!(e.vertices, l.vertices, "{reversed}");
+        }
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let volume = body.mass_properties(1e-9).unwrap().volume;
+        // The 10 x 8 rectangle less the corner's 2 µm x 2 µm triangle, 3 mm thick.
+        let whole = (80.0 - 0.5 * 0.002 * 0.002) * 3.0;
+        assert!((volume - whole).abs() < 1e-6, "{reversed}: {volume} vs {whole}");
+    }
 }

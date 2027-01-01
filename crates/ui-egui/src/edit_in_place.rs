@@ -128,6 +128,11 @@ pub struct EditInPlace {
     last_attach_error: Option<String>,
     /// The part's own agent asked to finish the edit of the part at this file during its turn.
     finish_after_turn: Option<String>,
+    /// The edit asked for is a program's, which goes on once the part is open: it waits for no weld bead (W966).
+    start_at_once: bool,
+    /// Finish Edit is waiting for the weld beads of the part at this file, which putting its configuration back needs
+    /// (W960): whether it saves, and the part's undo steps then. An edit since means that the user works on.
+    finish_after_weld: Option<(String, bool, usize)>,
     /// The assembly's own agent asked to edit this component of the assembly at this file, at
     /// this placement, during its turn.
     enter_after_turn: Option<(String, u64, Option<Vec<u64>>)>,
@@ -401,6 +406,7 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     let part = context.part.clone();
     app.edit_in_place.last_attach_error = None;
     app.edit_in_place.pending = Some(context);
+    app.edit_in_place.start_at_once = !ask;
     if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
         request.chat_turn = app.agent_chat.active_turn();
@@ -598,9 +604,28 @@ fn fail_attach(app: &mut SolveApp, context: &PartContext, old: Option<PartContex
     app.set_localized_status(error, true);
 }
 
+/// Whether the edit of the part shown waits for the part's weld beads before it starts: the configuration row it asks
+/// for is put on, which solves the part's joints with what the beads hold (W966).
+fn start_waits(app: &SolveApp) -> bool {
+    let shown = app.session.path.as_deref();
+    let Some(context) = app.edit_in_place.pending.as_ref().filter(|c| shown.is_some_and(|p| crate::documents::same_path(p, &c.part))) else {
+        return false;
+    };
+    let other_row = context.configuration.as_ref().is_some_and(|c| !on_matching_row(&app.session.doc, c.row_id));
+    other_row
+        && !app.edit_in_place.start_at_once
+        && !app.session.is_dirty()
+        && crate::weld_wait::may_wait(app)
+        && crate::weld_wait::needs_beads(app, "config.activate")
+}
+
 /// The design shown has become the part an edit waits for: the edit starts there. An edit whose
 /// part did not open (the open failed or was cancelled) is dropped by [`tick`].
 pub(crate) fn attach(app: &mut SolveApp) {
+    if start_waits(app) {
+        app.set_status(tr!("ui.edit_in_place_start_after_weld").to_string(), false);
+        return;
+    }
     let shown = app.session.path.as_deref();
     let Some(mut context) = app.edit_in_place.pending.take_if(|c| shown.is_some_and(|p| crate::documents::same_path(p, &c.part))) else {
         return;
@@ -789,7 +814,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         let _ = tx.send(r);
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if std::thread::Builder::new().name("edit-in-place-links".into()).spawn(run).is_err() {
+    if solidcraft_engine::kernel::kernel_thread("edit-in-place-links").spawn(run).is_err() {
         app.set_status(tr!("ui.edit_in_place_refresh_stopped").to_string(), true);
         return;
     }
@@ -922,6 +947,12 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
         None => None,
     };
     let restore_needed = restore_row.filter(|(id, _)| !on_matching_row(&app.session.doc, *id));
+    app.edit_in_place.finish_after_weld = None;
+    if restore_needed.is_some() && crate::weld_wait::may_wait(app) && crate::weld_wait::needs_beads(app, "config.activate") {
+        app.edit_in_place.finish_after_weld = Some((part, save, app.session.undo.len()));
+        app.set_status(tr!("ui.edit_in_place_after_weld").to_string(), false);
+        return Ok(true);
+    }
     let needs_restore_save = !dirty
         && restore_state.is_some_and(|r| {
             if restore_needed.is_some() { saved_during_edit(&app.session, r) } else { r.disk_needs_save && app.session.disk == r.entered_disk }
@@ -1100,7 +1131,12 @@ fn can_finish(app: &SolveApp) -> bool {
 /// part's own tab (a save that failed, was cancelled or went elsewhere leaves the edit as it was).
 pub(crate) fn tick(app: &mut SolveApp) {
     take_refresh(app);
-    if app.edit_in_place.pending.is_some() && !app.file_load.busy() && app.network_prompt.is_none() && app.lock_prompts.is_empty() {
+    let opened = !app.file_load.busy() && app.network_prompt.is_none() && app.lock_prompts.is_empty();
+    if app.edit_in_place.pending.is_some() && opened && !start_waits(app) {
+        // (one that waited starts now, unless the part was edited meanwhile)
+        if !app.session.is_dirty() {
+            attach(app);
+        }
         app.edit_in_place.pending = None;
     }
     let waiting = app.saving.is_some()
@@ -1136,6 +1172,17 @@ pub(crate) fn tick(app: &mut SolveApp) {
             && session.undo.len() == r.undo_len
         {
             let _ = session.execute("edit.undo", &json!({}));
+        }
+    }
+    if let Some((part, save, steps)) = app.edit_in_place.finish_after_weld.clone() {
+        let here = app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &part));
+        if !here || app.session.undo.len() != steps {
+            app.edit_in_place.finish_after_weld = None;
+        } else if !busy(app) && !crate::weld_wait::needs_beads(app, "config.activate") {
+            app.edit_in_place.finish_after_weld = None;
+            if let Err(why) = finish_with(app, save) {
+                app.set_status(why, true);
+            }
         }
     }
     // The agent's turn ended: the finish it asked for goes on, as the command would have, in the
