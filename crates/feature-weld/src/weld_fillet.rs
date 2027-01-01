@@ -1558,6 +1558,10 @@ fn ends_of(ends: [Vec3; 2]) -> [[f64; 3]; 2] {
 /// Why lengths that all start at or past their joint's end are refused ([`row_spans`]).
 pub(crate) const PAST_END: &str = "the weld starts past the end of its joint: give it a start inside the joint's length";
 
+/// How much of a length must go past the end to be told (mm): half of the hundredth that the message gives lengths to. A pitch that
+/// is the path divided by the count, typed to four decimals, was told as cut by 0.04 µm (W242).
+const TOLD: f64 = 0.005;
+
 /// The lengths of `row` along a joint `length` long, as fractions of it from its start (T345), in
 /// order, the ones left out too (6d): lengths starting at or past its end are left out, one
 /// running past it is cut there, with [`FilletNotice::RowPastJoint`]. A length set on its own
@@ -1597,7 +1601,7 @@ pub(crate) fn row_spans(row: &Row, length: f64, joint: usize, notices: &mut Vec<
             continue;
         }
         let to = to.min(row.reach.unwrap_or(f64::INFINITY));
-        cut |= to > length + slack && !own.skip;
+        cut |= to > length + slack.max(TOLD) && !own.skip;
         let span = [from / length, if to >= length - slack { 1.0 } else { to / length }];
         // built lengths set on their own that overlap the one before are built with it
         if !own.skip
@@ -1641,6 +1645,7 @@ pub(crate) fn row_round(row: &Row, length: f64, closed: bool, joint: usize, noti
     if !laid.iter().any(|l| past(l) && !l.skip) {
         return Ok(laid);
     }
+    let seen = laid.iter().any(|l| past(l) && !l.skip && (l.span[0] * length >= stop - slack || l.span[1] * length > stop + TOLD));
     laid.retain(|l| !past(l) || l.span[0] * length < stop - slack);
     for l in &mut laid {
         if past(l) {
@@ -1658,7 +1663,7 @@ pub(crate) fn row_round(row: &Row, length: f64, closed: bool, joint: usize, noti
             (*built, told) = (now, true);
         }
     }
-    if !told {
+    if seen && !told {
         notices.push(FilletNotice::RowPastJoint { joint, length, built: now, saved: row.count as usize });
     }
     Ok(laid)
