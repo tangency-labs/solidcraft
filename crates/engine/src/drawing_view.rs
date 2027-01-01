@@ -635,7 +635,8 @@ pub enum LeftOut {
 /// means the placement the design gives the body's component, its first one, so the view is asked
 /// about that occurrence: its `hide` and `source` name a component's body by its occurrences
 /// (#44553, #44554). The placement is the one in the configuration the view draws, which can keep
-/// the body in another component. That session is made once, when the first such body needs it.
+/// the body in another component; a body that configuration leaves out keeps its place in the design.
+/// That session is made once, when the first such body needs it.
 pub struct NamedBodies<'a> {
     pub view: &'a DrawnView,
     placed: &'a Session,
@@ -655,7 +656,9 @@ impl<'a> NamedBodies<'a> {
         }
         let mut sessions = self.sessions.borrow_mut();
         let from = sessions.of(self.view).unwrap_or(self.placed);
-        let first = from.model.state().body(body).map(|placed| from.doc.first_path(from.doc.model_body_component(placed)));
+        let first = [from, self.placed]
+            .into_iter()
+            .find_map(|s| s.model.state().body(body).map(|placed| s.doc.first_path(s.doc.model_body_component(placed))));
         left_out(self.view, first.as_deref().unwrap_or_default(), body)
     }
 }

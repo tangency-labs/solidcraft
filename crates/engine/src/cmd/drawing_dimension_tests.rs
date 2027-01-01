@@ -6719,6 +6719,30 @@ fn a_corner_is_named_where_the_views_configuration_keeps_its_body() {
     assert!(read["warnings"][0].as_str().is_some_and(|w| w.contains("doesn't draw this part now")), "{read}");
 }
 
+/// A body the view's configuration leaves out keeps the place the design gives it: hidden there, it
+/// takes no part in naming a corner it shares with a body the view draws.
+#[test]
+fn a_corner_shared_with_a_hidden_part_the_views_configuration_leaves_out_is_named() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "corner": [100, 0, 0], "operation": "new", "body_name": "Right"}));
+    let right_box = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Right"]}));
+    let right = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Right").unwrap()));
+    assert_eq!(right.len(), 1, "the design keeps it in a component");
+    run(&mut s, "config.configure", json!({"params": [], "features": [right_box]}));
+    run(&mut s, "config.row", json!({"name": "Both", "values": {(format!("suppress:{right_box}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Left only", "values": {(format!("suppress:{right_box}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "Both"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [right], "configuration": "Left only"}}));
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    let added = run(&mut s, ADD, across);
+    let kind = &added["record"]["kind"]["linear"];
+    assert_eq!((&kind["a"]["body"], &kind["b"]["body"]), (&json!("Left"), &json!("Left")), "{added}");
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.
