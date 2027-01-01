@@ -3097,6 +3097,8 @@ fn faces_of_a_piece_split_off_after_the_move_open_their_features() {
     let slot = app.run("solid.box", slot).unwrap()["feature"].as_u64().unwrap();
     app.run("component.from_bodies", json!({"bodies": ["Bar"]})).unwrap();
     app.run("parameters.change", json!({"name": "depth", "expression": "10 mm"})).unwrap();
+    let state = app.session.model.state();
+    assert_ne!(app.session.doc.model_body_component(state.body("Bar (1)").unwrap()), 0, "the piece went along");
     for (prefix, feature) in [(format!("F{bar}:"), bar), (format!("F{slot}:"), slot)] {
         app.session.selection = vec![pick_face(&app, "Bar (1)", &prefix)];
         let items = context_menu::items(&app, &Target::Viewport);

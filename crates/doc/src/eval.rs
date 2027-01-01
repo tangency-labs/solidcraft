@@ -38962,7 +38962,7 @@ fn motion_of(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: usi
     // A body transfer of one of those bodies carries the copies itself
     // ([`crate::body_transfer::carried_between`]); one of other bodies leaves their Moves to carry
     // them (#32379 review).
-    let by_name = st.bodies_by_name();
+    let by_name = std::cell::LazyCell::new(|| st.bodies_by_name());
     let transferred = |g: &Feature| match &g.kind {
         FeatureKind::BodyTransfer { bodies, .. } => {
             bodies.iter().any(|m| names.iter().any(|n| *n == m.as_ref() as &str))
