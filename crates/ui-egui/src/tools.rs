@@ -16,6 +16,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "construct.plane.best_fit",
+            reason: "takes its points as parameters, and has no button or dialog yet",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.graphics.read",
             reason: "searches the text of an imported STEP file and returns the evidence",
         })
@@ -125,6 +131,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "mesh.check",
+            reason: "it only reads the mesh and returns a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "measurement.add",
             reason: "keeps a measurement of the items given",
         })
@@ -155,8 +167,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.list",
+            reason: "lists files in an allowed folder and never opens a tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "file.export_parts",
             reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.fillet.edit",
+            reason: "takes rounds already in the sketch and has no window yet",
         })
     },
     || {
@@ -205,6 +229,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.same_surface",
             reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.own_grants",
+            reason: "tells a running plugin what the user approved for it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.undo_own",
+            reason: "a running plugin asks for its own last step to be undone",
         })
     },
     || {
@@ -1290,6 +1326,7 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         // type while retaining the draw's undo history, including at the history limit.
         let history = std::mem::take(&mut app.session.undo);
         crate::sketch_palette::apply_mode(app, t.cmd, &result);
+        crate::sketch_palette::apply_mirror(app, t.cmd, None, &result);
         app.session.undo = history;
         // A box typed `name = expression` defined the parameter `name` (#7567).
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();

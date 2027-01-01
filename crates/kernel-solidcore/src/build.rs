@@ -1479,14 +1479,8 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // The loft is built from the section given last when its first section is not the first
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
-            crate::smlib_sweeps::loft_joined(
-                &pieces,
-                first,
-                loft_shape::leaves(shape, first != 0)?,
-                loft_shape::ends(shape, first != 0)?,
-                !shape.connectors.is_empty(),
-                skin_options(shape),
-            )
+            let (leaves, ends) = loft_shape::solid_ends(shape, first != 0)?;
+            crate::smlib_sweeps::loft_joined(&pieces, first, leaves, ends, !shape.connectors.is_empty(), skin_options(shape))
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
@@ -1511,7 +1505,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
     let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
-    if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
+    if all.curves.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
@@ -1651,8 +1645,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     if counts.iter().sum::<usize>() > MAX_SEGS {
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
-    let ends = loft_shape::ends(shape, reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (loft_shape::leaves(shape, reversed)?, ends), skin_options(shape))
+    let ends = loft_shape::solid_ends(shape, reversed)?;
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, ends, skin_options(shape))
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its

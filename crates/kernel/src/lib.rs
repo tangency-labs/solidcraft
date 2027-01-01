@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    Ap242Edition, CurveSet, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
+    Ap242Edition, CurveSet, LengthUnit, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured,
+    PmiQualifier, PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -294,16 +294,18 @@ pub use solidcraft_kernel_api::heal_preference::{
     HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// Why a face Surface Extend took back to its bounds was left apart from the others.
+pub use solidcraft_kernel_api::op_values::BoundsApart;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, ClosedLoftSection, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal,
     CornerReport, CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions,
     FillRefusal, FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown,
-    LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode,
-    MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec, PrismSection, RadiusSpline,
-    RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal, SectionNearest, SewnGap,
-    SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal,
-    UntrimHoles, UntrimOuter,
+    LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam, MeetingEdge,
+    MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec, PrismSection,
+    RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal, SectionNearest,
+    SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper,
+    ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};

@@ -2979,6 +2979,36 @@ fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
     assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
 }
 
+/// A saved box opened and saved by a plane instead is saved as the view then shows it: with the box
+/// on show its other two slices stay, in the view and in the saved section; else the plane is alone.
+#[test]
+fn a_saved_box_saved_by_a_plane_is_what_the_view_shows() {
+    for (shown, count) in [(true, 3), (false, 1)] {
+        let mut h = box_in_view();
+        h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]},"save":"Cut"})).unwrap();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        assert!(box_form(&h).0, "shown {shown}: it opens as a box");
+        h.step(&json!({"widget":"Plane"})).unwrap();
+        h.frames(3);
+        assert!(!box_form(&h).0, "shown {shown}: by a plane");
+        ok(&mut h);
+        let (view, saved) = (&h.app.session.section, &h.app.session.doc.saved_sections);
+        assert_eq!(saved.len(), 1, "shown {shown}");
+        let planes = &saved[0].planes;
+        assert_eq!((planes.len(), view.len()), (count, count), "shown {shown}: {planes:?} saved, {view:?} on show");
+        for p in planes {
+            assert!(
+                view.iter().any(|c| (c.origin - p.origin).len() < 1e-9 && (c.normal - p.normal).len() < 1e-9),
+                "shown {shown}: {p:?} of {view:?}"
+            );
+        }
+    }
+}
+
 /// The box goes around the parts selected before, keeps to their exact size, and the space moves
 /// every side while a side changed by itself keeps its own place.
 #[test]

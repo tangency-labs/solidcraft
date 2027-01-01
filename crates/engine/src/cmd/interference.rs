@@ -645,7 +645,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let intents = Intents::new(s, &st);
         for h in &mut hits {
-            h.intent = intent_text(intents.why(&h.overlap.a, &h.overlap.b).as_deref());
+            h.intent = intent_text(intents.why_overlap(&h.overlap.a, &h.overlap.b, h.overlap.bbox.min, h.overlap.bbox.max).as_deref());
         }
     }
     s.declare_overlaps(declared);
@@ -1327,7 +1327,8 @@ impl Session {
 /// - it was declared intended with a reason (`exclude_pairs: [[a, b, reason]]`);
 /// - a Combine feature takes both bodies (as its target and a tool, or two tools), wherever it
 ///   stands in the timeline, so the overlap is the one it joins, cuts or keeps;
-/// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`).
+/// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`);
+/// - two `CableBody` solids meet right at their shared branch split anchor (`CableJunctions`).
 ///
 /// The design has no other press fit to read: a joint holds no fit or interference allowance.
 struct Intents<'a> {
@@ -1335,6 +1336,7 @@ struct Intents<'a> {
     threads: super::thread_engagement::ThreadIndex<'a>,
     combines: Vec<(&'a str, Vec<&'a str>)>,
     declared: Declared<'a>,
+    cable_junctions: super::motion::CableJunctions<'a>,
 }
 
 /// The pairs declared intended: for this session (`exclude_pairs` with a reason), and saved in
@@ -1434,6 +1436,16 @@ impl<'a> Declared<'a> {
         Some(Declaration { reason, saved, session: session.is_some() })
     }
 
+    /// Whether the pair has an explicit non-accepted clash-review decision (`to_fix` or `open`),
+    /// which takes precedence over automatic intended-contact recognition.
+    pub(super) fn has_undone_decision(&self, a: &str, b: &str) -> bool {
+        if self.undone.is_empty() {
+            return false;
+        }
+        let (sa, sb) = (self.sides_of(a), self.sides_of(b));
+        sa.iter().any(|x| sb.iter().any(|y| self.undone.contains_key(&(x.clone(), y.clone()))))
+    }
+
     /// What was decided about the pair of bodies that `sa` and `sb` mean (as [`Self::sides_of`]).
     /// The one for the bodies themselves counts over the one for an occurrence of them; of a contact
     /// and a pair to deal with that are as narrow, the one to deal with, and of two contacts the
@@ -1467,10 +1479,25 @@ impl<'a> Intents<'a> {
                 _ => None,
             })
             .collect();
-        Intents { st, threads: super::thread_engagement::ThreadIndex::new(st), combines, declared: Declared::new(s) }
+        Intents {
+            st,
+            threads: super::thread_engagement::ThreadIndex::new(st),
+            combines,
+            declared: Declared::new(s),
+            cable_junctions: super::motion::CableJunctions::new(s, st),
+        }
     }
 
-    /// Why the overlap of `a` and `b` is meant to be there; `None`: it is not.
+    /// Why the overlap of `a` and `b` (bounded by `[min, max]`) is meant to be there; `None`: it
+    /// is not. A pair the user decided is still to be dealt with is no cable junction.
+    fn why_overlap(&self, a: &str, b: &str, min: [f64; 3], max: [f64; 3]) -> Option<String> {
+        self.why(a, b).or_else(|| {
+            let undone = self.declared.has_undone_decision(a, b);
+            (!undone).then(|| self.cable_junctions.why_overlap(a, b, min, max)).flatten()
+        })
+    }
+
+    /// Why the overlap of `a` and `b` is meant to be there wherever it is; `None`: it is not.
     fn why(&self, a: &str, b: &str) -> Option<String> {
         if let Some(reason) = self.declared.reason(a, b) {
             return Some(format!("declared ({reason})"));
