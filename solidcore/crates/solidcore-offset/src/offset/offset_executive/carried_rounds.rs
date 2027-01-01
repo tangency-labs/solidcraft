@@ -15,12 +15,15 @@
 //! Bounds: no recursion; each edge is tried once.
 
 use super::cancel::privately;
+use crate::boolean::topology_intersector::curved_strip::net_cut;
 use crate::error::{EntityRef, Result};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{CPoint, NOW};
+use crate::surface::implicit::{off_surface_bound, AnalyticSupport};
 use crate::surface::procedural_blend::BlendRef;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p10::subdivide_face_at_knots;
@@ -291,7 +294,8 @@ fn plain(c: &CPoint) -> (Point3, f64) {
 
 /// The surface of the carried-on part `f` run back straight past its end at the edge `e`, over
 /// all of the cylinder `round`; `None` where `f`'s net does not end in that edge or does not
-/// leave it along the cylinder.
+/// leave it along the cylinder, or where the piece added is not proved to lie on the cylinder
+/// within the body's tolerance ([`on_cylinder`]).
 fn run_back(k: &Kernel, b: &Brep, round: FaceId, f: FaceId, e: EdgeId) -> Result<Option<Surface>> {
     let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
         return Ok(None);
@@ -334,6 +338,7 @@ fn run_back(k: &Kernel, b: &Brep, round: FaceId, f: FaceId, e: EdgeId) -> Result
             } else {
                 knots.to_vec()
             };
+            let arc = knots.first().copied();
             let Some((columns, knots)) = run_columns(&columns, &knots, degree, ends, &far, tol)
             else {
                 continue;
@@ -376,10 +381,42 @@ fn run_back(k: &Kernel, b: &Brep, round: FaceId, f: FaceId, e: EdgeId) -> Result
                     &knots,
                 )?
             };
-            return Ok(Some(Surface::from(spline)));
+            let Some(arc) = arc.map(|u| if back { -u } else { u }) else {
+                return Ok(None);
+            };
+            // the piece added: from the net's far end to the arc
+            let all = spline.natural_uv_domain();
+            let (mut low, mut high) = (all.min(), all.max());
+            let end = if back { &mut low } else { &mut high };
+            *(if along_u { &mut end.x } else { &mut end.y }) = arc;
+            let added = Extent2d::from_bounds(low.x, low.y, high.x, high.y);
+            let proved = on_cylinder(b, round, &spline, &added, tol)?;
+            return Ok(proved.then(|| Surface::from(spline)));
         }
     }
     Ok(None)
+}
+
+/// Whether the part of `net` over `added` is proved to lie within `tol` of the cylinder `round`'s
+/// surface, all over and with the rounding of the net's points and weights ([`off_surface_bound`]).
+fn on_cylinder(
+    b: &Brep,
+    round: FaceId,
+    net: &BSplineSurface,
+    added: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    let cylinder = b
+        .face(round)?
+        .surface
+        .as_ref()
+        .and_then(AnalyticSupport::of);
+    let (Some(cylinder), Some(piece)) = (cylinder, net_cut(net, added)) else {
+        return Ok(false);
+    };
+    let piece = BSplineSurface::from_nurb(piece, true);
+    let bound = off_surface_bound(&piece, &cylinder.implicit(), net)?;
+    Ok(bound.is_some_and(|off| off <= tol))
 }
 
 /// The net's `columns` over the clamped `knots`, run back straight from their first points, square

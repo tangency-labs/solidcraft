@@ -1885,7 +1885,9 @@ each half is joined at its own end. The join is made only where
 - a face meets both of them in an edge that is not smooth, along which a corner can pass the circle
   (beside a face that both run smoothly into, the corner already lies past it),
 - the net starts on that circle, within the body's tolerance, and every other corner of the
-  cylinder lies behind it, and
+  cylinder lies behind it,
+- the added piece is proved to lie on the cylinder within the body's tolerance, all over and with
+  the rounding of its points and weights (`surface::implicit::off_surface_bound`), and
 - the joined face passes `check_face`.
 
 The body itself keeps both faces. The corners of a cavity made so are corners where a curved wall
