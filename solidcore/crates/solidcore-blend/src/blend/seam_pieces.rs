@@ -2152,6 +2152,18 @@ pub fn watching_poles<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (made, left == BallPoles::Watching(true))
 }
 
+/// `f`, one try of a blend that also says whether it was refused for what no placing of a ball
+/// changes (two bands that overlap on a face that is no ball): then the balls it ran beside are
+/// none to [`watching_poles`].
+pub fn apart_from_poles<T>(f: impl FnOnce() -> (T, bool)) -> T {
+    let before = second_tries().poles;
+    let (made, apart) = f();
+    if apart {
+        set_poles(before);
+    }
+    made
+}
+
 /// `f`, with the balls beside the chains it blends on this thread placed with their poles off
 /// them (module docs, "A ball's poles"): only for a blend refused with them left, as the seam of
 /// a ball placed so may cut the chain where the one it had did not.

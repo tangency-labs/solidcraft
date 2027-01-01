@@ -105,9 +105,9 @@ use solidcore::blend::ride_to_point::{may_ride_to_a_point, split_at_rides, Point
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    band_seams_asked, chain_off_short_seam_pieces, poles_asked, seam_turns, short_seam_piece_faces,
-    swept_walls, watching_poles, watching_seams_to_clear, with_band_seams, with_poles_off,
-    with_seam_turns, with_seams_cleared, with_swept_walls, PieceLength, SeamTurns,
+    apart_from_poles, band_seams_asked, chain_off_short_seam_pieces, poles_asked, seam_turns,
+    short_seam_piece_faces, swept_walls, watching_poles, watching_seams_to_clear, with_band_seams,
+    with_poles_off, with_seam_turns, with_seams_cleared, with_swept_walls, PieceLength, SeamTurns,
 };
 use solidcore::blend::short_piece::{loosest_vertex, no_piece, told_apart, BlendSize, WorkedFiner};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
@@ -1664,6 +1664,20 @@ struct ConcaveTrim {
     /// A session of the blend kept a side on its own face at a joint
     /// ([`FilletSession::kept_a_side_at_a_joint`]).
     kept_at_a_joint: std::cell::Cell<bool>,
+    /// What the session's passes were refused for, for [`apart_from_poles`].
+    refused_for: std::cell::Cell<PassesRefused>,
+}
+
+/// What the passes of one session were refused for, as far as a ball's poles go.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PassesRefused {
+    /// No pass has run.
+    #[default]
+    None,
+    /// Each for bands that overlap on a face that is no ball ([`bands_overlap_off_a_ball`]).
+    OverlapOffBalls,
+    /// One built, or was refused for something else.
+    Otherwise,
 }
 
 /// (solidcraft#20018) What a blend's fillet sessions do with a side whose rail comes onto its
@@ -1784,6 +1798,7 @@ impl ConcaveTrim {
             ride_edges: false,
             at_joints: JointSides::Kept,
             kept_at_a_joint: std::cell::Cell::new(false),
+            refused_for: std::cell::Cell::new(PassesRefused::None),
         }
     }
 
@@ -2935,6 +2950,36 @@ fn pass_on(
     pass_at_its_tolerance(k, b, p, stopped, turned, names)
 }
 
+/// Whether the session refused a pass of `section`, with `error`, because the bands of two of its
+/// rounds overlap on a face that is no ball. The bands' edges there are the lines the rolling
+/// balls touch that face along, the same wherever the poles of a ball on the rounds' other side
+/// lie, so such rounds are refused on a ball placed any other way too ([`or_with_poles_off`]). A
+/// size named that is not below every radius asked is no proof of an overlap at the size asked.
+///
+/// # Errors
+/// That of a face the session's body does not hold.
+fn bands_overlap_off_a_ball(
+    s: &FilletSession<'_>,
+    section: Section<'_>,
+    error: &Error,
+) -> solidcore::Result<bool> {
+    let (
+        Error::TooLarge {
+            size,
+            why: Some(RoomReason::BandsOverlap),
+            ..
+        },
+        Section::Round(radii),
+        Some(face),
+    ) = (error, section, s.error_site().face)
+    else {
+        return Ok(false);
+    };
+    let surface = s.target().face(face.id())?.surface.as_ref();
+    Ok(radii.iter().all(|r| size < r)
+        && surface.is_some_and(|on| !matches!(on.kind(), SurfaceKind::Sphere(_))))
+}
+
 /// [`pass_on`] with the tolerances that `b` has.
 fn pass_at_its_tolerance(
     k: &mut Kernel,
@@ -2945,6 +2990,8 @@ fn pass_at_its_tolerance(
     names: Option<Names<'_>>,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     p.trim.unmapped_edge.set(false);
+    // (until this pass is known to be refused for an overlap too)
+    let passes = p.trim.refused_for.replace(PassesRefused::Otherwise);
     let before = face_set(b);
     let mut fit_edge = None;
     let barred = faces_not_rolled_onto(b);
@@ -3103,6 +3150,11 @@ fn pass_at_its_tolerance(
                     ));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
+                    if passes != PassesRefused::Otherwise
+                        && bands_overlap_off_a_ball(&s, p.section, &error)?
+                    {
+                        p.trim.refused_for.set(PassesRefused::OverlapOffBalls);
+                    }
                     Ok(Err(Refused::Error(error)))
                 }
             },
@@ -7567,6 +7619,9 @@ fn stops(e: &Error) -> bool {
 /// that a blend of that size builds on the ball placed so (or the first names no size). The fit a
 /// session names is an estimate: in place of the smaller one that does build, one that does not
 /// would leave the refusal with no size to name.
+///
+/// A session refused for bands that overlap on a face that is no ball asks for no second run: the
+/// overlap is there wherever a ball's poles lie ([`bands_overlap_off_a_ball`]).
 ///
 /// The second run blends only the body the first was asked for (`asked`), and a refusal is
 /// returned with its own note, code and words.
@@ -12996,10 +13051,23 @@ fn blend_session_on(
     crossing: &mut Vec<[usize; 2]>,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
-    with_made_faces(k, b, |k, b| {
-        blend_on_body(
-            k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, trim,
-        )
+    trim.refused_for.set(PassesRefused::None);
+    apart_from_poles(|| {
+        let made = with_made_faces(k, b, |k, b| {
+            blend_on_body(
+                k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
+                trim,
+            )
+        });
+        let overlap = matches!(
+            made,
+            Ok(Err(Error::TooLarge {
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }))
+        );
+        let apart = overlap && trim.refused_for.get() == PassesRefused::OverlapOffBalls;
+        (made, apart)
     })
 }
 
