@@ -3782,6 +3782,8 @@ fn open_saved_model_keeps_a_new_linked_piece_and_the_box_that_had_its_name() {
             "{said}"
         );
         assert!(said.contains("B (2)") && said.contains(name) && !said.contains("Parting failed"), "{said}");
+        // The box is one body of 1000 mm³, saved and now.
+        assert!(!said.contains("1 body saved, 2 rebuilt") && !said.contains("2000.000 mm³"), "{said}");
         assert!(s.undo.is_empty(), "{said}");
     }
 }

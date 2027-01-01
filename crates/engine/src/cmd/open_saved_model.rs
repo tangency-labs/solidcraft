@@ -1292,7 +1292,9 @@ fn differing<'a, 'b>(
             let alone = saved.bodies.iter().filter(|b| b.feature == body.feature).count() == 1;
             let of_it = |b: &&ModelBody| b.name == body.name || alone || split_off(rebuilt, b, &body.name) || lies_in(&b.body, &body.body);
             let pieces: Vec<&ModelBody> = rebuilt.bodies.iter().filter(|b| with.contains(&b.name)).filter(of_it).collect();
-            let why = if now.is_some() && pieces.len() > 1 { in_pieces(body, &pieces) } else { why };
+            // A piece of another body that took this one's name is no piece of it.
+            let namesake = now.is_some_and(|now| now.feature != body.feature && !split_off(rebuilt, now, &body.name));
+            let why = if now.is_some() && !namesake && pieces.len() > 1 { in_pieces(body, &pieces) } else { why };
             changes.push((body, Some(why), now.is_some()));
             gone.extend(with);
             continue;
