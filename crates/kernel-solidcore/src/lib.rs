@@ -110,6 +110,8 @@ mod fill;
 #[cfg(test)]
 mod fillet_hole_corner_tests;
 #[cfg(test)]
+mod fillet_left_out_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod revolve_plane;
