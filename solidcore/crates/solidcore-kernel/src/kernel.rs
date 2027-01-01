@@ -2140,6 +2140,27 @@ impl ZoneCrossings {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square where it runs
+/// smoothly into an open face, though the wall's inset is proved to cross that face further in: an
+/// edge of the face may run into the crossing. Only a shell asks for it: it then makes the hollow
+/// without the hole or cut in the way, and takes that out of it after.
+#[derive(Debug, Default)]
+pub struct FlatRims {
+    met: Cell<bool>,
+}
+
+impl FlatRims {
+    /// Notes that a wall was ended so.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was since this was last called.
+    pub fn take(&self) -> bool {
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
 /// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
 /// that was refused after such a chamfer was taken out is made again with them left in.
@@ -4887,6 +4908,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square at an open
+    /// face that its inset crosses further in.
+    pub flat_rims: FlatRims,
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
@@ -5142,6 +5166,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
@@ -5353,6 +5378,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
