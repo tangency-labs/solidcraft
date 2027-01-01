@@ -618,6 +618,24 @@ fn pieces_moved_out_of_line_keep_a_bend_each() {
     }
 }
 
+/// Of three pieces, the last one only meets the one in the middle, not the one that was picked: it is bent too.
+#[test]
+fn a_piece_beyond_another_one_moved_out_of_line_is_bent_too() {
+    for (command, size, mm) in [("sheet.flange", "height", 25), ("sheet.hem", "length", 8)] {
+        let mut s = sheet();
+        run(&mut s, command, json!({"edges": [[100, 10, 0]], (size): mm, "name": "Lip"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        let first = break_at(&mut s, "Outline", "r", [100, 20]);
+        let second = break_at(&mut s, "Outline", &added(&first), [100, 40]);
+        let points = [&first, &second].map(|reply| reply["created"]["points"][0].clone());
+        run(&mut s, "sketch.move", json!({"entities": points, "translate": [5, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        all_built(&s);
+        let lengths = bends(&mut s);
+        assert!(lengths.len() == 3 && lengths.iter().sum::<f64>() > 59.0, "{command}: {lengths:?}");
+    }
+}
+
 /// Another value changed, the flange stays on the whole side. Its edges sent again say which pieces it stands on: one of
 /// them, or both, which are one bend again.
 #[test]

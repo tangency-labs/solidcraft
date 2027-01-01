@@ -4147,11 +4147,16 @@ fn on_whole_sides(doc: &Document, st: &mut ModelState, f: &Feature) -> Result<Op
                 None => break,
             };
         }
-        for (_, other) in left {
-            let (Some(edge), Some(found)) = (named_free_edge(st, &sheet, name, at), named_free_edge(st, &sheet, &other, at)) else { continue };
-            let Some((mid, on_it)) = named_edge_at(st, &sheet, &other, at).filter(|_| sheet.on_one_side(&edge, &found)) else { continue };
-            add_edge(&mut whole.kind, k, mid.unwrap_or(on_it));
-            whole.edge_names.push(other);
+        // The others belong to the side through the edge picked or through one another: each pass takes one.
+        let mut side: Vec<_> = named_free_edge(st, &sheet, name, at).into_iter().collect();
+        while let Some((n, found, point)) = left.iter().enumerate().find_map(|(n, (_, other))| {
+            let found = named_free_edge(st, &sheet, other, at).filter(|found| side.iter().any(|edge| sheet.on_one_side(edge, found)))?;
+            let (mid, on_it) = named_edge_at(st, &sheet, other, at)?;
+            Some((n, found, mid.unwrap_or(on_it)))
+        }) {
+            add_edge(&mut whole.kind, k, point);
+            whole.edge_names.push(left.remove(n).1);
+            side.push(found);
         }
     }
     if let FeatureKind::SheetFlange { runs_on, .. } | FeatureKind::SheetHem { runs_on, .. } = &mut whole.kind {
