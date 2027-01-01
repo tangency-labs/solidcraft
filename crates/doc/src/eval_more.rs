@@ -5782,7 +5782,10 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
             // What the hole takes from its panel, in the panel's chart: its circle across it, or
             // the band its bore runs along inside it (as far as the bore runs, a hair past an end
             // where the material ends). It goes the general way where that meets a pocket on the
-            // panel or a cut through the sheet, read exactly; clear of them, it is cut here.
+            // panel or, across the panel, a cut through the sheet, read exactly; clear of them, it
+            // is cut here. A bore may meet a cut: the panel's material it was read in is less the
+            // cuts, so it ends at a cut's wall, a hair past it, or crosses the cut, as at a rim or
+            // a notch of the panel's outline (#46329).
             let footprint = if across {
                 Loop2::circle(Vec2::new(b.x, b.y), radius)
             } else {
@@ -5800,7 +5803,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
             {
                 return Ok(Vec::new());
             }
-            if !out.sheet.cuts.is_empty() {
+            if across && !out.sheet.cuts.is_empty() {
                 // The cuts are drawn in the chart of a panel each reaches, and may reach this one
                 // across a joint: both are read in the flat, where the development places them.
                 let Ok(dev) = sk.develop() else { return Ok(Vec::new()) };
