@@ -3806,7 +3806,6 @@
   "sketch_text.formula": "Begin met = om de woorden uit parameters op te bouwen: ='W' + number(Width)",
   "sketch_text.italic": "Cursief",
   "sketch_text.loading_fonts": "Geïnstalleerde lettertypen zoeken…",
-  "sketch_text.no_bold": "Het ingebouwde lettertype heeft geen vette variant: kies een geïnstalleerd lettertype",
   "sketch_text.on_path": "De tekst volgt zijn pad: de curve plaatst hem",
   "sketch_text.path_clear": "De tekst van zijn curve halen",
   "sketch_text.path_hint": "Een curve van de schets die de tekst volgt: klik hier en daarna op de curve",

@@ -33,10 +33,6 @@ fn linear(m: &Mat) -> Tensor3 {
     [0, 1, 2].map(|i| [0, 1, 2].map(|j| m[j][i]))
 }
 
-fn placed_doc(s: &Session) -> Document {
-    s.design_document().into_owned()
-}
-
 /// A property total must cover the entire assembly. The display traversal intentionally
 /// truncates hostile designs, so use an explicit error instead of accepting its prefix.
 pub(in crate::cmd) fn placements(doc: &Document, cmd: &str) -> Result<Vec<(u64, Vec<u64>, Mat)>> {
@@ -57,7 +53,7 @@ fn subtree(doc: &Document, root: (u64, Vec<u64>, Mat), descendants: bool, cmd: &
 pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.properties";
     let id = if p.get("component").is_some() { super::component(s, p, "component", cmd)? } else { s.active_component };
-    let doc = placed_doc(s);
+    let doc = s.design_document();
     let path = doc.first_path(id);
     let name = if id == 0 {
         doc.name.clone()
@@ -73,12 +69,43 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     super::reply(PropertiesResult { component: id, name, properties, physical_override, param_warnings: Vec::new() })
 }
 
+/// An occurrence placed once under a chain of unique parents can be measured even when
+/// expanding an unrelated branch would exceed the assembly limit. If any link is uncertain,
+/// leave the existing ambiguity and incomplete-walk diagnostics to the full walk.
+fn sole_occurrence_path(doc: &Document, id: u64) -> Option<Vec<u64>> {
+    let mut matches = doc.active_occurrences().filter(|o| o.id == id);
+    let mut owner = matches.next()?.parent;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mut path = vec![id];
+    if owner == 0 {
+        return Some(path);
+    }
+    let mut parents = std::collections::HashMap::new();
+    for o in doc.active_occurrences() {
+        parents.entry(o.component).and_modify(|only| *only = None).or_insert(Some(o));
+    }
+    while owner != 0 {
+        let parent = parents.get(&owner).copied().flatten()?;
+        if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH || path.contains(&parent.id) {
+            return None;
+        }
+        path.push(parent.id);
+        owner = parent.parent;
+    }
+    path.reverse();
+    Some(path)
+}
+
 pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.properties";
     let id = super::occurrence(s, p, cmd)?;
-    let doc = placed_doc(s);
+    let doc = s.design_document();
     let path = if p.get("path").is_some() {
         super::occurrence_path(s, p, id, cmd)?
+    } else if let Some(path) = sole_occurrence_path(&doc, id) {
+        path
     } else {
         let paths: Vec<Vec<u64>> =
             placements(&doc, cmd)?.into_iter().filter(|(_, path, _)| path.last() == Some(&id)).map(|(_, path, _)| path).collect();
@@ -299,13 +326,11 @@ pub(super) fn body_collision(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let text = text.to_string();
     let doc = s.doc_mut();
+    let before: Vec<(&str, CollisionShape)> = bodies.iter().map(|b| (b.as_str(), doc.collision_shape(b))).collect();
     for b in &bodies {
-        if shape == CollisionShape::Auto {
-            doc.collision_shapes.remove(b);
-        } else {
-            doc.collision_shapes.insert(b.clone(), shape);
-        }
+        doc.set_collision_shape(b, shape);
     }
+    doc.propagate_copy_collision_shapes(&before);
     Ok(json!({"bodies": bodies, "shape": text}))
 }
 
@@ -413,6 +438,46 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+pub(super) const BODY_VISUAL_STYLE_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyVisualStyleParams> =
+    crate::schema::TypedContract::new();
+
+pub(super) fn body_visual_style(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::component::{BodyVisualStyleParams, BodyVisualStyleResult};
+    let cmd = "body.visual_style";
+    let request: BodyVisualStyleParams = crate::schema::read(cmd, p)?;
+    let bodies = match (request.body, request.bodies) {
+        (Some(name), None) => vec![name],
+        (None, Some(names)) => names,
+        _ => return Err(bad(cmd, "give exactly one of `body` or `bodies`")),
+    };
+    let bodies = s.body_style_targets(&bodies);
+    check_display_bodies(s, cmd, &bodies)?;
+    let styles = &mut s.doc_mut().body_visual_styles;
+    for body in &bodies {
+        if let Some(style) = request.style {
+            styles.insert(body.clone(), style);
+        } else {
+            styles.remove(body);
+        }
+    }
+    let style = request.style.map_or("inherit", solidcraft_doc::BodyVisualStyle::name);
+    super::reply(BodyVisualStyleResult { bodies, style, param_warnings: Vec::new() })
+}
+
+/// Check the whole selection before changing any body's display settings.
+fn check_display_bodies(s: &Session, cmd: &str, bodies: &[String]) -> Result<()> {
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One set of the model's names: a Select All can send tens of thousands of bodies.
+    let state = s.model.state();
+    let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    Ok(())
+}
+
 pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
     crate::schema::TypedContract::new();
 
@@ -430,17 +495,9 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<_>>()?
         }
     };
-    if bodies.is_empty() {
-        return Err(bad(cmd, "`bodies` is empty"));
-    }
     // A body named as another placement of its part shows it is the part's own.
     let bodies = s.own_body_names(bodies);
-    // One set of the model's names: a Select All can send tens of thousands of bodies.
-    let state = s.model.state();
-    let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
-        return Err(bad(cmd, format!("no body `{name}`")));
-    }
+    check_display_bodies(s, cmd, &bodies)?;
     let show = match p.get("show").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
@@ -547,8 +604,13 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
-    c.physical_override = saved;
-    Ok(json!({"component": id, "mass": saved.map(|o| o.mass)}))
+    let was = std::mem::replace(&mut c.physical_override, saved);
+    let lost = s.doc_mut().opposite_hands_follow_override(id, was);
+    let mut reply = json!({"component": id, "mass": saved.map(|o| o.mass)});
+    if !lost.is_empty() {
+        reply["warnings"] = lost.into_iter().map(|part| super::mirror::no_mirrored_override(s, part)).collect();
+    }
+    Ok(reply)
 }
 
 fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<About>, cmd: &str) -> Result<PhysicalProperties> {

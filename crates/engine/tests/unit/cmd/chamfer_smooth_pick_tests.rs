@@ -49,8 +49,18 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// `variable-fillet-knife-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
 /// #32976's crossing-cylinder knife edge rounded with a 3:1 variable fillet (`0.15 -> 0.05 mm`,
 /// saved volume `30.455676612157376 mm³`). Opened now with `blend-variable-extension-pinch-and-chain.txt`
-/// active, the recheck rebuilds the round to the same volume (within `1e-9 mm³`), keeps it
-/// without reporting that it came out differently, and matches the fresh build.
+/// active, the recheck rebuilds the round to the same volume, keeps it without reporting that it
+/// came out differently, and matches the fresh build.
+///
+/// The same volume is within `7e-5 mm³`. The edge is 11.7 mm long and the round 3.1 mm² (its radius
+/// times the turn between the walls, along the edge). A fitted face lies within 0.00001 mm of its
+/// place, so one build is off by 0.000031 mm³ at most and two builds, off to opposite sides, differ by
+/// 0.000062. solidcore and scx differ by 0.000002. The part with its sharp edge is 30.7585 mm³ by
+/// hand, so the round takes 0.303 off; 0.05 mm all along would take 0.11. The body shown first is
+/// the saved one, not a build, so its volume is off only by measuring: solidcore measures to a
+/// hundred-millionth of the volume, 0.00000030 mm³ here, and scx to a tenth of that, so the two
+/// differ by 0.00000034 at most. Shown in its place, scx's own build, 0.0000020 away, would fail.
+/// After the recheck the body is this kernel's build, the same as the fresh one to the last digits.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
@@ -66,14 +76,14 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
         json!({"body": "Part", "edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.15, "radius2": 0.05, "start": [10, 15, 10]}),
     );
     let now = volume(&mut fresh);
-    assert!((now - saved_volume).abs() < 1e-9, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
+    assert!((now - saved_volume).abs() < 7e-5, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-knife-edge-0.69.0.sc");
     let mut opened = crate::session();
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let shown = volume(&mut opened);
-    assert!((shown - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first: {shown}");
+    assert!((shown - saved_volume).abs() < 4e-7, "shown as 0.69.0 saved it at first: {shown}, built again here {now}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
     assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
@@ -94,8 +104,10 @@ fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
     );
     let b = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0].clone();
     let volume = b["volume_mm3"].as_f64().expect("a volume");
-    // 0.69.0's own volume and faces
-    assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
+    // 0.69.0's own volume and faces. The round is a fitted face, within 0.00001 mm of its place, and
+    // no larger than the part's 3.6 mm²: 0.00004 mm³ at most either way. The round takes
+    // about 0.11 mm³ off; 0.1 mm all along would take 0.026.
+    assert!((volume - 0.3109844699970844).abs() < 4e-5 && b["faces"] == 5, "{b}");
 }
 
 /// #32976: a post's rim cut by two notches, one of its arcs rounded 0.073 to 0.084 (at 0.47 of
@@ -189,4 +201,147 @@ fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     let (rebuilt_vol, rebuilt_faces) = measure(&mut opened);
     assert!((rebuilt_vol - 16230.653924441).abs() < 1e-3 && rebuilt_faces == 11, "rebuilt: {rebuilt_vol} ({rebuilt_faces} faces)");
+}
+
+/// The bar of #36264 at scale `s`, as its script builds it: a `50 × 20 × 10` box from
+/// `(-25, -10, 0)` and R10 cylinders 10 high at `(±25, 0, 0)` joined in one Combine, then a R10
+/// post 20 high at `(25, 0, 0)` turned `turn` degrees about its own axis with Move and joined in a
+/// second Combine; `op` with `params` on the two top rims, the left end arc and the post's foot,
+/// `tangent_chain: false` unless `chain`. The volume and the face count, or the refusal.
+fn post_joined_second(s: f64, turn: f64, op: &str, params: Value, chain: bool) -> Result<(f64, u64), String> {
+    post_joined_second_picked(s, turn, op, params, chain, &[[0.0, -10.0, 10.0], [0.0, 10.0, 10.0], [-35.0, 0.0, 10.0], [15.0, 0.0, 10.0]])
+}
+
+/// [`post_joined_second`] on the edges through `picks`, points at scale 1.
+fn post_joined_second_picked(s: f64, turn: f64, op: &str, params: Value, chain: bool, picks: &[[f64; 3]]) -> Result<(f64, u64), String> {
+    let mut x = crate::session();
+    run(
+        &mut x,
+        "solid.box",
+        json!({"corner": [-25.0 * s, -10.0 * s, 0], "length": 50.0 * s, "width": 20.0 * s, "height": 10.0 * s, "body_name": "Part"}),
+    );
+    run(&mut x, "solid.cylinder", json!({"base": [-25.0 * s, 0, 0], "radius": 10.0 * s, "height": 10.0 * s, "body_name": "CL"}));
+    run(&mut x, "solid.cylinder", json!({"base": [25.0 * s, 0, 0], "radius": 10.0 * s, "height": 10.0 * s, "body_name": "CR"}));
+    run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["CL", "CR"]}));
+    run(&mut x, "solid.cylinder", json!({"base": [25.0 * s, 0, 0], "radius": 10.0 * s, "height": 20.0 * s, "body_name": "Post"}));
+    if turn != 0.0 {
+        run(&mut x, "solid.move", json!({"bodies": ["Post"], "axis": [0, 0, 1], "origin": [25.0 * s, 0, 0], "angle": turn}));
+    }
+    run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["Post"]}));
+    let mut p = params;
+    p["edges"] = json!(picks.iter().map(|q| q.map(|c| c * s)).collect::<Vec<_>>());
+    p["body"] = json!("Part");
+    if !chain {
+        p["tangent_chain"] = json!(false);
+    }
+    x.execute(op, &p).map_err(|e| e.to_string())?;
+    let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
+    let b = &m["bodies"][0];
+    Ok((b["volume_mm3"].as_f64().expect("volume"), b["faces"].as_u64().expect("faces")))
+}
+
+/// #36264: a chamfer or round beside a round post joined in a second Combine does not depend on
+/// where the post's cylinder seam lies. Turned 90 degrees the post's seam (the Cylinder tool's,
+/// at 35.13 degrees, turned to 125.13) ends on the foot inside the corner where the `y = 10` rim
+/// runs tangentially into the foot: the 1 mm chamfer came out at 16234.145561 mm³ with 15 faces,
+/// the 1 × 0.5 chamfer at 16258.666745, the 2 mm chamfer, the rounds and the part at 1/50 were
+/// refused. Each now builds the unturned post's solid; the 1 mm chamfer is #33623's
+/// 16230.653924441 mm³ with 11 faces, with and without its tangent chain.
+#[test]
+fn a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam() {
+    let same = |s: f64, op: &str, params: Value, chain: bool| {
+        let unturned = post_joined_second(s, 0.0, op, params.clone(), chain).unwrap_or_else(|e| panic!("{op} {params} at scale {s}, unturned: {e}"));
+        for turn in [90.0, 180.0] {
+            let got = post_joined_second(s, turn, op, params.clone(), chain);
+            assert!(
+                got.as_ref().is_ok_and(|&(v, f)| (v - unturned.0).abs() <= 1e-7 * unturned.0 && f == unturned.1),
+                "{op} {params} at scale {s}, turned {turn}: {got:?}, unturned {unturned:?}"
+            );
+        }
+        unturned
+    };
+    let (v, faces) = same(1.0, "solid.chamfer", json!({"distance": 1}), false);
+    assert!((v - 16230.653924441).abs() < 1e-4 && faces == 11, "{v} ({faces} faces)");
+    let (v, faces) = same(1.0, "solid.chamfer", json!({"distance": 1}), true);
+    assert!((v - 16230.653924441).abs() < 1e-4 && faces == 11, "with its tangent chain: {v} ({faces} faces)");
+    same(1.0, "solid.chamfer", json!({"distance": 1, "distance2": 0.5}), false);
+    same(1.0, "solid.chamfer", json!({"distance": 2}), false);
+    same(1.0, "solid.fillet", json!({"radius": 1}), false);
+    same(1.0, "solid.fillet", json!({"radius": 2}), false);
+    same(1.0 / 50.0, "solid.chamfer", json!({"distance": 0.02}), false);
+}
+
+/// #36264: a chamfer of the post's foot and only one top rim does not depend on the post's seam
+/// either: the bar's 7 faces and one for each edge at every turn. Beside the `y = 10` rim turned
+/// 60 to 80 degrees, and beside the `y = -10` one turned 200 and 220, 0.70.0 refused it; turned 90
+/// or 180 it gave a part with 11 faces, 1.7 mm³ larger at 1 mm.
+#[test]
+fn a_chamfer_of_a_post_foot_and_one_rim_ignores_the_post_seam() {
+    for params in [json!({"distance": 1}), json!({"distance": 2}), json!({"distance": 1, "distance2": 0.5})] {
+        for (y, turns) in [(10.0, [60.0, 70.0, 80.0, 90.0, 180.0]), (-10.0, [150.0, 180.0, 190.0, 200.0, 220.0])] {
+            let build =
+                |turn: f64| post_joined_second_picked(1.0, turn, "solid.chamfer", params.clone(), false, &[[0.0, y, 10.0], [15.0, 0.0, 10.0]]);
+            let unturned = build(0.0).unwrap_or_else(|e| panic!("{params}, rim y = {y}, unturned: {e}"));
+            assert_eq!(unturned.1, 9, "{params}, rim y = {y}, unturned");
+            for turn in turns {
+                let got = build(turn);
+                assert!(
+                    got.as_ref().is_ok_and(|&(v, f)| (v - unturned.0).abs() <= 1e-7 * unturned.0 && f == unturned.1),
+                    "{params}, rim y = {y}, turned {turn}: {got:?}, unturned {unturned:?}"
+                );
+            }
+        }
+    }
+}
+
+/// #36264: a 1 mm fillet of a top rim and the foot of a post as wide as the bar, on its middle at
+/// (10, 0), with the tangent chain: the foot is rounded all the way round, so there is no gap to
+/// turn the post's seam into. 0.70.0 builds it unturned and refuses it turned 30 degrees. Every
+/// turn gives 16260.0473 mm³: bar and post, 16283.1853, less the rims' round, 13.1826 on the two
+/// half circles and 19.8360 on the straight rims outside the post, and the foot's round on what
+/// that leaves, 9.8806. The sums are at solidcore-ops'
+/// `issue_36264_post_on_the_middle_of_the_bar_rounds_at_every_turn`.
+/// The seam lies between the two points where the rims touch the foot, so it splits one half of the
+/// foot's round at every turn: 23 faces. Left on one of those points, as at 90 degrees without
+/// that, it splits none, and there are 22.
+#[test]
+fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
+    for turn in [0.0, 30.0, 60.0, 90.0, 180.0] {
+        let mut x = crate::session();
+        run(&mut x, "solid.box", json!({"corner": [-25, -10, 0], "length": 50, "width": 20, "height": 10, "body_name": "Part"}));
+        run(&mut x, "solid.cylinder", json!({"base": [-25, 0, 0], "radius": 10, "height": 10, "body_name": "CL"}));
+        run(&mut x, "solid.cylinder", json!({"base": [25, 0, 0], "radius": 10, "height": 10, "body_name": "CR"}));
+        run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["CL", "CR"]}));
+        run(&mut x, "solid.cylinder", json!({"base": [10, 0, 0], "radius": 10, "height": 20, "body_name": "Post"}));
+        if turn != 0.0 {
+            run(&mut x, "solid.move", json!({"bodies": ["Post"], "axis": [0, 0, 1], "origin": [10, 0, 0], "angle": turn}));
+        }
+        run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["Post"]}));
+        x.execute("solid.fillet", &json!({"body": "Part", "edges": [[-15, 10, 10], [0, 0, 10]], "radius": 1}))
+            .unwrap_or_else(|e| panic!("turned {turn}: {e}"));
+        let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
+        let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().expect("volume"), m["bodies"][0]["faces"].as_u64().expect("faces"));
+        assert!((v - 16260.0473).abs() < 0.01 && f == 23, "turned {turn}: {v} ({f} faces)");
+    }
+}
+
+/// #36264, not fixed: turned 55 degrees the post's seam ends on its foot 0.13 degrees past the
+/// point where the `y = 10` rim runs tangentially into it, 2.6e-5 mm off that rim, and the second
+/// Combine splits the rim there too, 0.022 mm before the point. Every blend of the four edges is
+/// refused, as 0.69.0 refuses it, with and without the tangent chain. When one builds, move it to
+/// [`a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam`].
+#[test]
+fn a_blend_beside_a_post_whose_seam_ends_0_13_degrees_past_the_rim_is_still_refused() {
+    for (op, params) in [
+        ("solid.chamfer", json!({"distance": 1})),
+        ("solid.chamfer", json!({"distance": 1, "distance2": 0.5})),
+        ("solid.chamfer", json!({"distance": 2})),
+        ("solid.fillet", json!({"radius": 1})),
+        ("solid.fillet", json!({"radius": 2})),
+    ] {
+        for chain in [false, true] {
+            let got = post_joined_second(1.0, 55.0, op, params.clone(), chain);
+            assert!(got.is_err(), "{op} {params}, tangent chain {chain}: {got:?}");
+        }
+    }
 }

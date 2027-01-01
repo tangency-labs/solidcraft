@@ -970,6 +970,41 @@ fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
     }
 }
 
+/// Extruding a surface's face with Join to the side the face points to lost that face without a
+/// word, and left an open body with no volume (#11296); to the other side it gave the solid. Both
+/// give the same block now, 30 x 20 x 11. On a surface with a second wall, square to the first, the
+/// block keeps its own faces too: 2300 mm² of block, and of the wall what the block doesn't cover,
+/// all 25 x 20 of it on one side and 14 x 20 on the other.
+#[test]
+fn a_surface_face_extruded_with_join_keeps_its_wall_on_either_side() {
+    let extruded = |points: serde_json::Value, curves: serde_json::Value, distance: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": 1, "curves": curves, "distance": 20}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": [15, 0, 10], "face_body": "Body1", "distance": distance, "direction": "positive", "operation": "join"}),
+        );
+        assert!(timeline_errors(&s).is_empty(), "{distance}: {:?}", timeline_errors(&s));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(r["bodies"].as_array().unwrap().len(), 1, "{distance}: {r}");
+        r["bodies"][0].clone()
+    };
+    for distance in ["11 mm", "-11 mm"] {
+        let block = extruded(json!([[0, 0], [30, 0]]), json!(["l1"]), distance);
+        assert_eq!(block["faces"], 6, "{distance}: {block}");
+        assert_eq!(block["closed"], true, "{distance}: {block}");
+        assert!((block["volume_mm3"].as_f64().unwrap() - 6600.0).abs() < 1e-6, "{distance}: {block}");
+    }
+    for (distance, area) in [("11 mm", 2300.0 + 500.0), ("-11 mm", 2300.0 + 280.0)] {
+        let bent = extruded(json!([[0, 0], [30, 0], [30, 25]]), json!(["l1", "l2"]), distance);
+        assert!((bent["area_mm2"].as_f64().unwrap() - area).abs() < 1e-6, "{distance}: {bent}");
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
@@ -1260,6 +1295,91 @@ fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
         };
         let want = 16.0 * std::f64::consts::PI * 6.0;
         // The loop of edges is picked by points at the box's first height: that patch stays where it is.
+        let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
+        let last = heights.last().map_or(5.0, |(_, at)| *at);
+        for &(h, at) in heights {
+            if let Some(h) = h {
+                run(&mut s, "parameters.change", json!({"name": "h", "expression": h}));
+            }
+            assert_eq!(s.model.result(id).unwrap().error, None, "{kind} at {at}");
+            let sketch = s.model.state().sketch(id).unwrap().plane;
+            assert!((sketch.origin.z - at).abs() < 1e-6 && sketch.normal().z.abs() > 1. - 1e-9, "{kind} at {at}: {sketch:?}");
+            let (volume, low, high) = boss(&mut s);
+            assert!((volume - want).abs() < 1e-3 * want, "{kind} at {at}: {volume} vs {want}");
+            let (below, above) = if sketch.normal().z > 0. { (at, at + 6.) } else { (at - 6., at) };
+            assert!((low - below).abs() < 1e-6 && (high - above).abs() < 1e-6, "{kind} at {at}: {low}..{high}");
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{kind}: reopened");
+        let (volume, low, high) = boss(&mut reopened);
+        assert!(
+            (volume - want).abs() < 1e-3 * want && ((low - last).abs() < 1e-6 || (high - last).abs() < 1e-6),
+            "{kind}: reopened {volume} {low}..{high}"
+        );
+    }
+}
+
+/// A flat face of a Boundary Surface through a curve network holds a sketch as a Patch's does. Its
+/// face was named from geometry, so Create Sketch refused it ("its history can't tell it apart from
+/// other faces"). Three networks lie at height `h` over the square 0..20: four lines of a loop
+/// (two each way), two parallel lines the same way (the surface between them), and the four
+/// edges round a box's open top. Each face keeps the name it had, `F<feature>:face:0`, now exact; a
+/// sketch picked by a point on it attaches to it, an extrude of a circle of radius 4 from it is a
+/// cylinder of 16π × 6 mm³ standing on the face, and when `h` moves from 5 to 12 mm the sketch
+/// and the cylinder follow the face, after a reopen too. The box's edges are picked by points at
+/// its first height, so that network is checked where it is.
+#[test]
+fn a_flat_face_of_a_boundary_surface_through_a_curve_network_holds_a_sketch_that_follows_it() {
+    type Build = fn(&mut Session) -> Value;
+    fn loop_of_four(s: &mut Session) {
+        for [a, b] in [[[0, 0], [20, 0]], [[20, 0], [20, 20]], [[20, 20], [0, 20]], [[0, 20], [0, 0]]] {
+            run(s, "sketch.line", json!({"points": [a, b]}));
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+    let four: Build = |s| {
+        loop_of_four(s);
+        run(s, "surface.boundary", json!({"sketch": "Loop", "u": ["l1", "l3"], "v": ["l2", "l4"], "body_name": "Sheet"}))
+    };
+    let two: Build = |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        run(s, "sketch.line", json!({"points": [[0, 20], [20, 20]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.boundary", json!({"sketch": "Loop", "u": ["l1", "l2"], "body_name": "Sheet"}))
+    };
+    let edges: Build = |s| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Box"}));
+        run(s, "face.delete", json!({"faces": [[10, 10, 5]], "heal": false}));
+        let side = |at: [i32; 3]| json!({"body": "Box", "edges": [at]});
+        let (u, v) = ([side([10, 0, 5]), side([10, 20, 5])], [side([0, 10, 5]), side([20, 10, 5])]);
+        run(s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Sheet"}))
+    };
+    for (kind, build, moves) in [("four curves", four, true), ("two curves", two, true), ("box edges", edges, false)] {
+        let mut s = Session::default();
+        if moves {
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "P"}));
+            run(&mut s, "sketch.create", json!({"plane": "P", "name": "Loop"}));
+        }
+        let network = build(&mut s)["feature"].as_u64().unwrap();
+        let faces = run(&mut s, "model.faces", json!({"body": "Sheet"}));
+        assert_eq!(faces["faces"][0]["name"], json!(format!("F{network}:face:0")), "{kind}: {faces}");
+        assert_eq!(faces["faces"][0]["exact"], json!(true), "{kind}: {faces}");
+        let made =
+            s.execute("sketch.create", &json!({"plane": {"face": [10, 10, 5]}, "name": "OnSheet"})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(made["attachment"], json!("exact_face"), "{kind}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+        assert!(super::anchor(plane).is_some(), "{kind}: a durable attachment");
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 6, "operation": "new", "body_name": "Boss"}));
+        let boss = |s: &mut Session| {
+            let volume = run(s, "inspect.measure", json!({"bodies": ["Boss"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            let bounds = s.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
+            (volume, bounds.min.z, bounds.max.z)
+        };
+        let want = 16.0 * std::f64::consts::PI * 6.0;
         let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
         let last = heights.last().map_or(5.0, |(_, at)| *at);
         for &(h, at) in heights {
@@ -1775,4 +1895,90 @@ fn sketch_on_a_flat_wall_of_a_cornered_sweep() {
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": fixed}))["attachment"], "fixed");
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": exact}))["attachment"], "exact_face");
+}
+
+/// A block of 40 by 10 by 20 mm with blind holes of radius 3 from its top at `xs`, their axes at
+/// `y`. At y = 3 a hole just touches the front face at y = 0: the kernel keeps the line of touch as
+/// an edge with that face on both its sides, which is no part of the face's outline (#24939).
+fn block_with_holes(xs: &[i32], y: i32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 10, "height": 20, "body_name": "Block"}));
+    for (i, x) in xs.iter().enumerate() {
+        let hole = json!({"radius": 3, "height": 20, "base": [x, y, 8], "operation": "cut", "targets": ["Block"], "name": format!("Hole{i}")});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    s
+}
+
+/// A sketch `S` on the front face of [`block_with_holes`].
+fn sketch_on_front(s: &mut Session) {
+    let world = s.world_state().unwrap();
+    let faces = world.body("Block").unwrap().body.faces(0.01).unwrap();
+    let front = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(-Vec3::Y) > 0.999)).unwrap();
+    let pick = json!({"body": "Block", "index": front.index, "face": [5, 0, 5]});
+    drop(world);
+    run(s, "sketch.create", json!({"plane": pick, "name": "S"}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The ids of the curves of sketch `S`, which are the block's front outline, 40 by 20 mm, and
+/// nothing else, with no link lost.
+#[track_caller]
+fn front_outline(s: &Session, what: &str) -> Vec<String> {
+    let id = s.doc.find_feature("S").unwrap().id;
+    let error = &s.model.result(id).unwrap().error;
+    assert!(error.is_none(), "{what}: {error:?}");
+    let st = s.model.state();
+    let on = st.sketch(id).unwrap();
+    assert!(!on.sketch.links.is_empty() && on.sketch.links.iter().all(|l| !l.lost), "{what}: a link is lost");
+    let mut length = 0.0;
+    for i in 0..on.sketch.curves.len() {
+        let Some(solidcraft_sketch::LinkGeom::Line(a, b)) = on.sketch.curve_link_geom(i) else { panic!("{what}: curve {i} is no line") };
+        let (p, q) = (on.plane.to_world(a), on.plane.to_world(b));
+        let along = |v: f64, w: f64, ends: [f64; 2]| ends.iter().any(|e| (v - e).abs() < 1e-6 && (w - e).abs() < 1e-6);
+        assert!(p.y.abs() < 1e-6 && q.y.abs() < 1e-6, "{what}: {p:?} to {q:?} is off the face");
+        assert!(along(p.x, q.x, [0.0, 40.0]) || along(p.z, q.z, [0.0, 20.0]), "{what}: {p:?} to {q:?} is not on the outline");
+        length += p.dist(q);
+    }
+    assert!((length - 120.0).abs() < 1e-6, "{what}: {length} mm of outline");
+    on.sketch.curves.iter().map(|c| c.id.clone()).collect()
+}
+
+#[test]
+fn a_face_that_a_hole_behind_it_touches_takes_a_sketch() {
+    for xs in [&[20][..], &[12, 28][..]] {
+        let mut s = block_with_holes(xs, 3);
+        sketch_on_front(&mut s);
+        front_outline(&s, &format!("{} holes", xs.len()));
+    }
+}
+
+#[test]
+fn a_sketch_on_a_face_stays_when_a_hole_behind_comes_to_touch_the_face() {
+    let mut s = block_with_holes(&[20], 4);
+    sketch_on_front(&mut s);
+    let before = front_outline(&s, "beside the hole");
+    for y in [3, 4] {
+        run(&mut s, "timeline.edit", json!({"feature": "Hole0", "set": {"base": [20, y, 8]}}));
+        assert_eq!(front_outline(&s, &format!("hole at y = {y}")), before, "hole at y = {y}");
+    }
+}
+
+/// Project and Include take the outline of such a face, and keep one they took before a hole came to
+/// touch it.
+#[test]
+fn a_projected_face_is_followed_when_a_hole_behind_it_touches_it() {
+    for command in ["sketch.project", "sketch.include_3d"] {
+        for first in [4, 3] {
+            let mut s = block_with_holes(&[20], first);
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            run(&mut s, command, json!({"refs": [{"face": [5, 0, 5], "body": "Block"}]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = front_outline(&s, command);
+            for y in [7 - first, first] {
+                run(&mut s, "timeline.edit", json!({"feature": "Hole0", "set": {"base": [20, y, 8]}}));
+                assert_eq!(front_outline(&s, &format!("{command}, from y = {first} to {y}")), before, "{command}, from y = {first} to {y}");
+            }
+        }
+    }
 }

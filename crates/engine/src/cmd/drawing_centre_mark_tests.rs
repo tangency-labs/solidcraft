@@ -218,6 +218,69 @@ fn oblique_centre_marks_extend_from_the_projected_rim_after_rotation_and_scale()
     }
 }
 
+/// A mark on an open arc seen obliquely, turned to lie along an edge (#35593 with #32487): each arm
+/// runs 2 mm past the rim along the way it points itself. The plate's long edges are in the arc's
+/// plane, so along them its 6 mm radius is foreshortened as they are, by the root of 2/3, and square
+/// to them on paper by the root of 2/5: 3 mm times each at half scale. The view is turned on its
+/// sheet to 0 and 90 degrees, and to 75, where the edge lies at 45 degrees and the +x arm may take
+/// either of its two ways.
+#[test]
+fn an_oblique_mark_along_an_edge_reaches_past_the_rim_each_way_it_points() {
+    let (mut s, split, ..) = split_arc_plate();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:2"}))["view"].clone();
+    let mark = run(&mut s, ADD, json!({"view": view, "edge": {"body": "Plate", "index": split[0]}, "overshoot_mm": 2.0}))["mark"].clone();
+    run(&mut s, ALIGN, json!({"marks": [mark], "edge": [50, 0, 0]}));
+    let id = ids::decode(mark.as_str().unwrap()).unwrap();
+    let (along, square) = (3.0 * cad_geom::det::sqrt(2.0 / 3.0) + 2.0, 3.0 * cad_geom::det::sqrt(2.0 / 5.0) + 2.0);
+    for rotation in [0, 75, 90] {
+        if rotation != 0 {
+            run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        }
+        let drawing = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap();
+        let drawn = scene.centres.iter().find(|m| m.object == id).unwrap();
+        assert_eq!(drawn.ends.len(), 4);
+        // The plate's long edges fall 30 degrees to the right in this view, before it is turned.
+        let (sin, cos) = f64::from(rotation - 30).to_radians().det_sin_cos();
+        for end in &drawn.ends {
+            let arm = end.end_mm - end.from_mm;
+            let (half, off) = (arm.len() / 2.0, (arm.x * sin - arm.y * cos).abs() / arm.len());
+            let want = if off < 0.5 { along } else { square };
+            assert!((half - want).abs() < 1e-7, "{rotation}: {end:?} has half-length {half}, not {want}");
+            assert!(off < 1e-7 || off > 1.0 - 1e-7, "{rotation}: {end:?} lies along the edge or square to it");
+        }
+    }
+}
+
+/// A dimension between centre marks on open arcs seen obliquely (#35593 with #32487) reads between
+/// their centres: 40 mm apart, across this isometric view 40 over the root of 2. Its extension
+/// lines start past the marks' arms, which run 2 mm past the rim as the view draws it: up and down,
+/// the 6 mm radius times the root of 2/3.
+#[test]
+fn a_dimension_between_oblique_marks_starts_past_the_arms_the_view_draws() {
+    let (mut s, split, _, right) = split_arc_plate();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1"}))["view"].clone();
+    let [a, b] = [split[0], right].map(|index| {
+        let mark = run(&mut s, ADD, json!({"view": view, "edge": {"body": "Plate", "index": index}, "overshoot_mm": 2.0}))["mark"].clone();
+        json!({ "mark": mark })
+    });
+    let on = ids::decode(view.as_str().unwrap()).unwrap();
+    let mut params = centres(on, a, b);
+    params["kind"]["centres"]["direction"] = json!("horizontal");
+    let added = run(&mut s, DIMENSION_ADD, params);
+    assert_eq!((added["status"].as_str(), added["text"].as_str()), (Some("ok"), Some("28.28")), "{added}");
+    let drawing = s.drawing("test").unwrap().clone();
+    let read = s.doc.resolve_dimensions(&s.model, &drawing, &[ids::decode(added["dimension"].as_str().unwrap()).unwrap()]).unwrap();
+    let up = drawing.resolve_view(on).unwrap().basis.y;
+    let arm = 6.0 * cad_geom::det::sqrt(2.0 / 3.0) + 2.0;
+    for (reach, x) in read[0].reach.iter().zip([30.0, 70.0]) {
+        let [[p, q]] = reach.as_slice() else { panic!("one arm at each end: {reach:?}") };
+        let centre = Vec3::new(x, 0.0, 20.0);
+        let ends = [centre - up * arm, centre + up * arm];
+        assert!(p.dist(ends[0]) < 1e-6 && q.dist(ends[1]) < 1e-6, "{reach:?}, not {ends:?}");
+    }
+}
+
 #[test]
 fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_on() {
     let (mut s, split, middle, right) = split_arc_plate();
@@ -884,6 +947,74 @@ fn a_hole_on_a_pitch_circle_can_still_take_its_own_centre_mark() {
     run(&mut s, REMOVE, json!({"mark": mark}));
     assert_eq!(drawn(&mut s), [true, false], "removing the cross keeps the circle");
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "ok");
+}
+
+/// Asked for `from_centre`, a pitch circle's radial lines start at the circle's centre and end where
+/// they do without it, `overshoot_mm` past each hole's rim. It is off unless asked for and then
+/// leaves nothing in the file, and an edit changes only what it names (#33884).
+#[test]
+fn a_pitch_circles_lines_can_start_at_its_centre() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    // Each radial line's ends, by how far out from the view's middle they are (1:1, holes 30 mm out).
+    let reach = |s: &mut Session, circle: &Value| -> Vec<[f64; 2]> {
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        let drawing = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::settle(s, &drawing);
+        let scene = crate::drawing_scene::extract(s, sheet).unwrap();
+        let id = ids::decode(circle.as_str().unwrap()).unwrap();
+        let group = scene.scene.groups.iter().find(|g| g.object == id).unwrap();
+        let paths = group.items.iter().filter_map(|item| match item {
+            solidcraft_geom::paper::Item::Stroke { path, .. } => Some(path.as_slice()),
+            _ => None,
+        });
+        let centre = paths
+            .clone()
+            .find_map(|path| match path {
+                [cad_values::Seg2::Arc { center, .. }] => Some(*center),
+                _ => None,
+            })
+            .unwrap();
+        paths
+            .filter_map(|path| match path {
+                [cad_values::Seg2::Line { a, b }] => Some([a.dist(centre), b.dist(centre)]),
+                _ => None,
+            })
+            .collect()
+    };
+    let near = |found: &[[f64; 2]], want: [f64; 2]| {
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|ends| (ends[0] - want[0]).abs() < 1e-9 && (ends[1] - want[1]).abs() < 1e-9), "{found:?}, not {want:?}");
+    };
+    let plain = run(&mut s, CIRCLE_ADD, circle_params(view, &rims));
+    assert!(plain["record"].get("from_centre").is_none(), "{plain}");
+    near(&reach(&mut s, &plain["circle"]), [24.0, 36.0]);
+
+    let edit = |s: &mut Session, change: Value| {
+        let mut params = json!({"circle": plain["circle"]});
+        params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        run(s, "drawing.center_circle.edit", params)["changed"].clone()
+    };
+    assert_eq!(edit(&mut s, json!({"from_centre": true})), json!(["from_centre"]));
+    near(&reach(&mut s, &plain["circle"]), [0.0, 36.0]);
+    assert_eq!(edit(&mut s, json!({"from_centre": true})), json!([]), "as it was: nothing to undo");
+    assert_eq!(edit(&mut s, json!({"overshoot_mm": 5.0})), json!(["overshoot_mm"]));
+    near(&reach(&mut s, &plain["circle"]), [0.0, 39.0]);
+    let nothing = s.execute("drawing.center_circle.edit", &json!({"circle": plain["circle"]})).unwrap_err().to_string();
+    assert!(nothing.contains("overshoot_mm, from_centre or both"), "{nothing}");
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(solidcraft_doc::drawing::Drawing::from_json(&saved).unwrap().to_json().unwrap(), saved);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    near(&reach(&mut s, &plain["circle"]), [24.0, 36.0]);
+
+    // The Center Line tool's command takes it too; one or two holes make no radial lines.
+    let mut params = circle_params(view, &rims);
+    params["from_centre"] = json!(true);
+    let made = run(&mut s, "drawing.center_marks.from_holes", params.clone());
+    near(&reach(&mut s, &made["circles"][0]), [0.0, 36.0]);
+    params["holes"].as_array_mut().unwrap().truncate(2);
+    assert_eq!(run(&mut s, "drawing.center_marks.from_holes", params)["made"], "line");
 }
 
 #[test]

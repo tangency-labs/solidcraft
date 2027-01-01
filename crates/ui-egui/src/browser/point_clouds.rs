@@ -631,6 +631,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The card names its cloud by a number every design reuses, so it stays with its design: the
+    /// design switched to shows no card, and keeps its own undo history.
+    #[test]
+    fn a_tab_switch_keeps_the_card_with_its_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let dir = std::env::temp_dir().join(format!("solidcraft-browser-cloud-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = layered_segments(&dir);
+        let insert = |h: &mut crate::scenario::Harness| {
+            let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+            h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "height", "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
+            id
+        };
+        let first = insert(&mut h);
+        // As a design just opened from a file: nothing to undo.
+        h.app.session.undo.clear();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        let second = insert(&mut h);
+        assert_eq!(second, first, "both designs number their clouds alike");
+        let steps = h.app.session.undo.len();
+
+        crate::documents::switch(&mut h.app, 0);
+        let mut card = super::CloudPanel::new(&h.app, first);
+        card.play = Some(super::Play::new(0, "t".into(), super::Part::High, [2.0, 5.0], [0.0, 10.0], 0.0));
+        h.app.tree.cloud_panel = Some(card);
+        h.frames(4);
+        let [x, y] = h.widget(solidcraft_ui_text::tr_by_id("ui.point_cloud_auto_range")).expect("the card is shown");
+
+        crate::documents::switch(&mut h.app, 1);
+        h.frames(4);
+        // A click where the card's checkbox was must not edit this design's cloud.
+        h.call("ui.click", json!({"x": x, "y": y}));
+        h.frames(2);
+        assert_eq!(h.app.session.undo.len(), steps, "this design's undo history is as it was");
+        assert!(h.app.session.doc.point_clouds[0].height_range.is_none());
+        assert!(h.app.tree.cloud_panel.is_none(), "the other design's card is not shown here");
+
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(2);
+        let card = h.app.tree.cloud_panel.as_ref().expect("the card comes back with its design");
+        assert_eq!(card.cloud, first);
+        assert!(card.play.is_none(), "a playing filter stopped with its tab");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A PLY file of ten segments along x, `t` running 0 to 10 along them and two segments to a
     /// layer: the layer changes at t = 2, 4, 6 and 8.
     fn layered_segments(dir: &std::path::Path) -> std::path::PathBuf {

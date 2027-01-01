@@ -43,7 +43,7 @@ mod recovery;
 mod end_sections_fit;
 
 #[path = "p5/edge_ride.rs"]
-mod edge_ride;
+pub(in crate::blend) mod edge_ride;
 pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
@@ -51,8 +51,8 @@ mod rails_fit;
 #[cfg(test)]
 pub(crate) use rails_fit::PassedCrossing;
 pub use rails_fit::{
-    edge_bounds_material, edge_bounds_material_linked, inside_material, is_concave_edge,
-    is_knife_edge, RailsFit,
+    concave_cusp, edge_bounds_material, edge_bounds_material_linked, inside_material,
+    is_concave_edge, is_knife_edge, RailsFit,
 };
 
 const OP: &str = "blend::fillet_solver::p5";
@@ -356,6 +356,11 @@ impl FilletSolver {
     ) -> Result<()> {
         let geoms = solver.solver().fillet_geoms();
         for id in geoms {
+            // a piece of a planned End that its end face cuts: its rails are the plan's, one
+            // of them off its face, and nothing rolls over
+            if fillets.geom(id)?.end_cut.is_some() {
+                continue;
+            }
             for ii in 0..2 {
                 let rail = fillets
                     .geom(id)?
