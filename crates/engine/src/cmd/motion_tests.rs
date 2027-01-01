@@ -9492,6 +9492,153 @@ fn bundles_join_at_their_split_and_clash_away_from_it() {
     }
 }
 
+/// #42348: a branch of one of its trunk's two wires starts where that wire ends, off its own
+/// middle: its sheath is wide enough there to go round it.
+#[test]
+fn a_branchs_sheath_goes_round_a_wire_still_coming_in() {
+    let mut s = Session::default();
+    run(&mut s, "route.create", json!({"name": "Trunk", "anchors": [at_point(0.0, 0.0), at_point(90.0, 0.0)], "wires": wires_2mm(&["A", "B"])}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [at_point(150.0, 0.0)], "wires": wires_2mm(&["A"]),
+            "sheath": {"bare_ends_mm": [0, 0]}}),
+    );
+    run(&mut s, "route.body", json!({"route": "Branch", "body_name": "Branch"}));
+    let bodies = last_bodies(&s);
+    assert!(bodies.len() > 1, "{bodies:?}");
+    let start = end_at(&s, &bodies[0], 90.0);
+    assert!((start.y.abs().max(start.z.abs()) - 1.04).abs() < 1e-4, "{start:?}");
+    let found = run(&mut s, "inspect.interference", json!({"bodies": bodies}));
+    assert_eq!(found["interferences"], json!([]), "{found}");
+}
+
+/// #42348: the clearance of a bundle counts its cuffs, and the wires of a branch on their way in
+/// from its trunk's; the call's own `od` goes before both.
+#[test]
+fn route_check_clears_cuffs_and_wires_coming_in() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 3, -10], "length": 100, "width": 5, "height": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let ends = json!([at_point(0.0, 0.0), at_point(60.0, 0.0)]);
+    run(&mut s, "route.create", json!({"name": "Trunk", "anchors": ends, "wires": wires_2mm(&["A", "B"]), "sheath": {"cuff_mm": 6}}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [at_point(120.0, 0.0)], "wires": wires_2mm(&["A"])}),
+    );
+    let gap = |s: &mut Session, route: &str, od: Option<f64>| {
+        let mut check = json!({"route": route, "current_pose": true, "against": ["Wall:1"]});
+        if let Some(od) = od {
+            check["od"] = json!(od);
+        }
+        run(s, "route.check", check)["clearance"]["min_mm"].as_f64().unwrap()
+    };
+    // The braid is 2.64 mm off the middle and the cuffs 0.25 more; the branch's wire, 2 mm thick,
+    // starts 1.04 off it.
+    for (route, want) in [("Trunk", 0.11), ("Branch", 0.96)] {
+        let got = gap(&mut s, route, None);
+        assert!((got - want).abs() < 0.06, "{route}: {got}");
+        let got = gap(&mut s, route, Some(2.0));
+        assert!((got - 2.0).abs() < 0.06, "{route}: {got}");
+    }
+}
+
+/// #42348: the wires of a bundle are meant to touch as they were laid: moved together they still
+/// are, but not once one was made thicker or turned a little about a pivot far off.
+#[test]
+fn a_bundle_changed_after_it_was_laid_is_checked_as_any_bodies() {
+    /// Far enough along X for a turn about the origin too small to see in its matrix to move the
+    /// wires by more than the 0.08 mm between them.
+    const FAR: f64 = 200_000.0;
+    let wires = || {
+        let mut s = Session::default();
+        let anchors = json!([at_point(FAR, 0.0), at_point(FAR + 100.0, 0.0)]);
+        run(&mut s, "route.create", json!({"name": "Loom", "anchors": anchors, "wires": wires_2mm(&["A", "B"])}));
+        run(&mut s, "route.body", json!({"route": "Loom", "body_name": "Loom"}));
+        let bodies = last_bodies(&s);
+        assert_eq!(bodies.len(), 2);
+        (s, bodies)
+    };
+    // The pairs taken for one bundle, and those found too near.
+    let found = |s: &mut Session, bodies: &[String]| {
+        let r = run(s, "inspect.clearance", json!({"bodies": bodies, "clearance": 0.5}));
+        let rows = |key: &str| r[key].as_array().map_or(0, Vec::len);
+        (rows("intended"), rows("near") + rows("overlaps"))
+    };
+    let (mut s, bodies) = wires();
+    assert_eq!(found(&mut s, &bodies), (1, 0));
+    run(&mut s, "solid.move", json!({"bodies": bodies, "axis": [0, 0, 1], "angle": "35 deg", "translate": [5, 6, 7]}));
+    assert_eq!(found(&mut s, &bodies), (1, 0), "moved together");
+    let bounds = s.model.state().body(&bodies[0]).unwrap().body.exact_bounds().unwrap();
+    let middle = (bounds.min + bounds.max) * 0.5;
+    run(&mut s, "solid.scale", json!({"bodies": [bodies[0]], "factor": 2, "origin": [middle.x, middle.y, middle.z]}));
+    assert_eq!(found(&mut s, &bodies), (0, 1), "one thicker");
+
+    let (mut s, bodies) = wires();
+    let angle = format!("{} deg", 9e-7_f64.to_degrees());
+    run(&mut s, "solid.move", json!({"bodies": [bodies[0]], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": angle}));
+    assert_eq!(found(&mut s, &bodies), (0, 1), "one turned");
+}
+
+/// #42348: a branch of a branch is laid again when the start of its trunk moves, though a route
+/// without wires holds that start: the trunk's twist has gone on to another turn at the split.
+#[test]
+fn a_branch_follows_the_start_its_trunk_takes_from_another_route() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plug"}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -5], "length": 5, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Plug:1", "grounded": false}));
+    let plug = json!({"occurrence": "Plug:1", "point": [0, 0, 0]});
+    run(&mut s, "route.create", json!({"name": "Plain", "od": 4, "anchors": [at_point(-60.0, 0.0), plug]}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Trunk", "from": {"route": "Plain", "anchor": 1}, "anchors": [at_point(60.0, 0.0), at_point(150.0, 0.0)],
+            "wires": wires_2mm(&["A", "B"]), "lay": {"kind": "twisted", "pitch_mm": 40}}),
+    );
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [at_point(120.0, 0.0)], "wires": wires_2mm(&["A"])}),
+    );
+    run(&mut s, "route.body", json!({"route": "Branch", "body_name": "Branch"}));
+    let before = end_at(&s, "Branch", 60.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Plug:1", "translate": [-10, 0, 0]}));
+    let after = end_at(&s, "Branch", 60.0);
+    assert!((after - before).length() > 0.2, "{before:?} → {after:?}");
+    // As a Cable made after the move has it.
+    run(&mut s, "route.body", json!({"route": "Branch", "body_name": "Fresh"}));
+    let fresh = end_at(&s, "Fresh", 60.0);
+    assert!((after - fresh).length() < 1e-6, "{after:?}, not {fresh:?}");
+}
+
+/// A corner too tight for the cable folds it at the poses that bend it, and only there: at those
+/// the cable has no length, and neither has a branch that goes on from it.
+#[test]
+fn route_check_folds_a_cable_only_at_the_poses_that_bend_it() {
+    let mut s = arm();
+    let on = |part: &str, x: f64, y: f64| json!({"occurrence": part, "point": [x, y, 0]});
+    let corner = json!({"occurrence": "A", "point": [0, 0, 0], "radius": 1, "round": true});
+    run(&mut s, "route.create", json!({"name": "Trunk", "od": 8, "anchors": [on("A", -20.0, 0.0), corner, on("B", 20.0, 0.0)]}));
+    run(&mut s, "route.create", json!({"name": "Branch", "od": 8, "from": {"route": "Trunk", "anchor": 2}, "anchors": [on("B", 50.0, 0.0)]}));
+    let check = |s: &mut Session, route: &str| run(s, "route.check", json!({"route": route, "joint": "Turn", "from": 0, "to": 90, "samples": 2}));
+    let first_only = |lengths: &Value, want: f64| {
+        assert!((lengths[0].as_f64().unwrap() - want).abs() < 1e-9 && lengths[1].is_null(), "{want}: {lengths}");
+    };
+    let r = check(&mut s, "Trunk");
+    assert_eq!(r["turns"][0]["folds"], true, "{r}");
+    assert_eq!((&r["rounded"]["samples"][0]["result"], &r["rounded"]["samples"][1]["result"]), (&json!("fits"), &json!("folds")), "{r}");
+    first_only(&r["routed_mm"], 40.0);
+    first_only(&r["branch"]["harness"]["total_segment_mm"], 70.0);
+    let r = check(&mut s, "Branch");
+    assert!((r["routed_mm"][1].as_f64().unwrap() - 30.0).abs() < 1e-9, "{r}");
+    first_only(&r["branch"]["trunk_prefix_mm"], 40.0);
+    first_only(&r["branch"]["conductor_mm"], 70.0);
+}
+
 /// Branching guards: cycles (self, direct, indirect), out-of-range split anchors, deleting a
 /// parent route while children still branch from it, shrinking a parent route past a child's split
 /// anchor, T-breakout interior prefix lengths, different branch `od`, detaching via `from: null`,

@@ -443,8 +443,10 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
-    /// How thick a saved route with `wires` or a `sheath` is, in mm: what the folds and the
-    /// clearance are checked at, unless the call gives `od`. Omitted for any other route.
+    /// How thick a saved route with `wires` or a `sheath` is, in mm: what the folds are checked
+    /// at, unless the call gives `od`. Clearance without an `od` is checked at the thickest the
+    /// route gets, with its sheath's cuffs and a branch's wires where they come in from the
+    /// trunk's. Omitted for any other route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_od_mm: Option<f64>,
     /// How many wires the saved route carries; omitted without `wires`.
@@ -458,8 +460,8 @@ pub struct RouteChecked {
     pub lengths_mm: Vec<f64>,
     /// The cable's length along the path the route lays at every sample, in mm, bends included:
     /// with lengths, the shape solved at the pose (`null` where it did not solve); with corners
-    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit); with
-    /// neither, the polyline, which is then the route's own path.
+    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit or a
+    /// corner folds the cable); with neither, the polyline, which is then the route's own path.
     pub routed_mm: Vec<Option<f64>>,
     /// The route's length envelope over the motion.
     pub length: RouteLength,

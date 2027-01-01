@@ -8,6 +8,7 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use cad_geom::affine::greatest_shift;
 use cad_geom::cable_split::{departure, junction_box, ribbon_radius};
 use cad_geom::lean_geom::{GuideProfile, LeanWall, normal_share};
 use serde_json::{Value, json};
@@ -1344,6 +1345,9 @@ pub(crate) struct CableJunctions<'a> {
 struct CableLine {
     /// The Cable feature that made it. The bodies of a bundle share one.
     feature: u64,
+    /// Whether the body still has the shape its route laid, wherever it stands.
+    as_laid: bool,
+    body: kernel::Body,
     route: u64,
     corner_radius: Option<f64>,
     /// Where the body stands from where its route lays it: the Moves made of it since. `None`:
@@ -1352,6 +1356,21 @@ struct CableLine {
     /// Its centreline where the body stands, read once when a pair first asks; `None` within: the
     /// route cannot be laid.
     line: OnceCell<Option<Vec<Vec3>>>,
+}
+
+/// Whether two bodies of one Cable feature stand to each other as it laid them: no point of
+/// either is further than rounding from where it would be had it moved with the other. `None`
+/// where that cannot be told.
+fn moved_together(a: &CableLine, b: &CableLine) -> Option<bool> {
+    /// How far that may be, in mm: moves made alike round less than this.
+    const ROUNDING: f64 = 1e-6;
+    let (moved_a, moved_b) = (a.moved.as_ref()?, b.moved.as_ref()?);
+    if moved_a == moved_b {
+        return Some(true);
+    }
+    let apart = solidcraft_doc::mat_mul(moved_a, &solidcraft_doc::mat_inverse(moved_b)?);
+    let both = a.body.exact_bounds().ok()?.union(&b.body.exact_bounds().ok()?);
+    Some(greatest_shift(&apart, &solidcraft_doc::IDENTITY, both.min.into(), both.max.into()) <= ROUNDING)
 }
 
 /// Two Cable bodies that share a split: what to call it, where it is, and each one's centreline
@@ -1397,7 +1416,15 @@ impl<'a> CableJunctions<'a> {
                     let moved = solidcraft_doc::mat_inverse(&b.source_transform).map(|laid| solidcraft_doc::mat_mul(&b.support_frame(), &laid));
                     bodies.insert(
                         b.name.clone(),
-                        CableLine { feature: b.feature, route: *route, corner_radius: *corner_radius, moved, line: OnceCell::new() },
+                        CableLine {
+                            feature: b.feature,
+                            as_laid: b.as_laid,
+                            body: b.body.clone(),
+                            route: *route,
+                            corner_radius: *corner_radius,
+                            moved,
+                            line: OnceCell::new(),
+                        },
                     );
                 }
             }
@@ -1406,13 +1433,13 @@ impl<'a> CableJunctions<'a> {
     }
 
     /// What to call bodies `a` and `b` touching as the wires and sheath of one bundle; `None`:
-    /// they are not, or one was moved from where the other still is.
+    /// they are not, one was moved from where the other still is, or a later feature changed the
+    /// shape of one.
     fn same_bundle(&self, a: &str, b: &str) -> Option<String> {
         let (body_a, body_b) = (self.bodies.get(a)?, self.bodies.get(b)?);
         let route = self.s.doc.cable_route(body_a.route).filter(|r| r.is_bundle())?;
-        let (moved_a, moved_b) = (body_a.moved.as_ref()?, body_b.moved.as_ref()?);
-        let together = moved_a.iter().flatten().zip(moved_b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
-        (body_a.feature == body_b.feature && together).then(|| format!("wires and sheath of one bundle ({})", route.name))
+        let whole = body_a.feature == body_b.feature && body_a.as_laid && body_b.as_laid;
+        (whole && moved_together(body_a, body_b)?).then(|| format!("wires and sheath of one bundle ({})", route.name))
     }
 
     /// Why an overlap of bodies `a` and `b` bounded by `[min, max]` is meant to be there: they are
@@ -1533,7 +1560,7 @@ impl<'a> CableJunctions<'a> {
         }
         let radius = |r: &CableRoute| match r.section {
             Some(RouteSection::Ribbon { width, thickness }) => ribbon_radius(width, thickness),
-            None => r.widest_od().unwrap_or(0.0) * 0.5,
+            None => solidcraft_doc::cable_widest_od_now(doc, r).unwrap_or(0.0) * 0.5,
         };
         let off_line = |r: &CableRoute| if r.is_bundle() { radius(r) } else { 0.0 };
         Some(Joined {

@@ -221,6 +221,9 @@ pub struct ModelBody {
     /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
     /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
     pub kept_removed: bool,
+    /// A Cable feature's body whose shape is still the one its route laid: Moves and placements
+    /// keep it, any other feature that changes the body drops it.
+    pub as_laid: bool,
     /// The look it was imported with, carried through later features.
     pub imported: Option<Arc<crate::appearance::ImportedLook>>,
     /// A component's envelope (a Bounding Solid of its contents): a stand-in for checks, never
@@ -675,6 +678,7 @@ impl ModelBody {
             separated_from: None,
             copied_from: None,
             kept_removed: false,
+            as_laid: false,
             imported: None,
             envelope: false,
             sheet: false,
@@ -12222,7 +12226,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                         // trunk's corners, its parts and its guide say.
                         if !r.wires.is_empty() && !parent.wires.is_empty() {
                             doc.cable_corner_radius(parent_id).map(f64::to_bits).hash(&mut h);
-                            let on = parent.anchors.iter().map(|a| &a.occurrence).chain(parent.support.as_ref().map(|s| &s.occurrence));
+                            // Its start as well, which an ancestor without wires can hold.
+                            let effective = doc.route_effective_anchors(parent);
+                            let anchors = effective.as_deref().unwrap_or(&parent.anchors);
+                            let on = anchors.iter().map(|a| &a.occurrence).chain(parent.support.as_ref().map(|s| &s.occurrence));
                             reads.paths.extend(on.filter(|path| !path.is_empty()).cloned());
                         }
                     } else {
@@ -41110,7 +41117,9 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
+pub use cable_body::{
+    cable_centreline_now, cable_part_frame_salt, cable_widest_od_now, installation_now, part_frame, solved_shape, swept_cable_body,
+};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
@@ -44770,7 +44779,9 @@ fn eval_feature_kind(
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning, history),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
         FeatureKind::CableBody { route, corner_radius } => {
-            apply_traced(doc, st, f, cable_body::tools(doc, f, *route, *corner_radius, warning)?, Operation::NewBody, &[])
+            apply_traced(doc, st, f, cable_body::tools(doc, f, *route, *corner_radius, warning)?, Operation::NewBody, &[])?;
+            st.bodies.iter_mut().filter(|b| b.feature == f.id).for_each(|b| b.as_laid = true);
+            Ok(())
         }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
@@ -48016,6 +48027,7 @@ fn exact_mid_and_length(body: &Body, index: usize) -> Option<(Vec3, f64)> {
 /// measured in it (T-2073).
 fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     let mut out = body.remade(Traced::step(moved, &[&body.traced()]).placed_by(motion));
+    out.as_laid = body.as_laid;
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
@@ -49577,6 +49589,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.transferred = b.transferred;
     // Moving a body keeps what it is: a closed surface stays a surface (#35999).
     moved.sheet = b.sheet;
+    moved.as_laid = b.as_laid;
     moved.source_name = b.source_name.clone();
     moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
@@ -49777,6 +49790,7 @@ fn world_state_placed(
             placed.transferred = b.transferred;
             // A placed copy is what its definition is: a closed surface stays a surface (#35999).
             placed.sheet = b.sheet;
+            placed.as_laid = b.as_laid;
             placed.imported = b.imported.clone();
             placed.repair_issue = b.repair_issue.clone();
             // Placement preserves topology: face ownership remains that of the

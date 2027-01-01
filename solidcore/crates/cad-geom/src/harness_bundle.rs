@@ -33,6 +33,15 @@ pub const MAX_CONDUCTOR_SPANS: usize = 960;
 /// section, enough for its ease to be followed closely.
 const FAN_STEPS: f64 = 12.0;
 
+/// How much wider than the gap asks for a plait is made: two strands a little way along it from
+/// each other pass closer than two at one place.
+const PLAIT_ROOM: f64 = 1.02;
+
+/// The most a plait's strands may turn (radians) over its `b` of length. Slanting strands pass
+/// closer than their places across the spine, by about 0.56 of the square of this: 1.5% here,
+/// which [`PLAIT_ROOM`] covers with room for the cubics that follow them.
+const PLAIT_SLANT: f64 = 0.16;
+
 /// How far two packed circles may come short of their gap: rounding of the solves.
 const PACK_SLACK: f64 = 1e-7;
 
@@ -739,8 +748,9 @@ impl Section {
             return Ok((Section::Rigid(packed.offsets), packed.enclosing_radius));
         }
         if radii.len() == 3 {
-            // Two strands a third of a turn apart are at least √3·b from each other all along.
-            let b = apart / det::sqrt(3.0);
+            // Two strands a third of a turn apart are at least √3·b from each other all along,
+            // measured across the spine.
+            let b = PLAIT_ROOM * apart / det::sqrt(3.0);
             let reach = (0..=720)
                 .map(|i| plait_place(b, TAU * f64::from(i) / 720.0).len())
                 .fold(0.0, f64::max);
@@ -812,6 +822,17 @@ impl Section {
                 let k = 1.0 + 0.5 * *carriers as f64;
                 ring + sway * k * k
             }
+        }
+    }
+
+    /// The fastest lay (radians of it per length) round a spine bending by `curvature` whose
+    /// strands keep their gap from each other's places further along, not only from those
+    /// straight across. Strands woven on a ring cross at their full gap however they slant.
+    fn fastest_lay(&self, curvature: f64) -> f64 {
+        match self {
+            Section::Rigid(_) | Section::Woven { .. } => f64::INFINITY,
+            // The inside of a bend, as far in as the plait reaches, is that much shorter.
+            Section::Plait { b } => PLAIT_SLANT * (1.0 - curvature * 2.0 * b).max(0.0) / b,
         }
     }
 
@@ -1062,7 +1083,7 @@ impl Layout {
             return Err(refuse("a starting place is not finite"));
         }
         // The first frame does not depend on the steps, so these hold for the stations below.
-        let mut starts: Vec<Option<Vec3>> = request
+        let starts: Vec<Option<Vec3>> = request
             .start
             .iter()
             .map(|p| {
@@ -1087,34 +1108,28 @@ impl Layout {
         // The bend left for the conductors' own moves once the spine has taken its share; at
         // least a third where they close to the section, so a spine at its limit does not make
         // that endless.
-        let budget = 1.0 / request.bend_radius - greatest_curvature(&coarse);
+        let curvature = greatest_curvature(&coarse);
+        let budget = 1.0 / request.bend_radius - curvature;
         let closing_budget = budget.max(0.35 / request.bend_radius);
         let from = if across.iter().all(Option::is_none) {
             0.0
         } else {
-            let travel = across
+            let moves: Vec<(f64, f64)> = starts
                 .iter()
                 .zip(&strands)
-                .filter_map(|(p, strand)| Some(p.as_ref()?.dist(seating.place(*strand, turn))))
-                .fold(0.0, f64::max);
+                .filter_map(|(p, strand)| {
+                    let p = p.as_ref()?;
+                    let sideways = Vec2::new(p.x, p.y).dist(seating.place(*strand, turn));
+                    Some((sideways, p.z))
+                })
+                .collect();
             let widest = request.radii.iter().copied().fold(0.0, f64::max);
-            let along = starts
-                .iter()
-                .flatten()
-                .map(|p| p.z.abs())
-                .fold(0.0, f64::max);
-            let room = 0.9 * length;
-            let needed = det::sqrt(5.78 * travel / closing_budget).max(2.0 * widest);
-            // The ease runs at most 1.875 times as fast as its mean, so over this a conductor
-            // never turns back along the spine. Where that does not fit, all start level.
-            if 2.5 * along > room {
-                for p in starts.iter_mut().flatten() {
-                    p.z = 0.0;
-                }
-                needed.min(room)
-            } else {
-                needed.max(4.0 * along).min(room)
-            }
+            closing_length(&moves, closing_budget, 2.0 * widest, 0.9 * length).ok_or_else(|| {
+                refuse(
+                    "it is too short for its conductors to come in from where they start without \
+                     bending tighter than they may",
+                )
+            })?
         };
 
         // Fine enough for a turn, a weave and the closing to be followed closely.
@@ -1137,7 +1152,7 @@ impl Layout {
             Lay::Twisted { pitch } | Lay::Braided { pitch } if count > 1 => {
                 // At least half as fine as a short lay.
                 let most = (0.9 * spare * travel / (length * 6.0 * weave)).floor();
-                whole_turns(travel, pitch, budget, section.bend_factor())
+                whole_turns(travel, pitch, strand_rate(budget, curvature, &section))
                     .min(most.clamp(0.0, 1e6) as u32)
             }
             _ => 0,
@@ -1233,7 +1248,7 @@ impl Layout {
 /// Each keeps its own place across the spine in a frame that does not twist, so parallel
 /// conductors make only the turns the spine makes. A lay runs in whole turns, starting and
 /// stopping smoothly, with its pitch lengthened until the strands' own bend and the spine's
-/// together keep the bend radius. Conductors that start at places of their own close smoothly to
+/// together keep the bend radius and the strands of a plait keep their gap. Conductors that start at places of their own close smoothly to
 /// the section, in the places in it they reach with the least travel and, where it can be done,
 /// without crossing.
 ///
@@ -1243,8 +1258,8 @@ impl Layout {
 /// # Errors
 ///
 /// Radii or a gap [`pack_circle_offsets`] refuses, a bend radius or pitch that is not positive,
-/// starting places that are not one per conductor, or a spine with too many spans or turns of its
-/// own.
+/// starting places that are not one per conductor, a spine too short for the conductors to come
+/// in from those places within the bend radius, or one with too many spans or turns of its own.
 pub fn conductor_centerlines(
     spine: &Spine,
     request: &BundleRequest<'_>,
@@ -1277,14 +1292,108 @@ pub fn conductor_places(
         .ok_or_else(|| HarnessError::new("lay a bundle", "no conductor passes there"))
 }
 
-/// The whole turns of a lay over `travel`: as near the pitch asked for as the bend `budget` lets
-/// strands that bend by `factor`·(2π/pitch)² turn.
-fn whole_turns(travel: f64, pitch: f64, budget: f64, factor: f64) -> u32 {
-    if budget <= 0.0 || travel <= 0.0 {
+/// How far from the `spine` the conductors [`conductor_centerlines`] lays reach between `from` and
+/// `to` along it while they come in from places of their own ([`BundleRequest::start`]), their
+/// radii included; 0 where none is still on its way. What encloses them there is at least this
+/// thick, where that is more than [`laid_bundle_radius`].
+///
+/// # Errors
+///
+/// As [`conductor_centerlines`].
+pub fn starting_reach(
+    spine: &Spine,
+    request: &BundleRequest<'_>,
+    from: f64,
+    to: f64,
+) -> Result<f64, HarnessError> {
+    const STEPS: u32 = 128;
+    if request.start.iter().all(Option::is_none) {
+        return Ok(0.0);
+    }
+    let layout = Layout::new(spine, request)?;
+    let step = layout.from / f64::from(STEPS);
+    let mut reach: f64 = 0.0;
+    for (conductor, (radius, start)) in request.radii.iter().zip(&layout.starts).enumerate() {
+        if start.is_none() {
+            continue;
+        }
+        // A conductor moves straight across, so between two places it is no further out than at
+        // one of them; the next place past either end is counted for that.
+        let margin = radius + 2.0 * step;
+        for i in 0..=STEPS {
+            let s = step * f64::from(i);
+            let off = layout.offset(conductor, s);
+            if (from - margin..=to + margin).contains(&(s + off.z)) {
+                reach = reach.max(Vec2::new(off.x, off.y).len() + radius);
+            }
+        }
+    }
+    Ok(reach)
+}
+
+/// How far along the spine the conductors take to come in from where they start to the section:
+/// at least `least`, and as far as it takes for none to bend more than `budget`. `moves` are how
+/// far each goes across the spine, and how far along it from the spine's start it starts. `None`
+/// where that is more than `room`.
+fn closing_length(moves: &[(f64, f64)], budget: f64, least: f64, room: f64) -> Option<f64> {
+    let along = moves.iter().map(|(_, z)| z.abs()).fold(0.0, f64::max);
+    // The ease runs at most 1.875 times as fast as its mean, so over this a conductor never turns
+    // back along the spine.
+    if 2.5 * along > room {
+        return None;
+    }
+    let sideways = moves.iter().map(|(d, _)| *d).fold(0.0, f64::max);
+    // The cubics that follow the ease bend a little more than it does.
+    let budget = 0.95 * budget;
+    let level = det::sqrt(5.78 * sideways / budget);
+    let mut from = level.max(least).max(4.0 * along).min(room);
+    // One that starts ahead of or behind the spine's start covers less or more of the spine than
+    // the others, and bends tighter where it covers less.
+    while closing_bend(moves, from) > budget {
+        if from >= room {
+            return None;
+        }
+        from = (1.05 * from).min(room);
+    }
+    Some(from)
+}
+
+/// The greatest curvature of conductors making `moves` ([`closing_length`]) over `from` of a
+/// straight spine.
+fn closing_bend(moves: &[(f64, f64)], from: f64) -> f64 {
+    const STEPS: u32 = 64;
+    let steps = (0..=STEPS).map(|i| f64::from(i) / f64::from(STEPS));
+    steps
+        .flat_map(|x| {
+            // The ease's slope and bend at x.
+            let y = x * (1.0 - x);
+            let (slope, bend) = (
+                30.0 * y * y / from,
+                60.0 * y * (1.0 - 2.0 * x) / (from * from),
+            );
+            moves.iter().map(move |(sideways, along)| {
+                let speed = Vec2::new(1.0 - along * slope, sideways * slope).len();
+                (sideways * bend).abs() / (speed * speed * speed)
+            })
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The fastest lay (radians of it per length) whose strands keep to the bend `budget` and clear
+/// of each other, round a spine that bends by `curvature`.
+fn strand_rate(budget: f64, curvature: f64, section: &Section) -> f64 {
+    // Hermite pieces and the ramps' own bend take a little more than the steady lay.
+    let bend = det::sqrt(0.9 * budget.max(0.0) / section.bend_factor().max(1e-12));
+    bend.min(section.fastest_lay(curvature))
+}
+
+/// The whole turns of a lay over `travel`: as near the pitch asked for as turning by at most
+/// `rate` lets it.
+fn whole_turns(travel: f64, pitch: f64, rate: f64) -> u32 {
+    if rate <= 0.0 || travel <= 0.0 {
         return 0;
     }
-    // Hermite pieces and the ramps' own bend take a little more than the steady lay.
-    let least = TAU / det::sqrt(0.9 * budget / factor.max(1e-12));
+    let least = TAU / rate;
     let asked = (travel / pitch).round().max(1.0);
     asked.min((travel / least).floor()).clamp(0.0, 1e6) as u32
 }
@@ -1480,40 +1589,6 @@ pub fn round_section(inner: Option<f64>, outer: f64, arcs: u32, phase: f64) -> R
         holes: inner.map(|r| circle(r, -TAU)).into_iter().collect(),
     }
 }
-
-/// Points along `path` close enough for one smooth curve through them to stand in for it: its
-/// joints, and points between them every 8 mm or so; fewer on a long path, [`MAX_FIT_POINTS`] at
-/// most. Empty where a span does not evaluate.
-#[must_use]
-pub fn fit_points(path: &[PathSpan]) -> Vec<Vec3> {
-    let Some(lengths) = path
-        .iter()
-        .map(PathSpan::length)
-        .collect::<Option<Vec<f64>>>()
-    else {
-        return Vec::new();
-    };
-    let step = (lengths.iter().sum::<f64>() / MAX_FIT_POINTS as f64).max(8.0);
-    let mut points: Vec<Vec3> = path.first().map(PathSpan::start).into_iter().collect();
-    for (span, length) in path.iter().zip(lengths) {
-        if length <= 1e-3 {
-            continue;
-        }
-        let parts = ((length / step).ceil() as usize).clamp(1, 12);
-        let inner = (1..parts).filter_map(|k| span.point_on(k as f64 / parts as f64));
-        points.extend(inner.chain([span.end()]));
-    }
-    let every = points.len().div_ceil(MAX_FIT_POINTS).max(1);
-    let last = points.len().saturating_sub(1);
-    let kept = points.into_iter().enumerate();
-    kept.filter(|(i, _)| i % every == 0 || *i == last)
-        .map(|(_, p)| p)
-        .collect()
-}
-
-/// The most points [`fit_points`] gives: the curve through them has a span between each two, and
-/// the kernel sweeps along 1000 at most.
-const MAX_FIT_POINTS: usize = 900;
 
 #[cfg(test)]
 mod tests {
@@ -1745,6 +1820,67 @@ mod tests {
         }
     }
 
+    /// How near two centrelines come to each other, wherever along them, each drawn within a
+    /// thousandth of a millimetre.
+    fn least_between(a: &[PathSpan], b: &[PathSpan]) -> f64 {
+        let drawn = |spans: &[PathSpan]| -> Vec<Vec3> {
+            spans
+                .iter()
+                .flat_map(|s| s.points_after_start(1e-3))
+                .collect()
+        };
+        let (a, b) = (drawn(a), drawn(b));
+        let mut least = f64::INFINITY;
+        for (i, p) in a.iter().enumerate() {
+            // Both run along one spine at nearly one rate.
+            let near = i * b.len() / a.len();
+            let (from, to) = (near.saturating_sub(100), (near + 100).min(b.len()));
+            for w in b.get(from..to).unwrap_or_default().windows(2) {
+                least = least.min(p.dist_to_segment(w[0], w[1]));
+            }
+        }
+        least
+    }
+
+    #[test]
+    fn braided_strands_keep_their_gap_from_each_other_further_along() {
+        let arc = |angle| PathSpan::Arc {
+            a: Vec3::ZERO,
+            center: Vec3::Y * 400.0,
+            axis: Vec3::Z,
+            angle,
+        };
+        let bent = Spine::new(&[arc(4.0)]).unwrap();
+        // Thick strands at the shortest pitch their bend allows slant the most; the first is the
+        // one a plait sized only across its spine laid 19.85 mm apart.
+        for (count, radius, bend_radius, spine) in [
+            (3, 10.0, 80.0, straight(4000.0)),
+            (3, 10.0, 25.0, straight(600.0)),
+            (3, 10.0, 80.0, bent),
+            (4, 10.0, 25.0, straight(600.0)),
+            (5, 10.0, 25.0, straight(600.0)),
+            (8, 10.0, 25.0, straight(600.0)),
+        ] {
+            let radii = vec![radius; count];
+            let braid = BundleRequest {
+                gap: 0.08,
+                bend_radius,
+                ..request(&radii, Lay::Braided { pitch: 54.0 })
+            };
+            let laid = conductor_centerlines(&spine, &braid).unwrap();
+            assert!(laid.turns > 0, "{count} at {bend_radius}");
+            for (i, a) in laid.conductors.iter().enumerate() {
+                for b in laid.conductors.iter().skip(i + 1) {
+                    let apart = least_between(a, b);
+                    assert!(
+                        apart > 2.0 * radius + 0.08 - 3e-3,
+                        "{count} at {bend_radius}: {apart}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The bend radius of a centreline at its tightest, from its direction every half millimetre.
     fn least_bend(spans: &[PathSpan]) -> f64 {
         let stations = Spine::new(spans).unwrap().stations(0.5).unwrap();
@@ -1823,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_too_short_to_close_along_itself_starts_level() {
+    fn a_branch_too_short_to_close_along_itself_is_refused() {
         let radii = [0.5; 2];
         let start = [
             Some(Vec3::new(4.0, 1.0, 0.0)),
@@ -1833,16 +1969,58 @@ mod tests {
             start: &start,
             ..request(&radii, Lay::Parallel)
         };
-        let laid = conductor_centerlines(&straight(10.0), &short).unwrap();
-        for c in &laid.conductors {
-            assert!(c[0].start().dist(Vec3::Y) < 1e-9);
+        assert!(conductor_centerlines(&straight(10.0), &short).is_err());
+        // With room for it, each starts where it was asked to.
+        let laid = conductor_centerlines(&straight(60.0), &short).unwrap();
+        for (c, start) in laid.conductors.iter().zip(&start) {
+            assert!(start.is_some_and(|p| c[0].start().dist(p) < 1e-9));
             Spine::new(c).expect("no corner or break");
+            assert!(least_bend(c) > 10.0 - 1e-2, "{}", least_bend(c));
         }
         for start in [&start[..1], &[None, Some(Vec3::X * f64::NAN)]] {
             let wrong = BundleRequest { start, ..short };
-            assert!(conductor_centerlines(&straight(10.0), &wrong).is_err());
+            assert!(conductor_centerlines(&straight(60.0), &wrong).is_err());
         }
-        assert!(conductor_places(&straight(10.0), &short, f64::NAN).is_err());
+        assert!(conductor_places(&straight(60.0), &short, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn a_conductor_closes_within_its_bend_radius_or_not_at_all() {
+        // 10 mm to go across: over 9 mm of spine it would bend to a radius near 2 mm.
+        let start = [Some(Vec3::Y * 10.0)];
+        let one = BundleRequest {
+            bend_radius: 8.0,
+            start: &start,
+            ..request(&[1.0], Lay::Parallel)
+        };
+        assert!(conductor_centerlines(&straight(10.0), &one).is_err());
+        let fits = (11..60)
+            .filter_map(|length| conductor_centerlines(&straight(f64::from(length)), &one).ok())
+            .collect::<Vec<_>>();
+        assert!(fits.len() > 30, "{}", fits.len());
+        for laid in &fits {
+            let c = &laid.conductors[0];
+            assert!(c[0].start().dist(Vec3::Y * 10.0) < 1e-9);
+            assert!(least_bend(c) > 8.0 - 1e-2, "{}", least_bend(c));
+        }
+    }
+
+    #[test]
+    fn conductors_on_their_way_in_reach_past_the_section() {
+        // One wire of a pair goes on alone: it starts 1.04 off the spine.
+        let start = [Some(Vec3::Y * 1.04)];
+        let one = BundleRequest {
+            start: &start,
+            ..request(&[1.0], Lay::Parallel)
+        };
+        let spine = straight(100.0);
+        let reach = |from, to| starting_reach(&spine, &one, from, to).unwrap();
+        assert!((reach(0.0, 100.0) - 2.04).abs() < 1e-9);
+        let (near, further) = (reach(8.0, 100.0), reach(50.0, 100.0));
+        assert!(near < 2.04 && near > 1.0, "{near}");
+        assert_eq!(further, 0.0);
+        let packed = BundleRequest { start: &[], ..one };
+        assert_eq!(starting_reach(&spine, &packed, 0.0, 100.0).unwrap(), 0.0);
     }
 
     #[test]
@@ -1950,26 +2128,5 @@ mod tests {
             );
         }
         assert!(round_section(None, 2.0, 2, 0.0).holes.is_empty());
-    }
-
-    #[test]
-    fn a_fitted_curve_gets_points_it_can_follow() {
-        let path = [PathSpan::Line {
-            a: Vec3::ZERO,
-            b: Vec3::X * 20.0,
-        }];
-        let points = fit_points(&path);
-        assert_eq!(points.len(), 4);
-        assert_eq!((points[0], points[3]), (Vec3::ZERO, Vec3::X * 20.0));
-        let long: Vec<PathSpan> = (0..1000)
-            .map(|i| PathSpan::Line {
-                a: Vec3::X * f64::from(i),
-                b: Vec3::X * f64::from(i + 1),
-            })
-            .collect();
-        let points = fit_points(&long);
-        assert!(points.len() <= MAX_FIT_POINTS);
-        assert_eq!(points.last(), Some(&(Vec3::X * 1000.0)));
-        assert!(fit_points(&[]).is_empty());
     }
 }

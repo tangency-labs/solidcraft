@@ -433,6 +433,7 @@ struct BodyKey {
     component: u64,
     transferred: bool,
     kept_removed: bool,
+    as_laid: bool,
     envelope: bool,
     sheet: bool,
     sketch_frames: usize,
@@ -464,6 +465,7 @@ impl BodyKey {
             component: b.component,
             transferred: b.transferred,
             kept_removed: b.kept_removed,
+            as_laid: b.as_laid,
             envelope: b.envelope,
             sheet: b.sheet,
             sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
@@ -755,6 +757,9 @@ impl Writer {
         }
         if b.kept_removed {
             r["kept_removed"] = json!(true);
+        }
+        if b.as_laid {
+            r["as_laid"] = json!(true);
         }
         // A piece a feature split off a body names that body: a hole callout finds the lump a join
         // left of the hole's own body by it.
@@ -1549,6 +1554,7 @@ impl SavedModel {
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
+            b.as_laid = r.get("as_laid").and_then(Json::as_bool).unwrap_or(false);
             // Older saved models keep none: their pieces read as bodies of their own until the
             // design is evaluated again.
             b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;

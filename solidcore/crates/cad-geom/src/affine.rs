@@ -171,6 +171,28 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// The furthest apart `a` and `b` put a point of the box from `min` to `max`, an affine map's
+/// greatest at one of the box's corners.
+#[must_use]
+pub fn greatest_shift(a: &Matrix, b: &Matrix, min: [f64; 3], max: [f64; 3]) -> f64 {
+    let mut greatest: f64 = 0.0;
+    for x in [min[0], max[0]] {
+        for y in [min[1], max[1]] {
+            for z in [min[2], max[2]] {
+                let (p, q) = (apply_point(a, [x, y, z]), apply_point(b, [x, y, z]));
+                let shift = vector::length([p[0] - q[0], p[1] - q[1], p[2] - q[2]]);
+                // A place that is not a number is no place the two agree on.
+                greatest = if shift.is_finite() {
+                    greatest.max(shift)
+                } else {
+                    f64::INFINITY
+                };
+            }
+        }
+    }
+    greatest
+}
+
 /// How far `point` lies along `direction` from `origin` ([`vector::distance_along`]).
 #[must_use]
 #[inline]
@@ -638,6 +660,28 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn too small to see in a matrix moves what is a kilometre from its axis half a
+    /// millimetre.
+    #[test]
+    fn two_maps_are_as_far_apart_as_they_put_the_corners_of_a_box() {
+        let still = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut turned = still;
+        (turned[0][1], turned[1][0]) = (-5e-7, 5e-7);
+        let shift = |min, max| greatest_shift(&still, &turned, min, max);
+        assert!((shift([0.0; 3], [1e6, 1.0, 1.0]) - 0.5).abs() < 1e-6);
+        assert!(shift([-1.0; 3], [1.0; 3]) < 1e-6);
+        turned[3][2] = f64::NAN;
+        assert_eq!(
+            greatest_shift(&still, &turned, [0.0; 3], [1.0; 3]),
+            f64::INFINITY
+        );
+    }
 
     /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A
     /// line along the one is 60° from the plane whose normal is the other. A millionth of a degree

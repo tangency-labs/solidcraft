@@ -1,7 +1,9 @@
 //! Bundles of wires: what runs in them and what covers them, how thick they come, and each wire
 //! laid along the bundle. The geometry is `cad_geom::harness_bundle`.
 
-use cad_geom::harness_bundle::{BundleRequest, Lay, SheathLayout, Spine, conductor_centerlines, conductor_places, laid_bundle_radius, sheath_spans};
+use cad_geom::harness_bundle::{
+    BundleRequest, Lay, SheathLayout, Spine, conductor_centerlines, conductor_places, laid_bundle_radius, sheath_spans, starting_reach,
+};
 pub use cad_geom::harness_bundle::{HarnessError, MAX_CONDUCTORS, SheathPart, SheathSpan};
 use cad_geom::path::PathSpan;
 use cad_values::Vec3;
@@ -190,6 +192,18 @@ impl BundleSpec {
     pub fn places_at(&self, centreline: &[PathSpan], start: &[Option<Vec3>], at_mm: f64) -> Result<Vec<Vec3>, HarnessError> {
         conductor_places(&Spine::new(centreline)?, &self.request(&self.radii_mm(), start), at_mm)
     }
+
+    /// The diameter of the circle about the centreline that holds the wires between `from` and
+    /// `to` along it (mm): [`BundleSpec::core_od_mm`], or more where wires of a branch are still
+    /// on their way in from where they start.
+    ///
+    /// # Errors
+    ///
+    /// As [`BundleSpec::lay_along`].
+    pub fn core_od_between_mm(&self, centreline: &[PathSpan], start: &[Option<Vec3>], [from, to]: [f64; 2]) -> Result<f64, HarnessError> {
+        let reach = starting_reach(&Spine::new(centreline)?, &self.request(&self.radii_mm(), start), from, to)?;
+        Ok(self.core_od_mm()?.max(2.0 * reach))
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +248,17 @@ mod tests {
         }
         let alone = BundleSpec { wires: wires(1), lay: LayStyle::Braided { pitch_mm: Some(5.0) } };
         assert_eq!(alone.lay_along(&line(260.0), &[]).unwrap(), [line(260.0)]);
+    }
+
+    #[test]
+    fn a_bundle_is_thicker_where_its_wires_come_in() {
+        let alone = BundleSpec { wires: wires(1), lay: LayStyle::Parallel };
+        let start = [Some(Vec3::new(0.0, 1.04, 0.0))];
+        let between = |start: &[Option<Vec3>], from, to| alone.core_od_between_mm(&line(200.0), start, [from, to]).unwrap();
+        assert!((between(&start, 0.0, 200.0) - 4.08).abs() < 1e-9);
+        // Past where it has come in, and where no wire starts away from its place.
+        assert_eq!(between(&start, 100.0, 200.0), 2.0);
+        assert_eq!(between(&[], 0.0, 200.0), 2.0);
     }
 
     #[test]

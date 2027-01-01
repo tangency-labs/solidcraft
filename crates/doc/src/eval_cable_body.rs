@@ -22,10 +22,10 @@
 
 use super::*;
 use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection, RouteSheath};
-use cad_geom::harness_bundle::{fit_points, round_section};
+use cad_geom::harness_bundle::round_section;
 use cad_geom::lean_geom::GuideProfile;
 use cad_geom::ribbon::{Lay, Station};
-use solidcraft_feature_route::bundle::{SheathPart, SheathSpan};
+use solidcraft_feature_route::bundle::{BundleSpec, HarnessError, SheathPart, SheathSpan};
 use solidcraft_feature_route::shape::{
     Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, WallError, shape, shape_along_guide,
 };
@@ -127,17 +127,8 @@ fn route_path(doc: &Document, route: &CableRoute, corner_radius: Option<f64>) ->
     let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
     let frame = first_part_frame(doc, &anchors, &placed);
     let shape = solved_shape(doc, route, &anchors, &placed, lengths, accepted.as_ref(), frame)?;
-    let spans = swept_arcs(route, &shape)?;
-    // The arcs run a little off the lengths they were fitted to. The shape's lengths, not the
-    // route's: cable slides between spans.
-    let swept: f64 = spans.iter().filter_map(kernel::PathSeg::length).sum();
-    let scale = swept / shape.spans.iter().map(|s| s.length_mm).sum::<f64>();
-    let mut at = 0.0;
-    let stations = std::iter::once(0.0).chain(shape.spans.iter().map(|span| {
-        at += span.length_mm * scale;
-        at
-    }));
-    Ok(RoutePath { spans, stations: stations.collect(), smaller: Vec::new() })
+    let (spans, stations) = shape.arcs_and_stations(SWEEP_ARC_TURN).ok_or_else(|| too_sharp_to_sweep(route))?;
+    Ok(RoutePath { spans, stations, smaller: Vec::new() })
 }
 
 /// Where the wires of `route` start, measured from the start of its centreline, where it branches
@@ -185,8 +176,10 @@ fn bundle_tools(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, 
     }
     let rigor = kernel::rigor::for_design(doc.certify_geometry);
     let mut out = Vec::new();
-    if let Some(bundle) = route.bundle().map_err(failed)? {
-        let laid = bundle.lay_along(&path.spans, &wire_starts(doc, route)).map_err(|e| failed(e.to_string()))?;
+    let bundle = route.bundle().map_err(failed)?;
+    let starts = wire_starts(doc, route);
+    if let Some(bundle) = &bundle {
+        let laid = bundle.lay_along(&path.spans, &starts).map_err(|e| failed(e.to_string()))?;
         for ((wire, spec), spans) in route.wires.iter().zip(&bundle.wires).zip(&laid) {
             let (body, sides) =
                 swept_round_body(None, spec.outer_od_mm() / 2.0, spans, rigor).map_err(|e| failed(format!("wire `{}`: {e}", wire.id)))?;
@@ -198,12 +191,56 @@ fn bundle_tools(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, 
         out.push(crate::lineage::pipe_tool(swept_cable_body(radius, &path.spans)?, Loop2::circle(Vec2::ZERO, radius).segs.len()));
     }
     if let Some(sheath) = &route.sheath {
-        let covers = sheath.spec().spans(&path.spans).map_err(|e| failed(format!("its sheath: {e}")))?;
-        for cover in &covers {
-            out.push(cover_tool(sheath, core_od, cover, rigor).map_err(|e| failed(format!("its sheath: {e}")))?);
+        let covers = cover_cores(sheath, bundle.as_ref(), core_od, &path.spans, &starts).map_err(|e| failed(format!("its sheath: {e}")))?;
+        for (cover, core_od) in &covers {
+            out.push(cover_tool(sheath, *core_od, cover, rigor).map_err(|e| failed(format!("its sheath: {e}")))?);
         }
     }
     Ok(out)
+}
+
+/// The sleeves and cuffs of `sheath` along `centreline`, each with how thick the core inside it
+/// is: `core_od`, or more for a sleeve that wires of `bundle` come in under from their `starts`.
+/// A cuff holds the end of its sleeve, so its core is the sleeve's.
+fn cover_cores(
+    sheath: &RouteSheath,
+    bundle: Option<&BundleSpec>,
+    core_od: f64,
+    centreline: &[kernel::PathSeg],
+    starts: &[Option<Vec3>],
+) -> std::result::Result<Vec<(SheathSpan, f64)>, HarnessError> {
+    let mut sleeve_od = core_od;
+    let mut out = Vec::new();
+    for cover in sheath.spec().spans(centreline)? {
+        if let (SheathPart::Sleeve, Some(bundle)) = (cover.part, bundle) {
+            sleeve_od = bundle.core_od_between_mm(centreline, starts, [cover.from, cover.to])?;
+        }
+        out.push((cover, sleeve_od));
+    }
+    Ok(out)
+}
+
+/// How thick the bodies of `route` are at the thickest where the parts are placed now (mm): its
+/// [`CableRoute::widest_od`], or more where the wires of a branch start off its centreline, on the
+/// trunk's. Such a wire counts as far out as it starts, whichever way the branch leaves the trunk,
+/// so the number holds for a branch that turns on its split too.
+pub fn cable_widest_od_now(doc: &Document, route: &CableRoute) -> Option<f64> {
+    let widest = route.widest_od()?;
+    let starts = wire_starts(doc, route);
+    let Some(bundle) = route.bundle().ok()?.filter(|_| starts.iter().any(Option::is_some)) else { return Some(widest) };
+    let reach = starts.iter().zip(&bundle.wires).filter_map(|(start, wire)| Some(2.0 * (*start)?.len() + wire.outer_od_mm()));
+    let coming_in = reach.fold(widest, f64::max);
+    let Some(sheath) = &route.sheath else { return Some(coming_in) };
+    let core_od = route.core_od().ok()?;
+    let covers = route_path(doc, route, doc.cable_corner_radius(route.id))
+        .ok()
+        .and_then(|path| cover_cores(sheath, Some(&bundle), core_od, &path.spans, &starts).ok());
+    let outer = |part: SheathPart, core: f64| 2.0 * sheath.spec().radii_mm(part, core).1;
+    Some(match covers {
+        Some(covers) => covers.iter().map(|(cover, core)| outer(cover.part, *core)).fold(coming_in, f64::max),
+        // No place to lay it in now: as if it covered them where they start.
+        None => coming_in.max(outer(SheathPart::Cuff, coming_in)),
+    })
 }
 
 /// How a wire is drawn whose colour code is not known, and a sleeve and a cuff without one (sRGB).
@@ -230,27 +267,20 @@ fn painted(body: kernel::Body, rgb: [u8; 3], name: &str) -> kernel::Body {
 
 /// A wire, or with `inner` a sleeve, swept along `segs`, and how many sides its section has. Its
 /// circle is two arcs, as a pipe's is; where that gives no body that passes its check (on a tight
-/// helix, or where many short spans meet), the same circle is tried in 8 arcs, those turned half
-/// an arc, and last along one smooth curve through points of the path. The error is the first's.
+/// helix, or where many short spans meet), the same circle is tried in 8 arcs, and in those turned
+/// half an arc. Always along `segs` themselves: the error is the first's where none gives a body.
 fn swept_round_body(inner: Option<f64>, outer: f64, segs: &[kernel::PathSeg], rigor: kernel::rigor::Rigor) -> Result<(kernel::Body, usize)> {
     let first = segs.first().ok_or_else(|| invalid("it has no length"))?;
     let (t, _) = first.tangents().ok_or_else(|| invalid("it has no direction at its start"))?;
     let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("its section plane"))?;
-    let sweep = |piece: kernel::PointPiece, arcs: u32, phase: f64| -> Result<(kernel::Body, usize)> {
+    let path = kernel::PointPath { pieces: vec![kernel::PointPiece::Spans(segs.to_vec())] };
+    let sweep = |arcs: u32, phase: f64| -> Result<(kernel::Body, usize)> {
         let section = round_section(inner, outer, arcs, phase);
-        let path = kernel::PointPath { pieces: vec![piece] };
         let body = kernel::sweep_point_path_with(&plane, &section, &path, &kernel::SweepOptions::default())?;
         kernel::with_rigor(rigor, || kernel::check_kept(&body))?;
         Ok((body, section.outer.segs.len()))
     };
-    let spans = || kernel::PointPiece::Spans(segs.to_vec());
-    let half = std::f64::consts::FRAC_PI_8;
-    sweep(spans(), 2, 0.0).or_else(|refused| {
-        sweep(spans(), 8, 0.0)
-            .or_else(|_| sweep(spans(), 8, half))
-            .or_else(|_| sweep(kernel::PointPiece::Spline { fit: fit_points(segs), reversed: false }, 8, half))
-            .map_err(|_| refused)
-    })
+    sweep(2, 0.0).or_else(|refused| sweep(8, 0.0).or_else(|_| sweep(8, std::f64::consts::FRAC_PI_8)).map_err(|_| refused))
 }
 
 /// The cable's body: a round section of `radius` swept along `segs`, starting square to the path
@@ -454,9 +484,11 @@ fn solved(
 
 /// The solved cable of `route` as tangent arcs.
 fn swept_arcs(route: &CableRoute, shape: &Shape) -> Result<Vec<kernel::PathSeg>> {
-    shape
-        .arcs(SWEEP_ARC_TURN)
-        .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
+    shape.arcs(SWEEP_ARC_TURN).ok_or_else(|| too_sharp_to_sweep(route))
+}
+
+fn too_sharp_to_sweep(route: &CableRoute) -> DocError {
+    invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name))
 }
 
 /// The route's cable solved where `placed` puts its anchors: what the Cable feature sweeps,

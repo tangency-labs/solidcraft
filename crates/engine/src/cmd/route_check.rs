@@ -20,7 +20,7 @@ use solidcraft_feature_route::shape::{
     shape_with_wall,
 };
 use solidcraft_feature_route::{
-    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
+    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Turn, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
 };
 use solidcraft_geom::mesh_distance::TriangleSet;
 
@@ -67,7 +67,7 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
      or 100) → anchors, effective_od_mm? and wire_count? (a saved route with `wires` or a `sheath`), samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
      bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
-     rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
+     rounded centreline with `round` corners, else the polyline; null where the shape does not solve, the arcs do not fit or a corner folds), \
      length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
      length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?, folds?: true when the anchor's radius is less than half the cable's outside diameter (the call's `od` or the saved route's own), so the cable cannot bend there without folding its inner side}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
@@ -267,7 +267,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`lengths` lists one length a span, each a number of mm, 0 or more (smaller than 1e7)"));
     }
     // The call's diameter, or how thick the saved route is with its wires and sheath.
-    let known_od = radius(params.od, cmd, "`od`")?.or(saved.and_then(CableRoute::effective_od));
+    let given_od = radius(params.od, cmd, "`od`")?;
+    let known_od = given_od.or(saved.and_then(CableRoute::effective_od));
+    // What keeps clear of other parts is thicker than what bends: a sheath's cuffs, and the
+    // wires of a branch on their way in from the trunk's.
+    let clearance_od = || given_od.or_else(|| saved.and_then(|route| solidcraft_doc::cable_widest_od_now(&s.doc, route)));
     let (effective_od_mm, wire_count) = saved.map_or((None, None), super::routes::bundle_size);
     let cut_length = radius(params.cut_length, cmd, "`cut_length`")?;
     let budget_s = match params.budget_s {
@@ -307,8 +311,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             if p.get("solved_against").is_some() {
                 return Err(bad(cmd, "give `against` or `solved_against`, not both: check the sketch tube and the solved cable in two calls"));
             }
-            let od = known_od;
-            let Some(od) = radius(od, cmd, "`od`")? else {
+            let Some(od) = radius(clearance_od(), cmd, "`od`")? else {
                 return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
             };
             // A keyed rebuild can change the parts, but these meshes were taken before it runs.
@@ -420,8 +423,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // pose then places them by its own frame.
     let solved_targets = match p.get("solved_against") {
         Some(raw) => {
-            let od = known_od;
-            let Some(od) = radius(od, cmd, "`od`")? else {
+            let Some(od) = radius(clearance_od(), cmd, "`od`")? else {
                 return Err(bad(cmd, "give `od` and `solved_against` together: the swept body's size, and the parts it is checked against"));
             };
             if lengths.is_none() {
@@ -612,17 +614,12 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-    // A bend tighter than half the cable's outside diameter would fold its inner side on itself
-    // (#32658): flagged wherever the diameter is known, the call's or the saved route's. A turn
-    // whose arc at the anchor's radius is shorter than this is straight: anchors in line give a
-    // turn of rounding noise, not a bend (mm).
-    const STRAIGHT_ARC_MM: f64 = 1e-6;
     let half_od = known_od.map(|od| od / 2.0);
     let turns: Vec<RouteTurn> = measured
         .turns
         .into_iter()
         .map(|turn| RouteTurn {
-            folds: turn.arc_mm.is_some_and(|arc| arc > STRAIGHT_ARC_MM) && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
+            folds: half_od.is_some_and(|half| turn_folds(&turn, half)),
             anchor: turn.anchor,
             max_deg: turn.max_deg,
             at_sample: turn.at_sample,
@@ -631,7 +628,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             bulge_mm: turn.bulge_mm,
         })
         .collect();
-    let folding: Vec<usize> = turns.iter().filter(|t| t.folds).map(|t| t.anchor).collect();
+    let folds: Vec<Option<Fold>> = sampled.iter().map(|pose| folded_corner(pose, &corners, half_od)).collect();
 
     // The shapes the motion's poses solve: the reply's `shape` block, and the same solved shapes
     // for the overlap check, so both speak about one cable a pose.
@@ -675,8 +672,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             .collect(),
         (None, Some(samples)) => samples
             .iter()
-            .map(|sample| match sample.outcome {
-                RoundedOutcome::Fits(length_mm) => Some(length_mm),
+            .zip(&folds)
+            .map(|(sample, fold)| match sample.outcome {
+                RoundedOutcome::Fits(length_mm) if fold.is_none() => Some(length_mm),
                 _ => None,
             })
             .collect(),
@@ -708,7 +706,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
-            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners, &folding, half_od)).transpose()?,
+            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners, &folds)).transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
@@ -723,6 +721,35 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Whether a cable `half_od` in radius folds at `turn`: a bend tighter than that lays its inner
+/// side on itself (#32658). A turn whose arc at the anchor's radius is shorter than a millionth of
+/// a millimetre is straight: anchors in line give a turn of rounding noise, not a bend.
+fn turn_folds(turn: &Turn, half_od: f64) -> bool {
+    const STRAIGHT_ARC_MM: f64 = 1e-6;
+    turn.arc_mm.is_some_and(|arc| arc > STRAIGHT_ARC_MM) && turn.radius_mm.is_some_and(|r| r < half_od)
+}
+
+/// A rounded corner at which a cable folds at one pose: tighter than the least radius it takes.
+struct Fold {
+    corner: usize,
+    radius_mm: f64,
+    min_radius_mm: f64,
+}
+
+/// The first of a route's rounded `corners` at which a cable `half_od` in radius folds with its
+/// anchors at `pose`; `None` where it folds at none, or its size is not known.
+fn folded_corner(pose: &[Vec3], corners: &[(usize, f64)], half_od: Option<f64>) -> Option<Fold> {
+    let half = half_od?;
+    let radius_at = |anchor: usize| corners.iter().find(|&&(corner, r)| corner == anchor && r < half).map(|&(_, r)| r);
+    let radii: Vec<Option<f64>> = (0..pose.len()).map(radius_at).collect();
+    if radii.iter().all(Option::is_none) {
+        return None;
+    }
+    let turns = measure(&[pose.to_vec()], &radii, None)?.turns;
+    let turn = turns.iter().find(|turn| turn_folds(turn, half))?;
+    Some(Fold { corner: turn.anchor, radius_mm: turn.radius_mm?, min_radius_mm: half })
 }
 
 /// Another route of the harness a checked route is in, read at the same poses.
@@ -806,9 +833,12 @@ impl<'a> HarnessRoute<'a> {
     }
 
     /// How much of its cable runs up to its anchor `up_to` at sample `k`, in mm; `None` where it
-    /// cannot be laid there.
+    /// cannot be laid there, or folds.
     fn prefix_mm(&self, k: usize, up_to: usize) -> Option<f64> {
         let (corners, pose) = (self.corners.as_ref()?, self.poses.get(k)?.as_ref()?);
+        if self.route.lengths.is_none() && folded_corner(&pose.points, corners, self.route.effective_od().map(|od| od / 2.0)).is_some() {
+            return None;
+        }
         super::routes::laid_prefix(self.route, &self.effective, &pose.points, corners, up_to)
     }
 }
@@ -1397,17 +1427,16 @@ fn ribbon_reply(section: RouteSection, sampled: &[Vec<Vec3>], normals: &[Vec<Opt
 
 /// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,
 /// and the length envelope over the poses where the arcs fit. Where the arcs fit but a rounded
-/// corner is one of `folding` (its turn folds the cable: tighter than half its outside diameter,
-/// `half_od`, #32658), the pose is `folds`, not `fits`, and has no length.
-fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)], folding: &[usize], half_od: Option<f64>) -> Result<RouteRounded> {
-    let folds = corners.iter().find(|(anchor, _)| folding.contains(anchor)).copied().zip(half_od);
+/// corner folds the cable at that pose (`folds`, one a sample, #32658), the pose is `folds`, not
+/// `fits`, and has no length.
+fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)], folds: &[Option<Fold>]) -> Result<RouteRounded> {
     let mut out = Vec::with_capacity(samples.len());
     let mut lengths = Vec::with_capacity(samples.len());
-    for sample in samples {
+    for (sample, fold) in samples.into_iter().zip(folds) {
         let at = sample.sample;
         match sample.outcome {
-            RoundedOutcome::Fits(_) if let Some(((corner, radius_mm), half)) = folds => {
-                out.push(RouteRoundedSample::Folds { sample: at, corner, radius_mm, min_radius_mm: half });
+            RoundedOutcome::Fits(_) if let Some(&Fold { corner, radius_mm, min_radius_mm }) = fold.as_ref() => {
+                out.push(RouteRoundedSample::Folds { sample: at, corner, radius_mm, min_radius_mm });
             }
             RoundedOutcome::Fits(length_mm) => {
                 lengths.push(length_mm);
