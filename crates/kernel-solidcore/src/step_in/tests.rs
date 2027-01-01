@@ -17196,7 +17196,8 @@ fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
 }
 
 /// So does one with a flat across that seam, whose seam our own export leaves out too: the face is then
-/// bounded by the flat's rim and the lone pole vertex.
+/// bounded by the flat's rim and the lone pole vertex. Read back, its seam is clear of the flat, and is
+/// written from then on.
 #[test]
 fn a_ball_with_a_flat_across_its_loose_seam_stays_sound_in_our_own_export() {
     let (r, accuracy) = (10.0_f64, 1e-3);
@@ -17263,7 +17264,7 @@ fn a_ball_with_a_flat_across_its_loose_seam_stays_sound_in_our_own_export() {
             assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{off}, trip {trip}: {:?}", imp.warnings);
             assert!(rel(measure(body).unwrap().volume, want) < 1e-3, "{off}, trip {trip}");
             text = step_export(&[body], "ball").unwrap();
-            assert_eq!(text.matches("VERTEX_LOOP(").count(), 1, "{off}, trip {trip}: {text}");
+            assert_eq!(text.matches("VERTEX_LOOP(").count(), usize::from(trip == 0), "{off}, trip {trip}: {text}");
         }
     }
 }

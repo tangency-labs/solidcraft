@@ -1549,11 +1549,10 @@ mod tests {
         assert!((0.004..0.0042).contains(&stated), "{stated}");
     }
 
-    /// The seam of a ball with a hole across it is left out of the file, so its end at the pole asks for
-    /// four times its own gap, whatever the seam's gap would cover. Its end on the hole's rim is far
-    /// from the pole and asks for nothing.
+    /// The seam of a ball with a hole across it is left out of the file, so its vertex at the pole and
+    /// that on the hole's rim ask for four times their own gaps, whatever the seam's gap would cover.
     #[test]
-    fn a_drilled_balls_pole_states_four_times_its_gap() {
+    fn a_drilled_balls_seam_states_four_times_the_gaps_at_its_ends() {
         use solidcore_record::brep::{Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, Surface};
         let off = 3e-4;
         let mut record = box_record();
@@ -1577,7 +1576,24 @@ mod tests {
             tolerance: 2e-3,
             uses: Vec::new(),
         });
+        // The rim, a circle about x from there and back.
+        let about = Frame { origin: [8.0, 0.0, 0.0], x_axis: [0.0, 0.0, 1.0], y_axis: [0.0, 1.0, 0.0] };
+        record.edges.push(Edge {
+            curve: Curve::Circle { frame: about, radius: 6.0 },
+            nurbs: None,
+            interval: [0.0, std::f64::consts::TAU],
+            vertices: [pole + 1, pole + 1],
+            tolerance: 1e-3,
+            uses: Vec::new(),
+        });
         let north = std::f64::consts::FRAC_PI_2;
+        // Only its ends count here.
+        let at_rim = vec![[0.0, north - angle]; 2];
+        let rim = OrientedEdge {
+            edge: seam + 1,
+            forward: true,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, std::f64::consts::TAU, std::f64::consts::TAU], points: at_rim }.into(),
+        };
         let used = |forward| OrientedEdge {
             edge: seam,
             forward,
@@ -1587,13 +1603,17 @@ mod tests {
             surface: Surface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 },
             nurbs: None,
             domain: [[0.0, std::f64::consts::TAU], [-north, north]],
-            loops: vec![Loop::Edges { edges: vec![used(true), used(false)] }],
+            loops: vec![Loop::Edges { edges: vec![used(true), rim, used(false)] }],
         });
         let stated = accuracy(&record);
         assert!((4.0 * off..4.2 * off).contains(&stated), "{stated}");
-        // On the pole it asks for nothing.
+        // On the pole and on the sphere they ask for nothing.
         record.vertices[pole as usize].point[2] = 10.0;
         assert_eq!(accuracy(&record), 1e-3);
+        let out = 1.0 + off / 10.0;
+        record.vertices[pole as usize + 1].point = [8.0 * out, 0.0, 6.0 * out];
+        let stated = accuracy(&record);
+        assert!((4.0 * off..4.2 * off).contains(&stated), "the rim's vertex: {stated}");
     }
 
     /// `levels` products in a chain, each placing the next twice (a shared child), the last
