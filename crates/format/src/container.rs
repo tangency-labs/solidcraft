@@ -370,7 +370,11 @@ impl Writer {
 /// ZIP writer takes compressed bytes only from another package. The layout is APPNOTE.TXT's: the
 /// entry's header and data, its directory record, the end record. It ends with the error of
 /// `go_on`, asked before each piece.
-fn single_entry(name: &str, bytes: &[u8], deflated: &[Vec<u8>], go_on: impl Fn() -> Result<(), FormatError>) -> Result<Vec<u8>, FormatError> {
+///
+/// # Errors
+///
+/// A name, stream or part too long for a plain entry, or `go_on`'s.
+pub fn single_entry(name: &str, bytes: &[u8], deflated: &[Vec<u8>], go_on: impl Fn() -> Result<(), FormatError>) -> Result<Vec<u8>, FormatError> {
     let size = |n: usize| u32::try_from(n).ok().filter(|&n| n < u32::MAX).ok_or_else(|| invalid("part too large for a plain entry"));
     let compressed = deflated.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
     let name_length = u16::try_from(name.len()).map_err(invalid)?;
