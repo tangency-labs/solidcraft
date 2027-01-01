@@ -4,6 +4,7 @@
 //! it was imported with.
 
 mod transfer;
+pub use transfer::HandLooks;
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -200,16 +201,20 @@ pub struct Appearances {
     /// By component id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<u64, Look>,
+    /// By the id of the feature that made the faces, wherever they are now.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub features: BTreeMap<u64, Look>,
 }
 
 impl Appearances {
     pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty()
+        self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty() && self.features.is_empty()
     }
 
     /// Bound bulk appearance operations, including designs read from untrusted files.
     pub fn check_budget(&self) -> crate::Result<()> {
-        if self.bodies.len().saturating_add(self.faces.len()).saturating_add(self.components.len()) > 100_000 {
+        let maps = self.bodies.len().saturating_add(self.components.len()).saturating_add(self.features.len());
+        if maps.saturating_add(self.faces.len()) > 100_000 {
             return Err(crate::DocError::Invalid("at most 100000 appearance overrides can be processed".into()));
         }
         Ok(())
@@ -232,9 +237,11 @@ impl Appearances {
         }
         let body_in_scope = |body: &str| scope.is_none_or(|s| s.bodies.contains(body));
         let component_in_scope = |id: &u64| scope.is_none_or(|s| s.components.contains(id));
+        let feature_in_scope = |id: &u64| scope.is_none_or(|s| s.features.contains(id));
         let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && look.matches(from)).count()
             + self.faces.iter().filter(|face| body_in_scope(&face.body) && face.look.matches(from)).count()
-            + self.components.iter().filter(|(id, look)| component_in_scope(id) && look.matches(from)).count();
+            + self.components.iter().filter(|(id, look)| component_in_scope(id) && look.matches(from)).count()
+            + self.features.iter().filter(|(id, look)| feature_in_scope(id) && look.matches(from)).count();
         if count == 0 {
             return Ok(None);
         }
@@ -254,16 +261,23 @@ impl Appearances {
                 *look = to.clone();
             }
         }
+        for (id, look) in &mut replaced.features {
+            if feature_in_scope(id) && look.matches(from) {
+                *look = to.clone();
+            }
+        }
         Ok(Some((replaced, count)))
     }
 }
 
 /// Exact override containers for replacement. A body includes its face overrides;
-/// a component selects its own override, independently of the bodies it owns.
+/// a component selects its own override, independently of the bodies it owns, and a
+/// feature its own, wherever its faces are.
 #[derive(Clone, Debug, Default)]
 pub struct AppearanceScope {
     pub bodies: BTreeSet<String>,
     pub components: BTreeSet<u64>,
+    pub features: BTreeSet<u64>,
 }
 
 /// A target in an evaluated model. Face indices are those of `model.faces`.
@@ -274,21 +288,31 @@ pub enum AppearanceTarget<'a> {
     Component(u64),
 }
 
-/// The four override steps, in descending precedence. Imported paint is a display
-/// fallback, not an override or physical material, and is not a fifth step. A body's own
+/// The override steps, in descending precedence. Imported paint is a display
+/// fallback, not an override or physical material, and is not a step. A body's own
 /// file colour does hide the look of a material from the same file, though: see
 /// [`Document::appearance_chain`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceChain {
+    /// Given to the face by hand.
     pub face: Option<Look>,
+    /// Given to the feature that made the face.
+    pub feature: Option<Look>,
+    /// Carried over to the face by a feature with Transfer Appearance ([`FaceLook::name_only`]).
+    pub transferred: Option<Look>,
     pub body: Option<Look>,
     pub component: Option<Look>,
     pub material: Option<Look>,
 }
 
 impl AppearanceChain {
-    pub fn steps(&self) -> [(&'static str, Option<&Look>); 4] {
-        [("face", self.face.as_ref()), ("body", self.body.as_ref()), ("component", self.component.as_ref()), ("material", self.material.as_ref())]
+    /// The four levels every target has, and the two that only a face can have where it has them.
+    pub fn steps(&self) -> Vec<(&'static str, Option<&Look>)> {
+        let mut steps = vec![("face", self.face.as_ref())];
+        steps.extend(self.feature.as_ref().map(|look| ("feature", Some(look))));
+        steps.extend(self.transferred.as_ref().map(|look| ("transferred", Some(look))));
+        steps.extend([("body", self.body.as_ref()), ("component", self.component.as_ref()), ("material", self.material.as_ref())]);
+        steps
     }
 
     pub fn active(&self) -> Option<&'static str> {
@@ -381,9 +405,10 @@ impl Document {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
                     }
-                    let mut overrides = Vec::new();
-                    self.apply_face_overrides(body, &mut overrides);
-                    chain.face = overrides.into_iter().find_map(|(index, look)| (index == face).then_some(look));
+                    let on_face = |looks: Vec<(usize, Look)>| looks.into_iter().find_map(|(index, look)| (index == face).then_some(look));
+                    chain.face = on_face(self.hand_face_colors(body));
+                    chain.feature = on_face(self.feature_face_colors(body));
+                    chain.transferred = on_face(self.transferred_looks(body));
                 }
                 Ok(chain)
             }
@@ -411,7 +436,14 @@ impl Document {
                     .filter(|b| owner(b) == id)
                     .map(|b| self.resolved_body_material_with(b.definition_name(), &creators).and_then(|m| self.material_look(m)));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
-                Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
+                Ok(AppearanceChain {
+                    face: None,
+                    feature: None,
+                    transferred: None,
+                    body: None,
+                    component: self.appearances.components.get(&id).cloned(),
+                    material,
+                })
             }
         }
     }
@@ -429,6 +461,8 @@ impl Document {
         let file_wins = file_colour && self.material_from_file_with(name, creators);
         AppearanceChain {
             face: None,
+            feature: None,
+            transferred: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
             material: if file_wins {
@@ -499,9 +533,7 @@ impl Document {
             // whether the body look shows.
             let mut covered = BTreeSet::new();
             let mut authored = Vec::new();
-            if let Some(list) = overrides.get(name) {
-                self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
-            }
+            self.apply_face_overrides_ranked(b, overrides.get(name).map_or(&[][..], Vec::as_slice), &mut authored);
             covered.extend(authored.iter().map(|(face, _)| *face));
             for (face, look) in self.imported_face_colors(b) {
                 if covered.insert(face) && !faces_done.contains(name) {
@@ -560,11 +592,17 @@ impl Document {
         self.appearances.faces.iter().filter(|f| f.body == body).map(|f| (f.point, f.look.clone())).collect()
     }
 
-    /// The faces of a body with appearances of their own: (B-rep face index, look). A later
-    /// assignment to the same face wins.
+    /// The faces of a body with appearances of their own: (B-rep face index, look). An
+    /// appearance given to a face by hand wins over that of the feature that made the face, which
+    /// wins over one another feature carried to it. Of two of a kind, the later one wins.
     pub fn face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        self.face_colors_with_overrides(b, &self.face_overrides(b))
+    }
+
+    /// [`Self::face_colors`] without what the features that made the faces give them.
+    pub fn face_colors_besides_features(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
         let mut out = self.imported_face_colors(b);
-        self.apply_face_overrides(b, &mut out);
+        self.apply_own_face_overrides(b, &self.face_overrides(b), &mut out);
         out
     }
 
@@ -594,12 +632,78 @@ impl Document {
         }
     }
 
-    /// Design-authored face overrides, without imported STEP paint. Linked designs carry
+    /// Design-authored face looks, without imported STEP paint. Linked designs carry
     /// these independently so an inherited body look does not hide their face overrides.
     pub fn authored_face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
         let mut out = Vec::new();
-        self.apply_face_overrides(b, &mut out);
+        self.apply_face_overrides_ranked(b, &self.face_overrides(b), &mut out);
         out
+    }
+
+    /// [`Self::authored_face_colors`] without what the features that made the faces give them: the
+    /// looks saved for the faces themselves. A copy of these must not take in a feature's look,
+    /// which reaches the copied faces by itself and would stay behind when it changes.
+    pub fn own_face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        let mut out = Vec::new();
+        self.apply_own_face_overrides(b, &self.face_overrides(b), &mut out);
+        out
+    }
+
+    /// The faces of `b` that show a look someone gave them.
+    pub fn hand_face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        let mut out = Vec::new();
+        self.apply_face_overrides_from(b, self.face_overrides(b).into_iter().filter(|f| !f.name_only), &mut out);
+        out
+    }
+
+    /// The faces of `b` a feature carried a look to, shown or not.
+    fn transferred_looks(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        let mut out = Vec::new();
+        self.apply_face_overrides_from(b, self.face_overrides(b).into_iter().filter(|f| f.name_only), &mut out);
+        out
+    }
+
+    /// The faces of `b` made by a feature with a look of its own, in face order, whether they show
+    /// it or one given to the face covers it.
+    pub fn feature_face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        self.feature_look_faces(b).faces.into_iter().map(|(face, look)| (face, look.clone())).collect()
+    }
+
+    /// [`Self::feature_face_colors`], with the faces left out because their maker is not certain.
+    pub fn feature_look_faces(&self, b: &crate::ModelBody) -> crate::feature_faces::FeatureFaces<&Look> {
+        let looks = &self.appearances.features;
+        if looks.is_empty() { Default::default() } else { crate::feature_faces::feature_faces(b, |id| looks.get(&id)) }
+    }
+
+    /// The faces of `b` that show the look of the feature that made them.
+    pub fn shown_feature_faces(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        let mut faces = self.feature_face_colors(b);
+        if !faces.is_empty() {
+            let by_hand: std::collections::HashSet<usize> = self.hand_face_colors(b).into_iter().map(|(face, _)| face).collect();
+            faces.retain(|(face, _)| !by_hand.contains(face));
+        }
+        faces
+    }
+
+    /// The faces of `b` that show the look of a feature `of` takes, each with a point on it, where
+    /// `b` is: what a face needs as a look of its own to look the same without that feature.
+    pub fn feature_looks_on_faces(&self, b: &crate::ModelBody, of: impl Fn(u64) -> bool) -> Vec<(usize, Vec3, Look)> {
+        let looks = &self.appearances.features;
+        if looks.is_empty() {
+            return Vec::new();
+        }
+        let mut faces = crate::feature_faces::feature_faces(b, |id| looks.get(&id).map(|look| (look, of(id)))).faces;
+        faces.retain(|(_, (_, taken))| *taken);
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let by_hand: std::collections::HashSet<usize> = self.hand_face_colors(b).into_iter().map(|(face, _)| face).collect();
+        let spots = crate::naming::face_spots(b);
+        faces
+            .into_iter()
+            .filter(|(face, _)| !by_hand.contains(face))
+            .filter_map(|(face, (look, _))| Some((face, spots.get(face).copied().flatten()?.point, look.clone())))
+            .collect()
     }
 
     /// Group design-authored face overrides by definition body name once, for `O(B + F)` lookups.
@@ -614,48 +718,65 @@ impl Document {
     /// [`Self::face_colors`] using a pre-grouped slice of authored overrides for `b.definition_name()`.
     pub(crate) fn face_colors_with_overrides(&self, b: &crate::ModelBody, overrides: &[&FaceLook]) -> Vec<(usize, Look)> {
         let mut out = self.imported_face_colors(b);
-        if !overrides.is_empty() {
-            self.apply_face_overrides_from(b, overrides.iter().copied(), &mut out);
-        }
+        self.apply_face_overrides_ranked(b, overrides, &mut out);
         out
     }
 
-    /// How many faces of `b` show an appearance given to a face, each counted once.
+    /// How many faces of `b` show an appearance given to a face or its feature, each counted once.
     pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
         self.authored_face_colors(b).len()
     }
 
     /// For each of the design's face appearances, in their order, the faces of `b` that show it, by
     /// index in ascending order: every piece of a face cut since it was painted. A face shows the
-    /// last appearance given to it, so each face is named once. Each comes with a point on it,
-    /// where `b` is: the appearance's own while that lies on it
-    /// ([`crate::naming::FaceHit::exact_pick`]). A strict appearance names one certified face, and
+    /// last appearance given to it, one given by hand over one carried to it, so each is named
+    /// once. Each comes with a point on it, where `b` is: the appearance's own while that lies on
+    /// it ([`crate::naming::FaceHit::exact_pick`]). A strict appearance names one certified face, and
     /// one of another body none of these: both have no faces here.
     pub fn face_look_pieces(&self, b: &crate::ModelBody) -> Vec<Vec<(usize, Vec3)>> {
         let mut shown = BTreeSet::new();
-        let mut pieces: Vec<_> = self
-            .appearances
-            .faces
-            .iter()
-            .rev()
-            .map(|face| {
+        let mut pieces = vec![Vec::new(); self.appearances.faces.len()];
+        for carried in [false, true] {
+            for (face, piece) in self.appearances.faces.iter().zip(&mut pieces).rev().filter(|(face, _)| face.name_only == carried) {
                 if face.strict_name || face.body != b.definition_name() {
-                    return Vec::new();
+                    continue;
                 }
                 let mut found = Vec::new();
                 self.apply_face_overrides_from(b, std::iter::once(face), &mut found);
                 found.sort_unstable_by_key(|(index, _)| *index);
                 let at = crate::apply_point(&b.source_transform, face.point);
                 let point = |index| crate::name_lookup::exact_pick_on(b, index, at).unwrap_or(at);
-                found.iter().filter(|(index, _)| shown.insert(*index)).map(|&(index, _)| (index, point(index))).collect()
-            })
-            .collect();
-        pieces.reverse();
+                *piece = found.iter().filter(|(index, _)| shown.insert(*index)).map(|&(index, _)| (index, point(index))).collect();
+            }
+        }
         pieces
     }
 
-    fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
-        self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
+    /// The saved looks of the faces of `b`.
+    fn face_overrides(&self, b: &crate::ModelBody) -> Vec<&FaceLook> {
+        self.appearances.faces.iter().filter(|f| f.body == b.definition_name()).collect()
+    }
+
+    /// Everything the design says of the faces of `b`, the highest rank last: what features
+    /// carried over, then what the features that made the faces have, then what was given by hand.
+    fn apply_face_overrides_ranked(&self, b: &crate::ModelBody, overrides: &[&FaceLook], out: &mut Vec<(usize, Look)>) {
+        let made = self.feature_look_faces(b).faces;
+        if made.is_empty() {
+            return self.apply_own_face_overrides(b, overrides, out);
+        }
+        self.apply_face_overrides_from(b, overrides.iter().copied().filter(|f| f.name_only), out);
+        let mut table = FaceColorSlots::from_initial(std::mem::take(out));
+        for (face, look) in made {
+            table.set(face, look.clone());
+        }
+        *out = table.into_vec();
+        self.apply_face_overrides_from(b, overrides.iter().copied().filter(|f| !f.name_only), out);
+    }
+
+    /// [`Self::apply_face_overrides_ranked`] without the features' looks.
+    fn apply_own_face_overrides(&self, b: &crate::ModelBody, overrides: &[&FaceLook], out: &mut Vec<(usize, Look)>) {
+        self.apply_face_overrides_from(b, overrides.iter().copied().filter(|f| f.name_only), out);
+        self.apply_face_overrides_from(b, overrides.iter().copied().filter(|f| !f.name_only), out);
     }
 
     fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
@@ -752,11 +873,7 @@ impl Document {
     /// rollback marker, so none of its faces can be on a body now.
     fn face_maker_out_of_effect(&self, face_name: &str) -> bool {
         let Some(id) = crate::persistent_name::made_by(face_name) else { return false };
-        let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
-        match self.features.iter().position(|f| f.id == id) {
-            None => true,
-            Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
-        }
+        !self.feature_in_effect(id)
     }
 }
 
@@ -1336,6 +1453,156 @@ mod tests {
         assert_eq!(chain.material.as_ref().unwrap().name, "Brass");
         assert!(doc.appearance_chain(&state, AppearanceTarget::Face { body: "Occurrence/B", face: usize::MAX }).is_err());
         assert!(doc.appearance_chain(&state, AppearanceTarget::Body("missing")).is_err());
+    }
+
+    /// A body whose faces have names of the shapes the history gives: a plate (F1), a pocket (F2)
+    /// a later cut (F3) divided and also trimmed the plate by, a pattern (F4) that copied a wall,
+    /// and a face merged from the plate's and the pocket's.
+    fn machined() -> (Document, crate::ModelBody) {
+        let mut doc = Document::new("Machined");
+        for id in 1..=4 {
+            let sphere =
+                crate::FeatureKind::Sphere { center: crate::point_expr(Vec3::ZERO), radius: "5".into(), operation: crate::Operation::NewBody };
+            let added = doc.add_feature(sphere, None).unwrap();
+            assert_eq!(added, id);
+        }
+        let mut body = crate::ModelBody::new("B".into(), prism_solid(6, 10., 10.), 1);
+        let names = ["F1:top", "F2:wall#[F3:left]", "F2:wall#[F3:right]", "F3:side#[F2:floor]", "F2:floor@F4.1", "F1:end", "F2:floor", "F1:base"];
+        assert_eq!(body.body.face_count(), names.len());
+        body.names = crate::naming::NameCell::known(names.map(String::from).to_vec().into());
+        (doc, body)
+    }
+
+    fn on_faces(looks: Vec<(usize, Look)>) -> BTreeMap<usize, [u8; 3]> {
+        looks.into_iter().map(|(face, look)| (face, look.color)).collect()
+    }
+
+    /// Hand, feature, carried, body: the order in which the looks of a face win, and clearing one
+    /// shows the next (#45714).
+    #[test]
+    fn a_features_look_is_under_a_face_given_by_hand_and_over_a_carried_one() {
+        let (mut doc, body) = machined();
+        let look = |color| Look::custom(color, 1.);
+        let (hand, feature, carried, whole) = ([200, 0, 0], [0, 0, 200], [0, 200, 0], [90, 90, 90]);
+        let spots = crate::naming::face_spots(&body);
+        let on = |face: usize, color, name_only| FaceLook {
+            body: "B".into(),
+            point: spots[face].unwrap().point,
+            look: look(color),
+            name: Some(crate::naming::face_names(&body)[face].clone()),
+            strict_name: false,
+            name_only,
+            certificate: None,
+        };
+        doc.appearances.bodies.insert("B".into(), look(whole));
+        // The carried one is saved last: its rank decides, not its place in the list.
+        doc.appearances.faces = vec![on(6, hand, false), on(6, carried, true), on(4, carried, true), on(3, carried, true)];
+        assert_eq!(on_faces(doc.face_colors(&body)), BTreeMap::from([(6, hand), (4, carried), (3, carried)]));
+        doc.appearances.features.insert(2, look(feature));
+        let shown = BTreeMap::from([(1, feature), (2, feature), (3, carried), (4, feature), (6, hand)]);
+        assert_eq!(on_faces(doc.face_colors(&body)), shown, "only faces the pocket made, both pieces of its wall and its copy");
+        assert_eq!(on_faces(doc.authored_face_colors(&body)), shown);
+        assert_eq!(on_faces(doc.face_colors_with_overrides(&body, doc.face_overrides_by_body()["B"].as_slice())), shown);
+        assert_eq!(on_faces(doc.shown_feature_faces(&body)), BTreeMap::from([(1, feature), (2, feature), (4, feature)]));
+        assert_eq!(on_faces(doc.own_face_colors(&body)), BTreeMap::from([(6, hand), (4, carried), (3, carried)]));
+
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let chain = |doc: &Document, face| doc.appearance_chain(&state, AppearanceTarget::Face { body: "B", face }).unwrap();
+        let steps = |chain: &AppearanceChain| chain.steps().into_iter().filter_map(|(step, look)| Some((step, look?.color))).collect::<Vec<_>>();
+        assert_eq!(steps(&chain(&doc, 6)), [("face", hand), ("feature", feature), ("transferred", carried), ("body", whole)]);
+        assert_eq!(steps(&chain(&doc, 4)), [("feature", feature), ("transferred", carried), ("body", whole)]);
+        assert_eq!(chain(&doc, 4).active(), Some("feature"));
+        for face in 0..body.body.face_count() {
+            assert_eq!(chain(&doc, face).resolved(), doc.model_face_look(&body, face).as_ref(), "face {face}");
+        }
+        // Clearing the highest shows the next.
+        doc.appearances.faces.remove(0);
+        assert_eq!(on_faces(doc.face_colors(&body))[&6], feature);
+        doc.appearances.features.clear();
+        assert_eq!(on_faces(doc.face_colors(&body))[&6], carried);
+        doc.appearances.faces.clear();
+        assert_eq!(doc.model_face_look(&body, 6).unwrap().color, whole);
+    }
+
+    /// A copy a pattern makes takes the pattern's own look first, a face merged from two features'
+    /// takes none, and neither does one whose maker is not certain: they are named, not coloured.
+    #[test]
+    fn a_features_look_leaves_out_faces_whose_maker_is_not_certain() {
+        let (mut doc, mut body) = machined();
+        let look = |color| Look::custom(color, 1.);
+        doc.appearances.features = BTreeMap::from([(2, look([0, 0, 200])), (4, look([0, 200, 0]))]);
+        assert_eq!(
+            on_faces(doc.feature_face_colors(&body)),
+            BTreeMap::from([(1, [0, 0, 200]), (2, [0, 0, 200]), (4, [0, 200, 0]), (6, [0, 0, 200])])
+        );
+        assert!(doc.feature_look_faces(&body).unsure.is_empty());
+        let mut names = crate::history_names::Names::given(crate::naming::names(&body).faces.clone());
+        names.info[6].aliases.push("F1:base".into());
+        names.info[0].aliases.push("F2:floor".into());
+        names.info[2].aliases.push("F2:end".into());
+        body.names = crate::naming::NameCell::saved(std::sync::Arc::new(names), Some(1));
+        let faces = doc.feature_look_faces(&body);
+        assert_eq!(faces.faces.iter().map(|(face, _)| *face).collect::<Vec<_>>(), [1, 2, 4], "a merge of the pocket's own faces is the pocket's");
+        assert_eq!(faces.unsure.iter().map(|(face, _)| *face).collect::<Vec<_>>(), [0, 6]);
+        // What a command or the window tells of a feature: the faces that show its look, those that
+        // keep one given to them by hand, and those that are left out. A look given to a piece of a
+        // wall is on every piece of it.
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let on = |faces: &[(String, usize)]| faces.iter().map(|(_, face)| *face).collect::<Vec<_>>();
+        let told = |doc: &Document, id: u64| {
+            let made = &doc.faces_made_by(&state, &[id])[&id];
+            [on(&made.faces), on(&made.covered), on(&made.unsure)]
+        };
+        assert_eq!(told(&doc, 2), [vec![1, 2], vec![], vec![0, 6]]);
+        assert_eq!(told(&doc, 4), [vec![4], vec![], vec![]]);
+        doc.appearances.faces = vec![FaceLook {
+            body: "B".into(),
+            point: crate::naming::face_spots(&body)[1].unwrap().point,
+            look: look([200, 0, 0]),
+            name: Some("F2:wall#[F3:left]".into()),
+            strict_name: false,
+            name_only: false,
+            certificate: None,
+        }];
+        assert_eq!(told(&doc, 2), [vec![], vec![1, 2], vec![0, 6]]);
+        assert_eq!(told(&doc, 3), [vec![3], vec![], vec![]]);
+        assert_eq!([1, 3, 6].map(|face| crate::feature_faces::feature_of_face(&body, face)), [Some(2), Some(3), None]);
+        doc.identification.features = BTreeMap::from([(2, [1, 2, 3])]);
+        assert_eq!(doc.identification_faces(&body).into_iter().map(|(face, _)| face).collect::<Vec<_>>(), [1, 2, 4], "the same faces");
+    }
+
+    /// A look on a face given by hand is one by hand on the copies of the face and on its pieces.
+    #[test]
+    fn a_look_given_by_hand_stays_one_on_the_copies_of_its_face() {
+        let (mut doc, body) = machined();
+        let red = Look::custom([200, 0, 0], 1.);
+        let spot = |face: usize| crate::naming::face_spots(&body)[face].unwrap().point;
+        let on = |face: usize, name: &str, name_only| FaceLook {
+            body: "B".into(),
+            point: spot(face),
+            look: red.clone(),
+            name: Some(name.into()),
+            strict_name: false,
+            name_only,
+            certificate: None,
+        };
+        doc.appearances.faces = vec![on(6, "F2:floor", false), on(5, "F1:end", true)];
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let held = HandLooks::of(&doc, &state);
+        for (name, by_hand) in [
+            ("F2:floor", true),
+            ("F2:floor#[F9:left]", true),
+            ("F2:floor@F9.3", true),
+            ("F1:end@F9.3", false),
+            ("F9:round:1", false),
+            ("F1:top", false),
+        ] {
+            assert_eq!(held.gave(name, &red), by_hand, "{name}");
+        }
+        assert!(!held.gave("F2:floor", &Look::custom([1, 2, 3], 1.)));
     }
 
     #[test]

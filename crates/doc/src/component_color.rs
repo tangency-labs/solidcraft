@@ -189,47 +189,14 @@ impl Document {
         tint.unwrap_or_else(|| Tint { color: self.component_identification_color(body.component), uniform: false })
     }
 
-    /// Follow the exact maker of each B-rep face through trims and splits. A pattern or
-    /// mirror can colour its copies explicitly, otherwise they keep their source colour.
+    /// The faces that take the colour of the feature that made them
+    /// ([`crate::feature_faces::feature_faces`]).
     pub fn identification_faces(&self, body: &ModelBody) -> Vec<(usize, [u8; 3])> {
         let features = &self.identification.features;
         if features.is_empty() || body.body.is_mesh() || self.identification_tint(body).uniform {
             return Vec::new();
         }
-        let names = crate::naming::names(body);
-        names
-            .faces
-            .iter()
-            .enumerate()
-            .filter_map(|(index, name)| {
-                if !names.verified(index) {
-                    return None;
-                }
-                let color = |name: &str| {
-                    if name.contains("@F")
-                        && let Ok(parsed) = crate::persistent_name::FaceName::parse(name)
-                    {
-                        // Walk from the outermost copy back to its seed. A split's
-                        // neighbouring faces are not part of this chain.
-                        for suffix in parsed.suffixes.iter().rev() {
-                            if let crate::persistent_name::Suffix::Copy { feature, .. } = suffix
-                                && let Some(color) = features.get(&feature.0)
-                            {
-                                return Some(*color);
-                            }
-                        }
-                    }
-                    features.get(&crate::persistent_name::made_by(name)?).copied()
-                };
-                let tint = color(name)?;
-                // A merged face may span several machining steps. Never apply one
-                // step's colour across another step's unmarked or differently marked area.
-                if names.info.get(index)?.aliases.iter().any(|alias| color(alias) != Some(tint)) {
-                    return None;
-                }
-                Some((index, tint))
-            })
-            .collect()
+        crate::feature_faces::feature_faces(body, |id| features.get(&id).copied()).faces
     }
 
     /// Fill older records in stored order and repair stale counters without changing saved indices.

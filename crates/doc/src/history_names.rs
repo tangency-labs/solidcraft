@@ -2309,15 +2309,19 @@ pub(crate) fn qualifier_status(names: &Names, index: usize, name: &str, other_fa
 /// `@F9.1`; a copy of a copy carries one instance after another).
 pub(crate) fn instance_suffix(n: &str) -> (&str, &str) {
     let mut core = n;
-    while let Some(at) = core.rfind('@') {
-        let instance = core.get(at + 1..).and_then(|t| t.strip_prefix('F')).and_then(|t| t.split_once('.'));
-        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-        if !instance.is_some_and(|(feature, k)| digits(feature) && digits(k)) {
-            break;
-        }
-        core = core.get(..at).unwrap_or_default();
+    while let Some((before, _)) = newest_instance(core) {
+        core = before;
     }
     (core, n.get(core.len()..).unwrap_or_default())
+}
+
+/// A name without the last pattern instance after it, and that instance (`F3:top@F5.2` and `@F9.1`
+/// of `F3:top@F5.2@F9.1`): the face it is a copy of.
+pub(crate) fn newest_instance(n: &str) -> Option<(&str, &str)> {
+    let at = n.rfind('@')?;
+    let (feature, k) = n.get(at + 1..)?.strip_prefix('F')?.split_once('.')?;
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    (digits(feature) && digits(k)).then_some((n.get(..at)?, n.get(at..)?))
 }
 
 #[cfg(test)]

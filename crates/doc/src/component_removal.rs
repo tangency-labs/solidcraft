@@ -106,7 +106,7 @@ impl ByBody for Vec<crate::appearance::FaceLook> {
     }
     /// Compared by what each face shows: the last look given to it, wherever on it that was picked.
     fn alike(&self, pair: &Pair<'_>) -> bool {
-        if !self.iter().any(|f| f.body == pair.a.name || f.body == pair.b.name) {
+        if pair.doc.appearances.features.is_empty() && !self.iter().any(|f| f.body == pair.a.name || f.body == pair.b.name) {
             return true;
         }
         let (own, other) = (pair.doc.authored_face_colors(pair.a), pair.doc.authored_face_colors(pair.b));

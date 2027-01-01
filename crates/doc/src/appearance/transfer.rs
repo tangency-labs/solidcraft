@@ -1,5 +1,9 @@
 //! Copy appearances once, from exact feature history. The copies are ordinary face
 //! assignments, so repainting or clearing one later works like any other face edit.
+//!
+//! What a feature gives the faces it made ([`super::Appearances::features`]) is not copied: it
+//! follows those faces by itself, into pieces, copies and other bodies, and the new faces of a
+//! later feature are that feature's.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +38,7 @@ impl<'a> Source<'a> {
             let look = doc.appearances.bodies.get(body.definition_name()).or_else(|| doc.appearances.components.get(&doc.model_body_component(body)));
             Document::display_look_with_look(body, look.cloned())
         };
-        Self { body, faces: doc.face_colors(body).into_iter().collect(), whole, picked: Vec::new() }
+        Self { body, faces: doc.face_colors_besides_features(body).into_iter().collect(), whole, picked: Vec::new() }
     }
 
     fn face(&self, face: usize) -> Option<&Look> {
@@ -205,7 +209,7 @@ fn flange_colors(doc: &Document, origin: &NamingOrigin, result: &ModelState, bod
     let before = origin.before.surface_sheets.iter().find(|s| s.body == body.name)?;
     let sheet = result.surface_sheets.iter().find(|s| s.body == body.name)?;
     let source = origin.before.body(&body.name)?;
-    let paint: HashMap<_, _> = doc.face_colors(source).into_iter().collect();
+    let paint: HashMap<_, _> = doc.face_colors_besides_features(source).into_iter().collect();
     if paint.is_empty() || sheet.parts.len() != body.body.face_count() || before.parts.len() != source.body.face_count() {
         return None;
     }
@@ -266,12 +270,57 @@ fn flange_colors(doc: &Document, origin: &NamingOrigin, result: &ModelState, bod
     )
 }
 
+/// The looks given to faces by hand in a model, by face name. A feature that copies such a face, or
+/// moves it to another body, takes the look along as one given by hand: the look of the feature
+/// that made the face then covers neither or both.
+pub struct HandLooks(HashMap<String, Option<Look>>);
+
+impl HandLooks {
+    pub fn of(doc: &Document, state: &ModelState) -> Self {
+        let painted: HashSet<&str> = doc.appearances.faces.iter().filter(|f| !f.name_only).map(|f| f.body.as_str()).collect();
+        let mut looks = HashMap::new();
+        for body in state.bodies.iter().filter(|b| painted.contains(b.definition_name())) {
+            let by_hand: HashMap<_, _> = doc.hand_face_colors(body).into_iter().collect();
+            let names = crate::naming::names(body);
+            for (i, name) in names.faces.iter().enumerate().filter(|(i, _)| names.verified(*i)) {
+                let look = by_hand.get(&i);
+                for key in Self::keys(name) {
+                    // A name stands for a look only where every face that has it shows that look.
+                    let agree = |held: &mut Option<Look>| {
+                        if held.as_ref() != look {
+                            *held = None;
+                        }
+                    };
+                    looks.entry(key.to_string()).and_modify(agree).or_insert_with(|| look.cloned());
+                }
+            }
+        }
+        Self(looks)
+    }
+
+    /// A face by its own name, then, unless Split Face made it a face of its own, as part of the
+    /// face it was cut from.
+    fn keys(name: &str) -> impl Iterator<Item = &str> {
+        let whole = crate::naming::strip_piece(name);
+        std::iter::once(name).chain((whole != name && !crate::naming::names_split_piece(name)).then_some(whole))
+    }
+
+    /// Whether the face now named `name` had `look` by hand, or is a copy of one that had.
+    pub fn gave(&self, name: &str, look: &Look) -> bool {
+        fn seed(name: &str) -> Option<&str> {
+            crate::history_names::newest_instance(name).map(|(seed, _)| seed)
+        }
+        let held = || Self::keys(name).flat_map(|key| [Some(key), seed(key)]).flatten().find_map(|key| self.0.get(key));
+        !self.0.is_empty() && held().is_some_and(|held| held.as_ref() == Some(look))
+    }
+}
+
 impl Document {
     /// A pattern rebuilt by Edit Feature can come from the evaluation cache.
     /// The cache keeps exact names but drops the live lineage. Strip just this
     /// instance's suffix so a painted copy can itself serve as the seed.
     pub fn pattern_face_colors(&self, seed: &ModelBody, copy: &ModelBody, feature: u64) -> Vec<(usize, Look)> {
-        let paint: HashMap<_, _> = self.face_colors(seed).into_iter().collect();
+        let paint: HashMap<_, _> = self.face_colors_besides_features(seed).into_iter().collect();
         if paint.is_empty() || copy.feature != feature {
             return Vec::new();
         }
@@ -279,7 +328,7 @@ impl Document {
         let lookup = crate::name_lookup::FaceNameLookup::new(&names);
         let copied = crate::naming::names(copy);
         let prefix = format!("@F{feature}.");
-        let existing: HashSet<_> = self.authored_face_colors(copy).into_iter().map(|(i, _)| i).collect();
+        let existing: HashSet<_> = self.own_face_colors(copy).into_iter().map(|(i, _)| i).collect();
         copied
             .faces
             .iter()
@@ -354,7 +403,7 @@ impl Document {
         if colors.iter().all(Option::is_none) {
             return Vec::new();
         }
-        for (index, _) in self.authored_face_colors(body) {
+        for (index, _) in self.own_face_colors(body) {
             if let Some(slot) = colors.get_mut(index) {
                 *slot = None;
             }

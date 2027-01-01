@@ -12195,6 +12195,7 @@ impl Document {
         // A deleted plane's size goes with it: a plane added later under its id is not drawn at it.
         self.plane_extents.retain(|id, _| !gone.contains(id));
         self.identification.features.retain(|id, _| !gone.contains(id));
+        self.appearances.features.retain(|id, _| !gone.contains(id));
         // Configuration columns of deleted features go with them.
         let keep: Vec<bool> = self
             .configs
