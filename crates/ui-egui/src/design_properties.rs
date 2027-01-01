@@ -14,6 +14,8 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+mod placement_bom;
+
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
@@ -325,7 +327,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
     app.menu.props_follows = Some(app.session.selection.clone());
-    app.menu.props_of = Some(Asked { command: command.to_string(), params: params.clone(), fallback: fallback.clone(), design: design(app) });
+    app.menu.props_of = Some(Asked {
+        command: command.to_string(),
+        params: params.clone(),
+        fallback: fallback.clone(),
+        design: design(app),
+        bom: Default::default(),
+    });
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -370,6 +378,7 @@ pub struct Asked {
     params: Value,
     fallback: String,
     design: (String, usize, u64),
+    bom: std::cell::OnceCell<Option<placement_bom::Placement>>,
 }
 
 /// The design as the quick readout keys its measurement: the document, its address and the
@@ -386,6 +395,10 @@ fn follow_design(app: &mut SolveApp) {
         return;
     }
     let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
+    if asked.command == "occurrence.properties" && asked.design.0 != app.session.document_id {
+        close_object(app);
+        return;
+    }
     let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
     // A deleted component's window closes: the number it was asked by could else be read as
     // the name of another component.
@@ -875,6 +888,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
+    let mut bom_change = None;
     let heading = window_title(&title, &v);
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
@@ -892,6 +906,15 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if let Some(placement) = &placement {
                 copied |= show_placement(app, ui, placement, &copy_hint);
+                if let Some(asked) = app.menu.props_of.as_ref().filter(|a| a.command == "occurrence.properties")
+                    && let Some(id) = v["occurrence"].as_u64()
+                {
+                    ui_kit::section(ui, "sc_props_bom", tr!("cmd.assembly_bom"), true, |ui| {
+                        if let Some(item) = asked.bom.get_or_init(|| placement_bom::Placement::read(app, &asked.params, id)) {
+                            bom_change = item.show(ui, app);
+                        }
+                    });
+                }
             }
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
@@ -945,6 +968,8 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
+    } else if let Some(params) = bom_change {
+        let _ = app.run("occurrence.bom_type", params);
     }
 }
 
@@ -1005,6 +1030,105 @@ mod tests {
     use solidcraft_engine::geom::prelude::*;
 
     use crate::scenario::Harness;
+
+    #[test]
+    fn a_placement_can_leave_and_rejoin_the_count_from_properties() {
+        use solidcraft_engine::{Sel, doc::BomType};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":1100}));
+        let first = h.app.run("component.create", json!({"name":"Seat"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let second = h.app.run("occurrence.copy", json!({"component":"Seat","translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let count = |h: &mut Harness| h.app.session.execute("assembly.bom", &json!({})).unwrap()["rows"][0]["count"].as_u64().unwrap();
+        assert_eq!(count(&mut h), 2);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second] }];
+        super::open_selected(&mut h.app);
+        h.frames(4);
+        let pick = |h: &mut Harness, name: &str| {
+            // Click the visible part of the combo box, not the row's label.
+            assert!(h.widget("Override").is_some());
+            h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click":{"handle":format!("dialog:Override:{name}")}})).unwrap();
+            h.frames(4);
+        };
+        let undo = h.app.session.undo.len();
+        pick(&mut h, "Reference");
+        assert_eq!(count(&mut h), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let doc = &h.app.session.doc;
+        assert_eq!(doc.occurrences.iter().find(|o| o.id == first).unwrap().bom_type, None);
+        assert_eq!(doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, Some(BomType::Reference));
+        assert_eq!(doc.components.iter().find(|c| c.name == "Seat").unwrap().metadata.bom_type(), BomType::Normal);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![first] }];
+        h.frames(3);
+        assert!(h.widget("Same as component").is_some());
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second] }];
+        h.frames(3);
+        assert!(h.widget("Reference").is_some());
+        pick(&mut h, "Same as component");
+        assert_eq!(count(&mut h), 2);
+        assert_eq!(h.app.session.doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, None);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(count(&mut h), 1);
+        let path = h.dir.join("Seats.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        let mut reopened = solidcraft_engine_app::session();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(reopened.execute("assembly.bom", &json!({})).unwrap()["total_occurrences"], 1);
+        assert_eq!(reopened.doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, Some(BomType::Reference));
+    }
+
+    #[test]
+    fn the_path_identifies_a_use_but_the_override_belongs_to_the_shared_assembly() {
+        let mut h = Harness::new();
+        let base = h.app.run("component.create", json!({"name":"Frame"})).unwrap();
+        let seat = h.app.run("component.create", json!({"name":"Seat"})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component":"Frame","translate":[50,0,0]})).unwrap();
+        let path = json!([copy["occurrence"], seat["occurrence"]]);
+        super::open_object(&mut h.app, "occurrence.properties", &json!({"occurrence":seat["occurrence"],"path":path}), String::new());
+        h.frames(4);
+        assert!(h.widget("This placement belongs to the subassembly. Changing it affects every use of that subassembly.").is_some());
+        h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:Override:Reference"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.execute("assembly.bom", &json!({})).unwrap()["total_occurrences"], 0);
+        // The other use still reaches the excluded seat through the Browser.
+        h.app.session.selection =
+            vec![solidcraft_engine::Sel::Occurrence { path: vec![base["occurrence"].as_u64().unwrap(), seat["occurrence"].as_u64().unwrap()] }];
+        h.frames(3);
+        assert!(h.widget("Reference").is_some());
+        assert!(h.widget("A reference on this path excludes this placement from the count.").is_some());
+    }
+
+    #[test]
+    fn properties_do_not_offer_an_edit_inside_a_linked_design() {
+        let mut h = Harness::new();
+        let file = h.dir.join("Mount.sc");
+        let mut source = solidcraft_engine_app::session();
+        source.execute("component.create", &json!({"name":"Pin"})).unwrap();
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        source.execute("component.activate", &json!({"component":0})).unwrap();
+        source.execute("file.save", &json!({"path":file})).unwrap();
+        h.app.run("component.insert_design", json!({"path":file,"structure":true})).unwrap();
+        let doc = &h.app.session.doc;
+        let pin = doc.occurrences.iter().find(|o| doc.link_keeping_occurrence(o.id).is_some()).unwrap();
+        let parent = doc.occurrences.iter().find(|o| o.component == pin.parent).unwrap();
+        let params = json!({"occurrence":pin.id, "path":[parent.id,pin.id]});
+        super::open_object(&mut h.app, "occurrence.properties", &params, String::new());
+        h.frames(4);
+        assert!(h.widget("This placement is read-only. Edit it in the linked design.").is_some());
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::handle_at("dialog:Override:Reference").is_none());
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
 
     #[test]
     fn properties_note_a_mass_override_next_to_the_computed_mass() {

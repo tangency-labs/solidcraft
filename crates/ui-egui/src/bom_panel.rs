@@ -29,8 +29,12 @@ pub struct BomPanel {
     pub by_definition: bool,
     /// A part with a part number keeps its sub-parts (a bolt's washers and nut) in its row.
     pub group_children: bool,
-    /// The rows for (design revision, view, by_definition, group_children).
-    cache: Option<(u64, (View, bool, bool), Rc<Value>)>,
+    /// In All levels, include the parts inside a purchased assembly.
+    pub show_purchased_contents: bool,
+    /// List suppressed parts as placed.
+    pub show_suppressed_parts: bool,
+    /// The rows for the design revision and the full report scope.
+    cache: Option<(u64, Scope, Rc<Value>)>,
     /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
     /// its components holds as far as Apply knows: the row's fields when it was picked, then what
     /// Apply last wrote to that component (by component id). A row grouped by part number shows the
@@ -47,7 +51,13 @@ pub struct BomPanel {
     refused: Option<(u64, Option<usize>, Vec<String>)>,
 }
 
+type Scope = (View, bool, bool, bool, bool);
+
 impl BomPanel {
+    fn scope(&self) -> Scope {
+        (self.view, self.by_definition, self.group_children, self.show_purchased_contents, self.show_suppressed_parts)
+    }
+
     /// Pick row `i` (as a click on its item does): what it lists is its target, its fields what it says.
     fn pick_row(&mut self, i: usize, row: &Value) {
         self.picked = Some(i);
@@ -86,13 +96,14 @@ impl BomPanel {
 
     fn params(&self) -> Value {
         json!({"levels": self.view.as_str(), "group_by": [if self.by_definition { "definition" } else { "part_number" }],
-            "group_children": self.group_children})
+            "group_children": self.group_children, "show_purchased_contents": self.show_purchased_contents,
+            "show_suppressed_parts": self.show_suppressed_parts})
     }
 
     /// The bill of materials for the design as it is now (computed again only after a change).
     fn rows(&mut self, app: &mut SolveApp) -> Rc<Value> {
         let revision = app.session.revision;
-        let key = (self.view, self.by_definition, self.group_children);
+        let key = self.scope();
         if let Some((r, k, v)) = &self.cache
             && (*r, *k) == (revision, key)
         {
@@ -237,7 +248,14 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
     let rows = if selected && ui.available_width() < 290.0 { 2 } else { 1 };
     let footer = crate::ui_kit::Panel::pinned_footer(ui, "bom-actions", rows, |ui| actions(ui, selected));
     let available = ui.available_height().max(1.0);
-    let max = if selected || d.error.is_some() { available * 0.55 } else { available };
+    let max = if selected || d.error.is_some() {
+        // Reserve the two filter rows before splitting the remaining height with the editor.
+        // On a very short panel keep room for both scroll areas.
+        let filters = (2.0 * (ui_kit::row_height() + ui.spacing().item_spacing.y)).min(available * 0.5);
+        filters + (available - filters) * 0.55
+    } else {
+        available
+    };
     let scroll = egui::ScrollArea::vertical().id_salt("report").min_scrolled_height(0.0).max_height(max).show(ui, |ui| report(app, ui, d));
     let row = scroll.inner;
     let report_extent = scroll.content_size.y;
@@ -296,7 +314,7 @@ fn actions(ui: &mut egui::Ui, selected: bool) -> Option<Action> {
 }
 
 fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
-    let was = (d.view, d.by_definition, d.group_children);
+    let was = d.scope();
     let available = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     ui.horizontal_wrapped(|ui| {
         let mut used = 0.0;
@@ -334,12 +352,22 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
         d.by_definition = group_selected == 1;
         ui.separator();
     });
-    ui.push_id("bom-group-children", |ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
-        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-    });
-    if was != (d.view, d.by_definition, d.group_children) {
+    for (id, label, value) in [
+        ("bom-group-children", tr!("bom.group_children"), &mut d.group_children),
+        ("bom-purchased", tr!("bom.show_purchased_contents"), &mut d.show_purchased_contents),
+        ("bom-suppressed", tr!("bom.show_suppressed_parts"), &mut d.show_suppressed_parts),
+    ] {
+        ui.push_id(id, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let response = ui_kit::checkbox(ui, label, value);
+            let visible = response.rect.intersect(ui.clip_rect());
+            if visible.is_positive() {
+                solidcraft_ui_registry::publish_target(id, visible);
+            }
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+        });
+    }
+    if was != d.scope() {
         d.clear_pick();
     }
 }
@@ -353,9 +381,9 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     for (index, warning) in bom["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
         ui_kit::text(ui, &crate::i18n::tr_diagnostic(warning), ui_kit::Text::Note(&format!("bom-warning:{index}")));
     }
-    table(ui, d, rows);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
+    table(ui, d, rows);
     d.picked.and_then(|i| rows.get(i)).cloned()
 }
 
@@ -1032,6 +1060,52 @@ mod tests {
         h.frames(10);
         let later = section_height(&h);
         assert!((later - first).abs() <= 1.0, "panel height should stay settled: first={first}, later={later}");
+    }
+
+    #[test]
+    fn report_filters_change_the_rows_and_the_export_without_editing_a_placement() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Motor"})).unwrap();
+        h.app.run("component.metadata.set", json!({"component":"Motor","bom_type":"purchased"})).unwrap();
+        h.app.run("component.create", json!({"name":"Rotor"})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"Spare"})).unwrap();
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5})).unwrap();
+        let spare = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("timeline.suppress", json!({"feature":spare,"suppressed":true})).unwrap();
+        open_report(&mut h);
+        let undo = h.app.session.undo.len();
+        let revision = h.app.session.revision;
+        let panel = h.app.bom.as_mut().unwrap();
+        assert!(!panel.show_suppressed_parts && !panel.show_purchased_contents);
+        panel.view = super::View::AllLevels;
+        h.frames(3);
+        let purchased = "Show purchased contents (All levels)";
+        let suppressed = "Show suppressed parts";
+        for (toggle, contents, off) in [(purchased, true, false), (suppressed, true, true), (purchased, false, true), (suppressed, false, false)] {
+            h.step(&json!({"widget":toggle})).unwrap();
+            h.frames(2);
+            let d = h.app.bom.as_ref().unwrap();
+            let shown = d.cache.as_ref().unwrap().2.clone();
+            assert_eq!(shown["show_purchased_contents"], contents);
+            assert_eq!(shown["show_suppressed_parts"], off);
+            let rows = shown["rows"].as_array().unwrap();
+            // All levels lists each child on its own row with a dotted item number.
+            assert_eq!(rows.len(), 1 + usize::from(off) + usize::from(contents));
+            assert_eq!(rows.iter().any(|r| r["item"].as_str().is_some_and(|n| n.contains('.'))), contents);
+            assert_eq!(rows.iter().any(|r| r["definition"] == "Spare"), off);
+            let path = h.dir.join(format!("report-{contents}-{off}.json"));
+            let mut params = d.params();
+            params["path"] = json!(path);
+            params["format"] = json!("json");
+            h.app.run("assembly.bom", params).unwrap();
+            let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(exported["rows"], shown["rows"]);
+            assert_eq!(exported["total_occurrences"], shown["total_occurrences"]);
+            assert_eq!((h.app.session.undo.len(), h.app.session.revision), (undo, revision));
+        }
     }
 
     #[test]
