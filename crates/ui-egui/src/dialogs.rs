@@ -3654,7 +3654,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !crate::dialogs_move::placement_input(inp.accept)
             && !crate::dialogs_move::coordinates::pick_active(self)
             && !crate::dialogs_weld::takes_points(self)
         {
@@ -10268,6 +10268,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
+        && (crate::dialogs_move::travel_mode(&d) == 0 || ok_enabled)
         && missing_primary_pick(&d).is_none()
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
@@ -10541,11 +10542,12 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
             crate::dialogs_move::coordinates::reset(app, &mut d);
-            if d.extra.contains_key(crate::dialogs_move::FROM_PIVOT) {
-                d.inputs = crate::dialogs_move::inputs(crate::dialogs_move::POINT_TO_POINT);
-            }
-            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order");
+            let from_pivot = d.extra.contains_key(crate::dialogs_move::FROM_PIVOT);
+            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order" | "travel");
             d.extra.retain(|key, _| kept(key) || crate::dialogs_move::contact::KEPT.contains(&key.as_str()));
+            if from_pivot {
+                crate::dialogs_move::fresh_points(&mut d);
+            }
         }
         section::reset_after_apply(&mut d);
         let _ = app.session.execute("select.clear", &json!({}));
@@ -13340,7 +13342,7 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }
-    let held = crate::dialogs_move::coordinates::held_preview(d);
+    let held = crate::dialogs_move::held_travel(app, d).or_else(|| crate::dialogs_move::coordinates::held_preview(d));
     let d = held.as_ref().unwrap_or(d);
     let mut cmds = commands_for_apply(app, d, true)?;
     // An Insert SVG/DXF window previews the drawing once, as drawn (its middle at the sketch's
