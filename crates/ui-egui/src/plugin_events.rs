@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
-use solidcraft_engine::plugin::{AppState, DesignToken, LinkChange};
+use solidcraft_engine::plugin::{AppState, DesignToken, LinkChange, TimerRun};
 
 use crate::SolveApp;
 
@@ -15,6 +15,7 @@ struct Job {
     notification: Notification,
     link_snapshot: Arc<BTreeMap<u64, LinkChange>>,
     panels: BTreeMap<String, solidcraft_engine::plugin::PanelPackage>,
+    timers: Vec<solidcraft_engine::plugin::PanelTimer>,
     done: mpsc::Receiver<AppState>,
 }
 
@@ -274,10 +275,15 @@ fn panel_data(app: &mut SolveApp, data: Arc<BTreeMap<String, serde_json::Value>>
 
 /// A closed dock must not keep a plugin listener running in the background.
 fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
-    let mut open = std::collections::BTreeSet::new();
+    let mut open = open_panels(app);
     if let Some(plugin) = crate::plugin_workspaces::active_plugin(app) {
         open.insert(plugin.to_owned());
     }
+    open
+}
+
+fn open_panels(app: &SolveApp) -> std::collections::BTreeSet<String> {
+    let mut open = std::collections::BTreeSet::new();
     if let Some(integration) = &app.panel_runtime {
         for panel in app.session.plugin_panels() {
             if crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id) != crate::plugin_workspaces::PanelAccess::Hidden
@@ -324,16 +330,19 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     // A panel action can change transient data without changing the design token.
     // Re-run against that state rather than overwrite it or exceed the worker's
     // retained-data budget by combining independently checked snapshots.
-    if job.panels != app.session.plugin_state.panels {
+    if job.panels != app.session.plugin_state.panels || job.timers != app.session.plugin_state.timers {
         app.plugins.events.retry(job.notification, app.now);
         return;
     }
     let open = open_plugins(app);
     let Some(candidate) = panel_candidate(app, &state, &open) else {
+        // Too much retained data can stay so: a few tries, not one after another without end.
+        solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Lost);
         app.plugins.events.retry(job.notification, app.now);
         return;
     };
     app.session.plugin_state.panels = candidate.plugin_state.panels;
+    solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Delivered);
     let ids: std::collections::BTreeSet<_> =
         app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect();
     for id in ids {
@@ -390,6 +399,12 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Give the session this frame's time, and when it was read, for the timers plugins ask for.
+pub(crate) fn read_clock(app: &mut SolveApp) {
+    app.session.plugin_state.timer_now_ms = (app.now * 1000.0).max(0.0) as u64;
+    app.session.plugin_state.timer_clock = Some(web_time::Instant::now());
+}
+
 /// No change of the design is on its way to the listeners.
 #[cfg(test)]
 pub(crate) fn idle(app: &SolveApp) -> bool {
@@ -405,16 +420,20 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
     tick_with_spawner(app, ctx, |mut scratch, notification| {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
-            solidcraft_engine::plugin::view_notifications(
-                &mut scratch,
-                notification.token,
-                notification.design_changed,
-                &links,
-                notification.view_changed,
-            );
+            if notification.design_changed || notification.view_changed || !links.is_empty() {
+                solidcraft_engine::plugin::view_notifications(
+                    &mut scratch,
+                    notification.token,
+                    notification.design_changed,
+                    &links,
+                    notification.view_changed,
+                );
+            }
             for (plugin, panel) in &notification.panels {
                 solidcraft_engine::plugin::panel_shown(&mut scratch, plugin, panel);
             }
+            let now_ms = scratch.plugin_state.timer_now_ms;
+            solidcraft_engine::plugin::timer_notifications(&mut scratch, now_ms);
             scratch.plugin_state
         };
         // Without worker threads (the web) the listeners run here, on the window's frame. A
@@ -457,6 +476,10 @@ fn tick_with_spawner(
     {
         crate::plugins::sync_policy(app);
     }
+    app.session.plugin_state.timer_now_ms = (app.now * 1000.0).max(0.0) as u64;
+    app.session.plugin_state.listener_open_plugins = Some(open_plugins(app));
+    app.session.plugin_state.timer_open_plugins = Some(open_panels(app));
+    solidcraft_engine::plugin::prune_panel_timers(&mut app.session);
     if let Some(job) = app.plugins.events.job.take() {
         match job.done.try_recv() {
             Ok(state) => {
@@ -469,17 +492,31 @@ fn tick_with_spawner(
             Err(mpsc::TryRecvError::Disconnected) => {
                 log::error!("design-changed command worker disconnected");
                 if job.uid == app.session.uid {
+                    solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Lost);
                     app.plugins.events.retry(job.notification, app.now);
                 }
             }
         }
+    }
+    // A callback runs only in this session's job. Without one its result was thrown away, here or
+    // when the tab was left, and it is due again.
+    if app.plugins.events.job.as_ref().is_none_or(|job| job.uid != app.session.uid) {
+        solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Discarded);
     }
     // The live design remains owned by the window. Evaluation and file loads still under way
     // are not committed changes; their latest invalidation waits for the finished action.
     if app.applying.is_none() && app.deferred.is_none() && app.control_job.is_none() && !app.file_load.busy() {
         observe(app);
         if app.plugins.events.job.is_none()
-            && let Some(notification) = app.plugins.events.take_notification(app.now)
+            && let Some(notification) = app.plugins.events.take_notification(app.now).or_else(|| {
+                app.session.plugin_state.timers.iter().any(|timer| timer.is_due(app.session.plugin_state.timer_now_ms)).then(|| Notification {
+                    token: Some(app.session.design_token()),
+                    design_changed: false,
+                    view_changed: false,
+                    links: BTreeMap::new(),
+                    panels: Default::default(),
+                })
+            })
             // Only open panels hear of the view: with none open there is nobody to copy the session for.
             && (!notification.view_changed || !open_plugins(app).is_empty())
         {
@@ -492,12 +529,17 @@ fn tick_with_spawner(
             scratch.camera = Some(camera);
             let retry = notification.clone();
             if let Some(done) = spawn(scratch, notification) {
+                // A one-time timer stays listed as running until its result is in: a stale result
+                // or a lost worker makes it due again, unless it was stopped meanwhile.
+                let now_ms = app.session.plugin_state.timer_now_ms;
+                let _ = solidcraft_engine::plugin::advance_panel_timers(&mut app.session, now_ms);
                 app.plugins.events.job = Some(Job {
                     camera,
                     uid: app.session.uid,
                     notification: retry,
                     link_snapshot: app.session.plugin_state.link_changes.clone(),
                     panels: app.session.plugin_state.panels.clone(),
+                    timers: app.session.plugin_state.timers.clone(),
                     done,
                 });
             } else {
@@ -505,9 +547,22 @@ fn tick_with_spawner(
             }
         }
     }
-    if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    let working = app.plugins.events.pending.is_some() || app.plugins.events.job.is_some();
+    if let Some(wait) = next_tick(working, &app.session.plugin_state) {
+        ctx.request_repaint_after(wait);
     }
+}
+
+/// When the window next has to look: soon while a change or a callback is under way, otherwise
+/// when the earliest timer is due. Until then a waiting timer costs no frame.
+pub(crate) fn next_tick(working: bool, state: &AppState) -> Option<std::time::Duration> {
+    const SOON: std::time::Duration = std::time::Duration::from_millis(50);
+    if working {
+        return Some(SOON);
+    }
+    // One already due waits for work in the way of it, which is looked at as often.
+    let due = state.timers.iter().map(|timer| timer.due_ms).min()?;
+    Some(std::time::Duration::from_millis(due.saturating_sub(state.timer_now_ms)).max(SOON))
 }
 
 #[cfg(test)]
@@ -577,6 +632,7 @@ mod tests {
             notification,
             link_snapshot: app.session.plugin_state.link_changes.clone(),
             panels: app.session.plugin_state.panels.clone(),
+            timers: app.session.plugin_state.timers.clone(),
             done,
         };
         completed(&mut app, job, state);
@@ -598,6 +654,7 @@ mod tests {
             notification,
             link_snapshot: app.session.plugin_state.link_changes.clone(),
             panels: app.session.plugin_state.panels.clone(),
+            timers: app.session.plugin_state.timers.clone(),
             done,
         };
         app.run("document.metadata.set", serde_json::json!({"key":"description","value":"New design"})).unwrap();
