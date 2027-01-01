@@ -1785,14 +1785,14 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn closing(&self, lids: &[solidcore_ops::Lids], close: impl FnOnce() -> Result<Option<Traced>>) -> Result<Option<Traced>> {
-        let known = self.body.known.lock().ok();
+        let known = self.body.caches.known.lock().ok();
         let before = known.and_then(|k| k.unclosed.iter().find(|(tried, _)| tried == lids).map(|(_, e)| e.clone()));
         if let Some(e) = before {
             return Err(e);
         }
         close().inspect_err(|e| {
             if !crate::smlib_boolean::stopped(e)
-                && let Ok(mut known) = self.body.known.lock()
+                && let Ok(mut known) = self.body.caches.known.lock()
             {
                 known.unclosed.push((lids.to_vec(), e.clone()));
             }
@@ -10236,7 +10236,7 @@ mod tests {
         let run = |r: f64| {
             let before = crate::smlib_boolean::tries();
             let refused = fillet_removing(&part, &[Vec3::new(8.43576, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap_err().to_string();
-            (refused, crate::smlib_boolean::tries() - before, part.known.lock().unwrap().unclosed.len())
+            (refused, crate::smlib_boolean::tries() - before, part.caches.known.lock().unwrap().unclosed.len())
         };
         let (first, again) = (run(4.492), run(4.492));
         assert!(first.0.contains("closing the holes in the flat faces"), "{}", first.0);

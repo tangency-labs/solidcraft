@@ -2356,7 +2356,7 @@ pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: b
 /// own verdict on it, which reads its faces and edges alone, stands.
 fn kept_a_surface(body: Body) -> Result<Body> {
     let Some(record) = emptied(body.record()) else { return Ok(body) };
-    let passed = body.known.lock().is_ok_and(|k| k.stitch_passed);
+    let passed = body.caches.known.lock().is_ok_and(|k| k.stitch_passed);
     let out = Body::from_smlib_record_unchecked(record, body.unchecked_faces())?;
     if passed {
         crate::validation::know(&out, |k| k.stitch_passed = true);

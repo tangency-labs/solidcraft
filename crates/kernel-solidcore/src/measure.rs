@@ -98,7 +98,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let ((volume, area, centroid), inertia) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
-        let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = b.caches.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let values = if let Some(cached) = slot.values {
             cached
         } else {
@@ -120,7 +120,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
 /// for [`measure_inertia`] when the volume is positive and the tensor finite. The caller holds
-/// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
+/// `b.caches.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again. With it the form it read, for the box.
 fn integrate(b: &Body) -> Result<(crate::body::MassKept, std::sync::Arc<solidcraft_smlib::Brep>)> {
     let (m, form) = crate::guard("SMLib mass properties", || {
@@ -149,7 +149,7 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     if !b.caches_smlib_mass() {
         return Ok(None);
     }
-    let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = b.caches.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.inertia.is_some() {
         return Ok(slot.inertia);
     }
@@ -530,7 +530,7 @@ mod tests {
         let post = cylinder(Vec3::ZERO, Vec3::Z, 1.5, 10.0).unwrap();
         let clone = post.clone();
         let first = post.exact_bounds().unwrap();
-        assert_eq!(*clone.bounds.lock().unwrap(), Some(first));
+        assert_eq!(*clone.caches.bounds.lock().unwrap(), Some(first));
         assert_eq!(clone.exact_bounds().unwrap(), first);
         let moved = transform(&post, Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         let b = moved.exact_bounds().unwrap();
@@ -545,12 +545,12 @@ mod tests {
         let plate = crate::box_solid(Vec3::ZERO, Vec3::new(200.0, 100.0, 1.0)).unwrap();
         let pin = crate::box_solid(Vec3::new(4.0, 4.0, -2.0), Vec3::new(6.0, 6.0, 2.0)).unwrap();
         assert!(!crate::apart(&plate, &pin).unwrap());
-        assert_eq!(*plate.bounds.lock().unwrap(), None);
-        assert_eq!(*pin.bounds.lock().unwrap(), None);
+        assert_eq!(*plate.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*pin.caches.bounds.lock().unwrap(), None);
         // Clear of the plate: the exact boxes show it, measured as before.
         let far = crate::box_solid(Vec3::new(300.0, 0.0, 0.0), Vec3::new(310.0, 10.0, 1.0)).unwrap();
         assert!(crate::apart(&plate, &far).unwrap());
-        assert!(plate.bounds.lock().unwrap().is_some());
+        assert!(plate.caches.bounds.lock().unwrap().is_some());
     }
 
     /// Bodies whose vertices' boxes meet are not joined apart, and no exact box is measured to
@@ -562,13 +562,13 @@ mod tests {
         let on_top = crate::box_solid(Vec3::new(10.0, 10.0, 1.0), Vec3::new(20.0, 20.0, 5.0)).unwrap();
         let far = crate::box_solid(Vec3::new(300.0, 0.0, 0.0), Vec3::new(310.0, 10.0, 1.0)).unwrap();
         assert!(crate::union_apart(&[plate.clone(), far.clone(), on_top.clone()]).unwrap().is_none());
-        assert_eq!(*plate.bounds.lock().unwrap(), None);
-        assert_eq!(*on_top.bounds.lock().unwrap(), None);
-        assert_eq!(*far.bounds.lock().unwrap(), None);
+        assert_eq!(*plate.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*on_top.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*far.caches.bounds.lock().unwrap(), None);
         // Clear of each other: the exact boxes show it, measured as before, and they are joined.
         let joined = crate::union_apart(&[plate.clone(), far.clone()]).unwrap().expect("apart");
         assert_eq!(joined.lumps().map_or(0, |l| l.len()), 2);
-        assert!(plate.bounds.lock().unwrap().is_some() && far.bounds.lock().unwrap().is_some());
+        assert!(plate.caches.bounds.lock().unwrap().is_some() && far.caches.bounds.lock().unwrap().is_some());
     }
 
     /// Overlapping cylinders whose only vertices lie on distant seams are still rejected by
@@ -578,8 +578,8 @@ mod tests {
         let a = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         let b = cylinder(Vec3::new(6.0, 0.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
         assert!(crate::union_apart(&[a.clone(), b.clone()]).unwrap().is_none());
-        assert_eq!(*a.bounds.lock().unwrap(), None);
-        assert_eq!(*b.bounds.lock().unwrap(), None);
+        assert_eq!(*a.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*b.caches.bounds.lock().unwrap(), None);
     }
 
     /// Overlapping cylinders with seams rotated to the worst-case angle (`pi/8`) between 8 uniform
@@ -593,9 +593,9 @@ mod tests {
         let b = transform(&base, Vec3::new(9.6, 0.0, 0.0), Vec3::ZERO, Vec3::Z, angle).unwrap();
         assert!(!crate::apart(&a, &b).unwrap());
         assert!(crate::union_apart(&[a.clone(), b.clone()]).unwrap().is_none());
-        assert_eq!(*base.bounds.lock().unwrap(), None);
-        assert_eq!(*a.bounds.lock().unwrap(), None);
-        assert_eq!(*b.bounds.lock().unwrap(), None);
+        assert_eq!(*base.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*a.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*b.caches.bounds.lock().unwrap(), None);
         assert!(a.has_pending_lazy_record());
         assert!(b.has_pending_lazy_record());
     }
@@ -625,7 +625,7 @@ mod tests {
         assert!((turned_bb.min.z + 2.5).abs() < 1e-9 && (turned_bb.max.z - 2.5).abs() < 1e-9, "{turned_bb:?}");
         assert!(copies[6].has_pending_lazy_record());
         assert!(!copies[6].holds_kernel_form());
-        assert!(template.bounds.lock().unwrap().is_some(), "template bounds cached once for all copies");
+        assert!(template.caches.bounds.lock().unwrap().is_some(), "template bounds cached once for all copies");
         let joined = crate::union_apart(&copies).unwrap().expect("all copies apart");
         assert_eq!(joined.lumps().map_or(0, |l| l.len()), copies.len());
     }
@@ -645,9 +645,9 @@ mod tests {
         assert!(crate::apart(&a, &far).unwrap());
         assert!(a.has_pending_lazy_record() && !a.holds_kernel_form());
         assert!(far.has_pending_lazy_record() && !far.holds_kernel_form());
-        assert_eq!(*a.bounds.lock().unwrap(), None);
-        assert_eq!(*far.bounds.lock().unwrap(), None);
-        assert!(template.bounds.lock().unwrap().is_some());
+        assert_eq!(*a.caches.bounds.lock().unwrap(), None);
+        assert_eq!(*far.caches.bounds.lock().unwrap(), None);
+        assert!(template.caches.bounds.lock().unwrap().is_some());
         // `union_apart` on well-separated rotated copies also avoids per-copy SMLib forms.
         let joined_far = crate::union_apart(&[a.clone(), far.clone()]).unwrap().expect("far rotated copies apart");
         assert_eq!(joined_far.lumps().map_or(0, |l| l.len()), 2);
@@ -1016,15 +1016,15 @@ mod tests {
     fn mass_properties_are_cached_per_record_and_reset_on_move() {
         let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
         let clone = post.clone();
-        assert!(post.mass.lock().unwrap().values.is_none());
+        assert!(post.caches.mass.lock().unwrap().values.is_none());
         let first = measure_mass(&post).unwrap();
-        assert!(clone.mass.lock().unwrap().values.is_some());
+        assert!(clone.caches.mass.lock().unwrap().values.is_some());
         let second = measure_mass(&clone).unwrap();
         assert_eq!(first.volume.to_bits(), second.volume.to_bits());
         assert_eq!(first.area.to_bits(), second.area.to_bits());
         assert_eq!(first.centroid, second.centroid);
         let moved = transform(&post, Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        assert!(moved.mass.lock().unwrap().values.is_none(), "moved body must compute its own centroid");
+        assert!(moved.caches.mass.lock().unwrap().values.is_none(), "moved body must compute its own centroid");
         let m = measure_mass(&moved).unwrap();
         assert!((m.centroid - (first.centroid + Vec3::new(12.0, -4.0, 3.0))).len() < 1e-9);
     }
@@ -1050,11 +1050,11 @@ mod tests {
         let post = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
         let clone = post.clone();
         let inertia = measure_inertia(&post).unwrap().unwrap();
-        assert!(clone.mass.lock().unwrap().values.is_some(), "one integration fills the mass too");
+        assert!(clone.caches.mass.lock().unwrap().values.is_some(), "one integration fills the mass too");
         assert_eq!(measure_inertia(&clone).unwrap(), Some(inertia));
         near(inertia, [side, side, axial]);
         let moved = transform(&post, Vec3::new(1e5, -2e5, 5e4), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2).unwrap();
-        assert!(moved.mass.lock().unwrap().inertia.is_none(), "a moved body integrates its own");
+        assert!(moved.caches.mass.lock().unwrap().inertia.is_none(), "a moved body integrates its own");
         near(measure_inertia(&moved).unwrap().unwrap(), [side, axial, side]);
         let positions = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let mesh = crate::mesh_body(&positions, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();

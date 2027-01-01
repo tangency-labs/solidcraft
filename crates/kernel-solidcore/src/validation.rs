@@ -414,7 +414,7 @@ pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
 /// Whether `body`'s record is valid by construction ([`Known::constructed`]), unless the work is
 /// stopped: a blend takes it as a pass for its input (`crate::blend_smlib`).
 pub(crate) fn constructed_now(body: &Body) -> bool {
-    !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) && body.known.lock().is_ok_and(|k| k.constructed)
+    !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) && body.caches.known.lock().is_ok_and(|k| k.constructed)
 }
 
 /// SMLib's whole check of `body`'s record as `check` makes it, made once ([`Known::check`]):
@@ -1083,7 +1083,7 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
 /// A mesh has no B-rep to check. A stitch that passed as made (#32959) has already had
 /// its feature-end check, whether that check runs here or on another thread (#38599).
 fn no_kept_check_needed(body: &Body) -> bool {
-    body.is_mesh() || (body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed))
+    body.is_mesh() || (body.unchecked.is_none() && body.caches.known.lock().is_ok_and(|k| k.stitch_passed))
 }
 
 /// A stitch left for the end of the feature keeps its own tolerance rules on either thread.
@@ -1366,7 +1366,7 @@ impl Untaken {
 
 /// The SMLib check of `body` already known ([`Known::check`]).
 pub(crate) fn known_check(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
-    body.known.lock().ok().and_then(|k| k.check.clone())
+    body.caches.known.lock().ok().and_then(|k| k.check.clone())
 }
 
 /// The check a heal of `body` given `own` decides on, as [`Heal::on`] keeps it: `None` for the
@@ -1377,13 +1377,13 @@ pub(crate) fn decided_on(body: &Body, own: Option<&CheckFailure>) -> Option<Chec
 
 /// The heals already tried on `body`'s record that kept nothing ([`Known::tried`]).
 pub(crate) fn tried(body: &Body) -> Tried {
-    body.known.lock().map(|k| k.tried.clone()).unwrap_or_default()
+    body.caches.known.lock().map(|k| k.tried.clone()).unwrap_or_default()
 }
 
 /// What the bad-gap repair at `gap` deciding on `on` refused on `body`'s record (or why it
 /// could not run), when it was tried so and kept nothing ([`Known::gaps`]).
 pub(crate) fn tried_gap(body: &Body, gap: f64, on: &Option<CheckFailure>) -> Option<Result<Vec<String>>> {
-    let known = body.known.lock().ok()?;
+    let known = body.caches.known.lock().ok()?;
     known.gaps.iter().find(|(g, c, _)| *g == gap.to_bits() && c == on).map(|(_, _, refused)| refused.clone())
 }
 
@@ -1400,7 +1400,7 @@ pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
     if body.held_body().is_some() {
         return;
     }
-    if let Ok(mut k) = body.known.lock() {
+    if let Ok(mut k) = body.caches.known.lock() {
         f(&mut k);
     }
 }
@@ -2804,7 +2804,7 @@ mod tests {
         same(&made);
         assert_eq!(tries, 5);
         let last = made.last().unwrap().as_ref().unwrap();
-        assert!(last.known.lock().unwrap().check.is_some(), "judged as it was made");
+        assert!(last.caches.known.lock().unwrap().check.is_some(), "judged as it was made");
         check_kept(last).unwrap();
 
         crate::smlib_boolean::refuse_ahead(1);
@@ -2869,7 +2869,7 @@ mod tests {
         let found = tried(&part);
         assert!(known_check(&part).is_some(), "the repair checked the part");
         assert!(found.tolerance.is_some() && found.cusps.is_some() && found.seams.is_some() && found.outward, "{found:?}");
-        assert!(tried_gap(&part, 0.2, &None).is_some() && tried_gap(&part, 0.3, &None).is_none(), "{:?}", part.known);
+        assert!(tried_gap(&part, 0.2, &None).is_some() && tried_gap(&part, 0.3, &None).is_none(), "{:?}", part.caches.known);
         // A clone shares the record, and what is known of it.
         let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
         assert_eq!(again, first);

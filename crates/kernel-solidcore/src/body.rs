@@ -327,6 +327,36 @@ impl FaceMeasures {
 /// How closely [`Body::rough_volume`] measures, as a share of the volume.
 pub(crate) const ROUGH: f64 = 1e-4;
 
+/// Clones of one record share these cells. A rigid placement starts a new
+/// set with the same face areas. It can keep just the source bounds alive
+/// while waiting to place the record.
+#[derive(Debug, Default)]
+pub(crate) struct RecordCaches {
+    /// SMLib mass properties measured on first use and shared by clones because they share the
+    /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
+    /// ([`MassKept`]).
+    pub(crate) mass: std::sync::Mutex<MassKept>,
+    /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
+    /// because they share the record.
+    pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
+    /// shared by clones because they share the record (#24499).
+    pub(crate) ray_faces: RayFaces,
+    /// Each face's measures once taken ([`FaceMeasures`]), shared by clones because they share
+    /// the record.
+    pub(crate) faces_measured: FaceMeasures,
+    /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
+    /// heals tried on it that kept nothing, made once and shared by clones, which share the
+    /// record. A body made of another record starts with nothing known.
+    pub(crate) known: std::sync::Mutex<crate::validation::Known>,
+}
+
+impl RecordCaches {
+    fn moved(&self) -> Self {
+        Self { faces_measured: self.faces_measured.moved(), ..Self::default() }
+    }
+}
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -356,23 +386,11 @@ pub struct Body {
     /// how closely: 0 in full ([`Body::measured_volume`]), else [`ROUGH`]'s bits
     /// ([`Body::rough_volume`]), which a full one replaces.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
-    /// SMLib mass properties measured on first use and shared by clones because they share the
-    /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
-    /// ([`MassKept`]).
-    pub(crate) mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
-    /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
-    /// because they share the record.
-    pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    pub(crate) caches: std::sync::Arc<RecordCaches>,
     /// What a ray's culling reads besides the exact box ([`RayKept`]): worked out on first use
     /// and shared by clones because they share the record. One field, so the body does not
     /// grow (it is held by value in large enums).
     pub(crate) ray_kept: std::sync::Arc<RayKept>,
-    /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
-    /// shared by clones because they share the record (#24499).
-    pub(crate) ray_faces: std::sync::Arc<RayFaces>,
-    /// Each face's measures once taken ([`FaceMeasures`]), shared by clones because they share
-    /// the record.
-    pub(crate) faces_measured: std::sync::Arc<FaceMeasures>,
     /// Set for mesh bodies (`record` is then empty).
     pub(crate) mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>,
     /// Display colour (linear RGB 0..1) from an imported file; operations drop it.
@@ -415,10 +433,6 @@ pub struct Body {
     /// anything else that makes a body leaves them out, and so does every new history: the rounds
     /// are over the body its history is over, unless they carry their own step.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
-    /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
-    /// heals tried on it that kept nothing, made once and shared by clones, which share the
-    /// record. A body made of another record starts with nothing known.
-    pub(crate) known: std::sync::Arc<std::sync::Mutex<crate::validation::Known>>,
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
@@ -1372,6 +1386,10 @@ impl Body {
 
     /// A body with `record` and nothing else set.
     pub(crate) fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
+        Self::bare_with_bounds(record, mesh, None)
+    }
+
+    fn bare_with_bounds(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>, bounds: Option<Aabb3>) -> Body {
         let size = span_of(&record);
         Body {
             record: std::sync::Arc::new(record).into(),
@@ -1381,11 +1399,8 @@ impl Body {
             outline: std::sync::Arc::default(),
             size,
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
-            mass: std::sync::Arc::default(),
-            bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            caches: std::sync::Arc::new(RecordCaches { bounds: std::sync::Arc::new(std::sync::Mutex::new(bounds)), ..Default::default() }),
             ray_kept: std::sync::Arc::default(),
-            ray_faces: std::sync::Arc::default(),
-            faces_measured: std::sync::Arc::default(),
             mesh,
             color: None,
             import_note: None,
@@ -1400,7 +1415,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            known: std::sync::Arc::default(),
         }
     }
 
@@ -1563,8 +1577,7 @@ impl Body {
         Body {
             record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(body))),
             size: if size.is_finite() { size } else { 0.0 },
-            bounds: std::sync::Arc::new(std::sync::Mutex::new(bounds)),
-            ..Body::bare(empty_record(), None)
+            ..Body::bare_with_bounds(empty_record(), None, bounds)
         }
     }
 
@@ -4141,7 +4154,7 @@ impl Body {
                 inner.source_smlib().clone(),
                 solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
             ),
-            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
+            None => (self.record.arc().clone(), self.caches.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
@@ -4159,11 +4172,8 @@ impl Body {
             // exact bounds move.
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::default(),
-            bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            caches: std::sync::Arc::new(self.caches.moved()),
             ray_kept: std::sync::Arc::default(),
-            ray_faces: std::sync::Arc::default(),
-            faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
             import_note: self.import_note.clone(),
@@ -4179,7 +4189,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            known: std::sync::Arc::default(),
         })
     }
 
@@ -4209,12 +4218,8 @@ impl Body {
             outline: std::sync::Arc::default(),
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::default(),
-            // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
-            bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            caches: std::sync::Arc::new(self.caches.moved()),
             ray_kept: std::sync::Arc::default(),
-            ray_faces: std::sync::Arc::default(),
-            faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
             import_note: self.import_note.clone(),
@@ -4229,7 +4234,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            known: std::sync::Arc::default(),
         })
     }
 
@@ -4366,7 +4370,7 @@ impl Body {
     /// the box in this very cell as it measures it (the loopback's body shares it).
     fn held_bounds(&self) -> Option<Aabb3> {
         let held = self.held_body()?;
-        if let Some(kept) = self.bounds.lock().ok().and_then(|g| *g) {
+        if let Some(kept) = self.caches.bounds.lock().ok().and_then(|g| *g) {
             return Some(kept);
         }
         let given = crate::guard("held body bounds", || Ok(held.bounds())).ok().flatten()?;
@@ -4374,21 +4378,21 @@ impl Body {
         if !(b.min.is_finite() && b.max.is_finite()) || b.is_empty() {
             return None;
         }
-        Some(*self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
+        Some(*self.caches.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
     }
 
     /// Whether [`Body::exact_bounds`] is already cached for this body (directly or via an
     /// axis-aligned lazy move of a template whose bounds are already cached).
     pub(crate) fn has_cached_bounds(&self) -> bool {
         self.is_mesh()
-            || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+            || self.caches.bounds.lock().ok().is_some_and(|g| g.is_some())
             || self.record.lazy().is_some_and(|l| l.motion().is_axis_aligned() && l.source_bounds().lock().ok().is_some_and(|g| g.is_some()))
     }
 
     /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
     /// now, or `None` when bounds are already available without calling SMLib.
     pub fn cold_bounds_key(&self) -> Option<usize> {
-        if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
+        if self.is_mesh() || self.caches.bounds.lock().ok().is_some_and(|g| g.is_some()) {
             return None;
         }
         if let Some(lazy) = self.record.lazy() {
@@ -4397,7 +4401,7 @@ impl Body {
             }
             return Some(std::sync::Arc::as_ptr(lazy.source_bounds()) as usize);
         }
-        Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
+        Some(std::sync::Arc::as_ptr(&self.caches.bounds) as usize)
     }
 
     /// The part a lazily moved body not moved yet is a copy of, where it was made: the same faces,
@@ -4465,14 +4469,14 @@ impl Body {
         if self.is_mesh() {
             return Ok((self.outline_bounds(), true));
         }
-        if let Some(b) = self.bounds.lock().ok().and_then(|g| *g) {
+        if let Some(b) = self.caches.bounds.lock().ok().and_then(|g| *g) {
             return Ok((b, true));
         }
         if let Some(lazy) = self.record.lazy() {
             let src_bb = self.lazy_source_bounds(lazy)?;
             if let Some(moved_bb) = lazy.motion().transform_aabb(src_bb) {
                 if lazy.motion().is_axis_aligned() {
-                    *self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved_bb);
+                    *self.caches.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved_bb);
                     return Ok((moved_bb, true));
                 }
                 return Ok((moved_bb, false));
@@ -4484,23 +4488,23 @@ impl Body {
     /// Whether [`Body::exact_bounds`] has a populated tight bounding box cache entry.
     #[doc(hidden)]
     pub fn has_cached_exact_bounds(&self) -> bool {
-        self.bounds.lock().ok().is_some_and(|g| g.is_some())
+        self.caches.bounds.lock().ok().is_some_and(|g| g.is_some())
     }
 
     /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
     #[doc(hidden)]
     pub fn has_cached_mass(&self) -> bool {
-        self.mass.lock().ok().is_some_and(|g| g.values.is_some())
+        self.caches.mass.lock().ok().is_some_and(|g| g.values.is_some())
     }
 
     /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
     pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
-        self.mass.lock().ok().and_then(|g| g.values)
+        self.caches.mass.lock().ok().and_then(|g| g.values)
     }
 
     /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
     pub(crate) fn cached_bounds(&self) -> Option<Aabb3> {
-        self.bounds.lock().ok().and_then(|g| *g)
+        self.caches.bounds.lock().ok().and_then(|g| *g)
     }
 
     /// Whether this body's cached SMLib mass properties are authoritative for [`crate::measure_mass`].
@@ -4520,7 +4524,7 @@ impl Body {
             && b.max.is_finite()
             && !b.is_empty()
         {
-            let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self.caches.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.get_or_insert(b);
         }
         if let Some((volume, area, centroid)) = mass
@@ -4530,7 +4534,7 @@ impl Body {
             && area >= 0.0
             && centroid.is_finite()
         {
-            let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self.caches.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
@@ -4608,7 +4612,7 @@ impl Body {
             return Ok(held);
         }
         // Held while measuring, so callers on other threads wait for this measurement.
-        let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.caches.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(b) = *slot {
             return Ok(b);
         }
@@ -5972,7 +5976,7 @@ impl Body {
     ///
     /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
     pub fn face_centroid(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
-        if let Some(found) = self.faces_measured.centroids.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten()) {
+        if let Some(found) = self.caches.faces_measured.centroids.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten()) {
             return Ok(Some(found));
         }
         let Some(form) = self.ops_body() else { return Ok(None) };
@@ -5993,7 +5997,7 @@ impl Body {
     /// gave no answer for (it was stopped, or a face's measurement panicked): ask for it alone.
     fn face_centroids(&self, form: &OpsForm) -> Vec<Option<Result<Option<(f64, Vec3)>>>> {
         let (body, order) = &**form;
-        let kept = self.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
+        let kept = self.caches.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
         let mut found: Vec<_> = (0..self.record.faces.len()).map(|i| kept.get(i).copied().flatten().map(|c| Ok(Some(c)))).collect();
         let missing: Vec<usize> = found.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(i, _)| i).collect();
         if missing.is_empty() {
@@ -6014,7 +6018,7 @@ impl Body {
 
     /// Keeps face `face_index`'s area and centroid for the next time it is asked for.
     fn keep_centroid(&self, face_index: usize, centroid: (f64, Vec3)) {
-        if let Ok(mut kept) = self.faces_measured.centroids.lock() {
+        if let Ok(mut kept) = self.caches.faces_measured.centroids.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
             }
@@ -6048,7 +6052,7 @@ impl Body {
             None => self.own_face_area(face_index)?,
         };
         if let Some(a) = area
-            && let Ok(mut kept) = self.faces_measured.areas.lock()
+            && let Ok(mut kept) = self.caches.faces_measured.areas.lock()
         {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
@@ -6095,7 +6099,7 @@ impl Body {
 
     /// The exact area of face `face_index` that [`Body::face_area`] measured and kept, if it did.
     fn kept_face_area(&self, face_index: usize) -> Option<f64> {
-        self.faces_measured.areas.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten())
+        self.caches.faces_measured.areas.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten())
     }
 
     /// Whether [`Body::face_area`] has kept face `face_index`'s exact area (tests).
@@ -7093,7 +7097,7 @@ impl Body {
     /// first hit and kept with the body ([`RayFaces`], sharing its record), where each hit copied
     /// the whole record again (#24499).
     pub(crate) fn ray_faces(&self) -> Result<std::sync::Arc<(crate::blend::Faces, f64)>> {
-        let mut slot = self.ray_faces.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.caches.ray_faces.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(kept) = slot.as_ref() {
             return Ok(kept.clone());
         }

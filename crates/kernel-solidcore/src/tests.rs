@@ -639,7 +639,7 @@ fn rounds_of_opposite_edges_that_just_meet_are_built() {
 /// fillet is measured and accepted.
 #[test]
 fn only_a_blend_that_does_not_clearly_enclose_volume_is_measured() {
-    let measured = |b: &Body| b.mass.lock().unwrap().values.is_some();
+    let measured = |b: &Body| b.caches.mass.lock().unwrap().values.is_some();
     let block = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
     let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
     let fits = fillet(&block, &edges, 25.0).unwrap();
