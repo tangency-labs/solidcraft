@@ -10870,6 +10870,7 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         | Sel::Feature { .. }
         | Sel::Occurrence { .. }
         | Sel::SketchConstraint { .. }
+        | Sel::SketchPattern { .. }
         | Sel::Drawing { .. }
         | Sel::JointOrigin { .. } => return None,
     })
@@ -12089,6 +12090,10 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             cloud.hash(h);
             index.hash(h);
             hash_vec3(*point, h);
+        }
+        Sel::SketchPattern { id } => {
+            23u8.hash(h);
+            id.hash(h);
         }
         Sel::JointOrigin { name } => {
             19u8.hash(h);
@@ -14864,7 +14869,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !flat
         && !corner_hovered
         && !manipulator_dragging
-        && !design_dragged;
+        && !design_dragged
+        // The first key of a two-key shortcut is named beside the pointer and follows it.
+        && crate::keymap::waiting_first(app).is_none();
     app.viewport.quiet_motion = still.then(|| QuietMotion::record(app, ui, &resp, rect, axes, proj)).flatten();
     // A part dragged in from the parts library: where it lands, and the insert on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);

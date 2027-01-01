@@ -3438,8 +3438,9 @@ fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
     let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 7.0, "7.00");
     // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
-    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
-    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    // 7 mm width to its right, at mid-height. The outline, a circle of 10, runs up from there and is
+    // a gap (1) aside sqrt(10² - 9²) further up: the extension line starts a gap above that (#44296).
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + 19.0_f64.sqrt() + GAP_MM);
     let extensions = layout_lines(&read, "extension_lines");
     assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
 }
@@ -6872,8 +6873,8 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
 
 /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
 /// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
-/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
+/// placement on a shaded full section still works. A saved aligned section, which cannot be
+/// drawn, refuses both placements without changing the drawing or its undo history.
 #[test]
 fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -6907,14 +6908,33 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     assert!(e.contains("not supported yet: an aligned section"), "{e}");
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
-    // A "shaded" full section view is not drawn yet either.
+    // Shading changes no dimension. The boss has radius 5, so both drag previews read diameter 10.
     run(&mut s, "drawing.view.edit", json!({"view": sec, "set": {"visual_style": "shaded"}}));
     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-    for p in [
+    let drags = [
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "text_to_mm": [345.0, 163.0]}),
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "line_through_mm": [345.0, 145.0]}),
-    ] {
-        let e = refused_alike(&mut s, &p);
+    ];
+    for p in &drags {
+        let dry = previewed(&mut s, p);
+        reads(&dry, 10.0, "⌀10.00");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+
+    // A saved aligned cut can still be opened. Keep the same first leg and arrow side
+    // as the full section so the X-axis boss stays side-on for these dimension drags.
+    s.edit_drawing(EDIT, |d| {
+        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+        let points = vec![Vec2::new(-10.0, 20.0), Vec2::new(50.0, 20.0), Vec2::new(50.0, 45.0)];
+        let v = d.views.iter_mut().find(|v| v.id == section).unwrap();
+        let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
+        *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    for p in &drags {
+        let e = refused_alike(&mut s, p);
         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
@@ -9009,6 +9029,26 @@ fn an_extension_from_an_end_with_no_edge_in_line_is_unchanged() {
     let mut starts: Vec<Vec2> = layout_lines(&top, "extension_lines").iter().map(|line| line[0]).collect();
     starts.sort_by(|a, b| a.x.total_cmp(&b.x));
     assert!(same_points(&starts, &[Vec2::new(160.0, 166.0), Vec2::new(230.0, 166.0)], 1e-9), "{top}");
+}
+
+/// #44296's part: a 60 x 40 plate with its corners rounded, from above at 3:2 on (90, 130), its width
+/// between its side faces with its line above. The top of the view is at y 160. With R10 the sides end at
+/// y 145 and the round (15 on paper) is 1 mm aside sqrt(15² - 14²) = 5.385 further up, so each line starts at
+/// 151.385; with R0.76 (1.14 on paper) at 158.86 + sqrt(1.14² - 0.14²) + 1 = 160.991, a gap above the view.
+#[test]
+fn a_width_between_rounded_corners_starts_its_extension_lines_past_the_rounds() {
+    for (radius, y) in [(10.0, 146.0 + 29.0_f64.sqrt()), (0.76, 159.86 + (1.14_f64 * 1.14 - 0.14 * 0.14).sqrt())] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 5], [60, 40, 5], [0, 0, 5], [0, 40, 5]], "radius": radius}));
+        run(&mut s, "drawing.create", json!({"name": "D", "template": "iso-a4-part", "first_sheet_name": "S"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "S", "view": "top", "scale": "3:2", "position_mm": [90, 130]}));
+        let faces = json!({"faces": {"a": [0, 20, 5], "b": [60, 20, 5], "direction": "horizontal"}});
+        let width = run(&mut s, ADD, json!({"view": "Top", "kind": faces, "offset_mm": 30}));
+        let mut starts: Vec<Vec2> = layout_lines(&width, "extension_lines").iter().map(|line| line[0]).collect();
+        starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(same_points(&starts, &[Vec2::new(45.0, y), Vec2::new(135.0, y)], 1e-6), "R{radius}: {width}");
+    }
 }
 
 /// Both ends on edges in line: a slot's floor (the 60 x 40 x 40 block of

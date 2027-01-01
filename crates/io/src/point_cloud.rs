@@ -145,14 +145,37 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
     if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
         return false;
     }
-    for tok in line.split([' ', '\t', ',', ';']).filter(|t| !t.is_empty()) {
-        match tok.parse::<f64>() {
+    // Where commas are decimal marks, only spaces, tabs and semicolons part the numbers.
+    let decimal_commas = has_decimal_commas(line);
+    let parts = |c: char| matches!(c, ' ' | '\t' | ';') || (c == ',' && !decimal_commas);
+    for tok in line.split(parts).filter(|t| !t.is_empty()) {
+        let number = if decimal_commas { tok.replace(',', ".").parse::<f64>() } else { tok.parse::<f64>() };
+        match number {
             Ok(v) if out.len() < 16 => out.push(v),
             Ok(_) => {}
             Err(_) => return false,
         }
     }
     true
+}
+
+/// Whether a line is written with decimal commas, as `1,5 2,5 3,5` or `1,5;2,5;3,5`: at least
+/// the three fields of a point between spaces, tabs or semicolons, with a comma only ever
+/// between the digits of one number. `1,2,3` and `4, 5, 6` are commas between numbers.
+fn has_decimal_commas(line: &str) -> bool {
+    let fields = || line.split([' ', '\t', ';']).filter(|t| !t.is_empty());
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let decimal = |field: &str| match field.split_once(',') {
+        None => true,
+        Some((whole, fraction)) => {
+            // `1e2,3` is two numbers: with a point there it would be none.
+            !field.contains('.')
+                && digit(whole.chars().last())
+                && digit(fraction.chars().next())
+                && field.replacen(',', ".", 1).parse::<f64>().is_ok()
+        }
+    };
+    line.contains(',') && fields().count() >= 3 && fields().all(decimal)
 }
 
 /// Read an XYZ file into `keep`; returns the thinning stride.
@@ -280,6 +303,28 @@ mod tests {
             element edge 2\nproperty int vertex1\nproperty int vertex2\nend_header\nnan 0 0\n1 0 0\n2 0 0\n0 1\n1 2\n";
         let e = read_point_cloud(edged.as_bytes(), "path.ply", 1.0, DEFAULT_MAX_POINTS).unwrap();
         assert_eq!((e.points.len(), &*e.complex.segments.0), (6, &[0u32, 1][..]));
+    }
+
+    #[test]
+    fn xyz_with_decimal_commas() {
+        for text in ["1,5 2,5 3,5\n2,5 2,5 -3,5\n", "1,5;2,5;3,5\n2,5; 2,5; -3,5\n", "1,5\t2,5\t3,5\n2,5e0\t2,5\t-3,5\n"] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.origin, Vec3::new(1.5, 2.5, 3.5), "{text:?}");
+            assert_eq!(c.points, [0.0, 0.0, 0.0, 1.0, 0.0, -7.0], "{text:?}");
+            assert!(c.colors.is_empty() && c.warnings.is_empty(), "{text:?}: {:?}", c.warnings);
+        }
+        // Whole numbers between the fractions, and a colour after them.
+        let c = read_point_cloud(b"1,5 2 3 255 0 0\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!(c.origin, Vec3::new(1.5, 2.0, 3.0));
+        assert_eq!(c.colors, [255, 0, 0]);
+        // Commas that part numbers still do: with spaces after them, between groups, and with points.
+        for text in ["1, 2, 3\n", "1,2,3 255,0,0\n", "1,2,3\n", "1;2;3\n", "1.0,2.0 3.0\n"] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.origin, Vec3::new(1.0, 2.0, 3.0), "{text:?}");
+        }
+        // No number takes a decimal mark after its exponent, so that comma parts two numbers.
+        let c = read_point_cloud(b"1e2,3 4 5\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!(c.origin, Vec3::new(100.0, 3.0, 4.0));
     }
 
     #[test]

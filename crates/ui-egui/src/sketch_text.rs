@@ -7,8 +7,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use solidcraft_engine::{
-    Sel,
+    Sel, StepId,
     doc::{Document, expr::Kind as ValueKind},
+    find_command,
     sketch::{LinkKind, LinkSource, MissingCharacters, TextAlign, TextStyle, TextVerticalAlign},
 };
 
@@ -75,8 +76,11 @@ pub struct Tx {
     /// The checkpoint from before the dialog changed the design (its first live change, or the
     /// Text tool placing the text): Cancel goes back to it.
     start: Option<u64>,
-    /// The undo history holds the step from before the dialog: later changes fold into it.
-    folded: bool,
+    /// The newest undo step when `start` was made.
+    before: Option<StepId>,
+    /// The dialog's own undo step, from before its first change: while the history holds it,
+    /// later changes fold into it.
+    folded: Option<StepId>,
     /// The last parameters the canvas was given (tried once, whether they worked or not).
     tried: Option<Value>,
     /// The source the live preview made: a design that shows it was changed by the dialog itself.
@@ -437,7 +441,8 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         focus: true,
         font_filter: String::new(),
         start: None,
-        folded: false,
+        before: None,
+        folded: None,
         tried: None,
         shown: None,
         placed: false,
@@ -493,6 +498,7 @@ pub(crate) fn place_box(app: &mut SolveApp, a: cad_values::Vec2, b: cad_values::
 }
 
 fn place_in(app: &mut SolveApp, at: cad_values::Vec2, width: Option<f64>, height: f64) {
+    let before = newest_step(app);
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
     let last = app.last_text.clone();
@@ -517,7 +523,8 @@ fn place_in(app: &mut SolveApp, at: cad_values::Vec2, width: Option<f64>, height
     match curve.and_then(|curve| kind_for(app, &curve)) {
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
-            tx.folded = true;
+            tx.before = before;
+            tx.folded = newest_step(app);
             tx.placed = true;
             app.dialog = Some(match open {
                 Some(mut d) => {
@@ -569,14 +576,16 @@ pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
 }
 
 /// Run one of the dialog's changes: the undo history keeps one step for the whole dialog (the
-/// first change's, which goes back to the design from before it).
+/// first change's, which goes back to the design from before it). Once Undo has taken that one
+/// back, the next change makes a new one.
 fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> T) -> T {
     let mut undo = std::mem::take(&mut app.session.undo);
     let out = run(app);
     let pushed = std::mem::take(&mut app.session.undo);
-    if !k.folded && !pushed.is_empty() {
+    let held = k.folded.is_some_and(|own| undo.iter().any(|step| step.id == own));
+    if !held && !pushed.is_empty() {
+        k.folded = pushed.iter().map(|step| step.id).next();
         undo.extend(pushed);
-        k.folded = true;
     }
     app.session.undo = undo;
     out
@@ -603,6 +612,7 @@ pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), Strin
             Err(error) => return Some(Err(error.to_string())),
         };
         k.start = Some(checkpoint);
+        k.before = newest_step(app);
     }
     let mut live = params;
     live["live"] = json!(true);
@@ -658,8 +668,24 @@ pub(crate) fn closed(app: &mut SolveApp, k: &mut Tx, applied: bool) {
         app.tool = None;
     }
     if let Some(checkpoint) = k.start.take() {
-        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied}));
+        // The checkpoint holds the whole design and its history: restoring it would also
+        // discard whatever else was done since.
+        let others = !applied && edited_since(app, k.before);
+        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied || others}));
+        if others {
+            app.set_status(tr!(app, "sketch.text_kept").to_owned(), false);
+        }
     }
+}
+
+fn newest_step(app: &SolveApp) -> Option<StepId> {
+    app.session.undo.iter().map(|step| step.id).max()
+}
+
+/// Is there an undo step after `before` that is not one of the dialog's own, the text's?
+fn edited_since(app: &SolveApp, before: Option<StepId>) -> bool {
+    let own = |label: &str| ["sketch.text", "sketch.edit_text"].iter().any(|id| find_command(id).is_some_and(|c| c.label == label));
+    app.session.undo.iter().any(|step| Some(step.id) > before && !own(&step.label))
 }
 
 /// Is the Edit Text dialog open?
@@ -2047,6 +2073,56 @@ mod tests {
         h.frames(2);
         assert!(!editing(&h.app));
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+    }
+
+    /// Cancel goes back to a checkpoint of the whole design; once something else was done while
+    /// the window was open, that would lose it for good, so everything stays.
+    #[test]
+    fn cancel_never_discards_an_edit_made_while_the_dialog_was_open() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "OK");
+        h.frames(2);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        assert!(!editing(&h.app));
+        assert_eq!(h.app.session.doc.params.len(), 1, "the parameter stays");
+        assert_eq!(h.app.session.undo.len(), steps, "and so does its history");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
+        assert!(matches!(source, LinkSource::Text { text, .. } if text == "I"), "Undo takes the text back: {source:?}");
+    }
+
+    #[test]
+    fn a_change_after_the_dialogs_step_was_undone_has_a_step_of_its_own() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "OK");
+        h.frames(2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Text", "No");
+        h.frames(2);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        let text = |h: &Harness| {
+            let sid = h.app.session.active_sketch.unwrap();
+            h.app.session.doc.sketch(sid).unwrap().link(&link).map(|l| l.source.clone())
+        };
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(matches!(text(&h), Some(LinkSource::Text { text, .. }) if text == "No"), "the parameter went back");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let source = text(&h);
+        assert!(matches!(&source, Some(LinkSource::Text { text, .. }) if text == "I"), "Undo takes only the change back: {source:?}");
     }
 
     #[test]
