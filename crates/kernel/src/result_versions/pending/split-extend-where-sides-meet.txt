@@ -1,0 +1,1 @@
+split: Trim, where the other surface meets the trimmed one in two separate places: the piece main left out at one of them is there now
