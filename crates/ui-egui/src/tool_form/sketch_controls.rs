@@ -116,7 +116,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
             let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
             // Whether the row picked was drawn: not in a closed group.
             let mut met = false;
-            ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
+            ui_kit::report_list_in_form(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
                 for group in groups {
                     let fold = ui.make_persistent_id((id, &group.key));
                     let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(!group.folded);

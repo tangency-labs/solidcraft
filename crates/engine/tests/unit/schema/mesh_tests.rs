@@ -232,11 +232,14 @@ fn mesh_groups_replies_with_its_result() {
         json!({"groups": {}}),
         json!({"groups": {"edits": [{"triangles": [[0, 1]]}]}}),
         json!({"groups": {"edits": [{"triangles": [[0]], "as": "fit"}]}}),
-        json!({"groups": {"edits": [{"triangles": [[0, 1]], "as": "sketch"}]}}),
         json!({"select": {"grow": "group"}}),
         json!({"feature": "last"}),
     ] {
         assert!(!conforms(given, given, &p), "{p}");
         assert!(!crate::schema::issues("mesh.groups", &p).is_empty(), "{p}");
     }
+    // `conforms` does not read the schema's `oneOf`, which lists what a group can become.
+    let unknown = json!({"groups": {"edits": [{"triangles": [[0, 1]], "as": "sketch"}]}});
+    assert!(!crate::schema::issues("mesh.groups", &unknown).is_empty());
+    assert!(imported_box().execute("mesh.groups", &unknown).is_err());
 }
