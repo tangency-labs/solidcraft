@@ -14366,12 +14366,16 @@ fn stated_property(id: u64, property: &str, target: u64, context: u64, items: &s
     )
 }
 
-/// The paths of a report's rows have a limit in memory, and one past it is left out before it is put
-/// together: a part whose name is 8 MiB long, with twenty thousand values, would copy 160 GB. Every
-/// value keeps its row, and a warning names the part by the start of its name.
+/// The paths of a report's rows have a limit in memory, 32 MiB, and one past it is left out before it
+/// is put together. A name from the file is cut at 1,000 letters, so a path of one name takes at most
+/// 1,000 letters of 4 bytes, the 3 bytes of the "…" after them and the 24 of the `String` that holds
+/// them: 4,027 bytes. Twenty thousand values would copy 80 MB, and 33,554,432 / 4,027 = 8,332.4, so
+/// the first 8,332 get their path. Every value keeps its row, and a warning names the part by the
+/// start of its name.
 #[test]
 fn a_long_path_is_not_put_together_for_every_value() {
-    let name = "N".repeat(8 << 20);
+    let letter = "\u{1d40d}";
+    let name = letter.repeat(2_000);
     let mut text = format!("{HEAD}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n");
     text += &(block_entities((10, 20, 30)) + &context(20, MILLIMETRES) + &product(50, &name));
     text += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
@@ -14384,11 +14388,12 @@ fn a_long_path_is_not_put_together_for_every_value() {
     let imp = step_import(&text).unwrap();
     let stated = imp.report.stated.unwrap();
     assert_eq!((stated.count(StatedStatus::Differs), stated.rows.len(), stated.not_stated), (20_000, 20_000, 0));
-    // Three paths of 8 MiB fit in 32 MiB with what holds them, a fourth does not.
+    let kept = letter.repeat(1_000) + "…";
+    let fit = (32 << 20) / (kept.len() + size_of::<String>());
     let with_path: Vec<usize> = stated.rows.iter().enumerate().filter(|(_, r)| !r.path.is_empty()).map(|(k, _)| k).collect();
-    assert_eq!(with_path, [0, 1, 2]);
-    assert!(stated.rows[..3].iter().all(|r| r.path == [name.as_str()]));
-    let warned = imp.warnings.iter().filter(|w| w.starts_with(&format!("part '{}': the file states its centre at", "N".repeat(200))));
+    assert!(with_path.iter().copied().eq(0..fit), "{} rows have a path, not the first {fit}", with_path.len());
+    assert!(stated.rows[..fit].iter().all(|r| r.path == [kept.as_str()]));
+    let warned = imp.warnings.iter().filter(|w| w.starts_with(&format!("part '{}': the file states its centre at", letter.repeat(200))));
     assert_eq!(warned.count(), 20_000);
 }
 
