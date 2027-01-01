@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "insert_airfoil.from_file": "من الملف",
+    "insert_airfoil.naca": "رقم NACA",
+    "insert_airfoil.naca_help": "رقم مقطع NACA من 4 أو 5 أرقام، مثل 2412 أو 23012. يُرسم بدلًا من ملف الإحداثيات؛ اتركه فارغًا لاستخدام الملف.",
+    "insert_airfoil.no_number": "اكتب رقم مقطع NACA",
+    "insert_airfoil.sharp": "حافة خلفية حادة",
+    "insert_airfoil.sharp_help": "يجمع الجانبين العلوي والسفلي في نقطة عند الحافة الخلفية. عند إيقافه تبقى بينهما فجوة صغيرة، كما في الصيغة المنشورة، يغلقها خط."
+  },
+  "en": {
+    "insert_airfoil.from_file": "from the file",
+    "insert_airfoil.naca": "NACA number",
+    "insert_airfoil.naca_help": "The number of a NACA 4- or 5-digit section, such as 2412 or 23012. It is drawn in place of a coordinate file; leave it empty to use the file.",
+    "insert_airfoil.no_number": "Type the number of a NACA section",
+    "insert_airfoil.sharp": "Sharp trailing edge",
+    "insert_airfoil.sharp_help": "Brings the upper and lower sides together in a point at the trailing edge. Off, they end a small gap apart, as the published formula has it, closed by a line."
+  },
+  "he": {
+    "insert_airfoil.from_file": "מהקובץ",
+    "insert_airfoil.naca": "מספר NACA",
+    "insert_airfoil.naca_help": "המספר של פרופיל NACA בן 4 או 5 ספרות, כגון 2412 או 23012. הוא משורטט במקום קובץ קואורדינטות; יש להשאיר ריק כדי להשתמש בקובץ.",
+    "insert_airfoil.no_number": "יש להקליד מספר של פרופיל NACA",
+    "insert_airfoil.sharp": "שפת זרימה חדה",
+    "insert_airfoil.sharp_help": "מחבר את הצד העליון והתחתון לנקודה בשפת הזרימה. כשהאפשרות כבויה נשאר ביניהם מרווח קטן, כמו בנוסחה שפורסמה, וקו סוגר אותו."
+  },
+  "ja": {
+    "insert_airfoil.from_file": "ファイルから",
+    "insert_airfoil.naca": "NACA 番号",
+    "insert_airfoil.naca_help": "2412 や 23012 など、NACA 4 桁または 5 桁翼型の番号です。座標ファイルの代わりに描かれます。ファイルを使う場合は空のままにします。",
+    "insert_airfoil.no_number": "NACA 翼型の番号を入力してください",
+    "insert_airfoil.sharp": "鋭い後縁",
+    "insert_airfoil.sharp_help": "後縁で上面と下面を 1 点に合わせます。オフの場合は、公表された式のとおり小さなすき間が残り、直線で閉じます。"
+  },
+  "vi": {
+    "insert_airfoil.from_file": "từ tệp",
+    "insert_airfoil.naca": "Số hiệu NACA",
+    "insert_airfoil.naca_help": "Số hiệu của biên dạng NACA 4 hoặc 5 chữ số, chẳng hạn 2412 hoặc 23012. Biên dạng này được vẽ thay cho tệp tọa độ; để trống để dùng tệp.",
+    "insert_airfoil.no_number": "Nhập số hiệu của một biên dạng NACA",
+    "insert_airfoil.sharp": "Mép sau nhọn",
+    "insert_airfoil.sharp_help": "Cho mặt trên và mặt dưới gặp nhau tại một điểm ở mép sau. Khi tắt, chúng cách nhau một khe nhỏ như trong công thức đã công bố, được đóng bằng một đoạn thẳng."
+  },
+  "zh": {
+    "insert_airfoil.from_file": "来自文件",
+    "insert_airfoil.naca": "NACA 编号",
+    "insert_airfoil.naca_help": "NACA 四位或五位翼型的编号，例如 2412 或 23012。它会代替坐标文件绘制；留空则使用文件。",
+    "insert_airfoil.no_number": "请输入 NACA 翼型的编号",
+    "insert_airfoil.sharp": "尖后缘",
+    "insert_airfoil.sharp_help": "让上下表面在后缘汇于一点。关闭时，两者按公布的公式留有一个小间隙，并由一条直线封闭。"
+  }
+}

@@ -67,10 +67,11 @@ chord running from 0 to 1.
 A file of those points (`.dat`, in the Selig or the Lednicer layout) is inserted into a sketch as
 one fit point spline through every point, scaled to the chord. The *chord* is the straight line
 from the leading edge (the nose) to the trailing edge; the *trailing edge* is open when the file's
-first and last point are apart, and a line then closes the profile.
+first and last point are apart, and a line then closes the profile. A NACA 4- or 5-digit section is
+drawn from its number, with no file.
 
-- **In SolidCraft:** `sketch.insert_airfoil`; its `chord`, `pivot`, `flip` and `format` keys; the
-  reply's `trailing_edge`, `te_gap`, `deviation` and `bulge`.
+- **In SolidCraft:** `sketch.insert_airfoil`; its `naca`, `chord`, `pivot`, `flip` and `format` keys;
+  the reply's `trailing_edge`, `te_gap`, `deviation` and `bulge`.
 - **Don't use:** profile (a sketch's closed region), section (a loft's or a view's), wing shape.
 - **Elsewhere:** aerofoil (UK), airfoil section, foil.
 - **For translators:** the aerodynamic shape, not a sketch profile and not a loft section; UK
