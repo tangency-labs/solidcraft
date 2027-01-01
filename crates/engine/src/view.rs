@@ -11,7 +11,7 @@ use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
+use solidcraft_viewport::{AnalysisMode, Camera, Cone, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
@@ -1495,6 +1495,13 @@ pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
     Some(Turn { at, along: *along, sphere: false })
 }
 
+/// The cones faces of `body` lie on, by face, for their outlines: a cone seen from nearer its axis
+/// than its side is nowhere turns away from the eye, so it has none there (#1468).
+pub fn face_cones(body: &solidcraft_kernel::Body) -> Vec<(u32, Cone)> {
+    let cones = solidcraft_kernel::face_cones(body).into_iter();
+    cones.filter_map(|(f, axis, half_angle)| Some((u32::try_from(f).ok()?, Cone { along: *axis, half_angle }))).collect()
+}
+
 /// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
 /// of their own `face_colors`.
 fn brushed_turns(
@@ -1804,6 +1811,7 @@ fn build_scene(
             face_colors,
             finish,
             turns,
+            cones: face_cones(&body.body),
             opacity,
             shown,
             closed: body.is_closed(),
@@ -2849,6 +2857,52 @@ mod tests {
             assert!(!t.sphere && (t.at.x - 60.0).abs() < 1e-9 && t.at.y.abs() < 1e-9 && t.along.z.abs() > 1.0 - 1e-9, "{t:?}");
         }
         assert!(cube.is_empty(), "a box has no turned face: {cube:?}");
+    }
+
+    /// #1468: a picture's conical faces carry their cones, with a finish or without, moved with
+    /// their body; no other face does.
+    #[test]
+    fn a_pictures_conical_faces_have_their_cones() {
+        let mut s = Session::default();
+        s.execute(
+            "solid.cone",
+            &json!({"base": [60, 0, 0], "axis": [1, 0, 0], "diameter": 60, "top_diameter": 0, "height": 30, "body_name": "Tip", "operation": "new"}),
+        )
+        .unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 20, "height": 5, "body_name": "Disc", "operation": "new"})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 20, "center": [0, 60, 0], "body_name": "Ball", "operation": "new"})).unwrap();
+        for finish in [false, true] {
+            if finish {
+                s.execute("appearance.assign", &json!({"bodies": ["Tip"], "appearance": "Steel - Satin PBR"})).unwrap();
+            }
+            let cam = home_camera(&s).unwrap();
+            let cones: Vec<_> = scene(&s, &cam).unwrap().meshes.iter().map(|m| m.cones.clone()).collect();
+            let [tip, disc, ball] = cones.try_into().unwrap();
+            assert!(disc.is_empty() && ball.is_empty(), "{disc:?} {ball:?}");
+            let [(_, cone)] = tip[..] else { panic!("one conical face: {tip:?}") };
+            assert!(cone.along.x.abs() > 1.0 - 1e-9, "{cone:?}");
+            assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-9, "{cone:?}");
+        }
+    }
+
+    /// #1468: the cones of a placed part are read from the part, its axes turned: asking moves no
+    /// record of the placed body, with a cone or without. Here x goes to y, y to -x.
+    #[test]
+    fn a_placed_bodys_cones_are_read_without_moving_its_record() {
+        use solidcraft_kernel as kernel;
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 5.0, 0.0, 1.0]];
+        let cube = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tip = kernel::revolve_about_axis(Vec3::ZERO, Vec3::X, &[[0.0, 0.0], [30.0, 0.0], [0.0, 30.0]]).pop().unwrap();
+        for (body, cones) in [(cube, 0), (tip, 1)] {
+            let placed = kernel::transform_matrix(&body, turned).unwrap();
+            let found = face_cones(&placed);
+            assert!(!placed.lazy_move_made(), "asking moved the record");
+            assert_eq!(found.len(), cones);
+            for (_, cone) in found {
+                assert!(cone.along.y.abs() > 1.0 - 1e-12, "{cone:?}");
+                assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{cone:?}");
+            }
+        }
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter
