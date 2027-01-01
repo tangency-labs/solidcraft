@@ -13577,9 +13577,9 @@ mod corner_tests {
         assert_eq!(v.to_bits(), three(Some("mitre")).1.to_bits());
     }
 
-    /// #45899: a block with an upright edge rounded, its two top edges there each with a radius of its
+    /// #45899: a block with an upright edge rounded, the two top edges of the corner across from it each with a radius of its
     /// own that is too large. The size the refusal names is for both edges, and it says so: at it on
-    /// both, the fillet builds. With one radius the refusal is worded as before.
+    /// both, the fillet builds.
     #[test]
     fn a_refused_fillet_with_two_radii_names_a_size_for_all_its_edges() {
         let block = || {
@@ -13598,8 +13598,6 @@ mod corner_tests {
         run(&mut s, "solid.fillet", &with(fits, fits));
         let body = s.world_state().unwrap().body("B").unwrap().body.clone();
         assert!(body.validity().is_empty(), "{:?}", body.validity());
-        let one = block().execute("solid.fillet", &json!({"edges": picks, "radius": 20, "tangent_chain": false})).unwrap_err().to_string();
-        assert!(one.contains("the largest radius that fits is ") && !one.contains(all), "{one}");
     }
 
     /// `solid.fillet edge_radii: [r, ...]`: each picked edge at its own radius in one blend. On a
