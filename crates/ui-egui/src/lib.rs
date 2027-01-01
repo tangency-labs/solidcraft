@@ -239,6 +239,7 @@ pub(crate) mod mesh_lod;
 pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod mirror_edges;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;

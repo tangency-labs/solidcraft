@@ -1110,11 +1110,22 @@ impl FeatureKind {
                     Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
-                if let Some(d) = moved(body) {
+            FeatureKind::SurfaceMatch { body, faces, target, edges, mirror, .. } => {
+                let sheet = moved(body);
+                if let Some(d) = &sheet {
                     for p in faces.iter_mut() {
-                        p.0 = apply_point(&d, p.0);
+                        p.0 = apply_point(d, p.0);
                     }
+                }
+                match mirror.as_mut().and_then(|side| side.plane.as_mut()) {
+                    // A mirror plane given by its place lies on the sheet with the faces.
+                    Some(p @ (PlaneRef::Custom { .. } | PlaneRef::Placed { .. })) => {
+                        if let Some(d) = &sheet {
+                            map_plane_ref(d, p);
+                        }
+                    }
+                    Some(p) => map_plane_ref(m, p),
+                    None => {}
                 }
                 if let Some(d) = moved(target) {
                     for e in edges.iter_mut() {

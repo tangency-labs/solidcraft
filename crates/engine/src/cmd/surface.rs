@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4|mirror, plane?}] (those edges so, the rest g0; mirror: the edge lies in a mirror plane, plane: \"XY\"|\"XZ\"|\"YZ\"|construction plane|{origin, normal}, and the patch leaves the plane at a right angle, so its mirror image carries on from it with no visible line; without plane, the plane the edge lies in, so a straight edge needs one; an edge that meets the plane at another angle is refused, naming the corner) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.patch";
     let crown = crown_param(p, cmd)?;
-    let continuity = patch_continuity(p, cmd)?;
+    let continuity = patch_continuity(s, p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
     let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
@@ -211,6 +211,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             points,
             shown_pick: false,
         };
+        super::surface_mirror::keep_positions(s, &kind)?;
         add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {
@@ -314,7 +315,7 @@ fn patch_order(v: Option<&Value>, cmd: &str) -> Result<Continuity> {
 
 /// The patch's `continuity`: one word for every edge, a list of `{edge, g}` for some edges (the
 /// rest g0), or `{all, edges}`.
-fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
+fn patch_continuity(s: &Session, p: &Value, cmd: &str) -> Result<PatchContinuity> {
     let edges = |list: &Value| -> Result<Vec<EdgeContinuity>> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`continuity` edges must be a list of {edge: [x,y,z], g}"))?;
         if list.len() > 10_000 {
@@ -323,7 +324,9 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
         list.iter()
             .map(|e| {
                 let edge = e.get("edge").and_then(vec3).ok_or_else(|| bad(cmd, "a `continuity` entry's `edge` must be a point [x,y,z]"))?;
-                Ok(EdgeContinuity { edge: Position(edge), g: patch_order(e.get("g"), cmd)? })
+                let mirror = super::surface_mirror::mirror_side(s, e, "g", "a `continuity` entry", cmd)?;
+                let g = if mirror.is_some() { Continuity::G0 } else { patch_order(e.get("g"), cmd)? };
+                Ok(EdgeContinuity { edge: Position(edge), g, mirror })
             })
             .collect()
     };
@@ -7273,10 +7276,23 @@ mod tests {
             assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
         }
 
+        // The square leaves x = 20 square to it and the slot x = 40, each by an edge of its own: both
+        // stay flat, with the areas above.
+        let mirrored = |edge: serde_json::Value, x: f64| json!({"edge": edge, "g": "mirror", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let sides = json!([mirrored(json!([20, 15, 0]), 20.0), mirrored(json!([40, 12, 0]), 40.0)]);
+        run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "continuity": sides, "body_names": ["Square 2", "Slot 2", "Round 2"]}));
+        for ((name, got), (want, area)) in
+            areas(&mut s).into_iter().skip(3).zip([("Square 2", 80.0), ("Slot 2", 48.0), ("Round 2", 25.0 * std::f64::consts::PI)])
+        {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-6 * area, "{name}: {got}, not {area}");
+        }
+        assert_eq!(areas(&mut s).len(), 6);
+
         edges.as_array_mut().unwrap().pop();
         let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
         assert!(said.contains("do not form a closed loop"), "{said}");
-        assert_eq!(areas(&mut s).len(), 3);
+        assert_eq!(areas(&mut s).len(), 6);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch

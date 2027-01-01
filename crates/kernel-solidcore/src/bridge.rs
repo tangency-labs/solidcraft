@@ -476,6 +476,31 @@ enum Leave<'a> {
     Each(&'a [Vec3]),
 }
 
+/// What a side of a bridge goes on from along its chain.
+#[derive(Clone, Copy, Debug)]
+pub enum Beside {
+    /// The body's face of this number.
+    Face(usize),
+    /// A mirror plane the chain lies in, left square to it in this unit direction.
+    Mirror(Vec3),
+}
+
+/// The frame of a side that leaves a mirror plane square at `p`, in the unit direction `leave`: as
+/// one that goes on from a flat face.
+fn square_frame(p: Vec3, leave: Vec3) -> Frame {
+    Frame { p, leave, bend: Vec3::ZERO, bend_change: Vec3::ZERO }
+}
+
+/// [`frames`] along a `chain` of `body`'s edges in a mirror plane, which the bridge leaves square
+/// in the unit direction `leave`.
+pub fn frames_square(body: &Body, chain: &Chain, leave: Vec3, count: usize) -> Result<Vec<Frame>> {
+    if !(2..=4097).contains(&count) {
+        return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
+    }
+    let stations = ChainLine::of(body, chain)?.stations(count, 0.0, false)?;
+    Ok(stations.into_iter().map(|s| square_frame(s.p, leave)).collect())
+}
+
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
 /// bridge that leaves in direction `leave` (projected into the tangent plane at each station).
 /// Along an edge only this face uses, a knot is read on the side the face keeps. Along an edge it
@@ -612,14 +637,14 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
 const SQUARE: f64 = 1e-3;
 
 /// The frames of two closed chains that a surface is built between station by station, `a`'s and
-/// `b`'s (each a body, its face and a chain of that face's edges). Two rims start wherever their
+/// `b`'s (each a body, what the surface goes on from there and a chain of its edges). Two rims start wherever their
 /// edges do, so neither start decides anything here: `b`'s stations run from its own, `a`'s from
 /// where they pair best with them, the same way round ([`pair_with`]) (at `a`'s own start where
 /// that pairs as closely), and each frame leaves towards its partner, projected into its face's
-/// tangent plane. `None` where that says nothing: either chain is open, or a frame's partner
+/// tangent plane, or square to its mirror plane. `None` where that says nothing: either chain is open, or a frame's partner
 /// stands square to its face (within [`SQUARE`]), or beside the face, so no direction in the
 /// tangent plane leads there.
-pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count: usize) -> Result<Option<[Vec<Frame>; 2]>> {
+pub fn frames_round(a: (&Body, Beside, &Chain), b: (&Body, Beside, &Chain), count: usize) -> Result<Option<[Vec<Frame>; 2]>> {
     if !(2..=4097).contains(&count) {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
     }
@@ -642,18 +667,24 @@ pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count:
             break;
         }
     }
-    let read =
-        |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Result<Option<Vec<Frame>>> {
-            let towards: Vec<Vec3> = stations.iter().zip(partners).map(|(p, q)| q.p - p.p).collect();
-            let r = body.record();
-            let frames = match frames_on(r, &vec![face; chain.len()], &free_runs(r, face, chain), stations, line, Leave::Each(&towards)) {
+    let read = |(body, beside, chain): (&Body, Beside, &Chain),
+                line: &ChainLine,
+                stations: &[Station],
+                partners: &[Station]|
+     -> Result<Option<Vec<Frame>>> {
+        let towards: Vec<Vec3> = stations.iter().zip(partners).map(|(p, q)| q.p - p.p).collect();
+        let r = body.record();
+        let frames = match beside {
+            Beside::Mirror(leave) => stations.iter().map(|s| square_frame(s.p, leave)).collect(),
+            Beside::Face(face) => match frames_on(r, &vec![face; chain.len()], &free_runs(r, face, chain), stations, line, Leave::Each(&towards)) {
                 Err(e) if crate::surface_extend::halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
                 Err(_) => return Ok(None),
                 Ok(frames) => frames,
-            };
-            let square = towards.iter().zip(&frames).any(|(&t, f)| cad_geom::axis_geom::is_square_to(t, f.leave, SQUARE * t.len()));
-            Ok((!square).then_some(frames))
+            },
         };
+        let square = towards.iter().zip(&frames).any(|(&t, f)| cad_geom::axis_geom::is_square_to(t, f.leave, SQUARE * t.len()));
+        Ok((!square).then_some(frames))
+    };
     let Some(from_a) = read(a, &line_a, &stations_a, &stations_b)? else { return Ok(None) };
     Ok(read(b, &line_b, &stations_b, &stations_a)?.map(|from_b| [from_a, from_b]))
 }
