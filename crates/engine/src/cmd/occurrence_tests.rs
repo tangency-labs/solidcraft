@@ -998,6 +998,27 @@ fn a_kept_move_takes_the_hold_of_the_weld_along_under_a_captured_drive() {
     assert_at(&s, "Rib:1", [0.0, 0.0, 4.0], "driven");
 }
 
+/// A drive in a design without welds does not go through its parts for the starts that welds carry: a step of a
+/// drag would cost more with each part that does not move. With a weld it does, which shows the count works.
+#[test]
+fn a_drive_without_welds_looks_for_no_welded_starts() {
+    use crate::cmd::joints::solve_counts;
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    for welded in [true, false] {
+        if !welded {
+            let weld = s.doc.welds[0].id;
+            run(&mut s, "weld.delete", json!({"id": weld}));
+        }
+        assert_eq!(s.doc.welds.is_empty(), !welded);
+        solve_counts::take_welded();
+        for (value, quiet) in [(5, false), (9, true)] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value, "quiet": quiet}));
+            assert_at(&s, "Bar:1", [0.0, 0.0, f64::from(value)], "driven");
+        }
+        assert_eq!(solve_counts::take_welded() > 0, welded, "welded {welded}");
+    }
+}
+
 /// A design saved with the welded part already taken too far (#45977) opens with it where the file has it, and it
 /// stays there; moved back by hand it stays too.
 #[test]

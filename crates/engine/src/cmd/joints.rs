@@ -882,7 +882,7 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
             solve_counts::copied();
             let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
             let carried = if adjust_base { Default::default() } else { carried_along(&s.doc, sol) };
-            let with_starts = s.doc.welded_with_starts(&s.model.state());
+            let with_starts = starts_with_welds(&s.doc, &s.model);
             let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, |id| adjust_base || with_starts.contains(&id), s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
@@ -904,7 +904,7 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     }
     // Asked before the occurrences are taken out of the design.
     let carried = carried_along(doc, sol);
-    let with_starts = doc.welded_with_starts(&s.model.state());
+    let with_starts = starts_with_welds(doc, &s.model);
     let mut occurrences = std::mem::take(&mut doc.occurrences);
     let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, |id| with_starts.contains(&id), s);
     // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
@@ -917,6 +917,18 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
 /// Looked for only when the solution has a group nothing fixed reaches: a drag solves many times.
 fn carried_along(doc: &solidcraft_doc::Document, sol: &joints::Solution) -> std::collections::HashSet<u64> {
     if sol.ungrounded.is_empty() { Default::default() } else { doc.carried_by_captures() }
+}
+
+/// The parts whose captured start goes with the joints because welds carry them
+/// ([`solidcraft_doc::Document::welded_with_starts`]). Every step of a drag asks: a design without welds
+/// has none, and neither its parts nor its model are looked at.
+fn starts_with_welds(doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model) -> std::collections::HashSet<u64> {
+    if doc.welds.is_empty() {
+        return Default::default();
+    }
+    #[cfg(test)]
+    solve_counts::welded_looked_for();
+    doc.welded_with_starts(&model.state())
 }
 
 /// A move of an exploded view that follows a part the joints moved: the part, its shown placement,
@@ -6820,6 +6832,17 @@ pub(super) mod solve_counts {
         static COPIES: Cell<usize> = const { Cell::new(0) };
         static WORLDS: Cell<usize> = const { Cell::new(0) };
         static CAM_COUPLINGS: Cell<usize> = const { Cell::new(0) };
+        static WELDED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The parts of a design were gone through for those with a start that welds carry.
+    pub fn welded_looked_for() {
+        WELDED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The times since the last call.
+    pub fn take_welded() -> usize {
+        WELDED.with(|c| c.replace(0))
     }
 
     /// A cam link's table was evaluated in `recoupled`, `recoupled_for` or `cams_left_behind`.

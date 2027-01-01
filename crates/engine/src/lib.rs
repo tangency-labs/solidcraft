@@ -5628,6 +5628,9 @@ impl Session {
     /// a joint may have moved it without, here or in the build that saved the design (#45977).
     /// Whether one changed.
     fn keep_starts_of_welded(&mut self) -> bool {
+        if self.doc.welds.is_empty() {
+            return false;
+        }
         let starts = self.doc.starts_of_welded(&self.model.state());
         if starts.is_empty() {
             return false;

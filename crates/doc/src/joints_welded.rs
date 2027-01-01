@@ -155,8 +155,12 @@ impl Document {
     /// joints as the other parts of the weldment do, which have none: it is where the part stands less
     /// its captured moves ([`Self::starts_of_welded`]).
     pub fn welded_with_starts(&self, st: &ModelState) -> std::collections::HashSet<u64> {
+        // First: a drag asks this on each step, of designs without a weld too.
+        if self.welds.is_empty() {
+            return Default::default();
+        }
         let with_start: BTreeSet<u64> = self.occurrences.iter().filter(|o| o.base_transform.is_some()).map(|o| o.id).collect();
-        if self.welds.is_empty() || with_start.is_empty() {
+        if with_start.is_empty() {
             return Default::default();
         }
         let jointed = self.jointed_from_start();
