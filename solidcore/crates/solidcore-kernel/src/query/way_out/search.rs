@@ -46,6 +46,11 @@ const HOP: f64 = 0.4;
 const KEPT: usize = 16;
 /// The most rounds of looking for a better way for one hollow.
 const ROUNDS: usize = 24;
+/// How often an opening whose bounds leave the asked width open is measured anew, each time so many
+/// times closer, and the share of the points left that each may use up.
+const FINER: usize = 2;
+const TIMES: f64 = 4.0;
+const SHARE: usize = 4;
 
 /// What a search found.
 pub(super) struct Found {
@@ -72,11 +77,14 @@ impl Ord for Key {
     }
 }
 
-/// A hollow already known, with the way out of it.
+/// A place already measured, with the way out of it.
 struct Taken {
-    /// The middle of the largest ball in it.
+    /// The middle of the largest ball there, and its room.
     at: Point3,
+    room: f64,
     neck: Neck,
+    /// Whether it is a hollow of the list, or a part of one; else it lies open.
+    listed: bool,
 }
 
 /// The narrowest place found on a way out.
@@ -169,16 +177,16 @@ pub(super) fn search(
     };
     let mut complete = s.cover()? && s.middles()?;
     s.kept = 0;
-    let mut hollows = s.groups();
-    if hollows.len() > MOST_HOLLOWS {
-        hollows.truncate(MOST_HOLLOWS);
-        complete = false;
-    }
+    s.tree.settle(0);
+    let smallest = s.least * (1.0 + COARSE);
+    complete &= !s.tree.untold(smallest);
+    let hollows = s.groups();
     let mut taken: Vec<Taken> = Vec::new();
     let (mut list, mut sealed) = (Vec::new(), Vec::new());
     let mut tops = HashSet::new();
     for cube in hollows {
-        if s.tree.left == 0 {
+        if s.tree.left == 0 || list.len() >= MOST_HOLLOWS {
+            complete = false;
             break;
         }
         let cube = s.uphill(cube);
@@ -187,10 +195,7 @@ pub(super) fn search(
         }
         // (the same widest place as one already known, like another part of a ring: seen from the
         // cubes alone, before its middle is looked for)
-        let (most, least) = (s.tree.most(cube), s.widest(cube, &taken, false));
-        if least.is_some_and(|(_, _, least)| {
-            least * WIDER >= most && (most < asked || least >= asked * (1.0 - SHORT))
-        }) {
+        if s.drains(cube, s.tree.most(cube), &taken) {
             continue;
         }
         let Some((at, r)) = s.widest_from(cube)? else {
@@ -201,76 +206,96 @@ pub(super) fn search(
             sealed.push((region, ball));
             continue;
         }
-        if taken.iter().any(|t| t.at.distance(at) < HOP * r) {
+        // (the balls of two places that overlap by so much have that room all along between them)
+        let (need, ball_at) = (s.need(r), (at, r));
+        let joined = |t: &Taken| {
+            between((t.at, t.room), ball_at) >= need && (t.listed || t.neck.low >= need)
+        };
+        if taken.iter().any(joined) {
             continue;
         }
-        let cube = s.tree.holding(at);
         // (a passage as wide as what it leaves is no hollow: seen before it is measured)
-        let rough = s
-            .widest(cube, &taken, false)
-            .map_or(0.0, |(_, _, least)| least);
-        let stuck = |neck: f64| r >= asked && neck < asked * (1.0 - SHORT);
-        if rough * WIDER >= r && !stuck(rough) {
+        let cube = s.tree.holding(at);
+        let middle = (s.tree.middle(cube), s.tree.room(cube));
+        if between(ball_at, middle) >= need && s.drains(cube, r, &taken) {
             continue;
         }
         // (a way proved to have this room all along leaves no hollow)
-        let goal = if r >= asked {
-            asked.max(r / WIDER)
+        let goal = if s.fits(r) {
+            s.asked.max(r / WIDER)
         } else {
             r / WIDER
         };
-        let (neck, end) = s.neck(at, &taken, goal)?;
-        if neck.low >= goal {
-            continue;
+        let (own, end) = s.neck(at, &taken, goal)?;
+        // The way on from a place already known is the way out of that one.
+        let on = end.and_then(|e| taken.get(e));
+        let neck = on.map_or(own, |on| narrower(&own, &on.neck));
+        let part = on.is_some_and(|on| on.listed);
+        let way = if part { own } else { neck };
+        let there = way.place.map_or(way.low, |(_, _, room)| room);
+        // (measured as closely as it is asked, the narrowest place itself decides)
+        let open = way.low >= goal
+            || (there * WIDER > r
+                && there - way.low <= s.eps()
+                && (!s.fits(r) || way.low >= s.enough()));
+        if !open {
+            list.push(s.cavity(ball, &neck));
         }
-        let own = neck.place.map_or(neck.low, |(_, _, room)| room);
-        if own * WIDER > r && !stuck(own) {
-            continue;
-        }
-        // The way on from a hollow already known is the way out of that one.
-        let neck = match end.and_then(|e| taken.get(e)) {
-            Some(on) => narrower(&neck, &on.neck),
-            None => neck,
-        };
-        taken.push(Taken { at, neck });
-        list.push(s.cavity(ball, &neck));
+        taken.push(Taken {
+            at,
+            room: r,
+            neck,
+            listed: part || !open,
+        });
     }
     complete &= s.tree.left > 0;
     Ok(Found {
         list,
         sealed,
-        smallest: 2.0 * asked * SMALLEST * (1.0 + COARSE),
+        smallest: 2.0 * smallest,
         complete,
     })
+}
+
+/// The least room there can be on the straight way between two points, from the room at both.
+///
+/// It is no less than half of what the two balls have over the way's length. Nor can the body come
+/// close to the middle of a short way: for a point `m` of it, `x` from `p` and `y` from `q`, and any
+/// point `o` of the body, `|om|² = (y |op|² + x |oq|²) / (x + y) - x y` (Stewart's theorem), and
+/// `|op|`, `|oq|` are no less than the room at `p` and `q`.
+fn between(p: (Point3, f64), q: (Point3, f64)) -> f64 {
+    let ((a, b), long) = ((p.1, q.1), p.0.distance(q.0));
+    let half = (a + b - long) / 2.0;
+    if a <= 0.0 || b <= 0.0 || long <= 0.0 {
+        return half.min(a).min(b);
+    }
+    let more = (b * b - a * a) / long;
+    let x = ((long - more) / 2.0).max(0.0).min(long);
+    let square = a * a + more * x - x * (long - x);
+    half.max(square.max(0.0).sqrt()).min(a).min(b)
 }
 
 /// The way through `a` and then `b`.
 fn narrower(a: &Neck, b: &Neck) -> Neck {
     let room = |n: &Neck| n.place.map_or(0.0, |(_, _, r)| r);
     let place = if room(a) <= room(b) { a.place } else { b.place };
+    // A way off that does not come through the place `b` leads from is no wider than `a.high`. Were
+    // it wider than `b.high` while that place can be reached through more room than `b.high`, it
+    // would be a way out from there wider than `b.high` too, and there is none.
+    let high = if a.low > b.high { b.high } else { a.high };
     Neck {
         place,
         low: a.low.min(b.low),
-        high: a.high.min(b.high),
+        high,
     }
 }
 
 impl Search<'_> {
     fn cavity(&self, ball: (Point3, f64), neck: &Neck) -> Cavity {
-        let enough = self.asked * (1.0 - SHORT);
-        let known = neck
-            .place
-            .is_some_and(|(_, _, r)| neck.high <= r + self.eps());
-        let verdict = if neck.low >= enough {
+        let verdict = if neck.low >= self.enough() {
             Verdict::WideEnough
-        } else if neck.high < enough {
+        } else if neck.high < self.enough() {
             Verdict::TooNarrow
-        } else if known {
-            // Measured as closely as it is asked: the place itself decides.
-            match neck.place {
-                Some((_, _, r)) if r >= enough => Verdict::WideEnough,
-                _ => Verdict::TooNarrow,
-            }
         } else {
             Verdict::Unknown
         };
@@ -287,6 +312,49 @@ impl Search<'_> {
             opening,
             at_most,
             faces: Vec::new(),
+        }
+    }
+
+    /// The least room that counts as the asked one.
+    fn enough(&self) -> f64 {
+        self.asked * (1.0 - SHORT)
+    }
+
+    /// Whether a ball as large as asked fits where the largest is `r`, more than just.
+    fn fits(&self, r: f64) -> bool {
+        r > self.asked * (1.0 + SHORT)
+    }
+
+    /// The room a way from a place with room `r` has to have all along, for the place to be no
+    /// hollow of its own.
+    fn need(&self, r: f64) -> f64 {
+        if self.fits(r) {
+            (r / WIDER).max(self.enough())
+        } else {
+            r / WIDER
+        }
+    }
+
+    /// Whether the cubes alone prove that a ball of radius `r` in cube `i` is in no hollow of its
+    /// own: a way out, or to a place of `taken` that lies open or is a part of a hollow listed.
+    fn drains(&self, i: usize, r: f64, taken: &[Taken]) -> bool {
+        let Some((path, end, _)) = self.widest(i, taken, false) else {
+            return false;
+        };
+        let (need, t) = (self.need(r), &self.tree);
+        let cube = |i: usize| (t.middle(i), t.room(i));
+        let all_along = path.windows(2).all(|w| match w {
+            [a, b] => between(cube(*a), cube(*b)) >= need,
+            _ => true,
+        });
+        let Some(last) = path.last().map(|&l| cube(l)).filter(|_| all_along) else {
+            return false;
+        };
+        match end {
+            End::Outside => last.1 - last.0.distance(t.way_off(last.0)) >= need,
+            End::Taken(n) => taken.get(n).is_some_and(|t| {
+                between(last, (t.at, t.room)) >= need && (t.listed || t.neck.low >= need)
+            }),
         }
     }
 
@@ -426,7 +494,7 @@ impl Search<'_> {
                     }
                     let there = t.room(n);
                     // What the ball has at least all along the way there.
-                    let least = (room + there - far) / 2.0;
+                    let least = between((at, room), (t.middle(n), there));
                     if there > best.0 && (room < self.asked || least >= self.asked) {
                         best = (there, n);
                     }
@@ -463,7 +531,10 @@ impl Search<'_> {
                         })
                     })
                     .collect();
-                let known = ask(self.room, &points, &mut self.tree.left)?;
+                let mut known = ask(self.room, &points, &mut self.tree.left)?;
+                for (known, p) in known.iter_mut().zip(&points) {
+                    *known = known.beside(*p, at);
+                }
                 open = kept(&points, &known, side * crate::math::SQRT3, &mut best);
                 // (far from the middle of a hollow any larger ball will do to go on from)
                 if best.1 > at.1 * 1.05 {
@@ -473,10 +544,15 @@ impl Search<'_> {
             if best.1 <= at.1 + self.close {
                 return Ok(Some(best));
             }
+            let need = if self.fits(at.1) {
+                (at.1 * 0.99).max(self.enough())
+            } else {
+                at.1 * 0.99
+            };
             let least = self
-                .narrowest(&[at.0, best.0], self.close, at.1 * 0.99)?
+                .narrowest(&[at.0, best.0], self.close, need)?
                 .map_or(0.0, |(low, _, _)| low);
-            if least < at.1 * 0.99 {
+            if least < need {
                 return Ok(Some(at));
             }
             at = best;
@@ -534,15 +610,44 @@ impl Search<'_> {
         None
     }
 
-    /// The narrowest place on the widest way from `from` out, or into a hollow of `taken`; the first
-    /// one found for a way with room `goal` all along.
+    /// The narrowest place on the widest way from `from` out, or to a place of `taken`; the first
+    /// one found for a way with room `goal` all along. Where its bounds leave open whether it is as
+    /// wide as asked, it is measured more closely.
     fn neck(&mut self, from: Point3, taken: &[Taken], goal: f64) -> Result<(Neck, Option<usize>)> {
-        let mut best = Neck {
+        let none = Neck {
             place: None,
             low: 0.0,
             high: f64::INFINITY,
         };
-        let mut end = None;
+        let mut found = self.measured(from, taken, goal, (none, None))?;
+        let close = self.close;
+        for _ in 0..FINER {
+            let (best, _) = &found;
+            let open = best.low < self.enough() && best.high >= self.enough();
+            // (only one measured as closely as it was asked: the others stay open for other reasons)
+            let near = |(_, _, room): (Point3, Vec3, f64)| best.high <= room + 2.0 * self.eps();
+            if !open || best.low >= goal || !best.place.is_some_and(near) {
+                break;
+            }
+            self.close /= TIMES;
+            let left = self.tree.left;
+            self.tree.left = left / SHARE;
+            let some = self.tree.left;
+            found = self.measured(from, taken, goal, found)?;
+            self.tree.left = left - (some - self.tree.left.min(some));
+        }
+        self.close = close;
+        Ok(found)
+    }
+
+    /// [`Self::neck`], measured to [`Self::close`], from what is known of it.
+    fn measured(
+        &mut self,
+        from: Point3,
+        taken: &[Taken],
+        goal: f64,
+        (mut best, mut end): (Neck, Option<usize>),
+    ) -> Result<(Neck, Option<usize>)> {
         let mut closer = CLOSER;
         // The narrowest places of the ways measured so far, and the room there.
         let mut tried: Vec<(Point3, f64)> = Vec::new();
@@ -575,8 +680,7 @@ impl Search<'_> {
                 break;
             };
             best.high = high;
-            let enough = self.asked * (1.0 - SHORT);
-            let known = best.low >= enough || high < enough;
+            let known = best.low >= self.enough() || high < self.enough();
             let close = if known {
                 (room * NEAR).max(room + self.eps())
             } else {
@@ -765,6 +869,7 @@ impl Search<'_> {
         let mut held: Option<(Point3, f64)> = None;
         let last = way.len().saturating_sub(1);
         for (i, (p, k)) in way.iter().zip(known).enumerate() {
+            let k = held.map_or(k, |by| k.beside(*p, by));
             let room = if let Known::Room(r) = k { r } else { 0.0 };
             if i == last || held.is_none_or(|(q, r)| p.distance(q) > 0.5 * r.min(room)) {
                 out.push(*p);
@@ -784,7 +889,17 @@ impl Search<'_> {
             Known::Room(r) => r,
             _ => 0.0,
         };
-        let rooms: Vec<f64> = self.again(way)?.into_iter().map(room).collect();
+        let mut known = self.again(way)?;
+        let mut by = None;
+        for (p, k) in way.iter().zip(&mut known) {
+            *k = by.map_or(*k, |by| k.beside(*p, by));
+            by = Some((*p, room(*k)));
+        }
+        for (p, k) in way.iter().zip(&mut known).rev() {
+            *k = by.map_or(*k, |by| k.beside(*p, by));
+            by = Some((*p, room(*k)));
+        }
+        let rooms: Vec<f64> = known.into_iter().map(room).collect();
         let mut best = rooms.iter().copied().fold(f64::INFINITY, f64::min);
         let mut low = f64::INFINITY;
         // Stretches: the part of the way, from and to on it, and the room at both.
@@ -807,10 +922,9 @@ impl Search<'_> {
         while !open.is_empty() {
             let mut split = Vec::new();
             for (i, t, r) in open {
-                let long = on(i, 1.0).distance(on(i, 0.0)) * (t[1] - t[0]);
-                let least = (r[0] + r[1] - long) / 2.0;
+                let least = between((on(i, t[0]), r[0]), (on(i, t[1]), r[1]));
                 if least >= goal.min(best - close) || points.len() > MOST || self.tree.left == 0 {
-                    low = low.min(least.min(r[0]).min(r[1]));
+                    low = low.min(least);
                 } else {
                     split.push((i, t, r));
                 }
@@ -822,7 +936,10 @@ impl Search<'_> {
             let known = self.again(&middles)?;
             open = Vec::new();
             for ((i, t, r), k) in split.into_iter().zip(known) {
-                let (m, there) = ((t[0] + t[1]) / 2.0, room(k));
+                let m = (t[0] + t[1]) / 2.0;
+                let p = on(i, m);
+                let there = (t.iter().zip(&r)).fold(k, |k, (t, r)| k.beside(p, (on(i, *t), *r)));
+                let there = room(there);
                 best = best.min(there);
                 points.push((i, m, there));
                 open.push((i, [t[0], m], [r[0], there]));
@@ -945,9 +1062,11 @@ impl Search<'_> {
                     break;
                 };
                 (points, known) = (rest, others);
+                let beside = |(k, p): (&Known, &Point3)| k.beside(*p, item.start);
+                let said: Vec<Known> = said.iter().zip(own).map(beside).collect();
                 item.open = kept(
                     own,
-                    said,
+                    &said,
                     item.side * std::f64::consts::SQRT_2,
                     &mut item.best,
                 );
@@ -982,4 +1101,28 @@ fn kept(
     open.sort_by(|a, b| b.1.total_cmp(&a.1));
     open.truncate(KEPT);
     open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{narrower, Neck};
+
+    /// A way off through a second place: no wider than proved for both, and the second's bound holds
+    /// only where the way there is proved wider than that; else another way round it may be wider.
+    #[test]
+    fn a_bound_past_a_second_place_holds_for_all_ways() {
+        let neck = |low, high| Neck {
+            place: None,
+            low,
+            high,
+        };
+        for (to, on, low, high) in [
+            ((1.0, 1.5), (2.0, 2.1), 1.0, 1.5),
+            ((1.9, 2.5), (2.0, 2.1), 1.9, 2.5),
+            ((2.2, 2.5), (2.0, 2.1), 2.0, 2.1),
+        ] {
+            let both = narrower(&neck(to.0, to.1), &neck(on.0, on.1));
+            assert_eq!((both.low, both.high), (low, high));
+        }
+    }
 }

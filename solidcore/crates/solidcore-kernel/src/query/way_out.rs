@@ -19,6 +19,11 @@
 //!   the verdict is [`Verdict::Unknown`]. "Proved" is for distances the kernel's closest-point
 //!   solve gives right.
 //! - **Not listed:** a hollow in which no ball of [`Cavities::smallest`] has room.
+//!   Nor one that is a hollow only because a ball as wide as asked is held in it, by a place less than
+//!   about 2 % narrower than the largest ball there: the cubes of the search do not tell it from an
+//!   even passage.
+//! - **Nothing passed over in silence:** where the kernel does not tell on which side of the body a
+//!   place lies, and the places beside it do not either, the search is not [`Cavities::complete`].
 //!
 //! Outside the body's box a ball moves straight away and the room only grows: a way ends on the box.
 

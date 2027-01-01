@@ -248,6 +248,127 @@ fn too_few_points_leave_it_open() {
     assert!(!found.unwrap().complete);
 }
 
+/// A hole across the middle of the cube's floor: `side` wide, but `narrow` from `z` on for `high`.
+fn holed(side: f64, narrow: f64, z: f64, high: f64) -> Vec<[[f64; 3]; 2]> {
+    let part = |side: f64, low: f64, high: f64| {
+        let (a, b) = (15.0 - side / 2.0, 15.0 + side / 2.0);
+        [[a, a, low], [b, b, high]]
+    };
+    vec![
+        HOLLOW,
+        part(narrow, -1.0, 6.0),
+        part(side, -1.0, z),
+        part(side, z + high, 6.0),
+    ]
+}
+
+/// The bounds over the way decide, not a place beside its narrowest: with 4 mm asked and 3.996 mm
+/// enough, a hole of 3.9964 mm that is 3.9955 mm wide for 0.1 mm is not wide enough. A plain hole
+/// close to that width is told apart on both sides of it.
+#[test]
+fn the_bounds_decide_and_not_a_place_near_the_narrowest() {
+    for (side, narrow, verdict) in [
+        (3.9964, 3.9955, Verdict::TooNarrow),
+        (3.9955, 3.9955, Verdict::TooNarrow),
+        (3.994, 3.994, Verdict::TooNarrow),
+        (3.9965, 3.9965, Verdict::WideEnough),
+        (3.998, 3.998, Verdict::WideEnough),
+    ] {
+        let found = of_blocks(CUBE, &holed(side, narrow, 0.1, 0.1), 4.0);
+        let [one] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        opens(one, narrow, verdict);
+    }
+    // just at what is enough the bounds can't part: that is said, and the bounds hold the width
+    let found = of_blocks(CUBE, &holed(3.996, 3.996, 0.1, 0.1), 4.0);
+    assert_eq!(found.len(), 1);
+    opens(&found[0], 3.996, Verdict::Unknown);
+}
+
+/// A ball as wide as asked that fits into a place and can't leave it is never passed over, wherever
+/// the cubes of the search lie: a passage 4.3 mm wide between two walls 0.02 mm thick, each with a
+/// hole of 3.9 mm in it.
+#[test]
+fn a_ball_held_between_thin_walls_is_listed() {
+    for i in 0..12 {
+        let at = 11.0 + 0.137 * f64::from(i);
+        let part = |side: f64, low: f64, high: f64| {
+            let (a, b) = (15.03 - side / 2.0, 15.03 + side / 2.0);
+            [[a, a, low], [b, b, high]]
+        };
+        let cuts = [
+            part(3.9, -1.0, 31.0),
+            part(4.3, -1.0, at),
+            part(4.3, at + 0.02, at + 4.7),
+            part(4.3, at + 4.72, 31.0),
+        ];
+        let found = of_blocks(CUBE, &cuts, 4.0);
+        let [one] = found.as_slice() else {
+            panic!("{at}: {found:?}")
+        };
+        let place = opens(one, 3.9, Verdict::TooNarrow);
+        assert!(place.z > at - 0.1 && place.z < at + 4.8, "{place:?}");
+    }
+}
+
+/// [`Blocks`] that leaves out what it knows of some points: nothing for 2, the side for 1.
+struct Unsure(Blocks, fn(&Point3) -> u8);
+
+impl Room for Unsure {
+    fn at(&mut self, points: &[Point3]) -> Result<Vec<Known>> {
+        let known = self.0.at(points)?;
+        let less = |(k, p): (Known, &Point3)| match (k, (self.1)(p)) {
+            (_, 2) => Known::Nothing,
+            (Known::Room(r), 1) => Known::Apart(r.abs()),
+            _ => k,
+        };
+        Ok(known.into_iter().zip(points).map(less).collect())
+    }
+
+    fn closed_round(&mut self, _: Point3) -> Result<Option<usize>> {
+        Ok(None)
+    }
+}
+
+/// A hollow whose points have no side is not passed over in silence: the search is then not complete.
+/// Where the points beside tell it, it is found as ever.
+#[test]
+fn points_without_a_side_hide_no_hollow() {
+    fn inside(p: &Point3) -> bool {
+        p.to_array().iter().all(|x| (5.0..=25.0).contains(x))
+    }
+    let mut left = vec![[[0.0; 3], CUBE]];
+    for cut in holed(2.0, 2.0, 1.0, 1.0) {
+        left = left.into_iter().flat_map(|b| without(b, cut)).collect();
+    }
+    let found = |told: fn(&Point3) -> u8| {
+        let mut room = Unsure(Blocks(left.clone()), told);
+        let high = Point3::from_array(CUBE);
+        search(&mut room, Point3::ZERO, high, 2.0, 3_000_000).unwrap()
+    };
+    assert!(!found(|p| u8::from(inside(p))).complete);
+    assert!(!found(|p| 2 * u8::from(inside(p))).complete);
+    // (every second point, without any order, and all between 20 and 25 mm up)
+    let half = found(|p| {
+        let mixed = |all: u64, x: f64| (all ^ x.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = p.to_array().into_iter().fold(0, mixed);
+        u8::from(mixed >> 63 == 0 || (20.0..25.0).contains(&p.z))
+    });
+    assert!(half.complete);
+    let [one] = half.list.as_slice() else {
+        panic!("{:?}", half.list)
+    };
+    // (where no side is told at all the bound below stays wide: the others hold the hole's width)
+    assert_eq!(one.verdict, Verdict::TooNarrow, "{one:?}");
+    let opening = one.opening.unwrap();
+    assert!((opening.width - 2.0).abs() < 4e-3, "{one:?}");
+    assert!(
+        opening.at_least <= 2.0 + 4e-5 && one.at_most.unwrap() >= 2.0 - 1e-9,
+        "{one:?}"
+    );
+}
+
 fn block(k: &mut Kernel, at: [f64; 3], size: [f64; 3]) -> Brep {
     create_box(k, Point3::from_array(at), size[0], size[1], size[2]).unwrap()
 }

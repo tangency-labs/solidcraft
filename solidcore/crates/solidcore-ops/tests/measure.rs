@@ -3982,16 +3982,38 @@ fn cavities_of_a_hollow_cube_have_the_width_of_its_hole() {
             near(width, 20.0, 1e-2) && near(middle[0], 15.0, 0.1),
             "{one:?}"
         );
-        assert_eq!(one.outline.len(), 3);
+        // (a circle: enough points, and back where it began)
+        let closed = |line: &[[f64; 3]]| line.len() > 8 && line.first() == line.last();
+        assert!(
+            one.outline.len() == 3 && one.outline.iter().all(|l| closed(l)),
+            "{one:?}"
+        );
         assert!(one.outline.iter().flatten().all(|p| {
             let d = [0, 1, 2].map(|a| p[a] - middle[a]);
             near(root(d.iter().map(|x| x * x).sum()), width / 2.0, 1e-9)
         }));
         match (&one.opening, radius) {
             (None, None) => {
-                assert_eq!(one.faces.len(), 6);
-                // the hollow's own sides: each face's vertices lie between 5 and 25
-                assert!(one.faces.iter().all(|&f| f < before.faces.len()));
+                // the hollow's own sides: those its six walls' middles lie on
+                let on = |p: [f64; 3]| {
+                    (0..order.faces.len())
+                        .filter(|&f| b.point_on_face(&order, f, p, 1e-6).unwrap().is_some())
+                        .collect::<Vec<_>>()
+                };
+                let walls = [0, 1, 2].into_iter().flat_map(|axis| {
+                    [5.0, 25.0].map(|at| {
+                        let mut p = [15.0; 3];
+                        p[axis] = at;
+                        p
+                    })
+                });
+                let mut walls: Vec<usize> = walls.flat_map(on).collect();
+                walls.sort_unstable();
+                walls.dedup();
+                let mut faces = one.faces.clone();
+                faces.sort_unstable();
+                assert_eq!(walls.len(), 6, "{walls:?}");
+                assert_eq!(faces, walls);
             }
             (Some(o), Some(r)) => {
                 assert!(
@@ -4005,7 +4027,7 @@ fn cavities_of_a_hollow_cube_have_the_width_of_its_hole() {
                 );
                 assert!(near(o.along[2], -1.0, 1e-3), "out through the floor: {o:?}");
                 assert!(o.rim.iter().all(|p| near(p[2], o.at[2], 1e-2)), "{o:?}");
-                assert_eq!(o.rim.first(), o.rim.last());
+                assert!(closed(&o.rim), "{o:?}");
             }
             _ => panic!("{one:?}"),
         }

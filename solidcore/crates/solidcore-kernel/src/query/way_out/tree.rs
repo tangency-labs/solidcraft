@@ -10,6 +10,8 @@ use crate::{Result, SolidError};
 
 /// How deep a cube may be halved. Its place is counted in cubes of this depth.
 pub(super) const DEEPEST: u8 = 30;
+/// The share of a ball's radius within which a point is sure to lie in it.
+const SURE: f64 = 0.999;
 /// Points asked for in one call: often enough to stop, few enough calls to make each cheap.
 const BATCH: usize = 8192;
 
@@ -34,6 +36,17 @@ pub(super) enum Known {
     Nothing,
     /// The cube is outside the body's box.
     Outside,
+}
+
+impl Known {
+    /// What this, known of `p`, comes to beside a point off the material and the room there: one of
+    /// the two balls that the body leaves free holds the other's middle, so both are on one side.
+    pub(super) fn beside(self, p: Point3, (q, room): (Point3, f64)) -> Known {
+        match self {
+            Known::Apart(r) if room > 0.0 && p.distance(q) < SURE * r.max(room) => Known::Room(r),
+            known => known,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +271,56 @@ impl Tree {
                 cube.known = known;
             }
         }
+        self.settle(first);
         Ok(done)
+    }
+
+    /// Tells the side of the whole cubes from number `first` on whose distance alone is known, and of
+    /// their neighbours, by the cubes beside them: two middles of which one lies nearer to the other
+    /// than any face does are on one side.
+    pub(super) fn settle(&mut self, first: usize) {
+        let apart = |t: &Self, i: usize| match t.cube(i).known {
+            Known::Apart(r) if t.cube(i).parts == 0 => Some(r),
+            _ => None,
+        };
+        let mut open: Vec<usize> = (first..self.cubes.len())
+            .filter(|&i| apart(self, i).is_some())
+            .collect();
+        let mut near = Vec::new();
+        while let Some(i) = open.pop() {
+            let Some(r) = apart(self, i) else { continue };
+            self.beside(i, &mut near);
+            let side = near.iter().find_map(|&n| match self.cube(n).known {
+                Known::Room(there) if there != 0.0 => {
+                    let far = self.middle(i).distance(self.middle(n));
+                    (far < SURE * r.max(there.abs())).then_some(there > 0.0)
+                }
+                _ => None,
+            });
+            if let (Some(off), Some(cube)) = (side, self.cubes.get_mut(i)) {
+                cube.known = Known::Room(if off { r } else { -r });
+                open.extend(near.iter().copied().filter(|&n| apart(self, n).is_some()));
+            }
+        }
+    }
+
+    /// Whether a ball of radius `least` may be about a middle in a cube of which no side is known.
+    pub(super) fn untold(&self, least: f64) -> bool {
+        let mut near = Vec::new();
+        self.whole().any(|i| match self.cube(i).known {
+            Known::Room(_) | Known::Outside => false,
+            Known::Apart(_) => self.most(i) >= least,
+            Known::Nothing => {
+                self.beside(i, &mut near);
+                let most = near.iter().filter_map(|&n| match self.cube(n).known {
+                    Known::Room(r) | Known::Apart(r) => {
+                        Some(r.abs() + self.middle(i).distance(self.middle(n)))
+                    }
+                    Known::Nothing | Known::Outside => None,
+                });
+                most.fold(f64::INFINITY, f64::min) + self.reach(i) >= least
+            }
+        })
     }
 
     /// The whole cube `p` is in.
