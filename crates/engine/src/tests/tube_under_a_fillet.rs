@@ -2840,6 +2840,28 @@ fn a_foot_blend_of_another_height_over_a_bent_pocket_ends_on_its_leaning_walls()
     }
 }
 
+/// A bent pocket whose walls lean in, so that its arm of 4 mm would run out 14.2 over the floor, under a
+/// fillet of 5: the walls go on up through it, and as far up in a part that is turned 45 degrees in
+/// space, whose fillet fills a box that reaches higher over the floor than that.
+#[test]
+fn a_foot_fillet_over_a_narrowing_pocket_is_the_same_in_a_turned_part() {
+    let bent = [[14.0, -20.0], [24.0, -20.0], [24.0, -15.0], [18.0, -15.0], [18.0, -11.0], [14.0, -11.0]];
+    let lean = -(8.0_f64.to_radians().det_tan());
+    let pocket = Opening { near: 1.0, far: 10.0, wide: [4.0, 10.0], widens: 5.0, round: 0.0, out: [lean; 2] };
+    let half = 0.5_f64.sqrt();
+    for (turned, foot) in [(false, [3.0, -10.0, 10.0]), (true, [13.0 * half, -10.0, 7.0 * half])] {
+        let mut s = stepped_over(&bent, 0.0, 6.0, 8.0);
+        let before = volume(&mut s);
+        if turned {
+            run(&mut s, "solid.move", json!({"bodies": ["P"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "45 deg"}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [foot], "radius": 5}));
+        let want = before + 1000.0 * (1.0 - PI / 4.0) - pocket.leaves_open(round_section(5.0, 5.0));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "turned {turned}: {got} against {want}");
+    }
+}
+
 /// Over a pocket with straight walls and a chamfer round its mouth the blend stays open straight up
 /// from the mouth, as over a countersink (#40756): it is the chamfer that leans there, not the walls.
 #[test]
