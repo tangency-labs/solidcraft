@@ -23521,6 +23521,28 @@ fn curved_beads_that_share_a_whole_end_are_sewn_w807ends() {
     assert!(super::shared_ends::joined(&pieces).is_none(), "they meet by a part of an end too");
 }
 
+/// W210: two beads that share a whole end are sewn too where the end has more corners on the one side than on the other, on a straight
+/// edge: a bead in strips beside one in a single strip. An end that takes only a part of that edge is not the same.
+#[test]
+fn beads_are_sewn_where_one_end_has_more_corners_on_a_straight_edge_w210() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let bead = |[from, to]: [f64; 2], corners: &[[f64; 2]]| {
+        let outer = Loop2::polygon(&corners.iter().map(|&[y, z]| Vec2::new(y, z)).collect::<Vec<_>>());
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer, holes: Vec::new() }], from, to).unwrap()
+    };
+    let (plain, strips) = ([[0.0, 0.0], [3.0, 0.0], [0.0, 3.0]], [[0.0, 0.0], [3.0, 0.0], [2.0, 1.0], [1.0, 2.0], [0.0, 3.0]]);
+    let pieces = [bead([0.0, 10.0], &plain), bead([10.0, 20.0], &strips)];
+    assert_eq!(pieces[1].edge_count(), 15, "the corners on the straight edge are kept");
+    let sewn = super::shared_ends::joined(&pieces).expect("they share a whole end");
+    assert_eq!(sewn.len(), 1);
+    // 4.5 mm2 along 20
+    let volume = solidcraft_kernel::measure(&sewn[0]).unwrap().volume;
+    assert!(sewn[0].open_edge_count().unwrap() == 0 && (volume - 90.0).abs() < 1e-6, "{volume}");
+    let part = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 3.0]];
+    assert!(super::shared_ends::joined(&[bead([0.0, 10.0], &plain), bead([10.0, 20.0], &part)]).is_none(), "a part of the end only");
+}
+
 /// W108: the questions of one click read the picked joint once between them and are answered as each
 /// alone, nothing kept after; a part clear of a point is told so as near its box as the reach.
 #[test]
