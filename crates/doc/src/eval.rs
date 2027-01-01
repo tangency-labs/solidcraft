@@ -44139,6 +44139,7 @@ fn eval_feature_on_any(
         };
         result = kernel::held_kernel::instead(attempt, Result::is_ok);
         left_short = short;
+        left_short.extend(nearest.notes());
     }
     if result.is_ok() {
         left_short.into_iter().for_each(|note| append_warning(warning, note));

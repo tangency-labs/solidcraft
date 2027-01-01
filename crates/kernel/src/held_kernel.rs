@@ -207,6 +207,27 @@ pub(crate) fn offer<T>(
     asked(what, ask, false)
 }
 
+/// Operation `what` on `bodies` kept from the kernel the route asks for it, `why` its interface can't
+/// carry this one (after the kernel's name: `isn't asked …`): counted and logged as one it doesn't
+/// take, since solidcore runs it all the same, but in those words, for the kernel declined nothing.
+/// `None` when no kernel is asked for `what`, solidcore holds the bodies in work on another kernel, or
+/// solidcore may run it; `Some(Err(..))` when the run refuses solidcore's answer, as for [`ask`], or
+/// the bodies are of two kernels, as for [`holds_all`].
+#[cfg(feature = "solidcore")]
+pub(crate) fn withheld<T>(bodies: &[&crate::Body], what: &str, why: &str) -> Option<crate::Result<T>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    match runner(bodies, what) {
+        Ok(Runner::Asked) => {}
+        Ok(Runner::Solidcore) => return None,
+        Err(refused) => return Some(Err(refused)),
+    }
+    let name = solidcraft_kernel_api::asked::active_for(what)?.backend().0;
+    FAILED.with(|f| f.borrow_mut().take());
+    counted_with(what, name, Outcome::Declined, Some(why));
+    fell_back(&format!("{what}: {name} {why}"));
+    (fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why: why.to_owned() }))
+}
+
 /// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
 /// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
 /// the run's fallback policy: a miss is a cache miss, and the design replays.

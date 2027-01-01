@@ -85,7 +85,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_trim")
         .contract(&SURFACE_TRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end; default every curve), direction?: normal|face_normal|[x,y,z] (swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), or a list of surfaces [names] (every surface, `body` included, trimmed by each of the others as two are), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; with a list in `with`, one such entry per surface, in order; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone, as a Stitch of the kept pieces makes it: where a piece ends on the middle or a seam of another, whose edge there already joins two faces, the faces are not all joined and the warning says so; refused where they meet along no edge, or where several surfaces don't all join into one)", feature_common_doc!())),
+        .params(concat!("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end; default every curve), direction?: normal|face_normal|[x,y,z] (swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), or a list of surfaces [names] (every surface, `body` included, trimmed by each of the others as two are), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; with a list in `with`, one such entry per surface, in order; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet; where both stop short and neither reaches the other as it is, both are continued until they meet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone, as a Stitch of the kept pieces makes it: where a piece ends on the middle or a seam of another, whose edge there already joins two faces, the faces are not all joined and the warning says so; refused where they meet along no edge, or where several surfaces don't all join into one)", feature_common_doc!())),
     CommandSpec::new("surface.extrude", "Surface Extrude", crate::checked!("surface.extrude", surface_extrude)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_extrude")
@@ -17281,6 +17281,350 @@ mod tests {
         assert_eq!((l.face_count(), l.edge_count()), (2, 10), "sewn under both ends");
         let want = 20.0 * 24.0_f64.sqrt() + 30.0 * (std::f64::consts::PI + 2.0 * 0.2_f64.det_asin());
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
+    }
+
+    /// A sheet `name` 10 high on the fit-point spline through `points` of XY.
+    fn splined(s: &mut Session, name: &str, points: serde_json::Value) {
+        run(s, "sketch.create", json!({"name": format!("S{name}"), "plane": "XY"}));
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": 10, "body_name": name}));
+    }
+
+    /// `A` and `B` as `build` makes them, trimmed by each other: extended by hand first by
+    /// `by` (at each one's edge through the points `edges`), without `extend`; then as they are,
+    /// both short, with `extend`, `A` first and `B` first. All three stitched: one sheet of two
+    /// faces, of one area. Both naturally extended surfaces are the same surface however far
+    /// they run, so where they meet is the same line. An extension by a distance keeps it square
+    /// to the edge all along, so past an edge that isn't straight it can run out over the sheet's
+    /// own height, which one up to another surface doesn't: `heights`, where given, are the z the
+    /// result by hand is trimmed to. The one asked to extend, `A` first.
+    fn met_as_by_hand(
+        build: impl Fn(&mut Session),
+        edges: [[f64; 3]; 2],
+        by: f64,
+        [on_a, on_b]: [[f64; 3]; 2],
+        heights: Option<[f64; 2]>,
+    ) -> Session {
+        let made = |hand: bool, [body, with]: [&str; 2], [keep, keep_with]: [[f64; 3]; 2]| {
+            let mut s = Session::default();
+            build(&mut s);
+            if hand {
+                for (name, edge) in ["A", "B"].iter().zip(edges) {
+                    run(&mut s, "surface.extend", json!({"body": name, "edges": [edge], "distance": by}));
+                }
+            }
+            let trim = json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": !hand, "stitch": true});
+            let out = run(&mut s, "surface.trim", trim);
+            assert!(out["warning"].is_null(), "{out}");
+            for z in heights.into_iter().flatten().filter(|_| hand) {
+                run(&mut s, "surface.trim", json!({"body": body, "plane": {"origin": [0, 0, z], "normal": [0, 0, 1]}, "keep": keep}));
+            }
+            assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), 2);
+            let whole = area(&s, body);
+            (s, whole)
+        };
+        let (_, by_hand) = made(true, ["A", "B"], [on_a, on_b]);
+        let (_, swapped) = made(false, ["B", "A"], [on_b, on_a]);
+        let (s, asked) = made(false, ["A", "B"], [on_a, on_b]);
+        for (what, got) in [("A first", asked), ("B first", swapped)] {
+            assert!((got - by_hand).abs() < 1e-6 * by_hand, "{what}: {got} against {by_hand} by hand");
+        }
+        s
+    }
+
+    /// #36989's script: two sheets on splines, each 5 short of the corner between them, trimmed by
+    /// each other with `extend` and stitched. Both are continued until they meet, as when both are
+    /// extended 8 by hand first, whichever is picked first; 7 edges, the corner's shared.
+    #[test]
+    fn mutual_trim_extends_two_spline_sheets_that_both_stop_short() {
+        let build = |s: &mut Session| {
+            splined(s, "A", json!([[5, 0], [10, 0.5], [15, 0]]));
+            splined(s, "B", json!([[0, 5], [0.5, 10], [0, 15]]));
+        };
+        let s = met_as_by_hand(build, [[5.0, 0.0, 5.0], [0.0, 5.0, 5.0]], 8.0, [[10.0, 0.5, 5.0], [0.5, 10.0, 5.0]], None);
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.edge_count(), 7);
+    }
+
+    /// #36989's second script: two sheets lofted through four splines each, curved both ways, each
+    /// 50 short of the corner. As when both are extended 80 by hand first and trimmed to the sheets'
+    /// own height, z = 0…100: by hand they run out to z = −1.69 and 101.69 at the corner.
+    #[test]
+    fn mutual_trim_extends_two_lofted_sheets_that_both_stop_short() {
+        let build = |s: &mut Session| {
+            for (name, mirrored) in [("A", false), ("B", true)] {
+                let mut sections = Vec::new();
+                for (k, (z, up)) in [(0.0, 0.0), (33.0, 5.3064), (67.0, 5.3064), (100.0, 0.0)].into_iter().enumerate() {
+                    let bow = 64.0 / 9.0;
+                    let row = [(50.0, 0.0), (250.0 / 3.0, bow), (350.0 / 3.0, bow), (150.0, 0.0)];
+                    let points: Vec<[f64; 2]> = row.iter().map(|(x, y)| if mirrored { [y + up, *x] } else { [*x, y + up] }).collect();
+                    let sketch = format!("{name}{k}");
+                    run(s, "sketch.create", json!({"name": sketch, "plane": "XY", "offset": z}));
+                    run(s, "sketch.spline.fit_point", json!({"points": points}));
+                    run(s, "sketch.finish", json!({}));
+                    sections.push(json!({"sketch": sketch, "curves": ["s1"]}));
+                }
+                run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+            }
+        };
+        met_as_by_hand(build, [[50.0, 4.0, 50.0], [4.0, 50.0, 50.0]], 80.0, [[100.0, 14.0, 50.0], [14.0, 100.0, 50.0]], Some([0.0, 100.0]));
+    }
+
+    /// An arch of three flat faces, (−5, 3/2) (−5, 8) (5, 11/5) (5, 2) swept z = 0…10, over a floor
+    /// on y = x²/100, x = −3…3, both short of each other at both ends (#36989): continued, the floor
+    /// runs on along its parabola and meets the legs at x = ±5. Rounded by 1, both ends are
+    /// joined. By 3, which the right leg is too short for, both are extended at their nearest ends
+    /// alone, the left ones, and rounded there: the right leg stays 1/5 and the floor ends at x = 3,
+    /// and the warning names the arch's right end.
+    ///
+    /// A round of radius r against a leg has its axis at 5 − r from the middle, and touches the floor
+    /// at x = t, where its slope is u = t/50 and its normal (−u, 1)/w, w = √(1 + u²): 5 − r = t − ru/w,
+    /// the axis at the height t²/100 + r/w, down to which the leg is kept, and the round turns by
+    /// acos(u/w). The floor from the middle to x is 50 G(x/50) long, G(u) = (u√(1 + u²) + asinh u)/2.
+    #[test]
+    fn a_surface_fillet_of_two_sheets_short_at_both_ends_keeps_the_nearest_where_the_other_does_not_fit() {
+        let floor = |x: f64| 25.0 * (x / 50.0 * (1.0 + x * x / 2500.0).sqrt() + (x / 50.0).det_asinh());
+        let round = |r: f64| {
+            let normal = |t: f64| (1.0 + t * t / 2500.0).sqrt();
+            let t = (0..60).fold(5.0 - r, |t, _| 5.0 - r + r * t / 50.0 / normal(t));
+            (floor(t), t * t / 100.0 + r / normal(t), r * (t / 50.0 / normal(t)).det_acos())
+        };
+        let slant = (100.0_f64 + 5.8 * 5.8).sqrt();
+        let ((on1, up1, turn1), (on3, up3, turn3)) = (round(1.0), round(3.0));
+        let both = 10.0 * (8.0 - up1 + slant + 2.2 - up1 + 2.0 * (on1 + turn1));
+        let left = 10.0 * (8.0 - up3 + slant + 0.2 + on3 + floor(3.0) + turn3);
+        for (radius, faces, want) in [(1, 6, both), (3, 5, left)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "Bent", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[-5, 1.5], [-5, 8], [5, 2.2], [5, 2]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Bent", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "Arch"}));
+            parabolic(&mut s, "Floor", [[-3.0, 0.09], [0.0, -0.09], [3.0, 0.09]]);
+            let (a, b) = (json!({"body": "Arch", "point": [-5, 6, 5]}), json!({"body": "Floor", "point": [0.5, 0.0025, 5]}));
+            let out = run(&mut s, "surface.fillet", json!({"a": a, "b": b, "extend": true, "radius": radius}));
+            one_surface(&s, "Arch", faces, want, &format!("rounded by {radius}"));
+            if radius == 1 {
+                assert!(out["warning"].is_null(), "{out}");
+                continue;
+            }
+            let warning = out["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("its side at (5.000, 2.000, 5.000) stops short of the other too, as the other does there"), "{out}");
+            assert!(warning.contains("extended there too, the seams can't be blended"), "{out}");
+        }
+    }
+
+    /// A sheet `name`, z = 0…10, on the parabola with control points `points` of XY.
+    fn parabolic(s: &mut Session, name: &str, points: [[f64; 2]; 3]) {
+        run(s, "sketch.create", json!({"name": format!("S{name}"), "plane": "XY"}));
+        run(s, "sketch.spline.control_point", json!({"points": points, "degree": 2}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": 10, "body_name": name}));
+    }
+
+    /// Two sheets that are both extended until they meet leave no gap to measure (#36989, #40143):
+    /// y = f(x) = x/10 − x²/200 over x = 5…15 and the flat sheet x = 0 over y = 5…15, both 10 high,
+    /// in either order. The first runs on along its parabola to the flat one's plane, 100 (G(1/10) +
+    /// G(1/20)) long from x = 0 to 15, G(u) = (u√(1 + u²) + asinh u)/2 of the slope u, and ends there
+    /// where the flat one, extended too, ends on it: 150.
+    #[test]
+    fn mutual_trim_measures_no_gap_between_two_sheets_extended_until_they_meet() {
+        let g = |u: f64| 0.5 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
+        let bow = 1000.0 * (g(0.1) + g(0.05));
+        for bow_first in [true, false] {
+            let mut s = Session::default();
+            // the ends, and where the end tangents cross, halfway between them
+            parabolic(&mut s, "Bow", [[5.0, 0.375], [10.0, 0.625], [15.0, 0.375]]);
+            run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 5], [0, 15]], "ids": ["f1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10, "body_name": "Flat"}));
+            let (on_bow, on_flat) = (json!([10, 0.5, 5]), json!([0, 10, 5]));
+            let trim = if bow_first {
+                json!({"body": "Bow", "with": "Flat", "keep": on_bow, "keep_with": on_flat, "extend": true})
+            } else {
+                json!({"body": "Flat", "with": "Bow", "keep": on_flat, "keep_with": on_bow, "extend": true})
+            };
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((area(&s, "Bow") - bow).abs() < 1e-6 * bow, "{} against {bow}", area(&s, "Bow"));
+            assert!((area(&s, "Flat") - 150.0).abs() < 1e-6 * 150.0, "{}", area(&s, "Flat"));
+            assert!(reply["warning"].is_null(), "bow first {bow_first}: {reply}");
+        }
+    }
+
+    /// A round isn't made beside a solid (#36989): the wall x = 5…5.4, y = 3…13, and a block over
+    /// x = −10…0 whose top is the parabola y = −0.016x(x + 10). The wall comes down past the block's
+    /// end, and the top, which ends there, is not continued to meet it: refused, as 0.70.0 does.
+    /// Over the top, x = −3…−2.6, the same wall is brought down and rounded.
+    #[test]
+    fn a_surface_fillet_does_not_extend_a_solids_curved_face_to_meet_a_sheet_beside_it() {
+        for (x, built) in [(5.0, false), (-3.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "Side", "plane": "XY"}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 0], [-5, 0.8], [0, 0]], "degree": 2}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10], [-10, -10], [-10, 0]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 10, "body_name": "Block"}));
+            parabolic(&mut s, "Wall", [[x, 3.0], [x + 0.8, 8.0], [x, 13.0]]);
+            let (a, b) = (json!({"body": "Wall", "point": [x + 0.4, 8, 5]}), json!({"body": "Block", "point": [-5, 0.4, 5]}));
+            let params = json!({"a": a, "b": b, "extend": true, "radius": 1});
+            match s.execute("surface.fillet", &params) {
+                Ok(_) => assert!(built && s.world_state().unwrap().body("Wall").unwrap().body.face_count() == 2, "x = {x}"),
+                Err(e) => assert!(!built && e.to_string().contains("never meets the extension"), "x = {x}: {e}"),
+            }
+        }
+    }
+
+    /// Three sheets trimmed by each other in one step (#36989): legs down to y = 2.2 at x = ±5 from
+    /// y = 8, over two that cross at the origin, y = ∓x/5 + x²/250, over x = −8…3/2 and −3/2…8. The
+    /// legs come down to y(5) = 1.1. A side of one that is free beside another is joined to the
+    /// third, so nothing is said to be left free. One sheet of five faces: 10 (2 (8 − 1.1) + 10 +
+    /// 2 · 125 (G(6/25) − G(1/5))), G(u) = (u√(1 + u²) + asinh u)/2, u the slope at x = 5 and 0.
+    #[test]
+    fn a_trim_of_three_sheets_does_not_call_a_side_joined_to_the_third_free() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Bent", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 2.2], [-5, 8], [5, 8], [5, 2.2]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Bent", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "Arch"}));
+        // the ends, and where the end tangents cross, halfway between them
+        let y = |x: f64| 0.2 * x + 0.004 * x * x;
+        let right = [[-1.5, y(-1.5)], [3.25, y(-1.5) + 4.75 * (0.2 - 0.008 * 1.5)], [8.0, y(8.0)]];
+        parabolic(&mut s, "Left", right.map(|[x, y]| [-x, y]));
+        parabolic(&mut s, "Right", right);
+        let keep_with = json!([[-3.5, y(3.5), 5], [3.5, y(3.5), 5]]);
+        let params = json!({"body": "Arch", "with": ["Left", "Right"], "keep": [0, 8, 5], "keep_with": keep_with, "extend": true, "stitch": true});
+        let out = run(&mut s, "surface.trim", params);
+        assert!(out["warning"].is_null(), "{out}");
+        let g = |u: f64| 0.5 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
+        one_surface(&s, "Arch", 5, 10.0 * (2.0 * (8.0 - y(5.0)) + 10.0 + 250.0 * (g(0.24) - g(0.2))), "three sheets");
+    }
+
+    /// Two sheets of a list that both stop short of each other are extended until they meet before
+    /// anything is cut (#36989, #41914). All 10 high: y = f(x) = x/10 − x²/200 over x = 5…15, its
+    /// mirror x = f(y), and the slant from (−2, 12.5) to (12.5, −2), which crosses them at (10, 1/2)
+    /// and (1/2, 10). The two meet at the origin, so each is 1000 G(1/10) from there to the slant and
+    /// 1000 G(1/20) past it, G(u) = (u√(1 + u²) + asinh u)/2 of the slope u, 1/10 at the origin and 0
+    /// at the slant; the slant is 95 √2 between the two. The part of one past the slant touches the
+    /// other nowhere, and stays as it is, whichever sheet is first.
+    #[test]
+    fn a_trim_of_three_sheets_extends_two_that_are_both_short_before_it_cuts() {
+        let g = |u: f64| 500.0 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
+        let names = ["Bow", "Mirror", "Slant"];
+        let past = json!([13, 0.455, 5]);
+        for (on_bow, bow) in [(json!([7, 0.455, 5]), g(0.1)), (past.clone(), g(0.05)), (json!([[7, 0.455, 5], past]), g(0.1) + g(0.05))] {
+            let keeps = [on_bow, json!([0.455, 7, 5]), json!([5.25, 5.25, 5])];
+            for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+                let mut s = Session::default();
+                // the ends, and where the end tangents cross, halfway between them
+                parabolic(&mut s, "Bow", [[5.0, 0.375], [10.0, 0.625], [15.0, 0.375]]);
+                parabolic(&mut s, "Mirror", [[0.375, 5.0], [0.625, 10.0], [0.375, 15.0]]);
+                fence(&mut s, "Slant", [-2.0, 12.5], [12.5, -2.0]);
+                let [body, with @ ..] = order;
+                let params = json!({
+                    "body": names[body], "keep": keeps[body], "with": with.map(|k| names[k]), "keep_with": with.map(|k| keeps[k].clone()),
+                    "extend": true,
+                });
+                let out = run(&mut s, "surface.trim", params);
+                for (name, want) in names.iter().zip([bow, g(0.1), 95.0 * 2.0_f64.sqrt()]) {
+                    assert!((area(&s, name) - want).abs() < 1e-6 * want, "{order:?}: {name} {} against {want}", area(&s, name));
+                }
+                assert!(out["warning"].is_null(), "{order:?}: {out}");
+            }
+        }
+    }
+
+    /// Three sheets trimmed by each other, y = 2…8, one of which an end is left short of another and
+    /// joined to none (#36989, #37815): in x and z, `Hook` from (−7, 1) to (0, 8) and on along the arc
+    /// about (3, 5) of radius 3√2 to (6, 2), whose circle stays above z = 5 − 3√2 > 0; the ground
+    /// z = 0, x −20…20; and the shelf x = −4, z −5…10. Kept are the hook right of the shelf,
+    /// 6 (4√2 + 3√2 π), the ground there, 6 · 24, and the shelf between the two, 6 · 4. The warning
+    /// says once, though each two are trimmed twice and what is kept is asked again (#42906), that the
+    /// hook's end at (6, 5, 2) hangs over the ground, by the bodies' names; whether stitched or not, and
+    /// whichever is first.
+    #[test]
+    fn a_trim_of_three_sheets_says_which_end_is_left_short_of_which() {
+        let areas = [6.0 * 2.0_f64.sqrt() * (4.0 + 3.0 * std::f64::consts::PI), 144.0, 24.0];
+        let keeps = [json!([0, 5, 8]), json!([0, 5, 0]), json!([-4, 5, 2])];
+        let names = ["Hook", "Ground", "Shelf"];
+        for order in [[0, 1, 2], [1, 0, 2]] {
+            for stitch in [false, true] {
+                let mut s = Session::default();
+                let plane = json!({"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"name": "SH", "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": [[-7, 1], [0, 8]], "ids": ["h1"]}));
+                run(&mut s, "sketch.arc.center_point", json!({"center": [3, 5], "start": [0, 8], "sweep": -180, "id": "h2"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "SH", "curves": ["h1", "h2"], "distance": 6, "body_name": "Hook"}));
+                for (name, ends) in [("Ground", [[-20, 0], [20, 0]]), ("Shelf", [[-4, -5], [-4, 10]])] {
+                    run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+                    run(&mut s, "sketch.line", json!({"points": ends, "ids": ["g1"]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["g1"], "distance": 6, "body_name": name}));
+                }
+                let [body, with @ ..] = order;
+                let params = json!({
+                    "body": names[body], "keep": keeps[body], "with": with.map(|k| names[k]), "keep_with": with.map(|k| keeps[k].clone()),
+                    "extend": true, "stitch": stitch,
+                });
+                let out = run(&mut s, "surface.trim", params);
+                let case = format!("{} first, stitch {stitch}", names[body]);
+                if stitch {
+                    one_surface(&s, names[body], 4, areas.iter().sum(), &case);
+                } else {
+                    for (name, want) in names.iter().zip(areas) {
+                        assert!((area(&s, name) - want).abs() < 1e-6 * want, "{case}: {name} {} against {want}", area(&s, name));
+                    }
+                }
+                let warning = out["warning"].as_str().unwrap_or_default();
+                assert!(warning.contains("`Hook` is not extended to meet `Ground`: its end at [6, 5, 2] is left short"), "{case}: {out}");
+                assert_eq!(warning.matches("left short").count(), 1, "{case}: {out}");
+            }
+        }
+    }
+
+    /// Of three sheets trimmed by each other, y = 2…8, one end is extended once the cuts are made and
+    /// one is left free (#36989, #42906). In x and z: `Wave` from (7, 2) up to (5, 6), down through the
+    /// ground to (0, −4), up to (−5, 6) and over the arc of radius 2 about (−7, 6) to (−9, 6); the ground
+    /// z = 0, x −20…20; and `Gate` up x = −3, over at z = 9 and down x = 3. The whole wave reaches the
+    /// ground between the legs of the gate, which cut that away. Kept are the wave on both sides of the
+    /// gate, the ground there and the gate's legs up to the wave, z = 0…2. The wave's right end runs on
+    /// down its slope 2 to x = 8: 6 (2√5 + 3√5), and the ground ends there, 6 · 5. Its left end can't
+    /// come down, as its circle stays above z = 4: 6 (2√5 + 2π), and the ground runs on under it to −20,
+    /// 6 · 17. Only that end is told, once, whichever sheet is first.
+    #[test]
+    fn a_trim_of_three_sheets_extends_one_kept_end_and_tells_the_other() {
+        let root = 5.0_f64.sqrt();
+        let areas = [6.0 * (7.0 * root + 2.0 * std::f64::consts::PI), 6.0 * 22.0, 6.0 * 4.0];
+        let names = ["Wave", "Ground", "Gate"];
+        let keeps = [json!([[5.5, 5, 5], [-7, 5, 8]]), json!([[5, 5, 0], [-6, 5, 0]]), json!([[3, 5, 1], [-3, 5, 1]])];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            let lines = [json!([[7, 2], [5, 6], [0, -4], [-5, 6]]), json!([[-20, 0], [20, 0]]), json!([[-3, -3], [-3, 9], [3, 9], [3, -3]])];
+            for (name, points) in names.iter().zip(lines) {
+                run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": false}));
+                let mut curves: Vec<_> = (1..points.as_array().unwrap().len()).map(|k| format!("l{k}")).collect();
+                if *name == "Wave" {
+                    run(&mut s, "sketch.arc.center_point", json!({"center": [-7, 6], "start": [-5, 6], "sweep": 180, "id": "h1"}));
+                    curves.push("h1".into());
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": curves, "distance": 6, "body_name": name}));
+            }
+            let [body, with @ ..] = order;
+            let params = json!({
+                "body": names[body], "keep": keeps[body], "with": with.map(|k| names[k]), "keep_with": with.map(|k| keeps[k].clone()),
+                "extend": true,
+            });
+            let out = run(&mut s, "surface.trim", params);
+            for (name, want) in names.iter().zip(areas) {
+                assert!((area(&s, name) - want).abs() < 1e-6 * want, "{order:?}: {name} {} against {want}", area(&s, name));
+            }
+            let warning = out["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("`Wave` is not extended to meet `Ground`: its end at [-9, 5, 6] is left short"), "{order:?}: {out}");
+            assert_eq!(warning.matches("left short").count(), 1, "{order:?}: {out}");
+        }
     }
 
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else

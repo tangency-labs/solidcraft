@@ -1698,7 +1698,7 @@ pub fn mutual_trim_extending_first(
 }
 
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
-/// further sides.
+/// further sides, and what else is left free.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1709,7 +1709,7 @@ pub fn mutual_trim_noted(
     _keep_b: TrimKeep,
     _extend: bool,
     _sides: ShortSides,
-) -> Result<(Body, Body, Vec<FurtherSide>)> {
+) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     refused("mutual trim")
 }
 

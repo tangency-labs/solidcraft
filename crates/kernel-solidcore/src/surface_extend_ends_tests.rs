@@ -513,6 +513,50 @@ fn an_edge_at_an_inside_corner_extends_to_a_plane_that_crosses_the_leg_beside_it
     }
 }
 
+/// #43244 where both are extended until they meet (#36989): the L above and a sheet over the line y = 6
+/// that stops 1 above it. Brought down, one that is as wide as the L runs through its long leg as well.
+/// An extension up to the line alone keeps that leg whole (#38413), but here the sheet itself is in it,
+/// however far it is brought down: no meeting, in either order. One only as wide as the side, x = 4…12, meets it with all of
+/// the L kept and the strip 8 × 1 added, 96, or not at all.
+#[test]
+fn a_sheet_brought_down_to_meet_an_edge_at_an_inside_corner_cuts_nothing_off_the_leg_beside_it() {
+    use crate::surface_extend::{Facing, extend_to_meet};
+    let l = outline(&[[0.0, 0.0], [12.0, 0.0], [12.0, 5.0], [4.0, 5.0], [4.0, 12.0], [0.0, 12.0]]);
+    let on_l = [Vec3::new(8.0, 5.0, 0.0)];
+    for (from, to) in [(-20.0, 60.0), (4.0, 12.0)] {
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![line([from, 6.0], [to, 6.0])]], 1.0, 5.0).unwrap();
+        let foot = [Vec3::new(0.5 * (from + to), 6.0, 1.0)];
+        let (ell, down) = (Facing { body: &l, at: &on_l }, Facing { body: &wall, at: &foot });
+        let first = extend_to_meet(&ell, &down, f64::INFINITY).unwrap().map(|(ell, _)| ell);
+        let second = extend_to_meet(&down, &ell, f64::INFINITY).unwrap().map(|(_, ell)| ell);
+        assert_eq!(first.is_some(), second.is_some(), "x = {from}…{to}");
+        assert!(from == 4.0 || first.is_none(), "the leg is run through: {:?}", first.map(|b| measure(&b).unwrap().area));
+        for met in first.iter().chain(&second) {
+            assert_flat_area(met, 96.0);
+        }
+    }
+}
+
+/// The same two sheets in a Mutual Trim with Extend. Both are flat, so neither is short of where the other's
+/// plane runs, and nothing is extended until they meet: the sheet goes down to the L, and the L is trimmed
+/// along y = 6, all across, as any trim by a flat sheet is. Kept below it, 12 × 5 + 4 × 1 = 64; the sheet is
+/// 5 high.
+#[test]
+fn a_trim_with_extend_of_a_sheet_over_an_inside_corner_cuts_the_leg_it_crosses() {
+    let l = outline(&[[0.0, 0.0], [12.0, 0.0], [12.0, 5.0], [4.0, 5.0], [4.0, 12.0], [0.0, 12.0]]);
+    let keep_l = crate::TrimKeep::Side(Vec3::new(8.0, 2.0, 0.0));
+    for (from, to) in [(-20.0, 60.0), (4.0, 12.0)] {
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![line([from, 6.0], [to, 6.0])]], 1.0, 5.0).unwrap();
+        let keep = crate::TrimKeep::Side(Vec3::new(0.5 * (from + to), 6.0, 4.0));
+        let first = crate::mutual_trim(&l, &wall, keep_l, keep, true).unwrap();
+        let (up, ell) = crate::mutual_trim(&wall, &l, keep, keep_l, true).unwrap();
+        for (ell, up) in [first, (ell, up)] {
+            let areas = [measure(&ell).unwrap().area, measure(&up).unwrap().area];
+            assert!((areas[0] - 64.0).abs().max((areas[1] - 5.0 * (to - from)).abs()) < 1e-6, "x = {from}…{to}: {areas:?}");
+        }
+    }
+}
+
 /// #43244: up to a slanted plane the L keeps its long leg. The plane through (4, 6) and (12, 7) crosses
 /// that leg, at y = 5.5 where x = 0, and adds 8 (1 + 2) / 2 = 12 to the 88.
 #[test]
