@@ -201,7 +201,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::{ShellRules, ThickWall};
+pub use solidcore_ops::offset::{ShellNotes, ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -226,6 +226,14 @@ impl Error {
             Error::Refused(refusal) | Error::RefusedWithDiagnostic { refusal, .. } => holds(refusal),
             _ => false,
         }
+    }
+
+    /// Whether the work was stopped (cancelled, or out of the fuel its caller gave it) rather than
+    /// answered: it says nothing of the input. A call made inside another
+    /// ([`solidcore_ops::Error::Reentered`]) is a failure, no stop.
+    pub fn is_stopped(&self) -> bool {
+        use solidcore_ops::Error as Ops;
+        matches!(self, Error::Cancelled(_)) || self.stands_for(|e| matches!(e, Ops::Cancelled | Ops::OutOfFuel { .. }))
     }
 
     /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).

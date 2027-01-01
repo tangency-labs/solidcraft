@@ -126,6 +126,18 @@ pub struct HoleUnder {
     pub part: usize,
 }
 
+/// A toe of a joint's bead that is built though not proved to lie on its face all along
+/// (`solidcore-ops`' `weld_body_within`, `weld_among_along`): one place along the joint where the
+/// bead may run over an edge of the face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToeUnproved {
+    /// The joint's index in the joints asked.
+    pub joint: usize,
+    /// A point of the face's boundary there; `None` where the place is not known (the proof stopped
+    /// at its limit, or failed).
+    pub at: Option<[f64; 3]>,
+}
+
 /// What `solidcore-ops`' `meet_read` reads of a [`Meet`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeetRead {

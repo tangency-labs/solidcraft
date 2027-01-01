@@ -363,6 +363,9 @@ impl JsonSchema for InsidePlane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CreateKeys {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
     #[serde(default)]
     #[schemars(range(min = 1, max = 9007199254740992_u64))]
@@ -461,7 +464,7 @@ impl<'de> Deserialize<'de> for CreateParams {
         if !face && let Some(keys) = value.as_object_mut() {
             keys.remove("project_edges");
         }
-        serde_path_to_error::deserialize(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -578,8 +581,8 @@ pub struct ConstructionResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete curves, points and constraints (dimensions too) from a sketch, by id; a sketch's
-/// wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
+/// Delete curves, points, constraints (dimensions too) and sketch patterns from a sketch, by id;
+/// a sketch's wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
@@ -589,7 +592,8 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// What to delete: curve, point, constraint, wire, link, group or sketch pattern ids.
+    /// A pattern goes with its copies; its sources stay. A group's id, or its
     /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
     /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
@@ -1085,7 +1089,7 @@ impl<'de> Deserialize<'de> for DimensionTextParams {
         {
             keys.remove("at");
         }
-        serde_path_to_error::deserialize(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

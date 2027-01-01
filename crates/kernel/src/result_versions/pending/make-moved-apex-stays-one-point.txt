@@ -1,1 +1,0 @@
-make: the apex of a cone stays one point when the body is moved, where its control points came out a few 1e-12 mm apart at the origin and a cut below the apex was refused (#41119)

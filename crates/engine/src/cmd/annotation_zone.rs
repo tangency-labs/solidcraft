@@ -116,14 +116,21 @@ pub(super) struct ZoneParts<'a> {
 
 fn zone(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ZoneParams = crate::schema::read(ZONE, p)?;
-    let id = request.frame;
-    let doc = s.design_document();
-    let (frame, place) = Place::of_frame(ZONE, &doc, &s.model, id, request.occurrence.as_ref())?;
-    let (status, why, zone) = match place.describe(frame) {
-        Ok(zone) => ("ok", None, Some(zone)),
-        Err(none) => (none.status, Some(none.why), None),
-    };
-    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums: letters(frame), zone }).map_err(EngineError::from)
+    serde_json::to_value(s.annotation_zone(request)?).map_err(EngineError::from)
+}
+
+impl Session {
+    /// The read-only result of `annotation.zone`, shared with the tolerance frame preview.
+    pub fn annotation_zone(&self, request: ZoneParams) -> Result<ZoneResult> {
+        let id = request.frame;
+        let doc = self.design_document();
+        let (frame, place) = Place::of_frame(ZONE, &doc, &self.model, id, request.occurrence.as_ref())?;
+        let (status, why, zone) = match place.describe(frame) {
+            Ok(zone) => ("ok", None, Some(zone)),
+            Err(none) => (none.status, Some(none.why), None),
+        };
+        Ok(ZoneResult { frame: id, status: status.into(), why, datums: letters(frame), zone })
+    }
 }
 
 /// The datums `frame` names, by letters, primary first.

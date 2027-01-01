@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("svg")
         .contract(&INSERT_SVG_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); flip_x?: bool (default false: mirror left to right about the anchor before turning); flip_y?: bool (default false: mirror top to bottom about the anchor before turning; with flip_x too, turns 180 degrees including text; one flip alone keeps text letters unmirrored with a warning); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_airfoil", "Insert Airfoil", crate::checked!("sketch.insert_airfoil", insert_airfoil))
         .at("SKETCH", "INSERT")
         .icon("airfoil")
@@ -139,6 +139,19 @@ pub(super) fn add_geometry_counting(
     k: f64,
     q: f64,
 ) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
+    add_geometry_counting_oriented(sk, geom, f, k, q, false)
+}
+
+/// [`add_geometry_counting`], swapping arc ends when `mirrored` (an orientation-reversing map)
+/// so counter-clockwise arcs stay on the mirrored side instead of drawing their complement.
+fn add_geometry_counting_oriented(
+    sk: &mut Sketch,
+    geom: &[Geom2],
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    q: f64,
+    mirrored: bool,
+) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
     // A dense drawing adds tens of thousands of points and curves: a batch finds each new id
     // without searching the whole sketch, so the insert takes time in proportion to its size.
     let sk = &mut sk.batch();
@@ -178,10 +191,12 @@ pub(super) fn add_geometry_counting(
                 // Only curve ends join in the weld map; an arc's centre stays its own point and
                 // moves onto the perpendicular bisector of the (possibly welded) ends so both ends
                 // remain at the same radius even when every point is fixed (#27979).
-                let (a_i, b_i) = (pt(sk, *a)?, pt(sk, *b)?);
+                // A single-axis flip reverses orientation, so swap ends to keep the same sweep.
+                let (a, b) = if mirrored { (*b, *a) } else { (*a, *b) };
+                let (a_i, b_i) = (pt(sk, a)?, pt(sk, b)?);
                 let fc = f(*c);
                 if a_i != b_i
-                    && fc.dist(f(*a)) > 1e-12
+                    && fc.dist(f(a)) > 1e-12
                     && let (Some(pa), Some(pb)) = (sk.sketch().point(a_i), sk.sketch().point(b_i))
                 {
                     let c_pos = if fc.x.is_finite() && fc.y.is_finite() {
@@ -652,6 +667,17 @@ fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 }
 
 fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
+    if !svg && let Some(key) = ["flip_x", "flip_y"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` is for SVG drawings; a DXF is not mirrored on insert")));
+    }
+    let flip_flag = |key: &str| -> Result<bool> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+        }
+    };
+    let (flip_x, flip_y) = (flip_flag("flip_x")?, flip_flag("flip_y")?);
     let group = match p.get("group") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -841,7 +867,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         created = r.get("sketch").and_then(Value::as_u64);
     }
     let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
-    let f = placement(pivot, Vec2::new(k, k), angle, off);
+    let sx = if flip_x { -k } else { k };
+    let sy = if flip_y { -k } else { k };
+    let f = placement(pivot, Vec2::new(sx, sy), angle, off);
+    let mirrored = flip_x != flip_y;
+    let text_angle = if flip_x && flip_y { angle + std::f64::consts::PI } else { angle };
     // `simplify` is measured on the drawing as it is drawn, so it means the same at any size
     // factor: the preview, imported at scale 1, then simplifies exactly as the confirmed command
     // does. It is never more than a hundredth of the drawing's own span, so a drawing cannot be
@@ -858,10 +888,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         geom
     };
     // A text keeps its own turn (an SVG `rotate(90)` is a quarter turn) and takes the insert's `angle`
-    // on top of it; the design stores the sum, and a file holds no angle past 1e9 radians.
+    // on top of it (plus half a turn when both flips are on); the design stores the sum, and a file holds no angle past 1e9 radians.
     if let Some(sum) = geom
         .iter()
-        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + angle) } else { None })
+        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + text_angle) } else { None })
         .find(|a| a.abs() > solidcraft_doc::format::MAX_REAL)
     {
         return Err(bad(
@@ -898,7 +928,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let target = sketch_store::target(s, p, cmd)?;
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
-            let (cs, texts, dropped) = add_geometry_counting(sk, geom, &f, k, tol)?;
+            let (cs, texts, dropped) = add_geometry_counting_oriented(sk, geom, &f, k, tol, mirrored)?;
             let gap = small_gap(sk, &(first..sk.points.len()));
             let ids = ids_of(sk, &cs);
             let mut group_ids = ids.clone();
@@ -911,7 +941,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                         text,
                         at,
                         height,
-                        angle: own + angle,
+                        angle: own + text_angle,
                         font: None,
                         color: None,
                         style: Default::default(),
@@ -1029,8 +1059,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         if want_own {
             warnings.push("`text_sketch` needs a new sketch: the drawing went into the sketch being edited, text included".into());
         }
-        if group { n_text_in_group } else { add_texts(s, id, texts, angle)? }
+        if group { n_text_in_group } else { add_texts(s, id, texts, text_angle)? }
     };
+    if mirrored && n_text > 0 {
+        warnings.push("the drawing's text was placed at its flipped position without mirroring its letters".into());
+    }
     reply(
         cmd,
         DrawingInserted {
@@ -2369,6 +2402,151 @@ mod tests {
         assert_eq!(s.model.state().bodies.len(), 1);
         let volume = total_volume(&s);
         assert!((volume - area * 2.0).abs() < 1e-6, "volume {volume}");
+    }
+
+    /// #25681: `sketch.insert_svg` mirrors geometry horizontally/vertically about its anchor
+    /// before turning, keeps arcs on the mirrored side (not their reflex complement), warns when
+    /// a single flip leaves text letters unmirrored, turns text 180 degrees when both flips are
+    /// on, and refuses flip flags on DXF or non-boolean values.
+    #[test]
+    fn svg_insert_flips_geometry_arcs_and_text_about_the_anchor() {
+        let mut s = Session::default();
+        // Asymmetric L-shape with a quarter-circle arc on the upper-right corner (SVG y down -> sketch y up).
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path d="M 5 35 L 5 5 L 35 5 A 15 15 0 0 1 50 20 L 20 20 L 20 35 Z"/>
+            <text x="40" y="32" font-size="6">Hi</text>
+        </svg>"#;
+        let arc_midpoints = |s: &Session, id: u64| -> Vec<Vec2> {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            (0..sk.curves.len())
+                .filter_map(|i| match sk.shape(i) {
+                    Some(solidcraft_sketch::Shape::Round { c, r, start, sweep }) if sweep < std::f64::consts::TAU - 1e-6 => {
+                        let mid = start + sweep * 0.5;
+                        Some(c + Vec2::new(mid.det_cos(), mid.det_sin()) * r)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let bounds = |s: &Session, id: u64| -> (Vec2, Vec2) {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            let mut pts = Vec::new();
+            for (i, c) in sk.curves.iter().enumerate() {
+                if c.link.is_some() {
+                    continue;
+                }
+                match sk.shape(i) {
+                    Some(solidcraft_sketch::Shape::Line { a, b }) => pts.extend([a, b]),
+                    Some(solidcraft_sketch::Shape::Round { c, r, start, sweep }) if sweep < std::f64::consts::TAU - 1e-6 => {
+                        let end = start + sweep;
+                        pts.extend([c + Vec2::new(start.det_cos(), start.det_sin()) * r, c + Vec2::new(end.det_cos(), end.det_sin()) * r]);
+                    }
+                    _ => {}
+                }
+            }
+            let lo = Vec2::new(pts.iter().map(|p| p.x).fold(f64::MAX, f64::min), pts.iter().map(|p| p.y).fold(f64::MAX, f64::min));
+            let hi = Vec2::new(pts.iter().map(|p| p.x).fold(f64::MIN, f64::max), pts.iter().map(|p| p.y).fold(f64::MIN, f64::max));
+            (lo, hi)
+        };
+        let text_of = |s: &Session, id: u64| -> (Vec2, f64) {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            sk.links
+                .iter()
+                .find_map(|l| match l.source {
+                    solidcraft_sketch::LinkSource::Text { at, angle, .. } => Some((at, angle)),
+                    _ => None,
+                })
+                .expect("text link")
+        };
+
+        // Baseline: unflipped, aligned to center at [0, 0].
+        let base_r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center"})).unwrap();
+        let base_id = base_r["sketch"].as_u64().unwrap();
+        assert!(base_r.get("warnings").is_none(), "{base_r}");
+        let base_mid = arc_midpoints(&s, base_id);
+        assert_eq!(base_mid.len(), 1);
+        let base_area = profile_areas(&s, base_id).into_iter().fold(0.0_f64, f64::max);
+        let expected_area = 450.0 + 225.0 + std::f64::consts::FRAC_PI_4 * 225.0;
+        assert!((base_area - expected_area).abs() < 1e-6, "base area {base_area} vs {expected_area}");
+        let (base_lo, base_hi) = bounds(&s, base_id);
+        let (base_txt, base_ang) = text_of(&s, base_id);
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Flip horizontal (left-to-right), vertical (top-to-bottom), and both (180° turn).
+        for (fx, fy, want_warn, want_ang) in
+            [(true, false, true, base_ang), (false, true, true, base_ang), (true, true, false, base_ang + std::f64::consts::PI)]
+        {
+            let r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center", "flip_x": fx, "flip_y": fy})).unwrap();
+            let id = r["sketch"].as_u64().unwrap();
+            let sx = if fx { -1.0 } else { 1.0 };
+            let sy = if fy { -1.0 } else { 1.0 };
+            let mid = arc_midpoints(&s, id);
+            assert_eq!(mid.len(), 1, "flip=({fx},{fy})");
+            let want_mid = Vec2::new(base_mid[0].x * sx, base_mid[0].y * sy);
+            assert!(mid[0].dist(want_mid) < 1e-6, "flip=({fx},{fy}): arc mid {:?} vs {want_mid:?}", mid[0]);
+            let area = profile_areas(&s, id).into_iter().fold(0.0_f64, f64::max);
+            assert!((area - base_area).abs() < 1e-6, "flip=({fx},{fy}): area {area} vs {base_area}");
+            let (lo, hi) = bounds(&s, id);
+            assert!(
+                (lo.x - base_lo.x).abs() < 1e-6
+                    && (hi.x - base_hi.x).abs() < 1e-6
+                    && (lo.y - base_lo.y).abs() < 1e-6
+                    && (hi.y - base_hi.y).abs() < 1e-6
+            );
+            let (txt, ang) = text_of(&s, id);
+            assert!(txt.dist(Vec2::new(base_txt.x * sx, base_txt.y * sy)) < 1e-6, "flip=({fx},{fy}): text {txt:?}");
+            assert!((ang - want_ang).abs() < 1e-9, "flip=({fx},{fy}): angle {ang} vs {want_ang}");
+            let has_warn = r
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|t| t.contains("without mirroring"))));
+            assert_eq!(has_warn, want_warn, "flip=({fx},{fy}): {r}");
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+
+        // Flip horizontal about the file's origin moves positive X into negative X; angle turns after flip.
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "origin", "flip_x": true, "angle": 90})).unwrap();
+        let id = r["sketch"].as_u64().unwrap();
+        let (lo, hi) = bounds(&s, id);
+        // SVG y-down imports as x in [5, 50], y in [-35, -5]. Flip X -> x in [-50, -5], y in [-35, -5].
+        // Turn +90 -> (x', y') = (-y, x), so x in [5, 35], y in [-50, -5].
+        assert!((lo.x - 5.0).abs() < 1e-6 && (hi.x - 35.0).abs() < 1e-6 && (lo.y + 50.0).abs() < 1e-6 && (hi.y + 5.0).abs() < 1e-6, "{lo:?}..{hi:?}");
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Grouped SVG keeps the flip and still produces a closed mirrored profile.
+        let grouped = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center", "flip_x": true, "group": true})).unwrap();
+        let gid = grouped["sketch"].as_u64().unwrap();
+        assert!(grouped["group"]["id"].is_string(), "{grouped}");
+        assert!((profile_areas(&s, gid).into_iter().fold(0.0_f64, f64::max) - base_area).abs() < 1e-6);
+        let gmid = arc_midpoints(&s, gid);
+        assert!(gmid[0].dist(Vec2::new(-base_mid[0].x, base_mid[0].y)) < 1e-6);
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Non-boolean and DXF calls are refused.
+        assert!(s.execute("sketch.insert_svg", &json!({"text": svg, "flip_x": "yes"})).is_err());
+        assert!(s.execute("sketch.insert_svg", &json!({"text": svg, "flip_y": 1})).is_err());
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_x": true})).is_err());
+        assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_y": true})).is_err());
+
+        // `doc.open` forwards the single-axis text warning for both flips and omits it when both flips are on.
+        let dir = std::env::temp_dir().join(format!("solidcraft-svg-flip-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flipped.svg");
+        std::fs::write(&path, svg).unwrap();
+        for (fx, fy, want_warn) in [(true, false, true), (false, true, true), (true, true, false)] {
+            let mut opened = Session::default();
+            let r = opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "svg_placement": {"flip_x": fx, "flip_y": fy}})).unwrap();
+            let has_warn = r
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|t| t.contains("without mirroring"))));
+            assert_eq!(has_warn, want_warn, "doc.open flip=({fx},{fy}): {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A degree-9 SPLINE (solidcraft#5269) with fewer control points than its degree needs still

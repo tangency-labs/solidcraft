@@ -6,11 +6,13 @@
 //! this one keeps its session (and with it its evaluation cache) from one request to the next.
 //!
 //! Anything that goes wrong (the worker can't start, fails, takes too long, sends what isn't a
-//! reply) answers `None`, and the page evaluates the command itself, as it did before.
+//! reply) lets the page evaluate a history command itself. An inspection instead reports failure.
 use std::cell::RefCell;
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, mpsc::Sender};
 
 use solidcraft_engine::Evaluated;
+use solidcraft_engine::browser_ahead::{self, PickAnswer};
+use solidcraft_engine::doc::progress::Progress;
 use solidcraft_web::{Kind, frame, read};
 
 use crate::form_check_worker::Port;
@@ -18,11 +20,32 @@ use crate::form_check_worker::Port;
 /// Longest the page waits for one evaluation before computing it itself.
 const TIMEOUT_MS: f64 = 10.0 * 60_000.0;
 
+enum Reply {
+    History(Sender<Option<Evaluated>>),
+    Pick(Sender<PickAnswer>, Arc<Progress>),
+}
+
+impl Reply {
+    fn finish(self, payload: Option<&[u8]>) {
+        match self {
+            Self::History(done) => {
+                let evaluated =
+                    payload.and_then(|bytes| browser_ahead::evaluated(bytes).inspect_err(|error| log::warn!("history worker: {error}")).ok());
+                let _ = done.send(evaluated);
+            }
+            Self::Pick(done, _) => {
+                let answer = payload.map(browser_ahead::pick_answer).unwrap_or_else(|| Err("comparison worker unavailable".into()));
+                let _ = done.send(answer);
+            }
+        }
+    }
+}
+
 struct Job {
     id: u64,
     /// Until the worker is ready to take it.
     request: Option<Vec<u8>>,
-    done: Sender<Option<Evaluated>>,
+    done: Reply,
     deadline: f64,
 }
 
@@ -51,15 +74,16 @@ impl AheadWorker {
     /// Each frame: take the worker's reply, or give up on it.
     pub(crate) fn poll(&self) {
         let mut state = self.state.borrow_mut();
+        state.stop_cancelled_pick();
         if state.port.is_none() {
             return;
         }
         if let Err(error) = state.progress() {
-            log::warn!("history worker: {error}; the page evaluates the command itself");
+            log::warn!("history worker: {error}");
             state.port = None;
             state.ready = false;
             if let Some(job) = state.job.take() {
-                let _ = job.done.send(None);
+                job.done.finish(None);
             }
             self.ctx.request_repaint();
         }
@@ -67,6 +91,15 @@ impl AheadWorker {
 }
 
 impl State {
+    fn stop_cancelled_pick(&mut self) {
+        if matches!(self.job.as_ref().map(|job| &job.done), Some(Reply::Pick(_, progress)) if progress.is_cancelled()) {
+            self.job = None;
+            // Port::drop terminates the worker, even during synchronous kernel work.
+            self.port = None;
+            self.ready = false;
+        }
+    }
+
     fn progress(&mut self) -> Result<(), String> {
         let clock = now().ok_or("no clock")?;
         let port = self.port.as_ref().ok_or("disconnected")?;
@@ -76,16 +109,12 @@ impl State {
                 (Kind::Ready, _, _) if !self.ready => self.ready = true,
                 (Kind::Aheaded, id, payload) if self.ready => {
                     let job = self.job.take().filter(|job| job.id == id && job.request.is_none()).ok_or("a reply to no request")?;
-                    let evaluated = solidcraft_engine::browser_ahead::evaluated(payload);
-                    if let Err(error) = &evaluated {
-                        log::warn!("history worker: {error}");
-                    }
-                    let _ = job.done.send(evaluated.ok());
+                    job.done.finish(Some(payload));
                 }
                 // The worker could not evaluate it (the request is the page's to compute).
                 (Kind::Failed, _, _) if self.ready => {
                     let job = self.job.take().ok_or("a failure for no request")?;
-                    let _ = job.done.send(None);
+                    job.done.finish(None);
                 }
                 _ => return Err("unexpected message".into()),
             }
@@ -105,7 +134,18 @@ impl State {
 
 impl solidcraft_ui_egui::deferred::BrowserAheadHost for AheadWorker {
     fn submit_ahead(&self, request: Vec<u8>, done: Sender<Option<Evaluated>>) -> bool {
+        self.submit(request, Reply::History(done))
+    }
+
+    fn submit_pick(&self, request: Vec<u8>, done: Sender<PickAnswer>, progress: Arc<Progress>) -> bool {
+        self.submit(request, Reply::Pick(done, progress))
+    }
+}
+
+impl AheadWorker {
+    fn submit(&self, request: Vec<u8>, done: Reply) -> bool {
         let mut state = self.state.borrow_mut();
+        state.stop_cancelled_pick();
         if state.job.is_some() {
             return false;
         }

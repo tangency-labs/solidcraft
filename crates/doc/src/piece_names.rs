@@ -150,6 +150,13 @@ pub(crate) fn strip_qualifiers(n: &str) -> String {
     out
 }
 
+/// An edge name without its own number or its place around a sheet's rim (`#[rim:4:l1]~3`): the
+/// name of the faces it is an edge of.
+pub(crate) fn strip_edge_place(n: &str) -> &str {
+    let base = strip_edge_number(n);
+    base.strip_suffix(']').and_then(|b| b.rsplit_once("#[rim:")).map_or(base, |(faces, _)| faces)
+}
+
 /// An edge name without its own number (`~k`).
 pub(crate) fn strip_edge_number(n: &str) -> &str {
     match n.rfind('~') {

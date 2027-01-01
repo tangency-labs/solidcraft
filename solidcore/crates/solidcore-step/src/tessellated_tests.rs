@@ -3,7 +3,7 @@
 
 use solidcore_record::Vec3;
 
-use super::{MAX_TRIANGLES, Tessellation, read, shown_exactly};
+use super::{MAX_TRIANGLES, Tessellation, read, shared_beyond, shown_exactly};
 use crate::p21::{self, Exchange, Param};
 use crate::vec::Vec3Geom as _;
 
@@ -120,13 +120,14 @@ fn edges_and_vertices_are_not_faces_left_out() {
 #[test]
 fn a_tessellation_linked_to_a_listed_solid_shows_it() {
     let brep = "#20=MANIFOLD_SOLID_BREP('',#21);\n#21=CLOSED_SHELL('',(#22));\n#22=ADVANCED_FACE('',(),#23,.T.);\n#23=PLANE('',#24);\n";
-    let shows = |text: &str, listed: &[u64]| match shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied()).as_slice() {
-        [] => false,
-        [(1, by)] => {
-            assert_eq!(by, &[20, 21]);
-            true
-        }
-        other => panic!("{other:?}"),
+    let shows = |text: &str, listed: &[u64]| {
+        let shown = shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied());
+        let Some(bodies) = shown.items.get(&1) else {
+            assert!(shown.items.is_empty(), "{shown:?}");
+            return false;
+        };
+        assert_eq!((bodies.as_slice(), shown.bodies[&20].as_slice()), (&[20][..], &[20, 21][..]));
+        true
     };
     let solid = BOX.replace("(#11,#12,#13),$", "(#11,#12,#13),#20");
     let shell = BOX.replace("SOLID('',(#11,#12,#13),$", "SHELL('',(#11,#12,#13),#21");
@@ -145,4 +146,84 @@ fn a_tessellation_linked_to_a_listed_solid_shows_it() {
     assert!(!shows(BOX, &[20]));
     // A face linked to a surface alone has no exact body.
     assert!(!shows(&faces.replace("#22,(),((5", "#23,(),((5"), &[20]));
+}
+
+/// Solids that list the same faces each keep a mesh of their own: what they share is counted, the
+/// first one's own faces are not, and the ones past the limit are named.
+#[test]
+fn faces_that_several_solids_list_are_counted() {
+    // The box has 12 triangles: 8 round it, 2 below and 2 above.
+    let more = "#2=TESSELLATED_SOLID('',(#11,#12,#13),$);\n#3=TESSELLATED_SHELL('',(#13,#13),$);\n#4=TESSELLATED_SHELL('',(#11),$);\n";
+    let ex = file(&(BOX.to_string() + more));
+    let items = [1, 2, 3, 4];
+    assert!(shared_beyond(&ex, &items, 22).is_empty());
+    assert_eq!(shared_beyond(&ex, &items, 21), [4]);
+    assert_eq!(shared_beyond(&ex, &items, 11), [2]);
+    // Nothing is shared: no limit applies.
+    assert!(shared_beyond(&ex, &[1], 0).is_empty());
+}
+
+/// One plain face, so its triangle numbers also index the shell's triangles. Only the test
+/// follows the AP242 pair record. The reader supplies the corners before any mesh repair.
+fn read_triangle_pair(points: [Vec3; 4], triangles: &str) -> [[Vec3; 3]; 2] {
+    let schema = solidcore_record::step::protocol::Ap242Edition::Fourth.schema();
+    let coordinates = points.map(|p| format!("({:?},{:?},{:?})", p.x, p.y, p.z)).join(",");
+    let text = format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('pair','',(''),(''),'','','');\n\
+         FILE_SCHEMA(('{schema}'));\nENDSEC;\nDATA;\n\
+         #1=TESSELLATED_SHELL('',(#2),$);\n\
+         #2=TRIANGULATED_FACE('',#3,4,(),$,(),({triangles}));\n\
+         #3=COORDINATES_LIST('',4,({coordinates}));\n\
+         #4=ADJACENT_TRIANGLE_PAIR('',1,#2,2);\nENDSEC;\nEND-ISO-10303-21;\n"
+    );
+    let ex = p21::parse(&text).unwrap();
+    let pair = ex.get(4).unwrap().record("ADJACENT_TRIANGLE_PAIR").unwrap();
+    let [_, Param::Int(first), Param::Ref(face), Param::Int(second)] = pair else { panic!("{pair:?}") };
+    assert_eq!(*face, 2);
+    let mesh = read(&ex, 1, 1.0).unwrap();
+    assert!(mesh.left_out.is_empty(), "{:?}", mesh.left_out);
+    assert_eq!((mesh.positions.len(), mesh.triangles.len()), (4, 2));
+    let rows = corners(&mesh);
+    [*first, *second].map(|id| rows[usize::try_from(id - 1).unwrap()])
+}
+
+/// On a 10 mm square, ABC traverses the diagonal C to A. A fold keeps the opposite
+/// traversal on the second triangle. Reversing its winding makes the two agree.
+#[test]
+fn a_fold_and_reversed_winding_stay_distinct_after_reindexing() {
+    let a = Vec3::new(0.0, 0.0, 0.0);
+    let b = Vec3::new(10.0, 0.0, 0.0);
+    let c = Vec3::new(10.0, 10.0, 0.0);
+    let d = Vec3::new(0.0, 10.0, 0.0);
+    // D is sqrt(50) from AC. At 60 degrees its in-plane offset halves and its height is sqrt(50 * 3/4).
+    let folded = Vec3::new(2.5, 7.5, 37.5_f64.sqrt());
+    for (fourth, indices, reordered, fold) in [
+        (d, "(1,2,3),(1,3,4)", "(3,4,2),(3,2,1)", Some((0.0, false))),
+        (folded, "(1,2,3),(1,3,4)", "(3,4,2),(3,2,1)", Some((60.0, true))),
+        (d, "(1,2,3),(3,1,4)", "(3,4,2),(2,3,1)", None),
+    ] {
+        let pair = read_triangle_pair([a, b, c, fourth], indices);
+        assert_eq!(read_triangle_pair([fourth, c, a, b], reordered), pair);
+        let [first, [start, end, tip]] = pair;
+        assert_eq!(first, [a, b, c]);
+        assert_eq!(tip, fourth);
+        let [left, right] = pair.map(|[p, q, r]| (q - p).cross(r - p));
+        for normal in [left, right] {
+            let area = normal.len() / 2.0;
+            assert!((area - 50.0).abs() < 1e-12, "{area} mm² for {pair:?}");
+        }
+        if let Some((expected, exceeds_threshold)) = fold {
+            assert_eq!([start, end], [a, c]);
+            let angle = solidcore::math::det::atan2(left.cross(right).len(), left.dot(right)).to_degrees();
+            assert!((angle - expected).abs() < 1e-12, "{angle} degrees");
+            assert_eq!(angle > 30.0, exceeds_threshold);
+        } else {
+            assert_eq!([start, end], [c, a]);
+            assert!(left.dot(right) < 0.0);
+        }
+    }
+
+    // The same face and triangle numbers on a new split now identify BD, not AC.
+    let other = read_triangle_pair([a, b, c, d], "(2,3,4),(2,4,1)");
+    assert_eq!(other, [[b, c, d], [b, d, a]]);
 }

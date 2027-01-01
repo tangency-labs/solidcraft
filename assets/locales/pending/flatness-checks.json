@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.annotation.zone.save_check": "حفظ فحص الاستواء"
+  },
+  "de": {
+    "cmd.annotation.zone.save_check": "Ebenheitsprüfung speichern"
+  },
+  "en": {
+    "cmd.annotation.zone.save_check": "Save Flatness Check"
+  },
+  "he": {
+    "cmd.annotation.zone.save_check": "שמירת בדיקת מישוריות"
+  },
+  "ja": {
+    "cmd.annotation.zone.save_check": "平面度の検査結果を保存"
+  },
+  "ko": {
+    "cmd.annotation.zone.save_check": "평면도 검사 저장"
+  },
+  "vi": {
+    "cmd.annotation.zone.save_check": "Lưu kết quả kiểm tra độ phẳng"
+  },
+  "zh": {
+    "cmd.annotation.zone.save_check": "保存平面度检查结果"
+  }
+}

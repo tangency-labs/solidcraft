@@ -2661,6 +2661,51 @@ mod tests {
     }
 
     #[test]
+    fn a_round_past_its_wall_within_the_tolerance_is_trimmed_at_its_crease() {
+        // SolidCraft #190, generic-blend §3.4, with `fillet_trace_reaches_rails` as
+        // SolidCraft runs it (the corner's rail meets the seam's line below the wall): a
+        // round that passes the rim within the
+        // tolerance is trimmed at its crease. In a radial section the arc keeps radius
+        // r, tangent to the top and to the wall continued below the bottom: centre
+        // (a, -(r - h)) with a = 13 - r. The bottom cuts it at a + x, x = sqrt(r² -
+        // (r - h)²), 2.5e-7 inside the rim. Revolve the cut above the arc,
+        // 2π ∫₀ˣ (a + u)(r - sqrt(r² - u²)) du, and the ring a + x .. 13 of height h.
+        use std::f64::consts::PI;
+        let (r, h, rim) = (2.001_f64, 2.0, 13.0);
+        let x = (2.0 * r * h - h * h).sqrt();
+        let a = rim - r;
+        let q = (x * (r - h) + r * r * det::atan2(x, r - h)) / 2.0;
+        let moment = r * x * x / 2.0 + (det::powi(r - h, 3) - det::powi(r, 3)) / 3.0;
+        let ring = PI * h * (rim * rim - det::powi(a + x, 2));
+        let removed = 2.0 * PI * (a * (r * x - q) + moment) + ring;
+        let disc = PI * rim * rim * h;
+        let case: Case = serde_json::from_value(json!({
+            "name": "disc-round-past-its-wall",
+            "fixes": ["fillet_trace_reaches_rails"],
+            "steps": [
+                {"op": "cylinder", "id": "disc", "origin": [0.0, 0.0, 0.0], "radius": 13.0,
+                 "height": 2.0},
+                {"op": "fillet", "id": "result", "body": "disc", "edges": [[0.0, 13.0, 2.0]],
+                 "radius": 2.001}
+            ],
+            "expect": {"lumps": 1, "manifold": true, "cylinder_faces_max": 0,
+                       // the integrator's relative accuracy; the arc through the rim
+                       // itself would be 3.9e-5 larger, a round of 2.000 or 2.002 0.066
+                       "volume": {"value": disc - removed,
+                                  "tol": disc * VOLUME_ACCURACY,
+                                  "formula": "disc minus the cut above the crease-trimmed arc"}}
+        }))
+        .unwrap();
+        validate(&case).unwrap();
+        let run = run_rust(&case);
+        assert_eq!(verdict(&case.expect, &run).0, "PASS", "{run:?}");
+        let Run::Done(m) = run else {
+            panic!("no rounded disc");
+        };
+        assert_eq!(m.topology, [3, 3, 2]);
+    }
+
+    #[test]
     fn refused_fit_size_is_checked_against_the_refusal() {
         let e: Expect = serde_json::from_value(json!({
             "refused": {"step": "result", "error": "status 1001",

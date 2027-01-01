@@ -15,6 +15,7 @@ use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
 use cad_geom::rigid::Rigid2;
+use cad_geom::wide_ring::wide_ring;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1267,7 +1268,8 @@ fn default_layer_name(layer: &str) -> &str {
     }
 }
 
-/// Every drilled hole of the board's pads and vias, in the board frame.
+/// Every drilled hole of the board's pads and vias, in the board frame, and last the openings where
+/// the board between two of them breaks out (see [`broken_walls`]).
 fn board_drills(board: &KicadBoard) -> Vec<KicadDrill> {
     let mut drills = Vec::new();
     for footprint in &board.footprints {
@@ -1275,7 +1277,136 @@ fn board_drills(board: &KicadBoard) -> Vec<KicadDrill> {
         drills.extend(footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)));
     }
     drills.extend(board.vias.iter().filter_map(via_drill));
+    let regions = outline_loops(board).map(|loops| regions_from_loops(loops, None)).unwrap_or_default();
+    let broken = broken_walls(&regions, &drills);
+    drills.extend(broken);
     drills
+}
+
+/// The thinnest wall of board that stands, in millimetres. Two holes that only touch have none at
+/// one point, which no solid can have, and no board either: a drill breaks a wall that thin out.
+const THIN_WALL: f64 = 0.01;
+
+/// The openings that break the board out where less than [`THIN_WALL`] of it stands between two
+/// drills, or between a drill and the board's edge or a cutout: slots as long as the wall is that
+/// thin, and wide enough to open the holes' plating too.
+fn broken_walls(regions: &[Region2], drills: &[KicadDrill]) -> Vec<KicadDrill> {
+    let grown = |drill: &KicadDrill| {
+        let (lo, hi) = drill_box(drill);
+        (Vec2::new(lo.x - THIN_WALL, lo.y - THIN_WALL), Vec2::new(hi.x + THIN_WALL, hi.y + THIN_WALL))
+    };
+    // Is there a region that both drills are cut from and the opening between them stands on?
+    let stands = |opening: &KicadDrill, drills: [&KicadDrill; 2]| {
+        let at = Vec2::new(opening.center[0], opening.center[1]);
+        regions.iter().any(|region| region_takes_drill(region, region.holes.len(), at) && drills.iter().all(|drill| is_cut_from(region, drill)))
+    };
+    let mut broken = Vec::new();
+    let mut holes: Vec<(&KicadDrill, Box2, Loop2)> =
+        drills.iter().filter_map(|drill| Some((drill, grown(drill), drill_region(drill, 0.0)?.outer))).collect();
+    holes.sort_by(|(_, a, _), (_, b, _)| a.0.x.total_cmp(&b.0.x));
+    for (n, (drill, at, _)) in holes.iter().enumerate() {
+        // In order of X, those that start before this one ends are all that can be near it.
+        for (other, _, outline) in holes.iter().skip(n + 1).take_while(|(_, b, _)| b.0.x <= at.1.x).filter(|(_, b, _)| boxes_meet(*at, *b)) {
+            if !is_same_hole(drill, other) {
+                broken.extend(broken_wall(drill, outline, false).into_iter().filter(|opening| stands(opening, [*drill, *other])));
+            }
+        }
+    }
+    let edges: Vec<(&Region2, Vec<Option<Box2>>)> =
+        regions.iter().map(|region| (region, std::iter::once(&region.outer).chain(&region.holes).map(loop_frame).collect())).collect();
+    for (drill, at, _) in &holes {
+        let center = Vec2::new(drill.center[0], drill.center[1]);
+        for (region, frames) in &edges {
+            let near = |edge: &Loop2, frame: &Option<Box2>| {
+                frame.is_none_or(|frame| boxes_meet(*at, frame)) && distance_to_loop(edge, center).is_some_and(|d| d < drill_reach(drill) + THIN_WALL)
+            };
+            // Centred in a cutout, a drill is open to it, and can still reach what is beyond its edge.
+            let close: Vec<(usize, &Loop2)> = std::iter::once(&region.outer)
+                .chain(&region.holes)
+                .zip(frames)
+                .enumerate()
+                .filter(|(i, (edge, frame))| near(edge, frame) && (*i == 0 || !edge.contains(center)))
+                .map(|(i, (edge, _))| (i, edge))
+                .collect();
+            if !close.is_empty() && is_cut_from(region, drill) {
+                let openings = close.into_iter().flat_map(|(i, edge)| broken_wall(drill, edge, i == 0));
+                broken.extend(
+                    openings.filter(|opening| region_takes_drill(region, region.holes.len(), Vec2::new(opening.center[0], opening.center[1]))),
+                );
+            }
+        }
+    }
+    broken
+}
+
+/// Is the drill cut from this drawn region: centred on it, or in a cutout and past its edge?
+fn is_cut_from(region: &Region2, drill: &KicadDrill) -> bool {
+    let (center, cutouts) = (Vec2::new(drill.center[0], drill.center[1]), region.holes.len());
+    region_takes_drill(region, cutouts, center) || reaches_from_cutout(region, cutouts, center, drill_reach(drill))
+}
+
+/// The slots that break the wall between `drill` and the outline of another opening where it is
+/// thinner than [`THIN_WALL`]; with `inside` the drill is inside the outline and the opening is all
+/// that is outside it. None at a place where the two run into each other deeper than that: they are
+/// one opening there already.
+fn broken_wall(drill: &KicadDrill, outline: &Loop2, inside: bool) -> Vec<KicadDrill> {
+    let center = Vec2::new(drill.center[0], drill.center[1]);
+    // Moved out by the thinnest wall, the drill's own wall reaches the other's where what is
+    // between the two is thinner.
+    let Some(grown) = drill_region(drill, -THIN_WALL) else { return Vec::new() };
+    // Plainly deep, and past the outline in one place only, as most half-holes are: no cut needed
+    // to tell.
+    let radius = drill.size[0].abs().min(drill.size[1].abs()) * 0.5;
+    if distance_to_loop(outline, center).is_some_and(|away| away + THIN_WALL + CURVE_TOLERANCE < radius) {
+        let edge = outline.polyline(1e-3);
+        let past: Vec<bool> = grown.outer.polyline(1e-4).iter().map(|p| edge.contains(*p) != inside).collect();
+        if past.iter().zip(past.iter().cycle().skip(1)).filter(|(here, next)| here != next).count() <= 2 {
+            return Vec::new();
+        }
+    }
+    let op = if inside { solidcraft_kernel::BoolOp::Cut } else { solidcraft_kernel::BoolOp::Intersect };
+    let other = [solid(outline)];
+    let Some(thin) = planar_cut(std::slice::from_ref(&grown), &other, op) else { return Vec::new() };
+    let Some(deep) = drill_region(drill, THIN_WALL).map_or(Some(Vec::new()), |drill| planar_cut(&[drill], &other, op)) else { return Vec::new() };
+    let deep: Vec<Vec2> = deep.iter().map(|piece| loop_sample_cached(&piece.outer, &piece.outer.polyline(1e-3))).collect();
+    thin.iter().filter(|piece| !deep.iter().any(|p| piece.contains(*p))).filter_map(|piece| wall_opening(piece, &grown, center)).collect()
+}
+
+/// The slot that breaks a wall out, given the `piece` that the drill, `grown` by [`THIN_WALL`] about
+/// its `center`, takes of the opening on the wall's other side.
+fn wall_opening(piece: &Region2, grown: &Region2, center: Vec2) -> Option<KicadDrill> {
+    // The wall is just thick enough where the grown drill's outline crosses the other opening's.
+    let on_grown = |p: &Vec2| grown.outer.segs.iter().any(|side| side.distance_to(*p) < 1e-6);
+    let tips: Vec<Vec2> = piece.outer.segs.iter().map(|side| side.start()).filter(on_grown).collect();
+    let (a, b) = tips
+        .iter()
+        .flat_map(|a| tips.iter().map(move |b| (*a, *b)))
+        .max_by(|(a, b), (c, d)| a.dist(*b).total_cmp(&c.dist(*d)))
+        .filter(|(a, b)| a.dist(*b) > 1e-6)?;
+    // From tip to tip along X, with the drill on the side of +Y or of -Y.
+    let frame = Rigid2::onto(Vec2::ZERO, Vec2::new(1.0, 0.0), (a + b) * 0.5, b - a)?;
+    let local = frame.inverse();
+    let across: Aabb2 = piece.outer.polyline(1e-4).iter().map(|p| local.point(*p)).collect();
+    // Over all of the other wall between the tips, the thin wall itself and both holes' plating;
+    // further into the drill, so that the slot is centred on the board, clear of the other wall.
+    let margin = THIN_WALL + PLATING_THICKNESS;
+    let (from, to) = if local.point(center).y < 0.0 {
+        (across.min.y - 3.0 * THIN_WALL - margin, across.max.y + margin)
+    } else {
+        (across.min.y - margin, across.max.y + 3.0 * THIN_WALL + margin)
+    };
+    // A corner of the other wall can lean over the thin wall past a tip: the slot, with its round
+    // ends, reaches a little past it.
+    let (middle, round) = ((from + to) * 0.5, (to - from) * 0.5);
+    let half = a.dist(b).max(THIN_WALL) * 0.5;
+    let (mut left, mut right) = (-half, half);
+    for corner in piece.outer.segs.iter().map(|side| side.start()).filter(|p| !on_grown(p)).map(|p| local.point(p)) {
+        let off = (corner.y - middle).abs().min(round);
+        let past = round - (round * round - off * off).max(0.0).sqrt() + THIN_WALL;
+        (left, right) = (left.min(corner.x - past), right.max(corner.x + past));
+    }
+    let at = frame.point(Vec2::new((left + right) * 0.5, middle));
+    Some(KicadDrill { center: [at.x, at.y], size: [right - left, to - from], angle: frame.angle(), plated: false })
 }
 
 /// A pad's drilled hole on the board, if it has one; `transform` places its footprint.
@@ -1467,11 +1598,12 @@ fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg
 /// A graphical item as a stroke. Points are in the object's frame (no mapping applied).
 fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStroke> {
     let layer = layer_of(expr).unwrap_or_default();
-    let width =
-        field(expr, "width").and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied()).filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
-    let width = if is_mask(&layer) { field(expr, "stroke").and_then(|e| scalar(e, "width")).unwrap_or(width) } else { width };
+    // KiCad 7 and later write the width inside `(stroke (width 0.2) (type solid))`, earlier ones as
+    // `(width 0.2)`. A filled shape is `(fill yes)` in KiCad 9 and `(fill solid)` before it.
+    let width = field(expr, "stroke").and_then(|e| scalar(e, "width")).or_else(|| scalar(expr, "width"));
+    let width = width.filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
     let fill = field(expr, "fill").and_then(|e| children(e).get(1)).and_then(atom);
-    let filled = fill == Some("yes") || (is_mask(&layer) && fill == Some("solid"));
+    let filled = matches!(fill, Some("yes" | "solid"));
     let points = match kind {
         "gr_line" => match (point_of(expr, "start"), point_of(expr, "end")) {
             (Some(a), Some(b)) => vec![a, b],
@@ -2170,11 +2302,11 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
 fn board_bodies(board: &KicadBoard, thickness: f64, plating: bool) -> Result<(Vec<solidcraft_kernel::Body>, bool, Vec<String>)> {
     let loops = outline_loops(board)?;
     let mut notes = Vec::new();
-    let regions = regions_from_loops_noted(loops.clone(), Some(&board.drills), &mut notes);
     // SMLib's check of each extrusion runs here: a board with drills it refuses is built without them.
     let checked = |regions: &[Region2]| {
         solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || extrude_regions_bodies(regions, 0.0, thickness)).0
     };
+    let regions = regions_from_loops_noted(loops.clone(), Some(&board.drills), &mut notes);
     let mut holes_lost = false;
     let bodies = checked(&regions).or_else(|_| {
         holes_lost = !board.drills.is_empty();
@@ -3151,7 +3283,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         let mut areas: Vec<Option<f64>> = vec![None; regions.len()];
         // Per region: the boxes of its cutouts, which come first in its holes; the drills follow.
         let mut cutouts: Vec<Vec<Option<Box2>>> = regions.iter().map(|(_, r)| r.holes.iter().map(loop_frame).collect()).collect();
-        // Per region: is it an island in a cutout, or a piece a drill cut off?
+        // Per region: is it an island in a cutout, or a piece cut off one?
         let mut inner: Vec<bool> = vec![false; regions.len()];
         for (i, at) in &region_of {
             if let Some(inner) = inner.get_mut(*at) {
@@ -3171,6 +3303,20 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
             })
         };
         let (first, rest): (Vec<&KicadDrill>, Vec<&KicadDrill>) = drills.iter().partition(|drill| at_opening(drill));
+        // The outlines before any drill cut them: a drill centred in a half-hole cut before it is
+        // on the board all the same.
+        let drawn: Vec<(Loop2, Option<Box2>)> = regions.iter().zip(&frames).map(|((_, region), frame)| (region.outer.clone(), *frame)).collect();
+        // On the outline counts as on the board, as in `region_takes_drill`.
+        let on_drawn = |of: usize, center: Vec2| {
+            drawn.get(of).is_some_and(|(outline, frame)| {
+                let near = frame.is_none_or(|(lo, hi)| center.x >= lo.x && center.x <= hi.x && center.y >= lo.y && center.y <= hi.y);
+                near && (outline.contains(center) || distance_to_loop(outline, center).is_some_and(|d| d < 1e-6))
+            })
+        };
+        // Per region: the drawn one it is, or that it is a piece of.
+        let mut origin: Vec<usize> = (0..regions.len()).collect();
+        // Per drawn region: how many pieces it is in.
+        let mut parts: Vec<usize> = vec![1; regions.len()];
         // The regions a drill took away whole.
         let mut gone: HashSet<usize> = HashSet::new();
         let mut done: HashSet<[i64; 5]> = HashSet::new();
@@ -3189,7 +3335,10 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                 if gone.contains(&i) {
                     continue;
                 }
-                let island = inner.get(i).is_some_and(|inner| *inner);
+                // A piece can be reached from the opening that cut it off, as an island can.
+                let split = |of: usize| parts.get(of).is_some_and(|parts| *parts > 1);
+                let island = inner.get(i).is_some_and(|inner| *inner)
+                    || (origin.len() > drawn.len() && origin.get(i).is_some_and(|of| split(*of) && on_drawn(*of, center)));
                 // A centre outside the box is neither inside nor within 1e-6 of the outline.
                 let outside = frames[i].is_some_and(|(lo, hi)| {
                     center.x.is_finite() && center.y.is_finite() && (center.x < lo.x || center.x > hi.x || center.y < lo.y || center.y > hi.y)
@@ -3199,7 +3348,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                 }
                 #[cfg(test)]
                 REGION_TESTS.with(|c| c.set(c.get() + 1));
-                let in_cutout = !region_takes_drill(region, center);
+                let in_cutout = !region_takes_drill(region, cutouts.get(i).map_or(0, Vec::len), center);
                 if !in_cutout
                     || reaches_from_cutout(region, cutouts.get(i).map_or(0, Vec::len), center, reach)
                     || (island && distance_to_loop(&region.outer, center).is_some_and(|d| d < reach))
@@ -3210,7 +3359,18 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                     }
                 }
             }
-            let Some((i, (in_cutout, _))) = best else { continue };
+            let in_half_hole = || {
+                let on = |i: usize| {
+                    let (_, region) = regions.get(i).filter(|_| !gone.contains(&i) && on_drawn(i, center))?;
+                    let in_cutout = region.holes.iter().take(cutouts.get(i).map_or(0, Vec::len)).any(|cutout| cutout.contains(center));
+                    (!in_cutout && distance_to_loop(&region.outer, center).is_some_and(|d| d < reach)).then_some((i, (false, 0.0)))
+                };
+                (0..drawn.len()).find_map(on)
+            };
+            // Centred in a half-hole, it is cut from the edge or not at all: a hole there would cross
+            // the edge.
+            let off_edge = best.is_none();
+            let Some((i, (in_cutout, _))) = best.or_else(in_half_hole) else { continue };
             let size = [drill.size[0].abs(), drill.size[1].abs()];
             let r = (size[0].min(size[1]) * 0.5).max(1e-4);
             let hole =
@@ -3230,15 +3390,47 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
             for target in targets {
                 let other = target != i;
                 let is_inner = |at: usize| inner.get(at).is_some_and(|inner| *inner);
-                let edge = is_inner(target) || (other && is_inner(i));
+                // The pieces of one board share the opening that cut them apart.
+                let of = origin.get(target).copied();
+                let split = of.and_then(|of| parts.get(of)).is_some_and(|parts| *parts > 1);
+                let edge = is_inner(target) || (split && (!other || origin.get(i).copied() == of)) || (other && is_inner(i));
                 // A drill that reaches a cutout's edge opens into the cutout: together they are one
                 // hole, since two that cross are no profile.
                 let boxes = cutouts.get(target).map_or(&[][..], Vec::as_slice);
-                match regions.get(target).map_or(CutoutCut::Away, |(_, region)| cut_at_cutouts(region, boxes, &hole, center, reach, edge)) {
+                let mut cut = regions.get(target).map_or(CutoutCut::Away, |(_, region)| cut_at_cutouts(region, boxes, &hole, center, reach, edge));
+                // A drill that crosses the board's edge (a castellated hole) is a notch in the
+                // outline, not a hole inside it.
+                if let (CutoutCut::Away, false, Some((_, region))) = (&cut, other || in_cutout, regions.get_mut(target))
+                    && distance_to_loop(&region.outer, center).is_some_and(|d| d < reach)
+                    && drill_crosses(&region.outer, &hole)
+                {
+                    if notch_region(region, boxes.len(), &hole, center, at) {
+                        (frames[target], areas[target]) = (loop_frame(&region.outer), None);
+                        continue;
+                    }
+                    // One that lies wholly in the half-hole has nothing left to cut.
+                    if off_edge && !any_on_board(&region.outer, &hole) {
+                        continue;
+                    }
+                    // The notch would leave more than one piece: the exact cut keeps them all.
+                    cut = match cut_at_cutouts(region, boxes, &hole, center, reach, true) {
+                        CutoutCut::Failed => {
+                            notes.push(format!(
+                                "the drill at ({:.3}, {:.3}) mm reaches the board's edge but could not be cut as a half-hole: it is {}",
+                                center.x,
+                                -center.y,
+                                if off_edge { "left out" } else { "kept as a hole" }
+                            ));
+                            CutoutCut::Away
+                        }
+                        cut => cut,
+                    };
+                }
+                match cut {
                     CutoutCut::Away if other || in_cutout => continue,
                     CutoutCut::Away => {}
-                    // Nothing is left of an island or a piece: the drill took it away.
-                    CutoutCut::Gone if is_inner(target) => {
+                    // Nothing is left of the region: the drill took it away.
+                    CutoutCut::Gone => {
                         gone.insert(target);
                         continue;
                     }
@@ -3249,30 +3441,31 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                             *boxes = board.holes.iter().take(count).map(loop_frame).collect();
                             *region = board;
                         }
-                        for piece in pieces {
+                        let is_inner_target = is_inner(target);
+                        for (piece, count) in pieces {
                             frames.push(loop_frame(&piece.outer));
                             areas.push(None);
-                            inner.push(true);
-                            cutouts.push(piece.holes.iter().map(loop_frame).collect());
+                            inner.push(is_inner_target);
+                            origin.push(of.unwrap_or(target));
+                            if let Some(parts) = of.and_then(|of| parts.get_mut(of)) {
+                                *parts += 1;
+                            }
+                            cutouts.push(piece.holes.iter().take(count).map(loop_frame).collect());
                             regions.push((center, piece));
                         }
                         continue;
                     }
-                    CutoutCut::Gone | CutoutCut::Failed => {
+                    CutoutCut::Failed => {
                         // An island's own edge can still be notched as the board's is.
                         if let Some((_, region)) = regions.get_mut(target) {
                             let count = cutouts.get(target).map_or(0, Vec::len);
                             let at_cutout = region.holes.iter().take(count).any(|edge| distance_to_loop(edge, center).is_some_and(|d| d < reach));
-                            if !at_cutout
-                                && drill_crosses(&region.outer, &hole)
-                                && let Some(notched) = notch_loop(&region.outer, &hole, center)
-                            {
-                                region.outer = notched;
+                            if !at_cutout && drill_crosses(&region.outer, &hole) && notch_region(region, count, &hole, center, at) {
                                 (frames[target], areas[target]) = (loop_frame(&region.outer), None);
                                 continue;
                             }
                         }
-                        let keep = !other && !in_cutout;
+                        let keep = !other && !in_cutout && !off_edge;
                         notes.push(format!(
                             "the drill at ({:.3}, {:.3}) mm reaches the edge of a cutout or an island but could not be cut there: it is {}",
                             center.x,
@@ -3285,28 +3478,17 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                         continue;
                     }
                 }
-                if let Some((_, region)) = regions.get_mut(target) {
-                    // A drill that reaches the board's edge (a castellated hole) is a notch in the
-                    // outline, not a hole inside it.
-                    let reach = size[0].max(size[1]) * 0.5 + 1e-6;
-                    if distance_to_loop(&region.outer, center).is_some_and(|d| d < reach) {
-                        if !drill_crosses(&region.outer, &hole) {
-                            // Wholly inside the outline, only near it: an ordinary hole.
-                            region.holes.push(hole.clone().reversed());
-                            continue;
-                        }
-                        if let Some(notched) = notch_loop(&region.outer, &hole, center) {
-                            region.outer = notched;
-                            (frames[target], areas[target]) = (loop_frame(&region.outer), None);
-                            continue;
-                        }
-                        notes.push(format!(
-                            "the drill at ({:.3}, {:.3}) mm reaches the board's edge but could not be cut as a half-hole: it is kept as a hole",
-                            center.x, -center.y
-                        ));
-                    }
+                // Centred in a half-hole, it would cross the edge.
+                if let (false, Some((_, region))) = (off_edge, regions.get_mut(target)) {
                     region.holes.push(hole.clone().reversed());
                 }
+            }
+        }
+        for i in (0..regions.len()).filter(|i| !gone.contains(i)).collect::<Vec<_>>() {
+            if let Some((sample, region)) = regions.get_mut(i) {
+                let sample = *sample;
+                let pieces = join_drills(region, cutouts.get(i).map_or(0, Vec::len), notes);
+                regions.extend(pieces.into_iter().map(|piece| (sample, piece)));
             }
         }
         let mut at = 0..regions.len();
@@ -3333,10 +3515,11 @@ fn drill_key(drill: &KicadDrill) -> Option<[i64; 5]> {
 
 /// Is a drill centred at `center` cut from this region? A centre exactly on the outline counts as
 /// on the board: `contains` answers for one side of an edge only, which dropped the drills on the
-/// other two edges. A drill centred off the board or in a cutout is not cut.
-fn region_takes_drill(region: &Region2, center: Vec2) -> bool {
+/// other two edges. A drill centred off the board or in a cutout, one of the region's first
+/// `cutouts` holes, is not cut.
+fn region_takes_drill(region: &Region2, cutouts: usize, center: Vec2) -> bool {
     let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
-    on_board && !region.holes.iter().any(|h| h.contains(center))
+    on_board && !region.holes.iter().take(cutouts).any(|h| h.contains(center))
 }
 
 /// Is `center` in one of the region's first `cutouts` holes, within `reach` of its edge? A drill
@@ -3350,8 +3533,8 @@ enum CutoutCut {
     /// It reaches none.
     Away,
     /// The board with the drill cut out, how many of its first holes are cutouts, and the pieces
-    /// the drill cut off it.
-    Cut { board: Region2, cutouts: usize, pieces: Vec<Region2> },
+    /// the drill cut off it, each with how many of its first holes are.
+    Cut { board: Region2, cutouts: usize, pieces: Vec<(Region2, usize)> },
     /// Nothing of the region is left.
     Gone,
     /// The kernel refused the cut.
@@ -3383,29 +3566,10 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     if near.is_empty() && !at_edge {
         return CutoutCut::Away;
     }
-    // The drills cut before that run into this one, or into one that does, open up with it: a hole
-    // left as it was would cross the opening.
-    let mut rest: Vec<(&Loop2, Option<Box2>)> = region.holes.iter().skip(boxes.len()).map(|hole| (hole, loop_frame(hole))).collect();
-    let solid = |outline: &Loop2| Region2 { outer: outline.ccw(), holes: Vec::new() };
-    let mut tools = vec![(solid(drill), Some(at), None)];
-    let mut next = 0;
-    while let Some((tool, frame, _)) = tools.get(next).cloned() {
-        next += 1;
-        rest.retain(|(hole, hole_frame)| {
-            let apart = frame.zip(*hole_frame).is_some_and(|(a, b)| !boxes_meet(a, b));
-            // Two the kernel cannot compare are taken to meet.
-            let meet = !apart
-                && planar_cut(std::slice::from_ref(&tool), &[solid(hole)], solidcraft_kernel::BoolOp::Intersect)
-                    .is_none_or(|common| !common.is_empty());
-            if meet {
-                tools.push((solid(hole), *hole_frame, Some(*hole)));
-                if let Some((lo, hi)) = *hole_frame {
-                    around = box_around(around, (lo, hi));
-                }
-            }
-            !meet
-        });
-    }
+    // The drills cut before that run into this one open up with it: a hole left as it was would
+    // cross the opening.
+    let (chain, mut rest) = holes_met(region, boxes.len(), drill, at);
+    around = chain.iter().filter_map(|(_, frame)| *frame).fold(around, box_around);
     let outer = if at_edge {
         region.outer.clone()
     } else {
@@ -3419,14 +3583,13 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
         cutout.contains(center) && drill.polyline(CURVE_TOLERANCE).iter().all(on)
     };
     let refused = if near.iter().any(within) { CutoutCut::Away } else { CutoutCut::Failed };
-    let mut pieces = vec![Region2 { outer, holes: near }];
-    for (tool, frame, earlier) in tools {
-        match (planar_cut(&pieces, &[tool], solidcraft_kernel::BoolOp::Cut), earlier) {
-            (Some(left), _) => pieces = left,
+    let Some(mut pieces) = planar_cut(&[Region2 { outer, holes: near }], &[solid(drill)], solidcraft_kernel::BoolOp::Cut) else { return refused };
+    for (hole, _) in chain {
+        match planar_cut(&pieces, &[solid(hole)], solidcraft_kernel::BoolOp::Cut) {
+            Some(left) => pieces = left,
             // An earlier hole the kernel cannot join to the opening stays as it was: the drill's
             // own cut stands.
-            (None, Some(hole)) => rest.push((hole, frame)),
-            (None, None) => return refused,
+            None => rest.push(hole),
         }
     }
     pieces.sort_by(|a, b| b.outer.signed_area().abs().total_cmp(&a.outer.signed_area().abs()));
@@ -3447,8 +3610,156 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     };
     far.iter().for_each(|hole| place(hole, &mut board, &mut pieces));
     let cutouts = board.holes.len();
-    rest.iter().for_each(|(hole, _)| place(hole, &mut board, &mut pieces));
-    CutoutCut::Cut { board, cutouts, pieces }
+    let counts: Vec<usize> = pieces.iter().map(|piece| piece.holes.len()).collect();
+    rest.iter().for_each(|hole| place(hole, &mut board, &mut pieces));
+    CutoutCut::Cut { board, cutouts, pieces: pieces.into_iter().zip(counts).collect() }
+}
+
+/// The inside of an outline, whichever way it runs.
+fn solid(outline: &Loop2) -> Region2 {
+    Region2 { outer: outline.ccw(), holes: Vec::new() }
+}
+
+/// Do two holes run into each other? Two that only touch do not; two the kernel cannot compare are
+/// taken to.
+fn holes_meet((a, a_frame): (&Loop2, Option<Box2>), (b, b_frame): (&Loop2, Option<Box2>)) -> bool {
+    let apart = a_frame.zip(b_frame).is_some_and(|(a, b)| !boxes_meet(a, b));
+    !apart && planar_cut(&[solid(a)], &[solid(b)], solidcraft_kernel::BoolOp::Intersect).is_none_or(|common| !common.is_empty())
+}
+
+/// The region's holes after its first `cutouts`, the drills cut before `drill` (which lies in the
+/// box `at`): those that run into it, or into one that does, each after one it runs into and with
+/// its box, and the others.
+fn holes_met<'a>(region: &'a Region2, cutouts: usize, drill: &Loop2, at: Box2) -> (Vec<(&'a Loop2, Option<Box2>)>, Vec<&'a Loop2>) {
+    let mut rest: Vec<(&Loop2, Option<Box2>)> = region.holes.iter().skip(cutouts).map(|hole| (hole, loop_frame(hole))).collect();
+    let (met, others) = rest.into_iter().partition(|hole| holes_meet((drill, Some(at)), *hole));
+    let mut met: Vec<(&Loop2, Option<Box2>)> = met;
+    rest = others;
+    let mut next = 0;
+    while let Some(hole) = met.get(next).copied() {
+        next += 1;
+        let (more, others) = rest.into_iter().partition::<Vec<_>, _>(|other| holes_meet(hole, *other));
+        met.extend(more);
+        rest = others;
+    }
+    (met, rest.into_iter().map(|(hole, _)| hole).collect())
+}
+
+/// Cut `drill` out of the region's edge (see [`notch_loop`]), with the drills cut before that run
+/// into it. False, with the region as it was, when one of them cannot be cut there.
+fn notch_region(region: &mut Region2, cutouts: usize, drill: &Loop2, center: Vec2, at: Box2) -> bool {
+    let Some(mut outer) = notch_loop(&region.outer, drill, center) else { return false };
+    let (met, rest) = holes_met(region, cutouts, drill, at);
+    let holes: Vec<Loop2> = region.holes.iter().take(cutouts).chain(rest).cloned().collect();
+    for (hole, _) in met {
+        match notch_loop(&outer, hole, hole.centroid()) {
+            Some(notched) => outer = notched,
+            // One that lies wholly in the notch has nothing left to cut.
+            None if !any_on_board(&outer, hole) => {}
+            None => return false,
+        }
+    }
+    *region = Region2 { outer, holes };
+    true
+}
+
+/// Make one hole of the region's drills, its holes after the first `cutouts`, that run into each
+/// other: two outlines that cross are no profile. Returns the pieces of board they cut off. A drill
+/// the kernel cannot join to the others stays as it was, or is left out when it is centred in them.
+fn join_drills(region: &mut Region2, cutouts: usize, notes: &mut Vec<String>) -> Vec<Region2> {
+    let drills = region.holes.split_off(cutouts.min(region.holes.len()));
+    let mut order: Vec<(usize, Box2)> = drills.iter().enumerate().filter_map(|(i, hole)| Some((i, loop_frame(hole)?))).collect();
+    order.sort_by(|(_, a), (_, b)| a.0.x.total_cmp(&b.0.x));
+    // Each drill's group, by the number of one of them.
+    let mut group: Vec<usize> = (0..drills.len()).collect();
+    for (n, (i, a)) in order.iter().enumerate() {
+        // In order of X, those that start before this one ends are all that can meet it.
+        for (j, b) in order.iter().skip(n + 1).take_while(|(_, b)| b.0.x <= a.1.x) {
+            let (Some(first), Some(second)) = (drills.get(*i), drills.get(*j)) else { continue };
+            let (Some(from), Some(to)) = (group.get(*j).copied(), group.get(*i).copied()) else { continue };
+            if from != to && boxes_meet(*a, *b) && holes_meet((first, Some(*a)), (second, Some(*b))) {
+                group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<Loop2>> = BTreeMap::new();
+    for (hole, group) in drills.into_iter().zip(group) {
+        groups.entry(group).or_default().push(hole);
+    }
+    let mut cut_off = Vec::new();
+    for holes in groups.into_values() {
+        if holes.len() < 2 {
+            region.holes.extend(holes);
+            continue;
+        }
+        let mut openings: Vec<Region2> = Vec::new();
+        let mut left: Vec<&Loop2> = holes.iter().collect();
+        while !left.is_empty() {
+            let (joined, refused) = joined_holes(&left);
+            openings.extend(joined);
+            left = refused;
+            left.retain(|hole| {
+                let center = hole.centroid();
+                let within = openings.iter().any(|open| open.outer.contains(center) && !open.holes.iter().any(|piece| piece.contains(center)));
+                notes.push(format!(
+                    "the drill at ({:.3}, {:.3}) mm runs into another but could not be joined to it: it is {}",
+                    center.x,
+                    -center.y,
+                    if within { "left out" } else { "kept as a hole of its own" }
+                ));
+                !within
+            });
+        }
+        region.holes.extend(openings.iter().map(|open| open.outer.ccw().reversed()));
+        cut_off.extend(openings.iter().flat_map(|open| &open.holes).map(solid));
+    }
+    // A hole in a piece goes with it: the smallest, where one lies round another.
+    cut_off.sort_by(|a, b| a.outer.signed_area().abs().total_cmp(&b.outer.signed_area().abs()));
+    for piece in &mut cut_off {
+        let inside = |hole: &Loop2| hole.polyline(CURVE_TOLERANCE).first().is_some_and(|p| piece.outer.contains(*p));
+        let (own, others) = std::mem::take(&mut region.holes).into_iter().partition(inside);
+        region.holes = others;
+        piece.holes.extend::<Vec<Loop2>>(own);
+    }
+    cut_off
+}
+
+/// Holes that run into each other as the opening they make together, whose own holes are the pieces
+/// of board they go all the way round, and the holes the kernel cannot join to it.
+fn joined_holes<'a>(holes: &[&'a Loop2]) -> (Vec<Region2>, Vec<&'a Loop2>) {
+    let union = |a: &[Region2], b: &[Region2]| planar_cut(a, b, solidcraft_kernel::BoolOp::Union);
+    // Two halves at a time: added one by one to an outline that grows, a long row takes far longer.
+    let mut parts: Vec<(Vec<Region2>, Vec<&'a Loop2>)> = holes.iter().map(|hole| (vec![solid(hole)], vec![*hole])).collect();
+    let mut left = Vec::new();
+    while parts.len() > 1 {
+        let mut halves = std::mem::take(&mut parts).into_iter();
+        while let Some((a, mut a_holes)) = halves.next() {
+            let Some((b, b_holes)) = halves.next() else {
+                parts.push((a, a_holes));
+                break;
+            };
+            if let Some(both) = union(&a, &b) {
+                a_holes.extend(b_holes);
+                parts.push((both, a_holes));
+            } else if a_holes.len() >= b_holes.len() {
+                left.extend(b_holes);
+                parts.push((a, a_holes));
+            } else {
+                left.extend(a_holes);
+                parts.push((b, b_holes));
+            }
+        }
+    }
+    let mut joined = parts.pop().map(|(joined, _)| joined).unwrap_or_default();
+    // Those of a half that was refused, each on its own.
+    left.retain(|hole| match union(&joined, &[solid(hole)]) {
+        Some(both) => {
+            joined = both;
+            false
+        }
+        None => true,
+    });
+    (joined, left)
 }
 
 /// A box around everything `contains` and `distance_to_loop` can answer for within 1e-6 of the
@@ -3504,7 +3815,18 @@ fn pline_to_loop(pl: &cavalier_contours::polyline::Polyline<f64>) -> Option<Loop
 /// Whether the drill, in its own pose, reaches past the outline (or onto it): a half-hole rather
 /// than a hole that merely lies near the edge.
 fn drill_crosses(outer: &Loop2, drill: &Loop2) -> bool {
-    drill.polyline(CURVE_TOLERANCE).iter().any(|p| !outer.contains(*p))
+    // An arc can cross the edge between two corners of its chords: the exact cut tells.
+    let past = || planar_cut(&[solid(drill)], &[solid(outer)], solidcraft_kernel::BoolOp::Cut).is_some_and(|past| !past.is_empty());
+    drill.polyline(CURVE_TOLERANCE).iter().any(|p| !outer.contains(*p)) || past()
+}
+
+/// Is there still something of the drill inside the outline to cut? What is thinner than the chords
+/// an earlier notch is drawn with is not.
+fn any_on_board(outer: &Loop2, drill: &Loop2) -> bool {
+    let thick = |piece: &Region2| piece.area() > CURVE_TOLERANCE * piece.bounds().diagonal();
+    // A slot has no corner along its sides, so its corners alone do not tell.
+    drill.polyline(CURVE_TOLERANCE).iter().any(|p| outer.contains(*p))
+        || planar_cut(&[solid(drill)], &[solid(outer)], solidcraft_kernel::BoolOp::Intersect).is_some_and(|common| common.iter().any(thick))
 }
 
 /// The outline with `drill` cut out of its edge: one outline when the cut leaves one piece.
@@ -3918,6 +4240,14 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
             return None;
         }
         dirs.push([dx / len, dy / len]);
+    }
+    // A closed stroke may be so wide that its edges cross themselves (a dot drawn as a small circle
+    // with a thick line, say), so what it covers is traced.
+    if closed && !round {
+        let ring: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        if let Some(region) = wide_ring(&ring, width) {
+            return Some(region);
+        }
     }
     let normal = |d: [f64; 2]| [-d[1], d[0]];
     // Round ends and corners: the points of the arc of radius `half` round `p` from angle `from`,
@@ -4867,9 +5197,10 @@ fn copper_meshes(
         let [on_front, on_back] = via.faces();
         // Modelled copper through a hole also lines it, from one face of the board to the other.
         if mode == KicadCopper::Mesh && drilled && hole > 0.0 {
-            // At the board's edge or a cutout's, only the part on the board, as a pad's.
+            // At the board's edge or a cutout's, only the part on the board, and where another hole
+            // runs into it, open to that one, as a pad's.
             match via_drill(via)
-                .filter(|drill| barrel_reaches_an_outline(&board.outlines, drill))
+                .filter(|drill| barrel_reaches_an_outline(&board.outlines, drill) || cutter.has_neighbour(drill))
                 .map(|drill| cutter.barrel_at(&drill, &board.outlines))
             {
                 Some(Some(pieces)) => pieces.iter().for_each(|piece| add(&mut barrels, &|p| p.add_region(piece, 0.0, thickness))),
@@ -4878,13 +5209,21 @@ fn copper_meshes(
                 None => add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness)),
             }
         }
+        // Where another hole runs into its own, the ring is open there too.
+        let open = via_drill(via)
+            .filter(|drill| cutter.has_neighbour(drill))
+            .and_then(|_| cutter.pad(Loop2::circle(Vec2::new(center[0], center[1]), radius)));
+        let ring = |p: &mut Plate, z0: f64, z1: f64| match &open {
+            Some(pieces) => pieces.iter().for_each(|piece| p.add_region(piece, z0, z1)),
+            None => p.add_ring(center, radius, hole, z0, z1),
+        };
         if on_front {
             let (plate, z1) = if via.tented[0] { (&mut front, bottom) } else { (&mut front_pads, bottom + PAD_PROUD) };
-            add(plate, &|p| p.add_ring(center, radius, hole, top, z1));
+            add(plate, &|p| ring(p, top, z1));
         }
         if on_back {
             let (plate, z0) = if via.tented[1] { (&mut back, under) } else { (&mut back_pads, under - PAD_PROUD) };
-            add(plate, &|p| p.add_ring(center, radius, hole, z0, under_top));
+            add(plate, &|p| ring(p, z0, under_top));
         }
     }
     for zone in &board.zones {
@@ -4926,13 +5265,15 @@ fn copper_meshes(
                 continue;
             }
             // A pad whose hole reaches the board's edge or a cutout (a castellated pad) is cut
-            // where the board is: the router that cuts the half-hole cuts its copper too.
-            let castellated = pad_drill(&transform, pad).is_some_and(|drill| reaches_an_outline(&board.outlines, &drill));
+            // where the board is: the router that cuts the half-hole cuts its copper too. So is one
+            // whose hole another runs into, which opens its copper as well.
+            let cut_to_board =
+                pad_drill(&transform, pad).is_some_and(|drill| reaches_an_outline(&board.outlines, &drill) || cutter.has_neighbour(&drill));
             let loops = pad_loops(pad);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 // Its arcs stay arcs for the cut: a round pad is a few segments, not 128.
-                let on_board = if castellated {
+                let on_board = if cut_to_board {
                     mask_pad_loop(pad, &transform).or_else(|| clean_loop(&points)).and_then(|outer| cutter.pad(outer))
                 } else {
                     None
@@ -4993,7 +5334,9 @@ fn copper_meshes(
         if graphic.filled && points.len() >= 3 {
             add(plate, &|p| p.add_loop(&points, z0, z1));
         } else {
-            add(plate, &|p| p.add_track(&points, graphic.width, graphic.closed, None, z0, z1));
+            // A width of 0 is KiCad's default line, as on the silkscreen.
+            let width = if graphic.width > 0.0 { graphic.width } else { 0.15 };
+            add(plate, &|p| p.add_track(&points, width, graphic.closed, None, z0, z1));
         }
     }
     let mut text_failed = false;
@@ -5593,6 +5936,11 @@ impl BoardCutter {
         self.on_board(&copper, near)
     }
 
+    /// Could another hole run into this drill's: do their boxes meet?
+    fn has_neighbour(&self, drill: &KicadDrill) -> bool {
+        self.drills_near(drill_box(drill)).any(|other| !is_same_hole(drill, other) || other.plated != drill.plated)
+    }
+
     /// The barrel of a plated hole (see [`Self::barrel`]), cut to the board where the drill comes to
     /// one of its `outlines`. One that is only near an edge stays whole when the kernel refuses the
     /// cut.
@@ -5610,7 +5958,7 @@ impl BoardCutter {
     fn barrel(&self, drill: &KicadDrill, edge: bool) -> Option<Vec<Region2>> {
         let center = Vec2::new(drill.center[0], drill.center[1]);
         let (Some(outer), Some(opening)) = (drill_region(drill, 0.0), drill_region(drill, PLATING_THICKNESS)) else { return Some(Vec::new()) };
-        let on_board = self.regions.iter().any(|(region, _, _)| region_takes_drill(region, center));
+        let on_board = self.regions.iter().any(|(region, _, _)| region_takes_drill(region, region.holes.len(), center));
         if !on_board {
             if !self.regions.iter().any(|(region, _, _)| region.holes.iter().any(|cutout| cutout.contains(center))) {
                 return Some(Vec::new());
@@ -5628,8 +5976,7 @@ impl BoardCutter {
         let near = drill_box(drill);
         let mut tube = vec![Region2 { outer: outer.outer, holes: vec![opening.outer.reversed()] }];
         for other in self.drills_near(near) {
-            // The drill itself, or another pad's just like it.
-            if other.center == drill.center && other.size == drill.size && other.angle == drill.angle && other.plated {
+            if is_same_hole(drill, other) && other.plated {
                 continue;
             }
             let inset = if other.plated { PLATING_THICKNESS } else { 0.0 };
@@ -5639,6 +5986,11 @@ impl BoardCutter {
         // Around a centre in a cutout there is no board to begin with, whatever `edge` says.
         if edge || !on_board { self.on_board(&tube, near) } else { Some(tube) }
     }
+}
+
+/// Is `other` the drill itself, or another one just like it (see [`drill_key`])?
+fn is_same_hole(drill: &KicadDrill, other: &KicadDrill) -> bool {
+    drill_key(drill).is_some_and(|key| drill_key(other) == Some(key))
 }
 
 /// The box a drill lies in, whichever way it is turned.

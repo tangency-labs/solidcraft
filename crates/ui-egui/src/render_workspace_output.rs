@@ -589,19 +589,12 @@ fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (key, label, size) in choices {
                     let allowed = size.filter(|&(w, h)| cpu::size_selection_limits(app).fit(w, h, None) == Some((w, h)));
-                    let mark = size_mark(app, label, *size);
-                    let response = ui
-                        .add_enabled_ui(allowed.is_some(), |ui| {
-                            ui_kit::choice_chip(
-                                ui,
-                                key,
-                                mark.as_deref().unwrap_or(label),
-                                *size == Some((u64::from(before[0]), u64::from(before[1]))),
-                            )
-                        })
-                        .inner;
+                    // Keep the full profile advice in the disabled tooltip and preset list.
+                    // Allocate each chip directly in the wrapping row, like quick quality.
+                    let selected = *size == Some((u64::from(before[0]), u64::from(before[1])));
+                    let response = ui.add_enabled(allowed.is_some(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, key, label, selected));
                     crate::scenario::publish_target(&format!("render:size:{key}"), response.rect);
-                    let reason = match (mark.is_some(), *size) {
+                    let reason = match (size_mark(app, label, *size).is_some(), *size) {
                         (true, Some((w, h))) => size_limit_reason(app, u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX)),
                         _ => tr!(app, "render.output_over_budget").to_string(),
                     };
@@ -1442,6 +1435,9 @@ fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
             label: app.tr_by_id(key).into(),
             status: if transparency == "sorted_alpha_approximation" { Warning } else { Ok },
         });
+    }
+    if check.reply["welds_left_out"].as_bool() == Some(true) {
+        lines.push(CheckLine { key: "welds", label: tr!("render.welds_left_out").into(), status: Warning });
     }
     if let Some(warnings) = check.reply["warnings"].as_array() {
         for warning in warnings.iter().take(32) {

@@ -525,12 +525,8 @@ const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_bo
 // to make supersession deterministic without depending on the time spent fitting.
 const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
-    // In place of the design shown, by its id: the linked part of the test before is still open in
-    // another tab, so a `file.new` that names no design is not run over unsaved changes.
-    const newDesign = async () => {
-        const {document_id} = await app.request('document.revision');
-        await app.request('engine.execute', {command: 'file.new', document: document_id});
-    };
+    // A design shown with unsaved changes stays open in its own tab, and the new one opens beside it.
+    const newDesign = () => app.execute('file.new');
     const Worker = window.Worker;
     let hold = false;
     let withheld;
@@ -690,10 +686,13 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         const result = await wait(inspect, state => state.ready || state.error, 'combined preview did not settle');
         if (result.error || !result.ready) throw new Error('combined preview did not display: ' + JSON.stringify(result));
         if (JSON.stringify(await app.execute('form.prototype.inspect')) !== original) throw new Error('combined preview changed its source');
+        // This page is an editing embed: it has no tabs to keep unsaved work in, so a new design is not run over it.
+        const refused = await app.execute('file.new').then(() => '', String);
+        if (!refused.includes('unsaved changes')) throw new Error('a new design dropped unsaved work in an embed: ' + refused);
         return 'Combined Form CAD preview used a worker and preserved its source';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await app.execute('document.close', {discard: true});
     }
 })()"#;
 
@@ -765,8 +764,13 @@ const API_TEST: &str = r#"(async () => {
     await rejects(() => app.request('document.saved', {revision: kept.revision}), 'changed since');
     await rejects(() => app.request('document.import', {text: 'not a design'}), '');
     check((await app.inspect()).bodies.length === 2, 'a refused import leaves the design as it was');
-    check((await app.request('document.import', {text: kept.text})).errors === 0, 'import evaluates the kept design');
+    // This page has tabs (it is no editing embed), so the design with the second box stays open.
+    const imported = await app.request('document.import', {text: kept.text});
+    check(imported.errors === 0, 'import evaluates the kept design');
     check((await app.inspect()).bodies.length === 1, 'import puts the kept design back');
+    const besides = (await app.execute('document.list')).documents.find(d => d.document_id === imported.kept_open?.document_id);
+    check(besides?.dirty && !besides.active, 'the design with unsaved changes stays open beside it');
+    await app.request('engine.execute', {command: 'document.close', params: {discard: true}, document: besides.document_id});
     check((await app.request('document.export')).dirty === false, 'an imported design opens saved');
     const ui = await app.request('ui.inspect');
     check(ui.home === false && ui.viewport[2] > 600, 'model viewport is visible');
@@ -807,27 +811,39 @@ const API_TEST: &str = r#"(async () => {
             opened();
             return allowWrite.then(() => createWritable.apply(this, args));
         };
-        await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
         const saving = app.execute('file.save_as', {path: sharedPath});
         try {
             await Promise.race([opening, saving.then(() => { throw new Error('save completed before storage opened'); })]);
-            await app.execute('parameters.export', {path: sharedPath, format: 'json'});
+            // Only a design is still exported onto a design's name (#43643): this one, changed since.
+            await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
+            await app.execute('file.export', {path: sharedPath});
             finish();
             await saving;
         } finally {
             finish();
             handle.createWritable = createWritable;
         }
+        // Closed first: opening the file of an open design shows that design, not the file.
+        await app.execute('document.close', {discard: true});
+        await app.execute('doc.open', {path: sharedPath});
+        // With no design left the start page came up.
+        await app.request('ui.home', {open: false});
+        await waitForUi(ui => !ui.file_busy && !ui.home, 'the design saved twice opens again');
+        const shown = (await app.execute('document.list')).documents.find(d => d.active);
+        check(shown?.path === sharedPath && (await app.inspect()).bodies.length === 1, 'the design saved twice is open');
+        const {parameters} = await app.execute('parameters.list');
+        check(parameters.some(p => p.name === 'newer_value'), 'save completion preserves the newer virtual file');
         await app.execute('parameters.delete', {name: 'newer_value'});
-        const imported = await app.execute('parameters.import', {path: sharedPath});
-        check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // No command writes over the files the app keeps for itself in browser storage (#35267).
-    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
-        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    // An export in another format is refused onto any design's name before that (#43643), so the
+    // two designs are asked for as a design.
+    for (const [command, name] of [['file.export', 'recovery.sc'], ['parameters.export', 'recovery.json'], ['file.export', 'keep-p1-a1.sc']]) {
+        await rejects(() => app.execute(command, {path: '/opfs/' + name}), 'keeps for its own files');
     }
+    await rejects(() => app.execute('parameters.export', {path: '/opfs/recovery.sc'}), 'which this export would replace');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
