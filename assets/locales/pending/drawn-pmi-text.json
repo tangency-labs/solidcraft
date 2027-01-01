@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.annotation.graphics.read": "مراجعة نص تعليقات التصنيع المرسومة"
+  },
+  "de": {
+    "cmd.annotation.graphics.read": "Gezeichnete PMI-Texte prüfen"
+  },
+  "en": {
+    "cmd.annotation.graphics.read": "Review Drawn PMI Text"
+  },
+  "he": {
+    "cmd.annotation.graphics.read": "בדיקת טקסט PMI מצויר"
+  },
+  "ja": {
+    "cmd.annotation.graphics.read": "描画された PMI テキストを確認"
+  },
+  "ko": {
+    "cmd.annotation.graphics.read": "그려진 PMI 텍스트 검토"
+  },
+  "vi": {
+    "cmd.annotation.graphics.read": "Kiểm tra văn bản PMI được vẽ"
+  },
+  "zh": {
+    "cmd.annotation.graphics.read": "检查绘制的 PMI 文本"
+  }
+}

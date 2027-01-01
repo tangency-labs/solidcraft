@@ -184,6 +184,7 @@ fn same_key(k: &ConstraintKind) -> Option<SameKey> {
         Fix { p } => (14, p, 0, 0),
         Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
         SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        EqualLineArc { a, b } => (17, a, b, 0),
         _ => return None,
     })
 }
@@ -606,6 +607,11 @@ pub enum ConstraintKind {
         a: usize,
         b: usize,
     },
+    /// Line `a` has the length along circular arc `b`. Equal between two arcs still compares radii.
+    EqualLineArc {
+        a: usize,
+        b: usize,
+    },
     Concentric {
         a: usize,
         b: usize,
@@ -857,7 +863,7 @@ impl ConstraintKind {
             Perpendicular { .. } => "Perpendicular",
             Collinear { .. } => "Collinear",
             Tangent { .. } => "Tangent",
-            Equal { .. } => "Equal",
+            Equal { .. } | EqualLineArc { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
             Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
@@ -912,7 +918,7 @@ impl ConstraintKind {
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
-            Smooth { a, b } => (vec![], vec![a, b]),
+            Smooth { a, b } | EqualLineArc { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
             OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
@@ -999,7 +1005,7 @@ impl ConstraintKind {
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
             Pierce { p, .. } => fp(p),
-            Smooth { a, b } => {
+            Smooth { a, b } | EqualLineArc { a, b } => {
                 fc(a);
                 fc(b);
             }
@@ -1208,6 +1214,12 @@ pub struct Sketch {
     /// Links to geometry outside the sketch (projections, intersections, includes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::link::Link>,
+    /// For a curve that took the place of others when a projected edge was laid out anew
+    /// ([`Sketch::note_earlier_curves`]): the ids of those, no curves of the sketch any more. What
+    /// was named after them while the sketch had them is still found (#26530), also once the link
+    /// is broken.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub earlier_curves: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offsets: Vec<crate::offset::OffsetChain>,
     /// New certified normal offsets; legacy sampled output splines remain independent.
@@ -1232,6 +1244,11 @@ pub struct Sketch {
     /// coordinates. A paste can request this independently of the plane's captured placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_translation: Option<Vec3>,
+    /// Of an annotation plane on a face: where the plane's component stood in the design when the plane was put
+    /// there. That plane is saved in the design's frame, and the sketch is projected in the component's. None: the
+    /// component stood at its own origin, or an older build saved the plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_placement: Option<[[f64; 4]; 4]>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1243,6 +1260,14 @@ pub struct Sketch {
     /// Next number per id prefix (`l` → l1, l2…).
     #[serde(default)]
     counters: std::collections::BTreeMap<String, u64>,
+    /// Points, by id, that a rebuilt offset's curve no longer uses, until
+    /// [`Sketch::drop_offset_leftovers`] removes them. Not saved.
+    #[serde(skip)]
+    pub(crate) offset_leftovers: std::collections::BTreeSet<String>,
+    /// IDs of angles entered as diameter ratios. Their parameters are ordinary angle
+    /// formulas, so this display choice has no effect on solving or its fingerprint.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub diametral_tapers: std::collections::BTreeSet<String>,
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
@@ -1261,6 +1286,7 @@ impl Sketch {
             patterns,
             groups,
             links,
+            earlier_curves: _, // Names only.
             offsets,
             freeform_offsets,
             freeform_chain_offsets,
@@ -1268,8 +1294,11 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
+            plane_placement: _,   // So is this.
             equations,
             counters: _,
+            offset_leftovers: _,
+            diametral_tapers: _,
             view: _,
             frame,
         } = self;
@@ -1317,6 +1346,7 @@ impl Sketch {
             patterns: Vec::new(),
             groups: Vec::new(),
             links: Vec::new(),
+            earlier_curves: Default::default(),
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
             freeform_chain_offsets: Vec::new(),
@@ -1324,9 +1354,12 @@ impl Sketch {
             wire_constraints: Vec::new(),
             wires_joined: false,
             plane_translation: None,
+            plane_placement: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
+            offset_leftovers: Default::default(),
+            diametral_tapers: Default::default(),
             view: SketchView::default(),
         }
     }
@@ -1357,6 +1390,11 @@ impl Sketch {
         }
         self.links.truncate(mark.links);
         self.counters = mark.counters;
+        // A dropped point's id can be given again.
+        if !self.offset_leftovers.is_empty() {
+            let points = &self.points;
+            self.offset_leftovers.retain(|id| points.iter().any(|p| p.id == *id));
+        }
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1527,7 +1565,7 @@ impl Sketch {
 
     /// The id a new entity gets: `id` if it is free, else a fresh one with `prefix`. `taken`, when
     /// given, holds every id the sketch has (a [`SketchBatch`]'s).
-    fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
+    pub(crate) fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         match id {
             Some(i) if taken.map_or_else(|| self.id_taken(i), |t| t.contains(i)) => Err(SketchError::Duplicate(i.into())),
             Some("") => Err(SketchError::Invalid("empty id".into())),
@@ -1864,9 +1902,12 @@ impl Sketch {
                     }
                 }
             }
-            ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
+            ArcLength { c, .. } | ArcSweep { c, .. } | EqualLineArc { b: c, .. }
+                if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) =>
+            {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
+            EqualLineArc { a, .. } => need_line(a)?,
             Smooth { a, b } => {
                 if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
@@ -1886,8 +1927,10 @@ impl Sketch {
                     return Err(SketchError::Invalid("a curve's own point cannot be placed along it".into()));
                 }
             }
-            // On an ellipse, a radius dimension holds its minor radius.
-            Radius { c, .. } if matches!(self.curves.get(c).map(|x| &x.kind), Some(CurveKind::Ellipse { .. })) => {}
+            // On an ellipse, a radius dimension holds its minor radius; on a lead-in round, it and a
+            // diameter hold the size of the circular round it touches.
+            Radius { c, .. } if self.curves.get(c).is_some_and(|x| matches!(x.kind, CurveKind::Ellipse { .. })) => {}
+            Radius { c, .. } | Diameter { c, .. } if self.curves.get(c).is_some_and(|x| x.kind.lead_in().is_some()) => {}
             Radius { c, .. } | Diameter { c, .. } => need_round(c)?,
             Concentric { a, b } => {
                 need_round(a)?;
@@ -2155,7 +2198,8 @@ impl Sketch {
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
                 && (points.iter().copied().any(axis_point)
-                    || matches!(c.kind, ConstraintKind::Equal { .. }) && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
+                    || matches!(c.kind, ConstraintKind::Equal { .. } | ConstraintKind::EqualLineArc { .. })
+                        && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
             {
                 return None;
             }
@@ -2422,6 +2466,18 @@ impl Sketch {
             .any(|(major, minor)| major.is_some_and(|(line, _)| line == l) || minor.is_some_and(|(line, ..)| line == l))
     }
 
+    /// For each point, one point that stands for all those coincident constraints make one with it:
+    /// two points are one place where these are equal.
+    pub fn coincident_groups(&self) -> Vec<usize> {
+        let mut root: Vec<usize> = (0..self.points.len()).collect();
+        for c in &self.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        (0..root.len()).map(|p| find(&mut root, p)).collect()
+    }
+
     /// The curves joined end to end with curve `ci` (through shared or coincident end points),
     /// `ci` first, then the others in sketch order: what a double-click selects. An ellipse and
     /// its construction axes count as joined, as a rectangle's edges and its diagonals are.
@@ -2429,15 +2485,9 @@ impl Sketch {
         if ci >= self.curves.len() {
             return Vec::new();
         }
-        // Points made one by coincident constraints.
-        let mut root: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
-            if let ConstraintKind::Coincident { p, q } = c.kind {
-                union(&mut root, p, q);
-            }
-        }
-        let ends: Vec<Option<[usize; 2]>> =
-            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [find(&mut root, a), find(&mut root, b)])).collect();
+        let groups = self.coincident_groups();
+        let root = |p: usize| groups.get(p).copied().unwrap_or(p);
+        let ends: Vec<Option<[usize; 2]>> = self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [root(a), root(b)])).collect();
         // The curves with an end at each root: a curve's neighbours are the curves listed at its
         // own ends' roots, the ones that share an end root with it.
         let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -2523,10 +2573,16 @@ impl Sketch {
             remaining = left;
         }
         // Index curve usage once, including centres and spline interior points.
+        // A lead-in round's corner is one of its points, and a virtual sharp corner too when
+        // something else reads it.
         let mut used = vec![false; self.points.len()];
+        let own = self.lead_in_own_points();
         for curve in &self.curves {
+            let measured = curve.kind.lead_in().map(|round| round.corner).filter(|corner| !own.contains(corner));
             for point in curve.kind.point_ids() {
-                if let Some(slot) = used.get_mut(point) {
+                if let Some(slot) = used.get_mut(point)
+                    && measured != Some(point)
+                {
                     *slot = true;
                 }
             }
@@ -2631,7 +2687,8 @@ impl Sketch {
             v
         };
         // What the solver's equations join (see `solve_with`): an arc's centre and ends, a
-        // periodic spline's first and last points, and each driving constraint's entities. A
+        // lead-in's points, a periodic spline's first and last points, and each driving
+        // constraint's entities. A
         // curve alone joins nothing (a circle's radius and centre move independently).
         let own = self.curves.iter().filter_map(|x| match &x.kind {
             CurveKind::Arc { c, a, b } => Some(vec![*c, *a, *b]),
@@ -2639,7 +2696,7 @@ impl Sketch {
                 (Some(a), Some(b)) if a != b => Some(vec![*a, *b]),
                 _ => None,
             },
-            _ => None,
+            kind => kind.lead_in().is_some().then(|| kind.point_ids()),
         });
         // A group joins its axis ends, its member points and its member radii.
         let groups = self.frame_rows().into_iter().map(|f| {
@@ -2648,11 +2705,18 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
-            let (mut v, curves) = c.kind.indices();
-            v.extend(curves.into_iter().flat_map(curve_nodes));
-            v
-        }));
+        let held_constraints = self.held_mask();
+        let edges = own.chain(groups).chain(
+            self.constraints
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !c.driven && !held_constraints.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+                .map(|(_, c)| {
+                    let (mut v, curves) = c.kind.indices();
+                    v.extend(curves.into_iter().flat_map(curve_nodes));
+                    v
+                }),
+        );
         for e in edges {
             let mut join = e.iter().copied().filter(|&v| free(v));
             let first = if e.iter().any(|v| seed.get(*v).copied().unwrap_or(false)) { Some(held) } else { join.next() };
@@ -2728,8 +2792,9 @@ impl Sketch {
     /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
     /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
     /// spline with its own knots, conics for a rational one whose spans are conics, raised in
-    /// degree or not). None for other curves (and for higher-degree or other rational splines,
-    /// which stay polylines).
+    /// degree or not). A lead-in round's are polynomial pieces a few billionths of its radius from
+    /// it ([`cad_geom::lead_in::LeadIn::pieces`]), its own form being its NURBS. None for other
+    /// curves (and for higher-degree or other rational splines, which stay polylines).
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);
@@ -2768,6 +2833,9 @@ impl Sketch {
             }
             CurveKind::Spline { pts, control: true, degree, nurbs: Some(nurbs), .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
+                if let Some(points) = cu.kind.lead_in() {
+                    return crate::lead_in::segs_at(&points, &|i| self.point(i).unwrap_or_default());
+                }
                 nurbs.segs(&p, *degree)
             }
             CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= cad_values::MAX_BEZIER_DEGREE => {
@@ -3366,6 +3434,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -3400,10 +3469,11 @@ impl Sketch {
 
     /// Points held together only through points about to go stay together: two rectangles'
     /// corners made coincident with one arc end are tied to each other when a trim takes that
-    /// end away, instead of coming apart where they still meet.
-    pub(crate) fn keep_ties_through(&mut self, gone: &[usize]) {
+    /// end away, instead of coming apart where they still meet. Whether every tie was kept: a
+    /// full sketch refuses one more, and the points then come apart as before.
+    pub(crate) fn keep_ties_through(&mut self, gone: &[usize]) -> bool {
         if gone.is_empty() {
-            return;
+            return true;
         }
         let gone: std::collections::BTreeSet<usize> = gone.iter().copied().collect();
         let n = self.points.len();
@@ -3432,10 +3502,12 @@ impl Sketch {
                 Some(_) => {}
             }
         }
+        let mut kept_all = true;
         for (p, q) in ties {
             // Only a full sketch refuses one more; the points then come apart as before.
-            let _ = self.add_constraint(ConstraintKind::Coincident { p, q }, None);
+            kept_all &= self.add_constraint(ConstraintKind::Coincident { p, q }, None).is_ok();
         }
+        kept_all
     }
 
     pub(crate) fn point_used_by_curve(&self, p: usize) -> bool {
@@ -3545,6 +3617,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.

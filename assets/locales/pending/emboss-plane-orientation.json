@@ -5,6 +5,9 @@
   "en": {
     "error.emboss_plane_orientation": "the sketch plane must face the selected wall: parallel to the axis and outside it"
   },
+  "de": {
+    "error.emboss_plane_orientation": "Die Skizzierebene muss der gewählten Wand zugewandt sein: parallel zur Achse und außerhalb der Wand"
+  },
   "he": {
     "error.emboss_plane_orientation": "מישור הסקיצה חייב לפנות אל הדופן שנבחרה: מקביל לציר ומחוצה לו"
   },

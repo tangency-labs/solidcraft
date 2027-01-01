@@ -40,7 +40,8 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
     // move, or the subassembly's occurrence. Either moves as the occurrence asked for does.
     let expanded = super::placed::expand(doc, st);
     let (occurrence, _) = super::placed::stand_in(doc, expanded.as_ref(), occurrence, path);
-    let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+    let carried_sides = if expanded.is_none() { super::carried::assembly(doc, st) } else { None };
+    let asm = expanded.as_ref().map(|x| &x.assembly).or(carried_sides.as_ref()).unwrap_or(&doc.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let values = joint_values(asm);
     let mut report = Solution::default();

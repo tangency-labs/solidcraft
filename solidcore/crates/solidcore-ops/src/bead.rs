@@ -48,7 +48,26 @@ fn corner_reads(notices: &[BeadNotice]) -> Vec<CornerRead> {
                 mitred,
                 mitre_builds,
             }),
-            BeadNotice::WrapOnLeaningWalls { .. } => None,
+            BeadNotice::WrapOnLeaningWalls { .. } | BeadNotice::ToeNotProved { .. } => None,
+        })
+        .collect()
+}
+
+/// What [`weld_among_within`] gives: the weld's body, where its beads stop, its outside corners
+/// read back and its toes not proved on their faces.
+pub type BuiltAmong = (Body, Vec<PlacedStop>, Vec<CornerRead>, Vec<ToeUnproved>);
+
+/// The toes among the kernel's `notices` not proved on their faces, each with the call's index of
+/// its joint, which `joint` gives for the kernel's.
+fn toes_unproved(notices: &[BeadNotice], joint: impl Fn(usize) -> usize) -> Vec<ToeUnproved> {
+    notices
+        .iter()
+        .filter_map(|n| match *n {
+            BeadNotice::ToeNotProved { joint: own, at } => Some(ToeUnproved {
+                joint: joint(own),
+                at: at.map(|p| [p.x, p.y, p.z]),
+            }),
+            BeadNotice::OutsideCorner { .. } | BeadNotice::WrapOnLeaningWalls { .. } => None,
         })
         .collect()
 }
@@ -71,7 +90,7 @@ pub use solidcore_weld_values::BeadFace;
 /// A bead's plain values (`solidcore-weld-values`), named here as before.
 pub use solidcore_weld_values::{
     AngleRange, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop,
-    Run, Size,
+    Run, Size, ToeUnproved,
 };
 
 use crate::blend::{sized_on, MAX_SIZE};
@@ -282,7 +301,7 @@ pub fn weld_body(
         ends,
         OutsideCorner::default(),
     )
-    .map(|(bead, _)| bead)
+    .map(|(bead, ..)| bead)
 }
 
 /// [`weld_body`] with each run's bead only within stretches of its edge (#24180 W20: a fillet
@@ -292,7 +311,8 @@ pub fn weld_body(
 /// cut to them, a span cut ending in `ends` as any span's end does; a run whose stretches hold
 /// none of the weld builds nothing. Two beads round an outside corner meet as `corner` asks
 /// ([`beads_with`]), each corner as asked for it; with the bead, its outside corners of two
-/// beads where `corner` asks to read them ([`CornerRead`]).
+/// beads where `corner` asks to read them ([`CornerRead`]), and each place where a run's toe
+/// is not proved on its face, the bead built all the same ([`ToeUnproved`]).
 ///
 /// # Errors
 /// Those of [`weld_body`]; [`Error::Argument`] for `within` neither empty nor one per run, or a
@@ -307,7 +327,7 @@ pub fn weld_body_within(
     within: &[Option<Vec<[f64; 2]>>],
     ends: [End; 2],
     corner: impl Into<OutsideCorners>,
-) -> Result<(Body, Vec<CornerRead>)> {
+) -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
     let corner = corner.into();
     let face = face.into();
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
@@ -406,8 +426,9 @@ pub fn weld_body_within(
             }
         };
         let reads = corner_reads(&notices);
+        let toes = toes_unproved(&notices, |joint| joint);
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
-            .map(|(bead, proof)| (Body::held(bead, proof), reads)))
+            .map(|(bead, proof)| (Body::held(bead, proof), reads, toes)))
     })?
 }
 
@@ -450,7 +471,8 @@ pub fn weld_among(
 /// angle all along is left out; one whose toes are off all along is built whole, so refused as
 /// the build refuses a leg past its face, with the size that fits. Two beads round an outside
 /// corner meet as `corner` asks ([`beads_with`]), each corner as asked for it, and the outside
-/// corners of two beads come back too where `corner` asks to read them ([`CornerRead`]).
+/// corners of two beads come back too where `corner` asks to read them ([`CornerRead`]), and each
+/// place where a toe of a joint along a part's edge is not proved on its face ([`ToeUnproved`]).
 ///
 /// # Errors
 /// Those of [`weld_among`]; [`Error::Argument`] for `stops` neither empty nor one per placed
@@ -464,7 +486,7 @@ pub fn weld_among_within(
     ends: [End; 2],
     stops: &[Option<f64>],
     corner: impl Into<OutsideCorners>,
-) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+) -> Result<BuiltAmong> {
     weld_among_along(parts, joints, face, spans, ends, stops, &[], corner)
 }
 
@@ -486,7 +508,7 @@ pub fn weld_among_along(
     stops: &[Option<f64>],
     own_stretches: &[Option<Vec<[f64; 2]>>],
     corner: impl Into<OutsideCorners>,
-) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+) -> Result<BuiltAmong> {
     let corner = corner.into();
     if !(stops.is_empty() || stops.len() == joints.len())
         || !stops.iter().flatten().all(|a| a.is_finite())
@@ -667,8 +689,88 @@ pub fn weld_among_along(
             }
         };
         let reads = corner_reads(&notices);
+        let toes = toes_unproved(&notices, |i| origin.get(i).copied().unwrap_or(i));
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
-            .map(|(bead, proof)| (Body::held(bead, proof), told, reads)))
+            .map(|(bead, proof)| (Body::held(bead, proof), told, reads, toes)))
+    })?
+}
+
+/// The piece round an outside corner between two beads laid apart ([`weld_among`]), each a joint
+/// with its own size and face: its section grows round the corner from the first bead's end to the
+/// second's, and its two flat ends are the beads' own (the kernel's `corner_between`). `round`
+/// is the face that rounds the corner off, a cylinder (its part's place in `parts`, its record
+/// index), or none where the joints meet in a sharp corner; each bead ends where its wall does.
+/// The beads are not built or read, and every part is left as it was.
+///
+/// # Errors
+/// [`Error::Argument`] for a part listed twice, a part, edge or face index past its list, and the
+/// numbers [`weld_body`] refuses; [`Error::Refused`] for beads with no one end each at the corner,
+/// a `round` that is not a cylinder and an arc that turns near a half circle;
+/// [`Error::BlendFailed`] for a corner not built: not an outside corner of two beads on one plane,
+/// a leaning wall at a rounded one, a face of two halves beside an arc, a concave face that would
+/// cut into the parts ([`weld_among`] names the size that fits); the kernel's other errors.
+pub fn corner_between(
+    parts: &[(&Body, &Order)],
+    beads: [(Placed, BeadFace); 2],
+    round: Option<[usize; 2]>,
+) -> Result<Body> {
+    use solidcore::blend::weld_bead::{corner_between as corner_piece, CornerBead};
+    let distinct = parts
+        .iter()
+        .enumerate()
+        .all(|(i, (a, _))| !parts.iter().skip(i + 1).any(|(b, _)| std::ptr::eq(*a, *b)));
+    if !distinct || beads.iter().any(|(_, face)| face.check().is_err()) {
+        return Err(Error::Argument);
+    }
+    // the orders' ids name the faces and edges of the copies they map to
+    let mut copies = Vec::with_capacity(parts.len());
+    for &(body, order) in parts {
+        copies.push(body.copy_with_order(order)?);
+    }
+    let round = match round {
+        None => None,
+        Some([part, face]) => {
+            let found = copies.get(part).and_then(|(_, o)| o.faces.get(face));
+            Some((part, *found.ok_or(Error::Argument)?))
+        }
+    };
+    let inputs: Vec<(&'static str, &Body)> = copies.iter().map(|(c, _)| ("part", c)).collect();
+    run_on("corner_between", &inputs, |k| {
+        let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
+        let refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
+        let mut found = Vec::with_capacity(beads.len());
+        for (joint, face) in beads {
+            match place(k, &copies, &refs, &[joint], face, &[])? {
+                Ok((joints, sizes, ..)) => found.push((joints, sizes, face)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        let [(joints_a, sizes_a, face_a), (joints_b, sizes_b, face_b)] = &found[..] else {
+            return Ok(Err(Error::Argument));
+        };
+        let (Some(&ChamferSize::Distances(legs_a)), Some(&ChamferSize::Distances(legs_b))) =
+            (sizes_a.first(), sizes_b.first())
+        else {
+            return Ok(Err(Error::Argument));
+        };
+        let ends = [
+            CornerBead {
+                joints: joints_a,
+                legs: legs_a,
+                face: *face_a,
+            },
+            CornerBead {
+                joints: joints_b,
+                legs: legs_b,
+                face: *face_b,
+            },
+        ];
+        let piece = match corner_piece(k, &refs, ends, round) {
+            Ok(piece) => piece,
+            Err(e) => return first_refused(k, &refs, e),
+        };
+        Ok(finish_under(k, piece, Expect::SOLID, Contract::Closed)?
+            .map(|(piece, proof)| Body::held(piece, proof)))
     })?
 }
 

@@ -11,6 +11,7 @@
 //!   tool is extruded from.
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::turned_quarters;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -56,6 +57,17 @@ pub enum SectionKind {
 pub enum ArrowSide {
     Left,
     Right,
+}
+
+impl ArrowSide {
+    /// The line's other side.
+    #[must_use]
+    pub fn other(self) -> ArrowSide {
+        match self {
+            ArrowSide::Left => ArrowSide::Right,
+            ArrowSide::Right => ArrowSide::Left,
+        }
+    }
 }
 
 /// A section view's cutting line, checked: only [`CuttingLine::new`] makes one, and reading one
@@ -133,7 +145,7 @@ impl CuttingLine {
                 require(turns().all(|(_, cos)| cos.abs() <= PARALLEL), || "a half section's cutting line turns a square corner".into())?;
                 // Away from its arrows, so that it keeps three quarters: left (a positive sine) for arrows on its right.
                 let turns_left = turns().all(|(sin, _)| sin > 0.0);
-                require(turns_left == (arrows == ArrowSide::Right), || "a half section's cutting line turns away from its arrows".into())?;
+                require(turns_left == (arrows == ArrowSide::Right), || "a half section's cutting line must turn away from its arrows".into())?;
             }
             SectionKind::Offset => {
                 require(points.len() >= 4 && points.len().is_multiple_of(2), || {
@@ -144,7 +156,7 @@ impl CuttingLine {
                 // along it and its ends, carried on, never meet it.
                 let first = segments.first().copied().unwrap_or(Vec2::ZERO);
                 let along = segments.iter().step_by(2).map(|leg| sin_cos(first, *leg)).all(|(sin, cos)| sin.abs() <= PARALLEL && cos > 0.0);
-                require(along, || "an offset section's legs all run the same way as its first".into())?;
+                require(along, || "every leg of an offset section must run the same way as its first one".into())?;
             }
             SectionKind::Aligned => {
                 require(points.len() == 3, || "an aligned section's cutting line has 3 points, the centre in the middle".into())?;
@@ -187,6 +199,45 @@ impl CuttingLine {
             ArrowSide::Right => -along.perp(),
         };
         (along, arrows)
+    }
+
+    /// The line looking the other way, its arrows on its other side (#32740). A half line also mirrors
+    /// its last leg through its turn, so that it still turns away from its arrows. Checked as a new
+    /// line is.
+    pub fn flipped(&self) -> Result<CuttingLine> {
+        let mut points = self.points.clone();
+        if let (SectionKind::Half, [_, turn, end]) = (self.kind, points.as_mut_slice()) {
+            *end = turned_quarters(*end, *turn, 2);
+        }
+        CuttingLine::new(self.kind, points, self.arrows.other())
+    }
+
+    /// The line through the same model points once the view it is drawn on, seen on `was`, is seen on
+    /// `now`, parallel to it. Its arrows still point the same way in the model, so they are on the
+    /// line's other side when `now` looks from behind. Checked as a new line is.
+    pub fn carried(&self, was: &Plane, now: &Plane) -> Result<CuttingLine> {
+        let points = self.points.iter().map(|p| now.to_local(was.to_world(*p))).collect();
+        let same_way = now.matches_oriented_face(now.origin, was.normal(), 0.0, 0.0);
+        CuttingLine::new(self.kind, points, if same_way { self.arrows } else { self.arrows.other() })
+    }
+
+    /// The line as a `kind` line, full or half (#32740): a full line turns at its middle, its second
+    /// half a quarter turn away from its arrows; a half line's first leg goes on through its turn as
+    /// far again. The first segment keeps its way, so the section looks the same way, and there and
+    /// back gives the line it started from. Checked as a new line is.
+    pub fn switched(&self, kind: SectionKind) -> Result<CuttingLine> {
+        let points = match (self.kind, kind, self.points.as_slice()) {
+            (from, to, _) if from == to => return Ok(self.clone()),
+            (SectionKind::Full, SectionKind::Half, [a, b]) => {
+                let turn = a.lerp(*b, 0.5);
+                // Away from its arrows: left (anticlockwise) for arrows on its right.
+                let quarters = if self.arrows == ArrowSide::Right { 1 } else { 3 };
+                vec![*a, turn, turned_quarters(*b, turn, quarters)]
+            }
+            (SectionKind::Half, SectionKind::Full, [a, turn, _]) => vec![*a, turned_quarters(*a, *turn, 2)],
+            _ => return Err(DocError::Invalid("only a full or a half section's cutting line switches between the two".into())),
+        };
+        CuttingLine::new(kind, points, self.arrows)
     }
 
     /// The section view's basis, looking the arrows' way across the first segment: the parent's

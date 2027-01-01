@@ -98,6 +98,12 @@ impl Document {
             match p {
                 PlaneRef::Face { anchor: Some(anchor), .. } => targets.push(anchor),
                 PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane(base, depth + 1, targets),
+                PlaneRef::Attached { base, attachment } => {
+                    plane(base, depth + 1, targets);
+                    for point in attachment.refs_mut() {
+                        geometry(point, depth + 1, targets);
+                    }
+                }
                 PlaneRef::ThroughPoint { base, point } => {
                     plane(base, depth + 1, targets);
                     geometry(point, depth + 1, targets);

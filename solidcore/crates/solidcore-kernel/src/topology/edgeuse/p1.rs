@@ -1058,11 +1058,12 @@ pub fn calc_max_edge_face_gap(
     // Get Mate (Mates share the same gaps)
     let mate_eu = mate(b, eu)?;
 
-    // when asked - clear cache
+    // when asked - clear cache (not upstream: one that is clear is not written, #36542)
     if cache {
-        b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
-        if let Some(m) = mate_eu {
-            b.edgeuse_mut(m)?.max_edge_face_gap.reset();
+        for x in core::iter::once(eu).chain(mate_eu) {
+            if b.edgeuse(x)?.max_edge_face_gap != EdgeFaceGap::new() {
+                b.edgeuse_mut(x)?.max_edge_face_gap.reset();
+            }
         }
     }
 
@@ -1071,6 +1072,63 @@ pub fn calc_max_edge_face_gap(
         return Ok(out);
     }
 
+    // (not upstream: a round's rail on its own face is bounded by the net's certificate,
+    // with no drop onto the exact definition, [`blend_rail_gap`])
+    let e = edge(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without edge"))?;
+    let interval = b.edge(e)?.interval;
+    if interval.min() == interval.max() {
+        return Err(SolidError::topology(
+            OP,
+            TopologyFailure::DegenerateEdgeInterval,
+        ));
+    }
+    if let Some(rail) = blend_rail_gap(k, b, eu)? {
+        let gap = EdgeFaceGap {
+            gap_3d: rail.gap_3d,
+            edgeuse: Some(eu),
+            edge_t: rail.edge_t,
+            face_uv: rail.face_uv,
+        };
+        if cache {
+            store_with_mate(b, eu, mate_eu, gap)?;
+        }
+        return Ok(gap);
+    }
+
+    let (edge_t, face_uv) = sample_max_edge_face_gap_at(k, b, eu)?;
+
+    // set Edge/Face gap - assigns m_pEdgeuse, m_dEdgeT and m_sFaceUV and computes the
+    // gap
+    let gap = EdgeFaceGap::with(k, b, Some(eu), edge_t, Some(face_uv))?;
+    if cache {
+        store_with_mate(b, eu, mate_eu, gap)?;
+    }
+
+    // all done
+    Ok(gap)
+}
+
+/// Caches `gap` on edge use `eu` and, naming the mate, on its mate `mate_eu`.
+fn store_with_mate(
+    b: &mut Brep,
+    eu: EdgeuseId,
+    mate_eu: Option<EdgeuseId>,
+    gap: EdgeFaceGap,
+) -> Result<()> {
+    b.store_edge_face_gap(eu, gap)?;
+    // keep Mate gaps current
+    if let Some(m) = mate_eu {
+        let mut of_mate = gap;
+        of_mate.set_edgeuse(Some(m));
+        b.store_edge_face_gap(m, of_mate)?;
+    }
+    Ok(())
+}
+
+/// Computes (and memoizes in `k.caches.fit_gap_memo`) the worst sampled `(edge_t, face_uv)`
+/// pair for `eu` on an immutable `&Brep`, shared by [`calc_max_edge_face_gap`] and
+/// [`prewarm_max_edge_face_gap`].
+fn sample_max_edge_face_gap_at(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<(f64, Point2)> {
     // Locals for Edge/UVTrimCurve gap calc
     let e = edge(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without edge"))?;
     let f = face(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without face"))?;
@@ -1087,25 +1145,6 @@ pub fn calc_max_edge_face_gap(
             TopologyFailure::DegenerateEdgeInterval,
         ));
     }
-    // (not upstream: a round's rail on its own face is bounded by the net's certificate,
-    // with no drop onto the exact definition, [`blend_rail_gap`])
-    if let Some(rail) = blend_rail_gap(k, b, eu)? {
-        let gap = EdgeFaceGap {
-            gap_3d: rail.gap_3d,
-            edgeuse: Some(eu),
-            edge_t: rail.edge_t,
-            face_uv: rail.face_uv,
-        };
-        if cache {
-            b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-            if let Some(m) = mate_eu {
-                let r = b.edgeuse_mut(m)?;
-                r.max_edge_face_gap = gap;
-                r.max_edge_face_gap.set_edgeuse(Some(m));
-            }
-        }
-        return Ok(gap);
-    }
     // (not upstream: the sample is a function of the edge's curve and interval, the surface
     // and the kernel's tolerances, so one taken of the same content before, by the fit
     // tolerance or the model check, is taken again from the kernel's memo, #20158)
@@ -1116,42 +1155,44 @@ pub fn calc_max_edge_face_gap(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let remembered = key.and_then(|key| memo().sample(key));
-    let (edge_t, face_uv) = if let Some(at) = remembered {
-        at
-    } else {
-        let curve = b
-            .edge(e)?
-            .curve
-            .as_ref()
-            .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
-        let surface = b
-            .face(f)?
-            .surface
-            .as_ref()
-            .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
-        let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
-        if let Some(key) = key {
-            memo().insert_sample(key, at);
-        }
-        at
-    };
-
-    // set Edge/Face gap - assigns m_pEdgeuse, m_dEdgeT and m_sFaceUV and computes the
-    // gap
-    let gap = EdgeFaceGap::with(k, b, Some(eu), edge_t, Some(face_uv))?;
-    if cache {
-        b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-        // keep Mate gaps current
-        if let Some(m) = mate_eu {
-            let r = b.edgeuse_mut(m)?;
-            r.max_edge_face_gap = gap;
-            r.max_edge_face_gap.set_edgeuse(Some(m));
-        }
+    if let Some(at) = key.and_then(|key| memo().sample(key)) {
+        return Ok(at);
     }
+    let curve = b
+        .edge(e)?
+        .curve
+        .as_ref()
+        .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
+    let surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
+    let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
+    if let Some(key) = key {
+        memo().insert_sample(key, at);
+    }
+    Ok(at)
+}
 
-    // all done
-    Ok(gap)
+/// Read-only prewarm of `k.caches.fit_gap_memo` for `eu`, used by parallel validation passes
+/// on `&Brep` without cloning the body or duplicating gap-check logic.
+pub(crate) fn prewarm_max_edge_face_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<()> {
+    if !has_edge_face_gap(b, eu)? || b.edgeuse(eu)?.max_edge_face_gap.is_init() {
+        return Ok(());
+    }
+    if blend_rail_gap(k, b, eu)?.is_some() {
+        return Ok(());
+    }
+    // (a sample with no memo key is not kept, so the walk would take it again: none is taken)
+    let (Some(e), Some(f)) = (edge(b, eu)?, face(b, eu)?) else {
+        return Ok(());
+    };
+    if crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?.is_none() {
+        return Ok(());
+    }
+    ignore_status(sample_max_edge_face_gap_at(k, b, eu))?;
+    Ok(())
 }
 
 /// A round's rail on its own face, bounded by the net's certificate ([`blend_rail_gap`]).
@@ -1269,6 +1310,7 @@ fn max_gap_sample_at(
     interval: &Extent1d,
     surface: &Surface,
 ) -> Result<(f64, Point2)> {
+    k.work_counters.add_edge_face_gap_sample();
     let mut gf = GapFunction::crv_srf(xsect_tol, curve, interval, surface, 20);
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;

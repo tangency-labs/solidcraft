@@ -1,0 +1,32 @@
+{
+  "ar": {
+    "ui.extract_component_keep": "استخراج إلى ملف مع الإبقاء على مكوّناته…"
+  },
+  "de": {
+    "ui.extract_component_keep": "In Datei extrahieren, Komponenten beibehalten…"
+  },
+  "en": {
+    "ui.extract_component_keep": "Extract to File, Keep Its Components…"
+  },
+  "es": {
+    "ui.extract_component_keep": "Extraer a archivo y conservar sus componentes…"
+  },
+  "fr": {
+    "ui.extract_component_keep": "Extraire dans un fichier en gardant ses composants…"
+  },
+  "he": {
+    "ui.extract_component_keep": "חילוץ לקובץ ושמירת הרכיבים שלו…"
+  },
+  "ja": {
+    "ui.extract_component_keep": "ファイルに抽出（コンポーネントを保持）…"
+  },
+  "nl": {
+    "ui.extract_component_keep": "Extraheren naar bestand, componenten behouden…"
+  },
+  "vi": {
+    "ui.extract_component_keep": "Trích xuất ra tệp riêng, giữ các cụm chi tiết của nó…"
+  },
+  "zh": {
+    "ui.extract_component_keep": "提取到文件并保留其组件…"
+  }
+}

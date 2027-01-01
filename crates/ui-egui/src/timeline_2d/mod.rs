@@ -527,7 +527,8 @@ mod tests {
 
         // Simulate folder deletion with confirmation dialog (ConfirmDelete with group id attached)
         let contents = crate::timeline_left::folder_features(&h.app, &[gid]);
-        h.app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(contents.clone(), vec![gid], vec!["Box1".into()], vec!["Fillet1".into()]));
+        h.app.dialog =
+            Some(crate::dialogs::Dialog::confirm_delete_many(contents.clone(), vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
         h.frames(2);
 
         // A confirmation dialog must be open
@@ -543,7 +544,8 @@ mod tests {
         assert!(h.app.dialog.is_none());
 
         // Now test confirming deletion: both group and features are deleted atomically
-        h.app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(contents, vec![gid], vec!["Box1".into()], vec!["Fillet1".into()]));
+        h.app.dialog =
+            Some(crate::dialogs::Dialog::confirm_delete_many(contents, vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
         h.frames(2);
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.frames(2);

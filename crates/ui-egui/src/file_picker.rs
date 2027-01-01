@@ -106,6 +106,19 @@ impl SolveApp {
         self.pick_open_filters(&[], complete);
     }
 
+    /// Open a file, with the dialog opening in `folder` (empty: where it usually does).
+    pub(crate) fn pick_open_in(&mut self, folder: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+        self.in_open_folder(folder, |app| app.pick_open(complete));
+    }
+
+    /// Let the Open dialog that `ask` shows open in `folder`. The host reads it as it makes the
+    /// dialog, so no later dialog opens there.
+    pub(crate) fn in_open_folder(&mut self, folder: &str, ask: impl FnOnce(&mut SolveApp)) {
+        folder.trim().clone_into(&mut self.services.open_dialog_folder.borrow_mut());
+        ask(self);
+        self.services.open_dialog_folder.borrow_mut().clear();
+    }
+
     /// Open a file of this type: the picker offers these extensions first (#1801).
     pub(crate) fn pick_open_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
@@ -177,7 +190,8 @@ impl SolveApp {
         }
         // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
         *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
-        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
+        let name = offered_file_name(name, cfg!(windows));
+        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), Box::new(complete));
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
@@ -288,7 +302,8 @@ impl SolveApp {
     fn picker_unavailable(&mut self) {
         // The copies have each part where a release still computing puts it.
         crate::joint_drag::land(self);
-        crate::save_job::land_behind(self);
+        let unlanded = crate::save_job::land_behind(self);
+        crate::save_job::say_unlanded(self, unlanded);
         let mut message = tr!(self, "file.picker_unavailable").to_string();
         if self.session.is_dirty() {
             if let Some(autosave) = self.autosave.as_mut() {
@@ -416,9 +431,37 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
+/// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
+/// an open file's own name may hold them (on the web too, in browser storage), and it is offered as it is.
+pub(crate) fn offered_file_name(name: &str, windows: bool) -> String {
+    let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_dialog_is_offered_a_name_a_file_can_have() {
+        assert_eq!(offered_file_name("1/4 inch.sc", false), "1_4 inch.sc");
+        assert_eq!(offered_file_name("Rev:2 *.sc", false), "Rev:2 *.sc", "names a file can have are kept");
+        assert_eq!(offered_file_name("Rev:2 *.sc", true), "Rev_2 _.sc");
+        assert_eq!(offered_file_name("Étagère v1.5.sc", true), "Étagère v1.5.sc");
+
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let seen = offered.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, _| {
+            *seen.borrow_mut() = name.to_string();
+            Box::pin(std::future::ready(None))
+        }));
+        h.app.session.doc_mut().name = "1/4 inch bracket".into();
+        crate::toolbar::save_as(&mut h.app);
+        h.frames(2);
+        assert_eq!(*offered.borrow(), "1_4 inch bracket.sc");
+    }
     use solidcraft_engine::geom::prelude::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -750,6 +793,38 @@ mod tests {
                 "{command}: {:?}",
                 h.app.status
             );
+        }
+    }
+
+    /// #40200: Export STEP or IGES… on a sketch in the browser writes that sketch alone, beside a body
+    /// and another sketch, in the format of the name chosen.
+    #[test]
+    fn a_sketch_exports_alone_from_its_browser_menu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let mut sketch = |name: &str| {
+            h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            let id = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            id
+        };
+        let rim = sketch("Rim line");
+        sketch("Other line");
+        for (name, holds, leaves_out) in [("rim.step", "'Rim line'", "MANIFOLD_SOLID_BREP("), ("rim.igs", "8HRim line", "Other line")] {
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            crate::toolbar::export_sketch(&mut h.app, rim);
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            for _ in 0..400 {
+                if path.is_file() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.frames(1);
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}; {:?}", h.app.status));
+            assert!(text.contains(holds) && !text.contains(leaves_out) && !text.contains("Other line"), "{name}: {text}");
         }
     }
 

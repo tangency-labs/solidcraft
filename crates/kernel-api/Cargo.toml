@@ -30,6 +30,9 @@ solidcore-failure = { workspace = true }
 solidcore-weld-values = { workspace = true }
 # The record's data types only (points, planes, regions, the body record and its history): the body format.
 solidcore-record = { workspace = true }
+# scx's neutral CAD model, plain data with no dependencies: the form a body crosses kernels in
+# (src/handover.rs).
+scx-cadir-model = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

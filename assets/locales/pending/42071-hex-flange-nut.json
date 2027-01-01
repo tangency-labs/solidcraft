@@ -1,0 +1,26 @@
+{
+  "en": {
+    "parts.family.hex_nut_flange": "Hex flange nut"
+  },
+  "ar": {
+    "parts.family.hex_nut_flange": "صامولة سداسية بشفة"
+  },
+  "de": {
+    "parts.family.hex_nut_flange": "Sechskantmutter mit Flansch"
+  },
+  "he": {
+    "parts.family.hex_nut_flange": "אום משושה עם אוגן"
+  },
+  "ja": {
+    "parts.family.hex_nut_flange": "フランジ付き六角ナット"
+  },
+  "pl": {
+    "parts.family.hex_nut_flange": "Nakrętka sześciokątna z kołnierzem"
+  },
+  "vi": {
+    "parts.family.hex_nut_flange": "Đai ốc lục giác có mặt bích"
+  },
+  "zh": {
+    "parts.family.hex_nut_flange": "六角法兰面螺母"
+  }
+}

@@ -7,6 +7,10 @@
     "sheet.recognize.keep_radii": "Keep Modeled Radii",
     "sheet.recognize.keep_radii_hint": "Each bend keeps the inside radius it was modeled with. Otherwise every bend takes the rule's radius."
   },
+  "de": {
+    "sheet.recognize.keep_radii": "Modellierte Radien beibehalten",
+    "sheet.recognize.keep_radii_hint": "Jede Biegung behält den Innenradius, mit dem sie modelliert wurde. Sonst erhält jede Biegung den Radius der Regel."
+  },
   "he": {
     "sheet.recognize.keep_radii": "שמירת הרדיוסים הממודלים",
     "sheet.recognize.keep_radii_hint": "כל כיפוף שומר על הרדיוס הפנימי שבו מודל. אחרת כל הכיפופים מקבלים את הרדיוס של הכלל."

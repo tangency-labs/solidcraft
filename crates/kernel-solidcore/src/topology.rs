@@ -175,6 +175,7 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcore_record::brep::Brep;
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_api::body_values::{UseCurveInfo, UseCurveKind};
     use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// `t` as another kernel might give it: its own ids (not the record's indices) and its lists
@@ -339,15 +340,15 @@ mod tests {
         let (_, result) = canonical(&of_record(sheet.record())).unwrap();
         let derived = renumber_history(&given, &result, st, &[None], &[Some(st)]).unwrap();
         let (mut seams, mut rims) = (0, 0);
-        for e in 0..st.edge_count() {
+        for (e, edge) in derived.edges[..st.edge_count()].iter().enumerate() {
             match st.edge_face_pair(e) {
                 Some([f, g]) if f == g => {
                     seams += 1;
-                    assert_eq!(derived.edges[e].origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
+                    assert_eq!(edge.origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
                 }
                 None => {
                     rims += 1;
-                    assert!(derived.edges[e].origins.is_empty(), "rim {e}: {:?}", derived.edges[e].origins);
+                    assert!(edge.origins.is_empty(), "rim {e}: {:?}", edge.origins);
                 }
                 Some(_) => {}
             }
@@ -392,6 +393,14 @@ mod tests {
         }
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(self.0.record()))))
+        }
+        fn use_curve_info(&self, face: u64, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.use_curve_info(face, loop_index, use_index)
+        }
+        fn use_curve_uv(&self, face: u64, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+            let face = usize::try_from(face.checked_sub(17)? / 1_000_003).ok()?;
+            self.0.use_curve_uv(face, loop_index, use_index, parameter)
         }
         fn tolerance(&self) -> Option<f64> {
             Some(self.0.tolerance())
@@ -499,6 +508,14 @@ mod tests {
             }
             let near = |b: &crate::Body| crate::curvature_comb::comb_edge_near(b, probe).unwrap();
             assert_eq!(near(&held), near(&body), "{what}");
+            // Its edges within reach of a point on one of them: that edge, measured on the curves
+            // its kernel gives. A seam is an edge only solidcore's own search measures.
+            for e in (0..body.edge_count()).filter(|&e| crate::curvature_comb::edge_distance(&body, e, probe).unwrap().is_some()) {
+                let Some(on) = crate::curvature_comb::edge_middle(&body, e).unwrap() else { continue };
+                let found = held.edges_within(on, 1e-6).unwrap();
+                assert!(found.iter().any(|&(f, off)| f == e && off <= 1e-6), "{what}: edge {e}: {found:?}");
+                assert!(found.iter().all(|&(f, _)| body.edges_within(on, 1e-6).unwrap().iter().any(|&(g, _)| g == f)), "{what}: edge {e}: {found:?}");
+            }
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
@@ -614,6 +631,66 @@ mod tests {
                 .is_err_and(|e| e.to_string().contains("leaves a face out"))
         );
         assert!(boxed.kernel_history(None).is_none(), "a solidcore body's history is its own");
+    }
+
+    #[test]
+    fn one_use_keeps_its_edge_parameter_and_weights_without_exporting_a_held_body() {
+        use solidcore_record::brep::{Curve2, Loop};
+
+        let body = crate::box_solid(Vec3::new(0., 0., 0.), Vec3::new(1., 1., 1.)).unwrap();
+        let mut record = body.record().clone();
+        let Loop::Edges { edges } = &mut record.faces[0].loops[0] else { panic!("box edge loop") };
+        edges[1].forward = false;
+        let edge = edges[1].edge as usize;
+        edges[1].pcurve = Curve2::RationalSpline { knots: vec![2., 2., 6., 6.], homogeneous: vec![[0., 0., 1.], [12., 6., 3.]] }.into();
+        record.edges[edge].interval = [2., 6.];
+        let missing = crate::Body::held(std::sync::Arc::new(Scrambled(record.clone())));
+        let native = crate::Body::bare(record, None);
+        let held = crate::Body::held(std::sync::Arc::new(Surfaced(native.clone())));
+        let kind = UseCurveKind::Spline { knots: 4, controls: 2, rational: true };
+        for b in [&native, &held] {
+            assert_eq!(b.use_curve_info(0, 0, 1), Some(UseCurveInfo { kind, edge_interval: [2., 6.], interval: Some([2., 6.]) }));
+            // At t = 3 the homogeneous point is (3, 1.5, 1.5), even on a reversed use.
+            assert_eq!(b.use_curve_uv(0, 0, 1, 3.), Some([2., 1.]));
+            assert_eq!(b.use_curve_uv(0, 0, 1, f64::NAN), None);
+            assert_eq!(b.use_curve_info(usize::MAX, 0, 1), None);
+            assert_eq!(b.use_curve_info(0, usize::MAX, 1), None);
+            assert_eq!(b.use_curve_uv(0, 0, usize::MAX, 3.), None);
+        }
+        assert_eq!(missing.use_curve_info(0, 0, 1), None);
+        assert_eq!(missing.use_curve_uv(0, 0, 1, 3.), None);
+        assert_eq!(missing.held_record_reads(), Some((false, 0)));
+        assert_eq!(held.held_record_reads(), Some((false, 0)));
+    }
+
+    #[test]
+    fn one_use_rejects_a_collapsed_trim_before_evaluation() {
+        use solidcore_record::brep::{Curve2, Loop};
+
+        let mut record = crate::box_solid(Vec3::new(0., 0., 0.), Vec3::new(1., 1., 1.)).unwrap().record().clone();
+        let Loop::Edges { edges } = &mut record.faces[0].loops[0] else { panic!("box edge loop") };
+        edges[0].pcurve = Curve2::Spline { knots: vec![0., 0., 1., 1.], points: vec![[0., 0.]; 2] }.into();
+        let native = crate::Body::bare(record, None);
+        assert!(native.use_curve_info(0, 0, 0).is_none());
+        assert!(native.use_curve_uv(0, 0, 0, 0.5).is_none());
+    }
+
+    #[test]
+    fn bounded_face_loops_preserve_order_and_count_uses_across_holes() {
+        let body = bodies().into_iter().find(|(name, _)| *name == "drilled box").unwrap().1;
+        let held = crate::Body::held(std::sync::Arc::new(Scrambled(body.record().clone())));
+        let face = (0..body.face_count()).find(|&f| body.topology().face_loops(f).unwrap().len() == 2).unwrap();
+        let expected = body.topology().face_loops(face).unwrap();
+        let uses = body.topology().face_edge_loops(face).unwrap().iter().map(Vec::len).sum::<usize>();
+        for b in [&body, &held] {
+            let t = b.topology();
+            assert_eq!(t.region_count(), 2);
+            assert_eq!(t.face_loops_bounded(face, 2, uses).as_ref(), Some(&expected));
+            assert_eq!(t.face_loops_bounded(face, 1, uses), None);
+            assert_eq!(t.face_loops_bounded(face, 2, uses - 1), None);
+            assert_eq!(t.face_loops_bounded(usize::MAX, 2, uses), None);
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)));
     }
 
     /// A held body's topology view answers as its record's does, edge by edge, and reads no
