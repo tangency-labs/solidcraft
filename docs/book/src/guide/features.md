@@ -634,6 +634,10 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
+Where you can, make Fillets the last steps in the History, so the other features don't have to follow
+the rounds; the exception is **Shell**: round a part's outside corners before it, so the wall keeps its
+thickness there.
+
 **Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
 and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
 default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
@@ -801,6 +805,11 @@ plane and gets larger toward the far ends. **Split body** splits the part into t
 parting plane, one for each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
 parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
 draft.
+
+**Add Fillets last.** Put Parting Draft before your Fillets, and make the Fillets the last steps in
+the History. A draft has to reshape every round that touches a drafted wall, and some rounds can't
+follow. Fillets added afterward are built on the finished walls. If you also use **Shell**, round the
+outside corners before it, so the wall keeps its thickness there.
 
 **When Parting Draft refuses**, the dialog lists the refused faces by reason, with advice under each
 reason. A feature with several refused faces gets one line, such as "OilHoles · 10 faces": click it
