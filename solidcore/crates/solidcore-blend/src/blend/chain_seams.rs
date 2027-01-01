@@ -1135,36 +1135,51 @@ pub fn turn_seams(
 
 /// The seams `turned` put back once the blend has built: every face of `b` on a turned
 /// cylinder (the same placement and radius, to the bit: the face the turn was made on, or a
-/// piece of it) is given the surface it had ([`turn_seam`]), so the seam's ruling is the
-/// input's and the edges the turned seam split are whole again. A turn of another surface is
-/// left as it is.
+/// piece of it) is given the surface it has now turned back by the turn it took
+/// ([`turn_seam`]), so the seam's ruling is the input's and the edges the turned seam split are
+/// whole again. A turn of another surface is left as it is.
 ///
-/// The surface goes back facing the way the face faces now (solidcraft#40888): the blend's
-/// stitch reverses the face of a bore, whose surface then has U and V exchanged against the one
-/// kept from before the blend. Given that one as it was, the face would be read inside out, and
-/// its seam be made across the hole the blend opened in it, not on the face either side of it.
+/// The surface that goes back is the face's own, as the blend left it, under the rigid motion
+/// that takes the turned placement onto the one before the turn
+/// ([`Axis2Placement::from_to`]): the same point set, the seam on the input's ruling, and
+/// everything else the blend's. Two things the blend changes are kept that way.
+///
+/// - Its extent along the axis. A round under the foot of a post that touches the picked rim
+///   takes the post's wall down past the plane its foot stood on, and the blend extends the
+///   wall's cylinder that far. The surface kept from before the blend ends at the foot: on it
+///   the seam's ruling stops short of the wall's new lower edge, in the middle of the face,
+///   and is tied to the nearest vertex instead of to the point where it crosses that edge,
+///   and the lower edge's curve on the surface is cut off at the surface's end. A post of
+///   radius 42.516 whose wall a round of 10 took 10 down, its seam 0.0627 round the post from
+///   the vertex where the foot leaves the face, came back with the seam's end on that vertex
+///   and the wall's lower edge 11.43 off its surface: no valid solid.
+/// - The way it faces (solidcraft#40888): the blend's stitch reverses the face of a bore, whose
+///   surface then has U and V exchanged against the one kept from before the blend. Given
+///   that one as it was, the face would be read inside out, and its seam be made across the
+///   hole the blend opened in it, not on the face either side of it.
 ///
 /// # Errors
-/// Those of the face walk, of reversing the surface and of [`turn_seam`].
+/// Those of the face walk, of moving the surface and of [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
-        let Some(placed) = cylinder_placed(&t.turned) else {
+        let (Some(placed), Some((before, _))) =
+            (cylinder_placed(&t.turned), cylinder_placed(&t.was))
+        else {
             continue;
         };
+        let back = Axis2Placement::from_to(&placed.0, &before);
         let mut on = Vec::new();
         for &f in b.face_list() {
             let Some(now) = b.face(f)?.surface.as_ref() else {
                 continue;
             };
             if cylinder_placed(now) == Some(placed) {
-                on.push((f, uv_exchanged(now) != uv_exchanged(&t.turned)));
+                let mut was = now.clone();
+                was.transform(k, &back, None)?;
+                on.push((f, was));
             }
         }
-        for (f, reversed) in on {
-            let mut was = t.was.clone();
-            if reversed {
-                was.swap_uv(k)?;
-            }
+        for (f, was) in on {
             turn_seam(k, b, f, was)?;
         }
     }

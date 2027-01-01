@@ -1027,7 +1027,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   about the post's axis by the angular tolerance, its end is out of the band), the steps are
   taken with that seam turned to the middle of the widest gap
   between the post's vertices, and it is put back on the result: left there, it cuts off a
-  sliver of the foot that the boolean fails on. A seam that ends anywhere else in the band (at a
+  sliver of the foot that the boolean fails on. What goes back is the wall's surface as the blend
+  left it, turned back by the turn it took, not the surface kept from before: the round under the
+  foot takes the wall down past the top face and the blend extends its cylinder that far, so the
+  seam's ruling reaches the wall's new lower edge and ends where it crosses it. A seam that ends anywhere else in the band (at a
   touch, on the picked edge, or between the two, on the round under the foot) is left where it
   is: the part builds with it there.
   One such vertex is built in the

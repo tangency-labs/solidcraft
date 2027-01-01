@@ -45571,6 +45571,92 @@ mod rim_touching_a_foot {
         }
     }
 
+    /// The ends of the seams of the faces of a post's wall (radius `post`, about the z axis):
+    /// each seam's lower and upper vertex.
+    fn seam_ends(b: &Body, post: f64) -> Vec<[solidcore::math::Point3; 2]> {
+        let (k, mut brep) = kernel_copy(b);
+        let mut out = Vec::new();
+        for e in brep.edge_list().to_vec() {
+            let faces = edge::faces(&brep, e, None).unwrap();
+            let [f] = faces.as_slice() else { continue };
+            let wall = match brep.face(*f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Cone(c) => c.is_cylinder() && (c.radius(0.0) - post).abs() < 1e-9,
+                _ => false,
+            };
+            if wall && edge::is_seam(&k, &mut brep, e).unwrap() {
+                let (start, end) = edge::start_end_vertices(&brep, e).unwrap();
+                let p = solidcore::topology::vertex::point(&brep, start.unwrap()).unwrap();
+                let q = solidcore::topology::vertex::point(&brep, end.unwrap()).unwrap();
+                out.push(if p.z <= q.z { [p, q] } else { [q, p] });
+            }
+        }
+        out
+    }
+
+    /// (tangency-labs/solidcraft#41015) A post touching the side of a box, the touched rim
+    /// rounded, the seam of the post's wall ending in the round's band 0.1 degrees round the
+    /// post short of the band's edge: within the kernel's angular tolerance (0.5 degrees) of
+    /// it, so the part is built with the seam turned away and the seam is put back on the
+    /// result.
+    ///
+    /// The post has radius R = 40 about the z axis and touches the side x = R at y = 0; its
+    /// seam lies `TOOL_SEAM` = 35.13 degrees round from the touch, so its foot is
+    /// `off = R (1 - cos 35.13°)` from the rim. The round is `r = R (1 - cos 35.23°)` = 7.326:
+    /// the band's edge x = R - r crosses the foot at 35.23 degrees, where the foot leaves the
+    /// top face (a vertex of the result), `R * 0.1° = 0.0698` along the foot from the seam.
+    /// Between the touch and that vertex the round takes the wall down below the top face: at
+    /// the seam's angle the round, a cylinder of radius r about the line x = R - r, z = H - r,
+    /// is at `z = H - r + sqrt(r² - (r - off)²)`, which is `(r - off)² / 2r = 1.1e-4` below H
+    /// (`r - off = R (cos 35.13° - cos 35.23°) = 0.0402`).
+    ///
+    /// So the seam put back is the ruling at 35.13 degrees from the top rim down to that point
+    /// on the wall's lower edge, 1.1e-4 below the top face and 0.0698 from the vertex, not to
+    /// the vertex. Given the surface kept from before the blend, which ends at the top face,
+    /// the seam was tied to the vertex (0.1 degrees off its ruling) and the wall's lower edge
+    /// was cut off at the surface's end: no valid solid, and the part was built the other way.
+    #[test]
+    fn a_seam_put_back_beside_the_band_s_edge_is_a_ruling_down_to_the_round() {
+        all_fixes();
+        let (post, tall, high) = (40.0, 30.0, 40.0);
+        let (low, high_y) = ([-60.0, -80.0], 80.0);
+        let seam = TOOL_SEAM.to_radians();
+        let off = post * (1.0 - det::cos(seam));
+        let r = post * (1.0 - det::cos((TOOL_SEAM + 0.1).to_radians()));
+        assert!(
+            off < r && r - off < 0.05,
+            "the seam ends {off} off, round {r}"
+        );
+        let b = box_with_post(low, high_y, high, post, tall);
+        let before = volume(&b);
+        let mut edges = Vec::new();
+        for at in [[post, 0.5 * low[1], high], [post, 0.5 * high_y, high]] {
+            let e = edge_at(&b, at);
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("round {r}: {e:?}"));
+        whole(&b, "seam beside the band's edge");
+        assert!(volume(&b) < before);
+        let ends = seam_ends(&b, post);
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        let [foot, top] = ends[0];
+        let (at_foot, at_top) = (det::atan2(foot.y, foot.x), det::atan2(top.y, top.x));
+        // a ruling: both ends at one angle, the input's
+        assert!((at_foot - at_top).abs() < 1e-9, "{at_foot} and {at_top}");
+        assert!((at_top - seam).abs() < 1e-9, "{at_top}, not {seam}");
+        // from the post's top down to the round under the foot
+        assert!((top.z - (high + tall)).abs() < 1e-9, "top at {}", top.z);
+        let want = high - r + (r * r - (r - off) * (r - off)).sqrt();
+        assert!(high - want > 1e-5 && high - want < 2e-4, "{want}");
+        assert!(
+            (foot.z - want).abs() < 1e-6,
+            "foot at {}, not {want}",
+            foot.z
+        );
+    }
+
     /// A round sized by its chord, or by two distances, is not built in that order: it is refused,
     /// and the body stays as it was, where the one patch over the touch stood out 0.09 and 0.12
     /// past the bar's side. A chord of 1 between square faces is the round of radius
