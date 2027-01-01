@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Loop, Region, Shell, Surface, Vertex};
+use solidcore_record::brep::{Brep, Curve, Curve2, Loop, Region, Shared, Shell, Surface, Vertex};
 
 /// Why an assembly could not be taken apart or edited, in the words the kernel's refusal gives
 /// (`rebuilding the B-rep: ...`).
@@ -40,7 +40,7 @@ impl From<AssemblyError> for crate::error::KernelError {
 pub struct AEdge {
     pub curve: Curve,
     /// The NURBS form the edge's parameter is on, as the record's `Edge::nurbs`.
-    pub nurbs: Option<Curve>,
+    pub nurbs: Option<Shared<Curve>>,
     pub interval: [f64; 2],
     pub vertices: [u32; 2],
     pub tolerance: f64,
@@ -56,7 +56,7 @@ pub struct AEdge {
 pub struct AUse {
     pub edge: u32,
     pub forward: bool,
-    pub given: Option<Curve2>,
+    pub given: Option<Shared<Curve2>>,
 }
 
 /// One face of the assembly: its surface, whether its natural normal points out of the
@@ -67,7 +67,7 @@ pub struct AFace {
     pub surface: Surface,
     /// The NURBS form the face's parameters are on, as the record's `Face::nurbs`: its domain,
     /// pcurves and `natural_out` are about this surface when it is given.
-    pub nurbs: Option<Surface>,
+    pub nurbs: Option<Shared<Surface>>,
     pub natural_out: bool,
     pub loops: Vec<Vec<AUse>>,
     pub shell: usize,

@@ -891,7 +891,7 @@ impl<'a> Gap<'a> {
                     continue;
                 }
                 formed(asm, u.edge, &face.surface);
-                u.given = proved(asm, u.edge, &nurbs, domain)?;
+                u.given = proved(asm, u.edge, &nurbs, domain)?.map(Into::into);
             }
             return Ok(());
         }
@@ -922,7 +922,7 @@ impl<'a> Gap<'a> {
                 l.iter()
                     .map(|u| {
                         let e = asm.edges.get(u.edge as usize)?;
-                        let on = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_ref(), e.interval).unwrap_or(e.interval);
+                        let on = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_deref(), e.interval).unwrap_or(e.interval);
                         Some((&e.curve, on, u.forward))
                     })
                     .collect::<Option<Vec<_>>>()
@@ -934,10 +934,10 @@ impl<'a> Gap<'a> {
         let (nurbs, domain) = form::surface(&face.surface, extent).ok_or_else(no_form)?;
         for u in face.loops.iter_mut().flatten() {
             if conic(asm, u) {
-                u.given = proved(asm, u.edge, &nurbs, domain)?;
+                u.given = proved(asm, u.edge, &nurbs, domain)?.map(Into::into);
             }
         }
-        face.nurbs = Some(nurbs);
+        face.nurbs = Some(nurbs.into());
         face.domain = Some(domain);
         Ok(())
     }
@@ -949,10 +949,10 @@ fn formed(asm: &mut Assembly, e: u32, surface: &Surface) -> bool {
     let tol = asm.tolerance;
     let Some(edge) = asm.edges.get_mut(e as usize) else { return false };
     let Some(frame) = form::frame_of(surface) else { return false };
-    let on = solidcore_ops::label::curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval).unwrap_or(edge.interval);
+    let on = solidcore_ops::label::curve_interval(&edge.curve, edge.nurbs.as_deref(), edge.interval).unwrap_or(edge.interval);
     let Some((label, _, Some((nurbs, interval)))) = form::edge(&edge.curve, on, [&frame], tol) else { return false };
     edge.curve = label;
-    edge.nurbs = Some(nurbs);
+    edge.nurbs = Some(nurbs.into());
     edge.interval = interval;
     true
 }
@@ -961,14 +961,14 @@ fn formed(asm: &mut Assembly, e: u32, surface: &Surface) -> bool {
 /// tolerance; `None` where that is not proved (finishing then takes a closed form or refuses).
 fn proved(asm: &Assembly, e: u32, nurbs: &Surface, domain: [[f64; 2]; 2]) -> Result<Option<solidcore_record::brep::Curve2>> {
     let edge = asm.edges.get(e as usize).ok_or_else(|| fail("edge"))?;
-    solidcore_ops::cone_gap::proved_pcurve(nurbs, domain, edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval, edge.tolerance)
+    solidcore_ops::cone_gap::proved_pcurve(nurbs, domain, edge.nurbs.as_deref().unwrap_or(&edge.curve), edge.interval, edge.tolerance)
         .map_err(|e| fail(e.to_string()))
 }
 
 /// Points along edge `e` of the assembly, from its start to its end.
 fn samples(asm: &Assembly, e: u32) -> Option<Vec<Vec3>> {
     let edge = asm.edges.get(e as usize)?;
-    let curve = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_ref().unwrap_or(&edge.curve)).ok()?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_deref().unwrap_or(&edge.curve)).ok()?;
     let [t0, t1] = edge.interval;
     (0..=SAMPLES).map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / f64::from(SAMPLES))).collect()
 }

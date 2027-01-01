@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.end_plate.flip": "Flip 180°"
+  },
+  "ar": {
+    "ui.end_plate.flip": "قلب 180°"
+  },
+  "de": {
+    "ui.end_plate.flip": "Um 180° drehen"
+  },
+  "fr": {
+    "ui.end_plate.flip": "Retourner de 180°"
+  },
+  "he": {
+    "ui.end_plate.flip": "היפוך 180°"
+  },
+  "ja": {
+    "ui.end_plate.flip": "180°反転"
+  },
+  "ko": {
+    "ui.end_plate.flip": "180° 뒤집기"
+  },
+  "vi": {
+    "ui.end_plate.flip": "Lật 180°"
+  },
+  "zh": {
+    "ui.end_plate.flip": "翻转 180°"
+  }
+}
