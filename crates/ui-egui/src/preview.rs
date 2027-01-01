@@ -32,6 +32,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::MirrorContact;
+use solidcraft_engine::doc::display_quality::{self, DisplayQuality};
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
@@ -3000,6 +3001,17 @@ impl PosedStyle {
     }
 }
 
+/// The mesh the preview draws of `a`, a body the commands made or changed, in a view of quality `q`.
+/// At Normal quality the body's display plan is made first and kept with it: the mesh is made from
+/// that plan, and where OK takes the previewed body, the view draws it from the plan without making
+/// it again (#46478). A view of another quality draws another plan.
+fn drawn_mesh(a: &ModelBody, q: DisplayQuality) -> solidcraft_engine::kernel::Result<Arc<Mesh>> {
+    if q == DisplayQuality::Normal && !a.reference_ready() {
+        a.warm_plan_in_place(q);
+    }
+    a.try_mesh()
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
 /// drawn see-through.
@@ -3072,7 +3084,7 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = match a.try_mesh() {
+        let am = match drawn_mesh(a, display_quality::current()) {
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
@@ -3815,6 +3827,94 @@ mod tests {
 
     /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
     /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    /// A post with a round on its top rim, and the commands that make the round 5 mm.
+    fn post_to_round() -> (Session, Vec<(String, Value)>) {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 20, "height": 30, "body_name": "Post"})).unwrap();
+        (s, vec![("solid.fillet".to_string(), json!({"edges": [[20, 0, 30]], "radius": 5}))])
+    }
+
+    /// Everything of a body's mesh and display plan the view draws.
+    fn drawn(b: &ModelBody) -> String {
+        format!("{:?} {:?}", b.mesh(), b.display_plan_at(DisplayQuality::Normal))
+    }
+
+    /// #46478: the display plan of a body is made once, for its preview. Where the session takes the
+    /// body the preview built, as OK does, it holds the preview's own plan and mesh before the view
+    /// asks for them, and both are what the same commands give without a preview.
+    #[test]
+    fn a_body_taken_from_the_preview_keeps_its_display_plan() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            // (with one core the checks run in line and the round is built again)
+            return;
+        }
+        let q = DisplayQuality::Normal;
+        let (mut s, cmds) = post_to_round();
+        let (p, evaluated) = s.preview_world_evaluated(&cmds).unwrap();
+        let previewed = p.after.body("Post").unwrap();
+        assert!(!previewed.display_plan_made(q) && !previewed.reference_ready(), "nothing drawn yet");
+        let mesh = drawn_mesh(previewed, q).unwrap();
+        assert!(previewed.display_plan_made(q), "the preview keeps the plan it draws from");
+        let plan = previewed.display_plan_at(q).unwrap();
+
+        s.prime_also(&evaluated);
+        for (id, params) in &cmds {
+            s.execute(id, params).unwrap();
+        }
+        s.unprime();
+        let state = s.world_state().unwrap();
+        let taken = state.body("Post").unwrap();
+        assert!(taken.display_plan_made(q) && taken.reference_ready(), "planned again after OK");
+        assert!(Arc::ptr_eq(&plan, &taken.display_plan_at(q).unwrap()) && Arc::ptr_eq(&mesh, &taken.mesh()));
+
+        let (mut alone, _) = post_to_round();
+        for (id, params) in &cmds {
+            alone.execute(id, params).unwrap();
+        }
+        let state = alone.world_state().unwrap();
+        let built = state.body("Post").unwrap();
+        // The mesh first: planned apart from the display plan, as a preview did before.
+        built.mesh();
+        assert!(!built.display_plan_made(q));
+        assert_eq!(drawn(taken), drawn(built));
+    }
+
+    /// #46478: the preview's whole scene leaves the plan with the bodies it drew, and only with them.
+    #[test]
+    fn the_preview_scene_keeps_the_plans_of_the_bodies_it_draws() {
+        let (mut s, cmds) = post_to_round();
+        s.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"}))
+            .unwrap();
+        let (p, _) = s.preview_world_evaluated(&cmds).unwrap();
+        let before = display_quality::current();
+        build_as(&p.before, &p.after, colors(), None, &HashMap::new());
+        if (before, display_quality::current()) != (DisplayQuality::Normal, DisplayQuality::Normal) {
+            // (another test's window set the process's quality meanwhile)
+            return;
+        }
+        let made = |name: &str| p.after.body(name).unwrap().display_plan_made(DisplayQuality::Normal);
+        assert!(made("Post"));
+        assert!(!made("Other"), "a body the commands leave alone is not planned for the preview");
+    }
+
+    /// #46478: in a view of another quality the preview draws the same mesh and makes no plan the view
+    /// would not use.
+    #[test]
+    fn a_preview_in_another_display_quality_makes_no_plan() {
+        let (s, cmds) = post_to_round();
+        let normal = s.preview_world_evaluated(&cmds).unwrap().0;
+        let expected = drawn_mesh(normal.after.body("Post").unwrap(), DisplayQuality::Normal).unwrap();
+        for q in [DisplayQuality::Coarse, DisplayQuality::Fine, DisplayQuality::Ultra] {
+            // (a session of its own: the evaluation cache would hand out the body drawn before)
+            let (s, cmds) = post_to_round();
+            let p = s.preview_world_evaluated(&cmds).unwrap().0;
+            let b = p.after.body("Post").unwrap();
+            let mesh = drawn_mesh(b, q).unwrap();
+            assert_eq!(format!("{mesh:?}"), format!("{expected:?}"), "{q:?}");
+            assert!(DisplayQuality::ALL.iter().all(|q| !b.display_plan_made(*q)), "{q:?}");
+        }
+    }
+
     /// Three studs from x = -20, each 30 on, stand at -20, 10 and 40: the plate ends at 40, so the third is left out and told.
     #[test]
     fn a_weld_on_part_preview_tells_what_is_left_out_w913() {

@@ -1182,6 +1182,12 @@ impl ModelBody {
         }
     }
 
+    /// Whether the display plan at `q` is made already (tried, at least), so asking for it does not
+    /// plan now: a placed copy's moved plan is its own.
+    pub fn display_plan_made(&self, q: crate::display_quality::DisplayQuality) -> bool {
+        self.plan.get(q.index()).is_some_and(|cell| cell.get().is_some())
+    }
+
     /// Make the display plan at `q` this body is drawn from where it is defined: its own, or a
     /// placed copy's definition's, unmoved. Asked for before [`ModelBody::mesh`] or
     /// [`ModelBody::mesh_in_place`], it has the body planned once: at Normal quality the reference
