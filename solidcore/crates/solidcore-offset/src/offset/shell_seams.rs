@@ -305,6 +305,29 @@ pub(crate) fn seams_clear_of_loops(
     Ok(out)
 }
 
+/// [`seams_clear_of_loops`] with [`Clearance::Features`], but the faces `keep` accepts (asked
+/// after the seam splits are joined) keep their seams where they are.
+///
+/// # Errors
+///
+/// Those of [`seams_clear_of_loops`].
+pub(crate) fn features_clear_of_loops_keeping(
+    k: &mut Kernel,
+    b: &mut Brep,
+    keep: impl Fn(&Kernel, &Brep, FaceId) -> Result<bool>,
+) -> Result<SeamsCleared> {
+    let mut out = SeamsCleared::default();
+    join_seam_splits(k, b, &[], &mut out)?;
+    let mut kept = Vec::new();
+    for f in bp1::faces(b, None)? {
+        if keep(k, b, f)? {
+            kept.push(f);
+        }
+    }
+    turn_faces(k, b, Clearance::Features, &kept, &mut out)?;
+    Ok(out)
+}
+
 /// Each face of `b` but `skip` given the surface [`placement_with`] finds it, the turns and
 /// the failures added to `out`: the faces turned.
 ///

@@ -75,6 +75,7 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
         ChamferSecond::Distance(on_wall),
         Contract::Closed,
         InTurn::Yes,
+        None,
     )?;
     let Some(taken) = boolean(ring, left, BooleanOp::Subtract)? else {
         return Ok(None);
@@ -85,7 +86,7 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
             if rim.on(k, b, f)?.is_none() {
                 b.add_attribute(
                     EntityRef::Face(f),
-                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade(None)),
                 )?;
                 marked = true;
             }

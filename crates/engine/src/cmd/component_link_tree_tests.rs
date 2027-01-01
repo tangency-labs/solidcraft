@@ -4043,6 +4043,7 @@ fn an_envelope_of_a_kept_component_is_refused_before_anything_is_evaluated() {
         contents: true,
         margin: "0".into(),
         margins: None,
+        placed: false,
     };
     let default_name = s.doc.unique_name(kind.base_name());
     let (design, undo, recomputed) = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.model.recomputed);
@@ -5035,6 +5036,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        reverse: false,
         center_faces: false,
     };
 
@@ -5122,4 +5124,49 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
             "Rig (component 100): joint Mixed (id 105) is not carried: side a can't be found; side b is on a second place of what a flexible occurrence's joints move",
         ]
     );
+}
+
+#[test]
+fn an_unchanged_link_shares_its_components_and_a_moved_part_keeps_both_placements() {
+    use super::tree::{Keep, SourceComponent, SourceOccurrence, SourceTree, sync_doc};
+    use solidcraft_doc::{Component, DesignLink, Document, IDENTITY, LinkTree, ModelState};
+
+    let part =
+        |id, parent, name: &str| SourceComponent { id, parent, name: name.into(), metadata: Default::default(), properties: Default::default() };
+    let place = |id, component, parent| SourceOccurrence { id, component, parent, transform: IDENTITY, bom_type: None };
+    let mut source = SourceTree {
+        components: vec![part(1, 0, "Rail"), part(2, 1, "Pin")],
+        occurrences: vec![place(10, 1, 0), place(11, 2, 1), place(12, 2, 1)],
+        ..SourceTree::default()
+    };
+    let mut host =
+        Document { components: vec![Component { id: 100, name: "Unit".into(), ..Component::default() }].into(), next_id: 300, ..Document::default() };
+    host.links.insert(100, DesignLink { path: "unit.sc".into(), feature: 200, tree: Some(LinkTree::default()), ..DesignLink::default() });
+    let update = |d: &mut Document, source: &SourceTree| {
+        sync_doc(d, &ModelState::default(), 100, 200, source, Keep::STRUCTURE, None, &mut Vec::new()).unwrap().synced.changed
+    };
+    assert!(update(&mut host, &source));
+    let before = host.components.clone();
+    let kept = host.links[&100].tree.clone().unwrap();
+    assert!(!update(&mut host, &source));
+    assert!(host.components.shared_with(&before));
+
+    source.components.push(part(3, 0, "Plate"));
+    source.occurrences.push(place(13, 3, 0));
+    source.components[1].parent = 3;
+    source.components[1].name = "Dowel".into();
+    source.components[1].properties.insert("grade".into(), "A".into());
+    source.occurrences[1].parent = 3;
+    source.occurrences[2].parent = 3;
+    assert!(update(&mut host, &source));
+    let now = host.links[&100].tree.as_ref().unwrap();
+    assert_eq!(now.components[&2], kept.components[&2]);
+    let pin = host.components.iter().find(|c| c.id == kept.components[&2]).unwrap();
+    assert_eq!((pin.name.as_str(), pin.parent, pin.properties["grade"].as_str()), ("Dowel", now.components[&3], "A"));
+    for id in [11, 12] {
+        assert_eq!(now.occurrences[&id], kept.occurrences[&id]);
+        let o = host.occurrences.iter().find(|o| o.id == kept.occurrences[&id]).unwrap();
+        assert_eq!((o.component, o.parent), (pin.id, pin.parent));
+    }
+    assert!(!update(&mut host, &source));
 }

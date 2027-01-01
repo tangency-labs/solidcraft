@@ -27,6 +27,13 @@ macro_rules! design_preferences {
             /// of new designs (#43384). Off: in millimetres, as before. Files a program opens are always
             /// in millimetres unless it says `design_units`.
             default_units_for_imports: bool = false, PAGE_DESIGN => check_id("prefs.default_units_for_imports");
+            /// With the history rolled back, deleting checks only the features before the marker, and says
+            /// which later ones it left out (#6958). Off (the default): the whole history is built again to
+            /// check them all, as before.
+            delete_check_to_marker: bool = false, PAGE_DESIGN => check_id_help("prefs.delete_check_to_marker", "prefs.delete_check_to_marker_tip");
+            /// A delete checked only up to the marker names the features it left out and asks first. Off:
+            /// it asks only when something is known to go or fail with it ("Don't show this note again").
+            delete_names_unchecked: bool = true, PAGE_DESIGN => check_id_help("prefs.delete_names_unchecked", "prefs.delete_names_unchecked_tip");
             /// The folder Save and Save As open in for a design that has never been saved (#5522). Empty:
             /// the folder last used, as before. The desktop app reads it; the web app has no folders.
             designs_folder: String = String::new(), PAGE_DESIGN;
@@ -101,9 +108,16 @@ macro_rules! design_preferences {
             heal_tolerance_defects: bool = true, PAGE_DESIGN => check_id("prefs.heal_tolerance_defects");
             /// Whether the browser's Origin folder shows in designs that don't keep its eye themselves.
             hide_origin: OriginDisplay = OriginDisplay::default(), PAGE_DESIGN;
+            /// The folder Insert Design's file dialog opens in (#23906). Empty: the folder last used, or the
+            /// open design's, as before. The desktop app reads it; the web app has no folders.
+            insert_design_folder: String = String::new(), PAGE_DESIGN;
             /// Insert Design lists the designs open in other tabs, each inserted with one click, then
             /// Browse… for a file (#8570). Off: it opens the file picker at once, as before.
             insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id_help("settings.insert_lists_open_designs", "settings.insert_lists_open_designs_tip");
+            /// The folder Insert Mesh's file dialog opens in, as `insert_design_folder`.
+            insert_mesh_folder: String = String::new(), PAGE_DESIGN;
+            /// The folder Insert STEP's file dialog opens in, as `insert_design_folder`.
+            insert_step_folder: String = String::new(), PAGE_DESIGN;
             /// Dragging a part a ball joint holds to a part fixed in place turns it like a trackball: by
             /// the smallest turn about the joint, on a sphere at least the part's size (`joint_drag`,
             /// #13262). Off: the grabbed point goes to the pointer and the part may spin about it, as
@@ -159,8 +173,15 @@ macro_rules! design_preferences {
             /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
             /// CAE/EM tools see clean base names (#31153).
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
-            /// Up/Down step the focused number. The wheel steps the number under the pointer.
-            step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
+            /// Add buttons and Up/Down stepping to plain numbers in expression fields.
+            step_values: bool = false, PAGE_DESIGN => check_id("prefs.step_arrows");
+            /// The wheel steps the number under the pointer. Old settings have no separate wheel
+            /// choice and follow step_values.
+            step_values_wheel: Option<bool> = None, PAGE_DESIGN;
+            /// A STEP, IGES or other CAD assembly a person opens comes in with its parts free, so each
+            /// can be dragged at once (#25335). Off (the default): its parts are locked together until
+            /// Unlock Contents, as before.
+            unlock_opened_assemblies: bool = false, PAGE_DESIGN => check_id_help("prefs.unlock_opened_assemblies", "prefs.unlock_opened_assemblies_tip");
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
@@ -179,7 +200,7 @@ macro_rules! design_preferences {
             warn_other_projection: bool = false, PAGE_DESIGN => check_id("prefs.warn_other_projection");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
-            /// With value stepping on, require keyboard focus as well as hover for the wheel.
+            /// With wheel stepping on, require keyboard focus as well as hover.
             wheel_focused_only: bool = false, PAGE_DESIGN;
         }
     };

@@ -6,13 +6,16 @@
 use cad_geom::plate_layout::clip_half_plane;
 use cad_geom::track::Track;
 use solidcraft_kernel::api::{Region2, Vec2};
-use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind};
+use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind, extrude_planar_regions};
 
 use super::corners::{Meeting, number};
 use super::{
-    FilletFace, FilletPick, FilletSize, Ring, TOUCH, all_touch, arr, cross, direct, dot, joint_faces, ring_at, ring_foot, straight_section, vadd,
-    vscale, vunit,
+    FilletFace, FilletPick, FilletSize, Ring, StraightCorner, TOUCH, all_touch, around_picks, arr, cross, direct, dot, end_shapes, far_pick,
+    fillet_faces, fillet_in_passes, fillet_joints, fillet_size, joint_faces, picked, ring_at, ring_foot, straight_corner, straight_section, vadd,
+    vscale, vunit, with_far_corner,
 };
+use crate::weld::WeldSettings;
 use crate::weld_fillet::Fillet;
 
 /// The share of its leg at which a toe is asked whether it lies on its part, as
@@ -43,6 +46,16 @@ impl Bend {
 
     fn tight(&self, size: FilletSize, face: FilletFace) -> bool {
         self.legs(size, face)[0] >= self.ring.radius
+    }
+
+    /// Places along its foot between two angles, each with the way out from its axis there.
+    pub(super) fn feet(&self, [from, to]: [f64; 2]) -> Vec<([f64; 3], [f64; 3])> {
+        let ring = &self.ring;
+        let inset = (super::PULL_IN[0] / ring.radius).min(0.1 * (to - from));
+        (0..=PLACES)
+            .map(|k| from + inset + (to - from - 2.0 * inset) * f64::from(k) / f64::from(PLACES))
+            .map(|t| ring_foot(ring.centre, ring.radius, ring.y, ring.z, t))
+            .collect()
     }
 }
 
@@ -105,19 +118,20 @@ pub(super) fn length(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSiz
 /// its section up to there, turned. `None` for any other joint, and where a leg runs off its part.
 pub(super) fn turned(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<Body> {
     let bend = bend(pick, parts).filter(|bend| bend.tight(size, face))?;
-    let Bend { ring, arc: [from, to], on: [floor, wall] } = &bend;
+    turned_along(&bend, parts, size, face, bend.arc)
+}
+
+/// [`turned`] from the angle `from` to the angle `to` of `bend`.
+fn turned_along(bend: &Bend, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, [from, to]: [f64; 2]) -> Option<Body> {
+    let Bend { ring, on: [floor, wall], .. } = bend;
     let [across, up] = bend.legs(size, face);
-    let inset = (super::PULL_IN[0] / ring.radius).min(0.1 * (to - from));
-    let feet = (0..=PLACES)
-        .map(|k| from + inset + (to - from - 2.0 * inset) * f64::from(k) / f64::from(PLACES))
-        .map(|t| ring_foot(ring.centre, ring.radius, ring.y, ring.z, t));
-    let (mut below, mut above) = (Vec::new(), Vec::new());
-    for (foot, radial) in feet {
-        // (right beside the bend, and as far as the bead reaches)
-        below.extend([direct::BESIDE, ring.radius * ASKED_AT].map(|far| vadd(foot, vscale(radial, -far))));
-        above.extend([direct::BESIDE, up * ASKED_AT].map(|far| vadd(foot, vscale(ring.n, far))));
-    }
-    if !all_touch(parts[*floor].1, &below) || !all_touch(parts[*wall].1, &above) {
+    let (floor, wall) = (parts[*floor].1, parts[*wall].1);
+    let feet = bend.feet([from, to]);
+    let below = |far: f64| feet.iter().map(|&(foot, radial)| vadd(foot, vscale(radial, -far))).collect::<Vec<[f64; 3]>>();
+    let above = |far: f64| feet.iter().map(|&(foot, _)| vadd(foot, vscale(ring.n, far))).collect::<Vec<[f64; 3]>>();
+    // (right beside the bend all along; as far as the bead reaches somewhere: over an opening there it runs on)
+    let beside = all_touch(floor, &below(direct::BESIDE)) && all_touch(wall, &above(direct::BESIDE));
+    if !beside || !direct::some_touch(floor, &below(ring.radius * ASKED_AT)) || !direct::some_touch(wall, &above(up * ASKED_AT)) {
         return None;
     }
     // the section: x up the axis from the face, y the distance from the axis, cut off there
@@ -126,7 +140,7 @@ pub(super) fn turned(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSiz
     if outer.segs.is_empty() {
         return None;
     }
-    direct::turned(ring, &Region2 { outer, holes: Vec::new() }, &[[*from, *to]], [0.1 * up, 0.9 * ring.radius])
+    direct::turned(ring, &Region2 { outer, holes: Vec::new() }, &[[from, to]], [0.1 * up, 0.9 * ring.radius])
 }
 
 /// The beads of `picks` joined where they meet, and how long their path is, where one of them runs round
@@ -196,7 +210,7 @@ pub(super) fn laid(
 }
 
 /// `beads`, those that meet as one body each. Two the kernel does not unite stay apart.
-fn united<'b>(beads: impl Iterator<Item = &'b Body>) -> Vec<Body> {
+pub(super) fn united<'b>(beads: impl Iterator<Item = &'b Body>) -> Vec<Body> {
     let mut out: Vec<Body> = Vec::new();
     for bead in beads {
         let mut bead = bead.clone();
@@ -215,10 +229,108 @@ fn united<'b>(beads: impl Iterator<Item = &'b Body>) -> Vec<Body> {
     out
 }
 
+/// One joint beside such a bend, or the bend: a bead can be made along any stretch of it.
+enum Joint {
+    Straight(StraightCorner),
+    Round(Bend),
+}
+
+/// The joints of a fillet round a bend tighter than its leg, one by one, for its lengths ([`cut_from_whole`]).
+pub(super) struct Apart {
+    size: FilletSize,
+    face: FilletFace,
+    /// The straight ones first, as [`joined`] takes them. None where one of them is not read so.
+    joints: Vec<Joint>,
+    /// The axis of each such bend, where it meets the flat face, and how long the leg is on that face.
+    pub(super) bends: Vec<([f64; 3], f64)>,
+}
+
+impl Apart {
+    /// The joints of `s`, a fillet on one side. `None` for a fillet round no such bend.
+    pub(super) fn of(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Self> {
+        if !cut_from_whole(s, parts) {
+            return None;
+        }
+        let (size, (face, _)) = (fillet_size(s).ok()?, fillet_faces(s));
+        let mut picks = joints(s, parts)?;
+        if s.side == "other" && !s.all_around {
+            picks = with_far_corner(picks, parts).iter().map(|pick| far_pick(pick, parts)).collect::<Option<Vec<FilletPick>>>()?;
+        }
+        let tight = |pick: &FilletPick| bend(pick, parts).filter(|bend| bend.tight(size, face));
+        let bends = picks.iter().filter_map(tight).map(|bend| (bend.ring.centre, bend.legs(size, face)[0])).collect();
+        let read = |pick: &FilletPick| {
+            if let Some(bend) = tight(pick) {
+                return Some(Joint::Round(bend));
+            }
+            let (pair, on) = joint_faces(pick, parts)?;
+            straight_corner(pair, on, parts, size, face, None, false).map(Joint::Straight)
+        };
+        // (a root fused deeper is only on the whole bead)
+        let all: Option<Vec<Joint>> = if s.size.contains_key("s") { None } else { picks.iter().map(read).collect() };
+        let mut joints = all.unwrap_or_default();
+        joints.sort_by_key(|joint| matches!(joint, Joint::Round(_)));
+        Some(Self { size, face, joints, bends })
+    }
+
+    /// The start, the middle and the end of each joint, on its root.
+    pub(super) fn places(&self) -> Vec<[[f64; 3]; 3]> {
+        let of = |joint: &Joint| match joint {
+            Joint::Straight(c) => [c.from, 0.5 * (c.from + c.to), c.to].map(|t| vadd(c.root, vscale(c.along, t))),
+            Joint::Round(Bend { ring, arc: [a, b], .. }) => [*a, 0.5 * (a + b), *b].map(|t| ring_foot(ring.centre, ring.radius, ring.y, ring.z, t).0),
+        };
+        self.joints.iter().map(of).collect()
+    }
+
+    /// The bead along joint `k`, square ended, `from` and `to` as shares of the joint's length.
+    pub(super) fn bead(&self, parts: &[(&str, &Body)], k: usize, [from, to]: [f64; 2]) -> Option<Body> {
+        match self.joints.get(k)? {
+            Joint::Straight(c) => {
+                let at = |t: f64| c.from + t * (c.to - c.from);
+                extrude_planar_regions(&c.frame, std::slice::from_ref(&c.region), at(from), at(to)).ok()
+            }
+            Joint::Round(bend) => {
+                let [a, b] = bend.arc;
+                turned_along(bend, parts, self.size, self.face, [from, to].map(|t| a + t * (b - a)))
+            }
+        }
+    }
+}
+
+/// The joints the fillet `s` is laid on, its arrow side's.
+fn joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
+    let around = if s.all_around { around_picks(s, parts) } else { None };
+    around.or_else(|| Some(fillet_joints(&picked(s, "line", parts).ok()?, parts).0))
+}
+
+/// Whether the fillet `s` runs round the inside of a bend tighter than its leg on its arrow side: a bead whose
+/// section is swept round it folds over itself there.
+pub(super) fn named(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let (Ok(size), (face, _)) = (fillet_size(s), fillet_faces(s)) else { return false };
+    joints(s, parts).is_some_and(|picks| picks.iter().any(|pick| length(pick, parts, size, face).is_some()))
+}
+
+/// Whether the lengths (From/To, intermittent) of the fillet `s` are cut out of its whole bead because that
+/// runs round a bend tighter than its leg ([`joined`], [`laid`]): laid on their own the kernel sweeps them
+/// round the bend, with legs no longer than its radius, on the straight walls too (W487). Made of its joints'
+/// own beads where those are read ([`Apart`]). Not where the whole bead is swept as well: shaped ends, a face
+/// on each half, passes.
+pub(super) fn cut_from_whole(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let (Ok(size), (face, None)) = (fillet_size(s), fillet_faces(s)) else { return false };
+    let square = end_shapes(s) == [End::Square; 2] && s.sections.iter().all(|one| one.ends.is_none() && one.last_end.is_none());
+    if s.weld_type != "fillet" || s.blend_toes || !square || fillet_in_passes(s) {
+        return false;
+    }
+    let Some(picks) = joints(s, parts) else { return false };
+    let (near, far) = (s.both_sides || s.side != "other", s.both_sides || s.side == "other");
+    let tight = |pick: &FilletPick| length(pick, parts, size, face).is_some();
+    picks.iter().any(|pick| (near && tight(pick)) || (far && far_pick(pick, parts).is_some_and(|behind| tight(&behind))))
+}
+
 /// The shares of `size` at which a bead can still be swept round every bend of `picks`, for lengths of one
 /// (From/To, intermittent), which the kernel lays: its leg as long as the tightest one's radius, and a
 /// little under it. Empty where the size asked is no longer than that.
-/// shortcut: lengths round such a bend are that much smaller; upgrade by cutting them out of [`laid`]'s bead.
+/// shortcut: shaped ends and a face on each half round such a bend are that much smaller; upgrade when their
+/// bead is laid whole too ([`cut_from_whole`]).
 pub(super) fn swept(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<f64> {
     let share = |pick: &FilletPick| {
         let bend = bend(pick, parts)?;

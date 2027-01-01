@@ -30,6 +30,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
             let _ = app.run("browser.visibility", shown);
         }
+        "ui.isolate" if p.get("welds").is_some() => crate::browser::isolate_welds(app, &ids_of(p, "welds").unwrap_or_default()),
         "ui.isolate" => {
             // The picked bodies stay (shown if they were hidden) and everything else goes, other
             // components as components (#7896), in one step.
@@ -193,6 +194,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.navigatorPosition" => {
             if let Some(position) = p.get("position").and_then(|v| serde_json::from_value(v.clone()).ok()) {
                 app.preferences.navigator_position = position;
+            }
+        }
+        "ui.navigatorSize" => {
+            if let Some(size) = p.get("size").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_size = size;
             }
         }
         "ui.navPreset" => {
