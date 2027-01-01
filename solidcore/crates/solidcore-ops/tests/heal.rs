@@ -3612,6 +3612,113 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
     assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
 }
 
+/// A box with two edges that turn too sharply, one within its tolerance and one far past it. The
+/// heal of what can be healed keeps the first and pays for the body's check to decide that. The heal
+/// of every cusp gives nothing back and leaves that check out, as its caller would refuse the body
+/// with one cusp left anyway.
+#[test]
+fn heal_every_curve_cusp_gives_nothing_for_a_body_with_one_left() {
+    let tols = Tols {
+        body: 1e-4,
+        edge: 5e-3,
+        vertex: 5e-3,
+    };
+    let with_cusp = |mut rec: Record, ends: [[f64; 3]; 2], amplitude: f64| -> Record {
+        let ei = rec
+            .edges
+            .iter()
+            .position(|e| {
+                matches!(e.curve, Curve::Line { start, end }
+                    if [start, end] == ends || [end, start] == ends)
+            })
+            .expect("an edge of the box") as u32;
+        let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
+            unreachable!()
+        };
+        let lerp = |t: f64| {
+            [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ]
+        };
+        let bump = |t: f64, dz: f64| {
+            let p = lerp(t);
+            [p[0], p[1], p[2] + dz]
+        };
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49995, 0.5, 0.50005, 0.5001, 0.75, 1.0, 1.0, 1.0,
+            1.0,
+        ];
+        let pts = vec![
+            lerp(0.0),
+            lerp(0.08),
+            lerp(0.20),
+            lerp(0.35),
+            bump(0.4999, 0.3 * amplitude),
+            bump(0.5, amplitude),
+            bump(0.5001, 0.3 * amplitude),
+            lerp(0.65),
+            lerp(0.80),
+            lerp(0.92),
+            lerp(1.0),
+        ];
+        rec.edges[ei as usize].interval = [0.0, 1.0];
+        rec.edges[ei as usize].curve = Curve::Spline { knots, points: pts };
+        for face in &mut rec.faces {
+            if let Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } = &face.surface
+            {
+                let uv = |p: [f64; 3]| -> [f64; 2] {
+                    let d = sub(p, *origin);
+                    [dot(d, *u_axis), dot(d, *v_axis)]
+                };
+                for l in &mut face.loops {
+                    if let Loop::Edges { edges } = l {
+                        for oe in edges {
+                            if oe.edge == ei {
+                                oe.pcurve = Curve2::Spline {
+                                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                                    points: vec![uv(a), uv(b)],
+                                }
+                                .into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rec
+    };
+
+    let front = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let back = [[0.0, 10.0, 0.0], [10.0, 10.0, 0.0]];
+    let one = with_cusp(
+        polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, tols),
+        front,
+        1.5e-3,
+    );
+    let (body, order) = Body::from_record(&one, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_every_curve_cusp(&body, &order).unwrap();
+    assert!(report.kept && report.refused.is_empty(), "{report:?}");
+    let left = healed.unwrap().body.check(CheckLevel::All).unwrap();
+    assert_eq!(left.failures, 0, "{}", left.text);
+
+    let (body, order) = Body::from_record(&with_cusp(one, back, 0.05), true).unwrap();
+    let (_, some) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(
+        some.split_edges + some.refit_edges > 0 && some.before.is_some(),
+        "{some:?}"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_every_curve_cusp(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    assert!(report.before.is_none(), "{report:?}");
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+}
+
 #[test]
 fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
     // On [0, 1], each first derivative control has nonnegative components

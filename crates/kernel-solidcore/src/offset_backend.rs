@@ -273,7 +273,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
 }
 
 /// The shell's result with its curves that turn too sharply drawn again within their edges' own
-/// tolerance ([`crate::tolerance_heal::heal_curve_cusps`], as STEP import does), where SMLib's check
+/// tolerance ([`crate::tolerance_heal::heal_every_curve_cusp`], as STEP import does), where SMLib's check
 /// refused it for such a curve (its tests #13 and #14). The heal raises no tolerance and keeps the
 /// body only when the check then accepts it. Without it the evaluation makes the whole shell a
 /// second time, certified: a loft from a rounded rectangle over a circle to a rounded square took
@@ -287,7 +287,7 @@ pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Opti
     if name != "shell" || !detail.contains("Bad CurveCusp") {
         return Ok(None);
     }
-    match crate::tolerance_heal::heal_curve_cusps(body) {
+    match crate::tolerance_heal::heal_every_curve_cusp(body) {
         Ok(healed) => Ok(healed.filter(|(made, heal)| keeps_numbering(body, made, heal) && heal.check.is_none()).map(|(healed, _)| healed)),
         Err(KernelError::Heal(crate::tolerance_heal::HealFailure::CouldNotRun(_))) => Ok(None),
         Err(e @ KernelError::Heal(crate::tolerance_heal::HealFailure::Stopped)) => Err(KernelError::Stopped(format!("SMLib {name}: {e}"))),

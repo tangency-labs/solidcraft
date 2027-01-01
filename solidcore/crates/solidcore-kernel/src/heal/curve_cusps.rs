@@ -173,7 +173,25 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &[13], false, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13], false, false, &mut out)?;
+    Ok(out)
+}
+
+/// [`heal_curve_cusps`] for a caller that takes the body only when every cusp is healed: it ends
+/// at the first one that is not, with that one in `refused_edges` or `refused_trims`.
+///
+/// # Errors
+/// Those of [`heal_curve_cusps`].
+pub fn heal_every_curve_cusp(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    let mut out = CurveCuspHealed::default();
+    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    if out.refused_edges.is_empty() {
+        heal_2d_uv_trim_cusps(k, b, env, &[13], false, true, &mut out)?;
+    }
     Ok(out)
 }
 
@@ -189,7 +207,7 @@ pub fn heal_fitted_curves(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &[13, 7], false, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13, 7], false, false, &mut out)?;
     Ok(out)
 }
 
@@ -2022,7 +2040,7 @@ pub fn heal_short_ended_trims(
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_2d_uv_trim_cusps(k, b, env, &[13], true, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13], true, false, &mut out)?;
     Ok(out)
 }
 
@@ -2179,6 +2197,7 @@ fn heal_2d_uv_trim_cusps(
     env: &mut NotifyEnv<'_>,
     tests: &[u64],
     short_only: bool,
+    every: bool,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
     let faces = p1::faces(b, None)?;
@@ -2201,6 +2220,9 @@ fn heal_2d_uv_trim_cusps(
         }
         for eu in eus {
             k.check_cancelled(OP)?;
+            if every && !out.refused_trims.is_empty() {
+                return Ok(());
+            }
             let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
             let Some(holder) = holder_opt else {
                 continue;

@@ -441,6 +441,43 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     heal_curve_cusps_given_check_ahead(body, own, None)
 }
 
+/// [`heal_curve_cusps`] of an operation's own result, which is taken only with every cusp healed: it
+/// ends at the first that is not. The faces `body` holds unproved stay so. A heal that runs out of
+/// fuel has stopped, as a cancelled one has, and a defect the kernel names itself is its internal
+/// error ([`no_answer`]): neither says that the cusps can't be healed.
+///
+/// # Errors
+/// As [`heal_curve_cusps`].
+pub(crate) fn heal_every_curve_cusp(body: &Body) -> Result<Option<(Body, CurveCuspHeal)>> {
+    let Some(form) = body.ops_body() else {
+        return Ok(None);
+    };
+    let (ops, order) = &*form;
+    let heal = || solidcore_ops::heal::heal_every_curve_cusp(ops, order);
+    let healed = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, heal),
+        None => heal(),
+    };
+    if let Some(e) = healed.as_ref().err().and_then(no_answer) {
+        return Err(e);
+    }
+    let was = body.unchecked_faces();
+    Ok(curve_cusp_heal_of(body, None, Some(OpsCusps(form, healed)))?.map(|(made, heal)| {
+        let unproved = heal.face_source.iter().enumerate().filter(|(_, from)| was.contains(from)).map(|(face, _)| face).collect();
+        (made.with_unchecked_faces(unproved), heal)
+    }))
+}
+
+/// The cusp heal's error `e` where it is no answer about the cusps: work out of fuel is stopped, and
+/// a defect is the kernel's internal error.
+fn no_answer(e: &solidcore_ops::Error) -> Option<KernelError> {
+    match e {
+        solidcore_ops::Error::OutOfFuel { .. } => Some(KernelError::Heal(HealFailure::Stopped)),
+        solidcore_ops::Error::Invariant { defect: true, .. } => Some(KernelError::Internal(format!("curve cusp heal: {e}"))),
+        _ => None,
+    }
+}
+
 /// Runs the work solidcore-ops' heals hand back beside their own ([`crate::par::join_beside`]):
 /// their check of the body and the proof of their result's expectation, beside their edit.
 struct JoinBeside;
@@ -1129,6 +1166,15 @@ mod tests {
         }
         assert!(std::sync::Arc::ptr_eq(&form, &asked.ops_body().unwrap()), "the heal's own form is not kept");
         assert_eq!(form.0.lock().edge(edge).unwrap().tolerance, 2e-3, "the heal leaves the shared form as it is");
+    }
+
+    /// (#20595) The shell's cusp heal out of fuel has stopped, as a cancelled one has; an
+    /// ordinary failure leaves the shell's own refusal.
+    #[test]
+    fn a_cusp_heal_out_of_fuel_is_no_answer_about_the_cusps() {
+        let fuel = solidcore_ops::Error::OutOfFuel { op: "heal_curve_cusps", spent: 11, limit: 10 };
+        assert!(matches!(no_answer(&fuel), Some(KernelError::Heal(HealFailure::Stopped))));
+        assert!(no_answer(&solidcore_ops::Error::Argument).is_none());
     }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
