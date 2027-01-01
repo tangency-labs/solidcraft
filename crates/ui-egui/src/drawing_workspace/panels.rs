@@ -1082,6 +1082,17 @@ pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
     parse_number(typed.trim().trim_end_matches(suffix))
 }
 
+/// The upper and lower limit that Plus and Minus give, from the size and with the sign each is
+/// printed with: Minus is taken off, so a negative one there is above the size (#46009).
+fn limits_from_size(fields: &ToleranceFields, suffix: &str) -> Option<[String; 2]> {
+    let signed = |value: f64| match value {
+        v if v > 0.0 => format!("+{v}"),
+        v if v < 0.0 => format!("\u{2212}{}", -v),
+        _ => "0".to_string(),
+    };
+    Some([signed(tolerance_number(&fields.first, suffix)?), signed(-tolerance_number(&fields.second, suffix)?)])
+}
+
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
 /// as typed: null for none, `None` while a field is not a number or the fit is empty.
 fn tolerance_param(fields: &ToleranceFields, suffix: &str) -> Option<Value> {
@@ -1215,6 +1226,10 @@ fn role_and_tolerance(ui: &mut egui::Ui, edit: &mut DimensionEdit, suffix: &str)
             1 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+                if let Some([upper, lower]) = limits_from_size(fields, suffix) {
+                    let text = tr!("ui.drawing_panel.tolerance_from_size", upper = &upper, lower = &lower);
+                    ui_kit::text(ui, &text, ui_kit::Text::Note("ui.drawing_panel.tolerance_from_size"));
+                }
             }
             2 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
