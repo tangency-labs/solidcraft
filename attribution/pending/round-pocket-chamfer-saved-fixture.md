@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-pocket-chamfer-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a round-sided pocket whose end is chamfered, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |

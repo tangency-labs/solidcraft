@@ -1,0 +1,1 @@
+blend: a chamfer or fillet that ends on a cylinder or cone leaves that wall a cylinder or cone where its edge with the blended face is one of its straight lines, tangent or at an angle, and it came out as a spline face (#44916)

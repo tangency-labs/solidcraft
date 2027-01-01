@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use super::along_rulings::on_own_label;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
 use crate::blend::fillet_geom::p4::rail_crossing_nearest;
@@ -24,7 +25,7 @@ use crate::math::Point3;
 use crate::surface::extend::{AxisRun, Continuity, ExtendRefusal};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{vertex, Brep, FaceId};
 
 /// How a corner's topology continued its end face ([`Surface::extended_sides`]).
@@ -38,6 +39,29 @@ pub(crate) struct EndExtension {
     pub how: Continuity,
     /// The distance asked past each side.
     pub distance: f64,
+}
+
+impl EndExtension {
+    /// The continuation of one face that holds this one and `other`: the farther of the two, past
+    /// the sides of both. A corner whose end lies between two rulings of the face continues only
+    /// those (`along_rulings`); beside a corner that goes on round the axis, every side is
+    /// continued.
+    fn with(self, other: Self) -> Self {
+        let farther = if other.distance > self.distance {
+            other
+        } else {
+            self
+        };
+        let holds = |a: Self, b: Self| b.sides.iter().all(|side| a.sides.contains(side));
+        let sides = if holds(self, other) {
+            self.sides
+        } else if holds(other, self) {
+            other.sides
+        } else {
+            &BoxSide::ALL
+        };
+        Self { sides, ..farther }
+    }
 }
 
 /// The traced rails' ends of `corner` on its end face's surface closed round its axis: the run to
@@ -148,11 +172,18 @@ pub(crate) fn reach_rail_ends(
             continue;
         };
         for run in ends.into_iter().flatten() {
-            let (widest, runs) = faces.entry(made.face).or_insert((made, Vec::new()));
-            if made.distance > widest.distance {
-                *widest = made;
-            }
-            runs.push(run);
+            faces
+                .entry(made.face)
+                .or_insert((made, Vec::new()))
+                .1
+                .push(run);
+        }
+    }
+    // every corner's continuation counts, also one whose rails are not ended here: the face made
+    // again below replaces the one that held them all
+    for made in corners.iter().filter_map(|corner| corner.end_extension) {
+        if let Some((widest, _)) = faces.get_mut(&made.face) {
+            *widest = widest.with(made);
         }
     }
     // every face's continuation is made before any is kept, so an error leaves the end faces as
@@ -170,7 +201,15 @@ pub(crate) fn reach_rail_ends(
                 }) => return Ok(false),
                 reached => reached?,
             };
-        continued.push((face, reached.surface.copy_and_add_analytics(k)?));
+        // a cylinder or cone continued along its rulings alone is that cylinder or cone, on its
+        // own axis and radius, as the topology kept it
+        let kept = matches!(surface.kind(), SurfaceKind::Cone(_)) && made.sides.len() == 2;
+        let reached = if kept {
+            on_own_label(k, surface, reached.surface)?
+        } else {
+            reached.surface
+        };
+        continued.push((face, reached.copy_and_add_analytics(k)?));
     }
     extended_surfaces.extend(continued);
     Ok(true)
@@ -192,4 +231,31 @@ pub(crate) fn a_rail_passes_over_the_closed_face(
 ) -> Result<bool> {
     let ends = ends_on_the_closed_face(k, target, pseudo, corner, &tolerance, extended_surfaces)?;
     Ok(ends.iter().any(Option::is_none))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two corners on one face, either way round: one continues it 8 along its rulings, the other
+    /// 3 past every side. Together that is 8 past every side, neither the rulings alone nor 3.
+    /// Two that ask for the same sides keep them.
+    #[test]
+    fn a_face_two_corners_continue_goes_past_the_sides_of_both() {
+        let made = |sides: &'static [BoxSide], distance: f64| EndExtension {
+            face: FaceId::from_index(0),
+            sides,
+            how: Continuity::Natural,
+            distance,
+        };
+        let rulings: &'static [BoxSide] = &[BoxSide::VMin, BoxSide::VMax];
+        let across: &'static [BoxSide] = &[BoxSide::UMin, BoxSide::UMax];
+        let (long, short) = (made(rulings, 8.0), made(&BoxSide::ALL, 3.0));
+        for both in [long.with(short), short.with(long)] {
+            assert_eq!(both.sides, BoxSide::ALL);
+            assert!((both.distance - 8.0).abs() < f64::EPSILON);
+        }
+        assert_eq!(long.with(made(rulings, 3.0)).sides, rulings);
+        assert_eq!(long.with(made(across, 3.0)).sides, BoxSide::ALL);
+    }
 }

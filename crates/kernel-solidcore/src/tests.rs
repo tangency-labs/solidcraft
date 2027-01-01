@@ -308,6 +308,58 @@ fn chamfer_and_step() {
     assert!(s.contains("MANIFOLD_SOLID_BREP") || s.contains("CLOSED_SHELL"));
 }
 
+/// #44916: an 80 x 30 x 12 plate with a pocket from its front edge to `y = 20`, 4 deep, whose sides
+/// round off outward in arcs of radius 4 about (+-14, axis): tangent to the top for an axis at 8, at an
+/// angle to it at 9. A chamfer of 1 along the top of the pocket's end wall leaves both sides cylinders,
+/// 9 planes and 2 cylinders in all; they came out as two spline faces.
+///
+/// The chamfer is `1 - q` wide at the depth `q` and `2 (14 - sqrt(16 - (h - q)^2))` long there, `h` the
+/// top's height over the axis, between the sides' cylinders carried on past the wall. With `t = h - q`
+/// it takes `14 - 2 int (1 - h + t) sqrt(16 - t^2) dt` from `h - 1` to `h`, where `sqrt(16 - t^2)`
+/// integrates to `F = t sqrt(16 - t^2) / 2 + 8 asin(t / 4)` and `t sqrt(16 - t^2)` to
+/// `G = -(16 - t^2)^1.5 / 3`.
+#[test]
+fn a_chamfer_beside_a_pocket_s_round_sides_leaves_them_cylinders() {
+    for axis in [8.0_f64, 9.0] {
+        let block = box_solid(Vec3::new(-40.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 12.0)).unwrap();
+        let h = 12.0 - axis;
+        // the arc's angles at the top and at the floor, over and under the level of its centre
+        let (high, low) = ((h / 4.0).det_asin(), ((axis - 8.0) / 4.0).det_asin());
+        let half = |t: f64| 14.0 - (16.0 - t * t).sqrt();
+        let (top, floor) = (half(h), half(axis - 8.0));
+        let section = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(-floor, 8.0), b: Vec2::new(floor, 8.0) },
+                Seg2::Arc { center: Vec2::new(14.0, axis), radius: 4.0, start: PI + low, sweep: -low - high },
+                Seg2::Line { a: Vec2::new(top, 12.0), b: Vec2::new(-top, 12.0) },
+                Seg2::Arc { center: Vec2::new(-14.0, axis), radius: 4.0, start: high, sweep: -low - high },
+            ],
+        };
+        // x and z of the section: the plane's normal is -y
+        let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let tool = extrude(&front, &[Region2 { outer: section, holes: vec![] }], -20.0, 0.0).unwrap().pop().unwrap();
+        let plate = boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap();
+        let before = measure(&plate).unwrap();
+        assert_eq!((before.merged.face_types.get("plane"), before.merged.face_types.get("cylinder")), (Some(&8), Some(&2)), "arcs about {axis}");
+        let made = chamfer(&plate, &[Vec3::new(0.0, 20.0, 12.0)], 1.0).unwrap();
+        assert!(made.validity().is_empty(), "arcs about {axis}: {:?}", made.validity());
+        let after = measure(&made).unwrap();
+        assert_eq!(after.faces, 11, "arcs about {axis}");
+        assert_eq!(
+            (after.merged.face_types.get("plane"), after.merged.face_types.get("cylinder")),
+            (Some(&9), Some(&2)),
+            "arcs about {axis}: {:?}",
+            after.merged
+        );
+        let level = |t: f64| t * (16.0 - t * t).sqrt() / 2.0 + 8.0 * (t / 4.0).det_asin();
+        let sloped = |t: f64| -(16.0 - t * t) * (16.0 - t * t).sqrt() / 3.0;
+        let kept = (1.0 - h) * (level(h) - level(h - 1.0)) + sloped(h) - sloped(h - 1.0);
+        let want = 14.0 - 2.0 * kept;
+        let taken = before.volume - after.volume;
+        assert!((taken - want).abs() < 1e-4, "arcs about {axis}: {taken} vs {want}");
+    }
+}
+
 /// A round of a cylinder's rim is the exact torus it lies on, and STEP says so: a
 /// TOROIDAL_SURFACE, not a rational B-spline net, whose bounding box and volume other readers
 /// get wrong. Pappus: the round takes off 2 pi (R - r (10 - 3 pi) / (3 (4 - pi))) (1 - pi / 4) r^2.
