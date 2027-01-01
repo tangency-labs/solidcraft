@@ -19,6 +19,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: false,
     }
 }

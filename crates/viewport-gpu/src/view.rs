@@ -6026,11 +6026,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(
-                    &res.moving_uniform,
-                    0,
-                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
-                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -6078,6 +6073,15 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        // Written once the frame's size is known: a refused one is asked for again smaller.
+        let scale = screen_scale(cb.size_px, own);
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(
+                &res.moving_uniform,
+                0,
+                &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, scale),
+            );
+        }
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -6131,7 +6135,7 @@ impl Renderer {
         queue.write_buffer(
             &res.uniform,
             0,
-            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+            &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale),
         );
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -7357,14 +7361,24 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
     out
 }
 
+/// Viewport pixels per drawn pixel, for a viewport of `size` drawn into a frame of its own of `own`
+/// pixels ([`Renderer::own_frame`]): below 1 where that is larger, above 1 where it is smaller, and
+/// 1 where there is none and it is drawn straight into the window's pass.
+fn screen_scale(size: [f32; 2], own: Option<[u32; 2]>) -> f32 {
+    match own {
+        Some([w, _]) if w >= 1 && w != size[0].round() as u32 => size[0] / w as f32,
+        _ => 1.0,
+    }
+}
+
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY, 1.0)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4], screen_scale: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model, screen_scale)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7373,7 +7387,17 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn uniform_bytes_placing(
+    cb: &Frame,
+    w: f32,
+    h: f32,
+    linear: bool,
+    reversed: bool,
+    slope_gain: f32,
+    model: [[f32; 4]; 4],
+    screen_scale: f32,
+) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7392,7 +7416,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, screen_scale, 0.0]);
     v.extend(cb.analysis_colors);
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
@@ -7608,6 +7632,17 @@ mod tests {
         assert_eq!(renderer.pic_slot, 0);
         assert!(renderer.pic.model.key.is_none() && renderer.pic.ss_key.is_none() && renderer.parked.is_empty());
         assert_eq!(renderer.product.key, Some(90));
+    }
+
+    #[test]
+    fn screen_scale_follows_the_frame_that_was_made() {
+        use super::screen_scale;
+        assert_eq!(screen_scale([64.0, 64.0], Some([128, 128])), 0.5);
+        // A refused frame asked for again at a smaller size.
+        assert_eq!(screen_scale([64.0, 64.0], Some([96, 96])), 64.0 / 96.0);
+        // No frame of its own: drawn straight into the window's pass.
+        assert_eq!(screen_scale([64.0, 64.0], None), 1.0);
+        assert_eq!(screen_scale([64.4, 64.0], Some([64, 64])), 1.0);
     }
 
     /// The device refuses a block's index buffer (past its buffer size limit, standing in for a

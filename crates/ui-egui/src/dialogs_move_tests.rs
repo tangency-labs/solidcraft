@@ -2010,6 +2010,34 @@ fn a_component_picked_without_create_copy_moves_its_placement() {
     assert!(placement_x(&h, occurrence).abs() < 1e-9, "back where it was: {}", placement_x(&h, occurrence));
 }
 
+/// #42112: with Add to Timeline off a moved component keeps its new place and the timeline gets no entry. The tool
+/// remembers the choice for the next move and for the Capture Position question, and one Undo takes the move back.
+#[test]
+fn a_move_is_kept_without_a_timeline_entry_when_add_to_timeline_is_off() {
+    let (mut h, occurrence) = click_cube_in_move(true, false);
+    h.frames(2);
+    let option = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().extra.get("capture_in_timeline").cloned();
+    assert_eq!(option(&h), Some(json!(true)), "an entry by default, as before");
+    h.step(&json!({"click": {"handle": "dialog:Add to Timeline"}})).unwrap();
+    h.frames(2);
+    assert_eq!((option(&h), h.app.preferences.capture_in_timeline), (Some(json!(false)), false), "the click is remembered");
+    type_x(&mut h, "15 mm");
+    assert_eq!(command_ids(&h), ["occurrence.move", "component.capture_position"]);
+    let features = h.app.session.doc.features.len();
+    press_ok(&mut h);
+    let stored = |h: &crate::scenario::Harness| h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().transform[3][0];
+    assert!(h.app.dialog.is_none() && h.app.session.pending_moves.is_empty(), "nothing is left to ask about");
+    assert!((stored(&h) - 15.0).abs() < 1e-9, "the design holds the new place: {}", stored(&h));
+    assert_eq!(h.app.session.doc.features.len(), features, "no entry");
+
+    // The question before a save or a joint keeps to the same choice.
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
+    h.app.start("solid.extrude");
+    crate::browser::answer_capture(&mut h.app, "capture").unwrap();
+    assert!(h.app.session.pending_moves.is_empty() && (stored(&h) - 20.0).abs() < 1e-9, "{}", stored(&h));
+    assert_eq!(h.app.session.doc.features.len(), features, "no entry from the question either");
+}
+
 #[test]
 fn unticking_capture_all_positions_leaves_the_component_move_pending() {
     let (mut h, occurrence) = click_cube_in_move(true, false);
@@ -6490,6 +6518,35 @@ fn zero_fields_is_absent_for_joint_drives_and_feature_edits() {
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Move { mode: FREE, .. }));
     assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
+}
+
+/// #42112: with Add to Timeline off, a turn by a parameter is not frozen at its value: it stays pending, as an entry
+/// alone can hold what it follows. The question before a save then makes that entry, or it would come back for ever.
+#[test]
+fn a_turn_that_follows_a_parameter_waits_for_an_entry_and_the_question_makes_it() {
+    let (mut h, occurrence) = click_cube_in_move(true, false);
+    h.app.run("parameters.add", json!({"name": "turn", "expression": "30 deg"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Add to Timeline"}})).unwrap();
+    h.frames(2);
+    set_angles(&mut h, ["0 deg", "0 deg", "turn"]);
+    let features = h.app.session.doc.features.len();
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.pending_moves.keys().copied().collect::<Vec<_>>(), [occurrence], "it is not kept as a number");
+    assert_eq!(h.app.session.doc.features.len(), features);
+
+    h.app.start("solid.extrude");
+    crate::browser::answer_capture(&mut h.app, "capture").unwrap();
+    assert!(h.app.session.pending_moves.is_empty() && h.app.tree.capture_prompt.is_none(), "the question is answered");
+    assert_eq!(h.app.session.doc.features.len(), features + 1, "an entry holds the turn");
+    let turned = |h: &crate::scenario::Harness| {
+        let placement = h.app.session.occurrence_placement(&[occurrence]).unwrap().world;
+        placement[0][1].det_atan2(placement[0][0]).to_degrees().abs()
+    };
+    assert!((turned(&h) - 30.0).abs() < 1e-6, "{}", turned(&h));
+    h.app.run("parameters.change", json!({"name": "turn", "expression": "50 deg"})).unwrap();
+    assert!((turned(&h) - 50.0).abs() < 1e-6, "and it still follows: {}", turned(&h));
 }
 
 /// A component pattern's copies chosen with their seed go where the pattern takes them: a move of
