@@ -5927,13 +5927,14 @@ mod tests {
             ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
         };
         let mut k = Kernel::default();
-        let mut bar = bar_with_discs(&mut k, 3);
+        let mut bar = bar_with_discs(&mut k, 12);
         let mut bored = bored_block(&mut k, 6.0);
-        let mut seen = [0_usize; 3];
+        let (mut seen, mut short) = ([0_usize; 3], 0_usize);
         for turn in 0..1000 {
             let size = 0.5 + 4.0 * random();
             let at = Point3::new(
-                40.0 * random() - 8.0,
+                // (every other one at the end without discs)
+                if turn % 2 == 0 { 12.0 } else { 40.0 } * random() - 8.0,
                 14.0 * random() - 7.0,
                 14.0 * random() - 7.0,
             );
@@ -5951,6 +5952,13 @@ mod tests {
             let before = whole_search(&k, body, &mut other, tol).verdict;
             let now = meets(&k, body, &mut other, tol).unwrap().verdict;
             assert_eq!(now, before, "pair {turn}: {apart} apart, tolerance {tol}");
+            let boxes = (body_box(&k, body).unwrap(), body_box(&k, &other).unwrap());
+            let origin = box_pair_origin(boxes.0, boxes.1);
+            let mut pa = Prepared::new(&k, body, origin).unwrap();
+            let mut pb = Prepared::new(&k, &other, origin).unwrap();
+            let first =
+                met_near_the_other(&k, (body, &mut pa), (&mut other, &mut pb), boxes, tol).unwrap();
+            short += usize::from(first.is_some());
             seen[match before {
                 Verdict::Yes => 0,
                 Verdict::No => 1,
@@ -5958,8 +5966,8 @@ mod tests {
             }] += 1;
         }
         assert!(
-            seen[0] > 100 && seen[1] > 100,
-            "yes, no, undecided: {seen:?}"
+            seen[0] > 100 && seen[1] > 100 && short > 50,
+            "yes, no, undecided: {seen:?}, {short} by the first look"
         );
     }
 }
