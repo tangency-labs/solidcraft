@@ -2156,29 +2156,33 @@ fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
 }
 
 /// A distance of the move in mm, read as what makes the move reads it, so that the part is shown
-/// where OK puts it: a Move feature as every feature does ([`len`]), the components' own move as the
-/// joints do ([`crate::length_input::eval_joint`]).
+/// where OK puts it: a Move feature as every feature does ([`len`]), a move of whole components as
+/// [`components_read`] says.
 fn move_len(app: &SolveApp, d: &Dialog, s: &str) -> Result<f64, String> {
     let as_feature = len(app, s);
     if s.trim().is_empty() {
         return as_feature;
     }
-    match crate::length_input::eval_joint(&app.session.doc, s, ValueKind::Length) {
-        Ok(v) if v.is_finite() && as_feature != Ok(v) && moves_components(app, d) => Ok(v),
-        _ => as_feature,
+    let doc = &app.session.doc;
+    // Most texts read the same either way, and then nobody needs to know what moves.
+    if crate::length_input::eval_bare_mm(doc, s, ValueKind::Length).ok() == as_feature.as_ref().ok().copied() {
+        return as_feature;
     }
+    let Some(read) = components_read(app, d) else { return as_feature };
+    read(doc, s, ValueKind::Length).map_err(|e| e.to_string()).and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
-/// Whether the move is made by moving or copying whole components, not by a Move feature: for
-/// components picked, unless a Move feature is edited, and for one part's bodies picked in two
-/// places ([`one_part_twice`]).
-fn moves_components(app: &SolveApp, d: &Dialog) -> bool {
+/// How the distances are read where whole components are moved or copied, not a Move feature made:
+/// as the joints' for components picked, unless a Move feature is edited, and with a bare number in mm
+/// for one part's bodies picked in two places ([`one_part_twice`]), which `solid.move` works out itself.
+fn components_read(app: &SolveApp, d: &Dialog) -> Option<crate::length_input::Read> {
     let picks = items(d, 0);
     let (copy, new) = (copies(d), d.editing.is_none());
     if picks.iter().any(|s| matches!(s, Sel::Occurrence { .. })) {
-        return copy || new;
+        return if copy || new { Some(crate::length_input::eval_joint) } else { None };
     }
-    new && !copy && crate::dialogs::sel_feature_ids(picks).is_empty() && one_part_twice(&app.session, &picks.body_names())
+    let twice = new && !copy && crate::dialogs::sel_feature_ids(picks).is_empty() && one_part_twice(&app.session, &picks.body_names());
+    if twice { Some(crate::length_input::eval_bare_mm) } else { None }
 }
 
 /// Whether `bodies` name one part's body in two places: the move of such a list moves the

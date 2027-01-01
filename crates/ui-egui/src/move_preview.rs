@@ -288,24 +288,29 @@ impl MovePreview {
                     return None;
                 }
                 let doc = &app.session.doc;
-                // Whole components move as the joints do, and a Move feature reads a length as every
-                // feature does (`dialogs_move::move_len`).
-                let by_component = std::cell::LazyCell::new(|| {
+                // Where whole components move, their own reading (`dialogs_move::components_read`). A
+                // Move feature reads a length as every feature does.
+                let components_read = std::cell::LazyCell::new(|| -> Option<crate::length_input::Read> {
                     let list = |key: &str| params.get(key).and_then(Value::as_array).filter(|l| !l.is_empty());
+                    if list("occurrences").is_some() {
+                        return Some(crate::length_input::eval_joint);
+                    }
                     let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
                     let names = || list("bodies").into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-                    list("occurrences").is_some()
-                        || (editing_id.is_none()
-                            && !copy
-                            && list("body_features").is_none()
-                            && crate::dialogs_move::one_part_twice(&app.session, &names()))
+                    let twice = editing_id.is_none()
+                        && !copy
+                        && list("body_features").is_none()
+                        && crate::dialogs_move::one_part_twice(&app.session, &names());
+                    if twice { Some(crate::length_input::eval_bare_mm) } else { None }
                 });
                 let length = |v: &Value| match v {
                     Value::Number(n) => n.as_f64(),
                     Value::String(e) => {
                         let as_feature = doc.eval_in_design_unit(e, Kind::Length).ok();
-                        let as_joint = || crate::length_input::eval_joint(doc, e, Kind::Length).ok();
-                        if is_literal(e) { as_feature } else { as_joint().filter(|v| Some(*v) != as_feature && *by_component).or(as_feature) }
+                        if is_literal(e) || crate::length_input::eval_bare_mm(doc, e, Kind::Length).ok() == as_feature {
+                            return as_feature;
+                        }
+                        components_read.map_or(as_feature, |read| read(doc, e, Kind::Length).ok())
                     }
                     _ => None,
                 };
