@@ -127,6 +127,106 @@ fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
     id
 }
 
+/// #43694: in an inch design a formula typed in the Weld panel is in inches, as a number is: a leg, the
+/// weld on the other side, the gap, From/To, and the intermittent lengths, whose keys are in mm. A weld
+/// that names a parameter follows it at that size. The panel sends the text as typed and weld.create reads
+/// it so: one saved up to 0.77.0 with its bare numbers in mm keeps its size when it is edited.
+#[test]
+fn formulas_typed_in_the_weld_panel_are_in_the_designs_unit() {
+    let mut app = app();
+    // (its sizes are in mm, so it is made before the design is in inches)
+    let foot = tee(&mut app, 0);
+    app.run("document.units", json!({"units":"in"})).unwrap();
+    app.run("parameters.add", json!({"name":"w","expression":"1/8"})).unwrap();
+    let settings = |app: &SolveApp, d: &Dialog| app.session.weld_settings(&request(d).unwrap()).unwrap();
+    let panel = |app: &SolveApp, set: &dyn Fn(&mut WeldPanelState)| {
+        let mut d = Dialog::for_command(app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        set(&mut state.panel);
+        d
+    };
+    let is = |mm: f64, inches: f64, what: &str| assert!((mm - inches * 25.4).abs() < 1e-6, "{what}: {mm} mm is not {inches} in");
+    for (text, inches) in [("0.25", 0.25), ("1/4", 0.25), ("w + 1/8", 0.25), ("max(w, 1/4)", 0.25), ("1/4 in", 0.25)] {
+        let fillet = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Fillet);
+            p.size_by_leg = true;
+            p.size.z = text.into();
+            (p.spans, p.span_count, p.span_by_gap) = (true, "2".into(), 1);
+            (p.span_length, p.span_gap) = (text.into(), text.into());
+            let other = p.clone();
+            p.both_sides = true;
+            p.other = Some(Box::new(other));
+        };
+        let s = settings(&app, &panel(&app, &fillet));
+        is(s.size["z"], inches, text);
+        let (_, other) = s.sides_apart().expect("a weld of its own on the other side");
+        is(other.size["z"], inches, &format!("the other side's {text}"));
+        let spans = s.spans.as_ref().unwrap();
+        is(spans.length_mm, inches, &format!("a length of {text}"));
+        is(spans.pitch_mm, 2.0 * inches, &format!("a pitch of {text} and {text}"));
+        let part = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Fillet);
+            (p.extent, p.extent_start, p.extent_length) = (true, text.into(), text.into());
+        };
+        let [from, length] = settings(&app, &panel(&app, &part)).extent.unwrap();
+        is(from, inches, &format!("from {text}"));
+        is(length, inches, &format!("to {text}"));
+        let butt = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Butt);
+            p.root_gap = text.into();
+        };
+        is(settings(&app, &panel(&app, &butt)).root_gap.unwrap(), inches, &format!("a gap of {text}"));
+    }
+
+    // Made on a joint, it keeps the formula and follows `w`.
+    let mut d = panel(&app, &|p| {
+        p.pick_type(WeldType::Fillet);
+        p.size_by_leg = true;
+        p.size.z = "w + 1/8".into();
+    });
+    d.inputs[0].items = foot;
+    let id = app.run("weld.create", request(&d).unwrap()).unwrap()["id"].as_u64().unwrap();
+    let weld = |app: &SolveApp| app.session.doc.welds[0].settings.clone();
+    is(weld(&app).size["z"], 0.25, "on the joint");
+    app.run("parameters.change", json!({"name":"w","expression":"1/4"})).unwrap();
+    is(weld(&app).size["z"], 0.375, "after a change of w");
+
+    // The same as 0.77.0 saved it, the 1/8 in mm: Edit Weld sends the formula back as it was, and it stays so.
+    let old = &mut app.session.doc_mut().welds[0];
+    old.settings.expression_units.clear();
+    old.settings.size.insert("z".into(), 6.35 + 0.125);
+    old.symbol = old.settings.symbol().ok();
+    edit(&mut app, id);
+    let d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    assert_eq!(request(&d).unwrap()["size"]["z"], "w + 1/8");
+    let kept = settings(&app, &d).size["z"];
+    assert!((kept - 6.475).abs() < 1e-6, "{kept} mm, not the 6.475 it was saved with");
+}
+
+/// #43694: two joints clicked in an inch design are two rows, and each one's formula is in inches, that of the
+/// row not shown too. One Done makes both at that size.
+#[test]
+fn formulas_typed_in_each_row_of_the_weld_panel_are_in_the_designs_unit() {
+    let mut app = app();
+    let mut items = tee(&mut app, 0);
+    items.extend(tee(&mut app, 1));
+    app.run("document.units", json!({"units":"in"})).unwrap();
+    app.run("parameters.add", json!({"name":"w","expression":"1/8"})).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = items;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    assert_eq!((state.mixed.rows.len(), state.mixed.at), (2, 0));
+    for (panel, text) in [(&mut state.panel, "1/4"), (&mut state.mixed.rows[1].1, "w + 1/8")] {
+        assert_eq!(panel.weld_type, WeldType::Fillet);
+        panel.size_by_leg = true;
+        panel.size.z = text.into();
+    }
+    assert!(!event(&mut app, &mut d, WeldPanelEvent::Done), "{:?}", d.error);
+    let legs: Vec<f64> = app.session.doc.welds.iter().map(|w| w.settings.size["z"]).collect();
+    assert!(legs.len() == 2 && legs.iter().all(|z| (z - 6.35).abs() < 1e-6), "{legs:?} mm");
+}
+
 #[test]
 fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     let mut h = crate::scenario::Harness::new();
