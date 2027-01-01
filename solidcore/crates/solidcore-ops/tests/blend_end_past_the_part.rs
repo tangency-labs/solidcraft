@@ -640,7 +640,7 @@ fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
     let long = edge_at(&shaft, [-r, 0.0, z + r * tilt.tan()]);
     let picked = tangent_chain(&shaft, None, &[long], &[], 2.0_f64.to_radians()).unwrap();
     let before = volume(&shaft);
-    blend(
+    let result = blend(
         &shaft,
         Blend::Chamfer,
         &picked.members,
@@ -651,13 +651,19 @@ fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
     .unwrap();
     assert!(shaft.check(CheckLevel::All).unwrap().is_valid());
     let (_, brep) = kernel_copy(&shaft);
-    assert!(brep.face_list().iter().any(|&face| {
-        brep.face(face)
+    assert!(!result.made.is_empty());
+    for face in result.made {
+        let surface = brep
+            .face(brep.face_list()[face])
             .unwrap()
             .surface
             .as_ref()
-            .is_some_and(|surface| surface.procedural_blend().is_some())
-    }));
+            .unwrap();
+        assert!(
+            surface.procedural_blend().is_some(),
+            "face {face} has no blend definition"
+        );
+    }
 
     // Integrate the height below the slanted plane and above the chords between the feet of
     // the ball d*tan(w/2), clipping every chord to both flats. Reserve the unpicked arc between
