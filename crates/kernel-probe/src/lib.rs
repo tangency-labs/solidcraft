@@ -589,6 +589,32 @@ impl HeldKernel for TallKernel {
     }
 }
 
+/// A kernel that makes nothing, and says so of a box or cylinder only once the sender it came with is
+/// dropped: a build on it lasts as long as a test needs.
+#[derive(Debug)]
+pub struct WaitingKernel(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl WaitingKernel {
+    #[must_use]
+    pub fn new() -> (std::sync::mpsc::Sender<()>, std::sync::Arc<WaitingKernel>) {
+        let (go, wait) = std::sync::mpsc::channel();
+        (go, std::sync::Arc::new(WaitingKernel(std::sync::Mutex::new(wait))))
+    }
+}
+
+impl HeldKernel for WaitingKernel {
+    fn backend(&self) -> BackendId {
+        BackendId("waiting")
+    }
+
+    fn primitive(&self, _p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        if let Ok(wait) = self.0.lock() {
+            let _ = wait.recv();
+        }
+        None
+    }
+}
+
 impl HeldKernel for ProbeKernel {
     fn backend(&self) -> BackendId {
         BackendId(NAME)

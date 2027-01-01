@@ -1,0 +1,26 @@
+{
+  "en": {
+    "operations.kernel_trial": "New kernel test"
+  },
+  "de": {
+    "operations.kernel_trial": "Kerneltest"
+  },
+  "ar": {
+    "operations.kernel_trial": "تجربة نواة جديدة"
+  },
+  "he": {
+    "operations.kernel_trial": "בדיקת ליבה חדשה"
+  },
+  "ja": {
+    "operations.kernel_trial": "新カーネル試行"
+  },
+  "vi": {
+    "operations.kernel_trial": "Thử nhân mới"
+  },
+  "zh": {
+    "operations.kernel_trial": "试用新内核"
+  },
+  "ko": {
+    "operations.kernel_trial": "새 커널 시험"
+  }
+}

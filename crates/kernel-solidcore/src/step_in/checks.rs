@@ -949,6 +949,10 @@ impl ImportChecks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if crate::par::is_alone() {
+                run(&shared, &jobs, &heals, 1, scope, over);
+                return checks;
+            }
             let input = Arc::new((jobs, heals));
             let (input_t, shared_t, scope_t, over_t) = (input.clone(), shared.clone(), scope.clone(), over.clone());
             if crate::par::kernel_thread("step-checks").spawn(move || run(&shared_t, &input_t.0, &input_t.1, workers, scope_t, over_t)).is_err() {

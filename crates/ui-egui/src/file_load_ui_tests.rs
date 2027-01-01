@@ -4262,3 +4262,55 @@ fn a_design_opened_by_a_relative_path_is_kept_by_its_whole_path() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A design still to be built on the designs' own kernel moves there once the window is idle and
+/// nothing is selected: its faces may be numbered otherwise there, and a pick made before would name
+/// another one.
+#[test]
+fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-moves-once-idle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.sc").to_string_lossy().into_owned();
+    let mut from = Session::default();
+    from.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    from.execute("file.save", &json!({"path": path})).unwrap();
+    // As the loader's thread reads it, where a build names the probe for designs.
+    let read = |kernel: std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>| {
+        let mut read = Session::default();
+        read.open_stale = Some(Box::new(|_| {}));
+        solidcraft_engine::kernel::held_kernel::with_for_designs(kernel, || read.execute("doc.open", &json!({"path": path}))).unwrap();
+        read
+    };
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.session.replace_design(read(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel)));
+    w.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+    let change = |w: &mut Win| {
+        let small = json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5});
+        w.app.session.execute("solid.box", &small).unwrap();
+        w.app.session.mark_saved();
+    };
+    change(&mut w);
+    for _ in 0..400 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.kernel_trial_pending());
+    assert_eq!(w.app.session.doc.runs_on.name(), Some("solidcore"), "it waits for the selection");
+    w.app.session.selection.clear();
+    frames_until(&mut w, "the design moves", |app| !app.session.kernel_trial_pending());
+    assert_eq!(w.app.session.doc.runs_on.name(), Some("probe"));
+    assert!(!w.app.session.is_dirty());
+
+    // The operations panel has the build while it runs, and its X leaves the design as it is.
+    let (go, waiting) = solidcraft_kernel_probe::WaitingKernel::new();
+    w.app.session.replace_design(read(waiting));
+    change(&mut w);
+    w.app.session.tick_kernel_trial(Default::default(), std::time::Duration::ZERO, std::sync::Arc::new(|| {}));
+    let rows = crate::operations::current(&w.app);
+    drop(go);
+    let row = rows.iter().find(|row| row.key.starts_with("kernel-trial:")).unwrap();
+    assert!(row.cancellable());
+    crate::operations::cancel(&mut w.app, &row.key).unwrap();
+    assert_eq!((w.app.session.kernel_trial_pending(), w.app.session.doc.runs_on.name()), (false, Some("solidcore")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

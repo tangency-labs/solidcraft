@@ -17,6 +17,27 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
     std::thread::Builder::new().name(name.to_owned()).stack_size(KERNEL_STACK)
 }
 
+/// Whether this thread's work is to start no others ([`alone`]).
+#[must_use]
+pub fn is_alone() -> bool {
+    solidcore_par::is_alone()
+}
+
+/// `f` on one thread, for work beside what a person does ([`solidcore_par::alone`]); what asks rayon
+/// for threads finds one. A kernel that starts threads of its own is not held to it.
+///
+/// `f` runs on another thread than the caller's: the caller's kernels, stop, watch and validation mode
+/// don't come along. `f` sets those it needs.
+pub fn alone<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let f = || solidcore_par::alone(f);
+    #[cfg(not(target_arch = "wasm32"))]
+    match rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(KERNEL_STACK).build() {
+        Ok(pool) => return pool.install(f),
+        Err(e) => log::info!("work beside the window has no pool of its own: {e}"),
+    }
+    f()
+}
+
 /// Run `f` on every item, spread over plain threads (one per core, at most `max_threads`),
 /// each pulling the next item ([`solidcore_par::map`]: the browser build's worker pool where it
 /// has one); on the calling thread where there are no threads. Each call runs under [`crate::guard`] (a panic is that item's loss).
@@ -56,7 +77,8 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
             let watch = crate::watch::current();
             let held_heal = crate::tolerance_heal::held_current();
             let rigor = crate::rigor::rigor();
-            pool.install(|| {
+            let alone = is_alone();
+            let run = || {
                 kernels.within(|| {
                     crate::rigor::with_rigor(rigor, || {
                         crate::tolerance_heal::within_held(held_heal, || {
@@ -68,7 +90,8 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
                         })
                     })
                 })
-            })
+            };
+            pool.install(|| solidcore_par::alone_if(alone, run))
         })
     };
     #[cfg(target_arch = "wasm32")]
@@ -134,8 +157,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
 /// `here` on this thread and `there` on a kernel thread of its own ([`kernel_thread`]) under
 /// the caller's kernels, validation mode, rigor, heal preference, watch, traced run and stop (as
 /// [`map_on_threads`]' items), so the caller's Stop stops both; returns once both are done.
-/// Where the thread cannot start (and in the browser build, which starts none), `there` runs
-/// after `here` on this thread. A panic in `there` is caught wherever it runs (`crate::guard`).
+/// Where the thread cannot start (and in the browser build, which starts none, and within
+/// [`alone`]), `there` runs after `here` on this thread. A panic in `there` is caught wherever it
+/// runs (`crate::guard`).
 pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
     let there = || {
         let _ = guard("beside", || {
@@ -143,6 +167,11 @@ pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
             Ok(())
         });
     };
+    if is_alone() {
+        here();
+        there();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let kernels = thread_kernels();
@@ -238,6 +267,26 @@ mod tests {
             assert!(*x != 500, "a panicking item is that item's loss");
         });
         assert!(seen.iter().all(|s| s.load(std::sync::atomic::Ordering::Relaxed) == 1));
+    }
+
+    /// Work beside the window starts no other thread, and the threads come back after it.
+    #[test]
+    fn work_alone_runs_its_items_in_turn_on_its_own_thread() {
+        let items: Vec<usize> = (0..64).collect();
+        let (own, on) = alone(|| {
+            assert!(is_alone() && rayon::current_num_threads() == 1);
+            (std::thread::current().id(), map_on_threads(&items, 8, |_| std::thread::current().id()))
+        });
+        assert!(on.iter().all(|id| *id == Some(own)), "every item ran on the one thread");
+        let beside = alone(|| {
+            let mut on = None;
+            join_beside(|| (), || on = Some(std::thread::current().id()));
+            on == Some(std::thread::current().id())
+        });
+        assert!(beside);
+        let on = alone(|| map_with_local_pools(&items, 8, |_| Ok((is_alone(), solidcore_par::threads()))));
+        assert!(on.iter().all(|got| matches!(got, Ok((true, 1)))), "a pool of an item's own is kept to one thread too");
+        assert!(!is_alone());
     }
 
     #[test]

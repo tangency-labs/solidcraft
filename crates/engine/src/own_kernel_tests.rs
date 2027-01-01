@@ -537,6 +537,156 @@ fn a_design_with_a_link_solidcore_saved_opens_on_solidcore() {
     assert_eq!(not_the_probes(&s).len(), 1, "{}", said(&s));
 }
 
+/// `path` opened as a window opens it, where designs are to run on the probe.
+fn opened_in_a_window(path: &str, kernel: std::sync::Arc<dyn solidcraft_kernel::api::HeldKernel>) -> Session {
+    let mut s = Session { open_stale: Some(Box::new(|_| {})), ..Session::default() };
+    solidcraft_kernel::held_kernel::with_for_designs(kernel, || run(&mut s, "doc.open", json!({"path": path})));
+    s
+}
+
+/// A frame of the idle window.
+fn idle_frame(s: &mut Session) -> bool {
+    s.tick_kernel_trial(Default::default(), std::time::Duration::ZERO, std::sync::Arc::new(|| {}))
+}
+
+/// The idle window's frames until the build on the designs' kernel is taken up.
+fn idle(s: &mut Session) {
+    idle_frame(s);
+    s.settle_kernel_trial(true);
+}
+
+/// A window shows a saved design at once, from the model in its file. The designs' kernel builds it once
+/// a change alters its shape, and no save waits for it. The design moves there unless it is changed
+/// meanwhile, the build is cancelled, or it doesn't come out there.
+#[test]
+fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.save", json!({"path": path("block.sc")}));
+    let open = || opened_in_a_window(&path("block.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    let on = |s: &Session| (s.doc.runs_on.name(), s.kernel_trial_pending(), s.is_dirty());
+    let stamp = |name: &str| solidcraft_io::read_design_kernel(&path(name)).is_some_and(|kernel| kernel.is_first("probe"));
+    let add = |s: &mut Session, x: f64| run(s, "solid.box", json!({"corner": [x, 0, 0], "length": 5, "width": 5, "height": 5}));
+
+    let mut s = open();
+    assert_eq!((on(&s), s.model.recomputed), ((Some("solidcore"), true, false), 0), "shown as saved, nothing built");
+    idle(&mut s);
+    let feature = s.doc.features[0].id;
+    run(&mut s, "timeline.rename", json!({"feature": feature, "name": "First"}));
+    idle(&mut s);
+    assert_eq!((on(&s), s.kernel_trial_progress().is_some()), ((Some("solidcore"), true, true), false), "no shape was altered");
+    add(&mut s, 100.0);
+    run(&mut s, "file.save_as", json!({"path": path("early.sc")}));
+    assert_eq!((on(&s), stamp("early.sc")), ((Some("solidcore"), true, false), false), "a save waits for nothing");
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), s.doc.runs_on.instead_of()), ((Some("probe"), false, false), vec![], None), "{}", said(&s));
+    run(&mut s, "file.save_as", json!({"path": path("moved.sc")}));
+    assert!(stamp("moved.sc"));
+    let again = opened_in_a_window(&path("moved.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    assert_eq!((on(&again), not_the_probes(&again)), ((Some("probe"), false, false), vec![]), "saved there, it opens there");
+
+    // It waits until nothing was changed for a while. Changed while it is built, it is built again as
+    // it is now, after such a pause. Undo goes back to what solidcore built, which is built there in its turn.
+    let mut s = open();
+    add(&mut s, 100.0);
+    let waits = s.tick_kernel_trial(Default::default(), std::time::Duration::from_secs(3600), std::sync::Arc::new(|| {}));
+    assert_eq!((waits, s.kernel_trial_progress().is_some()), (true, false), "the first build waits too");
+    idle_frame(&mut s);
+    add(&mut s, 200.0);
+    s.settle_kernel_trial(true);
+    assert_eq!((on(&s), s.model.state().bodies.len()), ((Some("solidcore"), true, true), 3));
+    let waits = s.tick_kernel_trial(Default::default(), std::time::Duration::from_secs(3600), std::sync::Arc::new(|| {}));
+    assert_eq!((waits, s.kernel_trial_progress().is_some()), (true, false), "it waits for the pause");
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0, 5.0]));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let count = |s: &Session| s.model.state().bodies.len();
+    assert_eq!((on(&s), count(&s)), ((Some("solidcore"), true, false), 1), "as it was saved");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((on(&s), count(&s)), ((Some("solidcore"), true, true), 2));
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0, 5.0]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0]));
+    // Redo before that build ends: it has nothing left to build.
+    run(&mut s, "edit.undo", json!({}));
+    idle_frame(&mut s);
+    assert_eq!((on(&s), count(&s)), ((Some("solidcore"), true, false), 1));
+    run(&mut s, "edit.redo", json!({}));
+    idle(&mut s);
+    assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0]));
+
+    // It gives way to what the person has built while it runs, and begins again after.
+    let (go, waiting) = solidcraft_kernel_probe::WaitingKernel::new();
+    let mut s = opened_in_a_window(&path("block.sc"), waiting);
+    add(&mut s, 100.0);
+    idle_frame(&mut s);
+    s.rest_kernel_trial(false);
+    assert!(s.kernel_trial_progress().is_some());
+    s.rest_kernel_trial(true);
+    assert_eq!((s.kernel_trial_progress().is_some(), on(&s)), (false, (Some("solidcore"), true, true)));
+    drop(go);
+    idle(&mut s);
+    assert_eq!((on(&s), s.doc.runs_on.instead_of().is_some()), ((Some("solidcore"), false, true), true));
+
+    let mut s = open();
+    add(&mut s, 100.0);
+    idle_frame(&mut s);
+    s.cancel_kernel_trial();
+    idle(&mut s);
+    assert_eq!((on(&s), s.doc.runs_on.instead_of()), ((Some("solidcore"), false, true), None));
+}
+
+/// A step the designs' kernel can't build is found once: the design says so where it was saved since,
+/// and the program keeps it where it was not, until that step is changed.
+#[test]
+fn what_the_designs_kernel_cant_build_is_found_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", json!({"length": 11, "width": 12, "height": 13}));
+    let post = run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}))["feature"].as_u64().unwrap();
+    run(&mut from, "file.save_as", json!({"path": path("post.sc")}));
+    let open = || opened_in_a_window(&path("post.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    let add = |s: &mut Session| run(s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
+    let found = |s: &Session| {
+        assert_eq!((s.doc.runs_on.name(), s.kernel_trial_pending()), (Some("solidcore"), false));
+        let of = s.doc.runs_on.instead_of().unwrap();
+        (of.known, of.steps.iter().map(|step| (step.feature, step.why.is_empty())).collect::<Vec<_>>())
+    };
+
+    let mut s = open();
+    add(&mut s);
+    idle(&mut s);
+    assert_eq!(found(&s), (false, vec![(post, false)]), "the probe makes no cylinder");
+    let mut again = open();
+    assert!(again.kernel_trial_pending(), "the design wasn't saved");
+    add(&mut again);
+    idle(&mut again);
+    assert_eq!(found(&again), (true, vec![(post, false)]), "known, with the reason");
+    let mut without = open();
+    run(&mut without, "timeline.delete", json!({"feature": post}));
+    idle(&mut without);
+    assert_eq!((without.doc.runs_on.name(), without.kernel_trial_pending()), (Some("probe"), false), "{}", said(&without));
+    // Undo gives the cylinder back, as solidcore built it.
+    let bodies = |s: &Session| (s.model.state().bodies.len(), s.model.results.iter().filter(|r| r.error.is_some()).count());
+    assert_eq!(bodies(&without), (1, 0));
+    run(&mut without, "edit.undo", json!({}));
+    assert_eq!((without.doc.runs_on.name(), bodies(&without)), (Some("solidcore"), (2, 0)), "{}", said(&without));
+    idle(&mut without);
+    assert_eq!((found(&without).1, bodies(&without)), (vec![(post, false)], (2, 0)), "it stays on solidcore");
+    run(&mut without, "edit.redo", json!({}));
+    assert_eq!((without.doc.runs_on.name(), bodies(&without), not_the_probes(&without)), (Some("probe"), (1, 0), vec![]));
+
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(found(&open()), (true, vec![(post, true)]), "saved, the design says so");
+}
+
 /// The recovery copy of a new design opens on the kernel the design ran on, also with a step that
 /// fails there; the copy of one kept on solidcore says so again.
 #[test]

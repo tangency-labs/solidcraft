@@ -2146,6 +2146,12 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// The design's build on the designs' own kernel beside the window ([`Session::tick_kernel_trial`]).
+    /// Its copies have none: what they give back runs on the kernel the design runs on.
+    kernel_trial: Option<cmd::kernel_trial::KernelTrial>,
+    /// The designs' own kernel, once the design moved to it from solidcore: Undo may go back to a step
+    /// solidcore built.
+    moved_to: Option<solidcraft_kernel::held_kernel::WorkKernel>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -3755,6 +3761,8 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kernel_trial: None,
+            moved_to: None,
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -4055,6 +4063,7 @@ impl Session {
         self.stop_computing();
         drop(std::mem::take(&mut self.render_jobs));
         drop(self.recheck.take());
+        self.cancel_kernel_trial();
     }
 
     /// Install (or with `None` remove) the check [`Session::execute`] runs before every command,
@@ -4189,12 +4198,17 @@ impl Session {
         if Arc::ptr_eq(&self.doc, &self.saved) {
             return false;
         }
-        let Ok(mut answer) = self.dirty_cache.lock() else { return *self.doc != *self.saved };
+        // Undo and Redo may show the design on another kernel than the one it was saved on: no change of it.
+        let compared = || match self.doc.runs_on == self.saved.runs_on {
+            true => *self.doc != *self.saved,
+            false => *self.doc != Document { runs_on: self.doc.runs_on.clone(), ..(*self.saved).clone() },
+        };
+        let Ok(mut answer) = self.dirty_cache.lock() else { return compared() };
         let same = |a: &DirtyAnswer| a.revision == self.revision && Arc::ptr_eq(&a.doc, &self.doc) && Arc::ptr_eq(&a.saved, &self.saved);
         if let Some(a) = answer.as_ref().filter(|a| same(a)) {
             return a.differs;
         }
-        let differs = *self.doc != *self.saved;
+        let differs = compared();
         *answer = Some(DirtyAnswer { revision: self.revision, doc: self.doc.clone(), saved: self.saved.clone(), differs });
         differs
     }
@@ -9064,6 +9078,8 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            kernel_trial: None,
+            moved_to: None,
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -9393,6 +9409,8 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kernel_trial: None,
+            moved_to: None,
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),

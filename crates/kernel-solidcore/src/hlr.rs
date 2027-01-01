@@ -22,6 +22,10 @@ pub struct Threads;
 impl Workers for Threads {
     #[cfg(not(target_arch = "wasm32"))]
     fn run(&self, count: usize, work: &(dyn Fn() + Sync)) -> bool {
+        // Kept to one thread ([`crate::par::alone`]): the kernel then works it out itself.
+        if crate::par::is_alone() {
+            return false;
+        }
         // The kernels the caller asks, on its threads too.
         let kernels = solidcraft_kernel_api::asked::thread_kernels();
         let work = || kernels.within(work);

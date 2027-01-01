@@ -103,6 +103,9 @@ pub(super) fn available_cores() -> usize {
     if let Some(cores) = FORCED_CORES.with(std::cell::Cell::get) {
         return cores;
     }
+    if kernel::is_alone() {
+        return 1;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::thread::available_parallelism().map(usize::from).unwrap_or(1)

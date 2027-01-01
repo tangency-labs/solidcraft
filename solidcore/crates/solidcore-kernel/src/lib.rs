@@ -80,6 +80,8 @@ pub use math::Point3;
 pub use math::Transform;
 pub use math::Vec2;
 pub use math::Vec3;
+/// Work kept to one thread ([`solidcore_par::alone`]), for the crates that start threads of their own.
+pub use solidcore_par::{alone_if, is_alone};
 pub use topology::Brep;
 pub use topology::BrepId;
 pub use topology::EdgeId;
