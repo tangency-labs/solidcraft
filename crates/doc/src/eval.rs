@@ -21439,15 +21439,24 @@ fn separate_touching(
 /// faces 0.000015 mm apart are apart, as flat-sided ones are (#39797). A distance only the
 /// meshes give is not trusted to say they touch.
 fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[usize; 2]>> {
+    let mut pairs = kernel::overlapping_piece_pairs(pieces);
+    pairs.retain(|[a, b]| !touches.get(*a).is_some_and(|t| t.contains(b)));
     let mut out = Vec::new();
     let zone = kernel::profiles::zone_tolerance().unwrap_or(0.0);
-    for [a, b] in kernel::overlapping_piece_pairs(pieces) {
-        if touches.get(a).is_some_and(|t| t.contains(&b)) {
-            continue;
-        }
+    let pairs: Vec<_> = pairs
+        .into_iter()
+        .filter_map(|[a, b]| {
+            let recorded = pieces.get(a)?.tolerance().max(pieces.get(b)?.tolerance());
+            Some(([a, b], recorded.min(zone.max(recorded / 2.0))))
+        })
+        .collect();
+    for (&([a, b], tol), touching) in pairs.iter().zip(kernel::pieces_touch(pieces, &pairs)?) {
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        let recorded = pa.tolerance().max(pb.tolerance());
-        if bodies_touch_within(pa, pb, recorded.min(zone.max(recorded / 2.0)))? {
+        let touching = match touching {
+            Some(touching) => touching,
+            None => all_faces_touch(pa, pb, tol)?,
+        };
+        if touching {
             out.push([a, b]);
         }
     }
@@ -21461,9 +21470,15 @@ fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
 
 /// Exact contact within `tol`. Without face boxes the full closest-face query is needed.
 fn bodies_touch_within(a: &Body, b: &Body, tol: f64) -> Result<bool> {
-    if let Some(touching) = a.touches_within(b, tol)? {
-        return Ok(touching);
+    match a.touches_within(b, tol)? {
+        Some(touching) => Ok(touching),
+        None => all_faces_touch(a, b, tol),
     }
+}
+
+/// [`bodies_touch_within`] by the closest points of all the faces of both, for bodies without face
+/// boxes.
+fn all_faces_touch(a: &Body, b: &Body, tol: f64) -> Result<bool> {
     let faces_a: Vec<_> = (0..a.face_count()).collect();
     let faces_b: Vec<_> = (0..b.face_count()).collect();
     Ok(kernel::faces_closest(a, &faces_a, b, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol))

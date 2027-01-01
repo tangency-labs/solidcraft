@@ -499,6 +499,7 @@ pub use distance::path_point_closest;
 pub use distance::paths_closest;
 pub use distance::penetration_at;
 pub use distance::pieces_overlap;
+pub use distance::pieces_touch;
 pub use distance::point_closest;
 pub use distance::point_farthest;
 pub use distance::segment_closest;

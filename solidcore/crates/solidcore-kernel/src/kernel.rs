@@ -2207,6 +2207,7 @@ pub struct WorkCounters {
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
     loop_walk_candidates: Cell<u64>,
+    measure_copies: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -2516,6 +2517,13 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walk_candidates(&self) -> u64 {
         self.loop_walk_candidates.get()
+    }
+
+    /// Copies of whole B-reps made to measure their faces on
+    /// (`query::api_queries::FaceMeasure`). Not the fork's.
+    #[must_use]
+    pub fn measure_copies(&self) -> u64 {
+        self.measure_copies.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -3259,6 +3267,7 @@ impl WorkCounters {
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
         self.loop_walk_candidates.set(0);
+        self.measure_copies.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -3889,6 +3898,7 @@ impl WorkCounters {
             loop_walks,
             loop_walk_edge_uses,
             loop_walk_candidates,
+            measure_copies,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -4005,6 +4015,7 @@ impl WorkCounters {
             loop_walks,
             loop_walk_edge_uses,
             loop_walk_candidates,
+            measure_copies,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -4159,6 +4170,12 @@ impl WorkCounters {
     pub(crate) fn add_loop_walk_candidate(&self) {
         self.loop_walk_candidates
             .set(self.loop_walk_candidates.get().saturating_add(1));
+    }
+
+    /// Counts one copy of a B-rep to measure faces on.
+    pub(crate) fn add_measure_copy(&self) {
+        self.measure_copies
+            .set(self.measure_copies.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
