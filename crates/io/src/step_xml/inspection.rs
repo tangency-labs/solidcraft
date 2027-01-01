@@ -58,55 +58,78 @@ pub(super) fn report(text: &str) -> String {
     format!("{} left out of the assembly: {links}", counted(links.count, "inspection evaluation", "inspection evaluations"))
 }
 
-// The Uos namespace, never the download path or a schemaLocation hint, identifies the
-// binding. Limit this profile to unqualified local fields and types in the root's namespace.
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+// Keep the Uos namespace fixed even when a descendant rebinds its prefix.
 #[derive(Default)]
 pub(super) struct Binding {
     model: String,
-    xsi: String,
+    scopes: Vec<HashMap<String, String>>,
 }
 
 impl Binding {
+    // Keep only the open ancestors' declarations, dropping even an empty sibling's
+    // scope. Local declarations apply to attributes written before them, too.
+    fn enter(&mut self, element: &BytesStart, at: u64, depth: usize) -> Result<()> {
+        self.scopes.truncate(depth);
+        let mut local = HashMap::new();
+        if element.attributes_raw().windows(5).any(|w| w == b"xmlns") {
+            raw_attributes(element, at, |key, value| {
+                if let Some(prefix) = key.strip_prefix("xmlns:") {
+                    if prefix.is_empty()
+                        || prefix.contains(':')
+                        || prefix == "xmlns"
+                        || (prefix == "xml" && value != "http://www.w3.org/XML/1998/namespace")
+                    {
+                        return Err(Error::Inspection("invalid namespace declaration".into()));
+                    }
+                    local.insert(prefix.to_owned(), value.to_owned());
+                } else if key == "xmlns" && !value.is_empty() {
+                    return Err(Error::Inspection("expected unqualified local fields".into()));
+                }
+                Ok(())
+            })?;
+        }
+        self.scopes.push(local);
+        Ok(())
+    }
+
+    fn namespace(&self, prefix: &str) -> Option<&str> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(prefix).map(String::as_str))
+    }
+
     pub fn root(&mut self, root: &BytesStart, at: u64) -> Result<Schema> {
         let qname = root.name();
         let name = std::str::from_utf8(qname.as_ref()).unwrap_or_default();
         let prefix =
             name.strip_suffix(":Uos").filter(|p| !p.is_empty()).ok_or_else(|| Error::Inspection("expected a namespace-qualified Uos".into()))?;
-        let mut schema = None;
-        raw_attributes(root, at, |key, value| {
-            if let Some(alias) = key.strip_prefix("xmlns:") {
-                if alias == prefix {
-                    // The E2 download directory says ed-2. Its target namespace says -ed-1.
-                    schema = Schema::of_namespace(value).filter(|s| *s != Schema::Edition2 || value.contains("/-ed-1/"));
-                    self.model = format!("{alias}:");
-                } else if value == "http://www.w3.org/2001/XMLSchema-instance" {
-                    self.xsi = format!("{alias}:type");
-                }
-            } else if key == "xmlns" && !value.is_empty() {
-                return Err(Error::Inspection("expected unqualified local fields".into()));
-            }
-            Ok(())
-        })?;
+        self.enter(root, at, 0)?;
+        self.model = self.namespace(prefix).unwrap_or_default().to_owned();
+        // The E2 download directory says ed-2. Its target namespace says -ed-1.
+        let schema = Schema::of_namespace(&self.model).filter(|s| *s != Schema::Edition2 || self.model.contains("/-ed-1/"));
         match schema {
             Some(s @ (Schema::Edition2 | Schema::Edition3 | Schema::Edition4)) => Ok(s),
             _ => Err(Error::Inspection("expected the AP242 E2, E3 or E4 Domain Model namespace".into())),
         }
     }
 
-    pub fn element(&self, element: &BytesStart, at: u64) -> Result<&'static str> {
+    pub fn element(&mut self, element: &BytesStart, at: u64, depth: usize) -> Result<&'static str> {
         let qname = element.name();
         let name = std::str::from_utf8(qname.as_ref()).unwrap_or_default();
         if name.contains(':') {
             return Err(Error::Inspection("expected unqualified local fields".into()));
         }
+        self.enter(element, at, depth)?;
+        let mut seen_type = false;
+        let mut seen_nil = false;
         let mut reference = false;
         let mut extra = false;
         raw_attributes(element, at, |key, value| {
-            reference |= key == "uidRef";
-            extra |= key != "uidRef" && key != "xmlns";
-            if key.starts_with("xmlns:") || (key == "xmlns" && !value.is_empty()) {
-                return Err(Error::Inspection("the namespace changes inside Uos".into()));
+            if key == "xmlns" || key.starts_with("xmlns:") {
+                return Ok(());
             }
+            reference |= key == "uidRef";
+            extra |= key != "uidRef";
             // The local-reference grammar applies to the links we follow. An unrelated
             // assembly identifier still participates in duplicate detection.
             if matches!(name, "EvaluatedCharacteristic" | "ActualCharacteristic" | "MeasuredCharacteristic" | "Unit")
@@ -117,14 +140,34 @@ impl Binding {
                     return Err(Error::Inspection(format!("invalid local {key}")));
                 }
             }
-            if key.ends_with(":type") && (key != self.xsi || !value.strip_prefix(&self.model).is_some_and(|t| !t.is_empty() && !t.contains(':'))) {
-                return Err(Error::Inspection("a type is outside the declared Domain Model".into()));
+            if let Some(prefix) = key.strip_suffix(":type") {
+                let in_model = value.trim().split_once(':').is_some_and(|(alias, local)| {
+                    self.namespace(alias) == Some(self.model.as_str())
+                        && !local.is_empty()
+                        && !local.contains(':')
+                        && !local.contains(char::is_whitespace)
+                });
+                if seen_type || self.namespace(prefix) != Some(XSI) || !in_model {
+                    return Err(Error::Inspection("expected one xsi:type in the declared Domain Model".into()));
+                }
+                seen_type = true;
+            }
+            if name == "ValueComponent"
+                && let Some(prefix) = key.strip_suffix(":nil")
+            {
+                if seen_nil || self.namespace(prefix) != Some(XSI) || !matches!(value.trim(), "false" | "0") {
+                    return Err(Error::Inspection("expected a non-nil ValueComponent".into()));
+                }
+                seen_nil = true;
             }
             if key == "href" || key.ends_with(":href") {
                 return Err(Error::Inspection("external references are not supported".into()));
             }
             Ok(())
         })?;
+        if reference && name == "ValueComponent" {
+            return Err(Error::Inspection("expected a ValueComponent without uidRef".into()));
+        }
         if reference && extra && matches!(name, "ActualCharacteristic" | "Unit") {
             return Err(Error::Inspection(format!("expected only a local uidRef on {name}")));
         }
@@ -250,6 +293,7 @@ fn length_unit(tree: &Tree, target: Option<usize>, uid: &str) -> Result<LengthUn
         .filter(|&n| {
             tree.name(n) == "Unit"
                 && tree.uid_ref(n).is_none()
+                && tree.kind(n).is_none_or(|kind| kind == "Unit")
                 && tree.parent(n).is_some_and(|p| tree.name(p) == "DataContainer" && tree.parent(p) == Some(0))
         })
         .ok_or_else(|| invalid(uid, "missing or wrong unit"))?;

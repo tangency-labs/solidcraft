@@ -1578,6 +1578,8 @@ impl TopologyFailure {
 }
 
 impl core::fmt::Display for TopologyFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AbsorbedCurveAtNoFiniteDistance => f.write_str(
@@ -2069,6 +2071,8 @@ impl core::fmt::Display for TopologyFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a topology routine that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn topology(operation: &'static str, failure: TopologyFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2076,6 +2080,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a topology routine that fails with `failure`
     /// about `entity`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn topology_at(
         operation: &'static str,
         failure: TopologyFailure,

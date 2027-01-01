@@ -71,9 +71,9 @@
 //! offsets of the faces either side of a face cross over each other (a wall thicker than
 //! half a rib between them), the face's offset turns inside out, wholly (the rib's top) or
 //! in part (the end face across the rib, whose loop then crosses itself). The loop is cut
-//! where it crosses itself and closed into simple loops (`classify_one_loop`); those whose
-//! signed area is negative are regions turned inside out, kept reversed where they are the
-//! cavity's floor and dropped otherwise, by the same rule as fork 1b016ca's.
+//! where it crosses itself and closed into simple loops (`classify_one_loop`). A loop of
+//! negative signed area bounds a region turned inside out. It is kept reversed where it
+//! forms the cavity's floor or closes an overhang in a local operation.
 //! Source correspondence follows the face builder's input-curve owners, so a
 //! shortened stretch retains its source without a nearest-midpoint selection.
 //!
@@ -150,16 +150,16 @@ use crate::error::Failure;
 /// A stretch of a loop of an offset face between two of its crossings with other loops
 /// or the ends of its edge use, in the loop's direction (`sm_LoopStretch`).
 #[derive(Debug, Clone)]
-struct LoopStretch {
+pub(super) struct LoopStretch {
     /// `lLoop`: its loop, 0 the outer loop.
     loop_index: usize,
     /// `pEU`: the edge use (of the face's `SM_OT_SAME` face use) it is a stretch of.
-    edgeuse: EdgeuseId,
+    pub(super) edgeuse: EdgeuseId,
     /// `pUV`: the index of that edge use's UV trim curve.
     uv: usize,
     /// `dLo`, `dHi`: its edge-parameter interval.
-    lo: f64,
-    hi: f64,
+    pub(super) lo: f64,
+    pub(super) hi: f64,
     /// `lStart`, `lEnd`: the nodes it starts and ends at, a crossing (`>= 0`) or the
     /// vertex ending edge use `k` of the face (`-1 - k`).
     start: i64,
@@ -1676,7 +1676,7 @@ fn defect(why: &'static str) -> SolidError {
 /// `value`, or the defect `why` ([`defect`]): a link or entity of the offset B-rep, or of
 /// the routine's own data, that is not there.
 #[track_caller]
-fn present<T>(value: Option<T>, why: &'static str) -> Result<T> {
+pub(super) fn present<T>(value: Option<T>, why: &'static str) -> Result<T> {
     match value {
         Some(v) => Ok(v),
         None => Err(defect(why)),
@@ -1728,7 +1728,7 @@ fn index_i64(i: usize) -> Result<i64> {
 const NO_OFFSET: &str = "the offset B-rep is not there, though the executive builds it before \
                          it resolves crossing loops";
 /// Why an offset face has no surface.
-const FACE_NO_SURFACE: &str =
+pub(super) const FACE_NO_SURFACE: &str =
     "an offset face has no surface, though the offset gives every face it builds one";
 /// Why an offset face has no face use.
 const FACE_NO_FACEUSE: &str =
@@ -1763,10 +1763,11 @@ const EDGE_NO_EU: &str =
 const EDGE_NO_CURVE: &str =
     "an offset edge has no curve, though the offset gives every edge it builds one";
 /// Why an edge has no vertex at an end.
-const EDGE_NO_VERTEX: &str =
+pub(super) const EDGE_NO_VERTEX: &str =
     "an offset edge has no vertex at an end, though the kernel bounds every edge by its vertices";
 /// Why a face just built is not returned.
-const NO_NEW_FACE: &str = "the face built from the kept stretches was not returned, though its \
+pub(super) const NO_NEW_FACE: &str =
+    "the face built from the kept stretches was not returned, though its \
                            construction succeeded";
 
 /// Why a new loop has no stretch.
@@ -1921,7 +1922,7 @@ fn bounds_only(b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
     Ok(edge::faces(b, e, None)?.iter().all(|&g| g == f))
 }
 
-fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
+pub(super) fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
 
@@ -1940,7 +1941,7 @@ fn own_seam(b: &Brep, e: EdgeId, edgeuses: &[EdgeuseId]) -> Result<bool> {
 }
 
 #[track_caller]
-fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
+pub(super) fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
     present(b.edge(e)?.curve.as_ref(), EDGE_NO_CURVE)
 }
 
@@ -2897,9 +2898,9 @@ impl OffsetExecutive {
         // offset has the rib's foot as a hole, whose side along the open face stays while
         // the outer loop's side along the wall moves past it; between them, under the
         // opening, lies the cavity's floor). Dropped, the cavity was left open there.
-        // Such a region is kept, as a reversed face, exactly when the cavity lies on its
-        // other side (`floor_is_cavity`); otherwise it bounds nothing and is dropped as
-        // before. Chain the floor stretches into loops.
+        // Chain the floor stretches into loops. A shell keeps a reversed face where
+        // the cavity lies on its other side (`floor_is_cavity`). A local operation
+        // can also need the reversed face to close an overhang.
         let mut next_floor: Vec<Option<usize>> = vec![None; stretches.len()];
         for ss in 0..stretches.len() {
             if !at(&stretches, ss)?.floor {
@@ -3237,7 +3238,30 @@ impl OffsetExecutive {
                 }
                 continue;
             }
-            if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
+            // In a local operation where the walls part at every crossing, each wall
+            // still ends on this face. Every stretch therefore needs its other use,
+            // including those around an overhang, where the face turns over. The new
+            // underside can lie wholly outside the input body (a rib drafted past a
+            // ledge), so the shell's point-in-cavity test cannot decide it. Skip
+            // chains that turn past an acute corner on the input body (such as a
+            // chamfer opening a cavity), where keeping the reversed piece would
+            // build a wedge outside that face instead of ending the moved face on it.
+            let overhang = !self.merge_results()
+                && touches.is_empty()
+                && self.closes_overhang(kernel, original, b, f, &stretches, chain)?;
+            if !overhang && !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
+                continue;
+            }
+            // (solidcraft#41714) beside an opening the region can lie within a wall all the same
+            if self.close_beside_opening(
+                kernel,
+                original,
+                b,
+                f,
+                &stretches,
+                chain,
+                notifications,
+            )? {
                 continue;
             }
             let new_surface =
@@ -3364,22 +3388,7 @@ impl OffsetExecutive {
                         Ok(())
                     },
                 )?;
-                let new_eus = b.edge(new_edge)?.edgeuses.clone();
-                for old in [Some(old_eu), eu::mate(b, old_eu)?] {
-                    let old = present(old, EU_NO_MATE)?;
-                    let old_orientation =
-                        eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
-                    let originals = self.edgeuse_to_edgeuses.firsts(old);
-                    for &new_eu in &new_eus {
-                        let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
-                        if eu::faceuse_orientation(b, new_fu)? != old_orientation {
-                            continue;
-                        }
-                        for &original in &originals {
-                            self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
-                        }
-                    }
-                }
+                self.relate_new_edge(b, new_edge, old_eu)?;
             }
         }
 
@@ -3444,6 +3453,123 @@ impl OffsetExecutive {
             )
         })?;
         Ok(new_faces)
+    }
+
+    /// Whether `chain` (a negative-area loop of `f` in a local operation whose walls part
+    /// at every crossing) closes a valid overhang rather than extending past an acute edge
+    /// of the input body.
+    ///
+    /// Along an input edge shared by `f`'s source face and a wall leaving it to its solid
+    /// side (`binormal · n_f < 0`), a right or obtuse corner (`n_f · n_w >= -sin(ANG_TOL_DEG)`)
+    /// leaves the wall on or away from the solid side, so a moved face on the air side forms
+    /// a genuine overhang. An acute corner (`n_f · n_w < -sin(ANG_TOL_DEG)`, such as a
+    /// chamfer or bevel opening a cavity) leans back under `f` across the moved face's path;
+    /// keeping the reversed piece there would build a wedge outside that face instead of
+    /// ending the moved face on it.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; those of the topology and curve queries.
+    fn closes_overhang(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        b: &Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        chain: &[usize],
+    ) -> Result<bool> {
+        let Some(&fu_f) = self.faceuse_to_faces.firsts(f).first() else {
+            return Ok(false);
+        };
+        let Some(orig_f) = original.faceuse(fu_f)?.face else {
+            return Ok(false);
+        };
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        let outward_normal =
+            |original: &mut Brep, edgeuse: EdgeuseId, param: f64| -> Result<Option<(Vec3, Vec3)>> {
+                let eval = match eu3::evaluate_binormal(
+                    kernel,
+                    original,
+                    edgeuse,
+                    param,
+                    false,
+                    &eu3::BinormalOptions::default(),
+                ) {
+                    Ok(eval) => eval,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                };
+                let Ok(mut n) = eval.face_normal.unitize() else {
+                    return Ok(None);
+                };
+                let Some(fu) = eu::faceuse(original, edgeuse)? else {
+                    return Ok(None);
+                };
+                let Some(shell) = original.faceuse(fu)?.shell else {
+                    return Ok(None);
+                };
+                let Some(region) = original.shell(shell)?.region else {
+                    return Ok(None);
+                };
+                if original.region(region)?.is_void() == 0 {
+                    n *= -1.0;
+                }
+                Ok(Some((n, eval.binormal)))
+            };
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            let mut orig_edges: Vec<EdgeId> = Vec::new();
+            for offset_use in [Some(stretch.edgeuse), eu::mate(b, stretch.edgeuse)?]
+                .into_iter()
+                .flatten()
+            {
+                for source in self.edgeuse_to_edgeuses.firsts(offset_use) {
+                    if let Some(orig_e) = eu::edge(original, source)? {
+                        if !orig_edges.contains(&orig_e) {
+                            orig_edges.push(orig_e);
+                        }
+                    }
+                }
+            }
+            for orig_e in orig_edges {
+                let param = match closest_point(kernel, original, orig_e, stretch.mid)? {
+                    Some(cp) if cp.parameter.is_finite() => cp.parameter,
+                    _ => original.edge(orig_e)?.interval.mid(),
+                };
+                let eus = edge::edgeuses(original, orig_e, None, None)?;
+                let mut f_eu = None;
+                for &u in &eus {
+                    if eu::face(original, u)? == Some(orig_f) {
+                        f_eu = Some(u);
+                        break;
+                    }
+                }
+                let Some(f_eu) = f_eu else {
+                    continue;
+                };
+                let Some((n_f, _)) = outward_normal(original, f_eu, param)? else {
+                    return Ok(false);
+                };
+                let mut seen_walls: Vec<FaceId> = Vec::new();
+                for &u in &eus {
+                    let Some(orig_w) = eu::face(original, u)? else {
+                        continue;
+                    };
+                    if orig_w == orig_f || seen_walls.contains(&orig_w) {
+                        continue;
+                    }
+                    seen_walls.push(orig_w);
+                    let Some((n_w, b_w)) = outward_normal(original, u, param)? else {
+                        return Ok(false);
+                    };
+                    if b_w.dot(n_f) < 0.0 && n_f.dot(n_w) < -sine {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// (not in the fork, solidcraft#40879) Squeezes out what is left of the ends of the parts that
@@ -3551,7 +3677,7 @@ impl OffsetExecutive {
     /// (not in the fork, solidcraft#18374) The edges of the other offset faces across the
     /// edge of offset edge use `edgeuse` of face `f`: the offsets, on the faces beside it,
     /// of the original edge it comes from (the walls that edge bounds).
-    fn walls_across(
+    pub(super) fn walls_across(
         &self,
         original: &Brep,
         b: &Brep,
@@ -3803,7 +3929,7 @@ impl OffsetExecutive {
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept
     /// edge sets: once an offset edge is split or cut away, its input edge is no longer kept
     /// whole by `restore_kept_edges`.
-    fn unkeep_original_edge(&mut self, original: &Brep, orig_e: EdgeId) -> Result<()> {
+    pub(super) fn unkeep_original_edge(&mut self, original: &Brep, orig_e: EdgeId) -> Result<()> {
         if self.kept_edges.remove(&orig_e) {
             for u in edge::edgeuses(original, orig_e, None, None)? {
                 self.kept_edgeuses.remove(&u);
@@ -4785,6 +4911,33 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// The original edge uses that lead to offset edge use `old` or its mate also lead to the uses
+    /// of `new_edge` on the same side.
+    pub(super) fn relate_new_edge(
+        &mut self,
+        b: &Brep,
+        new_edge: EdgeId,
+        old: EdgeuseId,
+    ) -> Result<()> {
+        let new_eus = b.edge(new_edge)?.edgeuses.clone();
+        for old in [Some(old), eu::mate(b, old)?] {
+            let old = present(old, EU_NO_MATE)?;
+            let old_orientation =
+                eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
+            let originals = self.edgeuse_to_edgeuses.firsts(old);
+            for &new_eu in &new_eus {
+                let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
+                if eu::faceuse_orientation(b, new_fu)? != old_orientation {
+                    continue;
+                }
+                for &original in &originals {
+                    self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// (not in the fork, solidcraft#39735) The inside edge of the original whose faces' insets

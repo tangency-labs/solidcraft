@@ -1,1 +1,0 @@
-offset: an upright round between two unequal rim rounds is put back with a sphere at one end and a torus at the other when a face moves (#40430)

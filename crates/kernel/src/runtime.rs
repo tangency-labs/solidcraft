@@ -103,15 +103,21 @@ pub fn take_failure_code() -> Option<FailureCode> {
 
 /// `f` over `items`, results in item order (`None` where an item panicked), on up to
 /// `max_threads` threads that run under this thread's rigor, watch and the kernel's other
-/// thread settings. The build without solidcore runs the items in turn on this thread.
+/// thread settings. The result families the items used are marked on this thread, as if it had done
+/// the work itself, also those of an item that failed ([`crate::result_versions`]). The build
+/// without solidcore runs the items in turn on this thread.
 #[cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
-    match which(OpKind::Runtime) {
+    let used = crate::result_versions::Shared::default();
+    let one = |item: &T| used.keep(|| f(item));
+    let out = match which(OpKind::Runtime) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => solidcraft_kernel_solidcore::map_on_threads(items, max_threads, f),
+        Which::Solidcore => solidcraft_kernel_solidcore::map_on_threads(items, max_threads, one),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => items.iter().map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok()).collect(),
-    }
+        Which::Stub => items.iter().map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(item))).ok()).collect(),
+    };
+    used.land();
+    out
 }
 
 /// Stops the kernel calls of work nobody waits for any more (a design that closed, a dialog
@@ -170,6 +176,64 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the items used is marked on the thread that shared them out, beside what it had marked
+    /// before: also what an item that failed, one that panicked and one inside another used. No item
+    /// sees the marks of another, or of that thread.
+    #[test]
+    fn the_families_items_used_are_marked_on_the_calling_thread() {
+        use crate::result_versions::{Family, mark_family, take_used};
+        let _ = take_used();
+        mark_family(Family::Make);
+        let out = map_on_threads(&[Family::Boolean, Family::Blend, Family::Offset, Family::Split], 4, |&family| {
+            let clean = take_used().is_empty();
+            mark_family(family);
+            match family {
+                Family::Blend => Err("refused"),
+                Family::Offset => panic!("an item that panics"),
+                Family::Split => {
+                    for_each_on_threads(&[Family::Sketch], 1, |&f| mark_family(f));
+                    Ok(clean)
+                }
+                _ => Ok(clean),
+            }
+        });
+        assert_eq!(out, [Some(Ok(true)), Some(Err("refused")), None, Some(Ok(true))]);
+        let used: Vec<_> = take_used().families().collect();
+        assert_eq!(used, [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Sketch]);
+    }
+
+    /// A box built on a helper thread is marked on the thread that shared the work out. Each of the two
+    /// items waits for the other to start, so one of them is on a helper thread, and only that one builds.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_box_built_on_a_helper_thread_is_marked_on_the_calling_thread() {
+        use crate::result_versions::{Family, take_used};
+        use cad_values::Vec3;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let _ = take_used();
+        let caller = std::thread::current().id();
+        let started = AtomicUsize::new(0);
+        let built = map_on_threads(&[0, 1], 2, |_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let since = Instant::now();
+            while started.load(Ordering::SeqCst) < 2 {
+                assert!(since.elapsed() < Duration::from_secs(30), "the other item never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let helper = std::thread::current().id() != caller;
+            if helper {
+                crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            }
+            helper
+        });
+        assert_eq!(built.iter().filter(|b| **b == Some(true)).count(), 1, "one item on a helper thread: {built:?}");
+        assert!(take_used().has(Family::Make), "the box's mark is lost with the helper thread");
+    }
 
     /// Cancelling `either` stops it and the token it was made from, never the other one; a
     /// counting token turns cancelled at its `n`-th poll.

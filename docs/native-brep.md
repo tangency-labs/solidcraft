@@ -176,8 +176,12 @@ spline lies within half the face's tolerance of the surface, which is never
 more than the tolerance the record gives the face (the least of its edges' and
 the body's): for an offset, the kernel's net of it, certified within that at
 every parameter; for a surface the kernel cannot certify, a fit checked at
-samples. An export that cannot fit the surface that closely fails, rather than
-write a face that lies outside its tolerance (#21926).
+samples. A fit that a step of the surface at a knot would keep from ever coming
+that close, or that the jumps at its knots would divide into more patches than
+the kernel allows, is read on each side of a knot by itself; where the surface
+itself steps along the knot, it passes midway between the two sides and may use
+the face's whole tolerance. An export that cannot fit the surface that closely
+fails, rather than write a face that lies outside its tolerance (#21926).
 
 A `ball_patch` face always carries `nurbs`: the rational patch on the sphere of
 `center` and `radius` that SMLib makes at the corner of three equal rounds

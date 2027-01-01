@@ -163,7 +163,7 @@ impl<'a> Bodies<'a> {
             return Missing::Gone;
         }
         let (what, active) = (format!("the body `{}`", seen.body), doc.configs.active.as_deref());
-        if let Some(why) = super::markups::hidden_why(self.s, &[seen.feature], active, &what) {
+        if let Some(why) = super::markups::hidden_why(self.s, &[seen.feature], active, &what, &super::markups::MARKUP) {
             return Missing::Hidden(why);
         }
         if configuration != active {
@@ -226,8 +226,9 @@ struct SavedFindings<'a> {
     list: &'a [SavedFinding],
     /// Of each: its two bodies.
     now: Vec<[Option<usize>; 2]>,
-    /// Which finding a pair of bodies (the lower number first) has.
-    by_pair: HashMap<(usize, usize), usize>,
+    /// Which finding a pair of bodies (the lower number first) has; with `true`, the one away from
+    /// the split that two cables join at.
+    by_pair: HashMap<(usize, usize, bool), usize>,
     names: HashMap<&'a str, Means>,
     /// The other names a body was saved under.
     earlier: HashMap<usize, Vec<&'a str>>,
@@ -248,8 +249,9 @@ impl<'a> SavedFindings<'a> {
                 if (named == [true, true]) != named_first {
                     continue;
                 }
-                if a != b && !by_pair.contains_key(&(a.min(b), a.max(b))) {
-                    by_pair.insert((a.min(b), a.max(b)), k);
+                let key = (a.min(b), a.max(b), f.elsewhere);
+                if a != b && !by_pair.contains_key(&key) {
+                    by_pair.insert(key, k);
                 } else if !named_first {
                     for (slot, named) in pair.iter_mut().zip(named) {
                         *slot = slot.filter(|_| named);
@@ -403,15 +405,24 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
         })
         .collect();
     let asked: Vec<[String; 2]> = there.iter().map(|(_, names)| names.clone()).collect();
-    let Checked { reply, found, answers } = super::clearance::clearance(s, p, cmd, Some(&asked))?;
+    let Checked { reply, found, answers, elsewhere } = super::clearance::clearance(s, p, cmd, Some(&asked))?;
     let answers: HashMap<usize, PairAnswer> = there.iter().map(|(k, _)| *k).zip(answers).collect();
+    // Two cables that join at a split can come near each other again away from it: that gap is a
+    // finding of its own, with a saved one of its own.
+    let mut found: Vec<_> = found.into_iter().map(|(a, b, value)| (a, b, value, false)).collect();
+    let mut answers_elsewhere: HashMap<(usize, usize), PairAnswer> = HashMap::new();
+    for (a, b, answer, value) in elsewhere {
+        let (Some(&i), Some(&j)) = (bodies.by_name.get(a.as_str()), bodies.by_name.get(b.as_str())) else { continue };
+        answers_elsewhere.insert((i.min(j), i.max(j)), answer);
+        found.extend(value.map(|value| (a, b, value, true)));
+    }
     let check = settings(s, p);
     let decided = Declared::new(s);
 
     // Each body's volume, shape and place once, in parallel: placed copies share their part's.
     let used: Vec<usize> = {
         let mut seen = HashSet::new();
-        found.iter().flat_map(|(a, b, _)| [a, b]).filter_map(|n| bodies.by_name.get(n.as_str()).copied()).filter(|i| seen.insert(*i)).collect()
+        found.iter().flat_map(|(a, b, ..)| [a, b]).filter_map(|n| bodies.by_name.get(n.as_str()).copied()).filter(|i| seen.insert(*i)).collect()
     };
     let threads = clearance_worker_limit(used.len(), solidcraft_kernel::available_memory_bytes());
     let measured = solidcraft_kernel::map_with_local_pools(&used, threads, |&i| Ok(bodies.seen(i)));
@@ -428,7 +439,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
 
     let mut was_found = HashSet::new();
     let mut pairs = Vec::with_capacity(found.len());
-    for (a, b, value) in found {
+    for (a, b, value, elsewhere) in found {
         let (Some(&i), Some(&j)) = (bodies.by_name.get(a.as_str()), bodies.by_name.get(b.as_str())) else { continue };
         let (Some(first), Some(second)) = (seen.get(&i).cloned(), seen.get(&j).cloned()) else { continue };
         let mut now = SavedFinding {
@@ -439,8 +450,9 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
             min_volume: check.min_volume,
             configuration: check.configuration.clone(),
             cleared: false,
+            elsewhere,
         };
-        let at = saved.by_pair.get(&(i.min(j), i.max(j))).copied();
+        let at = saved.by_pair.get(&(i.min(j), i.max(j), elsewhere)).copied();
         if let Some(k) = at {
             was_found.insert(k);
             if saved.now.get(k).is_some_and(|pair| pair[0] == Some(j)) {
@@ -457,6 +469,17 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     for (k, (f, pair)) in saved.list.iter().zip(&saved.now).enumerate() {
         if was_found.contains(&k) {
             continue;
+        }
+        let mut answer = answers.get(&k);
+        if f.elsewhere
+            && let [Some(i), Some(j)] = *pair
+        {
+            match answers_elsewhere.get(&(i.min(j), i.max(j))) {
+                Some(away) => answer = Some(away),
+                // The pair is not listed as a split now: its one row is about all of the two cables.
+                None if answer == Some(&PairAnswer::Found) => continue,
+                None => {}
+            }
         }
         let (mut gone, mut hidden) = (Vec::new(), None);
         for (seen, i) in [(&f.a, pair[0]), (&f.b, pair[1])] {
@@ -476,7 +499,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
         } else if let Some(why) = hidden {
             (state_of(Answer::NotMeasured), why)
         } else {
-            match answers.get(&k) {
+            match answer {
                 Some(PairAnswer::Clear) => (state_of(Answer::Clear), f.unanswered_by(&check).map(|u| unanswered(u, f, &check)).unwrap_or_default()),
                 Some(PairAnswer::Unmeasured(why)) => (state_of(Answer::NotMeasured), why.clone()),
                 Some(PairAnswer::LeftOut) => (state_of(Answer::NotMeasured), "this check leaves the pair out".to_string()),
@@ -491,7 +514,9 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     let unmeasured = reply.unchecked.iter().filter_map(|u| {
         let b = u.b.as_deref()?;
         let (&i, &j) = (bodies.by_name.get(u.a.as_str())?, bodies.by_name.get(b)?);
-        if saved.by_pair.contains_key(&(i.min(j), i.max(j))) {
+        // What could not be measured of a split is the rest of the two cables.
+        let pair = (i.min(j), i.max(j));
+        if saved.by_pair.contains_key(&(pair.0, pair.1, answers_elsewhere.contains_key(&pair))) {
             return None;
         }
         let decision = decided.decided(&saved.sides_now(&bodies, i), &saved.sides_now(&bodies, j));
@@ -552,10 +577,10 @@ pub(super) fn reviewed(s: &Session, p: &Value, cmd: &str) -> Result<Clearance> {
     let compared = compare(s, &with_saved_settings(s, p), cmd)?;
     let kept = &s.doc.assembly.clash_review;
     let counts = compared.counts();
-    let mut states: HashMap<(&str, &str), PairReview> = HashMap::new();
+    let mut states: HashMap<(&str, &str, bool), PairReview> = HashMap::new();
     for f in &compared.found {
         let was = f.saved.and_then(|k| kept.findings.get(k));
-        states.insert((f.names.0.as_str(), f.names.1.as_str()), pair_review(f, was));
+        states.insert((f.names.0.as_str(), f.names.1.as_str(), f.now.elsewhere), pair_review(f, was));
     }
     let mut fixed = Vec::new();
     let mut not_checked = Vec::new();
@@ -573,13 +598,15 @@ pub(super) fn reviewed(s: &Session, p: &Value, cmd: &str) -> Result<Clearance> {
     not_checked.extend(compared.unmeasured);
     let mut reply = compared.reply;
     for row in &mut reply.overlaps {
-        row.review = states.remove(&(row.pair.a.as_str(), row.pair.b.as_str()));
+        row.review = states.remove(&(row.pair.a.as_str(), row.pair.b.as_str(), false));
     }
     for row in &mut reply.near {
-        row.review = states.remove(&(row.pair.a.as_str(), row.pair.b.as_str()));
+        // A pair that is also in `intended` is here for its gap away from the split.
+        let (a, b) = (row.pair.a.as_str(), row.pair.b.as_str());
+        row.review = states.remove(&(a, b, true)).or_else(|| states.remove(&(a, b, false)));
     }
     for row in &mut reply.intended {
-        row.review = states.remove(&(row.pair.a.as_str(), row.pair.b.as_str()));
+        row.review = states.remove(&(row.pair.a.as_str(), row.pair.b.as_str(), false));
     }
     reply.review = Some(ReviewSummary {
         compared_with: kept.check.as_ref().map(|c| SavedCheck::of(c, kept.findings.iter().filter(|f| !f.cleared).count())),

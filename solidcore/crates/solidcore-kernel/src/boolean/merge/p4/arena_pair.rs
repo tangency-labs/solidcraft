@@ -47,8 +47,9 @@ use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::face::p2::{
-    curve_on_classify, curve_on_classify_mut, point_classify, point_classify_by_index,
-    CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep, FaceClassifyIndex, PointClassifyOptions,
+    curve_on_classify, curve_on_classify_mut, is_off_face_by_loops, point_classify,
+    point_classify_by_index, CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep,
+    FaceClassifyIndex, PointClassifyOptions,
 };
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::Surface;
@@ -1018,6 +1019,26 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         }
         Ok(output.point_class())
     }
+    fn face_loops_beside(&self, face: H, child: H) -> crate::Result<Vec<LoopId>> {
+        if face.kind != K_FACE || child.kind != K_FACE || face.b != child.b {
+            return Ok(Vec::new());
+        }
+        fp2::short_loops_beside(self.brep_r(face)?, fid(face), fid(child))
+    }
+    fn face_is_missed_by_loops(
+        &mut self,
+        k: &Kernel,
+        face: H,
+        uv: Point2,
+        source_tolerance: f64,
+        loops: &[LoopId],
+    ) -> crate::Result<bool> {
+        if face.kind != K_FACE {
+            return Err(invalid("not a face handle"));
+        }
+        let b = self.brep_m(face)?;
+        is_off_face_by_loops(k, b.into(), fid(face), uv, source_tolerance, loops)
+    }
     fn prepared_split_points(
         &self,
         k: &Kernel,
@@ -1240,10 +1261,15 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                     _ => Vec::new(),
                 };
                 let mut slit_sibling = false;
+                let mut scratch = None;
                 'slit: for &tf in &topo_faces {
                     for &ff in &found_faces {
-                        if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
-                            k, b, tf, ff,
+                        if crate::boolean::merge::coincident_edges::faces_are_slit_sides(
+                            k,
+                            b,
+                            tf,
+                            ff,
+                            &mut scratch,
                         )? {
                             slit_sibling = true;
                             break 'slit;

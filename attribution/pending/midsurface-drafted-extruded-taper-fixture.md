@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/midsurface-drafted-extruded-taper-0.76.0.sc | SolidCraft contributors | original test design (a drafted wall with a window cut by a tapered extrude and its Midsurface), made with SolidCraft 0.76.0; no third-party geometry | MIT OR Apache-2.0 |

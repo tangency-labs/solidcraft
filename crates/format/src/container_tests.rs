@@ -47,6 +47,25 @@ fn budgets_are_kept_when_writing() {
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
+/// A part that holds more bytes packed once more counts as those bytes on both sides: the writer
+/// leaves the other parts only the room the reader has for them.
+#[test]
+fn a_part_packed_once_more_counts_unpacked() {
+    let limit = (LIMITS.max_expanded)();
+    let mut writer = Writer::new(LIMITS);
+    writer.part("bodies.big", &[0; 1000], false).unwrap();
+    writer.count_unpacked(1000, 500);
+    assert_eq!(writer.expanded_space(1), limit - 1000, "never less than it is stored");
+    writer.count_unpacked(1000, limit - 24);
+    assert_eq!(writer.expanded_space(1), 24);
+    writer.part("rest.json", &[0; 24], false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let reader = Reader::new(Cursor::new(bytes), LIMITS).unwrap();
+    assert!(reader.has_room_unpacked(1000, limit - 24));
+    assert!(!reader.has_room_unpacked(1000, limit - 23));
+    assert!(!reader.has_room_unpacked(1000, usize::MAX));
+}
+
 /// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
 /// container lacks, takes no longer for the other parts it holds: with a search through all of
 /// them for each, this took minutes.
@@ -321,4 +340,22 @@ fn a_cancelled_part_deflated_by_the_caller_is_not_written() {
         assert_eq!(written(questions), (Err(FormatError::Cancelled), 0, false), "Cancel at question {questions}");
     }
     assert_eq!(written(3), (Ok(()), 1, true));
+}
+
+/// A container whose end record says its list of entries is elsewhere is refused for that, before
+/// the list is read. One that another program wrote again, with something after the list, opens.
+#[test]
+fn a_damaged_list_of_entries_is_refused_at_once() {
+    let mut writer = Writer::new(LIMITS);
+    writer.part("document.json", b"{}", false).unwrap();
+    writer.part("a.json", b"1", false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let end = bytes.len() - 22;
+    let mut damaged = bytes.clone();
+    damaged[end + 16] ^= 1;
+    let refused = Reader::new(Cursor::new(damaged), LIMITS).err().unwrap();
+    assert_eq!(refused, FormatError::Invalid("damaged ZIP directory".into()));
+    let (body, record) = bytes.split_at(end);
+    let written_again = [body, &[0; 40], record].concat();
+    assert_eq!(&*Reader::new(Cursor::new(written_again), LIMITS).unwrap().document(64).unwrap(), b"{}");
 }
