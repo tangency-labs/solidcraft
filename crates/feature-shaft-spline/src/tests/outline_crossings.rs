@@ -175,35 +175,46 @@ fn random_polygons_are_judged_as_the_slow_way_judges_them() {
 
 #[test]
 fn large_outlines_are_checked_in_good_time() -> crate::Result<()> {
-    // One tooth of eight million points: a circle as 160 curves of 50,000 points each.
-    let pieces = 160;
-    let each = 50_000;
-    let tooth: Vec<Piece> = (0..pieces)
-        .map(|k| {
-            let points = (0..each)
-                .map(|i| {
-                    let a = TAU * (f64::from(k) + f64::from(i) / f64::from(each - 1)) / f64::from(pieces);
-                    [100.0 * a.det_cos(), 100.0 * a.det_sin()]
+    let (r1, r2) = std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| -> crate::Result<()> {
+            // One tooth of eight million points: a circle as 160 curves of 50,000 points each.
+            let pieces = 160;
+            let each = 50_000;
+            let tooth: Vec<Piece> = (0..pieces)
+                .map(|k| {
+                    let points = (0..each)
+                        .map(|i| {
+                            let a = TAU * (f64::from(k) + f64::from(i) / f64::from(each - 1)) / f64::from(pieces);
+                            [100.0 * a.det_cos(), 100.0 * a.det_sin()]
+                        })
+                        .collect();
+                    Piece::Curve { points, role: Role::Tip }
                 })
                 .collect();
-            Piece::Curve { points, role: Role::Tip }
-        })
-        .collect();
-    let outline = Outline::new(1, tooth, 1e-3)?;
-    assert!(outline.points().len() > 7_900_000);
-    // Two thousand teeth of four thousand points each, the teeth close together.
-    let pitch = TAU / 2000.0;
-    let points: Vec<Point> = (0..4000)
-        .map(|i| {
-            let t = f64::from(i) / 3999.0;
-            let a = pitch * t;
-            let r = 1000.0 + 2.0 * (PI * t).det_sin();
-            [r * a.det_cos(), r * a.det_sin()]
-        })
-        .collect();
-    let outline = Outline::new(2000, vec![Piece::Curve { points, role: Role::Tip }], 1e-3)?;
-    assert_eq!(outline.teeth(), 2000);
-    // As a body (checked whole, without the teeth's sameness).
-    Body::new(outline.points(), Material::Inside)?;
+            let outline = Outline::new(1, tooth, 1e-3)?;
+            assert!(outline.points().len() > 7_900_000);
+            Ok(())
+        });
+        let r2 = (|| -> crate::Result<()> {
+            // Two thousand teeth of four thousand points each, the teeth close together.
+            let pitch = TAU / 2000.0;
+            let points: Vec<Point> = (0..4000)
+                .map(|i| {
+                    let t = f64::from(i) / 3999.0;
+                    let a = pitch * t;
+                    let r = 1000.0 + 2.0 * (PI * t).det_sin();
+                    [r * a.det_cos(), r * a.det_sin()]
+                })
+                .collect();
+            let outline = Outline::new(2000, vec![Piece::Curve { points, role: Role::Tip }], 1e-3)?;
+            assert_eq!(outline.teeth(), 2000);
+            // As a body (checked whole, without the teeth's sameness).
+            Body::new(outline.points(), Material::Inside)?;
+            Ok(())
+        })();
+        (h1.join().unwrap(), r2)
+    });
+    r1?;
+    r2?;
     Ok(())
 }

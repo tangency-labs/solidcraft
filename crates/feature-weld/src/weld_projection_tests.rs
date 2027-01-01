@@ -96,6 +96,38 @@ fn one(shape: ProjectionShape, dimple: Option<SpotSide>) -> Vec<SpotPiece> {
     all.remove(0)
 }
 
+fn run_parallel<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(items.len().max(1));
+    if workers <= 1 {
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let f = &f;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { break };
+                            f(item);
+                        }
+                    })
+                    .expect("spawn projection test worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("projection test worker panicked");
+        }
+    });
+}
+
 /// Every zone of one projection on both faces, its pieces added up (an oval's zone is its strips
 /// and its two end halves): upper core, band, edge, then the lower; `want` gives a zone's volume
 /// from its index and whether that face is flat. Every piece passes the check.
@@ -108,9 +140,7 @@ fn zones_are(got: &[SpotPiece], dimple: Option<SpotSide>, want: impl Fn(usize, b
         }
     }
     assert!(got.iter().all(|p| p.side != SpotSide::Through), "{what}");
-    for piece in got {
-        check(&piece.body, what);
-    }
+    run_parallel(got, |piece| check(&piece.body, what));
 }
 
 /// The box round all of `pieces`.
@@ -129,10 +159,10 @@ fn bounds(pieces: &[SpotPiece]) -> ([f64; 3], [f64; 3]) {
 #[test]
 fn a_round_projection_is_the_spot_with_the_dimple_on_one_face() {
     let d1 = 4.0;
-    for dimple in [None, Some(SpotSide::Upper), Some(SpotSide::Lower)] {
+    run_parallel(&[None, Some(SpotSide::Upper), Some(SpotSide::Lower)], |&dimple| {
         let got = one(ProjectionShape::Round { d1 }, dimple);
         zones_are(&got, dimple, |k, flat| zone(d1, k, flat, 0.0, 0.0, true), &format!("round {dimple:?}"));
-    }
+    });
 }
 
 /// An oval 4 wide and 10 long: each zone the strip along its 6 mm straight part and the half turns
@@ -141,14 +171,14 @@ fn a_round_projection_is_the_spot_with_the_dimple_on_one_face() {
 fn an_elongated_projection_is_an_oval_flat_or_dished() {
     let (b1, l1) = (4.0, 10.0);
     let c = (l1 - b1) / 2.0;
-    for dimple in [None, Some(SpotSide::Upper), Some(SpotSide::Lower)] {
+    run_parallel(&[None, Some(SpotSide::Upper), Some(SpotSide::Lower)], |&dimple| {
         let got = one(ProjectionShape::Elongated { b1, l1, along: [1.0, 0.0, 0.0] }, dimple);
         zones_are(&got, dimple, |k, flat| zone(b1, k, flat, 2.0 * c, 0.0, true), &format!("oval {dimple:?}"));
         let edge: Vec<SpotPiece> = got.into_iter().filter(|p| p.zone == SpotZone::Edge && p.side == SpotSide::Upper).collect();
         let (lo, hi) = bounds(&edge);
         let reach = c + radii(b1)[3];
         assert!((hi[0] - reach).abs() < 1e-6 && (lo[0] + reach).abs() < 1e-6, "{lo:?}..{hi:?}");
-    }
+    });
 }
 
 /// A ring from 2 to 4 across (1 wide round a centre circle of radius 1.5): each zone its band
@@ -157,10 +187,10 @@ fn an_elongated_projection_is_an_oval_flat_or_dished() {
 fn a_ring_projection_is_a_ring_flat_or_dished() {
     let (d1, di) = (4.0, 2.0);
     let (d, rc) = ((d1 - di) / 2.0, (d1 + di) / 4.0);
-    for dimple in [None, Some(SpotSide::Upper), Some(SpotSide::Lower)] {
+    run_parallel(&[None, Some(SpotSide::Upper), Some(SpotSide::Lower)], |&dimple| {
         let got = one(ProjectionShape::Ring { d1, di }, dimple);
         zones_are(&got, dimple, |k, flat| zone(d, k, flat, 0.0, rc, false), &format!("ring {dimple:?}"));
-    }
+    });
 }
 
 /// Several projections in one weld: one group of bodies each, in order, each where its centre is.
@@ -343,20 +373,48 @@ fn on_flat_sheets_the_weld_from_the_picks_is_the_site_s_weld() {
         Projection { at: [10.0, 0.0, 2.5], shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [1.0, 0.0, 0.0] } },
         Projection { at: [0.0, 10.0, 2.5], shape: ProjectionShape::Ring { d1: 4.0, di: 2.0 } },
     ];
-    for (picked, dimple) in
-        [(vec![round(-10.0), round(10.0)], Some(SpotSide::Lower)), (vec![round(0.0)], None), (mixed.to_vec(), Some(SpotSide::Upper))]
-    {
-        let s = site(&picked).unwrap();
-        let want = projection_weld(&ProjectionWeld {
-            projections: s.projections,
-            normal: s.normal,
-            thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
-            dimple,
-        })
-        .unwrap();
-        let got = projection_weld_on(&[&lower, &upper], 1, face, &picked, dimple).unwrap();
+    let cases = [(vec![round(-10.0), round(10.0)], Some(SpotSide::Lower)), (vec![round(0.0)], None), (mixed.to_vec(), Some(SpotSide::Upper))];
+    let jobs: Vec<(usize, bool)> = (0..cases.len()).flat_map(|i| [(i, false), (i, true)]).collect();
+    let slots: Vec<std::sync::Mutex<Option<Vec<Vec<SpotPiece>>>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(case_idx, from_picks)) = jobs.get(idx) else { break };
+                            let (picked, dimple) = &cases[case_idx];
+                            let out = if from_picks {
+                                projection_weld_on(&[&lower, &upper], 1, face, picked, *dimple).unwrap()
+                            } else {
+                                let s = site(picked).unwrap();
+                                projection_weld(&ProjectionWeld {
+                                    projections: s.projections,
+                                    normal: s.normal,
+                                    thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
+                                    dimple: *dimple,
+                                })
+                                .unwrap()
+                            };
+                            *slots[idx].lock().unwrap() = Some(out);
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let results: Vec<Vec<Vec<SpotPiece>>> = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    for [want, got] in results.as_chunks::<2>().0 {
         assert_eq!(got.len(), want.len());
-        for (g, w) in got.iter().zip(&want) {
+        for (g, w) in got.iter().zip(want) {
             assert_eq!(g.len(), w.len());
             for (a, b) in g.iter().zip(w) {
                 assert_eq!((a.zone, a.side), (b.zone, b.side));
@@ -391,44 +449,85 @@ fn a_round_projection_on_sheets_apart_builds_as_found_with_the_gap_named() {
     let face = face_at(&lower, [0.0; 3]);
     let round = [Projection { at: [5.0, 0.0, 0.0], shape: ProjectionShape::Round { d1: 4.0 } }];
     let apart = sheet(2.0, 1.0);
-    for dimple in [None, Some(SpotSide::Upper)] {
-        let got = projection_weld_as_found(&[&lower, &apart], 0, face, &round, dimple).unwrap();
-        let [ProjectionNotice { projection: 0, notice: SpotNotice::Gap { sheet: 1, gap } }] = got.notices[..] else {
-            panic!("{:?}", got.notices);
-        };
-        assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
-        let [pieces] = &got.pieces[..] else {
-            panic!("one projection");
-        };
-        assert_eq!(pieces.len(), 6);
-        for piece in pieces {
-            check(&piece.body, "a round projection across a gap");
-            let bb = piece.body.exact_bounds().unwrap();
-            match piece.side {
-                SpotSide::Lower => assert!(bb.max.z <= 1e-9, "{bb:?}"),
-                SpotSide::Upper => assert!(bb.min.z >= 3.0 - 1e-9, "{bb:?}"),
-                SpotSide::Through => panic!("no ball or pin"),
-            }
-        }
-    }
     let upper = sheet(1.5, 1.0);
     let strip = solidcraft_kernel::box_solid(Vec3::new(-20.0, -3.0, 0.0), Vec3::new(20.0, 3.0, 1.5)).unwrap();
     let oval = |at| Projection { at, shape: ProjectionShape::Elongated { b1: 3.2, l1: 8.0, along: [1.0, 0.0, 0.0] } };
     let mixed = [round[0], oval([-10.0, 0.0, 0.0]), Projection { at: [0.0, 10.0, 0.0], shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } }];
-    for (below, picked) in [(&lower, &round[..]), (&lower, &mixed[..]), (&strip, &[oval([0.0; 3])][..])] {
-        let face = face_at(below, [0.0; 3]);
-        let flush = projection_weld_as_found(&[below, &upper], 0, face, picked, None).unwrap();
-        assert!(flush.notices.is_empty(), "{:?}", flush.notices);
-        let want = projection_weld_on(&[below, &upper], 0, face, picked, None).unwrap();
-        assert_eq!(flush.pieces.len(), want.len());
-        for (g, w) in flush.pieces.iter().zip(&want) {
-            assert_eq!(g.len(), w.len());
-            for (a, b) in g.iter().zip(w) {
-                assert_eq!((a.zone, a.side), (b.zone, b.side));
-                close(volume(&a.body), volume(&b.body), "flush as found against the weld from the picks");
-            }
+    let strip_oval = [oval([0.0; 3])];
+    let flush_cases: [(&Body, &[Projection]); 3] = [(&lower, &round[..]), (&lower, &mixed[..]), (&strip, &strip_oval[..])];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let total = 2 + flush_cases.len();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(total);
+    std::thread::scope(|scope| {
+        let lower = &lower;
+        let apart = &apart;
+        let upper = &upper;
+        let round = &round;
+        let flush_cases = &flush_cases;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            if idx < 2 {
+                                let dimple = if idx == 0 { None } else { Some(SpotSide::Upper) };
+                                let got = projection_weld_as_found(&[lower, apart], 0, face, round, dimple).unwrap();
+                                let [ProjectionNotice { projection: 0, notice: SpotNotice::Gap { sheet: 1, gap } }] = got.notices[..] else {
+                                    panic!("{:?}", got.notices);
+                                };
+                                assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+                                let [pieces] = &got.pieces[..] else {
+                                    panic!("one projection");
+                                };
+                                assert_eq!(pieces.len(), 6);
+                                for piece in pieces {
+                                    check(&piece.body, "a round projection across a gap");
+                                    let bb = piece.body.exact_bounds().unwrap();
+                                    match piece.side {
+                                        SpotSide::Lower => assert!(bb.max.z <= 1e-9, "{bb:?}"),
+                                        SpotSide::Upper => assert!(bb.min.z >= 3.0 - 1e-9, "{bb:?}"),
+                                        SpotSide::Through => panic!("no ball or pin"),
+                                    }
+                                }
+                            } else {
+                                let (below, picked) = flush_cases[idx - 2];
+                                let f = face_at(below, [0.0; 3]);
+                                let (flush, want) = std::thread::scope(|s2| {
+                                    let h1 = std::thread::Builder::new()
+                                        .stack_size(16 * 1024 * 1024)
+                                        .spawn_scoped(s2, move || projection_weld_as_found(&[below, upper], 0, f, picked, None).unwrap())
+                                        .unwrap();
+                                    let h2 = std::thread::Builder::new()
+                                        .stack_size(16 * 1024 * 1024)
+                                        .spawn_scoped(s2, move || projection_weld_on(&[below, upper], 0, f, picked, None).unwrap())
+                                        .unwrap();
+                                    (h1.join().unwrap(), h2.join().unwrap())
+                                });
+                                assert!(flush.notices.is_empty(), "{:?}", flush.notices);
+                                assert_eq!(flush.pieces.len(), want.len());
+                                for (g, w) in flush.pieces.iter().zip(&want) {
+                                    assert_eq!(g.len(), w.len());
+                                    for (a, b) in g.iter().zip(w) {
+                                        assert_eq!((a.zone, a.side), (b.zone, b.side));
+                                        close(volume(&a.body), volume(&b.body), "flush as found against the weld from the picks");
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// As found, a ring and an oval under a sheet 100 above the picked one build with the gap named:
@@ -515,27 +614,56 @@ fn round_projections_on_curved_sheets_are_spots_at_their_own_sites() {
     let face = outer.face_hits_by_ray(on_shell(60.0, 0.0), in_dir).unwrap()[0].face;
     let round = |z: f64| Projection { at: on_shell(52.5, z), shape: ProjectionShape::Round { d1: 4.0 } };
     let picked = [round(-6.0), round(6.0)];
-    let got = projection_weld_on(both, 1, face, &picked, None).unwrap();
+    let (got, wants, dished) = std::thread::scope(|scope| {
+        let h_got = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || projection_weld_on(both, 1, face, &picked, None).unwrap())
+            .expect("spawn curved round projection");
+        let h_w0 = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                let s = spot_site_curved(both, 1, face, picked[0].at, 4.0).unwrap();
+                spot_weld_on(both, &s, 4.0, SpotStyle { marks: Some(MARKS), ball: None, pin: None }.within(4.0, s.room)).unwrap()
+            })
+            .expect("spawn curved round want 0");
+        let h_w1 = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                let s = spot_site_curved(both, 1, face, picked[1].at, 4.0).unwrap();
+                spot_weld_on(both, &s, 4.0, SpotStyle { marks: Some(MARKS), ball: None, pin: None }.within(4.0, s.room)).unwrap()
+            })
+            .expect("spawn curved round want 1");
+        let dished = projection_weld_on(both, 1, face, &picked[..1], Some(SpotSide::Upper)).unwrap();
+        (
+            h_got.join().expect("curved round projection panicked"),
+            [h_w0.join().expect("want 0 panicked"), h_w1.join().expect("want 1 panicked")],
+            dished,
+        )
+    });
     assert_eq!(got.len(), 2);
-    for (g, p) in got.iter().zip(&picked) {
-        let s = spot_site_curved(both, 1, face, p.at, 4.0).unwrap();
-        let want = spot_weld_on(both, &s, 4.0, SpotStyle { marks: Some(MARKS), ball: None, pin: None }.within(4.0, s.room)).unwrap();
+    assert_eq!(dished[0].len(), 6);
+    let mut pairs: Vec<(&SpotPiece, Option<&SpotPiece>)> = Vec::with_capacity(18);
+    for (g, want) in got.iter().zip(&wants) {
         assert_eq!(g.len(), 6);
-        for (a, b) in g.iter().zip(&want) {
+        for (a, b) in g.iter().zip(want) {
             assert_eq!((a.zone, a.side), (b.zone, b.side));
+            pairs.push((a, Some(b)));
+        }
+    }
+    for a in &dished[0] {
+        pairs.push((a, None));
+    }
+    run_parallel(&pairs, |&(a, want)| {
+        if let Some(b) = want {
             close(volume(&a.body), volume(&b.body), "a curved projection's mark");
             check(&a.body, "a curved projection's mark");
             for sheet in both {
                 assert!(solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "a mark inside a sheet");
             }
+        } else {
+            check(&a.body, "a dished curved projection's mark");
         }
-    }
-    // the dimple on the inner (concave) face: dished there, flat marks on the outer face
-    let dished = projection_weld_on(both, 1, face, &picked[..1], Some(SpotSide::Upper)).unwrap();
-    assert_eq!(dished[0].len(), 6);
-    for a in &dished[0] {
-        check(&a.body, "a dished curved projection's mark");
-    }
+    });
 }
 
 /// The outer face of the outer shell, picked from outside along the shells' middle direction.
@@ -559,6 +687,34 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
     ];
     let got = projection_weld_on(both, 1, face, &picked, None).unwrap();
     assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [6, 22, 6]);
+    let all_checks: Vec<&Body> = got.iter().flatten().map(|a| &a.body).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(all_checks.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&body) = all_checks.get(i) else { break };
+                            check(body, "a curved ring's or oval's mark");
+                            for sheet in both {
+                                assert!(
+                                    solidcraft_kernel::boolean(body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(),
+                                    "a mark inside a sheet"
+                                );
+                            }
+                        }
+                    })
+                    .expect("spawn curved check worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("curved check worker panicked");
+        }
+    });
     for (g, (p, size)) in got.iter().zip(picked.iter().zip([4.0, 10.0, 4.0])) {
         let s = spot_site_curved(both, 1, face, p.at, size).unwrap();
         let flat = ProjectionWeld {
@@ -573,10 +729,6 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
             assert_eq!((a.zone, a.side), (b.zone, b.side));
             let (va, vb) = (volume(&a.body), volume(&b.body));
             assert!((va - vb).abs() <= 1e-2 * vb, "a curved mark against the flat one: {va} != {vb}");
-            check(&a.body, "a curved ring's or oval's mark");
-            for sheet in both {
-                assert!(solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "a mark inside a sheet");
-            }
         }
     }
     let got = projection_weld_on(both, 1, face, &picked, Some(SpotSide::Lower));
@@ -610,23 +762,37 @@ fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is
     let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
     let both: &[&Body] = &[&inner, &outer];
     let face = outer_face(&outer);
-    let zones = |got: &[SpotPiece], what: &str| {
-        for a in got {
-            check(&a.body, what);
-        }
-        got.iter().filter(|a| a.zone == SpotZone::Edge).count()
-    };
     let ring = Projection { at: on_shell(52.5, 13.0 - 1e-10), shape: ProjectionShape::Ring { d1: 4.0, di: 2.0 } };
-    let got = projection_weld_on(both, 1, face, &[ring], None).unwrap().remove(0);
-    assert_eq!((got.len(), zones(&got, "a ring's mark beside the shells' edge")), (4, 0), "a ring's core and band on both faces");
     let tol = solidcraft_kernel::profiles::zone_tolerance().unwrap();
     // the oval's end, 5 past its centre, lies `room` inside the edge, its edge zone `room` wide
     let oval =
         |room: f64| Projection { at: on_shell(52.5, 10.0 - room), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
-    let got = projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0);
-    assert_eq!((got.len(), zones(&got, "an oval's mark within the tolerance of the edge")), (14, 0), "left out");
-    let got = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
-    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
+    let (ring_got, oval_in_got, oval_past_got) = std::thread::scope(|scope| {
+        let h_ring = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || projection_weld_on(both, 1, face, &[ring], None).unwrap().remove(0))
+            .expect("spawn ring edge zone");
+        let h_in = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0))
+            .expect("spawn oval within tol");
+        let oval_past = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
+        (h_ring.join().expect("ring edge zone panicked"), h_in.join().expect("oval within tol panicked"), oval_past)
+    });
+    let mut to_check: Vec<(&Body, &'static str)> = Vec::with_capacity(ring_got.len() + oval_in_got.len() + oval_past_got.len());
+    for a in &ring_got {
+        to_check.push((&a.body, "a ring's mark beside the shells' edge"));
+    }
+    for a in &oval_in_got {
+        to_check.push((&a.body, "an oval's mark within the tolerance of the edge"));
+    }
+    for a in &oval_past_got {
+        to_check.push((&a.body, "an oval's mark past the tolerance from the edge"));
+    }
+    run_parallel(&to_check, |&(body, what)| check(body, what));
+    assert_eq!((ring_got.len(), ring_got.iter().filter(|a| a.zone == SpotZone::Edge).count()), (4, 0), "a ring's core and band on both faces");
+    assert_eq!((oval_in_got.len(), oval_in_got.iter().filter(|a| a.zone == SpotZone::Edge).count()), (14, 0), "left out");
+    assert_eq!((oval_past_got.len(), oval_past_got.iter().filter(|a| a.zone == SpotZone::Edge).count()), (22, 8), "drawn on both faces");
 }
 
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),
@@ -650,8 +816,12 @@ fn rings_and_ovals_on_curved_sheets_follow_them_turned_and_read_back() {
         ];
         projection_weld_on(&[inner, outer], 1, face, &picked, None).unwrap().into_iter().flatten().collect::<Vec<_>>()
     };
-    let here = build(&inner, &outer, &|p| p, &|v| v);
-    let there = build(&moved(&inner), &moved(&outer), &at, &turn);
+    let (here, there) = std::thread::scope(|scope| {
+        let h_here =
+            std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build(&inner, &outer, &|p| p, &|v| v)).expect("spawn here build");
+        let there = build(&moved(&inner), &moved(&outer), &at, &turn);
+        (h_here.join().expect("here build panicked"), there)
+    });
     assert_eq!(here.len(), there.len());
     for (h, t) in here.iter().zip(&there) {
         close(volume(&t.body), volume(&h.body), "a moved mark");

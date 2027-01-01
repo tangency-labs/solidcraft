@@ -1577,23 +1577,85 @@ impl ProofCounts {
 /// fortieth.
 #[test]
 fn the_proved_fit_is_never_looser_than_the_old_one() {
-    let mut counts = ProofCounts::default();
-    let fits = corpus_shapes(&[2, 3, 5, 9]).into_iter().chain(corpus_sweep()).chain(corpus_planner(SOURCE_SHARE));
-    for case in fits {
-        let pieces = |fitted: Fitted| fitted.outline.tooth().to_vec();
-        counts.add(
-            &case.name,
-            old_fit(&case.source, case.tolerance, case.degree).map(pieces),
-            fit_typed(&case.source, case.tolerance, case.degree).map(pieces),
-        );
-    }
-    for (name, run, tolerance) in corpus_runs() {
-        counts.add(
-            &name,
-            old_one_piece(&run, tolerance).map(|(piece, _)| vec![piece]),
-            one_piece_typed(&run, tolerance).map(|(piece, _)| vec![piece]),
-        );
-    }
+    let fits: Vec<_> = corpus_shapes(&[2, 3, 5, 9]).into_iter().chain(corpus_sweep()).chain(corpus_planner(SOURCE_SHARE)).collect();
+    let runs = corpus_runs();
+    let shafts = planner_shafts();
+    let total = fits.len() + runs.len() + shafts.len();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let merged = std::sync::Mutex::new((ProofCounts::default(), 0usize, 0usize, None::<String>));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local = ProofCounts::default();
+                        let (mut p_refused, mut p_cases, mut p_first) = (0usize, 0usize, None::<String>);
+                        let pieces = |fitted: Fitted| fitted.outline.tooth().to_vec();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < fits.len() {
+                                let case = &fits[idx];
+                                local.add(
+                                    &case.name,
+                                    old_fit(&case.source, case.tolerance, case.degree).map(pieces),
+                                    fit_typed(&case.source, case.tolerance, case.degree).map(pieces),
+                                );
+                            } else if idx < fits.len() + runs.len() {
+                                let (ref name, ref run, tolerance) = runs[idx - fits.len()];
+                                local.add(
+                                    name,
+                                    old_one_piece(run, tolerance).map(|(piece, _)| vec![piece]),
+                                    one_piece_typed(run, tolerance).map(|(piece, _)| vec![piece]),
+                                );
+                            } else if idx < total {
+                                let k = idx - fits.len() - runs.len();
+                                let shaft = &shafts[k];
+                                let (within, old_sources) = planner_sources(k, shaft, OLD_SOURCE_SHARE);
+                                let (_, new_sources) = planner_sources(k, shaft, SOURCE_SHARE);
+                                for ((name, old), (_, new)) in old_sources.into_iter().zip(new_sources) {
+                                    let Ok(old) = old else { continue };
+                                    p_cases += 1;
+                                    let was = old_fit(&old, within, 3);
+                                    // A source the finer share cannot make is a refusal of the new pipeline too.
+                                    let now = new
+                                        .map_err(|e| ToString::to_string(&e))
+                                        .and_then(|new| fit_typed(&new, within, 3).map_err(|e| ToString::to_string(&e)));
+                                    if let (Ok(_), Err(e)) = (&was, &now) {
+                                        p_refused += 1;
+                                        p_first.get_or_insert_with(|| format!("{name}: {e}"));
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut g = merged.lock().unwrap();
+                        g.0.new_refused += local.new_refused;
+                        g.0.fewer += local.fewer;
+                        g.0.differ += local.differ;
+                        g.0.at_cap += local.at_cap;
+                        g.0.cases += local.cases;
+                        g.0.unproved.extend(local.unproved);
+                        g.0.other_words.extend(local.other_words);
+                        if g.0.first_refused.is_none() {
+                            g.0.first_refused = local.first_refused;
+                        }
+                        g.1 += p_refused;
+                        g.2 += p_cases;
+                        if g.3.is_none() {
+                            g.3 = p_first;
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let (counts, planner_refused, planner_cases, first) = merged.into_inner().unwrap();
     assert!(counts.cases > 200, "{} cases", counts.cases);
     assert_eq!(
         (counts.new_refused, counts.fewer, counts.at_cap, counts.unproved.len(), counts.other_words.len()),
@@ -1607,25 +1669,6 @@ fn the_proved_fit_is_never_looser_than_the_old_one() {
         counts.unproved,
         counts.other_words
     );
-    // The planner's real settings: the old fit from its source at a tenth, the new from its source
-    // at a fortieth.
-    let (mut planner_refused, mut planner_cases) = (0, 0);
-    let mut first = None;
-    for (k, shaft) in planner_shafts().iter().enumerate() {
-        let (within, old_sources) = planner_sources(k, shaft, OLD_SOURCE_SHARE);
-        let (_, new_sources) = planner_sources(k, shaft, SOURCE_SHARE);
-        for ((name, old), (_, new)) in old_sources.into_iter().zip(new_sources) {
-            let Ok(old) = old else { continue };
-            planner_cases += 1;
-            let was = old_fit(&old, within, 3);
-            // A source the finer share cannot make is a refusal of the new pipeline too.
-            let now = new.map_err(|e| ToString::to_string(&e)).and_then(|new| fit_typed(&new, within, 3).map_err(|e| ToString::to_string(&e)));
-            if let (Ok(_), Err(e)) = (&was, &now) {
-                planner_refused += 1;
-                first.get_or_insert_with(|| format!("{name}: {e}"));
-            }
-        }
-    }
     assert_eq!(planner_refused, 0, "of {planner_cases} planner fits; first: {first:?}");
 }
 
@@ -1648,32 +1691,60 @@ fn spline_points(degree: usize, knots: &[f64], control: &[Point], n: usize) -> V
 fn the_claim_holds_against_dense_points() -> crate::Result<()> {
     let mut all: Vec<(&str, Maker)> = shapes().to_vec();
     all.push(("200 teeth of module 0.5", two_hundred_teeth));
-    let mut checked = 0;
-    for (name, make) in all {
-        let truth = make(SOURCE)?;
-        for degree in [3, 5] {
+    let truths: Vec<(&str, Maker, Outline)> = all.into_iter().map(|(name, make)| Ok((name, make, make(SOURCE)?))).collect::<crate::Result<_>>()?;
+    let mut jobs: Vec<(usize, usize, f64)> = Vec::new();
+    for si in 0..truths.len() {
+        for degree in [3usize, 5] {
             for tolerance in [1e-5, 1e-4, 1e-3, 1e-2, 1e-1] {
-                let Ok(fitted) = fit(&make(tolerance * SOURCE_SHARE)?, tolerance, degree) else {
-                    continue;
-                };
-                for (i, (piece, claim)) in fitted.outline.tooth().iter().zip(&fitted.within).enumerate() {
-                    let (Some(claim), Piece::Spline { degree: d, knots, control, .. }, Piece::Curve { points, .. }) =
-                        (*claim, piece, &truth.tooth()[i])
-                    else {
-                        continue;
-                    };
-                    let along = spline_points(*d, knots, control, 50_000);
-                    let found = one_way(points, &along).max(one_way(&along, points)) - SOURCE;
-                    assert!(
-                        claim >= found - 1e-8,
-                        "{name}, degree {degree}, {tolerance}: piece {i} claims {claim} but is \
-                         {found} away"
-                    );
-                    checked += 1;
-                }
+                jobs.push((si, degree, tolerance));
             }
         }
     }
+    let checked = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| -> crate::Result<()> {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || -> crate::Result<()> {
+                        let mut local = 0usize;
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(si, degree, tolerance)) = jobs.get(ji) else { break };
+                            let (name, make, ref truth) = truths[si];
+                            let Ok(fitted) = fit(&make(tolerance * SOURCE_SHARE)?, tolerance, degree) else {
+                                continue;
+                            };
+                            for (i, (piece, claim)) in fitted.outline.tooth().iter().zip(&fitted.within).enumerate() {
+                                let (Some(claim), Piece::Spline { degree: d, knots, control, .. }, Piece::Curve { points, .. }) =
+                                    (*claim, piece, &truth.tooth()[i])
+                                else {
+                                    continue;
+                                };
+                                let along = spline_points(*d, knots, control, 50_000);
+                                let found = one_way(points, &along).max(one_way(&along, points)) - SOURCE;
+                                assert!(
+                                    claim >= found - 1e-8,
+                                    "{name}, degree {degree}, {tolerance}: piece {i} claims {claim} but is \
+                                     {found} away"
+                                );
+                                local += 1;
+                            }
+                        }
+                        checked.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    let checked = checked.load(std::sync::atomic::Ordering::Relaxed);
     assert!(checked > 0, "{checked} pieces checked");
     Ok(())
 }

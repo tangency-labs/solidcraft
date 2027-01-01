@@ -155,35 +155,47 @@ fn an_arc_over_a_ring_web_is_snapped_to_the_web_s_radius() {
 /// 18 Dec).
 #[test]
 fn a_straight_run_over_a_ring_web_follows_the_ring() {
-    let outer = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 10.6, 10.0).unwrap();
-    let bore = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -11.0), Vec3::new(0.0, 0.0, 1.0), 9.4, 12.0).unwrap();
-    let web = cut(&outer, &bore);
-    let s = skin();
-    let site = |start: [f64; 3], to: &[[f64; 3]]| {
-        let path: Vec<SeamPiece> = to.iter().map(|&to| SeamPiece::Line { to }).collect();
-        stake_site(&s, face_at(&s, start), &web, start, &path, W, StakeTolerances::DEFAULT)
+    let make_parts = || {
+        let outer = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 10.6, 10.0).unwrap();
+        let bore = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -11.0), Vec3::new(0.0, 0.0, 1.0), 9.4, 12.0).unwrap();
+        (skin(), cut(&outer, &bore))
     };
-    // a quarter turn, the end clicked 0.2 mm further out than the start
-    let got = site([10.0, 0.0, T], &[[0.0, 10.2, T]]).unwrap();
-    let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
-    // the normal points down into the web: +x to +y is clockwise about it
-    assert!(near(center, [0.0; 3]) && near(to, [0.0, 10.0, 0.0]) && turn == Turn::Right, "{got:?}");
-    assert!(near(got.start, [10.0, 0.0, 0.0]) && moved(&got).is_none(), "{got:?}");
-    for piece in built(&got, &s, &web).pieces {
-        check(&piece.body, "quarter");
-    }
-    // start, top and end of a half ring: two quarter arcs
-    let got = site([10.0, 0.0, T], &[[0.0, 10.0, T], [-10.0, 0.0, T]]).unwrap();
-    assert!(got.path.len() == 2 && got.path.iter().all(|p| matches!(p, SeamPiece::Arc { .. })), "{got:?}");
-    assert!(near(got.path_end(), [-10.0, 0.0, 0.0]), "{got:?}");
-    // start and end alone, opposite each other
-    let got = site([10.0, 0.0, T], &[[-10.0, 0.0, T]]).unwrap();
-    let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
-    assert!(near(center, [0.0; 3]) && near(to, [-10.0, 0.0, 0.0]) && turn == Turn::Right, "{got:?}");
-    assert!(got.notices.contains(&StakeNotice::OneHalf), "{got:?}");
-    for piece in built(&got, &s, &web).pieces {
-        check(&piece.body, "half");
-    }
+    let site_for = |s: &Body, web: &Body, start: [f64; 3], to: &[[f64; 3]]| {
+        let path: Vec<SeamPiece> = to.iter().map(|&to| SeamPiece::Line { to }).collect();
+        stake_site(s, face_at(s, start), web, start, &path, W, StakeTolerances::DEFAULT)
+    };
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| {
+            let (s, web) = make_parts();
+            // a quarter turn, the end clicked 0.2 mm further out than the start
+            let got = site_for(&s, &web, [10.0, 0.0, T], &[[0.0, 10.2, T]]).unwrap();
+            let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
+            // the normal points down into the web: +x to +y is clockwise about it
+            assert!(near(center, [0.0; 3]) && near(to, [0.0, 10.0, 0.0]) && turn == Turn::Right, "{got:?}");
+            assert!(near(got.start, [10.0, 0.0, 0.0]) && moved(&got).is_none(), "{got:?}");
+            for piece in built(&got, &s, &web).pieces {
+                check(&piece.body, "quarter");
+            }
+        });
+        let h2 = sc.spawn(|| {
+            let (s, web) = make_parts();
+            // start, top and end of a half ring: two quarter arcs
+            let got = site_for(&s, &web, [10.0, 0.0, T], &[[0.0, 10.0, T], [-10.0, 0.0, T]]).unwrap();
+            assert!(got.path.len() == 2 && got.path.iter().all(|p| matches!(p, SeamPiece::Arc { .. })), "{got:?}");
+            assert!(near(got.path_end(), [-10.0, 0.0, 0.0]), "{got:?}");
+        });
+        let (s, web) = make_parts();
+        // start and end alone, opposite each other
+        let got = site_for(&s, &web, [10.0, 0.0, T], &[[-10.0, 0.0, T]]).unwrap();
+        let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
+        assert!(near(center, [0.0; 3]) && near(to, [-10.0, 0.0, 0.0]) && turn == Turn::Right, "{got:?}");
+        assert!(got.notices.contains(&StakeNotice::OneHalf), "{got:?}");
+        for piece in built(&got, &s, &web).pieces {
+            check(&piece.body, "half");
+        }
+        h1.join().unwrap();
+        h2.join().unwrap();
+    });
 }
 
 /// An L web and a path turning its corner 0.5 mm off its middle: both legs move 0.5 mm, the corner
@@ -282,29 +294,44 @@ fn a_pocket_in_the_sheet_or_a_hole_in_the_web_between_the_ends_is_built_with_a_n
 /// refused. A web nowhere across the start: none.
 #[test]
 fn a_web_apart_or_overlapping_is_built_with_how_far_and_refused_out_of_reach() {
-    let s = skin();
-    assert!(site_on(&s, &web(1.2, -0.05), 0.0).is_ok_and(|g| g.notices.is_empty()));
-    for gap in [0.3, 0.6] {
-        let w = web(1.2, -gap);
-        let got = site_on(&s, &w, 0.0).unwrap();
-        assert!(matches!(got.notices.as_slice(), [StakeNotice::Gap { gap: g }] if (g - gap).abs() < 1e-6), "{gap}: {got:?}");
-        for piece in built(&got, &s, &w).pieces {
-            check(&piece.body, "gap");
+    std::thread::scope(|sc| {
+        let h_gaps: Vec<_> = [0.3, 0.6]
+            .into_iter()
+            .map(|gap| {
+                sc.spawn(move || {
+                    let s = skin();
+                    let w = web(1.2, -gap);
+                    let got = site_on(&s, &w, 0.0).unwrap();
+                    assert!(matches!(got.notices.as_slice(), [StakeNotice::Gap { gap: g }] if (g - gap).abs() < 1e-6), "{gap}: {got:?}");
+                    for piece in built(&got, &s, &w).pieces {
+                        check(&piece.body, "gap");
+                    }
+                })
+            })
+            .collect();
+        let h_overlap = sc.spawn(|| {
+            let s = skin();
+            let w = web(1.2, 0.3);
+            let got = site_on(&s, &w, 0.0).unwrap();
+            assert!(matches!(got.notices.as_slice(), [StakeNotice::Overlap { by }] if (by - 0.3).abs() < 1e-6), "{got:?}");
+            for piece in built(&got, &s, &w).pieces {
+                check(&piece.body, "overlap");
+            }
+        });
+        let s = skin();
+        assert!(site_on(&s, &web(1.2, -0.05), 0.0).is_ok_and(|g| g.notices.is_empty()));
+        let got = site_on(&s, &web(1.2, -1.2), 0.0);
+        assert!(matches!(got, Err(StakeRefusal::WebApart { gap, .. }) if (gap - 1.2).abs() < 1e-6), "{got:?}");
+        assert!(site_on(&s, &web(1.2, 0.05), 0.0).is_ok_and(|g| g.notices.is_empty()));
+        let got = site_on(&s, &web(1.2, 1.2), 0.0);
+        assert!(matches!(got, Err(StakeRefusal::WebOverlap { by }) if (by - 1.2).abs() < 1e-6), "{got:?}");
+        let across = block([-15.0, 5.0, -10.0], [15.0, 6.0, 0.0]);
+        assert_eq!(site_on(&s, &across, 0.0), Err(StakeRefusal::NoWebUnder { nearest: None }));
+        for h in h_gaps {
+            h.join().unwrap();
         }
-    }
-    let got = site_on(&s, &web(1.2, -1.2), 0.0);
-    assert!(matches!(got, Err(StakeRefusal::WebApart { gap, .. }) if (gap - 1.2).abs() < 1e-6), "{got:?}");
-    assert!(site_on(&s, &web(1.2, 0.05), 0.0).is_ok_and(|g| g.notices.is_empty()));
-    let w = web(1.2, 0.3);
-    let got = site_on(&s, &w, 0.0).unwrap();
-    assert!(matches!(got.notices.as_slice(), [StakeNotice::Overlap { by }] if (by - 0.3).abs() < 1e-6), "{got:?}");
-    for piece in built(&got, &s, &w).pieces {
-        check(&piece.body, "overlap");
-    }
-    let got = site_on(&s, &web(1.2, 1.2), 0.0);
-    assert!(matches!(got, Err(StakeRefusal::WebOverlap { by }) if (by - 1.2).abs() < 1e-6), "{got:?}");
-    let across = block([-15.0, 5.0, -10.0], [15.0, 6.0, 0.0]);
-    assert_eq!(site_on(&s, &across, 0.0), Err(StakeRefusal::NoWebUnder { nearest: None }));
+        h_overlap.join().unwrap();
+    });
 }
 
 // ---- the bodies ----
@@ -337,21 +364,33 @@ fn zone(d0: f64, d1: f64, a: f64) -> f64 {
 /// Both parts against their closed forms; the sheet's part the same on both.
 #[test]
 fn the_zone_is_cut_to_the_metal() {
-    let s = skin();
-    for t in [4.0, 1.2] {
-        let w = web(t, 0.0);
-        let stake = built(&site_on(&s, &w, 0.0).unwrap(), &s, &w);
-        for piece in &stake.pieces {
-            check(&piece.body, &format!("web {t}"));
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = [4.0, 1.2]
+            .into_iter()
+            .map(|t| {
+                sc.spawn(move || {
+                    let s = skin();
+                    let w = web(t, 0.0);
+                    let stake = built(&site_on(&s, &w, 0.0).unwrap(), &s, &w);
+                    for piece in &stake.pieces {
+                        check(&piece.body, &format!("web {t}"));
+                    }
+                    let [cap, in_skin, in_web] = stake.pieces.as_slice() else {
+                        panic!("{} pieces", stake.pieces.len());
+                    };
+                    assert_eq!((cap.zone, in_skin.side, in_web.side), (SpotZone::Core, SpotSide::Lower, SpotSide::Upper));
+                    for (got, want, what) in
+                        [(volume(&in_skin.body), zone(0.0, T, 20.0), "skin"), (volume(&in_web.body), zone(T, 2.0 * T, t / 2.0), "web")]
+                    {
+                        assert!((got - want).abs() <= 1e-6 * want, "web {t}, {what} part {got} != {want}");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let [cap, in_skin, in_web] = stake.pieces.as_slice() else {
-            panic!("{} pieces", stake.pieces.len());
-        };
-        assert_eq!((cap.zone, in_skin.side, in_web.side), (SpotZone::Core, SpotSide::Lower, SpotSide::Upper));
-        for (got, want, what) in [(volume(&in_skin.body), zone(0.0, T, 20.0), "skin"), (volume(&in_web.body), zone(T, 2.0 * T, t / 2.0), "web")] {
-            assert!((got - want).abs() <= 1e-6 * want, "web {t}, {what} part {got} != {want}");
-        }
-    }
+    });
 }
 
 /// A width, depth or skin of no size, a face the sheet does not have, a tolerance of none, a start

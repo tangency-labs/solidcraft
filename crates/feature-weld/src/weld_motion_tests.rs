@@ -115,6 +115,26 @@ pub(crate) fn same_moved_within(here: &[Body], there: &[Body], what: &str, volum
     }
 }
 
+/// Build `build(false)` and `build(true)` in parallel, then check [`same_moved`].
+fn same_moved_pair(build: &(impl Fn(bool) -> Vec<Body> + Sync), what: &str) {
+    let (here, there) = std::thread::scope(|s| {
+        let t = s.spawn(|| build(true));
+        let h = build(false);
+        (h, t.join().unwrap())
+    });
+    same_moved(&here, &there, what);
+}
+
+/// Build `build(false)` and `build(true)` in parallel, then check [`same_moved_within`].
+fn same_moved_within_pair(build: &(impl Fn(bool) -> Vec<Body> + Sync), what: &str, volume: f64, mm: f64) {
+    let (here, there) = std::thread::scope(|s| {
+        let t = s.spawn(|| build(true));
+        let h = build(false);
+        (h, t.join().unwrap())
+    });
+    same_moved_within(&here, &there, what, volume, mm);
+}
+
 #[test]
 fn a_spot_follows_its_sheets() {
     let build = |there: bool| -> Vec<Body> {
@@ -185,7 +205,7 @@ fn projections_follow_their_sheets() {
         };
         projection_weld(&weld).unwrap().into_iter().flatten().map(|p| p.body).collect()
     };
-    same_moved(&build(false), &build(true), "projection");
+    same_moved_pair(&build, "projection");
 }
 
 #[test]
@@ -205,7 +225,7 @@ fn a_fusion_seam_follows_its_sheets() {
         };
         fusion_weld(&weld).unwrap().pieces.into_iter().map(|p| p.body).collect()
     };
-    same_moved(&build(false), &build(true), "fusion seam");
+    same_moved_pair(&build, "fusion seam");
 }
 
 #[test]
@@ -219,7 +239,7 @@ fn a_stake_weld_follows_its_skin_and_web() {
         let weld = StakeWeld { start: s.start, path: s.path, normal: s.normal, skin: s.skin, depth: s.skin, width: 2.4, shape: FusionShape::Tapered };
         stake_weld(&weld, &skin, &web).unwrap().pieces.into_iter().map(|p| p.body).collect()
     };
-    same_moved(&build(false), &build(true), "stake");
+    same_moved_pair(&build, "stake");
 }
 
 #[test]
@@ -337,7 +357,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
     };
     // the fitted section face round the rod is the same to 5e-6 of the volume here and turned
     // (measured 4.9e-6 on Windows): held to 2e-5, the box to 1e-4 mm
-    same_moved_within(&build(false), &build(true), "fillet round a rod", 2e-5, 1e-4);
+    same_moved_within_pair(&build, "fillet round a rod", 2e-5, 1e-4);
 }
 
 #[test]

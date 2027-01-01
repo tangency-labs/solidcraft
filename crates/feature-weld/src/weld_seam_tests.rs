@@ -445,56 +445,87 @@ fn a_seam_on_sheets_apart_or_pressed_in_builds_as_found_with_the_marks_on_the_re
             }
         }
     };
-    let apart = sheet(2.0, 1.0);
-    let found = as_found(&lower, &apart).unwrap();
-    let [SpotNotice::Gap { sheet: 1, gap }] = found.notices[..] else {
-        panic!("{:?}", found.notices);
-    };
-    assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
-    sides(&seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::Marks).unwrap(), 3.0);
-    let with_nugget = seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
-    let (marks, lens): (Vec<&SpotPiece>, Vec<&SpotPiece>) = with_nugget.pieces.iter().partition(|p| p.side != SpotSide::Through);
-    assert_eq!(marks.len(), 6);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for piece in &lens {
-        check(&piece.body, "the nugget across a gap");
-        let bb = piece.body.exact_bounds().unwrap();
-        (lo, hi) = (lo.min(bb.min.z), hi.max(bb.max.z));
-    }
-    assert!(!lens.is_empty() && (lo - 1.0).abs() < 1e-6 && (hi - 2.25).abs() < 1e-6, "the nugget from {lo} to {hi}");
-    let alone = seam_weld_fitted(&[&lower, &apart], &found, W, SeamShows::Nugget { depth: 0.5 }).unwrap();
-    assert!(alone.pieces.len() == lens.len() && alone.pieces.iter().all(|p| p.side == SpotSide::Through));
-
-    let sunk = sheet(1.0, 1.0);
-    let found = as_found(&lower, &sunk).unwrap();
-    let [SpotNotice::Overlap { sheet: 1, overlap }] = found.notices[..] else {
-        panic!("{:?}", found.notices);
-    };
-    assert!((overlap - 0.5).abs() < 1e-9, "overlap {overlap}");
-    sides(&seam_weld_fitted(&[&lower, &sunk], &found, W, SeamShows::Marks).unwrap(), 2.0);
-
-    let far = sheet(101.5, 1.0);
-    let found = as_found(&lower, &far).unwrap();
-    assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 1, .. }]), "{:?}", found.notices);
-    sides(&seam_weld_fitted(&[&lower, &far], &found, W, SeamShows::Marks).unwrap(), 102.5);
-
-    // flush, along the faces' edge at y = 20, 2.55 from it: past the band, inside the edge zone
-    let upper = sheet(1.5, 1.0);
-    let y = 20.0 - 2.55;
-    let path = [SeamPiece::Line { to: [10.0, y, 0.0] }];
-    let face = face_at(&lower, [0.0; 3]);
-    let flush = seam_site_as_found(&[&lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
-    assert!(flush.notices.is_empty(), "{:?}", flush.notices);
-    let strict = seam_site(&[&lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
-    assert!((strict.room - 2.55).abs() < 1e-6, "room {}", strict.room);
-    assert_eq!(flush.site, strict);
-    let got = seam_weld_fitted(&[&lower, &upper], &flush, W, SeamShows::Marks).unwrap();
-    let want = seam_weld_on(&[&lower, &upper], &strict, W, SeamShows::Marks).unwrap();
-    assert_eq!((got.pieces.len(), want.pieces.len()), (6, 6));
-    for (a, b) in got.pieces.iter().zip(&want.pieces) {
-        assert_eq!((a.zone, a.side), (b.zone, b.side));
-        close(volume(&a.body), volume(&b.body), "flush as found against the strict site");
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let lower = &lower;
+                let sides = &sides;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            match next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                                0 => {
+                                    let apart = sheet(2.0, 1.0);
+                                    let found = as_found(lower, &apart).unwrap();
+                                    let [SpotNotice::Gap { sheet: 1, gap }] = found.notices[..] else {
+                                        panic!("{:?}", found.notices);
+                                    };
+                                    assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+                                    sides(&seam_weld_fitted(&[lower, &apart], &found, W, SeamShows::Marks).unwrap(), 3.0);
+                                    let with_nugget =
+                                        seam_weld_fitted(&[lower, &apart], &found, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+                                    let (marks, lens): (Vec<&SpotPiece>, Vec<&SpotPiece>) =
+                                        with_nugget.pieces.iter().partition(|p| p.side != SpotSide::Through);
+                                    assert_eq!(marks.len(), 6);
+                                    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                                    for piece in &lens {
+                                        check(&piece.body, "the nugget across a gap");
+                                        let bb = piece.body.exact_bounds().unwrap();
+                                        (lo, hi) = (lo.min(bb.min.z), hi.max(bb.max.z));
+                                    }
+                                    assert!(!lens.is_empty() && (lo - 1.0).abs() < 1e-6 && (hi - 2.25).abs() < 1e-6, "the nugget from {lo} to {hi}");
+                                    let alone = seam_weld_fitted(&[lower, &apart], &found, W, SeamShows::Nugget { depth: 0.5 }).unwrap();
+                                    assert!(alone.pieces.len() == lens.len() && alone.pieces.iter().all(|p| p.side == SpotSide::Through));
+                                }
+                                1 => {
+                                    let sunk = sheet(1.0, 1.0);
+                                    let found = as_found(lower, &sunk).unwrap();
+                                    let [SpotNotice::Overlap { sheet: 1, overlap }] = found.notices[..] else {
+                                        panic!("{:?}", found.notices);
+                                    };
+                                    assert!((overlap - 0.5).abs() < 1e-9, "overlap {overlap}");
+                                    sides(&seam_weld_fitted(&[lower, &sunk], &found, W, SeamShows::Marks).unwrap(), 2.0);
+                                }
+                                2 => {
+                                    let far = sheet(101.5, 1.0);
+                                    let found = as_found(lower, &far).unwrap();
+                                    assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 1, .. }]), "{:?}", found.notices);
+                                    sides(&seam_weld_fitted(&[lower, &far], &found, W, SeamShows::Marks).unwrap(), 102.5);
+                                }
+                                3 => {
+                                    // flush, along the faces' edge at y = 20, 2.55 from it: past the band, inside the edge zone
+                                    let upper = sheet(1.5, 1.0);
+                                    let y = 20.0 - 2.55;
+                                    let path = [SeamPiece::Line { to: [10.0, y, 0.0] }];
+                                    let face = face_at(lower, [0.0; 3]);
+                                    let flush = seam_site_as_found(&[lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
+                                    assert!(flush.notices.is_empty(), "{:?}", flush.notices);
+                                    let strict = seam_site(&[lower, &upper], 0, face, [-10.0, y, 0.0], &path, W).unwrap();
+                                    assert!((strict.room - 2.55).abs() < 1e-6, "room {}", strict.room);
+                                    assert_eq!(flush.site, strict);
+                                    let got = seam_weld_fitted(&[lower, &upper], &flush, W, SeamShows::Marks).unwrap();
+                                    let want = seam_weld_on(&[lower, &upper], &strict, W, SeamShows::Marks).unwrap();
+                                    assert_eq!((got.pieces.len(), want.pieces.len()), (6, 6));
+                                    for (a, b) in got.pieces.iter().zip(&want.pieces) {
+                                        assert_eq!((a.zone, a.side), (b.zone, b.side));
+                                        close(volume(&a.body), volume(&b.body), "flush as found against the strict site");
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    })
+                    .expect("spawn seam as-found worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// As found, a sheet tilted 5° about y, across the path, touching the lower sheet at x = 0: apart
@@ -506,44 +537,55 @@ fn a_seam_on_sheets_apart_or_pressed_in_builds_as_found_with_the_marks_on_the_re
 #[test]
 fn a_seam_on_a_tilted_sheet_names_the_gap_the_overlap_and_the_tilt() {
     let lower = sheet(0.0, 1.5);
-    let across = tilted([0.0, 1.0, 0.0], 5.0);
-    let found = as_found(&lower, &across).unwrap();
-    let off = 10.0 * 5f64.to_radians().det_tan();
-    let (mut gaps, mut overlaps, mut tilts) = (0, 0, 0);
-    for notice in &found.notices {
-        match *notice {
-            SpotNotice::Gap { sheet: 1, gap } => {
-                assert!((gap - off).abs() < 1e-9, "gap {gap}");
-                gaps += 1;
-            }
-            SpotNotice::Overlap { sheet: 1, overlap } => {
-                assert!((overlap - off).abs() < 1e-9, "overlap {overlap}");
-                overlaps += 1;
-            }
-            SpotNotice::Tilted { sheet: 1, angle, .. } => {
-                assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
-                tilts += 1;
-            }
-            n => panic!("{n:?}"),
-        }
-    }
-    assert_eq!((gaps, overlaps, tilts), (1, 1, 2), "{:?}", found.notices);
-    let seam = seam_weld_fitted(&[&lower, &across], &found, W, SeamShows::Marks).unwrap();
-    assert_eq!(seam.pieces.len(), 6);
-    for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
-        let of = |side| seam.pieces.iter().find(|p| p.zone == zone && p.side == side).expect("a zone on each side");
-        let (up, down) = (of(SpotSide::Upper), of(SpotSide::Lower));
-        check(&up.body, "a zone on the tilted face");
-        close(volume(&up.body), volume(&down.body) / 5f64.to_radians().det_cos(), "a zone on the tilted face");
-        assert!(on_face_outside(&up.body, &across, [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()]), "{zone:?} not on the top face");
-        assert!(on_face_outside(&down.body, &lower, [0.0, 0.0, -1.0]), "{zone:?} not on the picked face");
-    }
+    std::thread::scope(|scope| {
+        let h_along = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let along = tilted([1.0, 0.0, 0.0], 5.0);
+                let found = as_found(&lower, &along).unwrap();
+                assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+                assert!(found.notices.iter().all(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })), "{:?}", found.notices);
+                assert_eq!(seam_weld_fitted(&[&lower, &along], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
+            })
+            .expect("spawn tilted along worker");
 
-    let along = tilted([1.0, 0.0, 0.0], 5.0);
-    let found = as_found(&lower, &along).unwrap();
-    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
-    assert!(found.notices.iter().all(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })), "{:?}", found.notices);
-    assert_eq!(seam_weld_fitted(&[&lower, &along], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
+        let across = tilted([0.0, 1.0, 0.0], 5.0);
+        let found = as_found(&lower, &across).unwrap();
+        let off = 10.0 * 5f64.to_radians().det_tan();
+        let (mut gaps, mut overlaps, mut tilts) = (0, 0, 0);
+        for notice in &found.notices {
+            match *notice {
+                SpotNotice::Gap { sheet: 1, gap } => {
+                    assert!((gap - off).abs() < 1e-9, "gap {gap}");
+                    gaps += 1;
+                }
+                SpotNotice::Overlap { sheet: 1, overlap } => {
+                    assert!((overlap - off).abs() < 1e-9, "overlap {overlap}");
+                    overlaps += 1;
+                }
+                SpotNotice::Tilted { sheet: 1, angle, .. } => {
+                    assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
+                    tilts += 1;
+                }
+                n => panic!("{n:?}"),
+            }
+        }
+        assert_eq!((gaps, overlaps, tilts), (1, 1, 2), "{:?}", found.notices);
+        let seam = seam_weld_fitted(&[&lower, &across], &found, W, SeamShows::Marks).unwrap();
+        assert_eq!(seam.pieces.len(), 6);
+        for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
+            let of = |side| seam.pieces.iter().find(|p| p.zone == zone && p.side == side).expect("a zone on each side");
+            let (up, down) = (of(SpotSide::Upper), of(SpotSide::Lower));
+            check(&up.body, "a zone on the tilted face");
+            close(volume(&up.body), volume(&down.body) / 5f64.to_radians().det_cos(), "a zone on the tilted face");
+            assert!(
+                on_face_outside(&up.body, &across, [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()]),
+                "{zone:?} not on the top face"
+            );
+            assert!(on_face_outside(&down.body, &lower, [0.0, 0.0, -1.0]), "{zone:?} not on the picked face");
+        }
+        h_along.join().unwrap();
+    });
 }
 
 /// As found, a semicircle of radius 10 from (0, -10) round through (10, 0) to (0, 10), under the
@@ -630,32 +672,67 @@ fn shell_strip(a: f64, b: f64, r: f64, length: f64) -> f64 {
 #[test]
 fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
     let phi = 0.5;
-    let (lower, upper, site) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
-    let site = site.unwrap();
+    let (lower, upper) = (shell(50.0, 51.5, 1.0), shell(51.5, 52.5, 1.0));
+    let start = at(52.5, phi, -10.0);
+    let out = at(1.0, phi, 0.0);
+    let face = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
+    let (site, off) = std::thread::scope(|scope| {
+        let h_off = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(62.5, phi, 10.0) }], W))
+            .expect("spawn off-face worker");
+        let site = seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W).unwrap();
+        (site, h_off.join().unwrap())
+    });
     assert!(site.normal.iter().zip(at(1.0, phi, 0.0)).all(|(a, b)| (a + b).abs() < 1e-9), "{site:?}");
     assert!(site.start.iter().zip(at(51.5, phi, -10.0)).all(|(a, b)| (a - b).abs() < 1e-9), "{site:?}");
     assert_eq!(site.room, f64::INFINITY);
-    let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
-    assert_eq!(got.pieces.len(), 6);
-    for piece in &got.pieces {
-        // the picked sheet's outer face (`Lower`) is the upper shell's outside
-        let (a, b) = match piece.side {
-            SpotSide::Lower => (52.5, 52.5 + H),
-            SpotSide::Upper => (50.0 - H, 50.0),
-            SpotSide::Through => panic!("no nugget in this look"),
-        };
-        let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
-        let radii = [0.0, R[0], R[1], R[2]];
-        let want = shell_strip(a, b, radii[z + 1], 20.0) - if z == 0 { 0.0 } else { shell_strip(a, b, radii[z], 20.0) };
-        close(volume(&piece.body), want, &format!("{:?} {:?}", piece.side, piece.zone));
-        check(&piece.body, "tube seam zone");
-    }
-    // the nugget is not built on curved sheets yet
-    let nugget = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 });
-    assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
     // an end picked 10 mm off the picked face is refused, not seen along the line onto it
-    let (_, _, off) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(62.5, phi, 10.0) }], W);
     assert!(matches!(off, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace })), "{off:?}");
+    let (got, nugget) = std::thread::scope(|scope| {
+        let h_nugget = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 }))
+            .expect("spawn nugget worker");
+        let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
+        (got, h_nugget.join().unwrap())
+    });
+    // the nugget is not built on curved sheets yet
+    assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
+    assert_eq!(got.pieces.len(), 6);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(got.pieces.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let pieces = &got.pieces;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(piece) = pieces.get(idx) else { break };
+                            // the picked sheet's outer face (`Lower`) is the upper shell's outside
+                            let (a, b) = match piece.side {
+                                SpotSide::Lower => (52.5, 52.5 + H),
+                                SpotSide::Upper => (50.0 - H, 50.0),
+                                SpotSide::Through => panic!("no nugget in this look"),
+                            };
+                            let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+                            let radii = [0.0, R[0], R[1], R[2]];
+                            let want = shell_strip(a, b, radii[z + 1], 20.0) - if z == 0 { 0.0 } else { shell_strip(a, b, radii[z], 20.0) };
+                            close(volume(&piece.body), want, &format!("{:?} {:?}", piece.side, piece.zone));
+                            check(&piece.body, "tube seam zone");
+                        }
+                    })
+                    .expect("spawn tube seam check worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// T343: a seam ending near the shells' end (z = 15): its band past the edge is refused; with the
@@ -663,9 +740,19 @@ fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
 #[test]
 fn a_seam_near_a_tube_s_end_is_refused_or_drawn_without_its_edge_zone() {
     let phi = 0.5;
-    let (_, _, past) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 12.6) }], W);
+    let (lower, upper) = (shell(50.0, 51.5, 1.0), shell(51.5, 52.5, 1.0));
+    let start = at(52.5, phi, -10.0);
+    let out = at(1.0, phi, 0.0);
+    let face = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
+    let (past, site) = std::thread::scope(|scope| {
+        let h_past = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 12.6) }], W))
+            .expect("spawn past-end worker");
+        let site = seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 12.45) }], W);
+        (h_past.join().unwrap(), site)
+    });
     assert!(matches!(past, Err(SeamRefusal::EdgeInsideSeam { .. })), "{past:?}");
-    let (lower, upper, site) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 12.45) }], W);
     let site = site.unwrap();
     assert_eq!(site.room, R[1]);
     let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
@@ -707,17 +794,29 @@ fn a_seam_round_most_of_a_tube_is_refused() {
 #[test]
 fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
     let path = [SeamPiece::Line { to: at(52.5, 0.5, 5.0) }];
-    let (lower, upper, strict) = on_shells(1.0, 0.5, -5.0, &path, W);
+    let (lower, upper) = (shell(50.0, 51.5, 1.0), shell(51.5, 52.5, 1.0));
     let out = at(1.0, 0.5, 0.0);
     let face = |b: &Body, r: f64| b.face_hits_by_ray(add(at(r, 0.5, 0.0), scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
-    let found = seam_site_as_found(&[&lower, &upper], 1, face(&upper, 52.5), at(52.5, 0.5, -5.0), &path, W).unwrap();
+    let upper_face = face(&upper, 52.5);
+    let (strict, found, got) = std::thread::scope(|scope| {
+        let h_strict = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || seam_site_curved(&[&lower, &upper], 1, upper_face, at(52.5, 0.5, -5.0), &path, W))
+            .expect("spawn strict curved seam worker");
+        let h_apart = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let apart = shell(52.0, 53.0, 1.0);
+                let apart_path = [SeamPiece::Line { to: at(53.0, 0.5, 5.0) }];
+                seam_site_as_found(&[&lower, &apart], 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &apart_path, W)
+            })
+            .expect("spawn apart curved seam worker");
+        let found = seam_site_as_found(&[&lower, &upper], 1, upper_face, at(52.5, 0.5, -5.0), &path, W).unwrap();
+        assert!(!seam_weld_fitted(&[&lower, &upper], &found, W, SeamShows::Marks).unwrap().pieces.is_empty());
+        (h_strict.join().unwrap(), found, h_apart.join().unwrap())
+    });
     assert!(found.notices.is_empty(), "{:?}", found.notices);
     assert_eq!(found.site, strict.unwrap());
-    assert!(!seam_weld_fitted(&[&lower, &upper], &found, W, SeamShows::Marks).unwrap().pieces.is_empty());
-
-    let apart = shell(52.0, 53.0, 1.0);
-    let path = [SeamPiece::Line { to: at(53.0, 0.5, 5.0) }];
-    let got = seam_site_as_found(&[&lower, &apart], 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W);
     let Err(SeamRefusal::AtJoint { joint: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
         panic!("{got:?}");
     };

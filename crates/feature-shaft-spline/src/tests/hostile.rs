@@ -190,6 +190,7 @@ fn public_functions_in_the_sources() -> Vec<String> {
 }
 
 /// What the sweep has done: the functions called.
+#[derive(Default)]
 struct Sweep {
     called: BTreeSet<&'static str>,
     /// Accepted results that were not finite.
@@ -197,6 +198,10 @@ struct Sweep {
 }
 
 impl Sweep {
+    fn merge(&mut self, other: Sweep) {
+        self.called.extend(other.called);
+        self.not_finite.extend(other.not_finite);
+    }
     /// Calls `f` as the function `name`.
     fn call<T>(&mut self, name: &'static str, f: impl FnOnce() -> T) -> T {
         self.called.insert(name);
@@ -357,12 +362,11 @@ fn sweep_involute(s: &mut Sweep, dice: &mut Dice) {
         let _ = s.checked("involute::External::is_undercut", || g.is_undercut());
         let _ = s.number("involute::External::half_angle_at", || g.half_angle_at(arg(k)));
         let _ = s.number("involute::External::half_angle_at", || g.half_angle_at(18.0));
-        let _ = s.outline("involute::External::outline", || g.outline(TOL));
+        let ok = s.outline("involute::External::outline", || g.outline(TOL)).is_ok();
         let hub = s.checked("involute::hub_for", || involute::hub_for(&g, &spline_fit()));
         if let Ok(hub) = hub {
             let _ = s.outline("involute::Internal::outline", || hub.outline(TOL));
         }
-        let ok = g.outline(TOL).is_ok();
         if !ok || slow < SLOW_ACCEPTED {
             slow += usize::from(ok);
             let _ = s.pair("involute::spline_pair", || involute::spline_pair(&g, &spline_fit(), TOL));
@@ -432,12 +436,11 @@ fn sweep_straight(s: &mut Sweep, dice: &mut Dice) {
     for (k, shaft) in variants(base, &numbers, &counts, dice, 100).into_iter().enumerate() {
         let shaft = if k % 4 == 1 { StraightSpline { tip: TipCorner::Chamfer { size: arg(k) }, ..shaft } } else { shaft };
         let f = fits[k % fits.len()];
-        let _ = s.outline("straight::StraightSpline::outline", || shaft.outline(TOL));
+        let ok = s.outline("straight::StraightSpline::outline", || shaft.outline(TOL)).is_ok();
         if let Ok(hub) = s.checked("straight::hub_for", || straight::hub_for(&shaft, &f)) {
             let _ = s.outline("straight::StraightHub::outline", || hub.outline(TOL));
         }
         let _ = s.number("straight::turning_play", || straight::turning_play(&shaft, &f));
-        let ok = shaft.outline(TOL).is_ok();
         if !ok || slow < SLOW_ACCEPTED {
             slow += usize::from(ok);
             if let Ok(pair) = s.pair("straight::spline_pair", || straight::spline_pair(&shaft, &fit, TOL)) {
@@ -475,7 +478,7 @@ fn sweep_straight(s: &mut Sweep, dice: &mut Dice) {
     for (k, shaft) in variants(base, &numbers, &counts, dice, 100).into_iter().enumerate() {
         let shaft = if k % 5 == 2 { Serration { tip: TipCorner::Plain, ..shaft } } else { shaft };
         let f = fits[k % fits.len()];
-        let _ = s.outline("straight::Serration::outline", || shaft.outline(TOL));
+        let ok = s.outline("straight::Serration::outline", || shaft.outline(TOL)).is_ok();
         let _ = s.number("straight::Serration::sharp_tip_radius", || shaft.sharp_tip_radius());
         if let Ok(hub) = s.checked("straight::serration_hub_for", || straight::serration_hub_for(&shaft, &f)) {
             let _ = s.outline("straight::SerratedHub::outline", || hub.outline(TOL));
@@ -487,7 +490,6 @@ fn sweep_straight(s: &mut Sweep, dice: &mut Dice) {
         let _ = s.number("straight::SerratedHub::major_diameter", || loose.major_diameter());
         let _ = s.number("straight::SerratedHub::minor_diameter", || loose.minor_diameter());
         let _ = s.number("straight::serration_play", || straight::serration_play(&shaft, &f));
-        let ok = shaft.outline(TOL).is_ok();
         if !ok || slow < SLOW_ACCEPTED {
             slow += usize::from(ok);
             if let Ok(pair) = s.pair("straight::serration_pair", || straight::serration_pair(&shaft, &serration_fit, TOL)) {
@@ -746,41 +748,44 @@ fn sweep_round_face(s: &mut Sweep) {
     }
 }
 
-/// The refusal of a tooth function, the data's readers of a refusal, and the round-face readings
-/// of a kernel body (a cylinder), on hostile seats and numbers: none panics.
-fn sweep_refusals_and_bodies(s: &mut Sweep) {
+/// One step `k` of [`sweep_refusals_and_bodies`] on a shared kernel cylinder `body`.
+fn sweep_refusals_and_bodies_at(s: &mut Sweep, body: Option<&solidcraft_kernel::Body>, k: usize) {
     use crate::Refused;
-    use crate::shaft_spline_data::{PlanRefusal as DataPlanRefusal, SeatFrame, SplineRefusal};
+    use crate::shaft_spline_data::SeatFrame;
     use crate::tests::common::plane_of;
     use cad_values::Vec3;
 
-    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
     let plain =
         SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
-    for k in 0..HOSTILE.len() {
-        let refused = s.call("lib::Refused::teeth", || {
-            Refused::teeth("hostile", TeethFailure::OutOfRange { what: "number", value: arg(k), above: arg(k + 1), up_to: arg(k + 2) })
+    let refused = s.call("lib::Refused::teeth", || {
+        Refused::teeth("hostile", TeethFailure::OutOfRange { what: "number", value: arg(k), above: arg(k + 1), up_to: arg(k + 2) })
+    });
+    let _ = s.call("lib::Refused::teeth_failure", || refused.teeth_failure().copied());
+    let _ = s.call("lib::Refused::operation", || refused.operation());
+    let _ = s.call("lib::Refused::kind", || refused.kind());
+    let seat = SeatFrame { plane: plane_of(v(k), v(k + 3), v(k + 5)), inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
+    let Some(body) = body else { return };
+    for seat in [&plain, &seat] {
+        let _ = s.call("round_face_body::round_face_extent", || round_face_body::round_face_extent(body, seat));
+        let _ = s.call("round_face_body::round_face_past_end", || {
+            round_face_body::round_face_past_end(body, seat, arg(k), k.is_multiple_of(2), arg(k + 1))
         });
-        let _ = s.call("lib::Refused::teeth_failure", || refused.teeth_failure().copied());
-        let _ = s.call("lib::Refused::operation", || refused.operation());
-        let _ = s.call("lib::Refused::kind", || refused.kind());
-        let seat = SeatFrame { plane: plane_of(v(k), v(k + 3), v(k + 5)), inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
-        let Some(body) = &body else { continue };
-        for seat in [&plain, &seat] {
-            let _ = s.call("round_face_body::round_face_extent", || round_face_body::round_face_extent(body, seat));
-            let _ =
-                s.call("round_face_body::round_face_past_end", || round_face_body::round_face_past_end(body, seat, arg(k), k % 2 == 0, arg(k + 1)));
-            let _ = s.call("round_face_body::round_face_stands_over", || {
-                round_face_body::round_face_stands_over(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
-            });
-            let _ = s.call("round_face_body::round_face_beside_clear", || round_face_body::round_face_beside_clear(body, seat, arg(k), arg(k + 1)));
-            let _ = s.call("round_face_body::round_face_whole_band", || round_face_body::round_face_whole_band(body, seat, arg(k)));
-            let _ = s.call("round_face_body::round_face_grow_block", || {
-                round_face_body::round_face_grow_block(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
-            });
-        }
+        let _ = s.call("round_face_body::round_face_stands_over", || {
+            round_face_body::round_face_stands_over(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
+        });
+        let _ = s.call("round_face_body::round_face_beside_clear", || round_face_body::round_face_beside_clear(body, seat, arg(k), arg(k + 1)));
+        let _ = s.call("round_face_body::round_face_whole_band", || round_face_body::round_face_whole_band(body, seat, arg(k)));
+        let _ = s.call("round_face_body::round_face_grow_block", || {
+            round_face_body::round_face_grow_block(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
+        });
     }
+}
+
+/// The refusal of a tooth function, the data's readers of a refusal, and the round-face readings
+/// of a kernel body (a cylinder), on hostile seats and numbers: none panics.
+fn sweep_refusal_quantities(s: &mut Sweep) {
+    use crate::shaft_spline_data::{PlanRefusal as DataPlanRefusal, SplineRefusal};
     let plan = DataPlanRefusal::MasterToothOut;
     let _ = s.call("shaft_spline_data::PlanRefusal::quantity", || plan.quantity());
     for refusal in [SplineRefusal::Refused { refusal: plan }, SplineRefusal::Kernel { operation: String::new() }] {
@@ -804,17 +809,68 @@ fn the_list_names_every_public_function_of_the_sources() {
 
 #[test]
 fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
-    let mut s = Sweep { called: BTreeSet::new(), not_finite: Vec::new() };
-    let mut dice = Dice(0x5EED);
-    sweep_involute(&mut s, &mut dice);
-    sweep_straight(&mut s, &mut dice);
-    sweep_fit(&mut s);
-    sweep_outline_mesh_pair(&mut s, &mut dice);
-    sweep_master_spline(&mut s, &mut dice);
-    sweep_shaft_spline(&mut s, &mut dice);
-    sweep_seat_and_section(&mut s);
-    sweep_round_face(&mut s);
-    sweep_refusals_and_bodies(&mut s);
+    use cad_values::Vec3;
+    // Run the 8 sweeps plus each `k in 0..HOSTILE.len()` of `sweep_refusals_and_bodies` in one
+    // unified work-stealing pool so every worker stays busy across the kernel cylinder probes.
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
+    let body_ref = body.as_ref();
+    let sweeps: [fn(&mut Sweep); 9] = [
+        |s| {
+            let mut d = Dice(0x5EED ^ 0x3333_4444);
+            sweep_outline_mesh_pair(s, &mut d);
+        },
+        |s| {
+            let mut d = Dice(0x5EED ^ 0x5555_6666);
+            sweep_master_spline(s, &mut d);
+        },
+        |s| {
+            let mut d = Dice(0x5EED ^ 0x7777_8888);
+            sweep_shaft_spline(s, &mut d);
+        },
+        sweep_fit,
+        |s| {
+            let mut d = Dice(0x5EED);
+            sweep_involute(s, &mut d);
+        },
+        |s| {
+            let mut d = Dice(0x5EED ^ 0x1111_2222);
+            sweep_straight(s, &mut d);
+        },
+        sweep_seat_and_section,
+        sweep_round_face,
+        sweep_refusal_quantities,
+    ];
+    let total_jobs = HOSTILE.len() + sweeps.len();
+    let merged = std::sync::Mutex::new(Sweep::default());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total_jobs).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local = Sweep::default();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < HOSTILE.len() {
+                                sweep_refusals_and_bodies_at(&mut local, body_ref, idx);
+                            } else if idx < total_jobs {
+                                sweeps[idx - HOSTILE.len()](&mut local);
+                            } else {
+                                break;
+                            }
+                        }
+                        merged.lock().unwrap().merge(local);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let s = merged.into_inner().unwrap();
     let not_called: Vec<&str> = PUBLIC.iter().copied().filter(|name| !s.called.contains(name)).collect();
     assert!(not_called.is_empty(), "the sweep did not call {not_called:?}");
     let strangers: Vec<&&str> = s.called.iter().filter(|name| !PUBLIC.contains(name)).collect();

@@ -556,51 +556,90 @@ fn join_touching_matches_with_numbers_that_are_not_finite_or_are_huge() {
 
 #[test]
 fn validate_profiles_matches_the_old_scan_on_random_glyphs() {
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicU64::new(0);
     let mut answers = std::collections::BTreeMap::<String, usize>::new();
-    for seed in 0..220u64 {
-        let mut rng = Rng::new(4000 + seed);
-        let tol = rng.pick(&[1e-7, 1e-3, 0.25]);
-        // Half the sets keep their neighbours well apart, the others now and then bring one to the tolerance.
-        let gaps: Vec<f64> = if seed % 2 == 0 {
-            vec![5.0, 1.0, 3.0]
-        } else {
-            let mut g = vec![0.0, 0.5 * tol, tol, up(tol), down(tol), 2.0 * tol];
-            g.extend([5.0; 30]);
-            g
-        };
-        let n = [4, 10, 18, 30][rng.below(4)];
-        let mischief = rng.pick(&[0.0, 0.0, 0.05, 0.3]);
-        let regions = glyphs(&mut rng, n, &gaps, mischief);
-        let (old, new) = validate_pair(&regions, tol);
-        assert_eq!(old, new, "seed {seed}, tol {tol}");
-        *answers.entry(old.chars().take(40).collect()).or_default() += 1;
+    let partials: Vec<std::collections::BTreeMap<String, usize>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = std::collections::BTreeMap::<String, usize>::new();
+                        loop {
+                            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if seed >= 220 {
+                                break;
+                            }
+                            let mut rng = Rng::new(4000 + seed);
+                            let tol = rng.pick(&[1e-7, 1e-3, 0.25]);
+                            // Half the sets keep their neighbours well apart, the others now and then bring one to the tolerance.
+                            let gaps: Vec<f64> = if seed.is_multiple_of(2) {
+                                vec![5.0, 1.0, 3.0]
+                            } else {
+                                let mut g = vec![0.0, 0.5 * tol, tol, up(tol), down(tol), 2.0 * tol];
+                                g.extend([5.0; 30]);
+                                g
+                            };
+                            let n = [4, 10, 18, 30][rng.below(4)];
+                            let mischief = rng.pick(&[0.0, 0.0, 0.05, 0.3]);
+                            let regions = glyphs(&mut rng, n, &gaps, mischief);
+                            let (old, new) = validate_pair(&regions, tol);
+                            assert_eq!(old, new, "seed {seed}, tol {tol}");
+                            *local.entry(old.chars().take(40).collect()).or_default() += 1;
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for local in partials {
+        for (k, v) in local {
+            *answers.entry(k).or_default() += v;
+        }
     }
     assert!(answers.len() >= 4, "{answers:?}");
     assert!(answers.get("ok ()").copied().unwrap_or(0) > 10, "{answers:?}");
 }
 
-/// Runs `f` on a thread with a large stack: `segs_meet` halves up to its budget of 20000 deep,
-/// which numbers that are not finite or are huge take it to, in the old scan as in the new.
-fn on_big_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(1 << 30).spawn(f).expect("thread").join().expect("the test thread panicked");
-}
-
 #[test]
 fn validate_profiles_matches_with_numbers_that_are_not_finite_or_are_huge() {
-    on_big_stack(|| {
-        for seed in 0..40u64 {
-            let mut rng = Rng::new(5000 + seed);
-            let tol = rng.pick(&[1e-7, 1e-3]);
-            let mut regions = glyphs(&mut rng, 20, &[5.0], 0.0);
-            for _ in 0..1 + rng.below(2) {
-                poison(&mut rng, &mut regions);
-            }
-            let (old, new) = validate_pair(&regions, tol);
-            assert_eq!(old, new, "seed {seed}");
-            let bad = rng.pick(&[f64::NAN, f64::INFINITY, -1.0, 1e300, 0.0]);
-            let regions = glyphs(&mut rng, 20, &[5.0], 0.0);
-            let (old, new) = validate_pair(&regions, bad);
-            assert_eq!(old, new, "seed {seed}, tol {bad}");
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 4);
+    let next = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(1 << 29)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if seed >= 40 {
+                                break;
+                            }
+                            let mut rng = Rng::new(5000 + seed);
+                            let tol = rng.pick(&[1e-7, 1e-3]);
+                            let mut regions = glyphs(&mut rng, 20, &[5.0], 0.0);
+                            for _ in 0..1 + rng.below(2) {
+                                poison(&mut rng, &mut regions);
+                            }
+                            let (old, new) = validate_pair(&regions, tol);
+                            assert_eq!(old, new, "seed {seed}");
+                            let bad = rng.pick(&[f64::NAN, f64::INFINITY, -1.0, 1e300, 0.0]);
+                            let regions = glyphs(&mut rng, 20, &[5.0], 0.0);
+                            let (old, new) = validate_pair(&regions, bad);
+                            assert_eq!(old, new, "seed {seed}, tol {bad}");
+                        }
+                    })
+                    .expect("thread")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("the test thread panicked");
         }
     });
 }
@@ -663,24 +702,44 @@ fn near_parallel(rng: &mut Rng, n: usize, tol: f64, longest: f64, reach: f64) ->
 
 #[test]
 fn the_filtered_edge_pairs_hold_every_pair_the_test_calls_touching() {
-    let mut touching = 0;
-    for seed in 0..60u64 {
-        let mut rng = Rng::new(6000 + seed);
-        // The tolerance of a body of about 100, lines of up to a few units: the filter is on.
-        let tol = rng.pick(&[1e-5, 1e-4]);
-        let n = 150 + rng.below(150);
-        let mut segs = near_parallel(&mut rng, n, tol, 3.0, 100.0);
-        // Curves among them.
-        for _ in 0..rng.below(30) {
-            let (cx, cy) = ((rng.unit() - 0.5) * 200.0, (rng.unit() - 0.5) * 200.0);
-            segs.extend(blob(cx, cy, 1.0 + rng.unit()).segs);
-        }
-        let all = touching_pairs_all(&segs, tol);
-        let (filtered, tried) = touching_pairs_filtered(&segs, tol);
-        assert_eq!(all, filtered, "seed {seed}");
-        assert!(tried < segs.len() * (segs.len() - 1) / 2, "seed {seed}: nothing filtered");
-        touching += all.len();
-    }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let touching: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = 0usize;
+                        loop {
+                            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if seed >= 60 {
+                                break;
+                            }
+                            let mut rng = Rng::new(6000 + seed);
+                            // The tolerance of a body of about 100, lines of up to a few units: the filter is on.
+                            let tol = rng.pick(&[1e-5, 1e-4]);
+                            let n = 150 + rng.below(150);
+                            let mut segs = near_parallel(&mut rng, n, tol, 3.0, 100.0);
+                            // Curves among them.
+                            for _ in 0..rng.below(30) {
+                                let (cx, cy) = ((rng.unit() - 0.5) * 200.0, (rng.unit() - 0.5) * 200.0);
+                                segs.extend(blob(cx, cy, 1.0 + rng.unit()).segs);
+                            }
+                            let all = touching_pairs_all(&segs, tol);
+                            let (filtered, tried) = touching_pairs_filtered(&segs, tol);
+                            assert_eq!(all, filtered, "seed {seed}");
+                            assert!(tried < segs.len() * (segs.len() - 1) / 2, "seed {seed}: nothing filtered");
+                            local += all.len();
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     assert!(touching > 100, "{touching} touching pairs in all");
 }
 

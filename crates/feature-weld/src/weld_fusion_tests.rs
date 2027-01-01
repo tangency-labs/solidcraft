@@ -108,13 +108,27 @@ fn a_fusion_spot_has_its_cap_its_zone_and_a_root_only_when_melted_through() {
 #[test]
 fn a_fusion_seam_is_the_spot_drawn_along_its_path() {
     let arc = SeamPiece::Arc { center: [10.0, 10.0, 0.0], to: [20.0, 10.0, 0.0], turn: Turn::Left };
-    for (path, along) in [(vec![to(20.0, 0.0)], 20.0), (vec![to(10.0, 0.0), arc], 10.0 + 10.0 * FRAC_PI_2)] {
-        for (shape, depth) in [(FusionShape::Straight, DEPTH), (FusionShape::Tapered, 1.0)] {
-            let got = fusion_weld(&weld(path.clone(), shape, depth)).unwrap();
-            assert!(got.notices.is_empty(), "{:?}", got.notices);
-            volumes_are(&got, shape, depth, along, &format!("seam {along} {shape:?} {depth}"));
+    let cases = [
+        (vec![to(20.0, 0.0)], 20.0, FusionShape::Straight, DEPTH),
+        (vec![to(20.0, 0.0)], 20.0, FusionShape::Tapered, 1.0),
+        (vec![to(10.0, 0.0), arc], 10.0 + 10.0 * FRAC_PI_2, FusionShape::Straight, DEPTH),
+        (vec![to(10.0, 0.0), arc], 10.0 + 10.0 * FRAC_PI_2, FusionShape::Tapered, 1.0),
+    ];
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(path, along, shape, depth)| {
+                sc.spawn(move || {
+                    let got = fusion_weld(&weld(path, shape, depth)).unwrap();
+                    assert!(got.notices.is_empty(), "{:?}", got.notices);
+                    volumes_are(&got, shape, depth, along, &format!("seam {along} {shape:?} {depth}"));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// The seams of guide cases SE08 and SE10 (laser and MAG mid-overlap, 6 wide) build where they
@@ -123,24 +137,16 @@ fn a_fusion_seam_is_the_spot_drawn_along_its_path() {
 /// solid"). Its cornered stake (SE27) builds too.
 #[test]
 fn a_fusion_seam_far_out_builds_with_halfturn_ends() {
-    for (x, y, shape) in [(2106.0, -7340.0, FusionShape::Tapered), (2106.0, -7350.0, FusionShape::Tapered), (2706.0, -7340.0, FusionShape::Straight)]
-    {
-        let at = |w: [f64; 3]| FusionWeld {
-            start: w,
-            path: vec![SeamPiece::Line { to: [w[0] + 188.0, w[1], w[2]] }],
-            normal: [0.0, 0.0, -1.0],
-            thicknesses: vec![1.5, 1.5],
-            width: 6.0,
-            shape,
-            depth: DEPTH,
-        };
-        let far = fusion_weld(&at([x, y, 1.5])).unwrap_or_else(|e| panic!("{x} {y} {shape:?}: {e}"));
-        let near = fusion_weld(&at([0.0; 3])).unwrap();
-        for (f, n) in far.pieces.iter().zip(&near.pieces) {
-            check(&f.body, "far seam");
-            close(volume(&f.body), volume(&n.body), &format!("{x} {y} {shape:?}"));
-        }
-    }
+    let at = |w: [f64; 3], shape: FusionShape| FusionWeld {
+        start: w,
+        path: vec![SeamPiece::Line { to: [w[0] + 188.0, w[1], w[2]] }],
+        normal: [0.0, 0.0, -1.0],
+        thicknesses: vec![1.5, 1.5],
+        width: 6.0,
+        shape,
+        depth: DEPTH,
+    };
+    let far_cases = [(2106.0, -7340.0, FusionShape::Tapered), (2106.0, -7350.0, FusionShape::Tapered), (2706.0, -7340.0, FusionShape::Straight)];
     let corner = FusionWeld {
         start: [622.0, -7630.0, 40.0],
         path: vec![SeamPiece::Line { to: [718.0, -7630.0, 40.0] }, SeamPiece::Line { to: [718.0, -7552.0, 40.0] }],
@@ -150,8 +156,46 @@ fn a_fusion_seam_far_out_builds_with_halfturn_ends() {
         shape: FusionShape::Tapered,
         depth: 0.5,
     };
-    for piece in fusion_weld(&corner).unwrap().pieces {
-        check(&piece.body, "cornered stake");
+    let (near_tapered, near_straight, far_vols) = std::thread::scope(|sc| {
+        let h_nt = sc.spawn(|| fusion_weld(&at([0.0; 3], FusionShape::Tapered)).unwrap().pieces.iter().map(|p| volume(&p.body)).collect::<Vec<_>>());
+        let h_ns = sc.spawn(|| fusion_weld(&at([0.0; 3], FusionShape::Straight)).unwrap().pieces.iter().map(|p| volume(&p.body)).collect::<Vec<_>>());
+        let h_corner = sc.spawn(|| {
+            for piece in fusion_weld(&corner).unwrap().pieces {
+                check(&piece.body, "cornered stake");
+            }
+        });
+        let h_fars: Vec<_> = far_cases
+            .into_iter()
+            .map(|(x, y, shape)| {
+                sc.spawn(move || {
+                    let far = fusion_weld(&at([x, y, 1.5], shape)).unwrap_or_else(|e| panic!("{x} {y} {shape:?}: {e}"));
+                    let vols: Vec<f64> = far
+                        .pieces
+                        .iter()
+                        .map(|f| {
+                            check(&f.body, "far seam");
+                            volume(&f.body)
+                        })
+                        .collect();
+                    (x, y, shape, vols)
+                })
+            })
+            .collect();
+        h_corner.join().unwrap();
+        let nt = h_nt.join().unwrap();
+        let ns = h_ns.join().unwrap();
+        let fars: Vec<_> = h_fars.into_iter().map(|h| h.join().unwrap()).collect();
+        (nt, ns, fars)
+    });
+    for (x, y, shape, vols) in far_vols {
+        let near = match shape {
+            FusionShape::Tapered => &near_tapered,
+            FusionShape::Straight => &near_straight,
+        };
+        assert_eq!(vols.len(), near.len(), "{x} {y} {shape:?}");
+        for (fv, nv) in vols.into_iter().zip(near.iter().copied()) {
+            close(fv, nv, &format!("{x} {y} {shape:?}"));
+        }
     }
 }
 

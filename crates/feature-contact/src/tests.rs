@@ -63,22 +63,90 @@ fn cut(s: &Seg2, n: usize) -> Vec<Vec2> {
 #[test]
 fn segment_distances_match_finely_cut_arcs() {
     let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
-    for _ in 0..60 {
-        let (s, t) = (numbers.seg(), numbers.seg());
-        let (p, q) = (cut(&s, 600), cut(&t, 600));
-        let mut least = f64::INFINITY;
-        for a in p.windows(2) {
-            for b in q.windows(2) {
-                let (x, y) = (Seg2::Line { a: a[0], b: a[1] }, Seg2::Line { a: b[0], b: b[1] });
-                least = least.min(distance(&x, &y));
+    let pairs: Vec<(Seg2, Seg2)> = (0..60).map(|_| (numbers.seg(), numbers.seg())).collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(8).min(pairs.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let aabb_dist = |a_min: Vec2, a_max: Vec2, b_min: Vec2, b_max: Vec2| -> f64 {
+        let dx = (a_min.x - b_max.x).max(b_min.x - a_max.x).max(0.0);
+        let dy = (a_min.y - b_max.y).max(b_min.y - a_max.y).max(0.0);
+        dx.det_hypot(dy)
+    };
+    let chunk_boxes = |pts: &[Vec2], chunk: usize| -> Vec<(usize, usize, Vec2, Vec2)> {
+        let segs = pts.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(segs.div_ceil(chunk));
+        let mut start = 0;
+        while start < segs {
+            let end = (start + chunk).min(segs);
+            let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for p in &pts[start..=end] {
+                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
             }
+            out.push((start, end, lo, hi));
+            start = end;
         }
-        let d = distance(&s, &t);
-        // A chord of 1/600 of a turn is at most 6e-5 mm off a 4.2 mm arc; a crossing is 0 in both.
-        assert!((d - least).abs() < 2e-4, "{d} {least} {s:?} {t:?}");
-        assert!((d - distance(&t, &s)).abs() < 1e-12);
-        assert!(box_gap(&s.bounds(), &t.bounds()) <= d + 1e-12);
-    }
+        out
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let pairs = &pairs;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(s, t)) = pairs.get(idx) else { break };
+                            let (p, q) = (cut(&s, 600), cut(&t, 600));
+                            let (pb, qb) = (chunk_boxes(&p, 24), chunk_boxes(&q, 24));
+                            let mut least = f64::INFINITY;
+                            for &(ps, pe, p_lo, p_hi) in &pb {
+                                for &(qs, qe, q_lo, q_hi) in &qb {
+                                    if aabb_dist(p_lo, p_hi, q_lo, q_hi) >= least {
+                                        continue;
+                                    }
+                                    for a in p[ps..=pe].windows(2) {
+                                        let (ax_lo, ax_hi) = (a[0].x.min(a[1].x), a[0].x.max(a[1].x));
+                                        let (ay_lo, ay_hi) = (a[0].y.min(a[1].y), a[0].y.max(a[1].y));
+                                        if aabb_dist(Vec2::new(ax_lo, ay_lo), Vec2::new(ax_hi, ay_hi), q_lo, q_hi) >= least {
+                                            continue;
+                                        }
+                                        let x = Seg2::Line { a: a[0], b: a[1] };
+                                        for b in q[qs..=qe].windows(2) {
+                                            let y = Seg2::Line { a: b[0], b: b[1] };
+                                            least = least.min(distance(&x, &y));
+                                            if least == 0.0 {
+                                                break;
+                                            }
+                                        }
+                                        if least == 0.0 {
+                                            break;
+                                        }
+                                    }
+                                    if least == 0.0 {
+                                        break;
+                                    }
+                                }
+                                if least == 0.0 {
+                                    break;
+                                }
+                            }
+                            let d = distance(&s, &t);
+                            // A chord of 1/600 of a turn is at most 6e-5 mm off a 4.2 mm arc; a crossing is 0 in both.
+                            assert!((d - least).abs() < 2e-4, "{d} {least} {s:?} {t:?}");
+                            assert!((d - distance(&t, &s)).abs() < 1e-12);
+                            assert!(box_gap(&s.bounds(), &t.bounds()) <= d + 1e-12);
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 fn boxed(loops: &[Loop2]) -> Vec<Boxed> {
@@ -567,19 +635,55 @@ fn scattered_pairs_are_decided_as_their_solids() {
         plate(slot, vec![Loop2::circle(v(20.0, 0.0), 2.5)], 0.0, 6.0),
         plate(ell, vec![Loop2::circle(v(4.0, 4.0), 3.0)], 0.0, 5.0),
     ];
+    let part_outlines: Vec<_> = parts.iter().map(outlines).collect();
     let mut numbers = Numbers(0x1234_5678_9ABC_DEF1);
-    let mut seen = [0, 0];
-    for (i, a) in parts.iter().enumerate() {
-        for b in &parts[i..] {
+    let mut tasks = Vec::with_capacity(210);
+    for i in 0..parts.len() {
+        for j in i..parts.len() {
             for k in 0..10 {
                 let by = Vec3::new(44.0 * numbers.next() - 22.0, 36.0 * numbers.next() - 18.0, 30.0 * numbers.next() - 12.0);
                 let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
-                let hit = outlines_say(a, b, &at);
-                assert_eq!(shared_volume(a, b, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
-                seen[usize::from(hit)] += 1;
+                tasks.push((i, j, at));
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(8).min(tasks.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let seen = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let tasks = &tasks;
+                let parts = &parts;
+                let part_outlines = &part_outlines;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = [0usize; 2];
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(i, j, at)) = tasks.get(idx) else { break };
+                            let (oa, ob) = (&part_outlines[i], &part_outlines[j]);
+                            let found = [(oa, &IDENTITY, ob, &at), (ob, &at, oa, &IDENTITY)].map(|(x, fx, y, fy)| {
+                                !FlatPair::of_outlines(x, fx, y, fy).expect("both flat").overlap(TOUCH).expect("decided").is_empty()
+                            });
+                            assert_eq!(found[0], found[1], "the other way round");
+                            let hit = found[0];
+                            assert_eq!(shared_volume(&parts[i], &parts[j], &at).map(|v| v > 0.0), Some(hit), "{at:?}");
+                            local[usize::from(hit)] += 1;
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().fold([0usize; 2], |mut acc, h| {
+            let l = h.join().unwrap();
+            acc[0] += l[0];
+            acc[1] += l[1];
+            acc
+        })
+    });
     assert!(seen[0] > 50 && seen[1] > 50, "{seen:?}");
 }
 
@@ -956,18 +1060,58 @@ fn scattered_pairs_with_holes_across_are_decided_as_their_solids() {
         plate(rect(0.0, 0.0, 12.0, 6.0), Vec::new(), 0.0, 4.0),
         round(0.0, 0.0, 2.5, -3.0, 3.0),
     ];
+    let part_outlines: Vec<_> = parts.iter().map(outlines).collect();
     let mut numbers = Numbers(0x0F1E_2D3C_4B5A_6978);
-    let mut seen = [0; 3];
-    for (i, a) in parts.iter().enumerate().take(3) {
-        for b in &parts[i..] {
+    let mut tasks = Vec::with_capacity(144);
+    for i in 0..3 {
+        for j in i..parts.len() {
             for k in 0..12 {
                 let by = Vec3::new(50.0 * numbers.next() - 5.0, 40.0 * numbers.next() - 5.0, 24.0 * numbers.next() - 7.0);
                 let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
-                let (found, _) = outlines_decide(a, b, &at);
-                seen[found.map_or(2, usize::from)] += 1;
+                tasks.push((i, j, at));
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(8).min(tasks.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let seen = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let tasks = &tasks;
+                let parts = &parts;
+                let part_outlines = &part_outlines;
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = [0usize; 3];
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(i, j, at)) = tasks.get(idx) else { break };
+                            let (oa, ob) = (&part_outlines[i], &part_outlines[j]);
+                            let found = [(oa, &IDENTITY, ob, &at), (ob, &at, oa, &IDENTITY)].map(|(x, fx, y, fy)| {
+                                FlatPair::of_outlines(x, fx, y, fy).expect("both flat").overlap(TOUCH).map(|met| !met.is_empty())
+                            });
+                            assert_eq!(found[0], found[1], "the other way round");
+                            let solids = shared_volume(&parts[i], &parts[j], &at).map(|v| v > 0.0);
+                            if let (Some(hit), Some(solid)) = (found[0], solids) {
+                                assert_eq!(hit, solid, "{at:?}");
+                            }
+                            local[found[0].map_or(2, usize::from)] += 1;
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().fold([0usize; 3], |mut acc, h| {
+            let l = h.join().unwrap();
+            for m in 0..3 {
+                acc[m] += l[m];
+            }
+            acc
+        })
+    });
     assert!(seen[0] > 15 && seen[1] > 15 && seen[2] < seen[0] + seen[1], "{seen:?}");
 }
 
@@ -1031,15 +1175,45 @@ fn bars_placed_about_a_spline_nose_are_decided_as_their_solids() {
     let (nose, bar) = (nosed_plate(), plate(rect(0.0, -1.0, 3.0, 2.0), Vec::new(), -1.0, 6.0));
     let (on_nose, on_bar) = (outlines(&nose), outlines(&bar));
     let mut numbers = Numbers(0x0DDB_1A5E_5BAD_5EED);
-    let mut seen = [0, 0];
-    for k in 0..80 {
-        let by = Vec3::new(5.0 + 6.0 * numbers.next(), 12.0 * numbers.next() - 6.0, 0.0);
-        let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
-        let Some(met) = FlatPair::of_outlines(&on_nose, &IDENTITY, &on_bar, &at).unwrap().overlap(TOUCH) else { continue };
-        let hit = !met.is_empty();
-        assert_eq!(shared_volume(&nose, &bar, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
-        seen[usize::from(hit)] += 1;
-    }
+    let ats: Vec<Mat> = (0..80)
+        .map(|k| {
+            let by = Vec3::new(5.0 + 6.0 * numbers.next(), 12.0 * numbers.next() - 6.0, 0.0);
+            turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next())
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(8).min(ats.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let seen = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let ats = &ats;
+                let (nose, bar) = (&nose, &bar);
+                let (on_nose, on_bar) = (&on_nose, &on_bar);
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = [0usize; 2];
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&at) = ats.get(idx) else { break };
+                            let Some(met) = FlatPair::of_outlines(on_nose, &IDENTITY, on_bar, &at).unwrap().overlap(TOUCH) else { continue };
+                            let hit = !met.is_empty();
+                            assert_eq!(shared_volume(nose, bar, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
+                            local[usize::from(hit)] += 1;
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().fold([0usize; 2], |mut acc, h| {
+            let l = h.join().unwrap();
+            acc[0] += l[0];
+            acc[1] += l[1];
+            acc
+        })
+    });
     assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
 }
 

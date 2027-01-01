@@ -52,12 +52,22 @@ fn straight(across: [f64; 2], face: EdgeFace) -> EdgeWeld {
 
 #[test]
 fn a_convex_cap_along_a_line_is_a_circular_segment_extruded() {
-    for (w, h) in [(6.0, 1.5), (2.0, 0.5), (6.0, 3.0), (20.0, 1.0)] {
-        let e = edge_weld(&straight([-w / 2.0, w / 2.0], EdgeFace::Convex { height: h })).unwrap();
-        check(&e.body, "cap");
-        close(volume(&e.body), segment(w, h) * 30.0, 1e-9, "cap volume");
-        assert!(e.notices.is_empty());
-    }
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = [(6.0, 1.5), (2.0, 0.5), (6.0, 3.0), (20.0, 1.0)]
+            .into_iter()
+            .map(|(w, h)| {
+                sc.spawn(move || {
+                    let e = edge_weld(&straight([-w / 2.0, w / 2.0], EdgeFace::Convex { height: h })).unwrap();
+                    check(&e.body, "cap");
+                    close(volume(&e.body), segment(w, h) * 30.0, 1e-9, "cap volume");
+                    assert!(e.notices.is_empty());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -127,71 +137,82 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
     // up +y, then turning right by `turn` (the outer side the left): at offset o each outer half
     // runs on o × tan(turn / 2) to the mitre, so a sharp corner adds 2 tan(turn / 2) M where the
     // wrap adds turn × M, M the outer half's first moment about the path
-    for face in [EdgeFace::Flush, EdgeFace::Convex { height: 1.5 }, EdgeFace::Concave { depth: 1.5 }] {
-        for (to, turn, square) in [([30.0, 30.0, 0.0], FRAC_PI_2, true), ([30.0, 60.0, 0.0], FRAC_PI_4, false)] {
-            let weld = EdgeWeld {
-                start: [0.0, 0.0, 0.0],
-                path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to }],
-                normal: [0.0, 0.0, 1.0],
-                across: vec![[-3.0, 3.0]],
-                face,
-            };
-            let wrap = edge_weld(&weld).unwrap();
-            let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
-            check(&sharp.body, "sharp corner");
-            assert_eq!(sharp.body.lumps().unwrap().len(), 1);
-            // the same corners, each saying how its cap was built: a mitre here, a wrap in `edge_weld`
-            // (each corner's place, for the Weld panel to draw, is told beside it)
-            let turns = |e: &Edge, corner: EdgeCorner| -> Vec<SeamNotice> {
-                e.notices
-                    .iter()
-                    .filter(|n| !matches!(n, EdgeNotice::Corner { .. }))
-                    .map(|n| match *n {
-                        EdgeNotice::Path(t, c) if c == corner => t,
-                        ref other => panic!("{other:?} is not a corner built {corner:?}"),
-                    })
-                    .collect()
-            };
-            assert_eq!(turns(&sharp, EdgeCorner::Material), turns(&wrap, EdgeCorner::Wrap));
-            let more = (2.0 * (turn / 2.0).det_tan() - turn) * outer_moment(face);
-            close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
-            // rounded (pg2): bent round the inner toes' corner, its outside an arc as wide as the
-            // cap, so rounder than the wrap; one piece, the same notices
-            let round = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Round).unwrap();
-            check(&round.body, "rounded corner");
-            assert_eq!(round.body.lumps().unwrap().len(), 1);
-            assert_eq!(turns(&round, EdgeCorner::Round), turns(&wrap, EdgeCorner::Wrap));
-            assert!(volume(&round.body) < volume(&wrap.body) - 1e-3, "rounded against wrap");
-            if square {
-                // the next piece (along +x, its toes at y 27 and 33) is met, not passed
-                let b = round.body.exact_bounds().unwrap();
-                assert!(b.max.y < 33.0 + 1e-6, "{b:?}");
-                // turned about the inner toes' corner (3, 27): nothing swept inside it (no fold)
-                assert!(round.body.face_hits_by_ray([3.5, 26.5, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty());
-                if face == EdgeFace::Flush {
-                    // the plan area: the two pieces, each ending 3 short of the corner where the
-                    // bend starts (2 × 27 × 6), and the quarter disc of radius 6 about (3, 27)
-                    let area = 324.0 + 9.0 * std::f64::consts::PI;
-                    close(volume(&round.body), FLUSH_MARK * area, 1e-6, "rounded corner's volume");
-                }
-            }
-            if square {
-                // the plates' square corner is covered sharp, not wrapped
-                let near = |b: &Body| !b.face_hits_by_ray([-2.9, 32.9, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty();
-                assert!(near(&sharp.body) && !near(&wrap.body));
-            }
-            if square && matches!(face, EdgeFace::Concave { .. }) {
-                // the inner sides meet at the mitre: past it the next piece's dip, not the first's toe
-                let top = |b: &Body| {
-                    b.face_hits_by_ray([2.0, 29.5, 10.0], [0.0, 0.0, -1.0]).unwrap().iter().fold(f64::NEG_INFINITY, |m, h| m.max(h.point[2]))
-                };
-                let want = 3.95 - (3.75_f64.det_powi(2) - 0.25).sqrt();
-                for b in [&sharp.body, &wrap.body] {
-                    close(top(b), want, 1e-6, "inner side at the mitre");
-                }
-            }
+    let faces = [EdgeFace::Flush, EdgeFace::Convex { height: 1.5 }, EdgeFace::Concave { depth: 1.5 }];
+    let turns_list = [([30.0, 30.0, 0.0], FRAC_PI_2, true), ([30.0, 60.0, 0.0], FRAC_PI_4, false)];
+    let cases: Vec<_> = faces.into_iter().flat_map(|face| turns_list.into_iter().map(move |(to, turn, square)| (face, to, turn, square))).collect();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(face, to, turn, square)| {
+                sc.spawn(move || {
+                    let weld = EdgeWeld {
+                        start: [0.0, 0.0, 0.0],
+                        path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to }],
+                        normal: [0.0, 0.0, 1.0],
+                        across: vec![[-3.0, 3.0]],
+                        face,
+                    };
+                    let wrap = edge_weld(&weld).unwrap();
+                    let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
+                    check(&sharp.body, "sharp corner");
+                    assert_eq!(sharp.body.lumps().unwrap().len(), 1);
+                    // the same corners, each saying how its cap was built: a mitre here, a wrap in `edge_weld`
+                    // (each corner's place, for the Weld panel to draw, is told beside it)
+                    let turns = |e: &Edge, corner: EdgeCorner| -> Vec<SeamNotice> {
+                        e.notices
+                            .iter()
+                            .filter(|n| !matches!(n, EdgeNotice::Corner { .. }))
+                            .map(|n| match *n {
+                                EdgeNotice::Path(t, c) if c == corner => t,
+                                ref other => panic!("{other:?} is not a corner built {corner:?}"),
+                            })
+                            .collect()
+                    };
+                    assert_eq!(turns(&sharp, EdgeCorner::Material), turns(&wrap, EdgeCorner::Wrap));
+                    let more = (2.0 * (turn / 2.0).det_tan() - turn) * outer_moment(face);
+                    close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
+                    // rounded (pg2): bent round the inner toes' corner, its outside an arc as wide as the
+                    // cap, so rounder than the wrap; one piece, the same notices
+                    let round = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Round).unwrap();
+                    check(&round.body, "rounded corner");
+                    assert_eq!(round.body.lumps().unwrap().len(), 1);
+                    assert_eq!(turns(&round, EdgeCorner::Round), turns(&wrap, EdgeCorner::Wrap));
+                    assert!(volume(&round.body) < volume(&wrap.body) - 1e-3, "rounded against wrap");
+                    if square {
+                        // the next piece (along +x, its toes at y 27 and 33) is met, not passed
+                        let b = round.body.exact_bounds().unwrap();
+                        assert!(b.max.y < 33.0 + 1e-6, "{b:?}");
+                        // turned about the inner toes' corner (3, 27): nothing swept inside it (no fold)
+                        assert!(round.body.face_hits_by_ray([3.5, 26.5, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty());
+                        if face == EdgeFace::Flush {
+                            // the plan area: the two pieces, each ending 3 short of the corner where the
+                            // bend starts (2 × 27 × 6), and the quarter disc of radius 6 about (3, 27)
+                            let area = 324.0 + 9.0 * std::f64::consts::PI;
+                            close(volume(&round.body), FLUSH_MARK * area, 1e-6, "rounded corner's volume");
+                        }
+                    }
+                    if square {
+                        // the plates' square corner is covered sharp, not wrapped
+                        let near = |b: &Body| !b.face_hits_by_ray([-2.9, 32.9, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty();
+                        assert!(near(&sharp.body) && !near(&wrap.body));
+                    }
+                    if square && matches!(face, EdgeFace::Concave { .. }) {
+                        // the inner sides meet at the mitre: past it the next piece's dip, not the first's toe
+                        let top = |b: &Body| {
+                            b.face_hits_by_ray([2.0, 29.5, 10.0], [0.0, 0.0, -1.0]).unwrap().iter().fold(f64::NEG_INFINITY, |m, h| m.max(h.point[2]))
+                        };
+                        let want = 3.95 - (3.75_f64.det_powi(2) - 0.25).sqrt();
+                        for b in [&sharp.body, &wrap.body] {
+                            close(top(b), want, 1e-6, "inner side at the mitre");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// pg2 W2: a corner clicked on its own turns as asked, the others as the whole weld; each corner
@@ -573,20 +594,25 @@ fn two_runs_that_meet_at_the_plates_corner_are_one_weld_round_it() {
 
 #[test]
 fn four_runs_round_the_plates_are_one_closed_weld_with_no_ends() {
-    let runs = runs_on(&ROUND);
-    let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
-    assert!(free_ends(&paths).iter().all(|f| *f == [false, false]), "no free end: {paths:?}");
-    let sharp = edge_welds_joined(runs_on(&ROUND), EdgeCorner::Material).unwrap();
-    assert_eq!(sharp.len(), 1, "one weld, sharp");
-    assert!(sharp[0].1, "all around, sharp");
-    close(volume(&sharp[0].0.body), segment(6.0, 1.5) * 90.0 + 8.0 * quarter_turn(6.0, 1.5) / FRAC_PI_2, 1e-6, "four caps and eight run-ons");
-    let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
-    assert_eq!(got.len(), 1, "one weld");
-    let (e, closed) = &got[0];
-    assert!(*closed, "all around");
-    check(&e.body, "all around");
-    close(volume(&e.body), segment(6.0, 1.5) * 90.0 + 4.0 * quarter_turn(6.0, 1.5), 1e-6, "four caps and four turns");
-    assert_eq!(ends_left(&e.body), 0, "no end is left");
+    std::thread::scope(|sc| {
+        let h_sharp = sc.spawn(|| {
+            let sharp = edge_welds_joined(runs_on(&ROUND), EdgeCorner::Material).unwrap();
+            assert_eq!(sharp.len(), 1, "one weld, sharp");
+            assert!(sharp[0].1, "all around, sharp");
+            close(volume(&sharp[0].0.body), segment(6.0, 1.5) * 90.0 + 8.0 * quarter_turn(6.0, 1.5) / FRAC_PI_2, 1e-6, "four caps and eight run-ons");
+        });
+        let runs = runs_on(&ROUND);
+        let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
+        assert!(free_ends(&paths).iter().all(|f| *f == [false, false]), "no free end: {paths:?}");
+        let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
+        assert_eq!(got.len(), 1, "one weld");
+        let (e, closed) = &got[0];
+        assert!(*closed, "all around");
+        check(&e.body, "all around");
+        close(volume(&e.body), segment(6.0, 1.5) * 90.0 + 4.0 * quarter_turn(6.0, 1.5), 1e-6, "four caps and four turns");
+        assert_eq!(ends_left(&e.body), 0, "no end is left");
+        h_sharp.join().unwrap();
+    });
 }
 
 /// A sheet 50 high (its end on top at z 50) bent a quarter turn about the z axis between radii
@@ -866,17 +892,33 @@ fn an_edge_weld_on_a_lid_let_in_a_box_reads_the_lid_inside_its_corner() {
     assert_eq!(flush.len(), 4, "a run along each side of the lid");
     // (each plate melted at most 2 mm in from the joint, the weld tool's default)
     let asked = EdgeAsked { melt: true, ..EdgeAsked::default() };
-    for j in &flush {
-        let welds =
-            edge_weld_found_as([&lid, &boxed], j, &asked, &WeldSettings::default(), Level::C).unwrap_or_else(|e| panic!("{e:?} for {:?}", j.path));
-        let b = welds[0].body.exact_bounds().unwrap();
-        let (lo, hi) = (b.min.x.min(b.min.y), b.max.x.max(b.max.y));
-        // across: the wall's 2 mm, the 0.2 gap and 2 mm of the lid (4.2), on top of the rim
-        let across = (b.max.x - b.min.x).min(b.max.y - b.min.y);
-        assert!(
-            lo >= -1e-6 && hi <= 120.0 + 1e-6 && (across - 4.2).abs() < 1e-3 && b.min.z >= 40.0 - 1e-6 && b.max.z < 42.0,
-            "on the rim, within the box: {b:?} for {:?}",
-            j.path
-        );
-    }
+    let lid_rec = lid.try_record().unwrap().clone();
+    let boxed_rec = boxed.try_record().unwrap().clone();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = flush
+            .iter()
+            .map(|j| {
+                let lid_rec = &lid_rec;
+                let boxed_rec = &boxed_rec;
+                sc.spawn(move || {
+                    let lid_i = Body::from_record(lid_rec.clone()).unwrap();
+                    let boxed_i = Body::from_record(boxed_rec.clone()).unwrap();
+                    let welds = edge_weld_found_as([&lid_i, &boxed_i], j, &asked, &WeldSettings::default(), Level::C)
+                        .unwrap_or_else(|e| panic!("{e:?} for {:?}", j.path));
+                    let b = welds[0].body.exact_bounds().unwrap();
+                    let (lo, hi) = (b.min.x.min(b.min.y), b.max.x.max(b.max.y));
+                    // across: the wall's 2 mm, the 0.2 gap and 2 mm of the lid (4.2), on top of the rim
+                    let across = (b.max.x - b.min.x).min(b.max.y - b.min.y);
+                    assert!(
+                        lo >= -1e-6 && hi <= 120.0 + 1e-6 && (across - 4.2).abs() < 1e-3 && b.min.z >= 40.0 - 1e-6 && b.max.z < 42.0,
+                        "on the rim, within the box: {b:?} for {:?}",
+                        j.path
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

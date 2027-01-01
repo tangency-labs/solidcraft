@@ -91,12 +91,26 @@ fn a_long_bar_beside_a_fine_wheel_is_measured_rightly() -> crate::Result<()> {
     let bar = Body::new(vec![[10.25, -200.0], [12.0, -200.0], [12.0, 200.0], [10.25, 200.0]], Material::Inside)?;
     let wheel: Vec<Point> = (0..20_000).map(|i| TAU * f64::from(i) / 20_000.0).map(|a| [10.0 * a.det_cos(), 10.0 * a.det_sin()]).collect();
     let wheel = Body::new(wheel, Material::Inside)?;
-    for step in 0..200 {
-        // The wheel's nearest corner is at most half a chord off the line of centres: 1.3e-7 mm
-        // farther away.
-        let found = gap(&wheel.placed(f64::from(step) * 0.01, [0.0, 0.0]), &bar, 0.5)?.expect("within reach");
-        assert!(found.distance >= 0.25 - 1e-12 && found.distance < 0.25 + 1.3e-7, "{}", found.distance);
-    }
+    std::thread::scope(|sc| -> crate::Result<()> {
+        let handles: Vec<_> = (0..4)
+            .map(|w| {
+                let (wheel, bar) = (&wheel, &bar);
+                sc.spawn(move || -> crate::Result<()> {
+                    for step in (w * 50)..((w + 1) * 50) {
+                        // The wheel's nearest corner is at most half a chord off the line of centres: 1.3e-7 mm
+                        // farther away.
+                        let found = gap(&wheel.placed(f64::from(step as u32) * 0.01, [0.0, 0.0]), bar, 0.5)?.expect("within reach");
+                        assert!(found.distance >= 0.25 - 1e-12 && found.distance < 0.25 + 1.3e-7, "{}", found.distance);
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap()?;
+        }
+        Ok(())
+    })?;
     // The same pushed 0.3 mm into the bar overlaps by 0.05.
     let pushed = gap(&wheel.placed(0.0, [0.3, 0.0]), &bar, 0.5)?.expect("overlapping");
     assert!((pushed.distance + 0.05).abs() < 1.3e-7, "{}", pushed.distance);

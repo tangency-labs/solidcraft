@@ -144,31 +144,76 @@ fn the_marks_lie_on_both_outer_faces_as_core_band_and_edge() {
     }
 }
 
+/// Runs `cases` across available threads (8 MiB stack each for kernel calls) via dynamic work
+/// stealing so every independent geometry case finishes without serial tail latency.
+fn run_cases_parallel<T: Sync>(cases: &[T], f: impl Fn(&T) + Sync) {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len().max(1));
+    if workers <= 1 {
+        for case in cases {
+            f(case);
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let f = &f;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(case) = cases.get(i) else { break };
+                            f(case);
+                        }
+                    })
+                    .expect("spawn weld test worker")
+            })
+            .collect();
+        for h in handles {
+            if let Err(p) = h.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    });
+}
+
 /// Every style at every size in `SIZES` against its closed form: balls, pins, the dished pin ends
 /// as spherical caps, the dished marks, and marks only where the ball is hidden.
 #[test]
 fn every_style_has_its_closed_form_volume() {
+    let mut cases = Vec::with_capacity(SIZES.len() * STYLES.len());
     for size in SIZES {
         for (i, style) in STYLES.iter().enumerate() {
-            let got: f64 = pieces(&sized(*style, size)).iter().map(|p| volume(&p.body)).sum();
-            close(got, style_volume(style, size), &format!("style {i} at {size:?}"));
+            cases.push((size, i, *style));
         }
     }
+    run_cases_parallel(&cases, |&(size, i, style)| {
+        let got: f64 = pieces(&sized(style, size)).iter().map(|p| volume(&p.body)).sum();
+        close(got, style_volume(&style, size), &format!("style {i} at {size:?}"));
+    });
 }
 
 /// Every body of every style passes the kernel's check, at every size in `SIZES`, on the axis and
 /// moved to a spot with a tilted normal.
 #[test]
 fn every_body_of_every_style_passes_the_check() {
-    for (at, normal) in [([0.0; 3], [0.0, 0.0, 1.0]), ([10.0, -3.0, 7.0], [1.0, 2.0, -2.0])] {
+    let poses = [([0.0; 3], [0.0, 0.0, 1.0]), ([10.0, -3.0, 7.0], [1.0, 2.0, -2.0])];
+    let mut cases = Vec::with_capacity(poses.len() * SIZES.len() * STYLES.len());
+    for (at, normal) in poses {
         for size in SIZES {
             for (i, style) in STYLES.iter().enumerate() {
-                for piece in pieces(&SpotWeld { at, normal, ..sized(*style, size) }) {
-                    check(&piece.body, &format!("style {i} at {size:?} {at:?} {:?}/{:?}", piece.zone, piece.side));
-                }
+                cases.push((at, normal, size, i, *style));
             }
         }
     }
+    run_cases_parallel(&cases, |&(at, normal, size, i, style)| {
+        for piece in pieces(&SpotWeld { at, normal, ..sized(style, size) }) {
+            check(&piece.body, &format!("style {i} at {size:?} {at:?} {:?}/{:?}", piece.zone, piece.side));
+        }
+    });
 }
 
 /// A ball of the spot diameter shows on a face only where its radius passes that sheet: on two
@@ -358,47 +403,55 @@ fn the_proposed_diameter_is_five_root_t_of_the_thinnest_sheet() {
 #[test]
 fn a_spot_through_a_stack_reaches_both_outer_faces() {
     let stacks: [&[f64]; 2] = [&[1.0, 1.5, 1.0], &[2.0, 0.8, 1.2, 3.0]];
+    let mut cases = Vec::new();
     for t in stacks {
+        for (i, style) in STYLES.iter().enumerate().filter(|(_, s)| s.ball.is_none()) {
+            cases.push((t, i, *style));
+        }
+    }
+    run_cases_parallel(&cases, |&(t, i, style)| {
         let (first, last) = (t[0], t[t.len() - 1]);
         let above: f64 = t.iter().skip(1).sum();
         let d = proposed_spot_diameter(t).unwrap();
-        for (i, style) in STYLES.iter().enumerate().filter(|(_, s)| s.ball.is_none()) {
-            let got = pieces(&SpotWeld { thicknesses: t.to_vec(), diameter: d, ..spot(*style) });
-            // the two outer sheets as a two-sheet spot, plus the pin through the middle
-            let pin = style.pin.map_or(0.0, |p| PI * (p.diameter * d / 2.0).det_powi(2) * (above - last));
-            let want = style_volume(style, (last, first, d)) + pin;
-            let mut sum = 0.0;
-            for piece in &got {
-                let (lo, hi) = extent(&piece.body);
-                let ok = match piece.side {
-                    SpotSide::Upper => (lo - above).abs() < 1e-9,
-                    SpotSide::Lower => (hi + first).abs() < 1e-9,
-                    SpotSide::Through => (lo + first).abs() < 1e-9 && (hi - above).abs() < 1e-9,
-                };
-                assert!(ok, "style {i} on {t:?} {:?}: {lo}..{hi}", piece.side);
-                check(&piece.body, &format!("style {i} on {t:?}"));
-                sum += volume(&piece.body);
-            }
-            close(sum, want, &format!("style {i} on {t:?}"));
+        let got = pieces(&SpotWeld { thicknesses: t.to_vec(), diameter: d, ..spot(style) });
+        // the two outer sheets as a two-sheet spot, plus the pin through the middle
+        let pin = style.pin.map_or(0.0, |p| PI * (p.diameter * d / 2.0).det_powi(2) * (above - last));
+        let want = style_volume(&style, (last, first, d)) + pin;
+        let mut sum = 0.0;
+        for piece in &got {
+            let (lo, hi) = extent(&piece.body);
+            let ok = match piece.side {
+                SpotSide::Upper => (lo - above).abs() < 1e-9,
+                SpotSide::Lower => (hi + first).abs() < 1e-9,
+                SpotSide::Through => (lo + first).abs() < 1e-9 && (hi - above).abs() < 1e-9,
+            };
+            assert!(ok, "style {i} on {t:?} {:?}: {lo}..{hi}", piece.side);
+            check(&piece.body, &format!("style {i} on {t:?}"));
+            sum += volume(&piece.body);
         }
-    }
+        close(sum, want, &format!("style {i} on {t:?}"));
+    });
 }
 
 /// Every look builds on (1, 1.5) and (8, 8) at the proposed diameter and its bodies pass the check;
 /// every look shows on both outer faces, the ball's included.
 #[test]
 fn every_look_builds_and_its_bodies_pass_the_check() {
+    let mut cases = Vec::with_capacity(SpotLook::ALL.len() * 2);
     for look in SpotLook::ALL {
         for (t_u, t_l) in [(1.0, 1.5), (8.0, 8.0)] {
-            let got = pieces(&SpotWeld { thicknesses: vec![t_l, t_u], diameter: proposed_spot_diameter(&[t_l, t_u]).unwrap(), ..spot(look.style()) });
-            let marks = got.iter().filter(|p| p.zone == SpotZone::Core).count();
-            let ball_shows = look == SpotLook::Ball && t_u < 2.0;
-            assert_eq!(marks, if ball_shows { 0 } else { 2 }, "{look:?} on {t_u}/{t_l}");
-            for piece in &got {
-                check(&piece.body, &format!("{look:?}"));
-            }
+            cases.push((look, t_u, t_l));
         }
     }
+    run_cases_parallel(&cases, |&(look, t_u, t_l)| {
+        let got = pieces(&SpotWeld { thicknesses: vec![t_l, t_u], diameter: proposed_spot_diameter(&[t_l, t_u]).unwrap(), ..spot(look.style()) });
+        let marks = got.iter().filter(|p| p.zone == SpotZone::Core).count();
+        let ball_shows = look == SpotLook::Ball && t_u < 2.0;
+        assert_eq!(marks, if ball_shows { 0 } else { 2 }, "{look:?} on {t_u}/{t_l}");
+        for piece in &got {
+            check(&piece.body, &format!("{look:?}"));
+        }
+    });
 }
 
 /// On three sheets the looks without a ball build, marks on both outer faces; the ball looks are
@@ -800,7 +853,7 @@ fn on_flat_square_sheets_the_curved_site_and_bodies_are_the_flat_ones() {
     for (a, b) in flat.sheets.iter().zip(&curved.sheets) {
         assert!((a.sheet, a.near, a.far) == (b.sheet, b.near, b.far) && (a.thickness - b.thickness).abs() < 1e-9, "{a:?} {b:?}");
     }
-    for style in STYLES {
+    run_cases_parallel(&STYLES, |&style| {
         let spot = SpotWeld { at: flat.at, normal: flat.normal, thicknesses: flat.sheets.iter().map(|x| x.thickness).collect(), diameter: D, style };
         let want = pieces(&spot);
         let got = spot_weld_on(both, &curved, D, style).unwrap();
@@ -809,7 +862,7 @@ fn on_flat_square_sheets_the_curved_site_and_bodies_are_the_flat_ones() {
             assert_eq!((g.zone, g.side), (w.zone, w.side));
             close(volume(&g.body), volume(&w.body), "flat stack through the curved path");
         }
-    }
+    });
 }
 
 /// A pressed dome (concentric sphere shells, R 50 to 51.5 below, 51.5 to 52.5 above), picked on
@@ -828,9 +881,21 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     assert!(site.normal.iter().zip(dir).all(|(a, b)| (a + b).abs() < 1e-9), "{site:?}");
     let h = 0.006 * D;
     let radii = [0.0, 0.55 * D / 2.0, D / 2.0, 1.05 * D / 2.0];
-    let marks = spot_weld_on(both, &site, D, SpotLook::Marks.style()).unwrap();
+    let (marks, pinned, ball) = std::thread::scope(|scope| {
+        let h_marks = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || spot_weld_on(both, &site, D, SpotLook::Marks.style()).unwrap())
+            .expect("spawn dome marks");
+        let h_pinned = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || spot_weld_on(both, &site, D, SpotLook::MarksThinPin.style()).unwrap())
+            .expect("spawn dome thin pin");
+        let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
+        (h_marks.join().expect("dome marks panicked"), h_pinned.join().expect("dome thin pin panicked"), ball)
+    });
     assert_eq!(marks.len(), 6);
-    for (i, piece) in marks.iter().enumerate() {
+    let indexed: Vec<(usize, &SpotPiece)> = marks.iter().enumerate().collect();
+    run_cases_parallel(&indexed, |&(i, piece)| {
         // the first sheet is the picked one: its outer face (`Lower`) is the convex top
         let (a, b, sheet) = match piece.side {
             SpotSide::Lower => (52.5, 52.5 + h, &upper),
@@ -841,12 +906,10 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
         close(volume(&piece.body), sphere_disc(a, b, radii[z + 1]) - sphere_disc(a, b, radii[z]), "dome mark zone");
         assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "mark {i} inside its sheet");
         check(&piece.body, "dome mark zone");
-    }
-    let pinned = spot_weld_on(both, &site, D, SpotLook::MarksThinPin.style()).unwrap();
+    });
     let pin: Vec<_> = pinned.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!(pin.len(), 1);
     close(volume(&pin[0].body), sphere_disc(50.0, 52.5, 0.55 * D / 2.0), "dome pin");
-    let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
     let inside: Vec<_> = ball.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!(inside.len(), 1);
     // cut flush with both outer faces (guide SP16): the ball's lens inside R 52.5 less its lens
@@ -871,22 +934,45 @@ fn a_footprint_s_short_column_cuts_what_a_long_one_does() {
     let dir = radial(0.25, 1.0);
     let on_dome = first_hit(&dome_up, dir.map(|v| 60.0 * v), dir.map(|v| -v));
     let on_pipe = first_hit(&pipe_low, [0.0; 3], [1.25_f64.det_cos(), 1.25_f64.det_sin(), 0.0]);
+    let mut jobs = Vec::new();
     for (both, picked, (face, p), d) in [([&dome_low, &dome_up], 1, on_dome, D), ([&pipe_low, &pipe_up], 0, on_pipe, 1.2)] {
         let site = spot_site_curved(&both, picked, face, p, d).unwrap();
         let (at, u) = (site.at, site.normal);
         for s in &site.sheets {
             for f in [s.near, s.far] {
-                let sheet = face_sheet(both[s.sheet], f, tol).unwrap();
-                for r in [d / 2.0, d] {
-                    let short = footprint(&sheet, at, u, r).unwrap().expect("a footprint");
-                    let long = cylinder(v3(along(at, u, -1000.0)), v3(u), r, 2000.0).unwrap();
-                    let long = boolean(&sheet, &long, BoolOp::Intersect).unwrap().expect("a footprint");
-                    let (a, b) = (area(&short), area(&long));
-                    assert!((a - b).abs() <= 1e-6 * b, "sheet {} face {f} r {r}: {a} != {b}", s.sheet);
-                }
+                jobs.push((both[s.sheet], s.sheet, f, at, u, d));
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(body, sheet_idx, f, at, u, d)) = jobs.get(idx) else { break };
+                            let sheet = face_sheet(body, f, tol).unwrap();
+                            for r in [d / 2.0, d] {
+                                let short = footprint(&sheet, at, u, r).unwrap().expect("a footprint");
+                                let long = cylinder(v3(along(at, u, -1000.0)), v3(u), r, 2000.0).unwrap();
+                                let long = boolean(&sheet, &long, BoolOp::Intersect).unwrap().expect("a footprint");
+                                let (a, b) = (area(&short), area(&long));
+                                assert!((a - b).abs() <= 1e-6 * b, "sheet {sheet_idx} face {f} r {r}: {a} != {b}");
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// `∫ 2πρ h dρ` from `a` to `b` of the height `h(ρ) = s (√(rf² - ρ²) - rf)` off its tangent plane
@@ -936,9 +1022,17 @@ fn on_a_dome_the_dished_looks_are_their_closed_form() {
     // the dent's dish: 0.04 d high at the rim, 0.004 d in the middle
     let (rim, middle) = (0.04 * D, 0.004 * D);
     let radii = [0.0, 0.55 * D / 2.0, D / 2.0, 1.05 * D / 2.0];
-    let dent = spot_weld_on(both, &site, D, SpotLook::Dent.style()).unwrap();
+    let (dent, pinned) = std::thread::scope(|scope| {
+        let h_dent = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || spot_weld_on(both, &site, D, SpotLook::Dent.style()).unwrap())
+            .expect("spawn dome dent");
+        let pinned = spot_weld_on(both, &site, D, SpotLook::MarksPinConcaveEnds.style()).unwrap();
+        (h_dent.join().expect("dome dent panicked"), pinned)
+    });
     assert_eq!(dent.len(), 6);
-    for (i, piece) in dent.iter().enumerate() {
+    let indexed: Vec<(usize, &SpotPiece)> = dent.iter().enumerate().collect();
+    run_cases_parallel(&indexed, |&(i, piece)| {
         // the first sheet is the picked one: its outer face (`Lower`) is the convex top
         let (rf, s, sheet) = match piece.side {
             SpotSide::Lower => (52.5, 1.0, &upper),
@@ -950,8 +1044,7 @@ fn on_a_dome_the_dished_looks_are_their_closed_form() {
         close(volume(&piece.body), dish_zone(a, b, rim, middle, radii[3]) - sag_volume(rf, s, a, b), "dome dished zone");
         assert!(boolean(&piece.body, sheet, BoolOp::Intersect).unwrap().is_none(), "dished mark {i} inside its sheet");
         check(&piece.body, "dome dished zone");
-    }
-    let pinned = spot_weld_on(both, &site, D, SpotLook::MarksPinConcaveEnds.style()).unwrap();
+    });
     let pin: Vec<_> = pinned.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!((pinned.len(), pin.len()), (7, 1));
     // the pin's ends: the convex top in the picked sheet (1.0 thick), the concave underside in the other (1.5)
@@ -1103,13 +1196,13 @@ fn marks_thicker_than_a_concave_face_curves_are_refused_with_a_diameter_that_bui
 
 /// Every look on `site` builds with [`spot_weld_on`], each body passing the kernel's check.
 fn every_look_builds_on(sheets: &[&Body], site: &SpotSite, what: &str) {
-    for style in STYLES {
+    run_cases_parallel(&STYLES, |&style| {
         let got = spot_weld_on(sheets, site, D, style).unwrap_or_else(|e| panic!("{what}, {style:?}: {e:?}"));
         assert!(!got.is_empty(), "{what}, {style:?}");
         for piece in &got {
             check(&piece.body, what);
         }
-    }
+    });
 }
 
 /// A sheet whose top is a gentle bump along x (a B-spline profile extruded along y, the wall an

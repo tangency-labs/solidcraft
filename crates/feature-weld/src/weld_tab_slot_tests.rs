@@ -160,17 +160,27 @@ fn a_cap_round_the_tab_asked_sharp_meets_at_mitres() {
 /// one piece.
 #[test]
 fn the_edge_weld_caps_the_clearance_round_the_tab_in_one_piece() {
-    let (slot, [plate, _]) = read(0.3);
-    let cap = slot_cap(&slot, &plate, None, None, EdgeCorner::Wrap).unwrap();
-    assert_eq!(cap.lumps().unwrap().len(), 1);
-    let b = cap.exact_bounds().unwrap();
-    close(b.min.z, 0.0, "it stands on the top");
-    close(b.max.z, 6.3 / 4.0, "its height");
-    close(b.max.x, 10.3 + 3.0, "past the slot's end");
-    close(b.max.y, 3.3 + 3.0, "past the slot's side");
-    let narrow = slot_cap(&slot, &plate, Some(2.0), None, EdgeCorner::Wrap).unwrap();
-    close(narrow.exact_bounds().unwrap().max.x, 10.3 + 0.85, "a cap 2 wide");
-    assert!(matches!(slot_cap(&slot, &plate, Some(0.3), None, EdgeCorner::Wrap), Err(SlotRefusal::CapTooNarrow { .. })));
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| {
+            let (slot, [plate, _]) = read(0.3);
+            let cap = slot_cap(&slot, &plate, None, None, EdgeCorner::Wrap).unwrap();
+            assert_eq!(cap.lumps().unwrap().len(), 1);
+            let b = cap.exact_bounds().unwrap();
+            close(b.min.z, 0.0, "it stands on the top");
+            close(b.max.z, 6.3 / 4.0, "its height");
+            close(b.max.x, 10.3 + 3.0, "past the slot's end");
+            close(b.max.y, 3.3 + 3.0, "past the slot's side");
+        });
+        let h2 = sc.spawn(|| {
+            let (slot, [plate, _]) = read(0.3);
+            let narrow = slot_cap(&slot, &plate, Some(2.0), None, EdgeCorner::Wrap).unwrap();
+            close(narrow.exact_bounds().unwrap().max.x, 10.3 + 0.85, "a cap 2 wide");
+        });
+        let (slot, [plate, _]) = read(0.3);
+        assert!(matches!(slot_cap(&slot, &plate, Some(0.3), None, EdgeCorner::Wrap), Err(SlotRefusal::CapTooNarrow { .. })));
+        h1.join().unwrap();
+        h2.join().unwrap();
+    });
 }
 
 /// Welding all the joints found round the flush tab: its four seams get one butt weld, or one edge
@@ -257,40 +267,63 @@ fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings()
 fn the_gap_s_edge_picked_fills_the_slot_with_a_cap() {
     use crate::weld::{WeldPick, WeldSettings};
     use crate::weld_build::{build_weld, weld_type_for};
+    let fill = (20.6 * 6.6 - 120.0) * 6.0;
     let ([plate, tab], _) = flush_tab(0.3);
     let parts = [("plate", &plate), ("tab", &tab)];
-    let fill = (20.6 * 6.6 - 120.0) * 6.0;
-    for (name, body, q) in [("tab", &tab, [10.0, 0.0, 0.0]), ("plate", &plate, [10.3, 0.0, 0.0])] {
-        let (index, _) = body.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
-        assert_eq!(weld_type_for(&parts, &[(name, index, true, q)]), Some("butt"), "{name}");
-        let pick = WeldPick {
-            point: None,
-            edge: Some(q),
-            face: None,
-            body: Some(name.into()),
-            index: Some(index),
-            name: None,
-            from_edges: None,
-            source: None,
-        };
-        let settings = |weld_type: &str, group: &str, face: &str| WeldSettings {
-            weld_type: weld_type.into(),
-            face: face.into(),
-            picks: [(group.to_owned(), vec![pick.clone()])].into_iter().collect(),
-            ..WeldSettings::default()
-        };
-        let capped = build_weld(&settings("butt", "groove", "standard"), &parts).unwrap().bodies;
-        let [weld] = &capped[..] else { panic!("{name}: one body, {}", capped.len()) };
-        assert_eq!(weld.lumps().unwrap().len(), 1, "{name}");
-        assert!(weld.volume_at(1e-9).unwrap() > fill + 1.0, "{name}: the fill and its cap");
-        let b = weld.exact_bounds().unwrap();
-        close(b.min.z, -6.0, "down through the plate");
-        close(b.max.z, 6.3 / 4.0, "the cap on top");
-        let flush = build_weld(&settings("butt", "groove", "flat"), &parts).unwrap().bodies;
-        close(flush[0].volume_at(1e-9).unwrap(), fill, "a flat face: the fill alone");
-        let edge = build_weld(&settings("edge", "line", "convex"), &parts).unwrap().bodies;
-        close(edge[0].exact_bounds().unwrap().max.x, 10.3 + 3.0, "the edge weld caps the slot, not the plate");
-    }
+    let picks: Vec<(&str, WeldPick)> = [("tab", &tab, [10.0, 0.0, 0.0]), ("plate", &plate, [10.3, 0.0, 0.0])]
+        .into_iter()
+        .map(|(name, body, q)| {
+            let (index, _) = body.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
+            assert_eq!(weld_type_for(&parts, &[(name, index, true, q)]), Some("butt"), "{name}");
+            let pick = WeldPick {
+                point: None,
+                edge: Some(q),
+                face: None,
+                body: Some(name.into()),
+                index: Some(index),
+                name: None,
+                from_edges: None,
+                source: None,
+            };
+            (name, pick)
+        })
+        .collect();
+    std::thread::scope(|sc| {
+        let mut handles = Vec::new();
+        for (name, pick) in &picks {
+            let settings = |weld_type: &str, group: &str, face: &str| WeldSettings {
+                weld_type: weld_type.into(),
+                face: face.into(),
+                picks: [(group.to_owned(), vec![pick.clone()])].into_iter().collect(),
+                ..WeldSettings::default()
+            };
+            let s_std = settings("butt", "groove", "standard");
+            let s_flat = settings("butt", "groove", "flat");
+            let s_edge = settings("edge", "line", "convex");
+            handles.push(sc.spawn(move || {
+                let ([plate, tab], _) = flush_tab(0.3);
+                let parts = [("plate", &plate), ("tab", &tab)];
+                let capped = build_weld(&s_std, &parts).unwrap().bodies;
+                let [weld] = &capped[..] else { panic!("{name}: one body, {}", capped.len()) };
+                assert_eq!(weld.lumps().unwrap().len(), 1, "{name}");
+                assert!(weld.volume_at(1e-9).unwrap() > fill + 1.0, "{name}: the fill and its cap");
+                let b = weld.exact_bounds().unwrap();
+                close(b.min.z, -6.0, "down through the plate");
+                close(b.max.z, 6.3 / 4.0, "the cap on top");
+            }));
+            handles.push(sc.spawn(move || {
+                let ([plate, tab], _) = flush_tab(0.3);
+                let parts = [("plate", &plate), ("tab", &tab)];
+                let flush = build_weld(&s_flat, &parts).unwrap().bodies;
+                close(flush[0].volume_at(1e-9).unwrap(), fill, "a flat face: the fill alone");
+                let edge = build_weld(&s_edge, &parts).unwrap().bodies;
+                close(edge[0].exact_bounds().unwrap().max.x, 10.3 + 3.0, "the edge weld caps the slot, not the plate");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// TS04: a tab filling its slot (no clearance), the slot's top edge picked for a butt weld: the

@@ -287,25 +287,51 @@ fn a_spline_hub_turns_by_its_play_and_no_further() -> crate::Result<()> {
 
 #[test]
 fn a_serrated_shaft_sits_in_its_hub_with_the_smallest_clearance_and_turns_by_its_play() -> crate::Result<()> {
-    for (name, shaft, rounds) in serrations() {
-        for (side, major, minor) in [(0.02, 0.05, 0.05), (0.0, 0.05, 0.04), (0.04, 0.03, 0.06), (0.0, 0.0, 0.0)] {
-            let fit = serration_fit(side, major, minor, rounds);
-            let pair = serration_pair(&shaft, &fit, TOLERANCE)?;
-            let bodies = fine_bodies(&pair)?;
-            super::common::assert_gap(name, &pair, 2, 0.05 + side.min(major).min(minor), side.min(major).min(minor), 2e-6)?;
-            let off = gap_of(&bodies, &pair, 0.0, [side.min(major).min(minor) + 0.01, 0.0], 0.05)?.expect("overlapping");
-            assert!(off < -0.003, "{name}: moved, gap {off}");
+    let all_serrations = serrations();
+    let clearances = [(0.02, 0.05, 0.05, true), (0.0, 0.05, 0.04, false), (0.04, 0.03, 0.06, false), (0.0, 0.0, 0.0, false)];
+    let mut jobs: Vec<(usize, f64, f64, f64, bool)> = Vec::with_capacity(all_serrations.len() * clearances.len());
+    for si in 0..all_serrations.len() {
+        for &(side, major, minor, check_play) in &clearances {
+            jobs.push((si, side, major, minor, check_play));
         }
-        let fit = serration_fit(0.02, 0.05, 0.05, rounds);
-        let play = serration_play(&shaft, &fit)?;
-        let pair = serration_pair(&shaft, &fit, TOLERANCE)?;
-        let bodies = fine_bodies(&pair)?;
-        let tried = play_by_trying(&bodies, &pair, 0.05)?;
-        assert!((tried - play).abs() < 1e-6 * play.max(1e-3), "{name}: play {play}, found by turning {tried}");
-        assert!(gap_of(&bodies, &pair, play, [0.0, 0.0], 0.05)?.expect("touching").abs() < 2e-6);
-        assert!(gap_of(&bodies, &pair, 1.2 * play, [0.0, 0.0], 0.05)?.expect("overlapping") < -1e-4);
     }
-    Ok(())
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || -> crate::Result<()> {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(si, side, major, minor, check_play)) = jobs.get(ji) else { break };
+                            let (name, shaft, rounds) = all_serrations[si];
+                            let fit = serration_fit(side, major, minor, rounds);
+                            let pair = serration_pair(&shaft, &fit, TOLERANCE)?;
+                            let bodies = fine_bodies(&pair)?;
+                            super::common::assert_gap(name, &pair, 2, 0.05 + side.min(major).min(minor), side.min(major).min(minor), 2e-6)?;
+                            let off = gap_of(&bodies, &pair, 0.0, [side.min(major).min(minor) + 0.01, 0.0], 0.05)?.expect("overlapping");
+                            assert!(off < -0.003, "{name}: moved, gap {off}");
+                            if check_play {
+                                // Reuse the exact `(0.02, 0.05, 0.05)` pair & fine bodies already built above.
+                                let play = serration_play(&shaft, &fit)?;
+                                let tried = play_by_trying(&bodies, &pair, 0.05)?;
+                                assert!((tried - play).abs() < 1e-6 * play.max(1e-3), "{name}: play {play}, found by turning {tried}");
+                                assert!(gap_of(&bodies, &pair, play, [0.0, 0.0], 0.05)?.expect("touching").abs() < 2e-6);
+                                assert!(gap_of(&bodies, &pair, 1.2 * play, [0.0, 0.0], 0.05)?.expect("overlapping") < -1e-4);
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap()?;
+        }
+        Ok(())
+    })
 }
 
 #[test]

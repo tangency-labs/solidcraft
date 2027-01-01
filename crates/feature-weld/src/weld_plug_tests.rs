@@ -128,26 +128,40 @@ fn a_countersunk_and_a_counterbored_hole_are_filled_by_their_walls() {
 
 #[test]
 fn convex_and_concave_faces_add_and_take_the_dome() {
-    let (top, below) = (upper(0.0, vec![round_hole()]), lower(60.0));
     let h = 1.5;
     let cap = PI * h * (3.0 * 36.0 + h * h) / 6.0;
-    // no shape given: spherical on a round hole (Q126), the same as asking for it
-    for shape in [None, Some(DomeShape::Spherical)] {
-        let sphere = PlugStyle { face: PlugFace::Convex { height: h, shape }, ..PlugStyle::default() };
-        close(volume(&weld(&top, &below, IN, X, sphere).unwrap()), ROUND * T + cap);
-    }
-    let dish = PlugStyle { face: PlugFace::Concave { depth: h, shape: None }, ..PlugStyle::default() };
-    close(volume(&weld(&top, &below, IN, X, dish).unwrap()), ROUND * T - cap);
-    let ellipse = PlugStyle { face: PlugFace::Concave { depth: h, shape: Some(DomeShape::Elliptical) }, ..PlugStyle::default() };
-    close(volume(&weld(&top, &below, IN, X, ellipse).unwrap()), ROUND * T - 2.0 / 3.0 * ROUND * h);
-    // any star-shaped outline: (2/3) A h on the slot
     let area = 28.0 * 12.0 + ROUND;
-    let slot = upper(0.0, vec![stadium(40.0, 12.0)]);
-    // no shape given: elliptical on any outline that is not a circle (Q126)
-    for shape in [None, Some(DomeShape::Elliptical)] {
-        let ellipse = PlugStyle { face: PlugFace::Convex { height: h, shape }, ..PlugStyle::default() };
-        close(volume(&weld(&slot, &below, IN, X, ellipse).unwrap()), area * T + 2.0 / 3.0 * area * h);
-    }
+    let cases = [
+        (false, PlugStyle { face: PlugFace::Convex { height: h, shape: None }, ..PlugStyle::default() }, ROUND * T + cap),
+        (false, PlugStyle { face: PlugFace::Convex { height: h, shape: Some(DomeShape::Spherical) }, ..PlugStyle::default() }, ROUND * T + cap),
+        (false, PlugStyle { face: PlugFace::Concave { depth: h, shape: None }, ..PlugStyle::default() }, ROUND * T - cap),
+        (
+            false,
+            PlugStyle { face: PlugFace::Concave { depth: h, shape: Some(DomeShape::Elliptical) }, ..PlugStyle::default() },
+            ROUND * T - 2.0 / 3.0 * ROUND * h,
+        ),
+        (true, PlugStyle { face: PlugFace::Convex { height: h, shape: None }, ..PlugStyle::default() }, area * T + 2.0 / 3.0 * area * h),
+        (
+            true,
+            PlugStyle { face: PlugFace::Convex { height: h, shape: Some(DomeShape::Elliptical) }, ..PlugStyle::default() },
+            area * T + 2.0 / 3.0 * area * h,
+        ),
+    ];
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(is_slot, style, want)| {
+                sc.spawn(move || {
+                    let top = if is_slot { upper(0.0, vec![stadium(40.0, 12.0)]) } else { upper(0.0, vec![round_hole()]) };
+                    let below = lower(60.0);
+                    close(volume(&weld(&top, &below, IN, X, style).unwrap()), want);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]

@@ -369,10 +369,25 @@ fn lifted(lift: f64) -> (Body, Body) {
 #[test]
 fn tacks_bridge_a_gap_with_a_notice_whether_the_joint_is_found_or_drawn() {
     // the stem lifted 1 off the plate: the joint is found within reach, its run on the stem's edge
-    let (plate, stem) = lifted(1.0);
-    let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
-    let placement = TackPlacement::Count { count: 3, length: L };
-    let found = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 1.0])).unwrap(), &placement).unwrap();
+    let (found, drawn_vols) = std::thread::scope(|sc| {
+        let h_drawn: Vec<_> = [1.0, 0.0]
+            .into_iter()
+            .map(|z| {
+                sc.spawn(move || {
+                    let (plate, stem) = lifted(1.0);
+                    let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+                    let placement = TackPlacement::Count { count: 3, length: L };
+                    let drawn = TackJoint { path: vec![line([-100.0, -4.0, z], [100.0, -4.0, z])], faces };
+                    tack_weld(&drawn, &placement).unwrap().bodies.iter().map(vol).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let (plate, stem) = lifted(1.0);
+        let placement = TackPlacement::Count { count: 3, length: L };
+        let found = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 1.0])).unwrap(), &placement).unwrap();
+        let drawn_vols: Vec<_> = h_drawn.into_iter().map(|h| h.join().unwrap()).collect();
+        (found, drawn_vols)
+    });
     assert_eq!(found.bodies.len(), 3);
     assert_eq!(found.notices.len(), 3, "{:?}", found.notices);
     for (i, n) in found.notices.iter().enumerate() {
@@ -387,11 +402,9 @@ fn tacks_bridge_a_gap_with_a_notice_whether_the_joint_is_found_or_drawn() {
     let mouth = found.bodies[1].classify_point(Vec3::new(0.0, -4.5, 0.5)).unwrap();
     assert_eq!(mouth, solidcraft_kernel::PointClass::Inside, "the gap's mouth");
     // the same tacks on a path drawn along the stem's edge or along the plate
-    for z in [1.0, 0.0] {
-        let drawn = TackJoint { path: vec![line([-100.0, -4.0, z], [100.0, -4.0, z])], faces };
-        let got = tack_weld(&drawn, &placement).unwrap();
-        for (a, b) in found.bodies.iter().zip(&got.bodies) {
-            near(vol(b), vol(a), "a drawn path's tack");
+    for got_vols in drawn_vols {
+        for (a, bv) in found.bodies.iter().zip(got_vols) {
+            near(bv, vol(a), "a drawn path's tack");
         }
     }
 }

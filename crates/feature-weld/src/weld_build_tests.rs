@@ -1381,9 +1381,18 @@ fn a_convex_butt_weld_on_a_touching_mitre_crests_h_out_at_the_seam() {
 /// (5°: the cut by the parts refused the exact tangent, SM14).
 #[test]
 fn a_blended_butt_weld_on_a_touching_mitre_runs_out_past_the_toes() {
-    let blended = mitre_butt("convex", true).unwrap_or_else(|e| panic!("{e}"));
+    let (blended, convex) = std::thread::scope(|scope| {
+        let h1 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || mitre_butt("convex", true).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap();
+        let h2 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || volume_and_x(&mitre_butt("convex", false).unwrap()).0)
+            .unwrap();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     let (v, _) = volume_and_x(&blended);
-    let (convex, _) = volume_and_x(&mitre_butt("convex", false).unwrap());
     let r = blended[0].exact_bounds().unwrap();
     assert!((r.min.z + 1.0).abs() < 0.02, "crest 1 under the bottoms: {r:?}");
     assert!(v > convex, "wider than the convex face: {v} {convex}");
@@ -1555,9 +1564,18 @@ fn a_fillet_on_a_fitted_bulkhead_s_rim_runs_round_both_bends() {
 #[test]
 fn a_convex_butt_weld_on_a_touching_mitre_a_gap_apart_fills_the_gap() {
     let gap = 1.0;
-    let bodies = mitre_butt_apart("convex", false, gap).unwrap_or_else(|e| panic!("{e}"));
+    let (bodies, closed) = std::thread::scope(|scope| {
+        let h1 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || mitre_butt_apart("convex", false, gap).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap();
+        let h2 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || volume_and_x(&mitre_butt("convex", false).unwrap()).0)
+            .unwrap();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     let (v, _) = volume_and_x(&bodies);
-    let (closed, _) = volume_and_x(&mitre_butt("convex", false).unwrap());
     let r = bodies[0].exact_bounds().unwrap();
     assert!((r.min.z + 1.0).abs() < 0.02, "crest 1 under the bottoms: {r:?}");
     // the gap's middle, half way through the bottoms and the uprights
@@ -1584,15 +1602,26 @@ fn a_concave_butt_weld_on_a_touching_mitre_is_refused() {
 /// butt's mitre bead (B18), not "no joint found between the two parts picked".
 #[test]
 fn an_edge_weld_on_a_touching_mitre_builds_the_mitre_bead() {
-    let (a, b) = (mitred_angle(true, 0.0), mitred_angle(false, 0.0));
-    let q = [0.0, 0.0, 20.0];
-    let pick = edge_pick("a", a.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
-    // Standard, as the butt below (an edge weld's face is Convex unless set)
-    let s = saved("edge", &[], vec![("line", vec![pick])], |w| w.face = "standard".into());
-    let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
+    let (built, butt) = std::thread::scope(|scope| {
+        let h_edge = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let (a, b) = (mitred_angle(true, 0.0), mitred_angle(false, 0.0));
+                let q = [0.0, 0.0, 20.0];
+                let pick = edge_pick("a", a.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+                // Standard, as the butt below (an edge weld's face is Convex unless set)
+                let s = saved("edge", &[], vec![("line", vec![pick])], |w| w.face = "standard".into());
+                build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"))
+            })
+            .unwrap();
+        let h_butt = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || volume_and_x(&mitre_butt("standard", false).unwrap()).0)
+            .unwrap();
+        (h_edge.join().unwrap(), h_butt.join().unwrap())
+    });
     assert_eq!(built.bodies.len(), 1, "one bead along the seam");
     let (v, _) = volume_and_x(&built.bodies);
-    let (butt, _) = volume_and_x(&mitre_butt("standard", false).unwrap());
     assert!((v - butt).abs() < 1e-6, "the butt's mitre mark: {v} {butt}");
     let r = built.bodies[0].exact_bounds().unwrap();
     assert!(r.max.z > 34.9 && r.max.x > 34.0 && r.min.y < -34.0, "the whole outside seam: {r:?}");
@@ -1678,26 +1707,52 @@ fn a_fillet_of_no_metal_is_refused() {
 /// read just under their tops, ran round the bend into the upright, whose top lies 33 mm higher.
 #[test]
 fn an_edge_weld_along_a_mitre_s_inside_round_the_bend_builds_the_mitre_bead() {
-    let (a, b) = (mitred_angle(true, 0.0), mitred_angle(false, 0.0));
+    let (a, b) = std::thread::scope(|scope| {
+        let h1 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || mitred_angle(true, 0.0)).unwrap();
+        let h2 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || mitred_angle(false, 0.0)).unwrap();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     let on_edge = |q: [f64; 3]| edge_pick("a", a.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
     // the inner bend's middle (r 2 about y = -4, z = 4) on the mitre x + y = 0
     let bend = 4.0 - std::f64::consts::SQRT_2;
     let chain = vec![on_edge([20.0, -20.0, 2.0]), on_edge([bend, -bend, bend]), on_edge([2.0, -2.0, 20.0])];
-    for (what, picks) in [("the inside seam", chain), ("a bottom's top", vec![face_pick_at(&a, "a", [25.0, -20.0, 2.0])])] {
-        let s = saved("edge", &[], vec![("line", picks)], |_| {});
-        let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert_eq!(built.bodies.len(), 1, "{what}: one bead along the seam");
-        let r = built.bodies[0].exact_bounds().unwrap();
-        assert!(r.max.z > 34.9 && r.max.x > 34.0 && r.min.y < -34.0, "{what}: up the corner and along the bottoms: {r:?}");
-        // on the inside, where it was picked: the arrow side is the side the arrow points to
-        // (ISO 2553:2019 4.7.2.1); the outside seam (F1's pick at its corner) is the other side
-        let from = |q: [f64; 3]| built.bodies[0].nearest_face(q.into()).unwrap().0;
-        assert!(from([2.0, -2.0, 20.0]) < from([0.0, 0.0, 20.0]), "{what}: on the inside seam");
-        let other = saved("edge", &[], vec![("line", s.picks["line"].clone())], |o| o.side = "other".into());
-        let across = build_weld(&other, &[("a", &a), ("b", &b)]).unwrap();
-        let from = |q: [f64; 3]| across.bodies[0].nearest_face(q.into()).unwrap().0;
-        assert!(from([0.0, 0.0, 20.0]) < from([2.0, -2.0, 20.0]), "{what}: the other side, outside");
+    let cases = [("the inside seam", chain), ("a bottom's top", vec![face_pick_at(&a, "a", [25.0, -20.0, 2.0])])];
+    let mut specs = Vec::with_capacity(4);
+    for (what, picks) in cases {
+        let s = saved("edge", &[], vec![("line", picks.clone())], |_| {});
+        let other = saved("edge", &[], vec![("line", picks)], |o| o.side = "other".into());
+        specs.push((what, false, s));
+        specs.push((what, true, other));
     }
+    std::thread::scope(|scope| {
+        let (a, b) = (&a, &b);
+        let handles: Vec<_> = specs
+            .into_iter()
+            .map(|(what, is_other, s)| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let built = build_weld(&s, &[("a", a), ("b", b)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                        if !is_other {
+                            assert_eq!(built.bodies.len(), 1, "{what}: one bead along the seam");
+                            let r = built.bodies[0].exact_bounds().unwrap();
+                            assert!(r.max.z > 34.9 && r.max.x > 34.0 && r.min.y < -34.0, "{what}: up the corner and along the bottoms: {r:?}");
+                            // on the inside, where it was picked: the arrow side is the side the arrow points to
+                            // (ISO 2553:2019 4.7.2.1); the outside seam (F1's pick at its corner) is the other side
+                            let from = |q: [f64; 3]| built.bodies[0].nearest_face(q.into()).unwrap().0;
+                            assert!(from([2.0, -2.0, 20.0]) < from([0.0, 0.0, 20.0]), "{what}: on the inside seam");
+                        } else {
+                            let from = |q: [f64; 3]| built.bodies[0].nearest_face(q.into()).unwrap().0;
+                            assert!(from([0.0, 0.0, 20.0]) < from([2.0, -2.0, 20.0]), "{what}: the other side, outside");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// W109 (SM45 in the model of every weld, a box section in Test_Frame): the app gives every part of
@@ -3893,28 +3948,47 @@ fn a_groove_taller_than_one_pass_lays_is_laid_in_passes_by_itself() {
     let groove = vec![face("left", lf.face, lf.point), face("right", rf.face, rf.point)];
     let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
     let parts = [("left", &left), ("right", &right)];
-    let build = |edit: &dyn Fn(&mut WeldSettings)| {
+    let build = |edit: &(dyn Fn(&mut WeldSettings) + Sync)| {
         let s = saved("butt", &[("h", 1.0)], vec![("groove", groove.clone()), ("area", area.clone())], |s| edit(s));
         build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"))
     };
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let (whole, auto, flat_pa, layers, cols) = std::thread::scope(|scope| {
+        let h_whole = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build(&|_| {})).expect("spawn whole");
+        let h_auto = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || build(&|s| (s.process, s.position) = (Some("135".into()), Some("PC".into()))))
+            .expect("spawn auto");
+        let h_pa =
+            std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build(&|s| s.process = Some("135".into()))).expect("spawn pa");
+        let h_layers = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || build(&|s| (s.pass_height, s.passes_vertical) = (Some(3.0), false)))
+            .expect("spawn layers");
+        let cols = build(&|s| (s.pass_height, s.passes_vertical) = (Some(3.0), true));
+        (
+            h_whole.join().expect("whole panicked"),
+            h_auto.join().expect("auto panicked"),
+            h_pa.join().expect("pa panicked"),
+            h_layers.join().expect("layers panicked"),
+            cols,
+        )
+    });
     // no process: taken as 135 (12 Dec), flat in PA (root bead 10): one bead
-    let whole = build(&|_| {});
     assert_eq!(whole.bodies.len(), 1);
-    let auto = build(&|s| (s.process, s.position) = (Some("135".into()), Some("PC".into())));
     assert_eq!(auto.bodies.len(), 2, "{:?}", auto.notices);
     let told = WeldNotice::PassesByThemselves { passes: 2, limit: 8.0, table: "AWS D1.1:2025 Table 5.3" };
     assert!(auto.notices.contains(&told), "{:?}", auto.notices);
-    assert!((volume(&auto.bodies) - volume(&whole.bodies)).abs() <= 1e-6 * volume(&whole.bodies));
+    let whole_vol = volume(&whole.bodies);
+    assert!((volume(&auto.bodies) - whole_vol).abs() <= 1e-6 * whole_vol);
     // flat, in PA (root 10): one pass
-    assert_eq!(build(&|s| s.process = Some("135".into())).bodies.len(), 1);
+    assert_eq!(flat_pa.bodies.len(), 1);
     // a pass height of 3: three layers up the 9 tall weld, no notice; side by side, four columns
     // across its 11.24 wide top (2 + 2 × 8 tan 30°)
-    for (vertical, want) in [(false, 3), (true, 4)] {
-        let set = build(&|s| (s.pass_height, s.passes_vertical) = (Some(3.0), vertical));
+    for (vertical, want, set) in [(false, 3, layers), (true, 4, cols)] {
         assert_eq!(set.bodies.len(), want, "vertical {vertical}");
         assert!(!set.notices.iter().any(|n| matches!(n, WeldNotice::PassesByThemselves { .. } | WeldNotice::PassesNotShown)));
-        assert!((volume(&set.bodies) - volume(&whole.bodies)).abs() <= 1e-6 * volume(&whole.bodies), "vertical {vertical}");
+        assert!((volume(&set.bodies) - whole_vol).abs() <= 1e-6 * whole_vol, "vertical {vertical}");
     }
 }
 
@@ -4085,20 +4159,59 @@ fn rounded_box(r: f64) -> Body {
 fn a_fillet_all_around_a_foot_with_its_corners_wrapped_is_laid_in_passes() {
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
     let standing = rounded_box;
-    for r in [0.0, 3.0] {
+    let build = |r: f64, there: bool, process: Option<&str>| {
         let what = if r == 0.0 { "a block" } else { "rounded corners" };
-        let build = |there: bool, process: Option<&str>| {
-            let [web, base] = placed([standing(r), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], there);
-            let (w, b) = (at([4.0, 0.0, 20.0], there), at([25.0, 0.0, 8.0], there));
-            let line = vec![face("web", face_at(&web, dir([1.0, 0.0, 0.0], there), w), w), face("base", face_at(&base, dir(UP, there), b), b)];
-            let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| {
-                (s.face, s.size_by_leg, s.all_around, s.process) = ("flat".into(), true, true, process.map(Into::into));
-            });
-            build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{what}: {e}"))
-        };
-        let whole = build(false, Some("141"));
+        let [web, base] = placed([standing(r), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], there);
+        let (w, b) = (at([4.0, 0.0, 20.0], there), at([25.0, 0.0, 8.0], there));
+        let line = vec![face("web", face_at(&web, dir([1.0, 0.0, 0.0], there), w), w), face("base", face_at(&base, dir(UP, there), b), b)];
+        let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| {
+            (s.face, s.size_by_leg, s.all_around, s.process) = ("flat".into(), true, true, process.map(Into::into));
+        });
+        build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{what}: {e}"))
+    };
+    let specs: [(f64, bool, Option<&str>); 7] = [
+        (0.0, false, Some("141")),
+        (0.0, false, Some("135")),
+        (0.0, true, Some("135")),
+        (3.0, false, Some("141")),
+        (3.0, false, Some("135")),
+        (3.0, true, Some("141")),
+        (3.0, true, Some("135")),
+    ];
+    let slots: Vec<std::sync::Mutex<Option<BuiltWeld>>> = (0..specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(specs.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, there, process)) = specs.get(idx) else { break };
+                            *slots[idx].lock().unwrap() = Some(build(r, there, process));
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut built: Vec<BuiltWeld> = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    let r3_passes_there = built.pop().unwrap();
+    let r3_bead_there = built.pop().unwrap();
+    let r3_laid = built.pop().unwrap();
+    let r3_whole = built.pop().unwrap();
+    let r0_laid_there = built.pop().unwrap();
+    let r0_laid = built.pop().unwrap();
+    let r0_whole = built.pop().unwrap();
+
+    for (what, whole, laid) in [("a block", &r0_whole, &r0_laid), ("rounded corners", &r3_whole, &r3_laid)] {
         assert_eq!(whole.bodies.len(), 1, "{what}: one bead all around");
-        let laid = build(false, Some("135"));
         assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{what}: {:?}", laid.notices);
         assert!(laid.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{what}: {:?}", laid.notices);
         assert_eq!(laid.bodies.len(), 3, "{what}");
@@ -4111,18 +4224,14 @@ fn a_fillet_all_around_a_foot_with_its_corners_wrapped_is_laid_in_passes() {
         }
         let root = laid.bodies[0].exact_bounds().unwrap();
         assert!((root.min.z - 8.0).abs() < 1e-6 && root.max.z < 18.0 && root.max.x < 14.0, "{what}: {root:?}");
-        if r == 0.0 {
-            same_moved(&laid.bodies, &build(true, Some("135")).bodies, what);
-            continue;
-        }
-        // shortcut: read back, the bead round rounded corners is built with legs 9, not 12
-        // (SizeReduced 0.75, the bead builder's, pg2-5c probe 1); until that is fixed, the
-        // passes are held to the bead read back: three, adding up to it
-        let (bead, passes) = (build(true, Some("141")), build(true, Some("135")));
-        assert_eq!(passes.bodies.len(), 3, "{what} read back: {:?}", passes.notices);
-        let (got, want) = (volume(&passes.bodies), volume(&bead.bodies));
-        assert!((got - want).abs() <= 1e-4 * want, "{what} read back: passes {got}, bead {want}");
     }
+    same_moved(&r0_laid.bodies, &r0_laid_there.bodies, "a block");
+    // shortcut: read back, the bead round rounded corners is built with legs 9, not 12
+    // (SizeReduced 0.75, the bead builder's, pg2-5c probe 1); until that is fixed, the
+    // passes are held to the bead read back: three, adding up to it
+    assert_eq!(r3_passes_there.bodies.len(), 3, "rounded corners read back: {:?}", r3_passes_there.notices);
+    let (got, want) = (volume(&r3_passes_there.bodies), volume(&r3_bead_there.bodies));
+    assert!((got - want).abs() <= 1e-4 * want, "rounded corners read back: passes {got}, bead {want}");
 }
 
 /// pg2 group 5c: a fillet along one rounded corner of a box standing on a plate (radius 3, an
@@ -4136,22 +4245,65 @@ fn a_fillet_all_around_a_foot_with_its_corners_wrapped_is_laid_in_passes() {
 fn a_fillet_along_an_open_curved_run_is_laid_in_passes_swept_along_it() {
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
     let c = std::f64::consts::FRAC_1_SQRT_2;
+    let here_parts = placed([rounded_box(3.0), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], false);
+    let there_parts = placed([rounded_box(3.0), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], true);
     let build = |there: bool, side: bool, process: Option<&str>| {
-        let [web, base] = placed([rounded_box(3.0), block([-40.0, -40.0, 0.0], [40.0, 40.0, 8.0])], there);
+        let [web, base] = if there { &there_parts } else { &here_parts };
         // half way round the corner about (1, 7)
         let corner = web.face_hits_by_ray(at([1.0 + 30.0 * c, 7.0 + 30.0 * c, 20.0], there), dir([-c, -c, 0.0], there)).unwrap()[0];
         let mut line = vec![face("web", corner.face, corner.point)];
         if side {
             let w = at([4.0, 0.0, 20.0], there);
-            line.push(face("web", face_at(&web, dir([1.0, 0.0, 0.0], there), w), w));
+            line.push(face("web", face_at(web, dir([1.0, 0.0, 0.0], there), w), w));
         }
         let b = at([25.0, 30.0, 8.0], there);
-        line.push(face("base", face_at(&base, dir(UP, there), b), b));
+        line.push(face("base", face_at(base, dir(UP, there), b), b));
         let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| {
             (s.face, s.size_by_leg, s.process) = ("flat".into(), true, process.map(Into::into));
         });
-        build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"))
+        build_weld(&s, &[("web", web), ("base", base)]).unwrap_or_else(|e| panic!("{e}"))
     };
+    let jobs = [
+        (false, false, Some("141")),
+        (false, false, Some("135")),
+        (true, false, Some("141")),
+        (true, false, Some("135")),
+        (false, true, Some("141")),
+        (false, true, Some("135")),
+        (true, true, Some("141")),
+        (true, true, Some("135")),
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    let slots: Vec<std::sync::Mutex<Option<BuiltWeld>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let jobs = &jobs;
+        let next = &next;
+        let slots = &slots;
+        let build = &build;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= jobs.len() {
+                                break;
+                            }
+                            let (there, side, proc) = jobs[i];
+                            *slots[i].lock().unwrap() = Some(build(there, side, proc));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut results: Vec<BuiltWeld> = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    let mut iter = results.drain(..);
     for side in [false, true] {
         // corner and side meet: one bead (AlexanderMech 9 Dec: runs that meet are one bead; SM14 B3
         // sends a straight run with a curved one to the general builder together)
@@ -4159,9 +4311,9 @@ fn a_fillet_along_an_open_curved_run_is_laid_in_passes_swept_along_it() {
         let beads = 1;
         // (process 141 for the whole bead: with none set, legs past the single-pass size are laid
         // in passes by themselves, pg-guide-s2 item 8)
-        let whole = build(false, side, Some("141"));
+        let whole = iter.next().unwrap();
         assert_eq!(whole.bodies.len(), beads, "{what}: {:?}", whole.notices);
-        let laid = build(false, side, Some("135"));
+        let laid = iter.next().unwrap();
         assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{what}: {:?}", laid.notices);
         assert!(laid.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{what}: {:?}", laid.notices);
         assert_eq!(laid.bodies.len(), 3 * beads, "{what}");
@@ -4176,7 +4328,7 @@ fn a_fillet_along_an_open_curved_run_is_laid_in_passes_swept_along_it() {
         }
         // turned and read back: as here; where the bead read back is built smaller (the bead
         // builder's, as all around a rounded box), the passes held to that bead
-        let (bead, passes) = (build(true, side, Some("141")), build(true, side, Some("135")));
+        let (bead, passes) = (iter.next().unwrap(), iter.next().unwrap());
         assert_eq!(passes.bodies.len(), 3 * beads, "{what} read back: {:?}", passes.notices);
         if bead.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. })) {
             let (got, want) = (volume(&passes.bodies), volume(&bead.bodies));
@@ -4223,16 +4375,23 @@ fn a_fillet_with_tapered_or_rounded_ends_is_laid_in_passes_cut_to_its_ends() {
     let base = block([-30.0, -60.0, 0.0], [30.0, 60.0, 8.0]);
     let (w, b) = ([-4.0, -15.0, 20.0], [-20.0, -15.0, 8.0]);
     let line = vec![face("web", face_at(&web, [-1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
-    for ends in ["tapered", "rounded"] {
-        let build = |process: Option<&str>| {
-            let s = saved("fillet", &[("z", 12.0)], vec![("line", line.clone())], |s| {
-                (s.face, s.size_by_leg, s.ends, s.process) = ("flat".into(), true, ends.into(), process.map(Into::into));
-            });
-            build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{ends}: {e}"))
-        };
-        let whole = build(Some("141"));
+    let build = |ends: &str, process: Option<&str>| {
+        let s = saved("fillet", &[("z", 12.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.size_by_leg, s.ends, s.process) = ("flat".into(), true, ends.into(), process.map(Into::into));
+        });
+        build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{ends}: {e}"))
+    };
+    let (tw, tl, rw, rl) = std::thread::scope(|scope| {
+        let h_tw =
+            std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build("tapered", Some("141"))).expect("spawn tapered whole");
+        let h_tl = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build("tapered", Some("135"))).expect("spawn tapered laid");
+        let h_rw =
+            std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || build("rounded", Some("141"))).expect("spawn rounded whole");
+        let rl = build("rounded", Some("135"));
+        (h_tw.join().expect("tapered whole panicked"), h_tl.join().expect("tapered laid panicked"), h_rw.join().expect("rounded whole panicked"), rl)
+    });
+    for (ends, whole, laid) in [("tapered", tw, tl), ("rounded", rw, rl)] {
         assert_eq!(whole.bodies.len(), 1, "{ends}");
-        let laid = build(Some("135"));
         // (rounded: the bead's end faces and the passes' are fitted each on its own)
         let (part, short) = if ends == "rounded" { (1e-3, 0.0065) } else { (1e-4, 1e-6) };
         assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{ends}: {:?}", laid.notices);
@@ -4406,15 +4565,29 @@ fn all_around_from_an_edge_picked_a_hair_off_it_goes_round_the_foot() {
     let foot = (0..edges.len())
         .find(|&i| edges[i].1.len() >= 2 && edges[i].1.iter().all(|q| (q.z - 8.0).abs() < 1e-9 && (q.x - 4.0).abs() < 1e-9))
         .expect("the foot's edge at x 4");
-    for p in [[4.0, 0.0, 8.0], [4.003, 0.0, 7.996], [3.997, 0.0, 8.004]] {
-        let s = saved("fillet", &[("z", 3.0)], vec![("line", vec![edge_pick("web", foot, p)])], |s| {
-            (s.face, s.size_by_leg, s.all_around) = ("flat".into(), true, true);
-        });
-        let got = built(&s, &[("web", &web), ("base", &base)]);
-        let [bead] = &got[..] else { panic!("picked at {p:?}: {} bodies", got.len()) };
-        let bb = bead.exact_bounds().unwrap();
-        assert!(bb.min.x < -4.0 && bb.max.x > 4.0 && bb.min.y < -10.0 && bb.max.y > 10.0, "picked at {p:?}: {bb:?}");
-    }
+    std::thread::scope(|scope| {
+        let (web, base) = (&web, &base);
+        let handles: Vec<_> = [[4.0, 0.0, 8.0], [4.003, 0.0, 7.996], [3.997, 0.0, 8.004]]
+            .into_iter()
+            .map(|p| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let s = saved("fillet", &[("z", 3.0)], vec![("line", vec![edge_pick("web", foot, p)])], |s| {
+                            (s.face, s.size_by_leg, s.all_around) = ("flat".into(), true, true);
+                        });
+                        let got = built(&s, &[("web", web), ("base", base)]);
+                        let [bead] = &got[..] else { panic!("picked at {p:?}: {} bodies", got.len()) };
+                        let bb = bead.exact_bounds().unwrap();
+                        assert!(bb.min.x < -4.0 && bb.max.x > 4.0 && bb.min.y < -10.0 && bb.max.y > 10.0, "picked at {p:?}: {bb:?}");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Item 24 (release checks, part 38): all around a web whose sides lean over the plate (a part
@@ -5398,30 +5571,53 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     let parts = [("lower", &lower), ("upper", &upper)];
     let top = face_at(&upper, UP, [0.0, 0.0, 3.0]);
     let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
-    for (weld_type, process, size, kind, points) in [
+    let cases = [
         ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-8.0, -6.0, 3.0]]),
         ("spot", Some("23"), ("d", 4.0), "point", vec![[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]),
         ("seam", None, ("w", 5.0), "line", vec![[-10.0, 0.0, 3.0], [0.0, 0.0, 3.0], [5.0, 5.0, 3.0]]),
-    ] {
-        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
-        let s = saved(weld_type, &[size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
-        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
-        assert!(!got.bodies.is_empty());
-        let gaps: Vec<f64> = got
-            .notices
-            .iter()
-            .filter_map(|n| match n {
-                WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
-                // the seam's path turns a corner, told as before; the spots' places (pg2-4)
-                WeldNotice::Seam(_) | WeldNotice::Sections { .. } => None,
-                n => panic!("{weld_type} {process:?}: {n:?}"),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                let parts = &parts;
+                let area = &area;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((weld_type, process, size, kind, points)) = cases.get(idx) else { break };
+                            let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+                            let s = saved(weld_type, &[*size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
+                            let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
+                            assert!(!got.bodies.is_empty());
+                            let gaps: Vec<f64> = got
+                                .notices
+                                .iter()
+                                .filter_map(|n| match n {
+                                    WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
+                                    // the seam's path turns a corner, told as before; the spots' places (pg2-4)
+                                    WeldNotice::Seam(_) | WeldNotice::Sections { .. } => None,
+                                    n => panic!("{weld_type} {process:?}: {n:?}"),
+                                })
+                                .collect();
+                            // one per spot or projection, one for the seam
+                            let want = if *weld_type == "seam" { 1 } else { points.len() };
+                            assert_eq!(gaps.len(), want, "{weld_type} {process:?}: {:?}", got.notices);
+                            assert!(gaps.iter().all(|g| (g - 0.5).abs() < 1e-9), "{gaps:?}");
+                        }
+                    })
+                    .expect("spawn resistance weld worker")
             })
             .collect();
-        // one per spot or projection, one for the seam
-        let want = if weld_type == "seam" { 1 } else { points.len() };
-        assert_eq!(gaps.len(), want, "{weld_type} {process:?}: {:?}", got.notices);
-        assert!(gaps.iter().all(|g| (g - 0.5).abs() < 1e-9), "{gaps:?}");
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// W24 wiring review: a spot and a projection weld from one click on the upper sheet's top, no sheet
@@ -5809,15 +6005,22 @@ fn a_seam_made_by_41_or_43_builds_and_one_by_23_does_not() {
         let built = on_sheets("seam", process, &[("w", 3.0)], "line", &SEAM, false);
         built.iter().map(|b| b.volume_at(1e-9).unwrap()).collect()
     };
-    assert_eq!(volumes(Some("41")), volumes(None));
-    assert_eq!(volumes(Some("43")), volumes(Some("52")));
-    let [lower, upper] = sheets(false);
-    let picks = SEAM.iter().map(|&p| face("upper", face_at(&upper, UP, p), p)).collect();
-    let s = saved("seam", &[("w", 3.0)], vec![("line", picks)], |s| s.process = Some("23".into()));
-    let refused = build_weld(&s, &[("lower", &lower), ("upper", &upper)]);
-    // a true reason (projectionspotsonly), not "not built yet"
-    let Err(WeldBuildRefusal::Seam(crate::weld_seam::SeamRefusal::Invalid(why))) = refused else { panic!("{:?}", refused.err()) };
-    assert!(why.contains("projections") && why.contains("spot weld"), "{why}");
+    let (v41, v_none, v43, v52) = std::thread::scope(|scope| {
+        let h41 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || volumes(Some("41"))).unwrap();
+        let h_none = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || volumes(None)).unwrap();
+        let h43 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || volumes(Some("43"))).unwrap();
+        let h52 = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, || volumes(Some("52"))).unwrap();
+        let [lower, upper] = sheets(false);
+        let picks = SEAM.iter().map(|&p| face("upper", face_at(&upper, UP, p), p)).collect();
+        let s = saved("seam", &[("w", 3.0)], vec![("line", picks)], |s| s.process = Some("23".into()));
+        let refused = build_weld(&s, &[("lower", &lower), ("upper", &upper)]);
+        // a true reason (projectionspotsonly), not "not built yet"
+        let Err(WeldBuildRefusal::Seam(crate::weld_seam::SeamRefusal::Invalid(why))) = refused else { panic!("{:?}", refused.err()) };
+        assert!(why.contains("projections") && why.contains("spot weld"), "{why}");
+        (h41.join().unwrap(), h_none.join().unwrap(), h43.join().unwrap(), h52.join().unwrap())
+    });
+    assert_eq!(v41, v_none);
+    assert_eq!(v43, v52);
 }
 
 /// A stake weld's symbol stands on the skin over the web's middle, mid-run, however far beside it
@@ -6921,23 +7124,57 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let one = open + 3.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 + z.det_powi(3) / 3.0;
     let clicked = [440.0, 560.0, 10.0];
     let mitre_at = |at: Option<[f64; 3]>| at.map(|at| crate::weld::CornerAt { at, corners: "mitred".into() }).into_iter().collect::<Vec<_>>();
-    for (how, line) in [("A edge once", a.clone()), ("B each side's edge", b), ("C faces", c)] {
-        for (order, parts) in [("plate first", parts), ("tube first", [parts[1], parts[0]])] {
-            for (corners, at, want) in [("", None, wrapped), ("mitred", None, mitred), ("", Some(clicked), one)] {
-                let s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
-                    (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
-                    s.corners_at = mitre_at(at);
-                });
-                let bodies = built(&s, &parts);
-                let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
-                assert!(
-                    bodies.len() == 1 && (v - want).abs() < 2e-3 * want,
-                    "{how}, {order}, {corners:?} {at:?}: {} bodies, {v} against {want} (open corners {open})",
-                    bodies.len()
-                );
+    let lines = [("A edge once", a.clone()), ("B each side's edge", b), ("C faces", c)];
+    let orders = [("plate first", parts), ("tube first", [parts[1], parts[0]])];
+    let corner_opts = [("", None, wrapped), ("mitred", None, mitred), ("", Some(clicked), one)];
+    let mut cases = Vec::with_capacity(lines.len() * orders.len() * corner_opts.len());
+    for (li, _) in lines.iter().enumerate() {
+        for (oi, _) in orders.iter().enumerate() {
+            for (ci, _) in corner_opts.iter().enumerate() {
+                cases.push((li, oi, ci));
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                let lines = &lines;
+                let orders = &orders;
+                let corner_opts = &corner_opts;
+                let mitre_at = &mitre_at;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(li, oi, ci)) = cases.get(idx) else { break };
+                            let (how, ref line) = lines[li];
+                            let (order, parts) = orders[oi];
+                            let (corners, at, want) = corner_opts[ci];
+                            let s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
+                                (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
+                                s.corners_at = mitre_at(at);
+                            });
+                            let bodies = built(&s, &parts);
+                            let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+                            assert!(
+                                bodies.len() == 1 && (v - want).abs() < 2e-3 * want,
+                                "{how}, {order}, {corners:?} {at:?}: {} bodies, {v} against {want} (open corners {open})",
+                                bodies.len()
+                            );
+                        }
+                    })
+                    .expect("spawn playground box fillet worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     // the four corners told for the Weld panel to draw, each one that can turn the other way
     let s = saved("fillet", &[("a", 3.0)], vec![("line", a)], |s| {
         (s.face, s.ends, s.all_around) = ("standard".into(), "square".into(), true);
@@ -10600,37 +10837,63 @@ fn two_posts_all_around() -> ([Body; 3], WeldSettings) {
 #[test]
 fn the_curved_builder_is_chosen_from_the_picks_curvedchosen() {
     let tube = solidcraft_kernel::cylinder([-80.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 20.0, 160.0).unwrap();
-    for degrees in [30.0_f64, 90.0] {
-        let (s, c) = degrees.to_radians().det_sin_cos();
-        let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [c, 0.0, s].into(), 6.0, 60.0).unwrap();
-        let rod = solidcraft_kernel::boolean(&rod, &tube, BoolOp::Cut).unwrap().unwrap();
-        // the rod's foot: every edge lying on the tube's skin
-        let edges = rod.edge_faces_and_points();
-        let picks: Vec<WeldPick> = (0..edges.len())
-            .filter(|&i| !edges[i].1.is_empty() && edges[i].1.iter().all(|q| (q.y.det_hypot(q.z) - 20.0).abs() < 1e-3))
-            .map(|i| edge_pick("rod", i, [edges[i].1[0].x, edges[i].1[0].y, edges[i].1[0].z]))
+    std::thread::scope(|scope| {
+        let tube = &tube;
+        let h_degs: Vec<_> = [30.0_f64, 90.0]
+            .into_iter()
+            .map(|degrees| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let (s, c) = degrees.to_radians().det_sin_cos();
+                        let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [c, 0.0, s].into(), 6.0, 60.0).unwrap();
+                        let rod = solidcraft_kernel::boolean(&rod, tube, BoolOp::Cut).unwrap().unwrap();
+                        // the rod's foot: every edge lying on the tube's skin
+                        let edges = rod.edge_faces_and_points();
+                        let picks: Vec<WeldPick> = (0..edges.len())
+                            .filter(|&i| !edges[i].1.is_empty() && edges[i].1.iter().all(|q| (q.y.det_hypot(q.z) - 20.0).abs() < 1e-3))
+                            .map(|i| edge_pick("rod", i, [edges[i].1[0].x, edges[i].1[0].y, edges[i].1[0].z]))
+                            .collect();
+                        assert!(!picks.is_empty(), "{degrees}: no foot");
+                        let s = saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ());
+                        assert!(super::curved::chosen(&s, &[("rod", &rod), ("tube", tube)]), "{degrees}°: a cope's foot is curved");
+                        std::thread::scope(|s2| {
+                            let (s_ref, rod_ref) = (&s, &rod);
+                            let h_bead = std::thread::Builder::new()
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(s2, move || {
+                                    // and it still gets its bead (the 90° cope the builders before it built, tubepast135)
+                                    let bead = volume_of(&built(s_ref, &[("rod", rod_ref), ("tube", tube)]));
+                                    assert!(bead > 0.0, "{degrees}°: no bead");
+                                })
+                                .unwrap();
+                            // a preview a newer one superseded is refused, not built by the builders before the curved
+                            // one: the weld editor would keep that weld for OK (rev-big-36 on #35311)
+                            let edit = WeldEdit::default();
+                            let task = edit.next_task();
+                            edit.next_task();
+                            assert!(task.build(s_ref, &[("rod", rod_ref), ("tube", tube)]).is_err(), "{degrees}°: a superseded preview built a weld");
+                            assert!(
+                                edit.next_task().build(s_ref, &[("rod", rod_ref), ("tube", tube)]).is_ok(),
+                                "{degrees}°: the current preview builds"
+                            );
+                            h_bead.join().unwrap();
+                        });
+                    })
+                    .unwrap()
+            })
             .collect();
-        assert!(!picks.is_empty(), "{degrees}: no foot");
-        let s = saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ());
-        assert!(super::curved::chosen(&s, &[("rod", &rod), ("tube", &tube)]), "{degrees}°: a cope's foot is curved");
-        // and it still gets its bead (the 90° cope the builders before it built, tubepast135)
-        let bead = volume_of(&built(&s, &[("rod", &rod), ("tube", &tube)]));
-        assert!(bead > 0.0, "{degrees}°: no bead");
-        // a preview a newer one superseded is refused, not built by the builders before the curved
-        // one: the weld editor would keep that weld for OK (rev-big-36 on #35311)
-        let edit = WeldEdit::default();
-        let task = edit.next_task();
-        edit.next_task();
-        assert!(task.build(&s, &[("rod", &rod), ("tube", &tube)]).is_err(), "{degrees}°: a superseded preview built a weld");
-        assert!(edit.next_task().build(&s, &[("rod", &rod), ("tube", &tube)]).is_ok(), "{degrees}°: the current preview builds");
-    }
-    let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
-    let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();
-    let foot = edge_where(&rod, |q| q[2].abs() < 1e-9);
-    let ring = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("rod", foot, [6.0, 0.0, 0.0])])], |_| ());
-    assert!(!super::curved::chosen(&ring, &[("rod", &rod), ("plate", &plate)]), "a ring stays the current builder's");
-    let ([one, two, plate], s) = two_posts_all_around();
-    assert!(!super::curved::chosen(&s, &[("one", &one), ("two", &two), ("plate", &plate)]), "straight edges stay the current builder's");
+        let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
+        let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();
+        let foot = edge_where(&rod, |q| q[2].abs() < 1e-9);
+        let ring = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("rod", foot, [6.0, 0.0, 0.0])])], |_| ());
+        assert!(!super::curved::chosen(&ring, &[("rod", &rod), ("plate", &plate)]), "a ring stays the current builder's");
+        let ([one, two, plate], s) = two_posts_all_around();
+        assert!(!super::curved::chosen(&s, &[("one", &one), ("two", &two), ("plate", &plate)]), "straight edges stay the current builder's");
+        for h in h_degs {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The foot edges of `body` all of whose points `on` holds, picked at a point of each.

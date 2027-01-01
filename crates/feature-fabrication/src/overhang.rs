@@ -795,13 +795,23 @@ mod tests {
     #[test]
     fn a_round_on_a_cylinders_top_rim_is_checked_and_the_bottom_rims_is_measured() -> Result<()> {
         let disc = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0)?;
-        let top = fillet(&disc, &[Vec3::new(10.0, 0.0, 10.0)], 2.0)?;
-        let up = report_body(&top, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
+        let (up, under) = std::thread::scope(|scope| {
+            let disc_ref = &disc;
+            let h_top = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, move || -> Result<BodyReport> {
+                    let top = fillet(disc_ref, &[Vec3::new(10.0, 0.0, 10.0)], 2.0)?;
+                    report_body(&top, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)
+                })
+                .unwrap();
+            let bottom = fillet(&disc, &[Vec3::new(10.0, 0.0, 0.0)], 2.0);
+            let under = bottom.and_then(|b| report_body(&b, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0));
+            (h_top.join().unwrap(), under)
+        });
+        let up = up?;
+        let under = under?;
         assert!(up.unchecked_faces.is_empty(), "{up:?}");
         assert!(up.faces.is_empty(), "{up:?}");
-
-        let bottom = fillet(&disc, &[Vec3::new(10.0, 0.0, 0.0)], 2.0)?;
-        let under = report_body(&bottom, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
         assert!(under.unchecked_faces.is_empty(), "{under:?}");
         let [row] = under.faces.as_slice() else { panic!("expected the round alone in {under:?}") };
         assert!((row.area_mm2 - 85.208).abs() < 0.01, "{row:?}");
@@ -1007,33 +1017,57 @@ mod tests {
 
     #[test]
     fn trimmed_bspline_faces_with_partial_and_multi_ripple_overhangs_are_measured() -> Result<()> {
-        for (label, amplitude, ripples, n_spans, angle_deg, circular) in [
-            ("steep_3_ripples", 8.0_f64, 3.0_f64, 6usize, 45.0_f64, false),
-            ("steep_6_ripples", 4.0, 6.0, 12, 45.0, false),
+        let cases = [
+            ("steep_6_ripples", 4.0_f64, 6.0_f64, 12usize, 45.0_f64, false),
+            ("steep_3_ripples", 8.0, 3.0, 6, 45.0, false),
             ("gentle_low_limit", 3.0, 3.0, 6, 20.0, false),
             ("circular_trim", 8.0, 3.0, 6, 45.0, true),
-        ] {
-            let body = wavy_trimmed_solid(amplitude, ripples, n_spans, circular)?;
-            let bounds = body.exact_bounds()?;
-            let settings = Settings { direction: Vec3::X, angle_deg, angle_tolerance_deg: 0.0 };
-            let report = report_body(&body, settings, bounds.min.x)?;
-            assert!(report.unchecked_faces.is_empty(), "{label}: unchecked faces {:?}", report.unchecked_faces);
-            let spline_face = (0..body.face_count()).find(|&f| face_surface(&body, f).is_none()).expect("trimmed B-spline face");
-            let row = report
-                .faces
+        ];
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
                 .iter()
-                .find(|r| r.face == spline_face)
-                .unwrap_or_else(|| panic!("{label}: expected B-spline face {spline_face} in {report:?}"));
-            let cut = Cut { direction: Vec3::X, limit: angle_deg.to_radians(), plate_level: bounds.min.x };
-            let (ref_area, ref_steepest) = reference_trimmed_overhang(&body, spline_face, cut, 192);
-            assert!(ref_area > 1.0, "{label}: expected substantial overhang area, got {ref_area}");
-            let rel_err = (row.area_mm2 - ref_area).abs() / ref_area;
-            assert!(rel_err < 0.01, "{label}: area {} vs reference {} (rel err {rel_err})", row.area_mm2, ref_area);
-            assert!(
-                row.steepest_angle_deg + 0.25 >= ref_steepest && row.steepest_angle_deg <= 90.0 + 1e-6,
-                "{label}: steepest {} vs reference {ref_steepest}",
-                row.steepest_angle_deg
-            );
+                .map(|&(label, amplitude, ripples, n_spans, angle_deg, circular)| {
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || -> Result<()> {
+                            let body = wavy_trimmed_solid(amplitude, ripples, n_spans, circular)?;
+                            let bounds = body.exact_bounds()?;
+                            let spline_face = (0..body.face_count()).find(|&f| face_surface(&body, f).is_none()).expect("trimmed B-spline face");
+                            let settings = Settings { direction: Vec3::X, angle_deg, angle_tolerance_deg: 0.0 };
+                            let cut = Cut { direction: Vec3::X, limit: angle_deg.to_radians(), plate_level: bounds.min.x };
+                            let (report, (ref_area, ref_steepest)) = std::thread::scope(|inner| {
+                                let body_ref = &body;
+                                let h_ref = std::thread::Builder::new()
+                                    .stack_size(16 * 1024 * 1024)
+                                    .spawn_scoped(inner, move || reference_trimmed_overhang(body_ref, spline_face, cut, 192))
+                                    .unwrap();
+                                let report = report_body(body_ref, settings, bounds.min.x);
+                                (report, h_ref.join().unwrap())
+                            });
+                            let report = report?;
+                            assert!(report.unchecked_faces.is_empty(), "{label}: unchecked faces {:?}", report.unchecked_faces);
+                            let row = report
+                                .faces
+                                .iter()
+                                .find(|r| r.face == spline_face)
+                                .unwrap_or_else(|| panic!("{label}: expected B-spline face {spline_face} in {report:?}"));
+                            assert!(ref_area > 1.0, "{label}: expected substantial overhang area, got {ref_area}");
+                            let rel_err = (row.area_mm2 - ref_area).abs() / ref_area;
+                            assert!(rel_err < 0.01, "{label}: area {} vs reference {} (rel err {rel_err})", row.area_mm2, ref_area);
+                            assert!(
+                                row.steepest_angle_deg + 0.25 >= ref_steepest && row.steepest_angle_deg <= 90.0 + 1e-6,
+                                "{label}: steepest {} vs reference {ref_steepest}",
+                                row.steepest_angle_deg
+                            );
+                            Ok(())
+                        })
+                        .unwrap()
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in results {
+            res?;
         }
         Ok(())
     }

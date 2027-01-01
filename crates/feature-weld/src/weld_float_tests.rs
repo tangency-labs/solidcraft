@@ -189,18 +189,37 @@ fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
         ("flare_v", 10.0, flare_v),
         ("flare_bevel", 10.0, flare_bevel),
     ];
-    for (groove, depth, area) in grooves {
-        for flips in [(false, false), (true, false), (false, true), (true, true)] {
-            close(filled(groove, depth, None, None, flips), area * 100.0, &format!("{groove} {flips:?}"));
+    let flips_all = [(false, false), (true, false), (false, true), (true, true)];
+    let checks: Vec<(&str, f64, f64, (bool, bool))> =
+        grooves.into_iter().flat_map(|(g, d, a)| flips_all.into_iter().map(move |fl| (g, d, a, fl))).collect();
+    let workers = 4;
+    let chunk = checks.len().div_ceil(workers);
+    std::thread::scope(|sc| {
+        let mut handles: Vec<_> = checks
+            .chunks(chunk)
+            .map(|part| {
+                let filled = &filled;
+                sc.spawn(move || {
+                    for &(groove, depth, area, flips) in part {
+                        close(filled(groove, depth, None, None, flips), area * 100.0, &format!("{groove} {flips:?}"));
+                    }
+                })
+            })
+            .collect();
+        let h_extra = sc.spawn(|| {
+            // an angle typed: a V's α is its whole opening, 60° here
+            close(filled("v", 6.0, Some(0.0), Some(60.0), (false, false)), 25.0 * tan(30.0) * 100.0, "a V opened 60° with no gap");
+            for groove in ["u", "j", "uu", "jj"] {
+                filled(groove, 40.0, None, None, (false, false));
+            }
+        });
+        handles.push(h_extra);
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
     let own = GrooveAsked::default();
     assert_eq!(groove_sections("x", 20.0, &own, false, false).unwrap().len(), 2, "an X: one section per face");
-    // an angle typed: a V's α is its whole opening, 60° here
-    close(filled("v", 6.0, Some(0.0), Some(60.0), (false, false)), 25.0 * tan(30.0) * 100.0, "a V opened 60° with no gap");
-    for groove in ["u", "j", "uu", "jj"] {
-        filled(groove, 40.0, None, None, (false, false));
-    }
     assert!(matches!(groove_sections("w", 6.0, &own, false, false), Err(FloatRefusal::Invalid(_))), "unknown");
     assert!(groove_sections("u", 3.0, &own, false, false).is_err(), "too shallow for its radius");
 }
@@ -282,21 +301,41 @@ fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
     };
     let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
     let ramp = AREA * 2.0 * 2f64.sqrt();
-    close(shaped(&straight, [End::Taper, End::Square]), AREA * 40.0 - ramp, "tapered start");
-    close(shaped(&straight, [End::Taper, End::Taper]), AREA * 40.0 - 2.0 * ramp, "both tapered");
-    let round = shaped(&straight, [End::Square, End::Round]);
-    assert!(round < AREA * 40.0 && round > AREA * (40.0 - LEG), "rounded end: {round}");
     let arc = [PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 }];
-    let whole = shaped(&arc, [End::Square; 2]);
-    for ends in [[End::Taper; 2], [End::Round; 2]] {
-        let got = shaped(&arc, ends);
-        assert!(got < whole && got > 0.8 * whole, "{ends:?} on an arc: {got} of {whole}");
-        let short = shaped(&lines(&[v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0)]), ends);
-        assert!(short > 0.0 && short < 5.0 * AREA, "{ends:?} on a short weld: {short}");
-    }
+    let short_line = lines(&[v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0)]);
     let square = lines(&[v(0.0, 0.0, 0.0), v(20.0, 0.0, 0.0), v(20.0, 20.0, 0.0), v(0.0, 20.0, 0.0), v(0.0, 0.0, 0.0)]);
-    let (ends, none) = (shaped(&square, [End::Round; 2]), shaped(&square, [End::Square; 2]));
-    assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
+    std::thread::scope(|sc| {
+        let h_straight = sc.spawn(|| {
+            close(shaped(&straight, [End::Taper, End::Square]), AREA * 40.0 - ramp, "tapered start");
+            close(shaped(&straight, [End::Taper, End::Taper]), AREA * 40.0 - 2.0 * ramp, "both tapered");
+            let round = shaped(&straight, [End::Square, End::Round]);
+            assert!(round < AREA * 40.0 && round > AREA * (40.0 - LEG), "rounded end: {round}");
+        });
+        let h_arc_whole = sc.spawn(|| shaped(&arc, [End::Square; 2]));
+        let h_arc_taper = sc.spawn(|| {
+            let got = shaped(&arc, [End::Taper; 2]);
+            let short = shaped(&short_line, [End::Taper; 2]);
+            assert!(short > 0.0 && short < 5.0 * AREA, "{:?} on a short weld: {short}", [End::Taper; 2]);
+            got
+        });
+        let h_arc_round = sc.spawn(|| {
+            let got = shaped(&arc, [End::Round; 2]);
+            let short = shaped(&short_line, [End::Round; 2]);
+            assert!(short > 0.0 && short < 5.0 * AREA, "{:?} on a short weld: {short}", [End::Round; 2]);
+            got
+        });
+        let h_sq = sc.spawn(|| {
+            let (ends, none) = (shaped(&square, [End::Round; 2]), shaped(&square, [End::Square; 2]));
+            assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
+        });
+        let whole = h_arc_whole.join().unwrap();
+        let got_taper = h_arc_taper.join().unwrap();
+        let got_round = h_arc_round.join().unwrap();
+        assert!(got_taper < whole && got_taper > 0.8 * whole, "{:?} on an arc: {got_taper} of {whole}", [End::Taper; 2]);
+        assert!(got_round < whole && got_round > 0.8 * whole, "{:?} on an arc: {got_round} of {whole}", [End::Round; 2]);
+        h_straight.join().unwrap();
+        h_sq.join().unwrap();
+    });
 }
 
 /// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10

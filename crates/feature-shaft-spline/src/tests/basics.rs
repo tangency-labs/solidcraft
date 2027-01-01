@@ -412,25 +412,42 @@ fn a_turn_of_too_many_steps_for_its_outlines_is_refused_before_it_starts() -> cr
 fn a_tiny_reach_is_measured_whatever_it_is() -> crate::Result<()> {
     // Two 40-sided circles 0.5 apart; a reach of 1e-300 must not take seconds per call.
     let (a, b) = (Body::new(circle(0.0, 5.0, 40), Material::Inside)?, Body::new(circle(10.5, 5.0, 40), Material::Inside)?);
-    let (big_a, big_b) = (Body::new(circle(0.0, 5.0, 20_000), Material::Inside)?, Body::new(circle(10.5, 5.0, 20_000), Material::Inside)?);
-    for reach in [1e-300, f64::MIN_POSITIVE, 1e-200, 1e-30, 1e-12, 1e-9, 2e-8, 1e-7, 1e-5, 1e-3, 0.4, 0.6, 5.0, 1e5] {
-        for (x, y) in [(&a, &b), (&big_a, &big_b)] {
-            let found = gap(x, y, reach);
-            match (out_of_range(&found), why(&found), &found) {
-                // A reach finer than the numbers can tell apart at this size is refused, saying so.
-                (Some("reach"), _, _) => {
-                    assert!(reach < 2e-8, "reach {reach:e} refused");
-                }
-                // Fine outlines looked at from far: more comparisons than one measurement may make.
-                (_, Some(Why::MeasureTooIntricate), _) => {
-                    assert!(x.points().len() > 1000 && reach >= 5.0, "reach {reach:e}: {}", Why::MeasureTooIntricate);
-                }
-                (_, _, Err(e)) => panic!("reach {reach:e}: {e}"),
-                (_, _, Ok(None)) => assert!(reach < 0.5 - 1e-3, "reach {reach:e}: nothing found"),
-                (_, _, Ok(Some(g))) => assert!(reach >= 0.49 && (g.distance - 0.5).abs() < 0.002, "reach {reach:e}: {g:?}"),
-            }
+    let (big_a, big_b) = std::thread::scope(|sc| {
+        let hb = sc.spawn(|| Body::new(circle(10.5, 5.0, 20_000), Material::Inside));
+        let ba = Body::new(circle(0.0, 5.0, 20_000), Material::Inside);
+        (ba, hb.join().unwrap())
+    });
+    let (big_a, big_b) = (big_a?, big_b?);
+    let reaches = [1e-300, f64::MIN_POSITIVE, 1e-200, 1e-30, 1e-12, 1e-9, 2e-8, 1e-7, 1e-5, 1e-3, 0.4, 0.6, 5.0, 1e5];
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = reaches
+            .into_iter()
+            .map(|reach| {
+                let (a, b, big_a, big_b) = (&a, &b, &big_a, &big_b);
+                sc.spawn(move || {
+                    for (x, y) in [(a, b), (big_a, big_b)] {
+                        let found = gap(x, y, reach);
+                        match (out_of_range(&found), why(&found), &found) {
+                            // A reach finer than the numbers can tell apart at this size is refused, saying so.
+                            (Some("reach"), _, _) => {
+                                assert!(reach < 2e-8, "reach {reach:e} refused");
+                            }
+                            // Fine outlines looked at from far: more comparisons than one measurement may make.
+                            (_, Some(Why::MeasureTooIntricate), _) => {
+                                assert!(x.points().len() > 1000 && reach >= 5.0, "reach {reach:e}: {}", Why::MeasureTooIntricate);
+                            }
+                            (_, _, Err(e)) => panic!("reach {reach:e}: {e}"),
+                            (_, _, Ok(None)) => assert!(reach < 0.5 - 1e-3, "reach {reach:e}: nothing found"),
+                            (_, _, Ok(Some(g))) => assert!(reach >= 0.49 && (g.distance - 0.5).abs() < 0.002, "reach {reach:e}: {g:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
     Ok(())
 }
 
@@ -525,17 +542,7 @@ fn a_pentagram_a_bow_tie_and_a_clockwise_square_are_refused() {
 #[test]
 fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
     let mut dice = Dice(99);
-    let (mut accepted, mut crossing) = (0, 0);
-    let mut check = |g: External, tolerance: f64| {
-        let outline = g.outline(tolerance);
-        if let Ok(o) = &outline {
-            accepted += 1;
-            assert_eq!(self_crossings(&o.points()), 0, "accepted but crossing itself: {g:?}");
-        }
-        if crossing_refusal(&outline) {
-            crossing += 1;
-        }
-    };
+    let mut cases = Vec::with_capacity(3200);
     // Shafts of few teeth and ordinary proportions, heavily undercut.
     for pressure_angle in [14.5, 17.5, 20.0] {
         for teeth in [6, 8, 10, 12] {
@@ -543,7 +550,7 @@ fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
                 for tool_tip_radius in [0.0, 0.3] {
                     for thinning in [0.0, 0.1] {
                         let g = External { module: 2.0, teeth, pressure_angle, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius, thinning };
-                        check(g, 0.002);
+                        cases.push((g, 0.002));
                     }
                 }
             }
@@ -567,8 +574,35 @@ fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
             tool_tip_radius: f(&mut dice, 0.0, 0.8),
             thinning: if wide { f(&mut dice, 0.0, 0.4) } else { f(&mut dice, 0.0, 0.15) },
         };
-        check(g, 0.01 * module);
+        cases.push((g, 0.01 * module));
     }
+    let workers = 4;
+    let chunk = cases.len().div_ceil(workers);
+    let (accepted, crossing) = std::thread::scope(|sc| {
+        let handles: Vec<_> = cases
+            .chunks(chunk)
+            .map(|slice| {
+                sc.spawn(move || {
+                    let (mut acc, mut cr) = (0usize, 0usize);
+                    for &(g, tolerance) in slice {
+                        let outline = g.outline(tolerance);
+                        if let Ok(o) = &outline {
+                            acc += 1;
+                            assert_eq!(self_crossings(&o.points()), 0, "accepted but crossing itself: {g:?}");
+                        }
+                        if crossing_refusal(&outline) {
+                            cr += 1;
+                        }
+                    }
+                    (acc, cr)
+                })
+            })
+            .collect();
+        handles.into_iter().fold((0usize, 0usize), |(a, c), h| {
+            let (da, dc) = h.join().unwrap();
+            (a + da, c + dc)
+        })
+    });
     assert!(accepted > 1000, "{accepted} accepted");
     assert!(crossing > 0 || accepted > 0, "{crossing}");
 }
@@ -755,83 +789,117 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
 #[test]
 fn span_bends_hold_the_spline() -> crate::Result<()> {
     let mut dice = Dice(0x5BE);
-    let mut looked = 0_usize;
-    for round in 0..180 {
-        let degree = 1 + round % bspline::MAX_DEGREE;
-        let spans = 1 + dice.roll() % 4;
-        let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 1.0);
-        let point = |t: f64| bspline::point(degree, &knots, &control, t);
-        let (h1, h2) = ((2f64).det_powi(-12), if degree <= 5 { (2f64).det_powi(-7) } else { (2f64).det_powi(-9) });
-        for span in degree..control.len() {
-            let (a, b) = (knots[span], knots[span + 1]);
-            if !(a < b) {
-                continue;
-            }
-            let bend = bspline::span_bend(degree, &knots, &control, span);
-            let rounding = bspline::span_rounding(degree, &control, span);
-            assert!(rounding > 0.0 && rounding.is_finite(), "degree {degree}, span {span}: {rounding}");
-            // The first and second derivative at `t`, by Richardson's central differences.
-            let derivatives = |t: f64| -> crate::Result<(Point, Point)> {
-                let p = point(t)?;
-                let first_at = |h: f64| -> crate::Result<Point> {
-                    let (u, v) = (point(t + h)?, point(t - h)?);
-                    Ok([(u[0] - v[0]) / (2.0 * h), (u[1] - v[1]) / (2.0 * h)])
-                };
-                let second_at = |h: f64| -> crate::Result<Point> {
-                    let (u, v) = (point(t + h)?, point(t - h)?);
-                    Ok([(u[0] - 2.0 * p[0] + v[0]) / (h * h), (u[1] - 2.0 * p[1] + v[1]) / (h * h)])
-                };
-                let (d1, d2) = (first_at(h1)?, first_at(h1 / 2.0)?);
-                let (s1, s2) = (second_at(h2)?, second_at(h2 / 2.0)?);
-                Ok(([0, 1].map(|i| (4.0 * d2[i] - d1[i]) / 3.0), [0, 1].map(|i| (4.0 * s2[i] - s1[i]) / 3.0)))
-            };
-            // The whole span, then parts of it (`stretch_bend`): the whole again from its own
-            // Bezier points, a quarter of it, and a thousandth about its middle. A part's boxes
-            // lie inside the span's and hold the derivatives on the part.
-            let width = b - a;
-            let parts = [
-                (a, b, bend),
-                (a, b, bspline::stretch_bend(degree, &knots, &control, span, a, b)),
-                (a + 0.1 * width, a + 0.35 * width, bspline::stretch_bend(degree, &knots, &control, span, a + 0.1 * width, a + 0.35 * width)),
-                (
-                    a + 0.4995 * width,
-                    a + 0.5005 * width,
-                    bspline::stretch_bend(degree, &knots, &control, span, a + 0.4995 * width, a + 0.5005 * width),
-                ),
-            ];
-            for (lo, hi, part) in parts {
-                assert!(part.second_size <= bend.second_size, "degree {degree}, span {span}, [{lo}, {hi}]: {part:?} against {bend:?}");
-                for (inner, outer) in part.first.into_iter().chain(part.second).zip(bend.first.into_iter().chain(bend.second)) {
-                    assert!(inner.lo >= outer.lo && inner.hi <= outer.hi, "degree {degree}, span {span}, [{lo}, {hi}]: {inner:?} in {outer:?}");
-                }
-                for k in 0..50 {
-                    let t = lo + (hi - lo) * (f64::from(k) + 0.5) / 50.0;
-                    // The differences need room on both sides inside the span.
-                    if t < a + width / 16.0 || t > b - width / 16.0 {
-                        continue;
-                    }
-                    let (first, second) = derivatives(t)?;
-                    for (values, boxes, name) in [(first, part.first, "first"), (second, part.second, "second")] {
-                        for (v, iv) in values.into_iter().zip(boxes) {
-                            let slack = 1e-7 * iv.mag() + 1e-9;
-                            assert!(
-                                (iv.lo - slack..=iv.hi + slack).contains(&v),
-                                "degree {degree}, span {span}, [{lo}, {hi}] at {t}: {name} {v} \
-                                 outside {iv:?}"
-                            );
-                            looked += 1;
+    let splines: Vec<(usize, Vec<f64>, Vec<Point>)> = (0..180)
+        .map(|round| {
+            let degree = 1 + round % bspline::MAX_DEGREE;
+            let spans = 1 + dice.roll() % 4;
+            let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 1.0);
+            (degree, knots, control)
+        })
+        .collect();
+    let workers = 4;
+    let chunk = splines.len().div_ceil(workers);
+    let looked: crate::Result<usize> = std::thread::scope(|sc| {
+        let handles: Vec<_> = splines
+            .chunks(chunk)
+            .map(|slice| {
+                sc.spawn(move || -> crate::Result<usize> {
+                    let mut local_looked = 0_usize;
+                    for (degree, knots, control) in slice {
+                        let degree = *degree;
+                        let point = |t: f64| bspline::point(degree, knots, control, t);
+                        let (h1, h2) = ((2f64).det_powi(-12), if degree <= 5 { (2f64).det_powi(-7) } else { (2f64).det_powi(-9) });
+                        for span in degree..control.len() {
+                            let (a, b) = (knots[span], knots[span + 1]);
+                            if !(a < b) {
+                                continue;
+                            }
+                            let bend = bspline::span_bend(degree, knots, control, span);
+                            let rounding = bspline::span_rounding(degree, control, span);
+                            assert!(rounding > 0.0 && rounding.is_finite(), "degree {degree}, span {span}: {rounding}");
+                            // The first and second derivative at `t`, by Richardson's central differences.
+                            let derivatives = |t: f64| -> crate::Result<(Point, Point)> {
+                                let p = point(t)?;
+                                let first_at = |h: f64| -> crate::Result<Point> {
+                                    let (u, v) = (point(t + h)?, point(t - h)?);
+                                    Ok([(u[0] - v[0]) / (2.0 * h), (u[1] - v[1]) / (2.0 * h)])
+                                };
+                                let second_at = |h: f64| -> crate::Result<Point> {
+                                    let (u, v) = (point(t + h)?, point(t - h)?);
+                                    Ok([(u[0] - 2.0 * p[0] + v[0]) / (h * h), (u[1] - 2.0 * p[1] + v[1]) / (h * h)])
+                                };
+                                let (d1, d2) = (first_at(h1)?, first_at(h1 / 2.0)?);
+                                let (s1, s2) = (second_at(h2)?, second_at(h2 / 2.0)?);
+                                Ok(([0, 1].map(|i| (4.0 * d2[i] - d1[i]) / 3.0), [0, 1].map(|i| (4.0 * s2[i] - s1[i]) / 3.0)))
+                            };
+                            // The whole span, then parts of it (`stretch_bend`): the whole again from its own
+                            // Bezier points, a quarter of it, and a thousandth about its middle. A part's boxes
+                            // lie inside the span's and hold the derivatives on the part.
+                            let width = b - a;
+                            let parts = [
+                                (a, b, bend),
+                                (a, b, bspline::stretch_bend(degree, knots, control, span, a, b)),
+                                (
+                                    a + 0.1 * width,
+                                    a + 0.35 * width,
+                                    bspline::stretch_bend(degree, knots, control, span, a + 0.1 * width, a + 0.35 * width),
+                                ),
+                                (
+                                    a + 0.4995 * width,
+                                    a + 0.5005 * width,
+                                    bspline::stretch_bend(degree, knots, control, span, a + 0.4995 * width, a + 0.5005 * width),
+                                ),
+                            ];
+                            for (lo, hi, part) in parts {
+                                assert!(
+                                    part.second_size <= bend.second_size,
+                                    "degree {degree}, span {span}, [{lo}, {hi}]: {part:?} against {bend:?}"
+                                );
+                                for (inner, outer) in part.first.into_iter().chain(part.second).zip(bend.first.into_iter().chain(bend.second)) {
+                                    assert!(
+                                        inner.lo >= outer.lo && inner.hi <= outer.hi,
+                                        "degree {degree}, span {span}, [{lo}, {hi}]: {inner:?} in {outer:?}"
+                                    );
+                                }
+                                for k in 0..50 {
+                                    let t = lo + (hi - lo) * (f64::from(k) + 0.5) / 50.0;
+                                    // The differences need room on both sides inside the span.
+                                    if t < a + width / 16.0 || t > b - width / 16.0 {
+                                        continue;
+                                    }
+                                    let (first, second) = derivatives(t)?;
+                                    for (values, boxes, name) in [(first, part.first, "first"), (second, part.second, "second")] {
+                                        for (v, iv) in values.into_iter().zip(boxes) {
+                                            let slack = 1e-7 * iv.mag() + 1e-9;
+                                            assert!(
+                                                (iv.lo - slack..=iv.hi + slack).contains(&v),
+                                                "degree {degree}, span {span}, [{lo}, {hi}] at {t}: {name} {v} \
+                                                 outside {iv:?}"
+                                            );
+                                            local_looked += 1;
+                                        }
+                                    }
+                                    let size = second[0].det_hypot(second[1]);
+                                    assert!(
+                                        size <= part.second_size * (1.0 + 1e-7) + 1e-9,
+                                        "degree {degree}, span {span}, [{lo}, {hi}] at {t}: {size} above {}",
+                                        part.second_size
+                                    );
+                                }
+                            }
                         }
                     }
-                    let size = second[0].det_hypot(second[1]);
-                    assert!(
-                        size <= part.second_size * (1.0 + 1e-7) + 1e-9,
-                        "degree {degree}, span {span}, [{lo}, {hi}] at {t}: {size} above {}",
-                        part.second_size
-                    );
-                }
-            }
+                    Ok(local_looked)
+                })
+            })
+            .collect();
+        let mut total = 0_usize;
+        for h in handles {
+            total += h.join().unwrap()?;
         }
-    }
+        Ok(total)
+    });
+    let looked = looked?;
     assert!(looked > 100_000, "{looked}");
     // What is not a part of its span proves nothing.
     let (degree, knots, control) = arc_like();
@@ -905,6 +973,18 @@ struct Growth {
 }
 
 impl Growth {
+    fn merge(&mut self, other: Growth) {
+        self.spans += other.spans;
+        self.grew += other.grew;
+        self.skipped += other.skipped;
+        if other.largest.0 > self.largest.0 {
+            self.largest = other.largest;
+        }
+        self.refused.extend(other.refused);
+        self.coarser.extend(other.coarser);
+        self.too_many.extend(other.too_many);
+    }
+
     /// Every span of a spline at a tolerance: the old sampling and the proved chain.
     fn spans_of(&mut self, name: &str, degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> crate::Result<()> {
         let spline = lift(bspline::Checked::new(degree, knots, control))?;
@@ -951,20 +1031,15 @@ impl Growth {
 #[test]
 fn spline_chains_are_never_coarser() -> crate::Result<()> {
     const TOLERANCES: [f64; 3] = [1e-2, 1e-4, 1e-6];
-    let mut growth = Growth::default();
-    let (degree, knots, control) = arc_like();
-    for tolerance in TOLERANCES {
-        growth.spans_of("arc-like", degree, &knots, &control, tolerance)?;
-    }
     let mut dice = Dice(0x5C5);
-    for round in 0..300 {
-        let degree = 2 + round % 8;
-        let spans = 1 + dice.roll() % 4;
-        let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 0.1);
-        for tolerance in TOLERANCES {
-            growth.spans_of("random", degree, &knots, &control, tolerance)?;
-        }
-    }
+    let randoms: Vec<(usize, Vec<f64>, Vec<Point>)> = (0..300)
+        .map(|round| {
+            let degree = 2 + round % 8;
+            let spans = 1 + dice.roll() % 4;
+            let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 0.1);
+            (degree, knots, control)
+        })
+        .collect();
     let shaft_of = |module: f64, teeth: u32| External {
         module,
         teeth,
@@ -975,19 +1050,50 @@ fn spline_chains_are_never_coarser() -> crate::Result<()> {
         tool_tip_radius: 0.3,
         thinning: 0.0,
     };
-    let sources = [shaft_of(2.0, 20).outline(1e-5)?, shaft_of(3.0, 7).outline(1e-5)?, hub_for(&shaft(), &fit())?.outline(1e-5)?];
-    let mut pieces = 0;
-    for source in &sources {
-        let splines = fitted(source, 1e-3)?;
-        for piece in splines.tooth() {
-            if let Piece::Spline { degree, knots, control, .. } = piece {
-                pieces += 1;
-                for tolerance in TOLERANCES {
-                    growth.spans_of("fitted", *degree, knots, control, tolerance)?;
+    let (growth, pieces) = std::thread::scope(|sc| -> crate::Result<(Growth, usize)> {
+        let workers = 3;
+        let chunk = randoms.len().div_ceil(workers);
+        let h_rand: Vec<_> = randoms
+            .chunks(chunk)
+            .map(|slice| {
+                sc.spawn(move || -> crate::Result<Growth> {
+                    let mut g = Growth::default();
+                    for (degree, knots, control) in slice {
+                        for tolerance in TOLERANCES {
+                            g.spans_of("random", *degree, knots, control, tolerance)?;
+                        }
+                    }
+                    Ok(g)
+                })
+            })
+            .collect();
+        let h_fitted = sc.spawn(|| -> crate::Result<(Growth, usize)> {
+            let mut g = Growth::default();
+            let (degree, knots, control) = arc_like();
+            for tolerance in TOLERANCES {
+                g.spans_of("arc-like", degree, &knots, &control, tolerance)?;
+            }
+            let sources = [shaft_of(2.0, 20).outline(1e-5)?, shaft_of(3.0, 7).outline(1e-5)?, hub_for(&shaft(), &fit())?.outline(1e-5)?];
+            let mut pieces = 0;
+            for source in &sources {
+                let splines = fitted(source, 1e-3)?;
+                for piece in splines.tooth() {
+                    if let Piece::Spline { degree, knots, control, .. } = piece {
+                        pieces += 1;
+                        for tolerance in TOLERANCES {
+                            g.spans_of("fitted", *degree, knots, control, tolerance)?;
+                        }
+                    }
                 }
             }
+            Ok((g, pieces))
+        });
+        let (mut growth, pieces) = h_fitted.join().unwrap()?;
+        for h in h_rand {
+            growth.merge(h.join().unwrap()?);
         }
-    }
+        Ok((growth, pieces))
+    })?;
     assert!(pieces > 0 && growth.spans > 1000, "{pieces} {}", growth.spans);
     assert!(
         growth.refused.is_empty() && growth.coarser.is_empty() && growth.too_many.is_empty(),
