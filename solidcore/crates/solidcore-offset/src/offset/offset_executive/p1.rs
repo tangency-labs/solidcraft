@@ -1627,13 +1627,18 @@ impl OffsetExecutive {
             };
             // an edge whose decision fails is not decided: it keeps the
             // bridge, and the shell is refused for nothing the bridge needs
-            let met =
-                match super::reach::opening_crossing(kernel, original, at.open_use, &moved, &inset)
-                {
-                    Ok(met) => met,
-                    Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                    Err(_) => None,
-                };
+            let met = match super::reach::opening_crossing(
+                kernel,
+                original,
+                at.open_use,
+                &moved,
+                &self.shell_faces,
+                &inset,
+            ) {
+                Ok(met) => met,
+                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                Err(_) => None,
+            };
             let Some(met) = met else {
                 continue;
             };

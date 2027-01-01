@@ -20,6 +20,10 @@
 //! otherwise the faces stay as they were. It is decided from the input's geometry, before
 //! anything is offset.
 //!
+//! Pieces on both sides of a seam their surface has stay two faces, and where a closed piece parts
+//! them elsewhere, neither holds the crossing alone. Their joined copy stands too where each holds
+//! it up to the seam and the next from there (solidcraft#46125).
+//!
 //! A shell refused with the pieces joined is made again with them apart
 //! (`shell_brep_simple_reporting`).
 //!
@@ -99,7 +103,7 @@ pub(super) fn join(
     }
     let mut tried: BTreeSet<FaceId> = BTreeSet::new();
     let mut changed = false;
-    let before = crossings(k, source, open, wall)?;
+    let before = crossings(k, source, open, wall, &[])?;
     for met in &before {
         k.check_cancelled(OP)?;
         // a face tried with another wall or another piece is not tried again
@@ -122,6 +126,7 @@ pub(super) fn join(
         // the order the pieces were picked in decides nothing
         let others = pieces.iter().copied().filter(|&f| f != met.open);
         let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
+        let mut in_turn: Option<(Brep, Vec<FaceId>)> = None;
         let own = std::iter::once(met.open).chain(others);
         let tries = own.map(|on| (on, false)).chain([(met.open, true)]);
         let exact = k.whole_rims.taken() && !lacking(&before, &pieces).is_empty();
@@ -140,8 +145,14 @@ pub(super) fn join(
                 .copied()
                 .filter(|&f| trial.face(f).is_ok())
                 .collect();
-            let after = crossings(k, &mut trial, &now, wall)?;
+            let after = crossings(k, &mut trial, &now, wall, &[])?;
             if !improves(&before, &after, &pieces) {
+                if in_turn.is_none() && k.whole_rims.taken() {
+                    let together = crossings(k, &mut trial, &now, wall, &now)?;
+                    if lacking(&together, &pieces).is_empty() {
+                        in_turn = Some((trial, now));
+                    }
+                }
                 continue;
             }
             let lack = lacking(&after, &pieces).len();
@@ -155,7 +166,7 @@ pub(super) fn join(
                 break;
             }
         }
-        if let Some((_, trial, now)) = best {
+        if let Some((trial, now)) = best.map(|(_, trial, now)| (trial, now)).or(in_turn) {
             *source = trial;
             *open = now;
             changed = true;
@@ -181,8 +192,14 @@ fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`
 /// is certified to cross that face's surface on the face's side ([`opening_crossing`]), edge by
-/// edge.
-fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<Met>> {
+/// edge. The faces `in_turn` may take a crossing on from one another.
+fn crossings(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    in_turn: &[FaceId],
+) -> Result<Vec<Met>> {
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
     let mut found = Vec::new();
     for at in smooth_openings(k, b, open, tangency)? {
@@ -198,7 +215,8 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
         let Some(moved) = inset(b, at.wall)? else {
             continue;
         };
-        if let Some(Some(met)) = ignored(opening_crossing(k, b, at.open_use, &moved, &inset))? {
+        let met = opening_crossing(k, b, at.open_use, &moved, in_turn, &inset);
+        if let Some(Some(met)) = ignored(met)? {
             found.push(Met {
                 open: at.open,
                 wall: at.wall,
