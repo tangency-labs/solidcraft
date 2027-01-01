@@ -41,6 +41,10 @@ pub enum FilletTurn {
     MitreFirst,
 }
 
+/// How far a blend surface's boundary may lie from the edges it was built on (mm): solidcore
+/// rebuilds a blend farther off on more stations, and a feature warns only of a gap past it.
+pub const BLEND_FIT: f64 = 1e-3;
+
 /// What a lone constant-radius round bigger than a face beside its edge does at that face's far
 /// edge (#30466).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
