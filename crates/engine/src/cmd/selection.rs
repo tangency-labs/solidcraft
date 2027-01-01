@@ -87,8 +87,16 @@ pub(crate) fn shape_picks(s: &Session) -> HashSet<ShapeKey> {
         .collect()
 }
 
-/// A body's face or edge names before and after a command.
-type Renamed = (Arc<Vec<String>>, Arc<Vec<String>>);
+/// A changed body's face or edge names before and after a command, and what its edges are now,
+/// each worked out once for all its picks.
+struct Renamed {
+    old: Arc<Vec<String>>,
+    new: Arc<Vec<String>>,
+    /// The edges' lines as drawn; none for faces.
+    lines: Vec<Vec<Vec3>>,
+    /// The edges measured, only once a pick is off its edge.
+    edges: Option<Vec<solidcraft_kernel::EdgeInfo>>,
+}
 
 /// Whether two face names are pieces of one face: they differ only in their `#[…]` parts, which a
 /// split adds or rewrites. A copy's suffix and a piece's number stay part of the name.
@@ -135,9 +143,10 @@ pub(crate) fn follow_picks(s: &mut Session, before: &solidcraft_doc::ModelState,
                 return None;
             }
             let names = |b| if face { solidcraft_doc::naming::face_names(b) } else { Arc::new(solidcraft_doc::naming::edge_names(b)) };
-            Some((names(old), names(new)))
+            let lines = if face { Vec::new() } else { new.body.edge_polylines(super::edit::edge_chord(new)).ok()? };
+            Some(Renamed { old: names(old), new: names(new), lines, edges: None })
         });
-        let (Some((old, new)), Some(b)) = (known, after.body(body)) else { return true };
+        let (Some(Renamed { old, new, lines, edges }), Some(b)) = (known, after.body(body)) else { return true };
         let Some(name) = old.get(*index).filter(|n| !n.is_empty()) else { return true };
         let now = if new.get(*index) == Some(name) {
             *index
@@ -168,13 +177,16 @@ pub(crate) fn follow_picks(s: &mut Session, before: &solidcraft_doc::ModelState,
             {
                 *point = on;
             }
-        } else if let Ok(edges) = b.body.edges(super::edit::edge_chord(b))
-            && let Some(edge) = edges.into_iter().find(|e| e.index == now)
+        } else {
             // An edge line is within its chord of the exact curve.
-            && !edge.points.windows(2).any(|w| matches!(w, [a, z] if point.dist_to_segment(*a, *z) <= super::edit::edge_chord(b)))
-            && edge.mid.is_finite()
-        {
-            *point = edge.mid;
+            let near = super::edit::edge_chord(b);
+            let on = lines.get(now).is_some_and(|line| line.windows(2).any(|w| matches!(w, [a, z] if point.dist_to_segment(*a, *z) <= near)));
+            if !on
+                && let Some(edge) = edges.get_or_insert_with(|| b.body.edges(near).unwrap_or_default()).iter().find(|e| e.index == now)
+                && edge.mid.is_finite()
+            {
+                *point = edge.mid;
+            }
         }
         true
     });
