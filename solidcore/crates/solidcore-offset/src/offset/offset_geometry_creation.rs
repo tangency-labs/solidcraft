@@ -1109,11 +1109,11 @@ pub trait OffsetExecutive<O> {
     }
     /// Notes that an edge was ended so; nothing unless the adapter keeps it.
     fn note_blunt_end(&mut self) {}
-    /// Not upstream (solidcraft#46116): whether the corner of two walls on a smooth edge that stays
-    /// may open beside that edge ([`OffsetGeometryCreation::end_beside_smooth_edge`]); `true` unless
-    /// the adapter says not.
-    fn opens_beside_smooth_edges(&self) -> bool {
-        true
+    /// Not upstream (solidcraft#46116): the corner of two walls on a smooth edge that stays is left
+    /// on that edge where it would open by this much or less beside it
+    /// ([`OffsetGeometryCreation::end_beside_smooth_edge`]); 0 unless the adapter says more.
+    fn left_on_smooth_edges(&self) -> f64 {
+        0.0
     }
     /// Notes that one did, its two ends `apart` along that edge; nothing unless the adapter keeps it.
     fn note_opened_beside_smooth_edge(&mut self, _apart: f64) {}
@@ -10109,7 +10109,7 @@ impl OffsetGeometryCreation {
         base_edgeuse: O,
         base_vertex: O,
     ) -> Result<Option<BesideSmoothEdge<O>>> {
-        if !executive.is_local_operation() || !executive.opens_beside_smooth_edges() {
+        if !executive.is_local_operation() {
             return Ok(None);
         }
         let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
@@ -10207,7 +10207,11 @@ impl OffsetGeometryCreation {
             *at = nearest;
         }
         let apart = (reached[0] - reached[1]).abs();
-        if apart <= 10.0 * self.this_approx_tol_3d {
+        if apart
+            <= executive
+                .left_on_smooth_edges()
+                .max(10.0 * self.this_approx_tol_3d)
+        {
             return Ok(None);
         }
         // the wall the smooth edge ends on, with the edge that ends there too, and the half the

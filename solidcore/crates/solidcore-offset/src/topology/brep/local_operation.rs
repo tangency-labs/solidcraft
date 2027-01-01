@@ -2270,11 +2270,11 @@ pub(crate) struct Moves {
     pub rigid: bool,
 }
 
-/// The most (mm) that the corners of a refused local operation may have opened beside a smooth edge
-/// that stays, for it to be made with them left on that edge. What then stands in front of a moved
-/// wall is a strip this long at most, and as the two halves beside the edge turn by 0.5 degrees at
-/// most, less than 0.0001 high. Of 2,000 parts, those built right only so opened by 0.0055 at most,
-/// and those left with a step to see by 1 or more.
+/// A corner that opens by this much (mm) or less beside a smooth edge that stays, along that edge, is
+/// left on it where a local operation is refused with it open. What can then stand in front of the
+/// moved wall is less than 0.0004 high where the two walls turn by 14 degrees, as in solidcraft#46116,
+/// and less than 0.003 where they turn by 2. Of 2,000 parts, those built right only so opened by 0.0055
+/// at most.
 const SLIGHTLY_OPENED: f64 = 0.01;
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole
@@ -2287,17 +2287,17 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     moves: Moves,
 ) -> Result<bool> {
-    let opened = Cell::new(0.0);
+    let opened = Cell::new(f64::INFINITY);
     let same = surfaces.clone();
     let first = every_attempt(k, b, faces, surfaces, notifications, moves, Some(&opened));
     let refused = match first {
-        Err(e) if opened.get() > 0.0 && opened.get() <= SLIGHTLY_OPENED && !e.is_cancelled() => e,
+        Err(e) if opened.get() <= SLIGHTLY_OPENED && !e.is_cancelled() => e,
         done => return done,
     };
     // (not upstream, solidcraft#46116) a corner that opens beside a smooth edge that stays has an edge
     // between its two ends, too short for the checks where a wall moves by a few microns there.
-    // Refused with one, the operation is made with the corner left on that edge, as it was before.
-    // Where a corner opened by more, that could leave a step in front of the wall.
+    // Refused with one, the operation is made with such corners left on that edge, as they were before.
+    // Those that open wider open again, as else a step could stand in front of the wall.
     match every_attempt(k, b, faces, same, notifications, moves, None) {
         Err(e) if !e.is_cancelled() => Err(refused),
         done => done,
@@ -2473,7 +2473,8 @@ struct How<'a> {
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
     /// Set by any attempt: how far the corner of two walls on a smooth edge that stays opened beside
-    /// that edge at most (solidcraft#46116), 0 where none did. `None`: no corner may.
+    /// that edge, the least of them (solidcraft#46116). `None`: one that would by [`SLIGHTLY_OPENED`]
+    /// or less is left on the edge.
     opened_beside: Option<&'a Cell<f64>>,
 }
 
@@ -2930,7 +2931,7 @@ fn local_operation_on(
         executive.set_exact_blunt_ends();
     }
     if how.opened_beside.is_none() {
-        executive.set_corners_stay_on_smooth_edges();
+        executive.set_left_on_smooth_edges(SLIGHTLY_OPENED);
     }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
@@ -2965,7 +2966,7 @@ fn local_operation_on(
         how.closed_a_recess.set(executive.closed_a_recess());
     }
     if let Some(opened) = how.opened_beside {
-        opened.set(opened.get().max(executive.opened_beside_smooth_edge()));
+        opened.set(opened.get().min(executive.opened_beside_smooth_edge()));
     }
     let swallowed = executive.skin_swallowed();
     drop(executive);

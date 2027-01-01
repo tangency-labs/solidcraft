@@ -1098,10 +1098,12 @@ on to the last of them. Nothing is changed there
 `solidcore-ops/src/offset/tests/folded_top.rs`).
 
 Where a wall moves by a few microns at the corner, the edge between the two vertices can be too short
-for the final checks. If the operation is refused and no corner opened by more than 0.01 mm along its
-line, it is run again with the corners left on their lines, as at any other kept tangent edge
-(`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`): the strip above is less than 0.0001 mm high
-then (`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`).
+for the final checks. If the operation is refused with a corner opened by 0.01 mm or less along its
+line, it is run again with such corners left on their lines, as at any other kept tangent edge
+(`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees, the strip
+above is less than 0.0004 mm high then. Corners that open wider open in that run too
+(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
+`a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`).
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as

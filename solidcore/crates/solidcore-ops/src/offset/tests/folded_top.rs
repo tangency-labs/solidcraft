@@ -355,9 +355,10 @@ fn a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved() {
     all_as_by_hand(&parts, &[&[2]], &moves);
 }
 
-/// The second wall moved over a floor folded by more than the tangency tolerance: out by less than a
-/// micron, and drafted about a height just above the corner, where it goes out by 0.0005. At the floor
-/// the corner opens as it did before, so the body has a face more than it had.
+/// The second wall moved over a folded floor: out by less than a micron, and drafted about a height
+/// just above the corner, where it goes out by 0.0005. Over a floor folded by more than the tangency
+/// tolerance the corner opens there as it did before. Over one folded by less, the corner on the floor
+/// has to open beside its edge while the one on the top stays. The body has a face more than it had.
 #[test]
 fn a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor() {
     all_fixes();
@@ -376,11 +377,13 @@ fn a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor() 
     };
     let by_hand = over(5.0).by_hand(&[2], drafted);
     assert!((by_hand - 55_041.017).abs() < 1e-3, "{by_hand}");
+    let by_hand = over(-0.4).by_hand(&[2], drafted);
+    assert!((by_hand - 56_299.896).abs() < 1e-3, "{by_hand}");
     let out = [5.0, -3.0, 0.8]
         .into_iter()
         .flat_map(|bend| [0.0006, 0.0008].map(|d| (bend, Move::Offset(-d))));
     let mut said = Vec::new();
-    for (bend, by) in out.chain([(5.0, drafted)]) {
+    for (bend, by) in out.chain([(5.0, drafted), (-0.4, drafted)]) {
         let part = over(bend);
         let b = part.build();
         let made = part.moved(&b, &[2], by);
