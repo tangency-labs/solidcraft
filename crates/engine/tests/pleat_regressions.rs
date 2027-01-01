@@ -63,13 +63,8 @@ fn mirrored_pleat_joins_into_a_thick_case_wall() {
 /// they meet had folded faces (#1667).
 #[test]
 fn pleat_built_at_the_far_end_joins_the_finished_case() {
-    let mut script: Value = serde_json::from_str(include_str!("../../../examples/regressions/battery_case_pleats.json")).unwrap();
-    // Build directly at wall = 3 mm instead of building all 18 features at 3.5 mm and immediately rebuilding at 3 mm.
-    let wall_cmd =
-        script["commands"].as_array_mut().unwrap().iter_mut().find(|c| c["command"] == "parameters.add" && c["params"]["name"] == "wall").unwrap();
-    wall_cmd["params"]["expression"] = json!("3 mm");
-    let mut s = crate::session();
-    s.run_script(&script).unwrap();
+    let mut s = replay(include_str!("../../../examples/regressions/battery_case_pleats.json"));
+    s.execute("parameters.change", &json!({"name": "wall", "expression": "3 mm"})).unwrap();
     let errors = feature_errors(&s);
     assert!(errors.is_empty(), "{errors:?}");
     // The case with the mirrored pleat, which the direct build must match.

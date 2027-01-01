@@ -315,25 +315,25 @@ fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
         assert!(solidcraft_io::read_design_geometry(&bytes).is_some(), "{}", path.display());
         size
     };
-    let specs: [(Option<u64>, PathBuf); 4] =
-        [(Some(1), dir.join("level-1.sc")), (Some(6), dir.join("level-6.sc")), (Some(9), dir.join("level-9.sc")), (None, dir.join("plain.sc"))];
-    let sizes = crate::run_parallel(specs.len(), |i| {
-        let (level, path) = &specs[i];
+    let specs: [(u64, PathBuf, Option<PathBuf>); 3] =
+        [(1, dir.join("level-1.sc"), None), (6, dir.join("level-6.sc"), None), (9, dir.join("level-9.sc"), Some(dir.join("plain.sc")))];
+    let results = crate::run_parallel(specs.len(), |i| {
+        let (level, path, plain_path) = &specs[i];
         let mut s_run = s.scratch();
-        let params = match level {
-            Some(l) => json!({"path": path, "cache_level": l}),
-            None => json!({"path": path}),
-        };
-        let reply = s_run.execute("file.save_as", &params).unwrap_or_else(|e| panic!("{e}"));
-        if level.is_some() {
-            let mut keys: Vec<_> = reply.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-            keys.sort();
-            assert_eq!(keys, ["bytes", "name", "path", "print_faces_left_out"], "{reply}");
-        }
-        saved_model(&s_run, path)
+        let reply = s_run.execute("file.save_as", &json!({"path": path, "cache_level": level})).unwrap_or_else(|e| panic!("{e}"));
+        let mut keys: Vec<_> = reply.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        keys.sort();
+        assert_eq!(keys, ["bytes", "name", "path", "print_faces_left_out"], "{reply}");
+        let level_size = saved_model(&s_run, path);
+        let plain_size = plain_path.as_ref().map(|plain| {
+            s_run.execute("file.save_as", &json!({"path": plain})).unwrap_or_else(|e| panic!("{e}"));
+            saved_model(&s_run, plain)
+        });
+        (level_size, plain_size)
     });
+    let sizes: Vec<u64> = results.iter().map(|(size, _)| *size).collect();
     assert!(sizes[0] > sizes[1] && sizes[1] >= sizes[2], "{sizes:?}");
-    assert_eq!(sizes[3], sizes[1], "a save without a level is at the default, 6");
+    assert_eq!(results[2].1.unwrap(), sizes[1], "a save without a level is at the default, 6");
     let refused = dir.join("refused.sc");
     for level in [json!(0), json!(10), json!(-1), json!(6.5), json!("9"), json!(true)] {
         for command in ["file.save", "file.save_as"] {
