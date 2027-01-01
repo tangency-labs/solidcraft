@@ -512,18 +512,57 @@ fn boss_taper(
         let t = edge::interval(b, e)?.mid();
         let (_, outward) = chamfer_side::outward(k, b, eu, t)?;
         let signed = if outward.dot(up) < 0.0 { -angle } else { angle };
-        if !signed.is_finite() || common.is_some_and(|previous| (previous - signed).abs() > slack) {
+        // every wall against the one draft returned, so that differences do not add up
+        let draft = *common.get_or_insert(signed);
+        if !signed.is_finite() || (draft - signed).abs() > slack {
             return Ok(None);
         }
-        common = Some(signed);
     }
     Ok(common)
 }
 
+/// How far `sheet` reaches from `at` along the unit `onward`, measured on a copy of it in a frame
+/// whose third axis is `onward`: a box along the world's axes would reach further for a body that
+/// is turned, and the walls of a boss would be continued past their apex.
+fn sheet_reach(k: &mut Kernel, sheet: &Brep, at: Point3, onward: Vec3) -> Result<f64> {
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::topology::brep::{p2::ArenaNotifyState, p3::copy_brep, p5::transform};
+
+    let spare = if onward.x.abs() < 0.5 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let Some([_, x, y]) = crate::geom::affine_fit::frame(onward, spare) else {
+        return Err(invalid("a boss's walls are continued along no direction"));
+    };
+    let mut state = ArenaNotifyState::new(sheet);
+    let mut env = state.env(None);
+    let mut turned = copy_brep(
+        k,
+        &mut env,
+        sheet,
+        &crate::topology::loopuse::notify_ref,
+        None,
+        None,
+        true,
+        true,
+    )?;
+    let frame = Axis2Placement::new(at, x, y);
+    transform(k, &mut turned, &frame.invert(), None, false)?;
+    let reach = crate::query::brep::calculate_bounding_box(
+        k,
+        &turned,
+        crate::query::brep::BoundingBoxOptions::default(),
+    )?;
+    Ok(reach.max().z.max(0.0))
+}
+
 /// A shrinking section must retain every wall before any sweep is built. The same trimmed
 /// offsets as the tapered sweep supply the far section and its map back to the footprint.
-/// A circle's radius is checked first: offsets past its centre can otherwise be another
-/// circle, although the continued wall has already passed its apex. A missing or reversed
+/// The radius of an arc that shrinks is checked first: offsets past its centre can otherwise be
+/// another circle, although the continued wall has already passed its apex. An arc that bends
+/// into the section grows instead, and has no apex there. A missing or reversed
 /// line in the far section likewise means a wall has closed inside the required depth.
 fn taper_section_survives(
     k: &Kernel,
@@ -542,13 +581,6 @@ fn taper_section_survives(
         return Ok(true);
     }
     let offset = depth * crate::math::det::tan(angle);
-    for curve in curves {
-        if let CurveKind::Ellipse(circle) = curve.kind() {
-            if circle.radius() <= offset + tol {
-                return Ok(false);
-            }
-        }
-    }
     let owned = curves
         .iter()
         .map(|c| c.copy(k).map(Some))
@@ -561,6 +593,26 @@ fn taper_section_survives(
         OffsetDirection::RightHandSide
     };
     let composite = CompositeCurve::with_curves(3, chained, true, None, None)?;
+    for segment in composite.segments() {
+        let CurveKind::Ellipse(circle) = segment.curve.kind() else {
+            continue;
+        };
+        if circle.radius() > offset + tol {
+            continue;
+        }
+        let ivl = segment.curve.natural_interval();
+        let v = segment.curve.evaluate(k, ivl.min(), 1, true, true)?;
+        let (Some(&start), Some(&along)) = (v.first(), v.get(1)) else {
+            return Ok(false);
+        };
+        let along = if segment.same_sense { along } else { -along };
+        // the arc turns with the section (and shrinks with it) where its centre is on the
+        // section's side of it
+        let inward = normal.cross(along);
+        if (circle.position().origin() - start).dot(inward) > 0.0 {
+            return Ok(false);
+        }
+    }
     let far = composite.create_trimmed_offsets(
         k,
         side,
@@ -1731,7 +1783,7 @@ fn sweep_tapered_walls(
         EdgeMatching::Exact,
     )? {
         TaperExtrude::Solid(walls) => walls,
-        TaperExtrude::Refused(_) => return Err(not_built(KeepStop::WallsNotUpright)),
+        TaperExtrude::Refused(_) => return Err(not_built(KeepStop::TaperNotContinued)),
     };
     let faces = crate::topology::brep::p1::faces(&walls, None)?;
     let editing = sheet.editing_enabled();
@@ -2427,25 +2479,13 @@ impl FilletSession<'_> {
             // The straight path keeps its original extent. A drafted continuation needs only
             // to pass the sheet: adding its whole diagonal can consume a shrinking footprint
             // even though the band lies well before its apex.
-            let taper_depth = corners
-                .iter()
-                .map(|&corner| (corner - at).dot(onward))
-                .fold(0.0_f64, f64::max)
-                + 10.0 * tol;
             let taper = match taper {
-                Some(angle)
-                    if taper_section_survives(
-                        k,
-                        &rim_curves,
-                        onward,
-                        taper_depth,
-                        -angle,
-                        tol,
-                    )? =>
-                {
-                    Some(angle)
+                Some(angle) => {
+                    let reach = sheet_reach(k, sheet, at, onward)? + 10.0 * tol;
+                    taper_section_survives(k, &rim_curves, onward, reach, -angle, tol)?
+                        .then_some((angle, reach))
                 }
-                _ => None,
+                None => None,
             };
             let leaning = if is_upright || taper.is_some() {
                 Vec::new()
@@ -2474,8 +2514,8 @@ impl FilletSession<'_> {
             // copied into the sheet with their own topology (`sweep_walls`).
             let swept = match taper {
                 None => sweep_walls(k, sheet, profile, onward, depth)?,
-                Some(angle) => {
-                    sweep_tapered_walls(k, sheet, &profile, onward, taper_depth, -angle)?
+                Some((angle, reach)) => {
+                    sweep_tapered_walls(k, sheet, &profile, onward, reach, -angle)?
                 }
             };
             features.push(Feature {
@@ -3156,6 +3196,31 @@ mod lean_tests {
             .collect();
         assert!(taper_section_survives(&k, &square, -Vec3::Z, 2.0, angle, 1e-5).unwrap());
         assert!(!taper_section_survives(&k, &square, -Vec3::Z, 8.0, angle, 1e-5).unwrap());
+        // The same square with a half circle of radius 0.05 cut into its bottom side. At an
+        // inset of 2 tan(4°) = 0.14 that arc has grown to 0.19: it has no apex.
+        let mut notch = Curve::from(
+            crate::primitive::api_curves::create_analytic_circle(
+                &k,
+                Point3::new(0.0, -0.5, 0.0),
+                0.05,
+            )
+            .unwrap(),
+        );
+        let whole = notch.natural_interval();
+        let mut upper =
+            crate::geom::extent1d::Extent1d::from_min_max(whole.min(), whole.evaluate(0.5));
+        notch.trim(&k, &mut upper, TrimMode::Notify).unwrap();
+        let line = |a: Point3, b: Point3| Curve::from(create_line_segment(a, b).unwrap());
+        let [p, q, r, s] = points;
+        let notched = [
+            line(p, Point3::new(-0.05, -0.5, 0.0)),
+            notch,
+            line(Point3::new(0.05, -0.5, 0.0), q),
+            line(q, r),
+            line(r, s),
+            line(s, p),
+        ];
+        assert!(taper_section_survives(&k, &notched, -Vec3::Z, 2.0, angle, 1e-5).unwrap());
     }
 
     #[test]

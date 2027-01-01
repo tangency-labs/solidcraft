@@ -456,6 +456,7 @@ fn tapered_pin_plate(
     pin_first: bool,
     square: bool,
     top_radius: f64,
+    turn: f64,
 ) -> (f64, usize, usize) {
     use solidcore::curve::composite_curve::OffsetCornerType;
     use solidcore::curve::curve::Curve;
@@ -494,12 +495,22 @@ fn tapered_pin_plate(
     } else {
         create_cone(&mut k, Point3::new(0.0, -9.0, 6.5), 0.5, top_radius, 6.0).unwrap()
     };
+    // turned about Y: the edge that is blended stays at y = -10
+    let (sin, cos) = (det::sin(turn), det::cos(turn));
+    let on_edge = Point3::new(10.0 * cos + 8.0 * sin, -10.0, 8.0 * cos - 10.0 * sin);
+    let mut pin = pin;
+    if turn != 0.0 {
+        let by = Axis2Placement::new(Point3::ZERO, Vec3::new(cos, 0.0, -sin), Vec3::Y);
+        for body in [&mut plate, &mut pin] {
+            solidcore::topology::brep::p5::transform(&mut k, body, &by, None, false).unwrap();
+        }
+    }
     if pin_first {
         plate = boolean_union(&mut k, plate, pin).unwrap();
-        let e = pick(&k, &plate, Point3::new(10.0, -10.0, 8.0));
+        let e = pick(&k, &plate, on_edge);
         fillet_edges(&mut k, &mut plate, &[e], 2.0, u32::from(round), 1, 1.0).unwrap();
     } else {
-        let e = pick(&k, &plate, Point3::new(10.0, -10.0, 8.0));
+        let e = pick(&k, &plate, on_edge);
         fillet_edges(&mut k, &mut plate, &[e], 2.0, u32::from(round), 1, 1.0).unwrap();
         plate = boolean_union(&mut k, plate, pin).unwrap();
     }
@@ -533,8 +544,8 @@ fn a_conical_pin_keeps_its_taper_beside_a_chamfer_or_fillet_in_either_order() {
         + frustum(r, 0.0804391, 4.5)
         + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
     for (round, want, carried) in [(false, chamfer, 19), (true, fillet, 18)] {
-        let before = tapered_pin_plate(round, true, false, 0.0804391);
-        let after = tapered_pin_plate(round, false, false, 0.0804391);
+        let before = tapered_pin_plate(round, true, false, 0.0804391, 0.0);
+        let after = tapered_pin_plate(round, false, false, 0.0804391, 0.0);
         // A chamfered/rounded box has seven faces and fifteen edges. Add
         // the cone wall and cap, two closed rims and one seam edge. Where the blend
         // carried the wall down, its foot is in three edges, as an upright pin's.
@@ -559,13 +570,33 @@ fn a_pin_widening_upward_keeps_its_shrinking_continuation_in_either_order() {
         + frustum(r, top, 4.5)
         + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
     for (round, want, carried) in [(false, chamfer, 19), (true, fillet, 18)] {
-        let before = tapered_pin_plate(round, true, false, top);
-        let after = tapered_pin_plate(round, false, false, top);
+        let before = tapered_pin_plate(round, true, false, top, 0.0);
+        let after = tapered_pin_plate(round, false, false, top, 0.0);
         for ((volume, faces, edges), count) in [(before, 20), (after, carried)] {
             assert_near_closed_form(volume, want);
             assert_eq!((faces, edges), (9, count));
         }
         assert_near_closed_form(before.0, after.0);
+    }
+}
+
+/// A plate turned by 45 degrees. The pins' sides meet 8.6 and 4.5 mm below the plate's top: past
+/// the blend's 2 mm, and before the corner of a box round the 40 mm long blend along the world's
+/// axes, which is more than 20 mm down. A turn changes no volume.
+#[test]
+fn a_shrinking_continuation_does_not_depend_on_how_the_body_is_turned() {
+    for (round, top) in [
+        (false, 0.9195609),
+        (true, 0.9195609),
+        (false, 1.5),
+        (true, 1.5),
+    ] {
+        let straight = tapered_pin_plate(round, true, false, top, 0.0);
+        let turned = tapered_pin_plate(round, true, false, top, 45.0_f64.to_radians());
+        assert_near_closed_form(turned.0, straight.0);
+        assert_eq!((turned.1, turned.2), (straight.1, straight.2));
+        let after = tapered_pin_plate(round, false, false, top, 45.0_f64.to_radians());
+        assert_near_closed_form(turned.0, after.0);
     }
 }
 
@@ -581,8 +612,8 @@ fn four_drafted_sides_keep_their_taper_beside_a_chamfer_in_either_order() {
     let oblique_pyramid = (r + q) * (r + q) * (r + q) / scale;
     let tip = 0.0804391_f64 * 0.0804391 * 0.0804391;
     let want = 6320.0 + 4.0 / (3.0 * q) * (oblique_pyramid - tip);
-    let before = tapered_pin_plate(false, true, true, 0.0804391);
-    let after = tapered_pin_plate(false, false, true, 0.0804391);
+    let before = tapered_pin_plate(false, true, true, 0.0804391, 0.0);
+    let after = tapered_pin_plate(false, false, true, 0.0804391, 0.0);
     // Seven plate faces plus four walls and a cap; fifteen plate edges plus
     // four at the foot, four at the top and four joining them. Where the blend
     // carried the walls down, each of the four at the foot is in three, as an
