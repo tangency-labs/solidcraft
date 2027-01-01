@@ -1615,6 +1615,11 @@ fn construction_rows_add_to_the_selection_with_the_add_and_range_keys() {
     click(&mut h, "row:Block", false, false);
     click(&mut h, "row:Mid", true, false);
     assert_eq!(picked(&h), ["Block", "Mid"], "and adds a plane to a body");
+    // The plane row's menu then deletes what is picked, as the Del key does.
+    let mid = h.app.session.doc.features.iter().find(|f| f.name == "Mid").expect("the plane").id;
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Plane { id: mid });
+    let delete = menu.iter().find(|i| i.id == "ui.delete").expect("the plane's menu has Delete");
+    assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)), "the body goes with the plane");
     click(&mut h, "row:Low", false, false);
     click(&mut h, "row:High", false, true);
     assert_eq!(picked(&h), ["High", "Low", "Mid"], "Shift takes the rows between");

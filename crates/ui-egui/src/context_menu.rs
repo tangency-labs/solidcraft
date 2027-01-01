@@ -2497,6 +2497,10 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
     ]);
+    // A plane picked with other things deletes them all, as its row joins their selection.
+    if crate::timeline::selected_feature_ids(app).contains(&id) {
+        delete_selected(app, &mut items);
+    }
     items
 }
 
