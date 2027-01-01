@@ -31,6 +31,7 @@ mod history;
 mod ops;
 mod picks;
 mod primitive;
+mod questions;
 mod read;
 mod refusal;
 mod store;

@@ -9,8 +9,8 @@ use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody, Note,
-    StoredBody,
+    BackendError, BackendId, Exported, HeldBody, HeldCurve, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology,
+    NeutralBody, Note, StoredBody,
 };
 
 use crate::call::with_cx;
@@ -229,6 +229,14 @@ impl HeldBody for ScxBody {
 
     fn to_neutral(&self) -> Option<Result<NeutralBody, BackendError>> {
         Some(self.write_neutral())
+    }
+
+    fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        Some(self.normal(face, point))
+    }
+
+    fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        Some(self.curve(edge).map(|curve| Box::new(curve) as Box<dyn HeldCurve>))
     }
 
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {

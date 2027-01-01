@@ -20,8 +20,10 @@ scx = [
     "dep:scx-boolean",
     "dep:scx-brep",
     "dep:scx-cadir",
+    "dep:scx-curve",
     "dep:scx-make",
     "dep:scx-num",
+    "dep:scx-nurbs",
     "dep:scx-planar",
     "dep:scx-record",
     "dep:scx-repair",
@@ -38,8 +40,10 @@ scx-bodyq = { workspace = true, optional = true }
 scx-boolean = { workspace = true, optional = true }
 scx-brep = { workspace = true, optional = true }
 scx-cadir = { workspace = true, optional = true }
+scx-curve = { workspace = true, optional = true }
 scx-make = { workspace = true, optional = true }
 scx-num = { workspace = true, optional = true }
+scx-nurbs = { workspace = true, optional = true }
 scx-planar = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }
 scx-repair = { workspace = true, optional = true }

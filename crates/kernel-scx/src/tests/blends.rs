@@ -1,7 +1,7 @@
-//! Rounds and chamfers of bodies scx holds.
+//! Rounds and chamfers of bodies scx holds, and the two questions the app asks of an edge before one.
 
 use solidcraft_kernel_api::history::FaceProv;
-use solidcraft_kernel_api::{BlendChoices, ChamferSide, FilletOverflow, FilletTurn, FirstFace};
+use solidcraft_kernel_api::{BlendChoices, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldCurveKind};
 
 use super::*;
 
@@ -105,4 +105,44 @@ fn a_blend_with_no_room_is_too_large() {
     if let Some(fits) = largest {
         rounded(&*body, &[TOP_EDGE], &[fits], BlendChoices::default()).unwrap_or_else(|e| panic!("{fits}: {e}"));
     }
+}
+
+/// The normal of a face at a point of it, out of the material: none off the face, and refused at a
+/// point where the face has none.
+#[test]
+fn a_face_has_its_normal_at_its_own_points() {
+    let body = made(BOX);
+    let edge = body.topology().unwrap().unwrap();
+    let normals: Vec<[f64; 3]> = edge.faces.iter().filter_map(|f| body.face_normal_at(f.id, [11.0, 12.0, 20.0]).unwrap().unwrap()).collect();
+    assert_eq!(normals, [[1.0, 0.0, 0.0]]);
+    assert!(matches!(body.face_normal_at(99, [11.0, 12.0, 20.0]).unwrap(), Err(BackendError::Invalid(_))));
+}
+
+/// The curve of each edge runs from its start to its end, and a rim says what circle it is.
+#[test]
+fn an_edge_has_its_curve() {
+    for body in [made(BOX), made(CYLINDER)] {
+        let (at, m) = (body.topology().unwrap().unwrap(), model(&*body));
+        let corner = |p: [f64; 3]| m.vertices.iter().any(|w| w.point.iter().zip(p).all(|(a, b)| (a - b).abs() <= ROUNDING));
+        for edge in &at.edges {
+            let curve = body.edge_curve(edge.id).unwrap().unwrap();
+            let [start, end] = curve.interval();
+            assert!(start < end && corner(curve.point(start).unwrap()) && corner(curve.point(end).unwrap()), "{curve:?}");
+            assert_eq!(curve.point(f64::NAN), None);
+            let along = curve.tangent(0.5 * (start + end)).unwrap();
+            assert!((along.iter().map(|c| c * c).sum::<f64>() - 1.0).abs() <= ROUNDING, "{along:?}");
+        }
+    }
+    let rod = made(CYLINDER);
+    let edges = rod.topology().unwrap().unwrap().edges;
+    let mut heights = Vec::new();
+    for edge in edges {
+        if let HeldCurveKind::Circle { center, axis, radius, span } = rod.edge_curve(edge.id).unwrap().unwrap().kind() {
+            assert_eq!((center[0], center[1], radius), (1.0, 2.0, 4.0));
+            assert!((axis[2].abs() - 1.0).abs() <= ROUNDING && (span - std::f64::consts::TAU).abs() <= ROUNDING);
+            heights.push(center[2]);
+        }
+    }
+    heights.sort_by(f64::total_cmp);
+    assert_eq!(heights, [3.0, 8.0]);
 }
