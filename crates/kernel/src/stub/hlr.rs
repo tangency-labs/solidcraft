@@ -231,6 +231,14 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
     match def.never {}
 }
 
+/// [`silhouettes`] for one face: no prepared body exists to draw.
+///
+/// # Errors
+/// None: no prepared body exists.
+pub fn face_silhouettes(def: &Prepared, face: usize, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
+    match def.never {}
+}
+
 /// [`silhouettes`] on `workers`: no prepared body exists to draw.
 ///
 /// # Errors

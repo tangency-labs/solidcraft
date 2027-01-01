@@ -1914,6 +1914,36 @@ pub fn silhouettes_on(
     opts: &Options,
     workers: &dyn Workers,
 ) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_needed(def, None, p, view, opts, workers)
+}
+
+/// [`silhouettes_on`] for face `face` alone: the silhouettes that call gives for the face and the
+/// faces it shares them with, those on its surface. The other faces, which [`prepare_face`] keeps
+/// from the calls before, are not traced and do not count against [`Options::max_tracks`].
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes_on(
+    def: &Prepared,
+    face: usize,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
+    let needed: Vec<bool> = (0..def.faces.len()).map(|i| i == face).collect();
+    silhouettes_needed(def, Some(&needed), p, view, opts, workers)
+}
+
+/// [`silhouettes_on`] of the sets with a face `needed` only (all when `None`).
+fn silhouettes_needed(
+    def: &Prepared,
+    needed: Option<&[bool]>,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
     // A view is an orthonormal frame, as View::new makes it.
     let unit = |v: Vec3| v.is_finite() && (v.len() - 1.).abs() < 1e-9;
     if !(unit(view.x)
@@ -1940,7 +1970,7 @@ pub fn silhouettes_on(
     let Some(placed) = local.first() else {
         return Ok(Vec::new());
     };
-    let sets = body_silhouettes(def, placed.local_dir(view.d), None, opts, &ctx, true)?;
+    let sets = body_silhouettes(def, placed.local_dir(view.d), needed, opts, &ctx, true)?;
     let mut tracks = Vec::new();
     for (face, _, bound, sils) in &sets {
         for s in sils {

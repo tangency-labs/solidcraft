@@ -275,8 +275,26 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// # Errors
 /// As [`silhouettes`].
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
-    let found = k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(workers)).map_err(error)?;
-    Ok(found.into_iter().map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points, exact: s.exact }).collect())
+    k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(workers)).map(found).map_err(error)
+}
+
+/// [`silhouettes`] for face `face` alone, with the faces on its surface
+/// ([`solidcore_ops::hlr::face_silhouettes_on`]): the others `def` has are not traced.
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes(def: &Prepared, face: usize, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
+    k::face_silhouettes_on(def, face, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(&Threads))
+        .map(found)
+        .map_err(error)
+}
+
+/// The kernel's silhouettes as the interface's.
+fn found(silhouettes: Vec<k::Silhouette>) -> Vec<Silhouette> {
+    silhouettes
+        .into_iter()
+        .map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points, exact: s.exact })
+        .collect()
 }
 
 /// A curve's accuracy on a view's paper: its deviation scaled as the view scales the curve
