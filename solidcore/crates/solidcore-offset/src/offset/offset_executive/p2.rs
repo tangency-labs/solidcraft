@@ -6477,6 +6477,10 @@ pub fn shell_brep_simple_reporting(
     }
     let asked = kernel.split_rims.way();
     let (closing, gap_met) = (kernel.narrow_gaps.closing(), kernel.narrow_gaps.met());
+    let flat = kernel.flat_rims.take();
+    if flat {
+        kernel.flat_rims.note();
+    }
     let mut way = asked;
     loop {
         kernel.split_rims.begin(way);
@@ -6487,6 +6491,9 @@ pub fn shell_brep_simple_reporting(
                 kernel.narrow_gaps.close(closing);
                 if gap_met {
                     kernel.narrow_gaps.note();
+                }
+                if !flat {
+                    kernel.flat_rims.take();
                 }
                 way = next;
             }

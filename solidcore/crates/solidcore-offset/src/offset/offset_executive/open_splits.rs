@@ -255,10 +255,14 @@ pub(super) fn keep_to_splits(
         kept.is_empty() && !(rims.met() && on_a_parted_dome(k, b, cut.map(|&(face, _)| face))?)
     };
     if answers {
-        Ok(kept)
-    } else {
-        Err(not_kept())
+        return Ok(kept);
     }
+    if !rims.taken() {
+        // what this try was made for before notes the rim it cuts off, and a later try stands by it
+        // (`broken_pocket`)
+        k.flat_rims.note();
+    }
+    Err(not_kept())
 }
 
 /// Whether any of `faces` is on a sphere that goes on past one of its edges, in another face.

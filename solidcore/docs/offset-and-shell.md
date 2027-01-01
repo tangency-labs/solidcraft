@@ -1778,7 +1778,9 @@ joined, as the two on either side of the ball's own seam, are such sides to each
 mated over its own part of the rim. They keep their rims together or not at all
 (`open_splits::kept_to_splits`): where a flat or a hole in one of them is in the way of its crossing,
 the rim is cut off beside the others too, as a rim kept beside one and cut off beside the next do not
-close (`a_half_dome_cut_on_one_side_of_its_seam_is_shelled_as_before`).
+close. A flat or a round hole beside the open piece is then filled and the shell made again
+(`FlatRims`, above), and the filled body's open half keeps its rim up to the splits
+(`an_open_half_of_a_dome_beside_a_cut_keeps_its_rim`).
 
 Splits are taken so only where the rim ends at one at both its ends, and only where they run square
 to it (`SplitAt::ends`, `reach/opening.rs`). One beside the dome's axis runs past the end of the
