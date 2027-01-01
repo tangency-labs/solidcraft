@@ -1348,7 +1348,7 @@ fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
             Err(fails())
         };
         let seam = Seam {
-            near: (&sheet, 0, &far),
+            near: (&sheet, crate::bridge::Beside::Face(0), &far),
             hold: Some(-1.0),
             leave: (far_mid - near_mid).normalized().unwrap(),
             order: Continuity::G1,
@@ -1555,5 +1555,33 @@ fn a_round_wall_is_matched_to_a_solids_rim_wherever_it_starts() {
             assert!((area - expected).abs() < 0.01, "the solid turned {degrees}, {order:?}: {area} mm², not {expected}");
             assert!(lean < 0.01, "the solid turned {degrees}, {order:?}: a section leans {lean} mm");
         }
+    }
+}
+
+/// A mirrored edge that leaves its plane between the points it is read at is refused with the
+/// distance, by Match and by Patch (#40202): along x = 0 the sheet's edge is straight but for the
+/// control point 4, 0.1 off it, which its cubic follows over five even knots 5e-4 apart, up to 2/3
+/// of it.
+#[test]
+fn a_narrow_bump_off_the_mirror_plane_is_refused() {
+    let inner = (0..5).map(|i| 0.500_953 + 5e-4 * f64::from(i));
+    let knots: Vec<f64> = [0.0; 4].into_iter().chain(inner).chain([1.0; 4]).collect();
+    let row = |x: f64, bump: f64| -> Vec<Vec3> {
+        let y = |i: usize| 10.0 * knots.iter().skip(i + 1).take(3).sum::<f64>();
+        (0..9).map(|i| Vec3::new(if i == 4 { x + bump } else { x }, y(i), 0.0)).collect()
+    };
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let pick = Vec3::new(0.0, 7.5, 0.0);
+    for bump in [0.0, 0.1] {
+        let controls = [row(0.0, bump), row(15.0, 0.0)].concat();
+        let surface = solidcraft_geom::bspline::NurbsSurface::new([3, 1], [knots.clone(), vec![0.0, 0.0, 1.0, 1.0]], &controls, &[1.0; 18]).unwrap();
+        let sheet = crate::surfaces::tensor_sheet(&surface).unwrap();
+        let matched = match_surface_with_warning(&sheet, &[Vec3::new(7.5, 7.5, 0.0)], &sheet, &[pick], MatchSeam::Mirror(Some(plane)), true, true);
+        let spec = solidcraft_kernel_api::op_values::PatchSpec { mirrors: vec![(pick, Some(plane))], ..Default::default() };
+        let rim = [pick, Vec3::new(15.0, 7.5, 0.0), Vec3::new(7.5, 0.0, 0.0), Vec3::new(7.5, 30.0, 0.0)];
+        let patched = crate::fill::patch_edges_report(&sheet, &rim, &spec);
+        let said = [matched.err(), patched.err()].map(|e| e.map(|e| e.to_string()));
+        let refused = said.each_ref().map(|e| e.as_ref().is_some_and(|e| e.contains("0.067 mm off it")));
+        assert_eq!((refused, said.iter().flatten().count()), if bump > 0.0 { ([true; 2], 2) } else { ([false; 2], 0) }, "{bump}: {said:?}");
     }
 }

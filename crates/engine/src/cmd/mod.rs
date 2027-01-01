@@ -59,6 +59,7 @@ pub mod also_export;
 pub(crate) mod annotation;
 mod annotation_audit;
 pub(crate) mod annotation_check;
+pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
 mod annotation_review;
 pub(crate) mod annotation_rules;
@@ -72,6 +73,7 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::bodies_hidden_in;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
 mod check_body;
@@ -90,6 +92,7 @@ pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
+mod component_select;
 mod construct;
 mod construct_auto;
 mod control_net;
@@ -107,6 +110,7 @@ mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
+mod drawing_compare;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 pub mod drawing_file;
@@ -127,12 +131,15 @@ mod drawing_table;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
+mod edge_profile;
+mod edge_rail;
 mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_curves;
+pub(crate) mod export_guard;
 mod export_parts;
 mod export_stamp;
 mod extrude_component;
@@ -140,6 +147,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use edge_rail::{centerline_of_edges, edges_as_curves};
 pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
@@ -154,6 +162,7 @@ mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
 pub use annotation::view_plane as annotation_view_plane;
+pub use annotation_rules::annotation_shape_mismatch;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -201,6 +210,7 @@ pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
+pub use drawing_table::new_size as drawing_table_new_size;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
@@ -249,6 +259,7 @@ pub(crate) use features::profiles as feature_profiles;
 pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
+pub use features::sketch_hole_points;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
@@ -303,8 +314,13 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
+pub(crate) use open_on_kernel::opened_from_text;
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
+pub use section::BOX_SPACE_MM;
+pub use section::box_around;
+pub use section::box_holds_a_part;
+pub use section::saved_section_box;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
@@ -323,6 +339,7 @@ pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;
 pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
+pub use sketch_construction::construction_line_takes_bounds;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::arc_start_toward;
@@ -378,6 +395,7 @@ mod hole_callout;
 pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
+pub(crate) mod joint_settings;
 pub(crate) mod joints;
 pub mod kept_body;
 mod libraries;
@@ -393,7 +411,7 @@ mod measure_exact;
 mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
-mod measure_shape;
+pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
 mod mesh;
@@ -406,17 +424,21 @@ mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
+pub(crate) mod named_picks;
 mod named_selection;
 mod net_edits;
 mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
+mod open_on_kernel;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub mod pick_history;
+pub(crate) mod piece_axes;
 pub(crate) mod piece_names;
 mod round_names;
 pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
@@ -433,9 +455,11 @@ pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod section_curves;
 mod selection;
 pub mod settings;
 mod shaft_spline;
+pub use clipboard::CopiedFeatures;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use clipboard::{CopiedProfile, MadeIn};
@@ -466,7 +490,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::batch_request;
+pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -551,6 +575,7 @@ pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
+mod sketch_rebuild;
 pub mod sketch_selection;
 mod sketch_store;
 /// What the command family crates (crates/engine-*) use from this module's private ones. Not
@@ -563,6 +588,7 @@ pub mod family_support {
 mod socket_reach;
 mod solid_sweep;
 mod split_files;
+pub(crate) mod split_picks;
 pub mod state;
 mod surface;
 mod surface_analysis;
@@ -573,6 +599,7 @@ pub use surface_tspline::{
 };
 mod surface_boundary;
 mod surface_match;
+mod surface_mirror;
 mod surface_morph;
 mod surface_offset_curve;
 mod surface_tspline;
@@ -580,7 +607,9 @@ mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
+mod tolerance_simulation;
 mod tolerance_stack;
+mod tolerance_study;
 mod undercuts;
 mod varying_size;
 mod vertex_chamfer;
@@ -654,6 +683,23 @@ pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<c
         .collect()
 }
 
+/// Put in a command's `reply` the joints the solve cannot apply now that it could `before` the
+/// command, as `failing_joints`, the field and the words of [`newly_failing_joints`]; nothing when
+/// there are none. Read from what the session's own solve after the command found, so it costs no
+/// solve of its own; `before` costs one, for the first such command after a design is opened.
+pub(crate) fn add_failing_joints(reply: &mut Value, s: &Session, before: &crate::JointIssues) {
+    let broken = s.joint_issues().errors.iter().filter(|(id, _)| !before.errors.contains_key(id));
+    let failing: Vec<_> = broken
+        .filter_map(|(id, why)| {
+            let joint = s.doc.assembly.joints.iter().find(|joint| joint.id == *id)?;
+            Some(crate::schema::joints::JointProblem::plain(*id, joint.name.clone(), why.clone()))
+        })
+        .collect();
+    if let Some(out) = reply.as_object_mut().filter(|_| !failing.is_empty()) {
+        out.insert("failing_joints".into(), serde_json::json!(failing));
+    }
+}
+
 /// [`newly_failing_features`] with the history rolled back: the features after the marker are
 /// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
 /// it is now (#3471).
@@ -709,6 +755,9 @@ pub struct CommandSpec {
     pub edit_start: crate::EditStart,
     /// Command authority, independent of undo history. New commands require edit authority.
     pub effect: craft_plugin::Effect,
+    /// Only changes what is shown, selected or measured, so its key also works in the view-only
+    /// web embed. Off unless the command says so ([`CommandSpec::for_viewing`]).
+    pub viewing: bool,
     /// What runs instead of `run` when the command is given `live: true` (a frame of an
     /// interactive gesture, see [`Session::execute`]).
     pub live: Option<LiveRun>,
@@ -744,6 +793,7 @@ impl CommandSpec {
             undoable: true,
             edit_start: crate::EditStart::Preserve,
             effect: craft_plugin::Effect::Edit,
+            viewing: false,
             live: None,
             reads_model: true,
             planned: None,
@@ -826,6 +876,12 @@ impl CommandSpec {
     /// Explicitly reviewed to leave the design and authoring state unchanged.
     pub const fn read_only(mut self) -> Self {
         self.effect = craft_plugin::Effect::Read;
+        self
+    }
+    /// Only for looking at the design: what is shown or selected, the camera, or a measurement.
+    /// Never for a command that changes geometry, handles files or opens Preferences.
+    pub const fn for_viewing(mut self) -> Self {
+        self.viewing = true;
         self
     }
     pub const fn noundo(mut self) -> Self {
@@ -1047,6 +1103,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_create::COMMANDS.iter());
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
+    v.extend(sketch_rebuild::COMMANDS.iter());
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
@@ -1105,6 +1162,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(section_curves::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
@@ -1122,10 +1180,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(terminals::COMMANDS.iter());
+    v.extend(tolerance_simulation::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
+    v.extend(tolerance_study::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());
+    v.extend(motion_simulate::motor_check::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(gears::COMMANDS.iter());
@@ -1169,6 +1230,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
+    v.extend(component_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());
@@ -1195,6 +1257,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_compare::COMMANDS.iter());
     v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_manual_weld::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
