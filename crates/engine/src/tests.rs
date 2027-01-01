@@ -19293,6 +19293,9 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
 /// another inside corner: on a pad 20 long (600), and on a step that starts at the plate's side and
 /// ends 25 along it (750). Cut past, it took 4 x 4 / 2 = 8, and said nothing.
 ///
+/// It ends with its edge: where the step is 3 high for 24 and 1 high from there to the plate's side, the
+/// foot is one edge all along, and the chamfer went on through the lower part, silently.
+///
 /// Where it cannot end there it cuts past as `roll_past` does, and says so:
 /// - a step 30 long against a wall 5 x 30 x 8 (900 + 1200), its edge ending at the wall: 8 x 30;
 /// - a pad 20 long whose top slopes from 2 to 3 high (500), its foot askew to the edge: 8 x sqrt(401);
@@ -19340,33 +19343,42 @@ fn a_chamfer_keeps_the_foot_of_a_step_that_ends_on_its_plate() {
             assert_eq!(warning, if asked && kept.is_none() { past } else { "" }, "{what} {overflow}");
         }
     }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+    for (command, params) in [bx([0, 10, 10], [24, 10, 3], "join"), bx([24, 10, 10], [16, 10, 1], "join")] {
+        run(&mut s, command, params);
+    }
+    assert!(rel(volume(&mut s), 12_880.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "solid.chamfer", json!({"edges": [[12, 10, 13]], "distance": 4, "overflow": "keep_edges"}));
+    assert!(rel(volume(&mut s), 12_880.0 - 6.0 * 24.0) < 1e-9, "beside a lower part: {}", volume(&mut s));
+    let bevel = s.doc.features.last().unwrap().id;
+    assert_eq!(s.model.result(bevel).and_then(|r| r.warning.clone()), None, "beside a lower part");
 }
 
 /// #46291: a step 40 x 10 x 3 across a plate 40 x 30 x 10, and in front of it a bracket whose arm, 6
 /// wide, touches the step's side from 0.5 to 2 over the plate (13278 in all). A chamfer of the step's
 /// top edge that keeps the step's foot stops at the arm: of its `d 3 / 2 x 40`, what lies straight
 /// behind the arm stays, `6 (d / 3) (2^2 - 0.5^2) / 2`, as with two distances. It took the side whole
-/// and left the bracket with a gap behind it. An arm at the plate's own side is refused, by two
-/// distances too.
+/// and left the bracket with a gap behind it. Rolled past, the chamfer is refused.
 #[test]
 fn a_chamfer_that_keeps_a_step_s_foot_stops_at_a_bracket_in_front_of_it() {
-    let part = |x: u32| {
+    let part = |x: f64| {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
-        let x = f64::from(x);
         for (corner, size) in [([0.0, 10.0, 10.0], [40.0, 10.0, 3.0]), ([x, 2.0, 10.0], [6.0, 2.0, 2.0]), ([x, 4.0, 10.5], [6.0, 6.0, 1.5])] {
             run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join"}));
         }
         assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "{}", volume(&mut s));
         s
     };
-    for (what, sizes, want) in [
-        ("keep edges, 4", json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
-        ("keep edges, 3.01", json!({"distance": 3.01, "overflow": "keep_edges"}), 13_108.687_5),
-        ("keep edges, as wide as the side", json!({"distance": 3, "overflow": "keep_edges"}), 13_109.25),
-        ("two distances", json!({"distance": 4, "distance2": 3}), 13_053.0),
+    for (what, x, sizes, want) in [
+        ("keep edges, 4", 16.0, json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
+        ("keep edges, 3.01", 16.0, json!({"distance": 3.01, "overflow": "keep_edges"}), 13_108.687_5),
+        ("keep edges, as wide as the side", 16.0, json!({"distance": 3, "overflow": "keep_edges"}), 13_109.25),
+        ("keep edges, the arm at the plate's side", 0.0, json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
+        ("two distances", 16.0, json!({"distance": 4, "distance2": 3}), 13_053.0),
     ] {
-        let mut s = part(16);
+        let mut s = part(x);
         let mut params = sizes;
         params["edges"] = json!([[30, 10, 13]]);
         run(&mut s, "solid.chamfer", params);
@@ -19375,12 +19387,10 @@ fn a_chamfer_that_keeps_a_step_s_foot_stops_at_a_bracket_in_front_of_it() {
         let warning = s.model.result(bevel).and_then(|r| r.warning.clone());
         assert_eq!(warning, None, "{what}");
     }
-    for (what, x, overflow) in [("rolled past", 16, "roll_past"), ("at the plate's side", 0, "keep_edges")] {
-        let mut s = part(x);
-        let refused = s.execute("solid.chamfer", &json!({"edges": [[30, 10, 13]], "distance": 4, "overflow": overflow}));
-        assert!(refused.is_err(), "{what}: {refused:?}");
-        assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "{what}: {}", volume(&mut s));
-    }
+    let mut s = part(16.0);
+    let refused = s.execute("solid.chamfer", &json!({"edges": [[30, 10, 13]], "distance": 4, "overflow": "roll_past"}));
+    assert!(refused.is_err(), "rolled past: {refused:?}");
+    assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "rolled past: {}", volume(&mut s));
 }
 
 /// #36645: the second long edge of a step 20 wide and 1 high on a 60 x 60 x 19 block, after the
