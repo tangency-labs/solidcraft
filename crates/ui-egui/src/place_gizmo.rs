@@ -146,11 +146,13 @@ fn input_frame(app: &SolveApp, d: &Dialog, i: usize) -> Option<(Vec3, Vec3)> {
 /// `direction` and in-face `along` carried onto the new face. False when nothing there can take it.
 fn input_move(app: &SolveApp, d: &mut Dialog, hits: &[Hit], i: usize) -> bool {
     let s = &app.session;
-    let turned = input_frame(app, d, i).and_then(|(_, n)| d.extra.get("along").and_then(vec3_of).map(|a| angle_of(a, n)));
+    let turned =
+        input_frame(app, d, i).and_then(|(_, n)| crate::dialogs_surface::extra_on_pick(s, d).get("along").and_then(vec3_of).map(|a| angle_of(a, n)));
     let Some(to) = face_pick(app, d, hits) else { return false };
     if let Sel::Face { body, index, .. } = &to
         && let Some((_, nn)) = crate::dialogs::planar_face(s, body, *index)
     {
+        d.extra = crate::dialogs_surface::extra_on_body(s, &d.extra, Some(body));
         if d.extra.contains_key("direction") {
             d.extra.insert("direction".into(), pt(nn));
         }

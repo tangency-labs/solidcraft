@@ -2641,7 +2641,7 @@ pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Ma
 
 /// Whether the design shows bodies `a` and `b` (each by its shown or its own name) in one placement,
 /// so that a direction kept with the one says the same on the other. Yes where either is not found.
-pub(crate) fn placed_alike(s: &solidcraft_engine::Session, a: &str, b: &str) -> bool {
+fn placed_alike(s: &solidcraft_engine::Session, a: &str, b: &str) -> bool {
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
     let frame = |name: &str| {
         let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
@@ -2650,6 +2650,47 @@ pub(crate) fn placed_alike(s: &solidcraft_engine::Session, a: &str, b: &str) -> 
     // Turned alike is enough: a direction does not change where its body is only moved.
     let turned = |m: Mat| m.into_iter().take(3).flatten();
     frame(a).zip(frame(b)).is_none_or(|(a, b)| turned(a).zip(turned(b)).all(|(x, y)| (x - y).abs() <= 1e-9))
+}
+
+/// Where [`keep_shown`] keeps what it knows, in a dialog's `extra`. Never sent to a command.
+pub(crate) const SHOWN_ON: &str = "shown_on";
+
+/// Notes that the directions in `extra` are shown as body `body` is turned, and what the feature has
+/// `saved` for each of them.
+pub(crate) fn keep_shown(extra: &mut Map<String, Value>, body: &str, saved: &[(&str, Vec3)]) {
+    let values: Map<String, Value> =
+        saved.iter().map(|(key, v)| ((*key).to_string(), json!([extra.get(*key), crate::selection::point_value(*v)]))).collect();
+    extra.insert(SHOWN_ON.into(), json!({"body": body, "values": values}));
+}
+
+/// `extra` as the command takes it for a feature on `body`. A direction shown on a body that is turned
+/// otherwise says nothing about this one: it goes as the feature has it saved, unless the user has
+/// changed it since.
+pub(crate) fn extra_on_body(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: Option<&str>) -> Map<String, Value> {
+    let mut out = extra.clone();
+    let Some(shown) = out.remove(SHOWN_ON) else { return out };
+    if let (Some(on), Some(body)) = (shown.get("body").and_then(Value::as_str), body)
+        && on != body
+        && !placed_alike(s, on, body)
+    {
+        for (key, v) in shown.get("values").and_then(Value::as_object).into_iter().flatten() {
+            if let (Some(shown), Some(saved)) = (v.get(0), v.get(1))
+                && out.get(key) == Some(shown)
+            {
+                out.insert(key.clone(), saved.clone());
+            }
+        }
+    }
+    out
+}
+
+/// [`extra_on_body`] for the body picked first in `d`, as a marker in the view shows it.
+pub(crate) fn extra_on_pick(s: &solidcraft_engine::Session, d: &crate::dialogs::Dialog) -> Map<String, Value> {
+    let body = match d.inputs.first().and_then(|input| input.items.first()) {
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. }) => Some(body.as_str()),
+        _ => None,
+    };
+    extra_on_body(s, &d.extra, body)
 }
 
 /// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured

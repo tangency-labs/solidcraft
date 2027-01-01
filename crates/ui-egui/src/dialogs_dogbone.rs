@@ -22,8 +22,6 @@ use solidcraft_engine::{
 /// Keys of the dialog's `extra` for the stored picks Edit Feature could not bring back (`[x,y,z]`
 /// points) and the body they stand on; they go to the command with the picked ones.
 const KEPT_EDGES: &str = "kept_edges";
-/// The body the kept `along` was shown on (never sent to the command).
-const SHOWN_ON: &str = "shown_on";
 const KEPT_FACES: &str = "kept_faces";
 const KEPT_BODY: &str = "kept_body";
 
@@ -160,14 +158,8 @@ pub fn commands(app: &SolveApp, c: &Dogbone, inputs: &[SelInput], extra: &Map<St
         if style == DogboneStyle::TBone {
             args.insert("side".into(), json!(if c.side == 1 { DogboneSide::Shorter } else { DogboneSide::Longer }.id()));
         }
-        // The bit's axis as it was shown on one body says nothing about a body turned otherwise: there
-        // the command works it out from the picks.
-        let turned = match (extra.get(SHOWN_ON).and_then(Value::as_str), bodies.first()) {
-            (Some(on), Some(body)) => !crate::dialogs_surface::placed_alike(&app.session, on, body),
-            _ => false,
-        };
-        let own = [KEPT_EDGES, KEPT_FACES, KEPT_BODY, SHOWN_ON];
-        for (k, v) in extra.iter().filter(|(k, _)| !own.contains(&k.as_str()) && !(turned && *k == "along")) {
+        let extra = crate::dialogs_surface::extra_on_body(&app.session, extra, bodies.first().copied());
+        for (k, v) in extra.iter().filter(|(k, _)| ![KEPT_EDGES, KEPT_FACES, KEPT_BODY].contains(&k.as_str())) {
             args.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -234,7 +226,7 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     if let Some(a) = along {
         extra.insert("along".into(), point_value(apply_vector(&frame, a.0)));
         if let Some(on) = on {
-            extra.insert(SHOWN_ON.into(), json!(on));
+            crate::dialogs_surface::keep_shown(&mut extra, &on, &[("along", a.0)]);
         }
     }
     if !kept_edges.is_empty() || !kept_faces.is_empty() {

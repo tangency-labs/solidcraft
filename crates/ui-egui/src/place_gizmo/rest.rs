@@ -42,11 +42,12 @@ fn reach(app: &SolveApp, d: &Dialog) -> Option<f64> {
 }
 
 /// The stored `along` as an angle about `n` from the engine's default direction.
-fn angle(_: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
-    d.extra.get("along").and_then(vec3_of).map(|a| angle_of(a, n)).unwrap_or(0.0)
+fn angle(app: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
+    crate::dialogs_surface::extra_on_pick(&app.session, d).get("along").and_then(vec3_of).map(|a| angle_of(a, n)).unwrap_or(0.0)
 }
 
-fn set(_: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, free: bool) -> f64 {
+fn set(app: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, free: bool) -> f64 {
+    d.extra = crate::dialogs_surface::extra_on_pick(&app.session, d);
     let a = pulled(raw.to_degrees(), n, STEP_DEG, free).to_radians();
     d.extra.insert("along".into(), pt(dir_at(n, a)));
     a

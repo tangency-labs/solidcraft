@@ -24,15 +24,18 @@ pub(super) static SPEC: Spec = Spec {
 
 /// The catch's direction across the face, as the combo shows it; on Edit Feature, a catch the
 /// combo does not list (none chosen) is the feature's own, which OK keeps.
-fn catch(d: &Dialog, n: Vec3) -> Option<Vec3> {
+fn catch(app: &SolveApp, d: &Dialog, n: Vec3) -> Option<Vec3> {
     let Kind::Plastic(Pl::SnapFit { hook, .. }) = &d.kind else { return None };
-    hook_dirs(n).get(*hook).map(|h| h.1).or_else(|| d.extra.get("hook").and_then(crate::dialogs::vec3_of))
+    hook_dirs(n)
+        .get(*hook)
+        .map(|h| h.1)
+        .or_else(|| crate::dialogs_surface::extra_on_pick(&app.session, d).get("hook").and_then(crate::dialogs::vec3_of))
 }
 
 /// The arm's foot: its thickness behind the place, towards the catch's opposite side, and its
 /// width centred across (the evaluator's side profile).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
-    let (Kind::Plastic(Pl::SnapFit { thickness, width, .. }), Some(c)) = (&d.kind, catch(d, n)) else { return Vec::new() };
+    let (Kind::Plastic(Pl::SnapFit { thickness, width, .. }), Some(c)) = (&d.kind, catch(app, d, n)) else { return Vec::new() };
     let t = len(app, thickness);
     rect(base - c * (t * 0.5), n, c, t * 0.5, len(app, width) * 0.5)
 }
@@ -43,8 +46,8 @@ fn reach(app: &SolveApp, d: &Dialog) -> Option<f64> {
     Some(len(app, catch_depth))
 }
 
-fn angle(_: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
-    catch(d, n).map(|c| angle_of(c, n)).unwrap_or(0.0)
+fn angle(app: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
+    catch(app, d, n).map(|c| angle_of(c, n)).unwrap_or(0.0)
 }
 
 /// The catch direction nearest the pointer; free turning is not offered, the command keeps only

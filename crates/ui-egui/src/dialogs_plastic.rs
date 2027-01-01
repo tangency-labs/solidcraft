@@ -340,30 +340,13 @@ fn label_of(key: &str) -> String {
         .join(" ")
 }
 
-/// The body the kept directions of an edited feature were shown on (never sent to the command).
-const SHOWN_ON: &str = "shown_on";
-
-/// What the command gets of `extra` for a feature on `body`. Directions shown on a body that is turned
-/// otherwise say nothing about this one: they go, and the command takes them from the face picked.
-fn kept_on(app: &SolveApp, extra: &Map<String, Value>, body: Option<&str>) -> Map<String, Value> {
-    let mut kept = extra.clone();
-    let shown_on = kept.remove(SHOWN_ON);
-    if let (Some(shown_on), Some(body)) = (shown_on.as_ref().and_then(Value::as_str), body)
-        && !crate::dialogs_surface::placed_alike(&app.session, shown_on, body)
-    {
-        kept.remove("direction");
-        kept.remove("along");
-    }
-    kept
-}
-
 /// The commands the dialog's OK runs (`extra`: parameters kept from the feature being edited).
 pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let face = inputs
         .first()
         .and_then(|i| i.items.first())
         .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), *point)) } else { None });
-    let extra = &kept_on(app, extra, face.as_ref().map(|(body, _)| body.as_str()));
+    let extra = &crate::dialogs_surface::extra_on_body(&app.session, extra, face.as_ref().map(|(body, _)| body.as_str()));
     let placed = |what: &str| -> Result<Value, String> {
         let (body, at) = face.clone().ok_or_else(|| format!("select {what} first"))?;
         Ok(json!({"position": pt(at), "body": body}))
@@ -493,9 +476,6 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
     };
     let frame = on.map_or(*frame, |body| crate::dialogs_surface::shown_frame(ss, body, frame));
     let shown = |d: Vec3| apply_vector(&frame, d);
-    if let Some(on) = on {
-        extra.insert(SHOWN_ON.into(), json!(on));
-    }
     let pl = match kind {
         FeatureKind::Boss { direction, body, .. } => {
             extra.insert("direction".into(), pt(shown(direction.0)));
@@ -545,6 +525,19 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         }
         _ => return None,
     };
+    let saved = match kind {
+        FeatureKind::Boss { direction, .. } => vec![("direction", direction.0)],
+        FeatureKind::SnapFit { direction, hook, .. } => vec![("direction", direction.0), ("hook", hook.0)],
+        FeatureKind::Rest { direction, along, .. } => {
+            std::iter::once(("direction", direction.0)).chain(along.as_ref().map(|a| ("along", a.0))).collect()
+        }
+        _ => Vec::new(),
+    };
+    if let Some(on) = on
+        && !saved.is_empty()
+    {
+        crate::dialogs_surface::keep_shown(&mut extra, on, &saved);
+    }
     let (_, mut inputs) = start(app, id)?;
     if let Some(i) = inputs.first_mut() {
         i.items = pick.into_iter().collect();
