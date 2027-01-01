@@ -1073,7 +1073,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the edge ends square to the wall it runs into, that wall alone is carried on
   (`round_into_wall::cut_off_by`): the blend ends on its plane, as it ends by itself at a lower
   size, and the part behind the plane stays as it was. Cut off by all the arm's walls, the blend
-  also stayed under a thin arm and on the edge beyond it, which was not picked. A round refused as having no room on the flat face is built this way under one
+  also stayed under a thin arm and on the edge beyond it, which was not picked. A wall that the
+  blend of one more rounded edge can come past is carried on with it (`come_past`: the front of a
+  rib that the plate's rim runs by). A round refused as having no room on the flat face is built this way under one
   condition, a planned wall that leaves none at any size: one leaning over the face, or one
   whose foot ends on the rounded edge. And where the build with the columns of such feet gives
   nothing, the round is built with the columns of the faces whose feet all close into loops,
@@ -1645,11 +1647,6 @@ adjoining wall; it is not retraced as a tangent rollover. At a fixed-offset rail
 requires the Join section-gap bound `2 o tan(a/2)` to be below the body's intersection tolerance,
 where `o` is the solver's largest absolute support offset and `a` the tangent-plane angle. The
 angular budget is also capped by the solver's angle tolerance.
-
-Such a wall that goes right round its axis is continued past every corner of the blend, not only those at
-the notch: where the axis leans along the edge, those can all lie higher on it than the blend's foot. Of a
-wall that is part of a turn only the corners at that end count, since the far ones can make it grow round
-its axis. Test: `blend_room.rs` `a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`.
 
 For concave overflow the added material ends flush with the continued cliff face, keeping the
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
