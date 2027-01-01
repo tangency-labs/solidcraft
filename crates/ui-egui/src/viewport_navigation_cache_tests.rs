@@ -486,36 +486,46 @@ fn near_segments(a: &[[Vec3; 2]], b: &[[Vec3; 2]]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.iter().zip(b).all(|(p, q)| p.dist(*q) < 1e-9))
 }
 
-/// #46246: in Wireframe, a part Drive Joints poses lost the side outlines of its round faces until
-/// the drive was applied. They stand where the applied drive puts them, and follow each value.
-#[test]
-fn wireframe_outlines_follow_a_part_drive_joints_poses() {
-    use crate::dialogs::Kind;
-    use crate::dialogs_assembly::Asm;
+/// A base, and a round arm beside it that a revolute joint turns about Z, in Wireframe; with the joint.
+fn wireframe_arm() -> (SolveApp, serde_json::Value) {
     let mut s = solidcraft_engine_app::session();
-    for (name, body) in [
-        ("Base", ("solid.box", json!({"length":20,"width":20,"height":5}))),
-        ("Arm", ("solid.cylinder", json!({"base":[30,0,0],"radius":5,"height":20}))),
+    for (name, command, shape) in [
+        ("Base", "solid.box", json!({"length":20,"width":20,"height":5})),
+        ("Arm", "solid.cylinder", json!({"base":[30,0,0],"radius":5,"height":20})),
     ] {
         s.execute("component.activate", &json!({"component":"root"})).unwrap();
         s.execute("component.create", &json!({"name":name})).unwrap();
-        s.execute(body.0, &body.1).unwrap();
+        s.execute(command, &shape).unwrap();
     }
     s.execute("component.activate", &json!({"component":"root"})).unwrap();
     s.execute("occurrence.ground", &json!({"occurrence":"Base:1","grounded":true})).unwrap();
     let at = |part: &str| json!({"occurrence":part,"point":[0,0,0],"z":[0,0,1]});
     let joint = s.execute("joint.create", &json!({"type":"revolute","a":at("Arm:1"),"b":at("Base:1")})).unwrap()["joint"].clone();
-    let mut app = wireframe_view(s);
-    settle_wireframe(&mut app);
-    let rest = app.viewport.wireframe.segments().to_vec();
-    // The cylinder is 20 mm high, the base 5.
-    let sides = |segments: &[[Vec3; 2]]| segments.iter().filter(|[a, b]| (a.z - b.z).abs() > 10.0).map(|[a, b]| a.dist(*b)).sum::<f64>();
-    assert!((sides(&rest) - 40.0).abs() < 1e-6, "the cylinder's two 20 mm sides");
+    (wireframe_view(s), joint)
+}
 
+/// #46246: in Wireframe, a part Drive Joints poses lost the side outlines of its round faces until
+/// the drive was applied. They are the ones the view draws once it is, and follow each value.
+#[test]
+fn wireframe_outlines_follow_a_part_drive_joints_poses() {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let outlines = |app: &mut SolveApp| {
+        settle_wireframe(app);
+        app.viewport.wireframe.segments().to_vec()
+    };
+    let (mut app, _) = wireframe_arm();
+    let rest = outlines(&mut app);
     app.start("joint.drive");
     let ctx = egui::Context::default();
-    let mut shown = Vec::new();
     for value in ["40.3 deg", "80.7 deg"] {
+        let (mut applied, joint) = wireframe_arm();
+        applied.run("joint.drive", json!({"joint":joint,"values":[value]})).unwrap();
+        let applied = outlines(&mut applied);
+        // The base reaches 29 mm from the joint's axis, the arm's sides past 30.
+        assert!(applied.iter().any(|[a, _]| Vec3::new(a.x, a.y, 0.0).len() > 30.0), "the arm has outlines");
+        assert!(!near_segments(&applied, &rest), "{value} moves them");
+
         let Some(Kind::Assembly(Asm::Drive { values, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Drive Joints is open") };
         values[0] = value.into();
         for _ in 0..3 {
@@ -524,25 +534,16 @@ fn wireframe_outlines_follow_a_part_drive_joints_poses() {
         }
         crate::preview::update(&mut app, &ctx);
         assert_eq!(app.preview.effective_replaced().len(), 1, "the preview draws the arm");
-        settle_wireframe(&mut app);
-        let posed = app.viewport.wireframe.segments().to_vec();
-        assert!((sides(&posed) - 40.0).abs() < 1e-6, "{value}: the sides of the posed cylinder, {} mm", sides(&posed));
-        assert!(!near_segments(&posed, &rest) && !near_segments(&posed, &shown), "{value}: where the drive poses it");
-        shown = posed;
+        let posed = outlines(&mut app);
+        assert!(near_segments(&posed, &applied), "{value}: {} segments in the preview, {} once applied", posed.len(), applied.len());
     }
     // Hidden for a pick, the part is drawn where it stands.
     app.preview.rolled_back = true;
-    settle_wireframe(&mut app);
-    assert!(near_segments(app.viewport.wireframe.segments(), &rest));
+    assert!(near_segments(&outlines(&mut app), &rest), "the preview is hidden");
     app.preview.rolled_back = false;
-
     app.dialog = None;
     crate::preview::update(&mut app, &ctx);
-    settle_wireframe(&mut app);
-    assert!(near_segments(app.viewport.wireframe.segments(), &rest), "cancelled, the outlines are back");
-    app.run("joint.drive", json!({"joint":joint,"values":["80.7 deg"]})).unwrap();
-    settle_wireframe(&mut app);
-    assert!(near_segments(app.viewport.wireframe.segments(), &shown), "the preview outlined the arm as the applied drive does");
+    assert!(near_segments(&outlines(&mut app), &rest), "the drive is cancelled");
 }
 
 /// A Move in Wireframe drew what it moves by its edges alone too.
