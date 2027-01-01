@@ -20,7 +20,7 @@ use crate::body::{make_box, Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
-use crate::{BooleanOp, ChamferSecond, Error, FitKind, Result, RoomReason};
+use crate::{BooleanOp, ChamferSecond, Error, FitKind, PointClass, Result, RoomReason};
 
 /// What became of a chamfer taken round a whole rim ([`chamfer_round_the_rim`]).
 pub(super) enum RimChamfer<T> {
@@ -73,7 +73,7 @@ fn ring(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
 }
 
 /// What the chamfer of the whole of `rim` takes off its ring, `on` its distances along the plane
-/// and along the wall, its own face marked ([`RunOutMade`]).
+/// and along the wall, clipped away from a reserved arc where there is one.
 ///
 /// # Errors
 /// The kernel's errors from the ring and the booleans; the refusals of the ring's chamfer.
@@ -119,7 +119,12 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
     } else if rim.has_unpicked() {
         return Ok(None);
     }
-    let marked = with_body("rim_round", &taken, |k, b| {
+    Ok(Some(taken))
+}
+
+/// Mark the tool's faces made by the chamfer.
+fn mark_tool(taken: &Body, rim: &RimRound) -> Result<bool> {
+    with_body("rim_round", taken, |k, b| {
         let mut marked = false;
         for f in b.face_list().to_vec() {
             if rim.on(k, b, f)?.is_none() {
@@ -131,8 +136,7 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
             }
         }
         Ok(Ok::<_, Error>(marked))
-    })??;
-    Ok(marked.then_some(taken))
+    })?
 }
 
 /// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
@@ -243,6 +247,15 @@ pub(super) fn chamfer_round_the_rim(
         };
         let expect = blend_expect(k, b, contract)?.judged_by(judge);
         let turned_over = rim.turned_over(k, b)?;
+        let mut points = Vec::new();
+        if rim.has_unpicked() {
+            for &edge in &picked {
+                let Some(point) = edge_point(k, b, edge)? else {
+                    return Ok(Ok(None));
+                };
+                points.push(point);
+            }
+        }
         Ok(Ok::<_, Error>(Some((
             rim,
             on,
@@ -250,9 +263,10 @@ pub(super) fn chamfer_round_the_rim(
             turned_over,
             room,
             folds,
+            points,
         ))))
     })??;
-    let Some((rim, on, expect, turned_over, room, folds)) = planned else {
+    let Some((rim, on, expect, turned_over, room, folds, points)) = planned else {
         return Ok(RimChamfer::Left);
     };
     if room == Room::Folds || asked == RimChamfers::Never {
@@ -264,7 +278,13 @@ pub(super) fn chamfer_round_the_rim(
         RimChamfer::Left => return Ok(RimChamfer::Left),
         RimChamfer::Refused(e) => return Ok(RimChamfer::Refused(e)),
     };
-    let cut = less(snapshot, &rim, taken, (expect, contract, turned_over));
+    let cut = less(
+        snapshot,
+        &rim,
+        taken,
+        &points,
+        (expect, contract, turned_over),
+    );
     let (out, made) = match or_refused(cut, folds.as_ref())? {
         RimChamfer::Made(Some(made)) => made,
         RimChamfer::Made(None) | RimChamfer::Left => return Ok(RimChamfer::Left),
@@ -287,6 +307,32 @@ fn or_refused<T>(step: Result<T>, folds: Option<&Error>) -> Result<RimChamfer<T>
     }
 }
 
+/// The unique connected chip that meets the interior points of all picked edges. Another chip
+/// may lie under the far side of a slice where the band enters it again.
+fn picked_chip(within: Body, points: &[[f64; 3]]) -> Result<Option<Body>> {
+    let meets_picks = |chip: &Body| -> Result<bool> {
+        for &point in points {
+            if chip.classify_point(point)? != PointClass::OnBoundary {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if within.solid_count()? == 1 {
+        return Ok(meets_picks(&within)?.then_some(within));
+    }
+    let (record, _) = within.to_record()?;
+    let mut picked = None;
+    for region in record.material_regions() {
+        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
+        let (chip, _) = Body::from_record(&part.brep, false)?;
+        if meets_picks(&chip)? && picked.replace(chip).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(picked)
+}
+
 /// `part` less `taken`, what the chamfer of the whole of `rim` takes off its ring, and the faces
 /// made by index in its native face list. `None` where that is not the chamfer asked for
 /// ([`chamfer_round_the_rim`]). `turned_over` is [`RimRound::turned_over`] of `part`.
@@ -297,19 +343,28 @@ fn less(
     part: Body,
     rim: &RimRound,
     taken: Body,
+    points: &[[f64; 3]],
     (expect, contract, turned_over): (Expect, Contract, usize),
 ) -> Result<Option<(Body, Vec<usize>)>> {
-    let pieces = match boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) => solids_and_shells(&within)?.0,
-        None => 0,
+    let Some(within) = boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? else {
+        return Ok(None);
     };
-    // A flat can separate chips even when only one run is chamfered. For a tool clipped to
-    // one run, the rim left on the part identifies that run's cut below.
-    if pieces == 0 || (pieces != 1 && !rim.has_unpicked()) {
+    let tool = if rim.has_unpicked() {
+        let Some(chip) = picked_chip(within, points)? else {
+            return Ok(None);
+        };
+        chip
+    } else {
+        if solids_and_shells(&within)?.0 != 1 {
+            return Ok(None);
+        }
+        taken
+    };
+    if !mark_tool(&tool, rim)? {
         return Ok(None);
     }
     let whole = solids_and_shells(&part)?;
-    let Some(out) = boolean(part, taken, BooleanOp::Subtract)? else {
+    let Some(out) = boolean(part, tool, BooleanOp::Subtract)? else {
         return Ok(None);
     };
     if solids_and_shells(&out)? != whole {

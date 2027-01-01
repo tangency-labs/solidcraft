@@ -661,10 +661,17 @@ fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
 
     // Integrate the height below the slanted plane and above the chords between the feet of
     // the ball d*tan(w/2), clipping every chord to both flats. Reserve the unpicked arc between
-    // the vertical planes through its two end chords. The whole band is 8271.832 mm³ and the
-    // reserved part is 478.75 mm³.
+    // the two sections through its end chords. The whole band is 8271.832 mm³. Its short arc
+    // takes 478.75 mm³ and the strip that enters again from the far side of the first slice
+    // takes 36.048 mm³. Neither reaches the picked rim.
     let removed = before - volume(&shaft);
-    assert!((removed - 7_793.08).abs() < 0.1, "removed {removed} mm³");
+    assert!((removed - 7_757.04).abs() < 0.1, "removed {removed} mm³");
+    // Mid-height under the slanted plane at 80% of the chord from the wall at -12 degrees:
+    // a point in the disconnected strip. It remains material.
+    assert_eq!(
+        shaft.classify_point([32.617, -2.377, 87.29]).unwrap(),
+        solidcore_ops::PointClass::Inside
+    );
     let (sin, cos) = 20.0_f64.to_radians().sin_cos();
     let x = r * cos;
     let sharp = [x, r * sin, z - x * tilt.tan()];
