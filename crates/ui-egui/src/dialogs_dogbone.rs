@@ -225,9 +225,7 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     let mut extra = Map::new();
     if let Some(a) = along {
         extra.insert("along".into(), point_value(apply_vector(&frame, a.0)));
-        if let Some(on) = on {
-            crate::dialogs_surface::keep_shown(&mut extra, &on, &[("along", a.0)]);
-        }
+        crate::dialogs_surface::keep_shown(&mut extra, &frame, &[("along", a.0)]);
     }
     if !kept_edges.is_empty() || !kept_faces.is_empty() {
         extra.insert(KEPT_EDGES.into(), shown_points(kept_edges));

@@ -503,7 +503,7 @@ fn a_face_picked_on_a_body_turned_otherwise_gets_the_saved_directions() {
         }
         // One the user has changed since goes as it is, though it is what was shown, and the others as
         // saved: Rest's ring sets `along`, and a marker dragged over the part sets `direction`.
-        for (i, (key, _, shown)) in directions.iter().enumerate() {
+        for (i, (key, ..)) in directions.iter().enumerate() {
             let mut d = d.clone();
             // A listed catch is not kept by its direction, but by its place in the list.
             let Some(set) = d.extra.get(*key).cloned() else { continue };
@@ -515,6 +515,16 @@ fn a_face_picked_on_a_body_turned_otherwise_gets_the_saved_directions() {
                     continue;
                 }
                 assert!(same(&level[*other], if i == j { *shown } else { *saved }), "{command} {other}, {key} set: {level}");
+            }
+        }
+        // So it is where the feature's own body is gone by now.
+        if command != "solid.dogbone" {
+            app.run("solid.remove", json!({"bodies": ["Block"]})).unwrap();
+            let mut d = edit_dialog(&app, id, None).unwrap();
+            d.inputs[0].items = vec![face_sel_on(&app.session, Some("Level"), Vec3::new(120.0, 15.0, 4.0)).unwrap()];
+            let level = apply_commands(&app, &d).unwrap().remove(0).1["params"].clone();
+            for (key, saved, _) in &directions {
+                assert!(same(&level[*key], *saved), "{command} {key}, its body gone: {level}");
             }
         }
     }
@@ -537,11 +547,11 @@ fn a_listed_catch_keeps_its_way_in_a_part_turned_about_any_axis() {
             let mut d = edit_dialog(&app, id, None).unwrap();
             let want = Vec3::new(hook[0], hook[1], hook[2]);
             let part = app.session.doc.occurrences.last().unwrap().component;
-            let shown = apply_vector(&app.session.placed_document().component_transform(part), want);
-            for (body, catch) in [("Block", shown), ("Level", want)] {
-                if body == "Level" {
-                    d.inputs[0].items = vec![face_sel_on(&app.session, Some(body), Vec3::new(120.0, 15.0, 4.0)).unwrap()];
-                }
+            let placed = app.session.placed_document().component_transform(part);
+            // The plates' tops, clear of the snap fit.
+            let block = (apply_point(&placed, Vec3::new(5.0, 5.0, 4.0)), apply_vector(&placed, want));
+            for (body, (at, catch)) in [("Block", block), ("Level", (Vec3::new(120.0, 15.0, 4.0), want))] {
+                d.inputs[0].items = vec![face_sel_on(&app.session, Some(body), at).unwrap()];
                 let sent = apply_commands(&app, &d).unwrap().remove(0).1["params"]["hook"].clone();
                 let sent = Vec3::new(sent[0].as_f64().unwrap(), sent[1].as_f64().unwrap(), sent[2].as_f64().unwrap());
                 assert!(sent.dist(catch) < 1e-9, "{case}, on {body}: {sent:?}, not {catch:?}");

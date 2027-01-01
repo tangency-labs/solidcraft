@@ -2634,33 +2634,31 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Optio
 /// The frame body `name` is shown in, with the moves not captured yet; `frame` (the feature's
 /// component's) when no body has that name.
 pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
-    let frames = s.placed_document().body_frames_with_source(&s.model.state());
-    let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
-    found.map_or(*frame, |(.., m)| *m)
+    found_frame(s, name).unwrap_or(*frame)
 }
 
-/// Whether the design shows bodies `a` and `b` (each by its shown or its own name) in one placement,
-/// so that a direction kept with the one says the same on the other. Yes where either is not found.
-fn placed_alike(s: &solidcraft_engine::Session, a: &str, b: &str) -> bool {
+/// The frame body `name` (its shown or its own name) is shown in, if there is such a body.
+fn found_frame(s: &solidcraft_engine::Session, name: &str) -> Option<Mat> {
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
-    let frame = |name: &str| {
-        let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
-        found.map(|(.., m)| *m)
-    };
-    // Turned alike is enough: a direction does not change where its body is only moved.
-    let turned = |m: Mat| m.into_iter().take(3).flatten();
-    frame(a).zip(frame(b)).is_none_or(|(a, b)| turned(a).zip(turned(b)).all(|(x, y)| (x - y).abs() <= 1e-9))
+    let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
+    found.map(|(.., m)| *m)
+}
+
+/// Whether `a` and `b` turn a direction the same way, wherever they move it.
+fn turned_alike(a: &Mat, b: &Mat) -> bool {
+    let turned = |m: &Mat| m.map(|row| [row[0], row[1], row[2]]).into_iter().take(3).flatten();
+    turned(a).zip(turned(b)).all(|(x, y)| (x - y).abs() <= 1e-9)
 }
 
 /// Where [`keep_shown`] keeps what it knows, in a dialog's `extra`. Never sent to a command.
 pub(crate) const SHOWN_ON: &str = "shown_on";
 
-/// Notes that the directions in `extra` are shown as body `body` is turned, and what the feature has
-/// `saved` for each of them.
-pub(crate) fn keep_shown(extra: &mut Map<String, Value>, body: &str, saved: &[(&str, Vec3)]) {
+/// Notes that the directions in `extra` are shown as `frame` turns them, and what the feature has
+/// `saved` for each of them. The frame itself is kept: the feature's body may be gone.
+pub(crate) fn keep_shown(extra: &mut Map<String, Value>, frame: &Mat, saved: &[(&str, Vec3)]) {
     let values: Map<String, Value> =
         saved.iter().map(|(key, v)| ((*key).to_string(), json!([extra.get(*key), crate::selection::point_value(*v)]))).collect();
-    extra.insert(SHOWN_ON.into(), json!({"body": body, "values": values}));
+    extra.insert(SHOWN_ON.into(), json!({"frame": frame, "values": values}));
 }
 
 /// `extra` as the command takes it for a feature on `body`. A direction shown on a body that is turned
@@ -2669,9 +2667,8 @@ pub(crate) fn keep_shown(extra: &mut Map<String, Value>, body: &str, saved: &[(&
 pub(crate) fn extra_on_body(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: Option<&str>) -> Map<String, Value> {
     let mut out = extra.clone();
     let Some(shown) = out.remove(SHOWN_ON) else { return out };
-    if let (Some(on), Some(body)) = (shown.get("body").and_then(Value::as_str), body)
-        && on != body
-        && !placed_alike(s, on, body)
+    if let (Some(on), Some(now)) = (kept_frame(&shown), body.and_then(|body| found_frame(s, body)))
+        && !turned_alike(&on, &now)
     {
         for (key, v) in shown.get("values").and_then(Value::as_object).into_iter().flatten() {
             if let (Some(shown), Some(saved)) = (v.get(0), v.get(1))
@@ -2684,6 +2681,11 @@ pub(crate) fn extra_on_body(s: &solidcraft_engine::Session, extra: &Map<String, 
     out
 }
 
+/// The frame [`keep_shown`] has kept in `shown`.
+fn kept_frame(shown: &Value) -> Option<Mat> {
+    shown.get("frame").and_then(|frame| serde_json::from_value(frame.clone()).ok())
+}
+
 /// Puts `value`, chosen now where the design shows it, in place of the direction `key` in `extra`: it
 /// goes as it is, whatever body it is for.
 pub(crate) fn put_chosen(extra: &mut Map<String, Value>, key: &str, value: Value) {
@@ -2693,10 +2695,10 @@ pub(crate) fn put_chosen(extra: &mut Map<String, Value>, key: &str, value: Value
     extra.insert(key.into(), value);
 }
 
-/// The frame of the body the directions in `extra` are shown on, while `body` is turned as it is.
+/// The frame the directions in `extra` are shown in, unless `body` is turned otherwise.
 pub(crate) fn shown_on_frame(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: &str) -> Option<Mat> {
-    let on = extra.get(SHOWN_ON)?.get("body")?.as_str()?;
-    (on == body || placed_alike(s, on, body)).then(|| shown_frame(s, on, &solidcraft_engine::doc::IDENTITY))
+    let on = kept_frame(extra.get(SHOWN_ON)?)?;
+    found_frame(s, body).is_none_or(|now| turned_alike(&on, &now)).then_some(on)
 }
 
 /// [`extra_on_body`] for the body picked first in `d`, as a marker in the view shows it.

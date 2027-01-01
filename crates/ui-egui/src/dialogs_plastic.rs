@@ -550,10 +550,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         }
         _ => Vec::new(),
     };
-    if let Some(on) = on
-        && !saved.is_empty()
-    {
-        crate::dialogs_surface::keep_shown(&mut extra, on, &saved);
+    if !saved.is_empty() {
+        crate::dialogs_surface::keep_shown(&mut extra, &frame, &saved);
     }
     let (_, mut inputs) = start(app, id)?;
     if let Some(i) = inputs.first_mut() {
