@@ -16,6 +16,7 @@ raytrace-cpu = ["dep:rayon"]
 test-support = []
 
 [dependencies]
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-viewport = { workspace = true }

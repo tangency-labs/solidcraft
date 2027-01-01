@@ -10,6 +10,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use cad_geom::raster::{TriangleSamples, blended_direction, blended_point, sample_row};
 use cad_values::{Plane, Vec2, Vec3};
 use serde::Serialize;
 use solidcraft_color::srgb;
@@ -392,14 +393,14 @@ fn admit_raster(source: Source) -> Result<Admission> {
 
 /// Adds a triangle's work on `tiles` at `ss` samples a pixel each way to `sum`, refused over `max`:
 /// each row of its bounds in each tile costs its span's samples, or one unit for an empty span, as
-/// the raster's own walk does ([`Triangle::start_row`]).
+/// the raster's own walk does ([`TriangleSamples`]).
 fn add_pixel_tests(sum: &mut u64, placed: &Placed, tiles: &[PixelWindow], ss: usize, max: u64) -> Result<()> {
     for tile in tiles {
         let Some([x0, x1, y0, y1]) = narrowed(placed.bounds, tile_samples(tile, ss)) else {
             continue;
         };
         for y in y0..=y1 {
-            let tests = row_span(&placed.points, placed.area, [x0, x1], y).map_or(1, |[from, to]| (to - from + 1) as u64);
+            let tests = sample_row(&placed.points, placed.area, [x0, x1], y).map_or(1, |[from, to]| (to - from + 1) as u64);
             *sum = sum.checked_add(tests).ok_or_else(|| limit("pixel work overflow"))?;
         }
     }
@@ -427,61 +428,6 @@ fn tile_samples(tile: &PixelWindow, ss: usize) -> [usize; 4] {
     [tile.x0 as usize * ss, tile.x1 as usize * ss - 1, tile.y0 as usize * ss, tile.y1 as usize * ss - 1]
 }
 
-/// The weights of whole-canvas sample `(x, y)` in a triangle, if the sample is the triangle's. Its
-/// position comes from its whole-canvas index, so it is the same number in every tile and tiles side
-/// by side give the whole picture exactly.
-fn sample_weights([a, b, c]: &[[f64; 3]; 3], area: f64, x: usize, y: usize) -> Option<[f64; 3]> {
-    let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
-    let w0 = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area;
-    let w1 = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / area;
-    let w2 = 1.0 - w0 - w1;
-    // A shared triangle edge belongs to exactly one raster triangle, including glass.
-    for (w, mut p, mut q) in [(w0, b, c), (w1, c, a), (w2, a, b)] {
-        if w < -1e-9 {
-            return None;
-        }
-        if w.abs() <= 1e-9 {
-            if area < 0.0 {
-                std::mem::swap(&mut p, &mut q);
-            }
-            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-            if !(dy < 0.0 || (dy == 0.0 && dx > 0.0)) {
-                return None;
-            }
-        }
-    }
-    Some([w0, w1, w2])
-}
-
-/// The samples of row `y` within `[x0, x1]` that [`sample_weights`] can take, inclusive; `None` when
-/// it can take none. Never short: along a row each edge's weight is `(constant + slope x) / area`, and
-/// its bound on `x` allows for the test's tolerance and the rounding of that arithmetic. A sample it
-/// lets through wrongly is refused by the test, so pixels don't depend on it.
-fn row_span([a, b, c]: &[[f64; 3]; 3], area: f64, [x0, x1]: [usize; 2], y: usize) -> Option<[usize; 2]> {
-    let row = y as f64 + 0.5;
-    let (mut from, mut to) = (x0 as f64, x1 as f64);
-    for (p, q) in [(b, c), (c, a), (a, b)] {
-        let slope = (p[1] - q[1]) * area.signum();
-        let constant = (p[0] * (q[1] - row) - q[0] * (p[1] - row)) * area.signum();
-        let size = (p[0].abs() + q[0].abs() + to.abs() + 1.0) * (p[1].abs() + q[1].abs() + row);
-        let margin = 1e-9 * area.abs() + 64.0 * f64::EPSILON * size;
-        if slope == 0.0 {
-            if constant < -margin {
-                return None;
-            }
-            continue;
-        }
-        // Where the weight reaches the margin, as a sample index (its centre is at index + 0.5).
-        let at = (-margin - constant) / slope - 0.5;
-        if slope > 0.0 {
-            from = from.max(at.ceil());
-        } else {
-            to = to.min(at.floor());
-        }
-    }
-    (from <= to).then_some([from as usize, to as usize])
-}
-
 /// A request's pixel tests, counted before a job starts as its raster will count them, and the
 /// memory that puts its transparent triangles in order ([`layers`]).
 fn admit_projected(
@@ -502,7 +448,7 @@ fn admit_projected(
             // Match the document and task policy: the last assignment wins.
             looks.insert(face.face, face);
         }
-        for index in 0..body.mesh.triangles.len() {
+        for index in 0..body.mesh.triangle_count() {
             let (world, normals) = corners(body, index)?;
             let face = body.mesh.tri_face.get(index).and_then(|face| looks.get(face)).copied();
             if let Some(look) = look(body, face, role, normals)?
@@ -848,40 +794,25 @@ impl Draw {
 }
 
 struct Triangle {
-    points: [[f64; 3]; 3],
+    /// Where it lands on the canvas, and its sample in turn.
+    at: TriangleSamples,
     world: [Vec3; 3],
     normals: [Vec3; 3],
-    inv_w: [f64; 3],
     /// Its assigned colour, and that in linear light.
     assigned: [u8; 3],
     colour: [f64; 3],
     opacity: f64,
     surface: Option<solidcraft_viewport::surface::OpaqueSurface>,
     role: BodyRole,
-    area: f64,
-    /// Whole-canvas sample bounds `[x0, x1, y0, y1]` (inclusive), narrowed to the tile drawn.
-    bounds: [usize; 4],
-    x: usize,
-    y: usize,
-    /// The last sample of the current row's span.
-    end: usize,
 }
 
 impl Triangle {
-    /// Its cursor at the first row of its bounds.
+    /// At the first row of its bounds.
     fn new(world: [Vec3; 3], look: Look, placed: Placed) -> Self {
         let Look { colour, opacity, surface, role, normals } = look;
         let Placed { points, inv_w, area, bounds } = placed;
-        let (assigned, colour) = (colour, colour.map(decode));
-        let mut triangle = Self { points, world, normals, inv_w, assigned, colour, opacity, surface, role, area, bounds, x: 0, y: 0, end: 0 };
-        triangle.start_row(bounds[2]);
-        triangle
-    }
-
-    /// Its cursor at the start of row `y`'s span. A row with an empty span is one pass with no sample.
-    fn start_row(&mut self, y: usize) {
-        [self.x, self.end] = row_span(&self.points, self.area, [self.bounds[0], self.bounds[1]], y).unwrap_or([1, 0]);
-        self.y = y;
+        let at = TriangleSamples::new(points, inv_w, area, bounds);
+        Self { at, world, normals, assigned: colour, colour: colour.map(decode), opacity, surface, role }
     }
 }
 
@@ -1272,7 +1203,7 @@ impl Raster {
                 }
                 continue;
             };
-            if triangle.x <= triangle.end {
+            if triangle.at.on_row() {
                 let (view, weights) = (&self.view, self.studio_weights);
                 match self.stage {
                     Stage::Opaque => raster_pixel(triangle, tile, view, weights, clear, &mut self.pixels, &mut self.depth)?,
@@ -1280,15 +1211,9 @@ impl Raster {
                     _ => keep_layer(triangle, tile, view, weights, &self.depth, band, &mut self.layers)?,
                 }
             }
-            triangle.x += 1;
-            if triangle.x > triangle.end {
-                if triangle.y < triangle.bounds[3] {
-                    let next = triangle.y + 1;
-                    triangle.start_row(next);
-                } else {
-                    self.triangle = None;
-                    self.draw += 1;
-                }
+            if !triangle.at.advance() {
+                self.triangle = None;
+                self.draw += 1;
             }
             self.pixel_done += u64::from(self.stage != Stage::Layers);
         }
@@ -1463,19 +1388,17 @@ struct Hit {
     weights: [f64; 3],
 }
 
-/// The triangle's sample at its cursor `(t.x, t.y)`, in a tile whose canvas starts at whole-canvas
+/// The triangle's sample in turn, in a tile whose canvas starts at whole-canvas
 /// sample `(x0, y0)` and is `width` samples wide; `None` when it isn't the triangle's or lies behind
 /// `depth`.
 #[inline(always)]
 fn hit(t: &Triangle, (x0, y0, width): (usize, usize, usize), depth: &[f32]) -> Result<Option<Hit>> {
-    let [a, b, c] = t.points;
-    let Some([w0, w1, w2]) = sample_weights(&t.points, t.area, t.x, t.y) else {
+    let Some(sample) = t.at.sample() else {
         return Ok(None);
     };
-    let z = (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32;
-    let index = (t.y - y0) * width + (t.x - x0);
+    let index = t.at.index([x0, y0], width);
     let solid = *depth.get(index).ok_or_else(|| invalid("missing pixel depth"))?;
-    Ok((z <= solid).then_some(Hit { index, depth: z, weights: [w0, w1, w2] }))
+    Ok((sample.depth <= solid).then_some(Hit { index, depth: sample.depth, weights: sample.weights }))
 }
 
 /// Shades and stores one sample of a solid triangle. A depth-only triangle in front puts back `clear`,
@@ -1541,7 +1464,7 @@ fn keep_layer(
     layers: &mut layers::Layers,
 ) -> Result<()> {
     let (x0, y0, width) = tile;
-    if !layers.keeps((t.y - y0) * width + (t.x - x0) - band) {
+    if !layers.keeps(t.at.index([x0, y0], width) - band) {
         return Ok(());
     }
     let Some(hit) = hit(t, tile, depth)? else {
@@ -1550,25 +1473,22 @@ fn keep_layer(
     let Some(colour) = shaded(t, hit.weights, view, studio_weights)? else {
         return Ok(());
     };
-    let (colour, opacity) = (colour.map(|v| v as f32), t.opacity as f32);
-    layers.keep(hit.index - band, layers::Fragment { depth: hit.depth, colour, opacity, assigned: t.assigned })
+    layers.keep(hit.index - band, layers::Fragment { depth: hit.depth, colour, opacity: t.opacity, assigned: t.assigned })
 }
 
 /// The linear colour of a triangle at a sample; `None` where there is none to draw.
 #[inline(always)]
-fn shaded(t: &Triangle, [w0, w1, w2]: [f64; 3], view: &View, studio_weights: Option<[f64; 3]>) -> Result<Option<[f64; 3]>> {
+fn shaded(t: &Triangle, weights: [f64; 3], view: &View, studio_weights: Option<[f64; 3]>) -> Result<Option<[f64; 3]>> {
     let colour = match t.role {
         BodyRole::DepthOnly => return Ok(None),
         BodyRole::Unlit => t.colour,
         BodyRole::Painted => {
-            let weights = [w0 * t.inv_w[0], w1 * t.inv_w[1], w2 * t.inv_w[2]];
-            let sum: f64 = weights.iter().sum();
-            if !sum.is_finite() || sum <= 1e-12 {
+            let Some(shares) = t.at.shares(weights) else {
                 return Ok(None);
-            }
-            let n = t.normals.iter().zip(weights).fold(Vec3::ZERO, |v, (n, w)| v + *n * (w / sum)).normalized().unwrap_or(Vec3::Z);
+            };
+            let n = blended_direction(t.normals, shares).unwrap_or(Vec3::Z);
             if let Some(surface) = t.surface {
-                let world = t.world.iter().zip(weights).fold(Vec3::ZERO, |p, (v, w)| p + *v * (w / sum));
+                let world = blended_point(t.world, shares);
                 let to_eye = view.eye.map_or(view.back, |eye| eye - world);
                 let radiance =
                     crate::studio::shade_weighted(surface, n, to_eye, studio_weights.unwrap_or([1.0; 3])).map_err(|e| invalid(&e.to_string()))?;

@@ -820,54 +820,6 @@ fn placed_bounds(corners_mm: [[f64; 2]; 3], request: &PictureRequest) -> [usize;
     view.place(corners(&drawn.meshes[0], 0).unwrap().0).unwrap().unwrap().bounds
 }
 
-/// Never short: every sample the raster's test takes lies in its row's span, for random triangles
-/// and the shapes that strain the arithmetic: slivers, edges a hair off level or plumb, tiny areas,
-/// corners far off the canvas, both windings, and corners exactly on sample centres.
-#[test]
-fn a_row_span_holds_every_sample_the_test_takes() {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 11) as f64 / (1u64 << 53) as f64
-    };
-    const SIDE: usize = 48;
-    let (mut triangles, mut taken, mut asked) = (0u64, 0u64, 0u64);
-    for shape in 0..12_000 {
-        let mut point = |scale: f64| [(next() * 2.0 - 0.5) * scale, (next() * 2.0 - 0.5) * scale];
-        let [mut a, mut b, mut c] = [point(SIDE as f64), point(SIDE as f64), point(SIDE as f64)];
-        match shape % 8 {
-            1 => [b, c] = [[a[0] + 40.0, a[1] + 1e-11], [a[0] + 20.0, a[1] + 30.0]],
-            2 => [b, c] = [[a[0] + 1e-11, a[1] + 40.0], [a[0] + 30.0, a[1] + 20.0]],
-            3 => c = [(a[0] + b[0]) / 2.0 + 1e-6, (a[1] + b[1]) / 2.0],
-            4 => [a, b, c] = [[a[0] * 3e4, a[1] * 3e4], [b[0] * 3e4, b[1] * 3e4], c],
-            5 => [a, b, c] = [a.map(|v| v.round() + 0.5), b.map(|v| v.round() + 0.5), c.map(|v| v.round() + 0.5)],
-            6 => [b, c] = [[a[0] + 1e-5, a[1]], [a[0], a[1] + 1e-5]],
-            7 => c = b,
-            _ => {}
-        }
-        let points = [[a[0], a[1], 0.0], [b[0], b[1], 0.0], [c[0], c[1], 0.0]];
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if area.abs() < 1e-12 {
-            continue;
-        }
-        triangles += 1;
-        for y in 0..SIDE {
-            let span = row_span(&points, area, [0, SIDE - 1], y);
-            asked += span.map_or(0, |[from, to]| (to - from + 1) as u64);
-            for x in 0..SIDE {
-                if sample_weights(&points, area, x, y).is_some() {
-                    taken += 1;
-                    assert!(span.is_some_and(|[from, to]| from <= x && x <= to), "{points:?}: sample {x}, {y} outside {span:?}");
-                }
-            }
-        }
-    }
-    assert!(triangles > 10_000 && taken > 100_000, "{triangles} {taken}");
-    assert!(asked < taken * 2, "the spans are tight enough to matter: {asked} asked, {taken} taken");
-}
-
 /// A picture outside its bounds is refused before anything is allocated.
 #[test]
 fn hostile_pictures_are_refused() {
@@ -1105,6 +1057,17 @@ fn crossing_see_through_triangles_are_blended_in_depth_order_at_each_sample() {
     holds(&swapped, (2, 2), [0.25, 0.0, 0.5], 1.0);
     holds(&swapped, (6, 2), [0.5, 0.0, 0.25], 1.0);
     assert_eq!(unlit(vec![blue, red], BLACK), swapped);
+    // Opacities that no binary number holds exactly. Each order is right at once on one side of the
+    // crossing and put in order on the other, and both ways of drawing give the same bytes. At (2, 2)
+    // alpha is 0.1 + 0.9 · 0.7 = 0.73.
+    for (near, far) in [(0.1, 0.7), (0.7, 0.1), (0.3, 0.6)] {
+        let (red, blue) = (sheets("Red", RED, near, &[sloped(10.0, 1.0)]), sheets("Blue", BLUE, far, &[sloped(18.0, -1.0)]));
+        for background in [None, BLACK, Some([90, 160, 210])] {
+            assert_eq!(unlit(vec![red.clone(), blue.clone()], background), unlit(vec![blue.clone(), red.clone()], background));
+        }
+        let (front, behind) = (near, (1.0 - near) * far);
+        holds(&unlit(vec![red, blue], None), (2, 2), [front, 0.0, behind], front + behind);
+    }
 }
 
 /// How a surface is cut into triangles is not its depth: red split at x = 6 gives the same picture,
@@ -1348,9 +1311,9 @@ fn ordering_memory_is_admitted_with_transparency_only_and_bounded() {
         assert_eq!(a.estimated_total_bytes, a.geometry_bytes + a.preparation_bytes + a.pixel_scratch_bytes);
         a.pixel_scratch_bytes
     };
-    // Each sample 16 bytes and two layers of 24.
-    assert_eq!(scratch(0.5, 64) - scratch(1.0, 64), 64 * 64 * (16 + 2 * 24));
-    let most = (layers::BAND_SAMPLES * 16 + layers::MAX_FRAGMENTS * 24) as u64;
+    // Each sample 16 bytes and two layers of 40.
+    assert_eq!(scratch(0.5, 64) - scratch(1.0, 64), 64 * 64 * (16 + 2 * 40));
+    let most = (layers::BAND_SAMPLES * 16 + layers::MAX_FRAGMENTS * 40) as u64;
     assert_eq!(scratch(0.5, 1024) - scratch(1.0, 1024), most);
     assert_eq!(scratch(0.5, 2048) - scratch(1.0, 2048), most);
 }

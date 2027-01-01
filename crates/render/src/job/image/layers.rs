@@ -19,7 +19,7 @@ use crate::job::{ErrorCode, JobError};
 /// The samples of a band, or one row's if a row has more.
 pub(super) const BAND_SAMPLES: usize = 1 << 18;
 /// The layers kept at a time.
-pub(super) const MAX_FRAGMENTS: usize = 1 << 18;
+pub(super) const MAX_FRAGMENTS: usize = 1 << 17;
 /// The most layers of one sample put in depth order.
 pub(super) const MAX_LAYERS: u16 = 1024;
 
@@ -51,8 +51,8 @@ impl Sample {
 pub(super) struct Fragment {
     pub depth: f32,
     /// Its shaded colour, linear.
-    pub colour: [f32; 3],
-    pub opacity: f32,
+    pub colour: [f64; 3],
+    pub opacity: f64,
     /// Its assigned colour.
     pub assigned: [u8; 3],
 }
@@ -269,7 +269,7 @@ impl Raster {
                 fragments.sort_unstable_by(Fragment::compare);
                 let mut pixel = sample.under;
                 for fragment in fragments.iter() {
-                    super::blend(&mut pixel, fragment.colour.map(f64::from), f64::from(fragment.opacity));
+                    super::blend(&mut pixel, fragment.colour, fragment.opacity);
                 }
                 *self.pixels.get_mut(canvas + layers.cursor).ok_or_else(|| invalid("missing colour pixel"))? = pixel;
                 layers.blended = end;

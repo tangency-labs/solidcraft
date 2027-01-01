@@ -112,7 +112,7 @@ Surfaces that cross change places where they cross, whatever the order of the bo
 the triangles. Depths are compared as 32-bit numbers; of layers at one depth the more
 opaque lies behind, then the one whose assigned colour has more red, then green, then
 blue. A sample under more than 1024 transparent layers keeps the order of its triangles'
-middles instead. Putting layers in order takes at most 10 MiB more, admitted when two or
+middles instead. Putting layers in order takes at most 9 MiB more, admitted when two or
 more triangles are transparent, and up to about three times as long as without crossings;
 progress stands still meanwhile. This is not a glass/refraction renderer. Native GPU
 preview and CPU export can differ in shading and transparency.
