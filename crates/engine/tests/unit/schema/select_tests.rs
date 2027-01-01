@@ -2,8 +2,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    EdgeLoopParams, ParallelEdgesParams, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectFilterParams,
-    SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams, read_item,
+    EdgeLoopParams, ParallelEdgesParams, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectComponentsParams,
+    SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
+    read_item,
 };
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -13,10 +14,13 @@ use crate::{Sel, Session};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SelectSetParams>(), &["add", "items"]);
     assert_keys(input_schema_for::<super::BoundaryParams>(), &["add", "body", "faces", "holes"]);
+    assert_keys(input_schema_for::<super::TangentFacesParams>(), &["add", "body", "faces"]);
+    assert_keys(input_schema_for::<super::RegionParams>(), &["add", "body", "faces"]);
     assert_keys(input_schema_for::<SelectClearParams>(), &[]);
     assert_keys(input_schema_for::<SelectFilterParams>(), &["mode"]);
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);
     assert_keys(input_schema_for::<SameLookParams>(), &["body", "face"]);
+    assert_keys(input_schema_for::<SelectComponentsParams>(), &["by", "component"]);
     assert_keys(input_schema_for::<ParallelEdgesParams>(), &["body", "edge"]);
     assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body", "convexity"]);
 }
@@ -103,6 +107,12 @@ fn strict_keeps_todays_errors() {
         ("select.same_look", json!({})),
         ("select.same_look", json!({"body": "Missing"})),
         ("select.same_look", json!({"body": "Box1", "face": 99})),
+        ("select.components", json!({})),
+        ("select.components", json!({"component": "Missing"})),
+        ("select.same_surface", json!({})),
+        ("select.same_surface", json!({"face": 0})),
+        ("select.same_surface", json!({"body": "Missing", "kind": "plane"})),
+        ("select.same_surface", json!({"body": "Box1", "face": 99})),
     ]);
 }
 
@@ -176,6 +186,15 @@ fn the_schemas_take_what_the_handler_reads() {
             (json!({"bodyy": "Box1"}), false),
         ],
     );
+    check(
+        input_schema_for::<SelectComponentsParams>(),
+        &[
+            (json!({}), true),
+            (json!({"component": "Bolt"}), true),
+            (json!({"component": 3, "by": "definition"}), true),
+            (json!({"components": ["Bolt"]}), false),
+        ],
+    );
     // The schema differs from the type in two cases: a face or edge with neither `index` nor
     // `point`, which the type leaves to the handler (its message depends on the design), and an
     // unknown key, which the key check reports, not the type.
@@ -239,6 +258,28 @@ fn replies_match_the_output_schema() {
     assert!(error.contains("`all`"), "{error}");
 }
 
+/// #18104: `select.same_surface` describes its three optional keys and the kinds it knows, and
+/// answers the reply `select.set` publishes.
+#[test]
+fn same_surface_describes_its_keys_and_kinds() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
+    let described = s.execute("engine.describe", &json!({"command": "select.same_surface"})).unwrap();
+    assert_eq!(described["input"]["additionalProperties"], false);
+    assert_eq!(described["input"]["properties"].as_object().map(|p| p.len()), Some(3));
+    assert!(described["input"].get("required").is_none(), "every key is optional");
+    let kinds = described["input"].to_string();
+    for kind in ["plane", "cylinder", "cone", "sphere", "torus", "freeform"] {
+        assert!(kinds.contains(&format!("\"{kind}\"")), "{kind}: {kinds}");
+    }
+    let output = output_schema_for::<SelectSetResult>().as_value().clone();
+    for p in [json!({"body": "Box1", "face": 0}), json!({"body": "Box1", "kind": "plane"})] {
+        let r = s.execute("select.same_surface", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r, json!({"selected": 6}), "{p}");
+        assert!(conforms(&output, &output, &r), "{r} doesn't match {output}");
+    }
+}
+
 /// #16578: `select.same_look` reads its two optional keys through the published type and answers the
 /// reply `select.set` publishes. What a body, a face or the current selection means stays the handler's.
 #[test]
@@ -290,6 +331,13 @@ fn same_look_selects_the_objects_with_that_appearance() {
 /// a `Sel`, is read by the item type, matches the item schema, and is accepted in strict.
 #[test]
 fn every_selection_kind_is_taken() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "A"})).unwrap();
+    s.execute("inspect.section", &json!({"plane": "XY", "at": 3})).unwrap();
+    let cut_edge = json!({"type": "cut_edge", "body": "A", "plane": 1, "point": [5, 0, 3]});
+    let cut_vertex = json!({"type": "cut_vertex", "body": "A", "plane": 1, "point": [0, 0, 3]});
+    assert_eq!(s.execute("select.set", &json!({"items": [cut_edge, cut_vertex]})).unwrap(), json!({"selected": 2}));
+
     let items = [
         json!({"type": "occurrence", "path": [1, 2]}),
         json!({"type": "joint_origin", "name": "Seat"}),
@@ -307,12 +355,15 @@ fn every_selection_kind_is_taken() {
         json!({"type": "external_sketch_curve", "sketch": 2, "id": "c1"}),
         json!({"type": "external_sketch_point", "sketch": 2, "id": "p1"}),
         json!({"type": "sketch_constraint", "id": "k1"}),
+        json!({"type": "sketch_pattern", "id": "pat1"}),
         json!({"type": "profile", "sketch": 2, "index": 0}),
         json!({"type": "plane", "name": "XY"}),
         json!({"type": "construction_point", "name": "P"}),
         json!({"type": "axis", "name": "X"}),
         json!({"type": "vertex", "body": "A", "point": [0, 0, 0]}),
         json!({"type": "cut_face", "body": "A", "plane": 1, "point": [1, 2, 3]}),
+        cut_edge,
+        cut_vertex,
     ];
     let schema = input_schema_for::<SelectSetParams>();
     let schema = schema.as_value();

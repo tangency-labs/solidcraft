@@ -1029,6 +1029,113 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// A drawing's line weights (#25625) set a width for any of its layers over the line group's: on
+/// the sheet's scene, the visible edges and the dimensions take theirs while hidden lines keep the
+/// group's, and a sheet sets its own over the drawing's, layer by layer. A width is any number of
+/// millimetres from 0.05 to 2.11, or text in mm or inches; `null` for a layer follows the group again
+/// and `null` for all clears them. Each change is one undo step, and the design saves them.
+#[test]
+fn line_weights_set_each_layers_width_over_the_line_group_and_are_saved() {
+    let folder = Folder::new("drawing-line-weights");
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [20, 0, 10]}}}));
+    let widths = |s: &mut Session, kind: &str| -> Vec<f64> {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap().clone();
+        let mut out: Vec<f64> = groups
+            .iter()
+            .filter(|group| group["kind"] == kind)
+            .flat_map(|group| group["items"].as_array().unwrap().clone())
+            .filter_map(|item| item["width_mm"].as_f64())
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out.dedup();
+        out
+    };
+    assert_eq!((widths(&mut s, "view"), widths(&mut s, "dimension")), (vec![0.5], vec![0.25]), "the 0.5 group's widths before any weight");
+    let steps = s.undo.len();
+    let set = run(&mut s, "drawing.set", json!({"line_weights": {"visible": 0.6, "dimension": "0.007 in"}}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let dimension = 0.007 * 25.4;
+    assert_eq!(set["line_weights"]["visible"], 0.6);
+    assert!((set["line_weights"]["dimension"].as_f64().unwrap() - dimension).abs() < 1e-12);
+    assert_eq!(widths(&mut s, "view"), vec![0.6]);
+    let dims = widths(&mut s, "dimension");
+    assert!(dims.len() == 1 && (dims[0] - dimension).abs() < 1e-12, "{dims:?}");
+    // A sheet's own weight wins over the drawing's for that layer only.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_weights": {"visible": "0.35 mm"}}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["line_weights"], json!({"visible": 0.35}));
+    assert_eq!(widths(&mut s, "view"), vec![0.35]);
+    assert!((widths(&mut s, "dimension")[0] - dimension).abs() < 1e-12);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_weights": null}));
+    assert_eq!(widths(&mut s, "view"), vec![0.6]);
+
+    run(&mut s, "file.save", json!({"path": folder.path("plate.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("plate.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].line_weights, s.doc.drawings[0].line_weights);
+
+    run(&mut s, "drawing.set", json!({"line_weights": {"visible": null}}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_weights"], json!({"dimension": dimension}));
+    run(&mut s, "drawing.set", json!({"line_weights": null}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_weights"], json!({}));
+    assert_eq!((widths(&mut s, "view"), widths(&mut s, "dimension")), (vec![0.5], vec![0.25]));
+    for (bad, why) in [
+        (json!({"visible": 0.01}), "from 0.05 to 2.11 mm"),
+        (json!({"visible": 3}), "from 0.05 to 2.11 mm"),
+        (json!({"visible": "thick"}), "a line weight is a width"),
+        (json!({"border": 0.5}), "`border` is not a layer"),
+        (json!({"visible": true}), "must be a width"),
+        (json!("0.5"), "must be an object of layers"),
+    ] {
+        let refusal = refused(&mut s, "drawing.set", json!({"line_weights": bad}));
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
+}
+
+/// A section's cut outline (#25625) is drawn only with a weight of its own: then each cut face's
+/// outline is one closed stroke at that width, under the view's own edges, and a section without it
+/// draws as before.
+#[test]
+fn a_sections_cut_outline_draws_only_with_its_own_weight() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [90, 220]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top["view"], "line": {"kind": "full", "points": [[-10, 30], [110, 30]], "arrows": "left"}, "place": {"at": [270, 220]}}),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let closed_at = |s: &mut Session, width: f64| -> usize {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap().clone();
+        let view = groups.iter().find(|group| group["kind"] == "view" && group["object"] == id).unwrap().clone();
+        view["items"].as_array().unwrap().iter().filter(|item| item["closed"] == true && item["width_mm"].as_f64() == Some(width)).count()
+    };
+    assert_eq!(closed_at(&mut s, 1.0), 0, "no outline without a weight");
+    run(&mut s, "drawing.set", json!({"line_weights": {"section_outline": 1.0}}));
+    assert_eq!(closed_at(&mut s, 1.0), 1, "the plate's one cut face, outlined at 1 mm");
+}
+
+/// A template carries its line weights into every drawing made from it.
+#[test]
+fn a_template_carries_its_line_weights() {
+    let folder = Folder::new("drawing-line-weights-template");
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"line_weights": {"hidden": 0.3, "sketch": "0.01in"}}));
+    let path = folder.path("shop.scdwgt");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    let made = run(&mut design(), "drawing.create", json!({"template": path}));
+    assert_eq!(made["line_weights"]["hidden"], 0.3);
+    assert!((made["line_weights"]["sketch"].as_f64().unwrap() - 0.254).abs() < 1e-12);
+}
+
 /// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
 #[test]
 fn ansi_paper_keeps_the_template_line_group() {
@@ -1710,6 +1817,166 @@ fn inspect_lists_everything_on_each_sheet() {
     assert_eq!(lists(&reply["sheets"][1]), one(&there), "the other sheet's are kept");
 }
 
+/// One record of each kind a sheet shows, each made by its own command (the balloon written in, as
+/// inspect's test does, so it needs no part): three views of a 100 x 10 x 100 mm plate with three holes
+/// on a 30 mm pitch circle, and on the front view or the sheet one record of each other kind. The
+/// session and each record by its kind; the view's is the top view, which nothing is projected from.
+fn one_of_each_kind() -> (Session, Vec<(drawing::RecordKind, u64)>) {
+    use drawing::RecordKind;
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 100, "body_name": "Plate"}));
+    let holes = [[80.0, 50.0], [50.0, 80.0], [20.0, 50.0]];
+    for (i, [x, z]) in holes.iter().enumerate() {
+        let name = format!("Hole {}", i + 1);
+        let hole = json!({"radius": 4, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": name});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    let rims: Vec<usize> = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let rim = |[x, z]: &[f64; 2]| {
+            let centre = cad_values::Vec3::new(*x, 0.0, *z);
+            mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 4.0).abs() < 1e-6)).unwrap()
+        };
+        holes.iter().map(rim).collect()
+    };
+    let (mut s, [front, _, top]) = crate::cmd::drawing_view::tests::three_views_of(s);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let balloon = d.allocate_id(&mut ids::IdSource::seeded(32740)).unwrap();
+    let edge = ModelEdge { body: "Plate".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
+    d.balloons.add([Arc::new(Balloon { id: balloon, view: front, edge, at: [20.0, 20.0], parts_list: None, along: None, tip: None })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+
+    let (view, sheet) = (ids::encode(front), ids::encode(s.drawing("test").unwrap().sheets[0].id));
+    let hole = |at: usize| json!({"body": "Plate", "index": rims[at]});
+    let folder = Folder::new("drawing-record-kinds");
+    let picture = folder.path("logo.png");
+    std::fs::write(&picture, crate::drawing_pictures::tests::png(4, 2)).unwrap();
+    let row = run(&mut s, "drawing.revision.add", json!({"set": {}}))["row"].clone();
+    let stroke = json!([{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]);
+    let symbol = run(&mut s, "drawing.symbol.define", json!({"name": "Mark", "pieces": stroke}))["symbol"].clone();
+    let frame = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let datum = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [0, 30]});
+    let fillet = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
+    let fillet = json!({"arrow_side": fillet, "other_side": null, "all_round": false, "field": false, "tail": null});
+    let weld = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [30, 50], "weld": fillet});
+    let line = json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0});
+    let circle = json!({"view": view, "holes": [hole(0), hole(1), hole(2)], "overshoot_mm": 2.0});
+    let id = |v: &Value| ids::decode(v.as_str().unwrap()).unwrap();
+    // The record `command` made, under `key` in its reply.
+    let mut made = |command: &str, params: Value, key: &str| id(&run(&mut s, command, params)[key]);
+    let mut records = vec![
+        (RecordKind::View, top),
+        (RecordKind::Balloon, balloon),
+        (RecordKind::Dimension, made("drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [50, 0, 100]}}}), "dimension")),
+        (RecordKind::Note, made("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 20], "content": "General"}), "note")),
+        (RecordKind::CentreMark, made("drawing.center_mark.add", json!({"view": view, "edge": hole(0), "overshoot_mm": 2.0}), "mark")),
+        (RecordKind::CentreLine, made("drawing.center_line.add", line, "line")),
+        (RecordKind::CentreCircle, made("drawing.center_circle.add", circle, "circle")),
+        (RecordKind::PlacedSymbol, made("drawing.symbol.place", json!({"symbol": symbol, "anchor": {"sheet": sheet}, "at": [20, 20]}), "placement")),
+        (RecordKind::SheetImage, made("drawing.image.add", json!({"sheet": sheet, "file": picture, "rect_mm": [10, 10, 30, 20]}), "image")),
+        (RecordKind::RevisionTag, made("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [40.0, 40.0]}), "tag")),
+        (RecordKind::FeatureFrame, made("drawing.gdt.frame.add", frame, "frame")),
+        (RecordKind::DatumFeature, made("drawing.gdt.datum.add", datum, "datum")),
+        (RecordKind::WeldAnnotation, made("drawing.manual_weld.add", weld, "weld")),
+        (RecordKind::Table, made("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}), "table")),
+    ];
+    let sketch = run(&mut s, "drawing.sketch.create", json!({"owner": sheet}))["sketch"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [55, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let boundary = run(&mut s, "drawing.fill.profiles", json!({"sketch": sketch}))["fill_profiles"]["boundaries"][0].clone();
+    let paint = json!({"sketch": sketch, "boundary": boundary, "paint": {"kind": "solid"}});
+    let fill = run(&mut s, "drawing.sketch.fill", paint)["fills"][0]["fill"].clone();
+    records.extend([(RecordKind::Sketch, id(&sketch)), (RecordKind::Fill, id(&fill))]);
+    (s, records)
+}
+
+/// Each kind of record a sheet shows is named by its own kind, and is deleted and moved as it was before
+/// one list of kinds said so (#32740). `selection.delete` takes every selectable one, each into its own
+/// list, in one undo step, and refuses a sheet sketch, a fill and an id no record has in the same words.
+/// `drawing.object.move` moves each that has a place of its own and leaves a centre annotation, a sketch
+/// and a fill where they are, each saying why, in one undo step.
+#[test]
+fn delete_and_move_treat_each_kind_as_before() {
+    use drawing::RecordKind;
+    let (mut s, records) = one_of_each_kind();
+    let d = s.drawing("test").unwrap().clone();
+    for &(kind, id) in &records {
+        assert_eq!(d.record_kind(id), Some(kind), "{}", ids::encode(id));
+        assert_eq!(d.has_object(id), kind.selectable(), "{kind:?}");
+    }
+    let encoded = |id: u64| json!(ids::encode(id));
+
+    // Moved by its own place, or left where it is, saying why.
+    let stays = |kind: RecordKind| match kind {
+        RecordKind::CentreMark | RecordKind::CentreLine | RecordKind::CentreCircle => Some("it sits on what it marks: it moves with its view"),
+        RecordKind::Sketch | RecordKind::Fill => Some("a sheet sketch or fill moves by editing its sketch"),
+        RecordKind::View
+        | RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::WeldAnnotation
+        | RecordKind::Table => None,
+    };
+    let placed: Vec<&(RecordKind, u64)> = records.iter().filter(|(kind, _)| *kind != RecordKind::View).collect();
+    let objects: Vec<Value> = placed.iter().map(|(_, id)| encoded(*id)).collect();
+    let moved: Vec<Value> = placed.iter().filter(|(kind, _)| stays(*kind).is_none()).map(|(_, id)| encoded(*id)).collect();
+    let not_moved: Vec<Value> =
+        placed.iter().filter_map(|(kind, id)| stays(*kind).map(|why| json!({"object": ids::encode(*id), "why": why}))).collect();
+    let steps = s.undo.len();
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": objects, "by_mm": [5, 0]}));
+    assert_eq!((&reply["moved"], &reply["not_moved"]), (&json!(moved), &json!(not_moved)), "{reply}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step for them all");
+    run(&mut s, "edit.undo", json!({}));
+    let nothing = refused(&mut s, "drawing.object.move", json!({"objects": [ids::encode(d.sheets[0].id)], "by_mm": [5, 0]}));
+    assert!(nothing.contains(&format!("the drawing open has nothing {} on its sheets to move", ids::encode(d.sheets[0].id))), "{nothing}");
+
+    // Deleted, each into the reply's list for its kind, or refused.
+    let list = |kind: RecordKind| match kind {
+        RecordKind::View => "views",
+        RecordKind::Dimension => "dimensions",
+        RecordKind::Balloon => "balloons",
+        RecordKind::Note => "notes",
+        RecordKind::CentreMark => "centre_marks",
+        RecordKind::CentreLine => "centre_lines",
+        RecordKind::CentreCircle => "centre_circles",
+        RecordKind::PlacedSymbol => "placed_symbols",
+        RecordKind::SheetImage => "images",
+        RecordKind::RevisionTag => "tags",
+        RecordKind::FeatureFrame => "feature_frames",
+        RecordKind::DatumFeature => "datum_features",
+        RecordKind::WeldAnnotation => "weld_annotations",
+        RecordKind::Table => "tables",
+        RecordKind::Sketch => "sketches",
+        RecordKind::Fill => "fills",
+    };
+    let drawing = ids::encode(d.id);
+    let item = |id: u64| json!({"type": "drawing", "drawing": drawing, "object": ids::encode(id)});
+    let (selectable, kept): (Vec<&(RecordKind, u64)>, Vec<&(RecordKind, u64)>) = records.iter().partition(|(kind, _)| kind.selectable());
+    let items: Vec<Value> = selectable.iter().map(|(_, id)| item(*id)).collect();
+    let steps = s.undo.len();
+    let deleted = run(&mut s, "selection.delete", json!({"items": items}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step for them all");
+    for (kind, id) in &selectable {
+        assert_eq!(deleted[list(*kind)], json!([ids::encode(*id)]), "{kind:?}: {deleted}");
+    }
+    let after = s.drawing("test").unwrap().clone();
+    assert!(selectable.iter().all(|(_, id)| after.record_kind(*id).is_none()), "{deleted}");
+    assert!(kept.iter().all(|(kind, id)| after.record_kind(*id) == Some(*kind)), "the sketch and its fill stay");
+    for id in kept.iter().map(|(_, id)| *id).chain([d.sheets[0].id]) {
+        let why = refused(&mut s, "selection.delete", json!({"items": [item(id)]}));
+        assert!(why.contains(&format!("the drawing open has no selectable object {}", ids::encode(id))), "{why}");
+    }
+}
+
 /// Base views come in id order whatever order they were added in, and a view looking any other way
 /// than a named one is `Custom`. A chain as deep as a chain goes is listed whole, top to bottom, and
 /// the many-view drawing a record allows answers.
@@ -1821,6 +2088,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
                 name: "Sheet sketch".into(),
                 sketch: sheet_sketch.clone(),
                 format: false,
+                weights: Default::default(),
             }));
         }
         Ok(())
@@ -2652,6 +2920,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         tolerance: 0.01,
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     });
     let before = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
@@ -3156,6 +3425,7 @@ fn sheet_editor_same_numeric_id_in_two_drawings_and_model_never_retargets_geomet
             name: "Same id".into(),
             sketch: Sketch::new(),
             format: false,
+            weights: Default::default(),
         }));
         Ok(())
     })
@@ -3629,9 +3899,19 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
     use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
-    for (command, params, centres) in [
-        ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
-        ("sketch.slot.overall", json!({"p0":[30,30],"p1":[90,30],"width":10}), [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)]),
+    for (command, params, centres, axis_ends) in [
+        (
+            "sketch.slot.center_to_center",
+            json!({"p0":[30,30],"p1":[70,30],"width":10}),
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+        ),
+        (
+            "sketch.slot.overall",
+            json!({"p0":[30,30],"p1":[90,30],"width":10}),
+            [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0)],
+        ),
     ] {
         let (mut s, d, sk, _) = sheet_editor();
         let before = s.doc.clone();
@@ -3648,7 +3928,7 @@ fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
         let (axis, guide) = guides[0];
         assert_eq!(result["centre_line"].as_str(), Some(guide.id.as_str()));
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected slot centre line") };
-        assert!(sketch.points[a].pos.dist(centres[0]) < 1e-7 && sketch.points[b].pos.dist(centres[1]) < 1e-7);
+        assert!(sketch.points[a].pos.dist(axis_ends[0]) < 1e-7 && sketch.points[b].pos.dist(axis_ends[1]) < 1e-7);
         let middle = sketch.resolve_point(result["middle"].as_str().unwrap()).unwrap();
         assert!(sketch.points[middle].pos.dist((centres[0] + centres[1]) * 0.5) < 1e-7);
         assert!(
@@ -4145,6 +4425,11 @@ fn sheet_reviewer_reference_dimension_measures_paper_mm_and_tracks_drawing_undo(
     assert_eq!((&s.doc.params, &s.doc.features), (&source.params, &source.features));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);
+
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": dimension_id, "role": "auxiliary"}));
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().part), (steps + 3, Some(drawing)), "a tolerance is the drawing's step too");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
 }
 
 #[test]
@@ -4612,12 +4897,13 @@ fn sheet_batch_extend_and_path_trim_keep_paper_geometry_without_model_pruning() 
 /// Existing fillet/chamfer geometry must use an authored sheet expression, never a model param.
 #[test]
 fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
-    for (command, chamfer_dimensions) in [
-        ("sketch.fillet", None),
-        ("sketch.chamfer.equal_distance", Some(["4 mm", "4 mm"])),
-        ("sketch.chamfer.two_distance", Some(["3 mm", "4 mm"])),
-        ("sketch.chamfer.distance_angle", Some(["4 mm", "45 deg"])),
-        ("sketch.rectangle.rounded", None),
+    for (command, kind, chamfer_dimensions) in [
+        ("sketch.fillet", None, None),
+        ("sketch.fillet", Some("curvature"), None),
+        ("sketch.chamfer.equal_distance", None, Some(["4 mm", "4 mm"])),
+        ("sketch.chamfer.two_distance", None, Some(["3 mm", "4 mm"])),
+        ("sketch.chamfer.distance_angle", None, Some(["4 mm", "45 deg"])),
+        ("sketch.rectangle.rounded", None, None),
     ] {
         let (mut s, drawing, sketch, _) = sheet_editor();
         s.doc_mut().set_param("Inset", "1", Some("in"), None).unwrap();
@@ -4630,7 +4916,12 @@ fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
             let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [90, 60]}))["curves"].as_array().unwrap().clone();
             let mut request = json!({"a": sides[0], "b": sides[1]});
             match command {
-                "sketch.fillet" => request["radius"] = json!("Inset / 5"),
+                "sketch.fillet" => {
+                    request["radius"] = json!("Inset / 5");
+                    if let Some(kind) = kind {
+                        request["type"] = json!(kind);
+                    }
+                }
                 "sketch.chamfer.equal_distance" => request["distance"] = json!(4),
                 "sketch.chamfer.two_distance" => {
                     request["distance"] = json!(3);
@@ -4647,6 +4938,9 @@ fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
         assert!(result["curves"].is_array(), "{command}: {result}");
         let saved = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
         assert!(saved.curves.len() >= 5, "{command}");
+        let rounds: Vec<f64> = (0..saved.curves.len()).filter_map(|i| Some(saved.lead_in_round(i)?.1)).collect();
+        assert_eq!(rounds.len(), usize::from(kind.is_some()), "{command}");
+        assert!(rounds.iter().all(|r| (r - 25.4 / 5.0).abs() < 1e-9), "{rounds:?}");
         if let Some(expected) = chamfer_dimensions {
             let bindings: Vec<_> = saved.constraints.iter().filter_map(|c| c.param.as_deref()).collect();
             assert_eq!(bindings, expected, "{command}");
@@ -5697,6 +5991,62 @@ fn an_open_drawing_allows_every_model_command_it_would_without_one() {
     assert!(!s.selection.is_empty(), "Select All in Design picks the model's bodies with a drawing open");
 }
 
+/// Renaming a parameter keeps the sheet sketches that use it whole, through Undo and Redo of the
+/// model and of the drawing, and through Cancel of an edit it was renamed in (#39397).
+#[test]
+fn sheet_sketches_follow_a_renamed_parameter_through_undo_redo_and_cancel() {
+    let (mut s, drawing, sketch, made) = sheet_editor();
+    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "20 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [["Width / 2", "10"], [60, 10]], "ids": ["sized"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["sized"], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let used = |s: &Session| -> (Vec<String>, Vec<String>) {
+        s.doc.solve_sheet_sketch(drawing, sketch).unwrap();
+        let sk = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let points = sk.points.iter().filter_map(|p| p.exprs.as_ref()?.x.clone()).collect();
+        (sk.constraints.iter().filter_map(|c| c.param.clone()).collect(), points)
+    };
+    let named = |name: &str| (vec![format!("2 * {name}")], vec![format!("{name} / 2")]);
+    assert_eq!(used(&s), named("Width"));
+    let renamed = run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Plate"}));
+    assert_eq!(renamed["references_updated"], 2, "{renamed}");
+    assert_eq!(used(&s), named("Plate"));
+    run(&mut s, "parameters.rename", json!({"name": "Plate", "new_name": "Span"}));
+
+    // The drawing's own steps go back and forth under the new name.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(used(&s), (vec![], vec!["Span / 2".to_string()]), "the dimension is undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(used(&s), named("Span"));
+
+    // The model's steps take the drawing's names with them.
+    s.model_focus = true;
+    for (id, name) in [("edit.undo", "Plate"), ("edit.undo", "Width"), ("edit.redo", "Plate"), ("edit.redo", "Span")] {
+        run(&mut s, id, json!({}));
+        assert!(s.doc.param(name).is_some(), "{id}");
+        assert_eq!(used(&s), named(name), "{id}");
+    }
+    s.model_focus = false;
+
+    // What Cancel puts back has the new name too, also after the rename is undone and redone.
+    for undone in [false, true] {
+        run(&mut s, "drawing.sketch.edit", json!({"sketch": made["sketch"]}));
+        let from = if undone { "Width" } else { "Span" };
+        run(&mut s, "parameters.rename", json!({"name": from, "new_name": "Width_2"}));
+        if undone {
+            s.model_focus = true;
+            run(&mut s, "edit.undo", json!({}));
+            s.model_focus = false;
+        }
+        run(&mut s, "sketch.cancel", json!({}));
+        let now = if undone { "Width" } else { "Width_2" };
+        assert_eq!(used(&s), named(now));
+        if !undone {
+            run(&mut s, "parameters.rename", json!({"name": "Width_2", "new_name": "Width"}));
+        }
+    }
+}
+
 /// A circumscribed polygon's size naming a source parameter works on a sheet sketch: the support
 /// circle's dimension keeps the expression and no model parameter is defined (#20920).
 #[test]
@@ -5804,6 +6154,58 @@ fn a_failed_save_leaves_the_drawing_file_as_it_was() {
     run(&mut s, "file.save", json!({}));
     let saved = solidcraft_io::read_drawing_file(&file).unwrap();
     assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
+}
+
+/// Another program writes the design's file while a save of it is under way, once the drawing file is
+/// written. The refused save puts that back, but not over a version the other program wrote after it.
+#[test]
+fn a_refused_save_puts_a_drawing_file_back_only_over_its_own_version() {
+    use solidcraft_kernel::watch::{Watch, watching};
+
+    /// The other program: writes the design, and the drawing too if `both`, once the save has
+    /// written the drawing file.
+    struct Meanwhile {
+        part: String,
+        file: String,
+        before: Option<Vec<u8>>,
+        both: bool,
+        acted: std::sync::atomic::AtomicBool,
+    }
+    impl Watch for Meanwhile {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn progress(&self, stage: &'static str, _: usize, _: usize) {
+            if stage != "writing" || std::fs::read(&self.file).ok() == self.before || self.acted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if self.both {
+                std::fs::write(&self.file, b"their drawing").unwrap();
+            }
+            std::fs::write(&self.part, b"their design").unwrap();
+        }
+    }
+
+    for (there, both) in [(true, true), (true, false), (false, true), (false, false)] {
+        let folder = Folder::new(&format!("drawing-file-refused-save-{there}-{both}"));
+        let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+        let mut s = design();
+        run(&mut s, "file.save_as", json!({"path": part}));
+        run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+        if !there {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = std::fs::read(&file).ok();
+        let other = Arc::new(Meanwhile { part: part.clone(), file: file.clone(), before: before.clone(), both, acted: Default::default() });
+        let refused = watching(other, || s.execute("file.save", &json!({})));
+        assert!(matches!(refused, Err(EngineError::FileChangedOnDisk(_))), "there {there}, both {both}: {refused:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"their design");
+        let want = if both { Some(b"their drawing".to_vec()) } else { before };
+        assert!(std::fs::read(&file).ok() == want, "there {there}, both {both}: the drawing file");
+    }
 }
 
 /// Putting the drawing files back removes the file the save made, not a link to it, leaves a file
@@ -6102,6 +6504,75 @@ fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
     );
 }
 
+/// A drawing file marked read-only on disk (a PDM marks checked-in files so) is replaced neither by
+/// the design's save nor by `drawing.save_file`; the drawing saved to another file, the design saves.
+#[test]
+fn a_drawing_file_read_only_on_disk_is_not_replaced() {
+    let folder = Folder::new("drawing-file-read-only");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    for (command, params) in [("file.save", json!({})), ("drawing.save_file", json!({"path": file}))] {
+        let why = refused(&mut s, command, params);
+        assert!(why.contains("read-only on disk") && why.contains("drawing.save_file"), "{command}: {why}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{command}: the drawing file is as it was");
+    }
+    assert_eq!(std::fs::read(&part).unwrap(), part_before, "nothing of the design was written either");
+    assert!(s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": other}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&other).unwrap().name, "Renamed");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // So the folder can be removed on Windows.
+    lock(false);
+}
+
+/// A save that would not change a read-only drawing file goes through: only the part changed, the
+/// drawing file asked for again as it is, or a copy saved to another file, which holds its drawings
+/// itself.
+#[test]
+fn a_save_that_changes_no_read_only_drawing_file_goes_through() {
+    let folder = Folder::new("drawing-file-read-only-unchanged");
+    let (part, file, copy) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("copy.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+
+    run(&mut s, "parameters.add", json!({"name": "only_the_part", "expression": "5 mm"}));
+    run(&mut s, "file.save", json!({}));
+    assert_ne!(std::fs::read(&part).unwrap(), part_before, "the part's change is saved");
+    assert!(!s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    assert!(std::path::Path::new(&copy).is_file());
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the copy holds the drawing; the drawing file is as it was");
+    // So the folder can be removed on Windows.
+    lock(false);
+}
+
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.
 #[test]
 fn a_drawing_file_opens_only_on_the_design_it_draws() {
@@ -6144,10 +6615,12 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
         let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
         assert!(error.contains(why), "{named}: {error}");
         assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+        assert_eq!(crate::cmd::drawing_file::design_of(&crafted), None, "{named}: no open tab is looked for");
     }
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+    assert_eq!(crate::cmd::drawing_file::design_of(&file).as_deref(), Some(part.as_str()), "and its open tab is looked for");
 }
 
 /// A drawing shows no second unit unless told (#22084). `drawing.set` sets one, `null` takes it away,

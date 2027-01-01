@@ -379,7 +379,7 @@
   "expected": {
     "body_count": 1,
     "faces": 18,
-    "method": "40x20x20 box (V0 = 16000 mm^3), four vertical r=2 convex rounds of height 20 remove 4 * 20 * (1 - pi/4) * 4 = 320 - 80*pi. Top closed loop R=5 removes four straight segments of remaining total length 2*(40-10) + 2*(20-10) = 80 mm, removing 80 * (1 - pi/4) * 25 = 2000 - 500*pi, plus four convex tight corners (dual of the concave right-angle tight corner with apexes at (5,5,20), (35,5,20), (35,15,20), (5,15,20)) removing 4 * (5/3) * (25 - (1 - pi/4) * 4) = 140 + (20/3)*pi. Total exact analytic volume: 13540 + (1720/3)*pi = 15341.179788058148 mm^3. Faces: 6 box faces + 4 vertical r=2 cylinders + 4 top R=5 cylinders + 4 tight-corner patches = 18.",
+    "method": "40x20x20 box (V0 = 16000 mm^3), four vertical r=2 convex rounds of height 20 remove 4 * 20 * (1 - pi/4) * 4 = 320 - 80*pi. Top closed loop R=5 removes four straight segments of remaining total length 2*(40-10) + 2*(20-10) = 80 mm, removing 80 * (1 - pi/4) * 25 = 2000 - 500*pi, plus four convex tight corners (dual of the concave right-angle tight corner with apexes at (5,5,20), (35,5,20), (35,15,20), (5,15,20)) removing 4 * 40.14161855865396, the volume under the surface a ball of radius 2 rolls out between two R=5 rounds (#42251; Simpson's rule over the ball's stations, ball_corner in solidcore/tests/issue_2403_chain_over_end_curve.rs). Total volume: 13680 + 580*pi - 160.56647423461584 = 15341.557264847464 mm^3. Faces: 6 box faces + 4 vertical r=2 cylinders + 4 top R=5 cylinders + 4 tight-corner patches = 18.",
     "outcome": "solid",
     "seam_tolerance_basis": "Extruded operands carry a 2e-5 mm intersection tolerance; fillet preparation exports 8e-5 mm on blend seams. All twelve seams bordering the four convex TightCorner patches are exact quarter-circles on the r=2 vertical cylinders or exact quarter-ellipses on the flanking R=5 top cylinders meeting G1 (normal dot = 1.0): require endpoints within 1e-9 mm, outward-normal dot within 1e-9 of 1.0, and every sampled edge/face gap plus rounding bound within 1e-6 mm.",
     "seams": [
@@ -620,7 +620,7 @@
     "tolerance": {
       "rel": 1e-09
     },
-    "volume_mm3": 15341.179788058148,
+    "volume_mm3": 15341.557264847464,
     "what": "40x20x20 box whose four vertical edges are rounded r=2, then its entire closed top loop rounded R=5 (> r)"
   },
   "expressible": true,

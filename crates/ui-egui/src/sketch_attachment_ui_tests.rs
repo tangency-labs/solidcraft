@@ -40,6 +40,118 @@ fn raw_sketch(h: &Harness, id: u64) -> Value {
 }
 
 #[test]
+fn shared_attachment_sketch_waits_for_picks_and_redefines_without_replacing_the_face() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    h.step(&json!({"click":{"world":[12,12,10]}})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.));
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
+    h.step(&json!({"click":{"world":[0,30,10]}})).unwrap();
+    h.step(&json!({"click":{"world":[40,30,10]}})).unwrap();
+    h.frames(3);
+    let params = &crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1;
+    assert!(params["attachment"]["origin"]["vertex"].is_array(), "{params}");
+    assert!(params["attachment"]["toward"]["vertex"].is_array(), "{params}");
+    h.step(&json!({"click":{"handle":"dialog:attachment_y"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    assert!(plane.origin.dist(cad_values::Vec3::new(0., 30., 10.)) < 1e-8 && plane.y.dist(cad_values::Vec3::X) < 1e-8);
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[1,1],"p1":[5,6]})).unwrap();
+    h.app.finish_sketch();
+    let FeatureKind::Sketch { plane, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else { panic!("missing sketch") };
+    let PlaneRef::Attached { base, .. } = plane else { panic!("missing local frame") };
+    assert_eq!(
+        crate::sketch_attachment_ui::plane_description(&h.app.session.doc, plane),
+        crate::sketch_attachment_ui::plane_description(&h.app.session.doc, base)
+    );
+    let before = h.app.session.doc.to_json();
+    for apply in [false, true] {
+        crate::browser::redefine_sketch(&mut h.app, sketch);
+        h.frames(4);
+        assert!(crate::sketch_attachment_ui::commands(&h.app).is_none());
+        h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+        h.frames(3);
+        let params = &crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1;
+        assert_eq!(params["sketch"], sketch);
+        assert!(params.get("plane").is_none());
+        assert_eq!(params.get("attachment"), Some(&Value::Null));
+        h.step(&json!({"click":{"handle":if apply { "dialog:ok" } else { "dialog:cancel" }}})).unwrap();
+        if apply {
+            assert!(matches!(
+                h.app.session.doc.feature(sketch).unwrap().kind,
+                FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(_), .. }, .. }
+            ));
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(before, h.app.session.doc.to_json());
+    }
+}
+
+#[test]
+fn shared_attachment_offset_plane_direction_does_not_replace_the_distance() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.start("construct.plane.offset");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    let mut dialog = h.app.dialog.take().unwrap();
+    dialog.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+    dialog.pick(&h.app.session, Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO });
+    dialog.pick(&h.app.session, Sel::Axis { name: "X".into(), feature: None });
+    let params = &crate::dialogs::apply_commands(&h.app, &dialog).unwrap()[0].1;
+    assert!(params["through"].is_null() && !params["offset"].is_null(), "{params}");
+    assert_eq!(params["attachment"], json!({"origin":{"type":"origin"},"along":{"axis":"X"}}));
+}
+
+#[test]
+fn shared_attachment_plane_edit_restores_expressions_and_named_picks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"turn","expression":"15 deg"})).unwrap();
+    h.app
+        .run(
+            "construct.plane.offset",
+            json!({"base":"XY","offset":4,"reverse":true,"name":"Support",
+        "attachment":{"origin":{"point":[2,3,8]},"along":{"axis":"X"},"axis":"y","offset":[1,2,3],"rotation":[0,0,"turn"]}}),
+        )
+        .unwrap();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    let id = h.app.session.doc.find_feature("Support").unwrap().id;
+    let dialog = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(dialog.reverse && dialog.attachment.is_some());
+    assert!(dialog.previews(), "an attached plane needs the evaluated frame for the outline and arrow");
+    let initial = crate::dialogs::apply_commands(&h.app, &dialog).unwrap();
+    assert_eq!(initial[0].0, "timeline.redefine");
+    let params = &initial[0].1["params"];
+    assert_eq!(params["attachment"]["rotation"][2], "turn", "{params}");
+    let x = params["attachment"]["offset"][0].as_str().unwrap();
+    assert_eq!(h.app.session.doc.eval(x, solidcraft_engine::doc::expr::Kind::Length).unwrap(), 1.);
+    assert_eq!(params["attachment"]["axis"], "y");
+    assert!(params["attachment"]["along"].is_object());
+    assert!(params["attachment"]["origin"].is_object());
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "ordinary offset returns to its distance handle");
+    let cleared = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cleared[0].1["params"].get("attachment"), Some(&Value::Null));
+    assert_eq!(cleared[0].1["params"]["reverse"], true);
+}
+
+#[test]
 fn actual_picked_face_and_noop_edit_preserve_exact_anchor_and_dimensions() {
     let (mut h, sketch) = picked_sketch();
     let before = serde_json::to_value(&h.app.session.doc.feature(sketch).unwrap().kind).unwrap();

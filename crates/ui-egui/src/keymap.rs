@@ -2,6 +2,10 @@
 //! rebind or clear any of them, or give one several keys (Preferences › Keyboard Shortcuts). A new key that another command
 //! already uses is reported and only taken over on request; keys the app itself handles (Esc,
 //! Delete, Ctrl+Z…) can't be bound. Changes are kept between runs.
+//!
+//! A shortcut is one chord (`E`, `Ctrl+Shift+T`) or two pressed one after the other (`N C`,
+//! `Ctrl+K Ctrl+D`; #12190). A key alone runs its command at once and never waits, so where it is
+//! a command's shortcut it can't also begin one of two keys ([`overlap`]).
 
 use crate::ui_kit::BackingTooltipExt as _;
 use std::collections::BTreeMap;
@@ -49,8 +53,6 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
-    "Alt+Left",
-    "Alt+Right",
     "Alt+Shift+Left",
     "Alt+Shift+Right",
     "Ctrl+8",
@@ -86,8 +88,21 @@ pub struct Keymap {
     recording_level: bool,
     /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
     pub(crate) level_down: Option<egui::Key>,
+    /// The X, Y and Z keys pressed during an orbit drag (`axis_orbit::track`).
+    pub(crate) axis_keys: crate::prefs::axis_orbit::Keys,
     /// Why that row refused the last key pressed.
     pub(crate) level_error: Option<String>,
+    /// The first key of a two-key shortcut, pressed and waiting for the second.
+    first_key: Option<FirstKey>,
+}
+
+/// How long the first key of a two-key shortcut waits for the second.
+const SECOND_KEY_SECONDS: f64 = 5.0;
+
+struct FirstKey {
+    key: String,
+    /// When it was pressed, on the frame clock.
+    at: f64,
 }
 
 /// A chord is one ordinary key plus modifier state, as in the platform key-event model.
@@ -96,9 +111,14 @@ const RECORD_SETTLE_SECONDS: f64 = 1.0;
 
 #[derive(Default)]
 struct Recorder {
+    /// The first chord, once the second key of a two-key shortcut is pressed.
+    first: Option<String>,
     key: Option<egui::Key>,
     modifiers: egui::Modifiers,
     changed_at: f64,
+    /// The modifiers the chord had when its key was let go. Another key pressed after that is the
+    /// second one, and a modifier added since then belongs to it.
+    released: Option<egui::Modifiers>,
 }
 
 enum Recording {
@@ -123,9 +143,18 @@ impl Recorder {
         }
     }
 
+    /// The shortcut recorded so far, once it has an ordinary key.
+    fn name(&self) -> Option<String> {
+        let key = key_name(self.key?, self.modifiers);
+        Some(match &self.first {
+            Some(first) => format!("{first} {key}"),
+            None => key,
+        })
+    }
+
     fn preview(&self) -> Option<String> {
-        match self.key {
-            Some(key) => Some(format!("{}…", crate::ui_kit::chord_label(&key_name(key, self.modifiers)))),
+        match self.name() {
+            Some(name) => Some(format!("{}…", crate::ui_kit::chord_label(&name))),
             None if !self.modifiers.is_none() => Some(format!("{}…", crate::ui_kit::chord_label(&modifier_prefix(self.modifiers, None)))),
             None => None,
         }
@@ -136,6 +165,8 @@ impl Recorder {
             if self.modifiers.is_none() { "ui.shortcut_capture_press" } else { "ui.shortcut_capture_add_key" }
         } else if !input.keys_down.is_empty() || !input.modifiers.is_none() {
             "ui.shortcut_capture_release"
+        } else if self.first.is_none() {
+            "ui.shortcut_capture_second"
         } else {
             "ui.shortcut_capture_settling"
         }
@@ -181,8 +212,16 @@ impl Recorder {
                         return Recording::Cancelled;
                     }
                     if *pressed && !repeat {
-                        if self.key.is_some_and(|previous| previous != *key) {
-                            return Recording::MultipleKeys;
+                        if let Some(previous) = self.key {
+                            match self.released.take() {
+                                // The key before was let go: this is the second of two.
+                                Some(held) if self.first.is_none() => {
+                                    self.first = Some(key_name(previous, held));
+                                    self.key = None;
+                                }
+                                None if previous == *key => {}
+                                _ => return Recording::MultipleKeys,
+                            }
                         }
                         if self.key.is_none() {
                             self.key = Some(*key);
@@ -191,17 +230,20 @@ impl Recorder {
                         }
                     }
                     self.add_modifiers(*modifiers, input.time);
+                    if !pressed && self.key == Some(*key) {
+                        self.released.get_or_insert(self.modifiers);
+                    }
                 }
                 _ => {}
             }
         }
         self.add_modifiers(with_altgr(input.modifiers, altgr, windows), input.time);
-        if let Some(key) = self.key
+        if let Some(name) = self.name()
             && input.keys_down.is_empty()
             && input.modifiers.is_none()
             && input.time - self.changed_at >= RECORD_SETTLE_SECONDS
         {
-            return Recording::Complete(key_name(key, self.modifiers));
+            return Recording::Complete(name);
         }
         Recording::Waiting
     }
@@ -239,13 +281,13 @@ pub(crate) fn saved_keys(id: &str, v: &Value) -> Option<Vec<String>> {
         log::warn!("saved shortcut name exceeds 256 bytes; binding ignored");
         return None;
     }
-    let mut keys = Vec::new();
+    let mut keys = Vec::<String>::new();
     for key in raw.into_iter().filter(|key| !key.is_empty()) {
         let Some(key) = canonical_key(key).filter(|key| !reserved_for(id, key)) else {
             log::warn!("invalid or reserved saved shortcut ignored");
             continue;
         };
-        if !keys.contains(&key) {
+        if !keys.iter().any(|kept| overlap(kept, &key)) {
             keys.push(key);
         }
     }
@@ -255,11 +297,31 @@ pub(crate) fn saved_keys(id: &str, v: &Value) -> Option<Vec<String>> {
 /// Panel bindings own arrows only while shared chrome has actual keyboard focus.
 /// Every other application-reserved key remains protected for every command.
 pub(crate) fn reserved_for(id: &str, key: &str) -> bool {
+    if let Some((first, second)) = key.split_once(' ') {
+        return one_chord_only(id) || reserved_for(id, first) || reserved_for(id, second);
+    }
     // Undo and Redo own the undo keys: they are ordinary bindings that can be moved or removed.
     (RESERVED.contains(&key) || interface_zoom_key(key))
         && !(matches!(id, "edit.undo" | "edit.redo") && matches!(key, "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z"))
         && !(solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
             && key.rsplit('+').next().is_some_and(|name| matches!(name, "Left" | "Right" | "Up" | "Down")))
+}
+
+/// The first key of a two-key shortcut (`N` of `N C`); none for a shortcut of one.
+fn first_of(key: &str) -> Option<&str> {
+    key.split_once(' ').map(|(first, _)| first)
+}
+
+/// Whether two shortcuts can't both work: they are the same, or one is the key the other begins
+/// with. That key runs its command at once, so nothing would be left to wait for.
+pub(crate) fn overlap(a: &str, b: &str) -> bool {
+    a == b || first_of(a) == Some(b) || first_of(b) == Some(a)
+}
+
+/// A command whose key is read while it is held (Drag to Zoom, Hold Snap), or by the panel that has the
+/// keyboard: a shortcut of two keys never reaches it.
+fn one_chord_only(id: &str) -> bool {
+    id == DRAG_ZOOM || id == crate::snap_cycle::HOLD || solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
 }
 
 /// The interface zoom's keys (`prefs_appearance::zoom_shortcuts`): Ctrl with 0, Minus, Plus or
@@ -290,9 +352,16 @@ pub(crate) fn panel_shortcuts(app: &SolveApp) -> Vec<(solidcraft_engine::panels:
 
 /// Read the same chord that recording a key produces, independent of case and modifier order.
 /// The last token is the key; the preceding tokens are modifiers. Keep the historical primary
-/// Ctrl/Cmd alias, explicit Control+Command chords and old physical modifier-key names.
+/// Ctrl/Cmd alias, explicit Control+Command chords and old physical modifier-key names. Two chords
+/// with a space between them are a two-key shortcut; a modifier alone is neither of its keys.
 pub(crate) fn canonical_key(text: &str) -> Option<String> {
-    chord(text).map(|shortcut| key_name(shortcut.logical_key, shortcut.modifiers))
+    let name = |shortcut: egui::KeyboardShortcut| key_name(shortcut.logical_key, shortcut.modifiers);
+    if let Some(shortcut) = chord(text) {
+        return Some(name(shortcut));
+    }
+    let mut parts = text.split_whitespace().map(|part| chord(part).filter(|shortcut| !is_modifier(shortcut.logical_key)));
+    let (first, second) = (parts.next()??, parts.next()??);
+    parts.next().is_none().then(|| format!("{} {}", name(first), name(second)))
 }
 
 fn chord(text: &str) -> Option<egui::KeyboardShortcut> {
@@ -346,6 +415,21 @@ pub fn key_name(key: egui::Key, mods: egui::Modifiers) -> String {
     let mut s = modifier_prefix(mods, modifier);
     s.push_str(modifier.map_or_else(|| key.name(), |m| m.name()));
     s
+}
+
+/// Whether `key` is the one a shortcut calls `name`: either side of a modifier key, `Shift` say.
+pub(crate) fn is_key(key: egui::Key, name: &str) -> bool {
+    Modifier::of(key).map_or_else(|| egui::Key::from_name(name) == Some(key), |m| m.name() == name)
+}
+
+/// Whether `name`, as a shortcut names it, is a key [`key_held`] can follow.
+pub(crate) fn known_key(name: &str) -> bool {
+    egui::Key::from_name(name).is_some() || egui::Key::ALL.iter().any(|key| is_key(*key, name))
+}
+
+/// Whether the key a shortcut calls `name` is down.
+pub(crate) fn key_held(input: &egui::InputState, name: &str) -> bool {
+    input.keys_down.iter().any(|key| is_key(*key, name))
 }
 
 /// The modifiers in a shortcut name, before the key. `modifier` is the modifier the pressed key
@@ -425,6 +509,11 @@ pub(crate) fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<Chor
         .collect()
 }
 
+/// Whether a key is a modifier by itself (Shift, Ctrl, Alt or Command).
+pub(crate) fn is_modifier(key: egui::Key) -> bool {
+    Modifier::of(key).is_some()
+}
+
 /// The modifier a key is, when it is one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Modifier {
@@ -486,7 +575,8 @@ fn base_keys_with<'a>(keymap: &'a Keymap, preferences: &'a crate::prefs::Prefs, 
     crate::keyboard_profiles::find(&preferences.keyboard_profile).and_then(|p| p.keys_of_keymap(keymap, id)).unwrap_or_else(registered)
 }
 
-/// The command whose own key (one the user set) is `key`, when it can't share that key with `id`.
+/// The command whose own key (one the user set) is `key`, or rules it out ([`overlap`]), when it
+/// can't share that key with `id`.
 /// A keyboard profile never takes such a key (#15302).
 pub(crate) fn user_key_holder(app: &SolveApp, id: &str, key: &str) -> Option<&'static str> {
     user_key_holder_in(&app.keymap, id, key)
@@ -496,7 +586,7 @@ pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option
     keymap
         .custom
         .iter()
-        .filter(|(other, keys)| other.as_str() != id && clash(other, id) && keys.iter().any(|k| k == key))
+        .filter(|(other, keys)| other.as_str() != id && clash(other, id) && keys.iter().any(|k| overlap(k, key)))
         // A saved key can name a command that no longer exists; it holds nothing.
         .find_map(|(other, _)| solidcraft_engine::find_command(other).map(|c| c.id))
 }
@@ -553,12 +643,24 @@ pub fn display_for(app: &SolveApp, id: &str) -> Option<String> {
 /// the user gave its key to another command. A display that keeps shown keys between frames keeps
 /// [`KeyContext`] beside the bindings and is rebuilt when either changes.
 pub(crate) fn shown_key(app: &SolveApp, id: &str) -> Option<String> {
-    keys(app, id).into_iter().find(|key| match command_here(app, key, |other| solidcraft_engine::find_command(other).is_some()) {
-        Some(other) => other == id,
-        // No other command takes the key here. It stays this command's, unless Keep model keys out
-        // of sketches keeps a model command's key from running in the open sketch.
-        None => !kept_out_of_the_sketch(app, id),
+    keys(app, id).into_iter().filter(|key| !hidden_by_another(app, key)).find(|key| {
+        match command_here(app, key, |other| solidcraft_engine::find_command(other).is_some()) {
+            Some(other) => other == id,
+            // No other command takes the key here. It stays this command's, unless Keep model keys out
+            // of sketches keeps a model command's key from running in the open sketch.
+            None => !kept_out_of_the_sketch(app, id),
+        }
     })
+}
+
+/// Whether `key` doesn't reach its command where the view is now because of a two-key shortcut: it
+/// begins with a key that runs a command here, or it is itself the first key of one.
+fn hidden_by_another(app: &SolveApp, key: &str) -> bool {
+    has_two_key_shortcuts(app)
+        && match first_of(key) {
+            Some(first) => !begun_by(app, first).iter().any(|(_, whole)| whole == key),
+            None => !begun_by(app, key).is_empty(),
+        }
 }
 
 /// Everything besides the bindings, the keyboard profile and the sketch variants that decides
@@ -624,6 +726,99 @@ pub fn commands_for(app: &SolveApp, key: &str) -> Vec<&'static str> {
     command_specs().into_iter().filter(|c| keys_for_spec(app, c).contains(&key)).map(|c| c.id).collect()
 }
 
+/// Commands with `key`, or with a shortcut that can't work beside it ([`overlap`]).
+pub(crate) fn commands_ruling_out(app: &SolveApp, key: &str) -> Vec<&'static str> {
+    command_specs().into_iter().filter(|c| keys_for_spec(app, c).iter().any(|k| overlap(k, key))).map(|c| c.id).collect()
+}
+
+/// Whether any command has a shortcut of two keys: without one no key waits.
+fn has_two_key_shortcuts(app: &SolveApp) -> bool {
+    app.keymap.custom.values().flatten().any(|key| first_of(key).is_some())
+        || crate::keyboard_profiles::chosen(app).is_some_and(|p| p.base.values().flatten().any(|key| first_of(key).is_some()))
+}
+
+/// The two-key shortcuts `key` begins where the view is now, each with its command. None where the
+/// key alone runs a command here: it runs at once. A sketch tool and a model command can share a
+/// key, so in a sketch the sketch tool's shortcut counts first, and in the model the command's.
+pub(crate) fn begun_by(app: &SolveApp, key: &str) -> Vec<(&'static str, String)> {
+    // While Review is on, M marks at once.
+    if !has_two_key_shortcuts(app) || (app.review.open && key == "M") {
+        return Vec::new();
+    }
+    // Behind a drawing's sheet no model command runs, so none of them owns a key there.
+    let sheet = crate::toolbar::drawing_keys(app);
+    let runs = |key: &str| {
+        let may_run = |id: &str| solidcraft_engine::find_command(id).is_some() && (!sheet || crate::toolbar::on_sheet(app, id, key));
+        command_here(app, key, may_run).or_else(|| sketch_tool_for(app, key).filter(|id| may_run(id)))
+    };
+    let (here, _) = view_here(app);
+    let alone = runs(key);
+    command_specs()
+        .into_iter()
+        .flat_map(|c| keys_for_spec(app, c).into_iter().filter(|k| first_of(k) == Some(key)).map(|k| (c.id, k.to_string())))
+        .filter(|(id, whole)| runs(whole) == Some(id) && alone.is_none_or(|other| scope(id) == here && !clash(other, id)))
+        .collect()
+}
+
+/// Wait for the second key of a two-key shortcut that `key` begins.
+pub(crate) fn wait_for_second(app: &mut SolveApp, key: String, now: f64) {
+    app.keymap.first_key = Some(FirstKey { key, at: now });
+}
+
+/// The first key of a two-key shortcut that waits for the second.
+pub(crate) fn waiting_first(app: &SolveApp) -> Option<&str> {
+    app.keymap.first_key.as_ref().map(|first| first.key.as_str())
+}
+
+/// Stop waiting for a second key; the first one.
+pub(crate) fn take_first(app: &mut SolveApp) -> Option<String> {
+    app.keymap.first_key.take().map(|first| first.key)
+}
+
+/// Stop waiting for a second key if the wait began before this frame.
+pub(crate) fn take_first_from_before(app: &mut SolveApp, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    if app.keymap.first_key.as_ref().is_some_and(|first| first.at < now) {
+        app.keymap.first_key = None;
+    }
+}
+
+/// Stop waiting once the time is up, or the pointer or a text field takes over.
+pub(crate) fn drop_stale_first(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(at) = app.keymap.first_key.as_ref().map(|first| first.at) else { return };
+    let stale = ctx.input(|i| {
+        !(0.0..SECOND_KEY_SECONDS).contains(&(i.time - at))
+            || i.pointer.any_pressed()
+            || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
+    });
+    if stale || capturing(app) || ctx.text_edit_focused() || ui_kit::Menu::any_open(ctx) || ui_kit::Container::modal_input_blocked(ctx) {
+        app.keymap.first_key = None;
+    }
+}
+
+/// Name the first key that waits beside the pointer, or at the foot of the window while the pointer is
+/// elsewhere, so a key that seems to do nothing says why.
+pub(crate) fn show_first(app: &SolveApp, ctx: &egui::Context) {
+    let Some(first) = app.keymap.first_key.as_ref() else { return };
+    let left = SECOND_KEY_SECONDS - ctx.input(|i| i.time - first.at);
+    if let Ok(delay) = std::time::Duration::try_from_secs_f64(left) {
+        ctx.request_repaint_after(delay);
+    }
+    let window = ctx.content_rect();
+    // Under the sketch's coordinate readout, which starts at the same place.
+    let line = solidcraft_theme::Tokens::get().control_height;
+    let at = match ctx.pointer_hover_pos() {
+        Some(pointer) => pointer + crate::tool_cursor::READOUT + egui::vec2(0.0, line * 0.75),
+        // Of several windows, the one with the keyboard.
+        None if ctx.input(|i| i.focused) => egui::pos2(window.center().x, window.bottom() - line * 3.0),
+        None => return,
+    };
+    let at = at.min(window.right_bottom() - egui::vec2(line * 3.0, line));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("sc_first_key")));
+    let rect = crate::sketch_cursor_readout::paint(&painter, at, format!("{} …", crate::ui_kit::chord_label(&first.key)));
+    crate::scenario::publish_rect("keymap:first_key", rect);
+}
+
 /// Where a command's shortcut works: in a sketch (the SKETCH tab's tools), in the model (the
 /// other tabs), or everywhere (commands on no tab: undo, views, files).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -666,10 +861,12 @@ fn runs_everywhere(id: &str) -> bool {
 /// while a sketch is open, a model command otherwise) before any other. With Preferences ›
 /// Shortcuts › Keep model keys out of sketches on, only one of that mode or one that works
 /// everywhere: a model command's key pressed in a sketch (E, F) runs nothing, nor a sketch
-/// tool's in the model.
+/// tool's in the model. In the view-only web embed, only a command for viewing
+/// (`CommandSpec::viewing`).
 pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     command_here(app, key, |id| {
-        solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+        solidcraft_engine::find_command(id)
+            .is_some_and(|c| (!app.embedded || c.viewing) && crate::render_workspace::interactive_command_info(app, c).enabled)
     })
 }
 
@@ -715,7 +912,7 @@ fn command_here(app: &SolveApp, key: &str, may_run: impl Fn(&'static str) -> boo
 /// starts in the new sketch.
 pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     // While Review is on, M marks (the review's own key); off, M is Move/Copy's as ever.
-    if !repeat && crate::review_pins::take_key(app, key) {
+    if !repeat && !app.embedded && crate::review_pins::take_key(app, key) {
         return;
     }
     if keeps_old_show_hide(app, key) {
@@ -731,11 +928,20 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
-        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
+        if id == crate::snap_cycle::HOLD {
+            crate::snap_cycle::press(app, key, repeat);
+            return;
+        }
+        if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {
             // The viewport reads the held chord. A key press must not latch Zoom.
+            return;
+        }
+        if crate::navigation::rolls_view(id).is_some() {
+            // `navigation::view_key` has rolled the view already, or left it alone while a menu
+            // or a rendered result is up.
             return;
         }
         // Pressed again while a tool of the same family is out, with Preferences › Sketch asking
@@ -772,10 +978,13 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
         }
         app.start(resolved);
-    } else if app.session.active_sketch.is_some() && !crate::render_workspace::active(app) && commands_for(app, key).contains(&LOOK_AT) {
+    } else if (app.session.active_sketch.is_some() || crate::section_look_at::picked(app).is_some())
+        && !crate::render_workspace::active(app)
+        && commands_for(app, key).contains(&LOOK_AT)
+    {
         // Look At's key with no planar face or plane selected: `command_for` skips the disabled
-        // command, yet the navigation bar's button and Ctrl+8 then face the open sketch. So
-        // does the key the button shows. A held key's repeats change nothing: asking again turns
+        // command, yet the navigation bar's button and Ctrl+8 then face the open sketch, or the
+        // section picked in the Browser. So does the key the button shows. A held key's repeats change nothing: asking again turns
         // the view to the other side.
         if !repeat {
             crate::viewport::look_at_selection(app);
@@ -813,7 +1022,7 @@ fn variant_for_key(app: &SolveApp, id: &'static str) -> &'static str {
 /// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, a Modify
 /// tool other than Offset, or 3D Brush, which starts directly from Model.
 fn sketch_tool_for(app: &SolveApp, key: &str) -> Option<&'static str> {
-    if app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
+    if app.embedded || app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
         return None;
     }
     commands_for(app, key).into_iter().find(|id| {
@@ -839,6 +1048,9 @@ pub fn bind_at(app: &mut SolveApp, id: &str, slot: Option<usize>, key: &str, rep
     let spec = solidcraft_engine::find_command(id).ok_or_else(|| format!("no command `{id}`"))?;
     let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or("unknown shortcut key")? };
     let key = canonical.as_str();
+    if first_of(key).is_some() && one_chord_only(id) {
+        return Err(format!("{} can't use a shortcut of two keys, one after the other", spec.label));
+    }
     if reserved_for(id, key) {
         return Err(format!("{key} is used by SolidCraft itself"));
     }
@@ -847,14 +1059,25 @@ pub fn bind_at(app: &mut SolveApp, id: &str, slot: Option<usize>, key: &str, rep
         return Err(format!("a command has at most {MAX_KEYS} keys"));
     }
     if !key.is_empty() {
-        let others: Vec<&'static str> = commands_for(app, key).into_iter().filter(|o| *o != id && clash(o, id)).collect();
+        let others: Vec<&'static str> = commands_ruling_out(app, key).into_iter().filter(|o| *o != id && clash(o, id)).collect();
         if !others.is_empty() && !replace {
-            let names: Vec<&str> = others.iter().filter_map(|o| solidcraft_engine::find_command(o).map(|c| c.label)).collect();
-            return Err(format!("{key} is already used by {}", names.join(", ")));
+            let names: Vec<String> = others
+                .iter()
+                .filter_map(|o| {
+                    let label = solidcraft_engine::find_command(o)?.label;
+                    let theirs: Vec<String> = keys(app, o).into_iter().filter(|k| overlap(k, key)).collect();
+                    Some(if theirs.iter().any(|k| k == key) { label.to_string() } else { format!("{label} ({})", theirs.join(", ")) })
+                })
+                .collect();
+            let first = first_of(key).filter(|first| others.iter().any(|o| keys(app, o).iter().any(|k| k == first)));
+            return Err(match first {
+                Some(first) => format!("{first}, the first key of {key}, is already used by {}", names.join(", ")),
+                None => format!("{key} is already used by {}", names.join(", ")),
+            });
         }
         for o in others {
             let mut theirs = keys(app, o);
-            theirs.retain(|k| k != key);
+            theirs.retain(|k| !overlap(k, key));
             set_keys(app, o, theirs);
         }
     }
@@ -868,7 +1091,8 @@ pub fn bind_at(app: &mut SolveApp, id: &str, slot: Option<usize>, key: &str, rep
     }
     let mut unique: Vec<String> = Vec::new();
     for k in list {
-        if !k.is_empty() && !unique.contains(&k) {
+        // The command's own keys that can't work beside the new one make way for it.
+        if !k.is_empty() && !unique.contains(&k) && (k == key || !overlap(&k, key)) {
             unique.push(k);
         }
     }
@@ -958,13 +1182,14 @@ fn key_source(app: &SolveApp, id: &str) -> Option<String> {
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
+    let heading = tr!(app, "prefs.modifier_keys");
     let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
-    if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
+    if !query.is_empty() && ![label, "preview_reselect", key, heading, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
         return;
     }
-    ui.strong(app.tr_label("Modifier Keys"));
+    ui.strong(heading);
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let combo = ui.allocate_ui(egui::vec2(160.0, ui_kit::row_height()), |ui| {
@@ -1027,7 +1252,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             Recording::MultipleKeys => {
                 app.keymap.capturing = None;
-                app.keymap.message = Some(tr!(app, "ui.shortcut_multiple_keys").to_string());
+                app.keymap.message = Some(tr!(app, "ui.shortcut_two_keys_at_most").to_string());
             }
             Recording::Complete(name) => {
                 app.keymap.capturing = None;
@@ -1036,7 +1261,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Ok(()) => app.keymap.message = None,
                     Err(e) if e.contains("already used") => {
                         app.keymap.conflict =
-                            Some((id.clone(), name.clone(), slot, commands_for(app, &name).iter().map(|s| s.to_string()).collect()));
+                            Some((id.clone(), name.clone(), slot, commands_ruling_out(app, &name).iter().map(|s| s.to_string()).collect()));
                         app.keymap.message = Some(e);
                     }
                     Err(e) => app.keymap.message = Some(e),
@@ -1464,8 +1689,19 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
         // goes to the one being changed.
         let name = |c: &str| solidcraft_engine::find_command(c).map(|spec| app.tr_command(spec.id, spec.label).to_string());
         let from: Vec<String> = holders.iter().filter(|o| o.as_str() != id && clash(o, &id)).filter_map(|o| name(o)).collect();
-        let label =
-            tr!("keymap.move_key", key = &crate::ui_kit::chord_label(&key), from = &from.join(", "), to = &name(&id).unwrap_or_else(|| id.clone()));
+        // The keys that go are other ones where a key would begin a two-key shortcut.
+        let mut taken: Vec<String> = Vec::new();
+        for theirs in holders.iter().filter(|o| o.as_str() != id && clash(o, &id)).flat_map(|o| keys(app, o)) {
+            let theirs = overlap(&theirs, &key).then(|| crate::ui_kit::chord_label(&theirs));
+            taken.extend(theirs.filter(|k| !taken.contains(k)));
+        }
+        let to = name(&id).unwrap_or_else(|| id.clone());
+        let shown = crate::ui_kit::chord_label(&key);
+        let label = if taken == [shown.clone()] {
+            tr!("keymap.move_key", key = &shown, from = &from.join(", "), to = &to)
+        } else {
+            tr!("keymap.take_key", taken = &taken.join(", "), from = &from.join(", "), key = &shown, to = &to)
+        };
         ui.horizontal_wrapped(|ui| {
             let replace = ui_kit::button(ui, label, ui_kit::Button::Primary);
             crate::scenario::publish_target("keymap:replace", replace.rect);
@@ -1666,7 +1902,13 @@ mod tests {
         let before = h.app.session.doc.clone();
         let camera = h.app.cam;
         let tab = h.app.ui.tab.clone();
-        for (style, index) in [("shaded_with_edges", 0), ("shaded", 1), ("shaded_with_hidden_edges", 3)] {
+        for (style, index) in [
+            ("shaded_with_edges", 0),
+            ("shaded", 1),
+            ("shaded_with_hidden_edges", 3),
+            ("shaded_with_sharp_edges", 4),
+            ("shaded_with_faint_tangents", 5),
+        ] {
             h.app.run("view.visual_style", json!({"style":style})).unwrap();
             h.call("ui.key", json!({"key":"E","shift":true}));
             assert_eq!(h.app.ui.visual_style, 2);
@@ -2039,7 +2281,7 @@ mod tests {
         assert!(h.widget("Release all keys to confirm. Escape cancels.").is_some());
         h.call("ui.key", json!({"key":"C","pressed":false,"shift":true}));
         h.call("ui.key", json!({"key":"ShiftRight","pressed":false}));
-        assert!(h.widget("Confirming shortcut… Escape cancels.").is_some());
+        assert!(h.widget("Press a second key for a shortcut of two keys, or wait to confirm. Escape cancels.").is_some());
         assert!(h.widget("Shift+C…").is_some(), "retain the proposed chord until confirmed");
         assert_eq!(effective(&h.app, "solid.chamfer"), None);
         h.frames(65);
@@ -2847,6 +3089,267 @@ mod tests {
         h.frames(1);
         assert_eq!(h.app.tool.as_ref().map(|t| t.cmd.to_string()).as_deref(), Some("sketch.point"));
         assert!(h.app.dialog.is_none(), "no second Create Sketch");
+    }
+
+    /// #12190: two chords with a space between them are one shortcut. A modifier alone, a key of the
+    /// app's own and a third key are refused, in Preferences, a saved file and `ui.shortcut` alike.
+    #[test]
+    fn a_two_key_shortcut_is_written_with_a_space() {
+        for (text, key) in [("n c", "N C"), (" N   C ", "N C"), ("ctrl+k shift+ctrl+c", "Ctrl+K Ctrl+Shift+C"), ("C C", "C C")] {
+            assert_eq!(canonical_key(text).as_deref(), Some(key), "{text}");
+            assert_eq!(canonical_key(key).as_deref(), Some(key), "{key} reads back");
+        }
+        assert_eq!(canonical_key("Ctrl + K").as_deref(), Some("Ctrl+K"), "spaces round the plus sign are still one chord");
+        for text in ["N Shift", "Shift N", "N C V", "N Foo", "N +C"] {
+            assert_eq!(canonical_key(text), None, "{text}");
+        }
+        let mut a = app();
+        for key in ["N Escape", "Delete N", "Ctrl+Z N", "N Ctrl+C"] {
+            assert!(bind(&mut a, "solid.box", key, true).is_err(), "{key} takes a key of the app's own");
+        }
+        assert!(bind(&mut a, DRAG_ZOOM, "N C", true).is_err(), "Drag to Zoom's key is held");
+        a.keymap.load(&json!({"solid.box": ["j k", "J", "Ctrl+J", "J L"], "solid.cylinder": "J Delete", DRAG_ZOOM: "J J"}));
+        assert_eq!(keys(&a, "solid.box"), ["J K", "Ctrl+J", "J L"], "J alone can't stand beside J K");
+        assert!(keys(&a, "solid.cylinder").is_empty() && keys(&a, DRAG_ZOOM).is_empty());
+        let saved = a.keymap.prefs();
+        let mut b = app();
+        b.keymap.load(&saved);
+        assert_eq!(b.keymap.prefs(), saved);
+    }
+
+    /// A key alone runs at once, so it can't also begin a shortcut of two keys in the same mode,
+    /// and the other way round (#12190).
+    #[test]
+    fn a_key_alone_and_a_two_key_shortcut_that_begins_with_it_clash() {
+        let mut a = app();
+        let e = bind(&mut a, "solid.box", "E C", false).unwrap_err();
+        assert!(e.contains("E, the first key of E C, is already used by Extrude (E)"), "{e}");
+        bind(&mut a, "solid.box", "N K", false).unwrap();
+        bind(&mut a, "solid.cylinder", "N N", false).unwrap();
+        let e = bind(&mut a, "solid.sphere", "N", false).unwrap_err();
+        assert!(e.contains("N is already used by") && e.contains("(N K)") && e.contains("(N N)"), "{e}");
+        assert!(bind(&mut a, "solid.sphere", "N K", false).unwrap_err().contains("N K is already used by Box"));
+        // The second key is nobody's: K alone is still free.
+        bind(&mut a, "solid.sphere", "K", false).unwrap();
+        bind(&mut a, "solid.sphere", "N", true).unwrap();
+        assert!(keys(&a, "solid.box").is_empty() && keys(&a, "solid.cylinder").is_empty());
+        // A command's own key makes way for its new one.
+        bind_at(&mut a, "solid.sphere", Some(1), "N K", false).unwrap();
+        assert_eq!(keys(&a, "solid.sphere"), ["N K"]);
+        // A sketch tool may begin with a model command's key.
+        bind(&mut a, "sketch.point", "E C", false).unwrap();
+        assert_eq!(keys(&a, "solid.extrude"), ["E"]);
+    }
+
+    /// The command of the dialog that is open.
+    fn dialog_command(h: &crate::scenario::Harness) -> Option<&'static str> {
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Primitive { cmd, .. }) => Some(cmd),
+            Some(crate::dialogs::Kind::Extrude { .. }) => Some("solid.extrude"),
+            _ => None,
+        }
+    }
+
+    /// #12190: N waits and says so, and the key after it decides; every other key runs at once.
+    #[test]
+    fn two_keys_one_after_the_other_run_a_command() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "N K", false).unwrap();
+        bind(&mut h.app, "solid.cylinder", "N N", false).unwrap();
+        bind(&mut h.app, "solid.sphere", "K", false).unwrap();
+        let key = |h: &mut crate::scenario::Harness, name: &str| {
+            h.step(&json!({"key": name})).unwrap();
+            h.frames(2);
+        };
+        for (second, command) in [("K", "solid.box"), ("N", "solid.cylinder")] {
+            key(&mut h, "N");
+            assert_eq!((waiting_first(&h.app), dialog_command(&h)), (Some("N"), None));
+            assert!(crate::scenario::rect_of("keymap:first_key").is_some(), "the key that waits is named on screen");
+            key(&mut h, second);
+            assert_eq!((waiting_first(&h.app), dialog_command(&h)), (None, Some(command)));
+            crate::dialogs::cancel(&mut h.app);
+            h.frames(2);
+        }
+        key(&mut h, "K");
+        assert_eq!(dialog_command(&h), Some("solid.sphere"), "a key alone waits for nothing");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        // Escape only ends the wait: the selection stays.
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        key(&mut h, "N");
+        key(&mut h, "Escape");
+        assert_eq!((waiting_first(&h.app), dialog_command(&h)), (None, None));
+        assert!(h.app.session.has_selection(), "Escape cleared the selection too");
+        // So does time.
+        key(&mut h, "N");
+        h.frames(310);
+        assert_eq!(waiting_first(&h.app), None);
+        key(&mut h, "K");
+        assert_eq!(dialog_command(&h), Some("solid.sphere"), "K long after N is K alone");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        // A key that completes nothing does its own work.
+        key(&mut h, "N");
+        key(&mut h, "E");
+        assert_eq!((waiting_first(&h.app), dialog_command(&h)), (None, Some("solid.extrude")));
+    }
+
+    /// Holding the first key down is one press, and neither key types into the field its command opens.
+    #[test]
+    fn a_held_first_key_is_one_press_and_two_keys_type_nothing() {
+        let mut h = box_harness();
+        bind(&mut h.app, "ui.palette", "N N", true).unwrap();
+        let none = egui::Modifiers::NONE;
+        h.app.synthetic.push(event(egui::Key::N, true, none));
+        h.frames(1);
+        for _ in 0..3 {
+            h.app.synthetic.push(egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: true, modifiers: none });
+            h.frames(1);
+        }
+        h.app.synthetic.push(event(egui::Key::N, false, none));
+        h.frames(2);
+        assert_eq!((waiting_first(&h.app), h.app.ui.palette_open), (Some("N"), false));
+        typed_key(&mut h, egui::Key::N, none, "j");
+        assert!(h.app.ui.palette_open);
+        assert_eq!(h.app.sbox.text, "");
+    }
+
+    /// Letting go of a modifier while the first key is still down is no second key either.
+    #[test]
+    fn a_first_key_held_past_its_modifier_still_waits() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "Shift+N K", false).unwrap();
+        let key = |repeat, modifiers| egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat, modifiers };
+        h.app.synthetic.push(key(false, egui::Modifiers::SHIFT));
+        h.frames(1);
+        h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.app.synthetic.push(key(true, egui::Modifiers::NONE));
+        h.frames(1);
+        assert_eq!(waiting_first(&h.app), Some("Shift+N"));
+        h.app.synthetic.push(event(egui::Key::N, false, egui::Modifiers::NONE));
+        h.frames(1);
+        h.step(&json!({"key": "K"})).unwrap();
+        h.frames(2);
+        assert_eq!(dialog_command(&h), Some("solid.box"));
+    }
+
+    /// A click, Copy, another window and an Escape that something else takes end the wait; a click
+    /// just before the first key does not.
+    #[test]
+    fn a_click_a_copy_another_window_or_an_escape_ends_the_wait() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "N K", false).unwrap();
+        let none = egui::Modifiers::NONE;
+        // Outside the window: only the wait is meant to change.
+        let click =
+            |pressed| egui::Event::PointerButton { pos: egui::pos2(-50.0, -50.0), button: egui::PointerButton::Primary, pressed, modifiers: none };
+        let press = [event(egui::Key::N, true, none), event(egui::Key::N, false, none)];
+        let after = |h: &mut crate::scenario::Harness, events: Vec<egui::Event>| {
+            take_first(&mut h.app);
+            h.app.synthetic.extend(events);
+            h.frames(6);
+            waiting_first(&h.app).is_some()
+        };
+        let [down, up] = press.clone();
+        assert!(after(&mut h, press.to_vec()));
+        assert!(!after(&mut h, vec![down.clone(), up.clone(), click(true), click(false)]), "a click after N");
+        assert!(after(&mut h, vec![click(true), click(false), down.clone(), up.clone()]), "a click before N");
+        assert!(!after(&mut h, vec![down.clone(), up.clone(), egui::Event::Copy]), "Copy after N");
+        assert!(!after(&mut h, vec![down, up, egui::Event::WindowFocused(false)]), "another window after N");
+        // Escape taken by another handler while N waits: here the shortcut recorder's.
+        assert!(after(&mut h, press.to_vec()));
+        h.app.keymap.capturing = Some("solid.cylinder".into());
+        h.app.synthetic.push(event(egui::Key::Escape, true, none));
+        h.frames(1);
+        assert_eq!(waiting_first(&h.app), None);
+    }
+
+    /// The key that waits is named beside the pointer, so a moving pointer draws frames meanwhile.
+    #[test]
+    fn a_waiting_first_key_follows_the_pointer() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "N K", false).unwrap();
+        h.app.synthetic.push(egui::Event::PointerMoved(h.ctx.content_rect().center()));
+        h.frames(4);
+        assert!(h.app.viewport.quiet_motion.is_some(), "a still view, only hovered");
+        h.step(&json!({"key": "N"})).unwrap();
+        h.frames(2);
+        assert!(waiting_first(&h.app).is_some() && h.app.viewport.quiet_motion.is_none());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(h.app.viewport.quiet_motion.is_some());
+    }
+
+    /// A sketch tool's two keys can begin with a model command's key: they count in a sketch, the
+    /// model's key in the model, and each is shown only where it works.
+    #[test]
+    fn a_sketch_tools_two_keys_leave_the_model_key_alone() {
+        let mut h = box_harness();
+        bind(&mut h.app, "sketch.point", "E P", false).unwrap();
+        assert!(begun_by(&h.app, "E").is_empty());
+        assert_eq!((shown_key(&h.app, "solid.extrude").as_deref(), shown_key(&h.app, "sketch.point")), (Some("E"), None));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.frames(2);
+        assert_eq!((shown_key(&h.app, "solid.extrude"), shown_key(&h.app, "sketch.point").as_deref()), (None, Some("E P")));
+        for name in ["E", "P"] {
+            h.step(&json!({"key": name})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd.to_string()).as_deref(), Some("sketch.point"));
+        assert!(h.app.dialog.is_none() && h.app.session.active_sketch.is_some(), "Extrude didn't run");
+    }
+
+    /// The recorder takes a second key pressed after the first is let go, keeps a modifier pressed
+    /// between the two for the second, and still takes one key alone after its second of quiet.
+    #[test]
+    fn the_recorder_takes_two_keys_one_after_the_other() {
+        let (none, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+        let tap = |key, modifiers| vec![event(key, true, modifiers), event(key, false, modifiers)];
+        let mut a = app();
+        let ctx = crate::fonts::test_context();
+        a.keymap.capturing = Some("solid.box".into());
+        recorder_frame(&mut a, &ctx, 0.0, tap(egui::Key::N, none));
+        assert_eq!(a.keymap.recorder.preview().as_deref(), Some("N…"));
+        recorder_frame(&mut a, &ctx, 0.5, vec![egui::Event::ModifiersChanged(shift)]);
+        recorder_frame(&mut a, &ctx, 0.6, tap(egui::Key::C, shift));
+        assert_eq!(a.keymap.recorder.preview().as_deref(), Some("N, Shift+C…"));
+        recorder_frame(&mut a, &ctx, 0.7, vec![egui::Event::ModifiersChanged(none)]);
+        assert!(a.keymap.capturing.is_some());
+        recorder_frame(&mut a, &ctx, 1.8, vec![]);
+        assert_eq!(keys(&a, "solid.box"), ["N Shift+C"]);
+        // The same key twice, and a third key.
+        for (third, bound) in [(false, true), (true, false)] {
+            a.keymap.capturing = Some("solid.cylinder".into());
+            a.keymap.recorder = Recorder::default();
+            recorder_frame(&mut a, &ctx, 10.0, tap(egui::Key::K, none));
+            recorder_frame(&mut a, &ctx, 10.2, tap(egui::Key::K, none));
+            if third {
+                recorder_frame(&mut a, &ctx, 10.4, tap(egui::Key::K, none));
+                assert_eq!((a.keymap.capturing.is_none(), a.keymap.message.is_some()), (true, true));
+            }
+            recorder_frame(&mut a, &ctx, 11.5, vec![]);
+            assert_eq!(keys(&a, "solid.cylinder") == ["K K"], bound);
+            bind(&mut a, "solid.cylinder", "", false).unwrap();
+        }
+    }
+
+    /// Taking a first key says which key goes, not that the new one moves.
+    #[test]
+    fn recording_two_keys_over_a_used_key_names_the_key_that_goes() {
+        let mut h = box_harness();
+        open_for(&mut h.app, "solid.chamfer");
+        h.frames(2);
+        for name in ["M", "C"] {
+            h.step(&json!({"key": name})).unwrap();
+            h.frames(5);
+        }
+        h.frames(65);
+        assert!(h.widget("Take M from Move/Copy and use M, C for Chamfer").is_some(), "{:?}", h.app.keymap.message);
+        h.step(&json!({"click": {"handle": "keymap:replace"}})).expect("take M");
+        assert_eq!(keys(&h.app, "solid.chamfer"), ["M C"]);
+        assert!(!keys(&h.app, "solid.move").iter().any(|k| k == "M"));
     }
 
     /// A command on no tab (undo, views) can't share its key with anything.
