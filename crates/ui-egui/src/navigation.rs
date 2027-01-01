@@ -2046,9 +2046,20 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
         let lock = app.preferences.space_mouse_horizon_lock;
-        let (free, fov) = (app.preferences.navigation.free_orbit, app.view_fov());
-        with_fov(&mut app.cam, fov, |cam| device_camera(cam, queued.motion, queued.seconds, height, turn, free, lock, anchor, pivot));
+        let (free, fov) = (device_free_orbit(&app.preferences), app.view_fov());
+        let held = ["yaw", "pitch", "roll"].into_iter().any(|axis| crate::view_angles::locked_angle(app, axis));
+        with_fov(&mut app.cam, fov, |cam| device_camera_held(cam, queued.motion, queued.seconds, height, turn, free, lock, held, anchor, pivot));
         app.cam = crate::view_angles::keep_locked(app, before, app.cam);
+    }
+}
+
+/// Whether the 3D mouse, or a device app read as one, turns the view freely: its own orbit style, or
+/// the mouse's `free_orbit` while it follows the mouse (the default).
+pub(crate) fn device_free_orbit(preferences: &crate::prefs::Prefs) -> bool {
+    match preferences.space_mouse_orbit_style {
+        crate::prefs::SpaceMouseOrbit::SameAsMouse => preferences.navigation.free_orbit,
+        crate::prefs::SpaceMouseOrbit::Free => true,
+        crate::prefs::SpaceMouseOrbit::Turntable => false,
     }
 }
 
@@ -2108,6 +2119,23 @@ pub(crate) fn device_camera(
     anchor: Option<Vec3>,
     pivot: Option<Vec3>,
 ) {
+    device_camera_held(cam, motion, seconds, height, turn, free_orbit, horizon_lock, false, anchor, pivot);
+}
+
+/// [`device_camera`], where with `held` an angle of the view is locked in the View angles card
+/// ([`crate::view_angles::keep_locked`]).
+fn device_camera_held(
+    cam: &mut Camera,
+    motion: Motion,
+    seconds: f64,
+    height: f64,
+    turn: bool,
+    free_orbit: bool,
+    horizon_lock: bool,
+    held: bool,
+    anchor: Option<Vec3>,
+    pivot: Option<Vec3>,
+) {
     if !(seconds > 0.0) || !seconds.is_finite() {
         return;
     }
@@ -2139,7 +2167,7 @@ pub(crate) fn device_camera(
             cam.rotate_in_view(Vec3::new(-rx, -ry, rz) * (CAP_RADIANS_PER_SECOND * seconds));
         } else {
             let points = CAP_ORBIT_POINTS_PER_SECOND * seconds;
-            orbit_on_screen(cam, ry * points, rx * points);
+            orbit_on_screen(cam, ry * points, rx * points, held);
             cam.roll_by(rz * CAP_RADIANS_PER_SECOND * seconds);
         }
         if let Some((p, coords)) = keep {
@@ -2153,9 +2181,32 @@ pub(crate) fn device_camera(
 /// view, so its Tilt and Turn are taken back through that roll first: rolled upside down (#10083)
 /// or on its side, the cap still turns the view the way it is pushed on screen, not the way the
 /// world's axes lie. Unrolled, this is [`Camera::orbit`] exactly.
-fn orbit_on_screen(cam: &mut Camera, dx: f64, dy: f64) {
+///
+/// Where the view stands at the stop, straight above or below, Tilt taken through a roll of a
+/// quarter turn only spun the picture and never left the stop (#14597). Heading and roll turn the
+/// same picture there, so a push that is mostly Tilt first carries the roll over to the heading: the
+/// picture stays, Tilt leads away from the stop, and the stop itself stays. A push that is mostly Turn
+/// goes through the roll, as it does elsewhere. With `held`, an angle of the view is locked, and the
+/// two may not trade places.
+fn orbit_on_screen(cam: &mut Camera, dx: f64, dy: f64, held: bool) {
+    if !held && dy.abs() > dx.abs() {
+        roll_to_heading_at_the_stop(cam);
+    }
     let (sin, cos) = cam.roll.det_sin_cos();
     cam.orbit(dx * cos + dy * sin, dy * cos - dx * sin);
+}
+
+/// Where the view is at [`Camera::orbit`]'s stop, straight above or below: the same picture with its
+/// roll carried over to the heading. A view more upside down than upright stays upside down.
+fn roll_to_heading_at_the_stop(cam: &mut Camera) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    if !cam.roll.is_finite() || !(cam.pitch.abs() >= FRAC_PI_2 - 1e-4) {
+        return;
+    }
+    let off_upright = (cam.roll + PI).rem_euclid(TAU) - PI;
+    let kept = if off_upright.abs() <= FRAC_PI_2 { 0.0 } else { PI.copysign(off_upright) };
+    cam.yaw = (cam.yaw - (off_upright - kept) * cam.pitch.signum()) % TAU;
+    cam.roll = kept;
 }
 
 /// Six principal views, twelve edge diagonals and eight isometric corner directions.
@@ -4846,6 +4897,144 @@ mod tests {
         }
     }
 
+    /// Holds the 3D mouse's cap at `rotation` for `seconds`, a frame at a time, through [`super::device`].
+    fn hold_cap(app: &mut crate::SolveApp, rotation: [f64; 3], seconds: f64) {
+        use super::*;
+        const FRAMES: u32 = 40;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for _ in 0..FRAMES {
+            let motion = Motion { translation: [0.0; 3], rotation };
+            app.viewport.device_motion = Some(crate::space_mouse::DeviceMotion { motion, seconds: seconds / f64::from(FRAMES) });
+            device(app, rect, NavCaps::MODEL);
+        }
+    }
+
+    /// An app whose 3D mouse and mouse orbit in these styles, looking through `cam`.
+    fn orbit_styles(style: crate::prefs::SpaceMouseOrbit, mouse_free: bool, cam: super::Camera) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.space_mouse_orbit_style = style;
+        h.app.preferences.navigation.free_orbit = mouse_free;
+        h.app.cam = cam;
+        h
+    }
+
+    /// Whether a mouse drag of 0.64 rad towards the near pole (1 top, -1 bottom) goes over it.
+    fn mouse_goes_over(app: &mut crate::SolveApp, pole: f64) -> bool {
+        use super::*;
+        app.cam = Camera { yaw: 0.3, pitch: pole * 1.4, ..Default::default() };
+        orbit_drag(app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 0.0, pole * 80.0, None, false, false);
+        app.cam.basis().1.dot(app.cam.up_dir()) < 0.0
+    }
+
+    /// 3D mouse Free, mouse Turntable (#14597): Tilt goes through the top and bottom views both
+    /// ways, level and rolled on its side, by as much as the cap says, and the mouse still stops there.
+    #[test]
+    fn the_3d_mouse_set_to_free_tilts_through_the_poles_while_the_mouse_stops_there() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        let angle = |a: Camera, b: Camera| a.back().dot(b.back()).clamp(-1.0, 1.0).det_acos();
+        for pole in [1.0, -1.0] {
+            for roll in [0.0, FRAC_PI_2] {
+                for tilt in [1.0, -1.0] {
+                    let what = format!("pole {pole}, roll {roll}, tilt {tilt}");
+                    let at_pole = Camera { yaw: 0.3, pitch: pole * FRAC_PI_2, roll, ..Default::default() };
+                    let mut h = orbit_styles(crate::prefs::SpaceMouseOrbit::Free, false, at_pole);
+                    hold_cap(&mut h.app, [-tilt, 0.0, 0.0], 0.16);
+                    let before = h.app.cam;
+                    assert!((angle(at_pole, before) - 0.32).abs() < 1e-6, "{what}: away from the pole: {before:?}");
+                    hold_cap(&mut h.app, [tilt, 0.0, 0.0], 0.16);
+                    assert!(angle(at_pole, h.app.cam) < 1e-6, "{what}: back at the pole: {:?}", h.app.cam);
+                    hold_cap(&mut h.app, [tilt, 0.0, 0.0], 0.16);
+                    let past = h.app.cam;
+                    assert!((angle(at_pole, past) - 0.32).abs() < 1e-6, "{what}: on past the pole: {past:?}");
+                    assert!((angle(before, past) - 0.64).abs() < 1e-6, "{what}: to the other side of it: {past:?}");
+                    assert!(!mouse_goes_over(&mut h.app, pole), "{what}: the mouse stays on Turntable");
+                }
+            }
+        }
+    }
+
+    /// 3D mouse Turntable, mouse Free: Tilt stops at the poles, and the mouse still goes over them.
+    #[test]
+    fn the_3d_mouse_set_to_turntable_stops_at_the_poles_while_the_mouse_goes_over() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        for pole in [1.0, -1.0] {
+            for roll in [0.0, FRAC_PI_2] {
+                let start = Camera { yaw: 0.3, pitch: pole * 1.4, roll, ..Default::default() };
+                let mut h = orbit_styles(crate::prefs::SpaceMouseOrbit::Turntable, true, start);
+                // Tilt on a level view, Turn on one rolled a quarter: both push from one pole to the other.
+                let rotation = if roll == 0.0 { [pole, 0.0, 0.0] } else { [0.0, pole, 0.0] };
+                for back in [1.0, -1.0] {
+                    hold_cap(&mut h.app, rotation.map(|r| r * back), 2.0);
+                    let cam = h.app.cam;
+                    assert!(FRAC_PI_2 - cam.pitch.abs() < 1e-3 && cam.pitch.abs() < FRAC_PI_2, "pole {pole}, roll {roll}: it stops there: {cam:?}");
+                    assert_eq!((cam.yaw, cam.roll), (start.yaw, start.roll), "pole {pole}, roll {roll}: and never goes over");
+                }
+                assert!(mouse_goes_over(&mut h.app, pole), "the mouse stays on Free");
+            }
+        }
+    }
+
+    /// Same as mouse, the default, turns the view exactly as the mouse's own setting did before the
+    /// 3D mouse had one.
+    #[test]
+    fn the_3d_mouse_same_as_mouse_turns_as_the_mouse_setting_says() {
+        use super::*;
+        assert_eq!(crate::prefs::Prefs::default().space_mouse_orbit_style, crate::prefs::SpaceMouseOrbit::SameAsMouse);
+        for mouse_free in [false, true] {
+            for lock in [false, true] {
+                for (pitch, roll) in [(0.4, 0.0), (1.4, 0.7), (-1.4, std::f64::consts::FRAC_PI_2)] {
+                    let start = Camera { yaw: 0.3, pitch, roll, ..Default::default() };
+                    let mut h = orbit_styles(crate::prefs::SpaceMouseOrbit::SameAsMouse, mouse_free, start);
+                    h.app.preferences.space_mouse_horizon_lock = lock;
+                    let mut expected = start;
+                    for rotation in [[1.0, 0.0, 0.0], [-0.3, 0.8, 0.2], [0.5, -0.4, 0.7]] {
+                        hold_cap(&mut h.app, rotation, 0.4);
+                        for _ in 0..40 {
+                            device_camera(
+                                &mut expected,
+                                Motion { translation: [0.0; 3], rotation },
+                                0.4 / 40.0,
+                                600.0,
+                                true,
+                                mouse_free,
+                                lock,
+                                None,
+                                None,
+                            );
+                        }
+                        assert_eq!(h.app.cam, expected, "mouse free {mouse_free}, lock {lock}, from pitch {pitch}, roll {roll}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lock horizon with each orbit style: a rolled view is eased level and stays level, and only a free
+    /// orbit tilts on over the poles.
+    #[test]
+    fn horizon_lock_keeps_the_view_level_in_every_3d_mouse_orbit_style() {
+        use super::*;
+        use crate::prefs::SpaceMouseOrbit;
+        for style in SpaceMouseOrbit::ALL {
+            for mouse_free in [false, true] {
+                let free = match style {
+                    SpaceMouseOrbit::SameAsMouse => mouse_free,
+                    SpaceMouseOrbit::Free => true,
+                    SpaceMouseOrbit::Turntable => false,
+                };
+                let mut h = orbit_styles(style, mouse_free, Camera { yaw: 0.5, pitch: 0.3, roll: 0.7, ..Default::default() });
+                h.app.preferences.space_mouse_horizon_lock = true;
+                // 2.4 rad of tilt from 0.3 rad up is past the top view and short of level behind it.
+                hold_cap(&mut h.app, [1.0, 0.4, 0.3], 1.2);
+                let cam = h.app.cam;
+                assert!(cam.basis().0.dot(cam.up_dir()).abs() < 1e-3, "{style:?}, mouse free {mouse_free}: level: {cam:?}");
+                assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, free, "{style:?}, mouse free {mouse_free}: over the pole: {cam:?}");
+            }
+        }
+    }
+
     #[test]
     fn solidworks_mouse_orbit_passes_the_pole_and_shift_snaps() {
         use serde_json::json;
@@ -5614,7 +5803,9 @@ mod tests {
         h.app.set_origin_shown(false);
         let at = centre - vec2(60.0, 60.0);
         h.frame_with(vec![Event::PointerMoved(at)]);
-        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        // Cmd on macOS, where Control and a left press is a secondary click (`control_click`).
+        let mac = cfg!(target_os = "macos");
+        let ctrl = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Modifiers::NONE };
         let held = |h: &crate::scenario::Harness| crate::prefs::axis_orbit::held(&h.app);
         h.frame_with_modifiers(vec![Event::Cut], ctrl);
         h.frame_with_modifiers(vec![mouse_button(Primary, true, at, ctrl)], ctrl);
@@ -6096,6 +6287,118 @@ mod tests {
                     (want.0 - got.0).det_hypot(want.1 - got.1) < tolerance,
                     "pitch {pitch}, roll {roll}, {rotation:?}: {want:?} upright, {got:?} rolled"
                 );
+            }
+        }
+    }
+
+    /// One push of the cap by `rotation` (Tilt, Turn, Spin) for a tenth of a second: 0.2 rad.
+    fn cap_push(cam: &mut super::Camera, rotation: [f64; 3]) {
+        super::device_camera(cam, super::Motion { translation: [0.0; 3], rotation }, 0.1, 600.0, true, false, false, None, None);
+    }
+
+    /// Straight above or below, the cap tilts a rolled view away from the stop, about the screen's
+    /// level axis and as far as it is pushed (#14597). Rolled by a quarter turn, it only spun the picture.
+    #[test]
+    fn the_3d_mouse_tilts_a_rolled_view_away_from_straight_above_and_below() {
+        use super::*;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        for up in [solidcraft_viewport::UpAxis::Z, solidcraft_viewport::UpAxis::Y] {
+            // The Top view's own pitch, and where Tilt stops.
+            for (pitch, short) in [(FRAC_PI_2, 1e-9), (FRAC_PI_2 - 1e-4, 3e-4)] {
+                for (pitch, roll) in [pitch, -pitch].into_iter().flat_map(|p| [FRAC_PI_2, -FRAC_PI_2, 0.4, -1.2, 2.5, PI].map(|r| (p, r))) {
+                    let start = Camera { yaw: 0.7, pitch, roll, up, ..Default::default() };
+                    let (right, screen_up, back) = start.basis();
+                    // Upright, the way from the top is up on the screen; upside down, the other way.
+                    let away = -pitch.signum() * if roll.abs() <= FRAC_PI_2 { 1.0 } else { -1.0 };
+                    let what = format!("{up:?} pitch {pitch} roll {roll}");
+                    let mut cam = start;
+                    cap_push(&mut cam, [away, 0.0, 0.0]);
+                    let want = back * 0.2_f64.det_cos() + screen_up * (away * 0.2_f64.det_sin());
+                    assert!(cam.back().dist(want) < short, "{what}: tilted to {:?}, want {want:?}", cam.back());
+                    assert!(cam.basis().0.dist(right) < short, "{what}: the picture doesn't spin");
+                }
+            }
+        }
+    }
+
+    /// On its side straight above or below, Turn tips the view the way the cap is pushed, as it did, and
+    /// a level view only spins.
+    #[test]
+    fn the_3d_mouse_turns_a_view_straight_above_through_its_roll() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        for (pitch, roll) in [FRAC_PI_2, -FRAC_PI_2].into_iter().flat_map(|p| [0.0, FRAC_PI_2, -FRAC_PI_2, 0.4].map(|r| (p, r))) {
+            for turn in [1.0, -1.0] {
+                let start = Camera { yaw: 0.7, pitch, roll, ..Default::default() };
+                let (mut cam, mut want) = (start, start);
+                // With a little Tilt in it, as a hand gives it.
+                cap_push(&mut cam, [0.05, turn, 0.0]);
+                let (sin, cos) = roll.det_sin_cos();
+                want.orbit(25.0 * (turn * cos + 0.05 * sin), 25.0 * (0.05 * cos - turn * sin));
+                assert!(cam.basis().0.dist(want.basis().0) < 1e-9 && cam.back().dist(want.back()) < 1e-9, "{cam:?}, want {want:?}");
+                assert_eq!(cam.roll, roll);
+            }
+        }
+    }
+
+    /// The stop at the top and bottom view stays, for a level and for a rolled view, however long the
+    /// cap is pushed: the view never passes the pole, and at the stop a push doesn't move the picture.
+    #[test]
+    fn the_3d_mouse_stops_at_the_top_and_bottom_view() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        for roll in [0.0, 0.05, -0.4, 1.0, -1.4, 2.5] {
+            for tilt in [1.0, -1.0] {
+                let start = Camera { yaw: 0.7, pitch: 0.3, roll, ..Default::default() };
+                let mut cam = start;
+                for _ in 0..80 {
+                    cap_push(&mut cam, [tilt, 0.0, 0.0]);
+                    assert!(cam.pitch.abs() < FRAC_PI_2, "roll {roll} tilt {tilt}: {cam:?}");
+                }
+                assert_eq!(cam.pitch.abs(), FRAC_PI_2 - 1e-4, "roll {roll} tilt {tilt}: {cam:?}");
+                let stopped = cam;
+                cap_push(&mut cam, [tilt, 0.0, 0.0]);
+                assert_eq!(cam, stopped, "roll {roll} tilt {tilt}: held at the stop");
+            }
+        }
+    }
+
+    /// Away from the stop a rolled view turns as it did, and keeps its roll.
+    #[test]
+    fn the_3d_mouse_keeps_the_roll_of_a_view_away_from_the_stop() {
+        use super::*;
+        for (pitch, roll) in [(0.3, 0.4), (1.5, std::f64::consts::FRAC_PI_2), (-1.2, 2.5)] {
+            let start = Camera { yaw: 0.7, pitch, roll, ..Default::default() };
+            let (mut cam, mut want) = (start, start);
+            cap_push(&mut cam, [0.1, 0.2, 0.0]);
+            // 0.2 rad for a whole push, at 0.008 rad a point: 25 points.
+            let (sin, cos) = roll.det_sin_cos();
+            want.orbit(25.0 * (0.2 * cos + 0.1 * sin), 25.0 * (0.1 * cos - 0.2 * sin));
+            assert!(cam.basis().0.dist(want.basis().0) < 1e-9 && cam.back().dist(want.back()) < 1e-9, "{cam:?}, want {want:?}");
+            assert_eq!(cam.roll, roll);
+        }
+    }
+
+    /// With the roll locked in the View angles card, a push at a pole doesn't make the picture jump:
+    /// no frame turns it by more than the push.
+    #[test]
+    fn the_3d_mouse_at_a_pole_with_the_roll_locked_does_not_jump() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for (pitch, roll) in [(FRAC_PI_2, FRAC_PI_2), (-FRAC_PI_2, FRAC_PI_2), (1.5, 2.5)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.navigation.free_orbit = false;
+            h.app.ui.view_angles_lock_roll = true;
+            h.app.cam = Camera { yaw: 0.7, pitch, roll, ..Default::default() };
+            for _ in 0..10 {
+                let before = h.app.cam;
+                let motion = Motion { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0] };
+                h.app.viewport.device_motion = Some(crate::space_mouse::DeviceMotion { motion, seconds: 0.05 });
+                device(&mut h.app, rect, NavCaps::MODEL);
+                let ((r0, u0, _), (r1, u1, _)) = (before.basis(), h.app.cam.basis());
+                let least = 0.11_f64.det_cos();
+                assert!(r0.dot(r1) > least && u0.dot(u1) > least, "pitch {pitch} roll {roll}: {before:?} to {:?}", h.app.cam);
             }
         }
     }
@@ -9755,6 +10058,9 @@ mod view_key_tests {
         let after = h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll;
         assert!(((before - after).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
         assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "the Line tool is still there");
+        h.app.start("view.level");
+        assert_eq!(h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll, 0.0);
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "Level View leaves it too");
     }
 
     /// #43604: a roll during a glide goes on from where the glide ends, with the zoom made

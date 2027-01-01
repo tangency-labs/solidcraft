@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.weld.fillet_on_top": "Fillet on top",
+    "ui.weld.fillet_on_top.hint": "A fillet over the filled groove, in the corner between the two parts, as one weld.",
+    "ui.weld.fillet_on_top.throat": "Throat of the fillet",
+    "ui.weld.fillet_on_top.leg": "Leg of the fillet"
+  },
+  "ar": {
+    "ui.weld.fillet_on_top": "لحام زاوية فوقه",
+    "ui.weld.fillet_on_top.hint": "لحام زاوية فوق الأخدود المملوء، في الركن بين القطعتين، كلحام واحد.",
+    "ui.weld.fillet_on_top.throat": "سُمك حلق لحام الزاوية",
+    "ui.weld.fillet_on_top.leg": "ساق لحام الزاوية"
+  },
+  "he": {
+    "ui.weld.fillet_on_top": "ריתוך פינה מעל",
+    "ui.weld.fillet_on_top.hint": "ריתוך פינה מעל החריץ הממולא, בפינה שבין שני החלקים, כריתוך אחד.",
+    "ui.weld.fillet_on_top.throat": "עובי הגרון של ריתוך הפינה",
+    "ui.weld.fillet_on_top.leg": "רגל ריתוך הפינה"
+  },
+  "ja": {
+    "ui.weld.fillet_on_top": "上にすみ肉",
+    "ui.weld.fillet_on_top.hint": "埋めた開先の上、2つの部品の間の隅に、1つの溶接としてすみ肉を盛ります。",
+    "ui.weld.fillet_on_top.throat": "すみ肉ののど厚",
+    "ui.weld.fillet_on_top.leg": "すみ肉の脚長"
+  },
+  "vi": {
+    "ui.weld.fillet_on_top": "Mối hàn góc phía trên",
+    "ui.weld.fillet_on_top.hint": "Một mối hàn góc phủ lên rãnh đã điền đầy, trong góc giữa hai chi tiết, thành một mối hàn.",
+    "ui.weld.fillet_on_top.throat": "Chiều dày mối hàn góc",
+    "ui.weld.fillet_on_top.leg": "Cạnh mối hàn góc"
+  },
+  "zh": {
+    "ui.weld.fillet_on_top": "上加角焊缝",
+    "ui.weld.fillet_on_top.hint": "在填满的坡口上、两个零件之间的角落处加一道角焊缝，作为一条焊缝。",
+    "ui.weld.fillet_on_top.throat": "角焊缝厚度",
+    "ui.weld.fillet_on_top.leg": "角焊缝焊脚"
+  },
+  "de": {
+    "ui.weld.fillet_on_top": "Kehlnaht darüber",
+    "ui.weld.fillet_on_top.hint": "Eine Kehlnaht über der gefüllten Fuge, in der Ecke zwischen den beiden Teilen, als eine Naht.",
+    "ui.weld.fillet_on_top.throat": "Dicke der Kehlnaht",
+    "ui.weld.fillet_on_top.leg": "Schenkel der Kehlnaht"
+  },
+  "ko": {
+    "ui.weld.fillet_on_top": "위에 필릿",
+    "ui.weld.fillet_on_top.hint": "채운 그루브 위, 두 부품 사이의 모서리에 하나의 용접으로 필릿을 올립니다.",
+    "ui.weld.fillet_on_top.throat": "필릿 목두께",
+    "ui.weld.fillet_on_top.leg": "필릿 각장"
+  }
+}

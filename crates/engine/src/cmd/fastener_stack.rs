@@ -22,7 +22,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_kernel::affine::distance_along;
 
-use super::{Head, HoleWall, Shape, shape, unified};
+use super::{Head, HoleWall, Shape, cone_offset, is_inch, shape, unified};
 use crate::params::{bad, bool_, num};
 use crate::{Result, Session, Vec3};
 
@@ -411,15 +411,16 @@ pub(crate) fn pick(lengths: &[f64], min: f64, max: Option<f64>, grip: f64) -> Pi
 
 /// The nut that goes on a screw of `family` and `size`: its height.
 fn nut_height(family: &str, size: &str) -> Option<f64> {
-    let nut = match family {
-        "hex_bolt_gost" | "socket_head_cap_screw_gost" => "hex_nut_gost",
-        "hex_cap_screw_inch" => "hex_nut_inch",
-        _ => "hex_nut",
+    let nuts: &[&str] = match family {
+        "hex_bolt_gost" | "socket_head_cap_screw_gost" => &["hex_nut_gost"],
+        // The hex nuts start at 1/4; the number sizes take a machine screw nut.
+        _ if is_inch(family) => &["hex_nut_inch", "machine_screw_nut_inch"],
+        _ => &["hex_nut"],
     };
-    match shape(nut, size, None) {
+    nuts.iter().find_map(|nut| match shape(nut, size, None) {
         Ok(Shape::Nut { m, .. }) => Some(m),
         _ => None,
-    }
+    })
 }
 
 /// The length `auto_length` found, and what to tell the caller.
@@ -473,7 +474,7 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
             continue;
         };
         let lead = match head {
-            Head::Countersunk { k, .. } => k + wall.shank_offset(Some(d)),
+            Head::Countersunk { k, .. } => k + cone_offset(head, d, wall.radius),
             _ => 0.0,
         };
         // A pick on a placed washer already counts its thickness as grip.

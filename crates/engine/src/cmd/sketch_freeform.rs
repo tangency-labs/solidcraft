@@ -23,7 +23,9 @@ enum Geometry {
 
 impl Geometry {
     fn new(sk: &Sketch, ci: usize, cmd: &str) -> Result<Self> {
-        if let Some(segs) = sk.exact_segs(ci) {
+        // The pieces of a curvature-continuous round only stand in for it where a profile needs them.
+        let leads_in = sk.curves.get(ci).is_some_and(|curve| curve.kind.lead_in().is_some());
+        if let Some(segs) = sk.exact_segs(ci).filter(|_| !leads_in) {
             return Ok(Self::Spans(segs));
         }
         if sk.curves.get(ci).is_some_and(|curve| curve.kind.is_freeform()) {
@@ -106,7 +108,7 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
                 if !infinite && !cad_geom::sketch::segs_may_meet(seg, &reach, 1e-6) {
                     continue;
                 }
-                out.extend(support::hits_for(cmd, shape, seg, budget)?);
+                out.extend(support::hits_for(cmd, shape, seg, budget, solidcraft_sketch::intersections)?);
             }
         }
         Geometry::Rational(curve) => match *shape {
