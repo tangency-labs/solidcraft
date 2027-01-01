@@ -987,6 +987,7 @@ impl<'d> NetSurface<'d> {
                 None,
                 shift,
                 Some(&*self.memo),
+                true,
             );
         };
         if let Some(def) = &self.def {
