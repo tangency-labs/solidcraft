@@ -95,18 +95,24 @@ fn faces(body: &Body) -> usize {
 /// `body` blended in one go along the upright edges at `corners`: valid, and `taken` off it at
 /// each. The faces it has then.
 fn blended(body: &Body, kind: Blend, corners: &[[f64; 2]], taken: f64, what: &str) -> usize {
-    let before = body.volume(1e-9).unwrap();
-    let edges: Vec<usize> = corners
+    let on_edges: Vec<[f64; 3]> = corners
         .iter()
-        .map(|&[x, y]| edge_at(body, [x, y, PLATE[2] / 2.0]))
+        .map(|&[x, y]| [x, y, PLATE[2] / 2.0])
         .collect();
+    blended_along(body, kind, &on_edges, taken, what)
+}
+
+/// The same along the edges through the points `on_edges`.
+fn blended_along(body: &Body, kind: Blend, on_edges: &[[f64; 3]], taken: f64, what: &str) -> usize {
+    let before = body.volume(1e-9).unwrap();
+    let edges: Vec<usize> = on_edges.iter().map(|&p| edge_at(body, p)).collect();
     blend(body, kind, &edges, &[SIZE], &[], Corners::Filled)
         .unwrap_or_else(|e| panic!("{what}: {e:?}"));
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{what}: {report}");
     let (got, want) = (
         before - body.volume(1e-9).unwrap(),
-        taken * corners.len() as f64,
+        taken * on_edges.len() as f64,
     );
     assert!((got - want).abs() < 1e-5, "{what}: takes {got}, not {want}");
     faces(body)
@@ -240,6 +246,51 @@ fn two_corners_are_blended_together_past_lines_that_split_their_wall_and_the_top
         let body = split(make_box([0.0; 3], PLATE).unwrap(), &lines);
         let got = blended(&body, kind, &[[0.0; 2], [PLATE[0], 0.0]], taken, &what);
         assert_eq!(got, 12, "{what}");
+    }
+}
+
+/// The plate laid on its side, its wall y = 0 down, and turned askew: it is blended past a line or
+/// two as it is upright.
+#[test]
+fn a_plate_lying_down_or_askew_is_blended_past_a_line_as_an_upright_one() {
+    // the images of x, y and z, and of the origin
+    let places = [
+        (
+            "lying down",
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        ),
+        (
+            "askew",
+            [
+                [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0, 0.0],
+                [2.0 / 3.0, 2.0 / 3.0, -1.0 / 3.0, 0.0],
+                [-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.0],
+                [11.0, -7.0, 5.0, 1.0],
+            ],
+        ),
+    ];
+    let all = [TOP, BOTTOM, WALL_Y0];
+    let lines = [
+        ("one", vec![at_x(3.0, &all)], 9),
+        ("two", vec![at_x(2.0, &all), at_x(5.0, &all)], 11),
+    ];
+    for (place, to) in places {
+        // (the corner's edge, half way up)
+        let on_edge = [0, 1, 2].map(|i| to[2][i] * PLATE[2] / 2.0 + to[3][i]);
+        for (name, lines, left) in &lines {
+            for (kind, taken) in round_and_chamfer() {
+                let what = format!("{place}, {name}, {kind:?}");
+                let body = split(make_box([0.0; 3], PLATE).unwrap(), lines);
+                body.transform(&to).unwrap();
+                let got = blended_along(&body, kind, &[on_edge], taken, &what);
+                assert_eq!(got, *left, "{what}");
+            }
+        }
     }
 }
 
