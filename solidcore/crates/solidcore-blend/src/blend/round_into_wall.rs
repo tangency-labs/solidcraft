@@ -1498,9 +1498,10 @@ fn cut_off_by(
 /// blend stops at the rib's front, which the walls `alone` do not tell: cut off by those only, it
 /// would be undone in front of the rib too.
 ///
-/// A wall is among them where such an edge comes within [`REACH`] sizes of what lies within the
-/// column's outline `corners`, behind every wall of `alone` and in front of that wall. An edge that
-/// is not straight is read in [`SAMPLES`] chords, each with half its length to spare.
+/// A wall is among them where such an edge, [`REACH`] sizes longer at either end, comes nearer than
+/// its blend touches `f` (outward normal `up`) to what lies within the column's outline `corners`,
+/// behind every wall of `alone` and in front of that wall ([`contact`]). An edge that is not straight
+/// counts within [`REACH`] sizes, read in [`SAMPLES`] chords, each with half its length to spare.
 ///
 /// # Errors
 /// The kernel's errors reading the edges' faces, vertices and curves.
@@ -1509,6 +1510,7 @@ fn come_past(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
+    up: Vec3,
     feet: &[(EdgeId, Vec3)],
     alone: &[usize],
     picked: &[EdgeId],
@@ -1528,12 +1530,16 @@ fn come_past(
         if on_a_foot || !edge::faces(b, q, None)?.contains(&f) {
             continue;
         }
-        let parts = if straight(k, b, q)? { 1 } else { SAMPLES };
         let mut from = edge_point(k, b, q, 0.0)?;
-        for i in 1..=parts {
-            let to = edge_point(k, b, q, f64::from(i) / f64::from(parts))?;
-            let spare = if parts == 1 { 0.0 } else { 0.5 };
-            chords.push((from, to, REACH * size + spare * (to - from).length()));
+        if straight(k, b, q)? {
+            let to = edge_point(k, b, q, 1.0)?;
+            let on = (to - from).unitize()? * (REACH * size);
+            chords.push((from - on, to + on, size * contact(k, b, f, up, q)?));
+            continue;
+        }
+        for i in 1..=SAMPLES {
+            let to = edge_point(k, b, q, f64::from(i) / f64::from(SAMPLES))?;
+            chords.push((from, to, REACH * size + 0.5 * (to - from).length()));
             from = to;
         }
     }
@@ -1561,6 +1567,21 @@ fn come_past(
                 })
         })
         .collect())
+}
+
+/// How far from the straight edge `q` of face `f` (outward normal `up`) a blend of size 1 touches
+/// that face: a round at the cotangent of half the angle between the two faces, a chamfer at 1, the
+/// further of the two. [`REACH`] at most, and where the other face is no plane.
+///
+/// # Errors
+/// The kernel's errors reading the edge's faces.
+fn contact(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, q: EdgeId) -> Result<f64> {
+    let other = edge::faces(b, q, None)?.into_iter().find(|&n| n != f);
+    let Some(Ok((_, out))) = other.map(|n| outward_plane(k, b, n)) else {
+        return Ok(REACH);
+    };
+    let cos = up.dot(out);
+    Ok(((1.0 - cos) / (1.0 + cos)).sqrt().clamp(1.0, REACH))
 }
 
 /// What is left of the stretch `left` of the chord from its first end (0) to its second (1) on the
@@ -1894,7 +1915,7 @@ fn half_space_column(
     if square && convex && into_walls.is_empty() {
         let mut alone = cut_off_by(k, b, f, &own_feet, picked)?;
         if !alone.is_empty() && alone.len() < half_spaces.len() {
-            alone = come_past(k, b, f, &own_feet, &alone, picked, &box_corners, size)?;
+            alone = come_past(k, b, f, up, &own_feet, &alone, picked, &box_corners, size)?;
         }
         if !alone.is_empty() && alone.len() < half_spaces.len() {
             half_spaces = alone

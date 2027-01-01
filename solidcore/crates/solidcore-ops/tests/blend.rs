@@ -49038,6 +49038,66 @@ mod round_into_wall {
         }
     }
 
+    /// A round of 4 of the step's top edge beside an arm, and of the upright edge at the step's end
+    /// with it, 6 or 10 from the arm. That one's round stays 2 and more clear of the arm, so the
+    /// arm's side still cuts the top edge's round off alone: 126.82 and 120.24 with the edge beyond
+    /// the arm.
+    ///
+    /// By hand: along the top edge as for
+    /// [`a_round_larger_than_its_step_ends_at_an_arm_level_with_the_step`], and of the upright
+    /// edge's `w = 4 - sqrt(16 - (4 - t)^2)` at `t` into the step, 3 high less the `w` that the top
+    /// edge's has taken there.
+    #[test]
+    fn a_round_of_a_step_s_upright_edge_too_ends_at_an_arm_close_by() {
+        use solidcore_ops::PointClass::{Inside, Outside};
+        all_fixes();
+        let whole = (1.0 - PI / 4.0) * 16.0;
+        let below = 4.0 - f64::midpoint(15.0_f64.sqrt(), 16.0 * 0.25_f64.asin());
+        let steps = 20_000_u32;
+        let upright: f64 = (0..steps)
+            .map(|i| 4.0 - (f64::from(i) + 0.5) / f64::from(steps) * 4.0)
+            .map(|t| 4.0 - (16.0 - t * t).sqrt())
+            .map(|w| w * (3.0 - w).max(0.0))
+            .sum::<f64>()
+            * 4.0
+            / f64::from(steps);
+        for (from, to) in [(30.0, 34.0), (24.0, 30.0)] {
+            let at = format!("the arm from {from} to {to}");
+            let b = step_behind_arms(&[[from, to]], false);
+            let before = volume(&b);
+            let edges = [[37.0, 10.0, 13.0], [40.0, 10.0, 11.5]].map(|p| edge_at(&b, p));
+            let last_try = BlendOptions {
+                square_wall_runs: true,
+                ..BlendOptions::default()
+            };
+            blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &[4.0; 2],
+                &[],
+                Corners::Filled,
+                last_try,
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+            let corner = |x: f64| b.classify_point([x, 10.1, 12.9]).unwrap();
+            let under = b.classify_point([to - 1.0, 10.1, 10.3]).unwrap();
+            assert_eq!(
+                ([8.0, to - 1.0, 37.0].map(corner), under),
+                ([Inside, Inside, Outside], Inside),
+                "{at}"
+            );
+            let got = before - volume(&b);
+            let stops = (whole - below) * (40.0 - to) + upright;
+            assert!(
+                got > stops * (1.0 - 1e-7) && got < (stops + below * (40.0 - to)) * (1.0 + 1e-7),
+                "{at}: took {got}, by hand {stops} or up to {below} more for each mm"
+            );
+        }
+    }
+
     /// A rib on a plate 40 x 30 x 20 whose sides two of the picked edges end on, with the plate's
     /// front edge, picked too, running past its front 3 away: that wall cuts the front edge's blend
     /// off, though no picked edge ends on it. Cut off by the two sides alone, the blend would be
