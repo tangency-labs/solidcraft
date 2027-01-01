@@ -103,6 +103,28 @@ fn a_boss_at_each_edge_keeps_its_own_part_only() {
     }
 }
 
+/// A plate a hundred times as long as it is wide, the boss anywhere along it: also between two of
+/// the places at which the lower edge is looked at, 62.5 apart. Each edge takes `2000 x 18`, and
+/// what stands under the boss stays at the upper one.
+#[test]
+fn a_small_boss_on_a_long_plate_leaves_nothing_at_the_bottom_edge() {
+    all_fixes();
+    for y in [31.25, 62.5, 1000.0, 1031.25] {
+        let plate = make_box([0.0; 3], [20.0, 2000.0, 10.0]).unwrap();
+        let boss = make_cylinder([10.0, y, 10.0], 6.0, 10.0).unwrap();
+        let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&part);
+        let picks = [
+            edge_at(&part, [0.0, 500.0, 10.0]),
+            edge_at(&part, [20.0, 500.0, 0.0]),
+        ];
+        blend(&part, Blend::Chamfer, &picks, &[6.0], &[], Corners::Filled).unwrap();
+        let want = 72_000.0 - kept_under(Blend::Chamfer, 6.0, 10.0, 6.0);
+        let off = before - volume(&part);
+        assert!((off - want).abs() < 1e-3, "boss at {y}: {off}, not {want}");
+    }
+}
+
 /// All four edges round the side a boss stands at: they meet in mitres, and the lower one loses its
 /// whole band as it does without the boss.
 #[test]

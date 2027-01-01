@@ -354,18 +354,33 @@ impl WallColumn {
 
     /// Whether a blend of `size` along the edge `e` can take off material under the column's face
     /// that the column gives back: part of `e` lies under the face, no further than [`REACH`] sizes
-    /// from the column's depth and `by` from its outline.
+    /// from the column's depth and `by` from its outline. Asked of the whole of a straight edge, and
+    /// of a curved one along the chords between its samples: a small boss lies between two samples
+    /// of a long edge.
     ///
     /// # Errors
     /// The kernel's errors reading the edge.
     fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64, by: f64) -> Result<bool> {
-        for i in 0..=2 * SAMPLES {
-            let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
-            let over = (p - self.at).dot(self.up);
-            let deep = over < -self.tolerance && over > -(self.above + REACH * size);
-            if deep && self.covers(p, by) {
+        let [c0, c1, _, c3] = self.box_corners;
+        let sides = [c1 - c0, c3 - c0].map(|side| (side / side.length(), side.length()));
+        let depths = [-(self.above + REACH * size), -self.tolerance];
+        // what of a point has to lie between two values: its place along either side of the
+        // outline, and its height over the face
+        let places = |p: Point3| {
+            let [x, y] = sides.map(|(along, long)| ((p - c0).dot(along), [-by, long + by]));
+            [x, y, ((p - self.at).dot(self.up), depths)]
+        };
+        let mut from = places(edge_point(k, b, e, 0.0)?);
+        for i in 1..=2 * SAMPLES {
+            let to = places(edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?);
+            let values = from
+                .iter()
+                .zip(&to)
+                .map(|(&(a, range), &(z, _))| (a, z, range));
+            if passes_between(values) {
                 return Ok(true);
             }
+            from = to;
         }
         Ok(false)
     }
@@ -1288,6 +1303,27 @@ fn within(corners: &[Point3; 4], p: Point3, by: f64) -> bool {
         let along = (p - c0).dot(*side) / long;
         !(along < -by || along > long + by)
     })
+}
+
+/// Whether, on a straight way, all of `values` lie in their ranges at one place: each goes evenly
+/// from its first number to its second, and has to lie between the two of its range. A NaN counts as
+/// within.
+fn passes_between(values: impl Iterator<Item = (f64, f64, [f64; 2])>) -> bool {
+    let (mut enters, mut leaves) = (0.0_f64, 1.0_f64);
+    for (from, to, [least, most]) in values {
+        let run = to - from;
+        if run == 0.0 {
+            if from < least || from > most {
+                return false;
+            }
+            continue;
+        }
+        let (a, z) = ((least - from) / run, (most - from) / run);
+        // (the smaller and the larger of the two; a NaN leaves the other number)
+        enters = enters.max(a.min(z));
+        leaves = leaves.min(a.max(z));
+    }
+    enters <= leaves
 }
 
 /// Whether edge `e` may come within `by` of the rectangle `corners`, seen square to it: not where
