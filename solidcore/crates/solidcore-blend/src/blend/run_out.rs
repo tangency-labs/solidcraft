@@ -219,8 +219,9 @@ pub struct RunOut {
     /// How far the section reaches from the edge along each face: how far a concave edge's
     /// faces are moved out to back its fill.
     pub reach: f64,
-    /// How far in from the edge the blend's band runs on each of the edge's faces; `None` for a
-    /// face narrower than the band ([`plan_past_narrow_side`]).
+    /// How far in from the edge the blend's band runs on each of the edge's faces: the whole width
+    /// of a face narrower than the band ([`plan_past_narrow_side`]), where a pin can stand as well
+    /// as on the other (tangency-labs/solidcraft#46313). `None` where the run-out has no band.
     pub bands: [Option<f64>; 2],
     /// The tolerance the points are found within: a billionth of the part's size.
     pub tolerance: f64,
@@ -4295,9 +4296,9 @@ pub(crate) fn chamfer_keeping_side(
         face_point: to3(face_mid) + along,
         reach: d.max(width),
         bands: if ns.n == 0 {
-            [None, Some(d)]
+            [Some(width), Some(d)]
         } else {
-            [Some(d), None]
+            [Some(d), Some(width)]
         },
         ..*plain
     })
