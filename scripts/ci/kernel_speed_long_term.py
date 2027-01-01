@@ -122,13 +122,27 @@ def jumps(times):
     """The nights a case's time stepped up and stayed up, as `(night, then, now)`, the largest step
     first. `times` holds every night's `(night, then, now)` in order. Both times of a night are from
     one runner, so their ratio is not the runner's; but most nights time a case once, so a step
-    counts only when the times after it are higher than those before it by as much."""
+    counts only when the times after it are higher than those before it by as much. A step that a later
+    night took back whole is left out: it is no part of what is slower tonight."""
+
+    def higher(a, b):
+        return b > a * STEP_FACTOR and b - a >= STEP_MIN_S
+
+    def taken_back(i, old):
+        """Whether a night after the `i`th fell back to `old`, and the next one found it there too."""
+        for j in range(i + 1, len(times)):
+            _, then, now = times[j]
+            again = times[j + 1][1] if j + 1 < len(times) else now
+            if higher(now, then) and not higher(old, now) and not higher(old, again):
+                return True
+        return False
+
     out = []
     for i, (night, then, now) in enumerate(times):
         before = [t for _, t, _ in times[: i + 1]] + [n for _, _, n in times[:i]]
         after = [n for _, _, n in times[i:]] + [t for _, t, _ in times[i + 1 :]]
         low, high = statistics.median(before), statistics.median(after)
-        if all(b > a * STEP_FACTOR and b - a >= STEP_MIN_S for a, b in ((then, now), (low, high))):
+        if higher(then, now) and higher(low, high) and not taken_back(i, then):
             out.append((night, then, now))
     return sorted(out, key=lambda step: step[1] - step[2])
 

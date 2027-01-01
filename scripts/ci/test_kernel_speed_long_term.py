@@ -90,6 +90,17 @@ class Jumps(unittest.TestCase):
         self.assertEqual(gate.jumps(self.nights((0.01, 0.06), (0.06, 0.06))), [])
         self.assertEqual(gate.jumps([]), [])
 
+    def test_a_step_taken_back_later_is_no_part_of_tonights(self):
+        """The second night's step is gone on the third; only the fifth night's is still there. One
+        fast reading that the next night does not find again takes nothing back."""
+        times = [(1.0, 1.0), (1.0, 1.6), (1.6, 1.0), (1.0, 1.0), (1.0, 1.7), (1.7, 1.7), (1.7, 1.7)]
+        self.assertEqual(gate.jumps(self.nights(*times)), [(5, 1.0, 1.7)])
+        fast_once = [(1.0, 1.0), (1.0, 1.6), (1.6, 1.0), (1.6, 1.6), (1.6, 1.6), (1.6, 1.6)]
+        self.assertEqual(gate.jumps(self.nights(*fast_once)), [(2, 1.0, 1.6)])
+        # Taken back in part, the rest of the step is still in tonight's time.
+        in_part = [(1.0, 1.0), (1.0, 2.0), (2.0, 1.5), (1.5, 1.5), (1.5, 1.5)]
+        self.assertEqual(gate.jumps(self.nights(*in_part)), [(2, 1.0, 2.0)])
+
 
 class Report(unittest.TestCase):
     def setUp(self):
