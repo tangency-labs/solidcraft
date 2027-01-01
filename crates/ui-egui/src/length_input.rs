@@ -256,13 +256,12 @@ pub(crate) fn typed(unit: &str, text: &str) -> Option<f64> {
 }
 
 /// `text`, typed in a field of `from`, for the same field in `to`: a length keeps its size, so one
-/// that reads the same in both units, as `0.2 mm` does, stays as typed.
-pub(crate) fn converted(from: &str, to: &str, text: &mut String) {
-    if let Some(mm) = typed(from, text)
-        && typed(to, text) != Some(mm)
-    {
-        *text = number(to, mm);
-    }
+/// that reads the same in both units, as `0.2 mm` does, stays as typed. The size in mm of one that
+/// reads anew, since its digits are rounded.
+pub(crate) fn converted(from: &str, to: &str, text: &mut String) -> Option<f64> {
+    let mm = typed(from, text).filter(|mm| typed(to, text) != Some(*mm))?;
+    *text = number(to, mm);
+    Some(mm)
 }
 
 fn mm_per(unit: &str) -> f64 {
@@ -638,10 +637,9 @@ mod tests {
         assert!(["", "ten", "1.234,5", "4,0,5", "3 deg"].iter().all(|text| typed("in", text).is_none() && typed("mm", text).is_none()));
         assert_eq!([number("in", 0.254), number("in", 0.0), number("mm", 0.1)], ["0.01", "0", "0.1"]);
         assert_eq!([starting("mm", 0.1), starting("in", 0.1), starting("cm", 0.1)], ["0.1", "0.005", "0.01"]);
-        for (text, kept) in [("0.01", "0.254"), ("0.2 mm", "0.2 mm"), ("0", "0"), ("ten", "ten")] {
+        for (text, kept, size) in [("0.01", "0.254", Some(0.254)), ("0.2 mm", "0.2 mm", None), ("0", "0", None), ("ten", "ten", None)] {
             let mut text = text.to_owned();
-            converted("in", "mm", &mut text);
-            assert_eq!(text, kept);
+            assert_eq!((converted("in", "mm", &mut text), text.as_str()), (size, kept));
         }
     }
 

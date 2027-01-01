@@ -94,8 +94,8 @@ pub struct Draft {
     pub(crate) type_chosen: bool,
     /// The length unit of its numbers: the drawing's on a sheet, the design's on the model.
     units: &'static str,
-    /// The lengths of the frame being edited, in mm, each with the text its field shows for it: one
-    /// keeps its size to the last digit until its field is typed in.
+    /// The lengths of the frame being edited and those typed in another unit, in mm, each with the text
+    /// its field shows for it: one keeps its size to the last digit until its field is typed in.
     saved_tolerance: Option<(String, f64)>,
     saved_projected: Option<(String, f64)>,
     tolerance: String,
@@ -161,7 +161,7 @@ impl Draft {
                     *text = length_input::number(units, *mm);
                     *shown = text.clone();
                 }
-                _ => length_input::converted(self.units, units, text),
+                _ => *saved = length_input::converted(self.units, units, text).map(|mm| (text.clone(), mm)),
             }
         }
         self.units = units;
@@ -1365,6 +1365,12 @@ mod tests {
         draft.set_units("mm");
         assert_eq!((draft.tolerance.as_str(), draft.projected.as_str()), ("0.254", "10 mm"));
         assert_eq!(draft.numbers(), typed);
+        // One typed in mm is the same number when the unit comes back, and one typed with a unit stays.
+        draft.tolerance = "0.2".into();
+        draft.set_units("in");
+        draft.set_units("mm");
+        assert_eq!((draft.tolerance.as_str(), draft.projected.as_str()), ("0.2", "10 mm"));
+        assert_eq!(draft.numbers(), typed.map(|(_, projected)| (0.2, projected)));
         let zone = Zone { value_mm: 0.12345, shape: ZoneShape::Diameter, material: None, projected_height_mm: Some(12.7) };
         for units in ["mm", "in", "cm", "in"] {
             draft.set_units(units);
