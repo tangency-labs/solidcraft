@@ -12641,6 +12641,7 @@ fn blend_session(
         // (not upstream, solidcraft#45899) what is no result without another edge's blend is kept
         // aside and the body put back, until that blend is added
         let mut unfinished = None;
+        let mut apart = false;
         let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
             let asked = match kind {
@@ -12653,7 +12654,8 @@ fn blend_session(
             )?;
             // (not upstream, solidcraft#40576) refused, so the body is put back
             if let (Some(asked), Ok(_)) = (&asked, &made) {
-                if only_cut_apart(k, asked, b)? {
+                apart = only_cut_apart(k, asked, b)?;
+                if apart {
                     return Ok(Err(cut_apart()));
                 }
             }
@@ -12683,6 +12685,11 @@ fn blend_session(
         all.at |= noted.at;
         all.near |= noted.near;
         limit.set(all);
+        if apart {
+            crate::session::note_back(before.0);
+            crate::session::failure_back(before.1);
+            return Err(cut_apart());
+        }
         if let Some(Unfinished {
             body: blended,
             made,
@@ -12817,15 +12824,20 @@ const SAME_VOLUME: f64 = 1e-9;
 /// Whether the chamfer `after` is the body `before` cut into more solids, with nothing taken off
 /// or filled in: the chamfer's face splits the body and the chip it should have taken stays
 /// beside it (solidcraft#40576). A chamfer that cuts a part in two takes its chip off, and is one.
-/// `false` where a volume can't be measured: the chamfer then stands as it was built.
+/// `false` where the solids can't be counted or a volume can't be measured: the chamfer then
+/// stands as it was built.
 ///
 /// # Errors
-/// Those of the count of solids; a cancellation.
+/// A cancellation.
 fn only_cut_apart(k: &Kernel, before: &Brep, after: &Brep) -> solidcore::Result<bool> {
     use solidcore::mass::integrator::properties::brep_volume_default;
     use solidcore::query::api_queries::brep_material_census;
-    if brep_material_census(after)?.0 <= brep_material_census(before)?.0 {
-        return Ok(false);
+    let counted =
+        brep_material_census(before).and_then(|was| Ok((was, brep_material_census(after)?)));
+    match counted {
+        Ok(((was, _), (now, _))) if now > was => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
     }
     let mut volumes = [0.0; 2];
     for (volume, body) in volumes.iter_mut().zip([before, after]) {
