@@ -868,7 +868,8 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
 /// is 3.6e-6 mm off `c`-`d`, so `a c d` and `a d m` are kept. Both slivers have their long side
 /// on `a c d`. Whichever splits it first leaves a half on the other's three corners, which was
 /// then split at its own corner into triangles of two corners, and the cube was refused with
-/// "degenerate triangle". The speck bounds no volume: the cube converts as it does alone.
+/// "degenerate triangle". The speck bounds no volume: the cube converts as it does alone, and
+/// no triangle of the speck is left, with either kept triangle wound either way.
 #[test]
 fn a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order() {
     let l = 0.1;
@@ -905,15 +906,30 @@ fn a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order() {
         [3, 0, 4],
         [3, 4, 7],
     ];
-    let kept = [[a, c, d], [a, d, m]];
     let (on_ca, on_cd) = ([a, m, c], [c, m, d]);
-    for slivers in [[on_ca, on_cd], [on_cd, on_ca]] {
-        let triangles: Vec<_> = cube.into_iter().chain(kept).chain(slivers).collect();
-        let mut k = Kernel::default();
-        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
-        assert_eq!(result.kind, ReconstructionKind::Analytic);
-        assert_eq!(result.body.face_list().len(), 6);
-        assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+    // A scan's speck is not always wound one way: either kept triangle may run backwards.
+    for kept in [
+        [[a, c, d], [a, d, m]],
+        [[a, c, d], [a, m, d]],
+        [[a, d, c], [a, d, m]],
+        [[a, d, c], [a, m, d]],
+    ] {
+        for slivers in [[on_ca, on_cd], [on_cd, on_ca]] {
+            let triangles: Vec<_> = cube.into_iter().chain(kept).chain(slivers).collect();
+            // Nothing of the speck is left for the later steps, whichever way it was wound.
+            let welded = weld(&positions, &triangles, 0.05).unwrap();
+            assert_eq!(
+                welded.triangles.len(),
+                12,
+                "kept {kept:?}, slivers {slivers:?}"
+            );
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &triangles, 0.05)
+                .unwrap_or_else(|e| panic!("kept {kept:?}, slivers {slivers:?}: {e:?}"));
+            assert_eq!(result.kind, ReconstructionKind::Analytic);
+            assert_eq!(result.body.face_list().len(), 6);
+            assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+        }
     }
 }
 
