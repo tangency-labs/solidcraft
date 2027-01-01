@@ -65,7 +65,7 @@ use solidcraft_feature_sheet_metal::{
 };
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::history::{Change, FaceOrigin};
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, face_surface};
 
 use crate::sheet::FlatWork;
 
@@ -1436,7 +1436,23 @@ pub enum SheetFaces<'a> {
 pub struct SheetMeasure {
     pub thickness: f64,
     pub radii: Vec<f64>,
+    /// It is bent out of a flat sheet: it has bends modelled with their radius, and they join its
+    /// faces in no ring, as a tube's or a cast box's round corners do.
+    pub folded: bool,
     pub surface: Vec3,
+}
+
+/// Whether bends between these pairs of faces open out flat: there are some, and no ring of them.
+fn opens_flat(bends: impl Iterator<Item = (usize, usize)>) -> bool {
+    let mut joined: BTreeMap<usize, usize> = BTreeMap::new();
+    for (x, y) in bends {
+        let (a, b) = (*joined.entry(x).or_insert(x), *joined.entry(y).or_insert(y));
+        if a == b {
+            return false;
+        }
+        joined.values_mut().filter(|k| **k == b).for_each(|k| *k = a);
+    }
+    !joined.is_empty()
 }
 
 /// What [`read_surfaces`] gives: the conversion, or with no rule, the body measured.
@@ -1477,6 +1493,25 @@ fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &c
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
+}
+
+/// Whether [`measure_sheet_body`] can give `mb` neither a bend nor a thickness under `thick`, told from its faces alone: every one
+/// is a plane, and none faces back at another nearer than that behind it. False where that is not known. Measuring lays the faces
+/// over each other by some kernel booleans; a weld asks this of every part it is picked on, most of them thick plates.
+pub fn flat_and_thick(mb: &ModelBody, thick: f64) -> bool {
+    let b = &mb.body;
+    if b.is_mesh() {
+        return false;
+    }
+    let (q, size) = (Query::of(b), b.size());
+    if !(size.is_finite() && size > 0.0) {
+        return false;
+    }
+    let tol = (size * 1e-6).max(1e-6);
+    let plane = |f: usize| Shape::of(b, &q, f, false, tol).ok().filter(|shape| matches!(shape, Shape::Plane { .. }));
+    let Some(planes) = (0..q.record().faces.len()).map(plane).collect::<Option<Vec<Shape>>>() else { return false };
+    let thin = |f: &Shape, g: &Shape| level_of(f, g, tol).is_some_and(|(depth, same)| !same && depth > 0.0 && depth < thick + tol);
+    !planes.iter().any(|f| planes.iter().any(|g| thin(f, g)))
 }
 
 /// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
@@ -2745,13 +2780,14 @@ fn read_surfaces(
     // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
+        let folded = opens_flat(modelled.iter().map(|m| (m.sides[0].0, m.sides[1].0)));
         let inner = || -> Option<Vec3> {
             let (chart, _) = charts.get(start)?.as_ref()?;
             let shape = probe(start)?;
             Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
         };
         let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
-        return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
+        return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, folded, surface }));
     };
 
     // Each edge between two faces of the sheet: a seam where it runs on smoothly, a bend where
@@ -5595,6 +5631,10 @@ pub struct SurfaceSheet {
     /// Why a relief asked for was not cut, as the sheet was last built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How much of the sheet's flat lies over the rest of it (mm²), as it was last built: none
+    /// where nothing does. A feature that finds it there and leaves it as it is says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubled: Option<f64>,
     /// The recesses cut into its flat panels (see `sheet_surface_cuts`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recesses: Vec<crate::Recess>,
@@ -6229,6 +6269,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: c.notes.clone(),
+            doubled: None,
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
             recesses: c.recesses.clone(),
             countersinks: Vec::new(),
@@ -6320,9 +6361,10 @@ impl SurfaceSheet {
     /// the notes returned say so, one for each such arc drawn at another radius than `rule`'s.
     /// Where two pieces meet, the sheet runs on across a seam where their ways there are one,
     /// within `SMOOTH` as Convert reads a body's faces; anywhere else it bends at the rule's
-    /// radius, the corner its virtual sharp. Its other edges, the
-    /// profile's two long edges and its two ends, are free. And its folded body, built as every
-    /// sheet is (see [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
+    /// radius, the corner its virtual sharp, and a line shorter than the bends at its ends need is
+    /// refused, naming it. Its other edges, the profile's two long edges and its two ends, are
+    /// free. And its folded body, built as every sheet is (see [`SurfaceSheet::build`]).
+    /// `feature` is the contour flange, `curves` the
     /// sketch curve each piece was drawn on and the piece's key: the curve's id, with the piece's
     /// place on it where it was drawn in several (`s3.2`); each panel's key is the feature's and
     /// its piece's (see [`PanelMade::Contour`]).
@@ -6375,14 +6417,40 @@ impl SurfaceSheet {
         if !(depth.is_finite() && depth >= 0.0 && depth <= rule.thickness) {
             return err("the contour flange's profile lies outside the sheet's thickness");
         }
-        let segs = &*offset_profile(segs, depth, rule.thickness, flip)?;
+        // A line shorter than its bends need would have them run through each other: the layout takes
+        // each bend's band off the line's panel by itself and leaves nothing of it, and the part
+        // built then no longer follows the sketch (#44468).
+        let too_short = |segs: &[Seg2], curves: &[(String, String)], depth: f64, measured: &str| {
+            let short = solidcraft_feature_sheet_metal::contour_line_too_short(segs, depth, rule.thickness, rule.bend_radius, flip, SMOOTH)?;
+            let line = curves.get(short.at).map_or("", |(c, _)| c.as_str());
+            Some(DocError::Invalid(if short.needed.is_infinite() {
+                format!("the contour line after `{line}` runs straight back along it: no bend joins them")
+            } else {
+                format!(
+                    "the contour line `{line}`{measured} is {} mm long, but the bends at its ends need {} mm",
+                    crate::eval::show_mm(short.length),
+                    crate::eval::show_mm(short.needed)
+                )
+            }))
+        };
+        let short_as_drawn = too_short(segs, curves, depth, "");
+        let segs = match offset_profile(segs, depth, rule.thickness, flip) {
+            Ok(segs) => segs,
+            Err(e) => return Err(short_as_drawn.unwrap_or(e)),
+        };
         // An arc drawn between two lines, short of `ROLL_FROM` thicknesses inside, is a bend drawn
         // in (#34077): the lines run on to their virtual sharp and bend there at the rule's radius,
         // as Convert bends a cylinder modelled between two planes, so a contour comes out as its
         // walls converted would. Any other arc is a roll that keeps its radius, and so is one that
         // turns past `DRAWN_BEND_TURNS`, which Convert still bends.
-        let (segs, curves, drawn_in) = drawn_bends(segs, curves, rule.thickness, flip);
+        let (segs, curves, drawn_in) = drawn_bends(&segs, curves, rule.thickness, flip);
         let (segs, curves) = (&*segs, &*curves);
+        // Beside a bend drawn in, a line has the room up to the virtual sharp, and that bend needs
+        // its share of it: the lines are measured as they bend, on the sheet's face.
+        let short = if drawn_in.is_empty() { short_as_drawn } else { too_short(segs, curves, 0.0, ", measured to the sharp corners of its bends,") };
+        if let Some(e) = short {
+            return Err(e);
+        }
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
         let back = Plane { origin: plane.origin - plane.normal() * width, x: plane.x, y: plane.y };
         let (plane, width) = if symmetric { (&back, width * 2.0) } else { (plane, width) };
@@ -6488,6 +6556,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: Vec::new(),
+            doubled: None,
             recesses: Vec::new(),
             countersinks: Vec::new(),
             pockets: Vec::new(),
@@ -6890,6 +6959,7 @@ impl SurfaceSheet {
         // A flange on a hole's edge must lie clear in the hole when laid flat.
         let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
+        let over = crate::sheet_surface::lies_over_itself(&dev, &pieces, &regions);
         self.check_countersinks(&dev, &pieces)?;
         // An edit can enlarge a hole without replacing the original cut in
         // sheet.cuts. Replay its drill only while some of its rim survives.
@@ -6908,6 +6978,11 @@ impl SurfaceSheet {
         let loose: Vec<Region2> =
             self.loose.iter().filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| at.region(&l.region))).collect();
         self.regions.extend(loose);
+        // A field cut into the solid makes the sheet lay out the holes of every field below: count them on the flat first, so a field over the limit
+        // is refused before one hole is laid out.
+        if self.perforations.iter().any(|p| p.model) && self.perforations.iter().any(|p| crate::sheet::perforation_over_limit(&self.regions, p)) {
+            return err(crate::sheet::perforation_too_many());
+        }
         // Each panel's frame: folded, or laid flat in the sheet's flat (see `SurfaceSheet::flat`).
         let (folded, frames) = if self.unfolded {
             let base = self.flat;
@@ -6921,6 +6996,42 @@ impl SurfaceSheet {
         let (pieces, piece_origins, drills) = match stock {
             Some((stock, drills)) => (stock.geometry, stock.origins, drills),
             None => (pieces, piece_origins, Vec::new()),
+        };
+        // A flat that lies over itself is built as asked where it can be, with a note; where the
+        // solid's faces can't be joined for it, the note is why.
+        self.doubled = over.as_ref().map(|over| over.area);
+        let over = over.map(|over| {
+            // On a flat panel; a rolled one's frame doesn't say where its flat's points are.
+            let flat_panel = |p: usize| self.sheet.panels.get(p).is_some_and(|x| x.surface == Surface::Plane);
+            let places: Vec<String> = over
+                .near
+                .iter()
+                .filter(|(_, panel)| flat_panel(*panel))
+                .filter_map(|&(q, panel)| {
+                    let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
+                    Some(at(frame.point(flat.inverse().point(q).extend(0.0))))
+                })
+                .collect();
+            // Every place while they are few: a feature that doubles a second corner names it too.
+            const NAMED: usize = 4;
+            let place = match places.as_slice() {
+                [] => String::new(),
+                [one] => format!(" near {one}"),
+                [few @ .., last] if places.len() <= NAMED => format!(" near {} and {last}", few.join(", ")),
+                many => format!(" near {} and {} more", many.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", "), many.len() - NAMED),
+            };
+            format!(
+                "{}{place}, {:.3} mm² of it: no flat piece folds into this part, so make a flange there shorter or set it back further",
+                crate::LIES_OVER_ITSELF,
+                over.area
+            )
+        });
+        // Only a failed join: a run that was stopped, or broke inside the kernel, says nothing of
+        // the part, and any other refusal has a reason of its own.
+        let refused = |e: DocError| match (&over, &e) {
+            (_, DocError::Kernel(KernelError::Stopped(_) | KernelError::Internal(_))) => e,
+            (Some(over), DocError::Kernel(_)) => DocError::Invalid(over.clone()),
+            _ => e,
         };
         let (solid_pieces, solid_origins) = if self.countersinks.is_empty() {
             (pieces, piece_origins)
@@ -6957,7 +7068,8 @@ impl SurfaceSheet {
                     &holes,
                     &mut work,
                     &keep,
-                )?
+                )
+                .map_err(refused)?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
             // sheet's (#7990), and the same holes cut into the solid.
@@ -6969,7 +7081,8 @@ impl SurfaceSheet {
                 &modelled(None)?,
                 &mut work,
                 &keep,
-            )?,
+            )
+            .map_err(refused)?,
         };
         let made = made.into_inner();
         // Each loose piece where its panel is.
@@ -7000,6 +7113,7 @@ impl SurfaceSheet {
             })
             .collect();
         let (body, names) = self.bored(body, names, &frames)?;
+        self.notes.extend(over);
         self.parts = crate::sheet::ranked(names.iter().map(|n| n.as_ref().and_then(|n| n.0.clone())).collect());
         self.frames = names.into_iter().map(|n| n.and_then(|n| n.1)).collect();
         Ok(body)
@@ -8549,6 +8663,27 @@ mod tests {
         let expected = (85.0 * 2.0 + PI / 4.0 * (256.0 - 196.0)) * 100.0 + (PI / 4.0 * (25.0 - 9.0) + 16.0) * 22.0;
         assert!((volume - expected).abs() < 2.0, "{volume} vs {expected}");
         assert!(off < 0.01, "{off}");
+    }
+
+    /// Plates of 10 and 5 are told from their faces to be no sheet under 4.24; ones of 4 and 2 are left to be measured.
+    #[test]
+    fn a_thick_plate_is_told_by_its_faces_and_a_thin_one_is_measured() {
+        use cad_values::{Plane, Vec3};
+        use solidcraft_kernel::extrude;
+
+        use super::{flat_and_thick, measure_sheet_body};
+        use crate::{IDENTITY, ModelBody};
+
+        let floor = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(120.0, 0.0), Vec2::new(120.0, 90.0), Vec2::new(0.0, 90.0)];
+        let outline = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+        for (thick, told) in [(10.0, true), (5.0, true), (4.0, false), (2.0, false)] {
+            let body = extrude(&floor, std::slice::from_ref(&outline), 0.0, thick).unwrap().remove(0);
+            let mb = ModelBody::new("Plate".into(), body, 1);
+            assert_eq!(flat_and_thick(&mb, 4.24), told, "{thick}");
+            let read = measure_sheet_body(&mb, None, &[], &IDENTITY).unwrap();
+            assert!((read.thickness - thick).abs() < 1e-9 && !read.folded, "{thick}: {read:?}");
+        }
     }
 
     #[test]

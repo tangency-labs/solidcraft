@@ -6,11 +6,13 @@ mod circle_panel;
 mod circular_panel;
 mod curve_panel;
 mod face_points_panel;
+mod inset_panel;
 mod interpolate_panel;
 mod merge_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
+mod slide_panel;
 mod smooth_panel;
 
 /// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
@@ -29,6 +31,7 @@ pub(super) enum Mode {
     Fill,
     FitCircle,
     Flatten,
+    Inset,
     Interpolate,
     MakeCircular,
     MakeSymmetric,
@@ -37,6 +40,7 @@ pub(super) enum Mode {
     Pipe,
     Pull,
     Revolve,
+    SlideEdge,
     Smooth,
     Straighten,
     Surface,
@@ -56,6 +60,7 @@ impl Mode {
             Self::Fill => "forms.prototype.fill_hole",
             Self::FitCircle => "forms.fit_circle.title",
             Self::Flatten => "forms.prototype.flatten",
+            Self::Inset => "forms.inset.inset_faces",
             Self::Interpolate => "forms.interpolate.interpolate",
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
@@ -64,6 +69,7 @@ impl Mode {
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
             Self::Revolve => "cmd.form.revolve",
+            Self::SlideEdge => "forms.slide.slide_edge",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -128,12 +134,15 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     merge: Option<merge_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
+    slide: Option<slide_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
     circle: Option<circle_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
+    /// Inset faces: a border for each face on its own.
+    inset_each: bool,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -211,11 +220,13 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
         "bridge" => Some(Mode::Bridge),
+        "inset_faces" => Some(Mode::Inset),
         "weld" => Some(Mode::Weld),
         "merge_edge" => Some(Mode::MergeEdge),
         "unweld" => Some(Mode::Unweld),
         "collapse" => Some(Mode::Collapse),
         "erase_and_fill" => Some(Mode::EraseFill),
+        "slide_edge" => Some(Mode::SlideEdge),
         _ => None,
     }
 }
@@ -225,7 +236,10 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
         return Some("forms.prototype.reattach_before_tool");
     }
     if form.profile.is_some()
-        && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::FitCircle | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+        && !matches!(
+            mode,
+            Some(Mode::Surface | Mode::EditCurve | Mode::FitCircle | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull | Mode::SlideEdge)
+        )
     {
         return Some("forms.prototype.surface_fixed_grid");
     }
@@ -259,10 +273,11 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld | Mode::MergeEdge)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Inset | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld))
+    {
         return Some("forms.prototype.base_tool_required");
     }
-    if mode == Some(Mode::AddFace) && form.matching.is_some() {
+    if matches!(mode, Some(Mode::AddFace | Mode::Inset)) && form.matching.is_some() {
         return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
@@ -345,13 +360,16 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     {
         return Some("forms.prototype.two_points_required");
     }
-    if mode == Mode::EraseFill {
+    if matches!(mode, Mode::EraseFill | Mode::Inset) {
         if surface::selected_faces(app).is_empty() {
             return Some("forms.prototype.select_faces_for_tool");
         }
         if form.hierarchy.is_some() && app.forms_prototype.elements.iter().any(|element| !matches!(element, Element::Face(_))) {
             return Some("forms.fill.erase_faces_only");
         }
+    }
+    if mode == Mode::SlideEdge && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
     }
     if mode == Mode::Unweld && (controls::source_closed(app) == Some(false) || tool_selection(app, mode).0.is_empty()) {
         return Some("forms.prototype.unweld_seam_required");
@@ -435,7 +453,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let Some(form) = &app.session.forms_prototype else { return };
     let bounds: solidcraft_engine::geom::Aabb3 = form.cage.points.iter().copied().collect();
     let size = bounds.size();
-    let distance = (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string();
+    let distance = if mode == Mode::Inset { inset_panel::START.to_owned() } else { (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string() };
     let local_bridge = mode == Mode::Bridge && form.hierarchy.is_some();
     let mut vertices: Vec<usize> = if mode == Mode::Fill && form.hierarchy.is_some() {
         app.forms_prototype.elements.iter().filter_map(|element| if let Element::Vertex(id) = element { Some(*id) } else { None }).collect()
@@ -460,6 +478,13 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let merge_across = merge.as_ref().is_some_and(merge_panel::Inputs::one_run);
     let (direction, controls) = controls::projection_settings(app);
     let (edges, faces) = tool_selection(app, mode);
+    let slide = match (mode == Mode::SlideEdge).then(|| slide_panel::Inputs::new(app, &edges)).transpose() {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            app.set_status(error, true);
+            return;
+        }
+    };
     let first_openings = if mode == Mode::Match {
         solidcraft_engine::doc::forms::match_openings(&form.cage, form.hierarchy.as_ref()).unwrap_or_default()
     } else {
@@ -582,11 +607,13 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         merge,
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
+        slide,
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         circle: (mode == Mode::FitCircle).then(|| circle_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
+        inset_each: false,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -675,6 +702,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Pull {
         return pull_panel::params(app, state);
     }
+    if state.mode == Mode::SlideEdge {
+        return slide_panel::params(app, state);
+    }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
     }
@@ -689,6 +719,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
+    }
+    if state.mode == Mode::Inset {
+        return inset_panel::params(app, state);
     }
     if state.mode == Mode::MergeEdge {
         return merge_panel::params(app, state);
@@ -980,6 +1013,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
     }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::show(app, ui, state);
+    }
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
     }
@@ -1216,6 +1252,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
         ui.add(egui::Label::new(tr!(app, "forms.fill.erase_refined_help")).wrap());
     }
+    if state.mode == Mode::Inset {
+        inset_panel::show(app, ui, state);
+    }
     if state.mode == Mode::Bridge {
         bridge_panel::show(app, ui, state);
     }
@@ -1274,6 +1313,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::Pull {
         pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::pointer(ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1470,7 +1514,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
         let wake = ctx.clone();
         let params = given.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-tool-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-tool-preview").spawn(move || {
             let _permit = permit;
             let result = copy.compute_commands(&[("form.prototype.tool.preview".into(), params)], None).map_err(|e| e.to_string());
             let _ = tx.send(result);

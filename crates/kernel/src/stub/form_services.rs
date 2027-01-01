@@ -95,6 +95,33 @@ pub mod form_cage {
         pub moving: &'a [(usize, f64)],
     }
 
+    /// One point that slides, and the points that give its way.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct SlideRail {
+        /// The point that moves.
+        pub point: usize,
+        /// The other end of the edge it slides along.
+        pub toward: usize,
+        /// The point on the other side, for a way along the curve through the three.
+        pub behind: Option<usize>,
+    }
+
+    /// How far the points slide.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum SlideAmount {
+        /// A share of each point's way to the next point.
+        Fraction(f64),
+        /// A length in millimetres.
+        Distance(f64),
+    }
+
+    /// A distance that is not shorter than every edge the points slide along.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TooFar {
+        /// The length of the shortest of those edges, in millimetres.
+        pub shortest: f64,
+    }
+
     /// What an extrusion moves: face slots onto the cap, or a strip on true free edges.
     #[derive(Clone, Copy, Debug)]
     pub enum ExtrusionSelection<'a> {
@@ -157,6 +184,50 @@ pub mod form_cage {
         iterations: usize,
     ) -> Result<Vec<(usize, Vec3)>> {
         refused("Form smoothing")
+    }
+
+    /// Refused: no kernel slides controls.
+    pub fn slide_points(points: &[Vec3], rails: &[SlideRail], amount: SlideAmount) -> Result<std::result::Result<Vec<(usize, Vec3)>, TooFar>> {
+        refused("Form edge slide")
+    }
+
+    /// Where an inner point of an inset goes from the point on the outline it starts at.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum InsetWay {
+        /// Along the cage edge to this point.
+        Along(usize),
+        /// Into the four-sided face whose corner the point is: the corners after, opposite and before it.
+        Into([usize; 3]),
+    }
+
+    /// One inner point of an inset.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct InsetCut {
+        /// The point of the cage it starts at.
+        pub point: usize,
+        /// Where it goes from there.
+        pub way: InsetWay,
+    }
+
+    /// How far each inner point of an inset goes in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum InsetWidth {
+        /// This share of every edge it moves along.
+        Share(f64),
+        /// This far along every edge it moves along, in mm.
+        Length(f64),
+    }
+
+    /// A width that leaves no room.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct NoRoom {
+        /// The width that would close the narrowest place.
+        pub limit: f64,
+    }
+
+    /// Refused: no kernel insets the faces of a cage.
+    pub fn inset_points(points: &[Vec3], cuts: &[InsetCut], width: InsetWidth) -> Result<std::result::Result<Vec<Vec3>, NoRoom>> {
+        refused("Form inset")
     }
 
     /// Where interpolated points end.
