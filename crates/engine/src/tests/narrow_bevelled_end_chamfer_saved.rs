@@ -1,0 +1,102 @@
+use super::*;
+
+/// Each body's name, volume and number of faces, in any order (a body kept as saved goes last).
+#[track_caller]
+fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
+    let m = run(s, "inspect.measure", json!({}));
+    let got: Vec<(&str, f64, u64)> = m["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap(), b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap()))
+        .collect();
+    let same = got.len() == want.len() && want.iter().all(|w| got.iter().any(|g| g.0 == w.0 && g.2 == w.2 && rel(g.1, w.1) < 1e-9));
+    assert!(same, "{when}: {got:?} against {want:?}");
+}
+
+/// #33634: `narrow-bevelled-end-chamfer-0.69.0.sc`, saved by SolidCraft 0.69.0, holds a 20 thick
+/// tab: 60 x 20, then two 45 degree bevels 3 long down to a 10 x 14 end, 27820 mm³. Its two long
+/// bottom edges have an 8 mm chamfer. Each takes 32 * 60 = 1920 along the edge and, at a depth t
+/// into the bevel, a triangle of side 8 - t.
+/// 0.69.0 let the bevel's plane run on past the bevel, so t went from 0 to 8, 8³ / 6 on each side:
+/// 23809.3333, cutting into the narrow end. The chamfer stops where the bevel does, t from 0 to 3,
+/// (8³ - 5³) / 6 = 64.5 on each side: 23851. It opens as saved and says so; Undo takes the right one.
+#[test]
+fn a_chamfer_past_a_narrow_bevelled_end_saved_by_0_69_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/narrow-bevelled-end-chamfer-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("P", 23980.0 - 512.0 / 3.0, 14)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", 23851.0, 14)]);
+}
+
+/// #15509: `chamfer-end-at-a-ridge-0.71.0.sc`, saved by SolidCraft 0.71.0, is an L of side 20, its
+/// inner edge along z at x = y = 0, under two sloped planes that meet at that edge's top: the lower
+/// of 20 + x / 2 + y and 20 + x + 3 y / 4, the second one where y > 2 x. The edge has a 2 mm chamfer.
+///
+/// The L is 300 mm² by 20, 6000 mm³, less 250 and 500 for x / 2 and y (x and y each come to -500 over
+/// the L, what the missing quarter would balance), less the integral of (y - 2 x) / 4 where that is
+/// positive: 541 2/3 over the whole square and 20 5/6 over the missing quarter. So 4729 1/6 mm³.
+///
+/// The chamfer fills the triangle x + y < 2, of area 2 with its centroid at 2/3: 42 mm³ under the
+/// first plane, less 1/9 for the part y > 2 x (area 2/3, centroid (2/9, 10/9)): 41 8/9. 0.71.0 closed
+/// the end on one plane only and filled 41 2/3. It opens as saved and says so; Undo takes the right
+/// one.
+#[test]
+fn a_chamfer_ending_at_a_ridge_saved_by_0_71_0_opens_as_saved() {
+    let volume = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let whole = 4729.0 + 1.0 / 6.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-end-at-a-ridge-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s) - whole;
+    assert!((saved - (41.0 + 2.0 / 3.0)).abs() < 1e-6, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&mut s) - whole;
+    assert!((kept - (41.0 + 2.0 / 3.0)).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s) - whole;
+    assert!((rebuilt - (41.0 + 8.0 / 9.0)).abs() < 1e-6, "rebuilt: {rebuilt}");
+}
+
+/// #15082: `chamfer-under-round-wall-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a plate 4 thick,
+/// x 0 to 30 and y 5 to 40, its corner at (0, 5) rounded 8, and on it a wall 8 high from y = 10, its
+/// corner rounded 5. The plate's top edge is chamfered 1 from x = 30 round the 8 to (0, 15), where
+/// the wall's round touches it, past the 2 mm straight edge that ends there. 0.69.0 refused that and
+/// saved the part without the chamfer: `4 (1050 - 64 (1 - pi/4)) + 8 (900 - 25 (1 - pi/4))`.
+///
+/// The chamfer takes `1 - s` off at the distance s in from the edge, over the floor only. The curve s
+/// in from the edge is 22 long along y = 5, then `r (pi/2 - f)` round the corner, `r = 8 - s`, then
+/// what the wall leaves of the straight, `2 - sqrt(10 s - s²)`. Up to `s = 5 - sqrt(21)` f is 0; past
+/// it no straight is left and the wall's round cuts the arc at f, `6 r cos f - 4 r sin f = r² - 12`.
+/// The integral of `1 - s` times that length over s from 0 to 1 is 17.1918757449.
+///
+/// The design opens as saved, then shows the chamfer, the note naming it, and Undo shows it as saved.
+#[test]
+fn a_chamfer_under_a_round_wall_refused_by_0_69_0_builds_when_opened() {
+    let corner = 1.0 - PI / 4.0;
+    let saved = 4.0 * (1050.0 - 64.0 * corner) + 8.0 * (900.0 - 25.0 * corner);
+    let rebuilt = saved - 17.191_875_744_9;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-under-round-wall-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-6, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}

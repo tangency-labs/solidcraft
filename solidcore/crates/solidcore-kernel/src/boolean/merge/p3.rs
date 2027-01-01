@@ -115,6 +115,19 @@ pub struct DependencyMerge {
     diagnose_empty: bool,
 }
 
+impl DependencyMerge {
+    /// A fresh, unconstructed copy of this driver's configuration flags, used when a boolean
+    /// retries with tightened operand tolerances after [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`].
+    pub(crate) fn fresh_copy(&self) -> Self {
+        Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        }
+    }
+}
+
 /// The `SmMerge` members that `ManifoldBoolean` reads and writes. Their owner
 /// reads results (such as `ExtractSeparate`'s component arrays) through
 /// [`DependencyMerge::engine`] or takes them back with [`DependencyMerge::into_engine`].
@@ -169,10 +182,26 @@ impl MergeEngine {
         primary: Option<&mut Brep>,
         other: Option<&mut Brep>,
     ) -> Result<()> {
+        let empty = std::collections::BTreeSet::new();
+        self.adopt_operand_owners_preserving(primary, other, &empty, &empty)
+    }
+
+    pub(crate) fn adopt_operand_owners_preserving(
+        &self,
+        primary: Option<&mut Brep>,
+        other: Option<&mut Brep>,
+        preserved_primary: &std::collections::BTreeSet<EntityRef>,
+        preserved_other: &std::collections::BTreeSet<EntityRef>,
+    ) -> Result<()> {
         if let Some(namespace) = self.intersector.namespace() {
-            for (body, is_other) in [(primary, false), (other, true)] {
+            for (body, is_other, preserved) in [
+                (primary, false, preserved_primary),
+                (other, true, preserved_other),
+            ] {
                 if let Some(body) = body {
-                    crate::boolean::merge::p4::adopt_namespace_owners(body, namespace, is_other)?;
+                    crate::boolean::merge::p4::adopt_namespace_owners_preserving(
+                        body, namespace, is_other, preserved,
+                    )?;
                 }
             }
         }
@@ -270,6 +299,19 @@ impl DependencyMerge {
         self.engine.as_ref()
     }
 
+    /// Not upstream (tangency-labs/solidcraft#24694): a driver set as this one before it ran,
+    /// for a second try of the same boolean; `None` for one that adopted an engine, which a
+    /// second try could not share.
+    #[must_use]
+    pub fn unstarted_copy(&self) -> Option<Self> {
+        self.engine.is_none().then_some(Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        })
+    }
+
     /// A driver whose merges carry the operands' own attributes (see the type).
     #[must_use]
     pub fn carrying_attributes() -> Self {
@@ -337,10 +379,17 @@ impl BooleanDriver for DependencyMerge {
             options,
         )?;
         let mut engine = MergeEngine::from_merge(&merge)?;
-        engine.intersector.constrain_mated_regions = self.constrain_mated_regions;
+        if self.constrain_mated_regions {
+            engine.intersector.mated_regions =
+                super::p4::MatedRegions::Constrained { differed: false };
+        }
         engine.state.diagnose_empty = self.diagnose_empty;
         if self.carry_attributes {
-            // (not upstream) the operands' attributes go to the merge's objects
+            // (not upstream) the operands' attributes go to the merge's objects under
+            // `notification_key(0, is_other, entity)`, never under `surface.owner()`, so
+            // `TopologyCopy` must not copy surface attributes by `surface.owner()` (which
+            // could collide with a primary entity key when `other` carries a `Caller` key).
+            engine.intersector.disable_surface_attributes();
             engine.seed_operand_attributes(primary.as_mut(), other.as_mut())?;
         }
         self.engine = Some(engine);
@@ -376,6 +425,29 @@ impl BooleanDriver for DependencyMerge {
             primary: k,
             other: None,
         };
+        let (preserved_primary, preserved_other) =
+            if let Some(namespace) = engine.intersector.namespace() {
+                (
+                    primary
+                        .as_ref()
+                        .map(|b| {
+                            crate::boolean::merge::p4::snapshot_caller_namespace_keys(
+                                b, namespace, false,
+                            )
+                        })
+                        .unwrap_or_default(),
+                    other
+                        .as_ref()
+                        .map(|b| {
+                            crate::boolean::merge::p4::snapshot_caller_namespace_keys(
+                                b, namespace, true,
+                            )
+                        })
+                        .unwrap_or_default(),
+                )
+            } else {
+                Default::default()
+            };
         let assigned = engine.intersector.manifold_boolean(
             &mut kernels,
             primary,
@@ -390,7 +462,12 @@ impl BooleanDriver for DependencyMerge {
         // merge: geometry the merge made owns under the record's own name in the
         // B-rep's scheme, as every other record's geometry (upstream's owner is the
         // record itself).
-        engine.adopt_operand_owners(primary.as_mut(), other.as_mut())?;
+        engine.adopt_operand_owners_preserving(
+            primary.as_mut(),
+            other.as_mut(),
+            &preserved_primary,
+            &preserved_other,
+        )?;
         if self.carry_attributes {
             // (not upstream) the attributes the merge's notifications left on the
             // result's (the primary slot's arena) and the kept other B-rep's objects
@@ -631,6 +708,33 @@ where
     D::Operand: Copy,
     D::Surface: Ord,
 {
+    piecewise_merge_starting_with(
+        k,
+        driver,
+        skip_pairs,
+        &[],
+        use_existing_topology,
+        create_new_breps_for_faces,
+    )
+}
+
+/// (not upstream, solidcraft#35983) [`piecewise_merge`] with the surfaces `first` merged before
+/// the others, which follow in the other operand's order.
+///
+/// # Errors
+/// As [`piecewise_merge`].
+pub fn piecewise_merge_starting_with<D: PiecewiseAccess>(
+    k: &mut Kernel,
+    driver: &mut D,
+    skip_pairs: Option<&Relation<D::Surface, D::Surface>>,
+    first: &[D::Surface],
+    use_existing_topology: bool,
+    create_new_breps_for_faces: bool,
+) -> Result<Option<D::Operand>>
+where
+    D::Operand: Copy,
+    D::Surface: Ord,
+{
     let (final_result, original_other) = driver.operands();
     final_result.ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
     let original_other = original_other
@@ -641,10 +745,11 @@ where
     // half edited) ends the merge (SolidCraft change, tangency-labs/smlib af8db37;
     // upstream ignores its status).
     driver.intersect_insert_relate(k)?;
-    piecewise_merge_related(
+    merge_surfaces(
         k,
         driver,
         skip_pairs,
+        first,
         use_existing_topology,
         create_new_breps_for_faces,
     )
@@ -669,12 +774,38 @@ where
     D::Operand: Copy,
     D::Surface: Ord,
 {
+    merge_surfaces(
+        k,
+        driver,
+        skip_pairs,
+        &[],
+        use_existing_topology,
+        create_new_breps_for_faces,
+    )
+}
+
+/// The face-at-a-time merges of [`piecewise_merge_related`], the surfaces `first` before the
+/// others.
+fn merge_surfaces<D: PiecewiseAccess>(
+    k: &mut Kernel,
+    driver: &mut D,
+    skip_pairs: Option<&Relation<D::Surface, D::Surface>>,
+    first: &[D::Surface],
+    use_existing_topology: bool,
+    create_new_breps_for_faces: bool,
+) -> Result<Option<D::Operand>>
+where
+    D::Operand: Copy,
+    D::Surface: Ord,
+{
     let (final_result, original_other) = driver.operands();
     let final_result = final_result
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
     let original_other = original_other
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
-    let surfaces = driver.surfaces(original_other)?;
+    let mut surfaces = driver.surfaces(original_other)?;
+    // (a stable sort: the others keep their order)
+    surfaces.sort_by_key(|s| !first.contains(s));
     driver.clear_relationships()?;
     if let Some(pairs) = skip_pairs {
         for &surface in &surfaces {

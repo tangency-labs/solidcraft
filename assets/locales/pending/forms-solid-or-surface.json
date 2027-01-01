@@ -9,7 +9,7 @@
     "forms.prototype.result": "النتيجة",
     "forms.prototype.result_solid": "صلب",
     "forms.prototype.result_surface": "سطح",
-    "forms.prototype.result_needs_closed": "يحتاج الجسم الصلب إلى شكل حر مغلق: املأ فتحاته، أو اختر سطح."
+    "forms.prototype.result_needs_closed": "يحتاج الجسم الصلب إلى شكل حر مغلق: املأ فتحاته، أو اختر «سطح»."
   },
   "he": {
     "forms.prototype.result": "תוצאה",

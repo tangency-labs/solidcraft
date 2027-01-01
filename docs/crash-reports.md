@@ -10,7 +10,8 @@ To send a report:
 
 1. Review the title, report text and screenshot in SolidCraft, then click **Open GitHub issue form**
    (**Open GitHub** in narrow windows). SolidCraft copies the report text to your clipboard and opens
-   GitHub. Short reports are also filled in through the URL; paste longer reports into the GitHub draft.
+   GitHub. Short reports are also filled in through the URL. For a longer report the GitHub draft holds
+   your own answers and a note; select all of its text and paste the full report over it.
 2. Attach the screenshot if you want to share it: use **Copy screenshot** and paste it into
    GitHub, or use **Save screenshot…** and upload the PNG. Screenshots are not attached automatically.
 3. Click **Submit new issue** on GitHub to publish the report. Opening the draft alone does not send it.
@@ -88,11 +89,13 @@ All of these read the same folder:
 |---|---|---|---|
 | Engine command (MCP `execute`, control channel, scripts) | `diagnostics.crash_reports {limit?}` | `diagnostics.crash_report {id}` | `diagnostics.crash_reports.clear {id?}` |
 | MCP tool | `crash_reports {limit?}` | `crash_reports {id}` | — |
-| CLI | `solidcraft-cli crashes [--json]` | `solidcraft-cli crashes show <id>` | `solidcraft-cli crashes clear [<id>]` |
+| CLI | `solidcraft-cli crashes [list [--json]]` | `solidcraft-cli crashes show <id>` | `solidcraft-cli crashes clear [<id>]` |
 | Control channel (UI) | `ui.help {"item": "crashes"}` opens the window | | |
 
 **Reproduce:** `solidcraft-cli crashes replay <id>` opens the report's design, runs its
 commands, and reports whether the same internal error happens again (same place and message).
+A design that ran on a geometry kernel of its own is replayed on that kernel, from the one it had
+before the first command; a build without it says so and replays nothing.
 Without the CLI, run `solidcraft-cli run <report>/replay.json --in <report>/design.sc`.
 A fixed crash turns into a regression test with the same two files.
 
@@ -130,6 +133,7 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
   - `command`: the command that crashed, with its parameters
   - `recent_commands`: up to 32, with ok or error
   - `base`: what the replay starts from (the design before the command, an autosave, a saved file or a new design)
+  - `kernel`: the geometry kernel the design ran on; `base_kernel`: the one it had at the `base`, when a command since then, such as opening a design, put it on another
   - `count`: how many matching reports have been recorded; repeats update the existing report.
   - `first_seen`, `last_seen`: UTC timestamps when the report was first and most recently recorded. For `unclean_exit`, these are detection times at a later launch, not the exact times the sessions ended. The session start in `message` may be much earlier; the report does not imply a failure in the currently open design.
   - `notes`: what is missing and why, for example a design too large to copy
@@ -197,7 +201,8 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   installer closing the app ends it that way. A journal that stopped recording at its size
   limit is still reported.
 - **A panic** captures its backtrace only the first time its signature is seen. The
-  signature is the place plus the message, with numbers ignored.
+  signature is the place plus the message, with numbers ignored. For a run that ended without a
+  clean exit it also names the geometry kernel, where that is not solidcore alone.
 - **Limits:**
   - at most 5 new reports per run
   - 20 reports

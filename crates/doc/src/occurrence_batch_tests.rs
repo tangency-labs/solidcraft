@@ -295,6 +295,194 @@ fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() 
     assert_eq!(doc.occurrences.len(), 2 * 3);
 }
 
+/// A pattern whose spacing no longer works out is named with its reason and keeps its copies, and
+/// so does the pattern that copies it. A pattern that needs neither is placed.
+#[test]
+fn a_failed_pattern_of_components_keeps_its_copies_and_the_others_are_placed() {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let mut doc = component_pattern(1, 3);
+    let first = doc.features[0].id;
+    let copier = |doc: &Document, from: Vec<FeatureId>, of: Vec<u64>| {
+        let mut kind = doc.features[0].kind.clone();
+        if let FeatureKind::Pattern { features, components, occurrences, .. } = &mut kind {
+            (*features, *components, *occurrences) = (from, of, Vec::new());
+        }
+        kind
+    };
+    let again = copier(&doc, vec![FeatureId(first)], Vec::new());
+    doc.add_feature(again, Some("Again")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(place(&mut doc).is_empty());
+    // The component and its two copies, and two copies of each of those three.
+    assert_eq!(doc.occurrences.len(), 3 + 3 * 2);
+
+    let before = doc.occurrences.clone();
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. } = &mut doc.features[0].kind {
+        *spacing1 = "no_such_parameter".into();
+    }
+    let other = doc.add_component(Some("Other"), 0).unwrap_or_else(|e| panic!("{e}"));
+    let mut sound = copier(&doc, Vec::new(), vec![other]);
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. } = &mut sound {
+        *spacing1 = "10".into();
+    }
+    doc.add_feature(sound, Some("Sound")).unwrap_or_else(|e| panic!("{e}"));
+    let failed = place(&mut doc);
+    assert_eq!(failed.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [first], "{failed:?}");
+    assert_eq!(doc.occurrences[..before.len()], before[..], "the copies of both stay");
+    assert_eq!(doc.occurrences.iter().filter(|o| o.component == other).count(), 3);
+}
+
+/// #41887: a pattern never copies a copy. Once the placement it copied is gone, its copies stay
+/// where they stand however often they are placed: also those of a second pattern of the component
+/// and of a pattern of the pattern, while the pattern is suppressed, when the component has or gets
+/// another placement, and in a design saved with only the copies left, which nothing marks.
+#[test]
+fn copies_stay_where_they_stand_once_their_original_is_gone() {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let stands = |doc: &Document| doc.occurrences.iter().map(|o| (o.id, o.transform)).collect::<Vec<_>>();
+    // (removed as a command removes it, another placement made before the pattern)
+    for (marked, another) in [(true, false), (false, false), (true, true)] {
+        let mut doc = component_pattern(1, 3);
+        let (original, component) = (doc.occurrences[0].id, doc.occurrences[0].component);
+        if another {
+            doc.add_occurrence(component, 0, shifted(500.0)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let row = doc.features[0].id;
+        let copier = |doc: &Document, from: Vec<FeatureId>, of: Vec<u64>| {
+            let mut kind = doc.features[0].kind.clone();
+            if let FeatureKind::Pattern { features, components, occurrences, pattern: PatternKind::Rectangular { dir1, .. }, .. } = &mut kind {
+                (*features, *components, *occurrences, *dir1) = (from, of, Vec::new(), Dir(cad_values::Vec3::Y));
+            }
+            kind
+        };
+        let second = copier(&doc, Vec::new(), vec![component]);
+        doc.add_feature(second, Some("Second")).unwrap_or_else(|e| panic!("{e}"));
+        let again = copier(&doc, vec![FeatureId(row)], Vec::new());
+        doc.add_feature(again, Some("Again")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(place(&mut doc).is_empty());
+        // The original, two copies along X, two along Y, and two of each of the three along X.
+        let made = 1 + 2 + 2 + 3 * 2 + usize::from(another);
+        assert_eq!(doc.occurrences.len(), made);
+
+        let mut before = stands(&doc);
+        before.retain(|(id, _)| *id != original);
+        if marked {
+            doc.remove_occurrences(&std::collections::BTreeSet::from([original]));
+        } else {
+            doc.occurrences.retain(|o| o.id != original);
+        }
+        for suppressed in [false, true, false] {
+            if let Some(f) = doc.feature_mut(row) {
+                f.suppressed = suppressed;
+            }
+            for _ in 0..2 {
+                assert!(place(&mut doc).is_empty());
+                assert_eq!(stands(&doc), before, "marked {marked}, another {another}, suppressed {suppressed}");
+            }
+        }
+        let mut opened = Document::from_json(&doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(place(&mut opened).is_empty());
+        assert_eq!(stands(&opened), before, "saved and opened, marked {marked}, another {another}");
+        // They follow no placement, and a placement made later is not taken for the original.
+        assert!(doc.pattern_occurrence_seeds().is_empty());
+        let later = doc.add_occurrence(component, 0, shifted(900.0)).unwrap_or_else(|e| panic!("{e}"));
+        before.push((later, shifted(900.0)));
+        place(&mut doc);
+        assert_eq!(stands(&doc), before, "another placement made later");
+        // Another count or spacing moves none of them.
+        for f in &mut doc.features {
+            if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { count1, spacing1, .. }, .. } = &mut f.kind {
+                (*count1, *spacing1) = ("5".into(), "7".into());
+            }
+        }
+        place(&mut doc);
+        assert_eq!(stands(&doc), before, "another count and spacing");
+    }
+}
+
+/// A pattern can copy a copy that another pattern placed, named in its `seeds` (an edit of the
+/// feature can put it there): it follows that copy when the other pattern's spacing changes, also in the
+/// design saved and opened, as before #41887.
+#[test]
+fn a_pattern_follows_the_copy_another_pattern_placed() {
+    row_and_column_from_its_copy();
+}
+
+/// #41887: a pattern that names its own copy, or a copy made from one of its own, copies nothing: its
+/// copies stay.
+#[test]
+fn a_pattern_told_to_copy_its_own_copy_leaves_its_copies_where_they_are() {
+    let (doc, row, first_copy, over) = row_and_column_from_its_copy();
+    for seed in [first_copy, over] {
+        let mut turned = doc.clone();
+        if let Some(FeatureKind::Pattern { seeds, .. }) = turned.feature_mut(row).map(|f| &mut f.kind) {
+            *seeds = vec![seed];
+        }
+        let before = turned.occurrences.clone();
+        for _ in 0..3 {
+            crate::reconcile_component_patterns(&mut turned, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(turned.occurrences, before, "seed {seed}");
+        }
+    }
+}
+
+/// A row of three along X and a pattern along Y of the row's first copy, checked to follow it as the
+/// row's spacing changes: the design, the row, its first copy and the copy above that one.
+fn row_and_column_from_its_copy() -> (Document, u64, u64, u64) {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let at = |doc: &Document, id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| [o.transform[3][0], o.transform[3][1]]);
+    let made = |doc: &Document, id: u64| match doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    };
+    let mut doc = component_pattern(1, 3);
+    let row = doc.features[0].id;
+    let mut kind = doc.features[0].kind.clone();
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { dir1, count1, .. }, .. } = &mut kind {
+        (*dir1, *count1) = (Dir(cad_values::Vec3::Y), "2".into());
+    }
+    let column = doc.add_feature(kind, Some("Column")).unwrap_or_else(|e| panic!("{e}"));
+    place(&mut doc);
+    let (first_copy, over) = (made(&doc, row)[0], made(&doc, column)[0]);
+    assert_eq!(at(&doc, over), Some([0.0, 10.0]));
+    if let Some(FeatureKind::Pattern { seeds, .. }) = doc.feature_mut(column).map(|f| &mut f.kind) {
+        *seeds = vec![first_copy];
+    }
+    for (spacing, x) in [("10", 10.0), ("25", 25.0)] {
+        if let Some(FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. }) = doc.feature_mut(row).map(|f| &mut f.kind) {
+            *spacing1 = spacing.into();
+        }
+        for _ in 0..2 {
+            assert!(place(&mut doc).is_empty());
+            assert_eq!((at(&doc, first_copy), at(&doc, over)), (Some([x, 0.0]), Some([x, 10.0])));
+        }
+        assert_eq!(doc.pattern_occurrence_seeds().get(&over), Some(&first_copy));
+        doc = Document::from_json(&doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    (doc, row, first_copy, over)
+}
+
+/// #41887: a pattern of two components that lost the original of one keeps placing the other while
+/// the number of copies stays.
+#[test]
+fn a_pattern_that_lost_one_original_keeps_placing_its_other_component() {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let mut doc = component_pattern(2, 3);
+    place(&mut doc);
+    let (gone, moved) = (doc.occurrences[0].id, doc.occurrences[1].id);
+    let lost = doc.occurrences[0].component;
+    doc.remove_occurrences(&std::collections::BTreeSet::from([gone]));
+    if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == moved) {
+        o.transform = shifted(100.0);
+    }
+    let along = |doc: &Document, of_lost: bool| {
+        doc.occurrences.iter().filter(|o| (o.component == lost) == of_lost).map(|o| o.transform[3][0]).collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        assert!(place(&mut doc).is_empty());
+        assert_eq!((along(&doc, true), along(&doc, false)), (vec![10.0, 20.0], vec![100.0, 110.0, 120.0]));
+    }
+}
+
 /// The first placing of a pattern of nine components, each 10,000 times, looks through the design
 /// once, not once for each of its 89,991 new copies (60 s on the code before, on an M-series Mac).
 /// The copies get the ids, names and places that placing them one by one gave.

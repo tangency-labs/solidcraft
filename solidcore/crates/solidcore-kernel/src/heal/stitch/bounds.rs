@@ -1597,6 +1597,16 @@ const CENTRED_CELLS: u32 = 32;
 const CENTRED_BUDGET: usize = 4096;
 const CENTRED_DEPTH: u32 = 24;
 
+/// Whether [`centred`] stops halving a cell whose derivative term is within the rounding
+/// of the difference at its middle. The bound always does ([`curves`]); the tests also
+/// halve such cells on, as the bound did before, to compare the two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halving {
+    StopsAtRounding,
+    #[cfg(test)]
+    PastRounding,
+}
+
 /// One curve of [`centred`]'s pair, ready to be enclosed on each of its cells. A spline
 /// (a curve [`curve_box`] and [`curve_rate`] enclose through [`spline_box`] and
 /// [`spline_rate`]) is checked by [`validate`] and has its data taken once, not again in
@@ -1658,12 +1668,18 @@ impl<'a> Celled<'a> {
 /// and the plain difference of the cell's boxes, so it is never worse than the cell
 /// enclosure. Cells are refined level by level, in a fixed order (the result is
 /// deterministic and the loop bounded): a cell whose derivative term is not small
-/// against its bound and whose bound exceeds every accepted one is halved, while the
+/// against its bound, nor within the rounding of the difference at its middle (halving
+/// shrinks the derivative term but leaves that rounding, so where the curves agree to
+/// rounding no halving lowers the bound by more than the derivative term), and whose
+/// bound exceeds every accepted one is halved, while the
 /// cells enclosed stay within [`CENTRED_BUDGET`] and the halvings within
 /// [`CENTRED_DEPTH`]; every cell's bound is valid whether or not it is halved, so the
-/// largest bound of the cells kept is the result. A cell where either rate is not
+/// largest bound of the cells kept is the result, returned with the number of cells
+/// enclosed. A cell where either rate is not
 /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
-/// is halved like any other.
+/// is halved like any other. A cell whose bound is at most `enough` is not halved: a result
+/// of at most `enough` is a bound that halving might lower, one past `enough` is the same as
+/// without it, as long as the budget lasts.
 fn centred(
     first: &Curve,
     a: [f64; 2],
@@ -1671,7 +1687,8 @@ fn centred(
     second: &Curve,
     b: [f64; 2],
     br: Ivl,
-) -> Result<f64> {
+    (halving, enough): (Halving, f64),
+) -> Result<(f64, usize)> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
         // Clip only the rounding spill of the affine parameter map.
@@ -1699,10 +1716,18 @@ fn centred(
         let w = ((Ivl::from(sp) + Ivl::from(sq)) * Ivl::from(2.0)).hi;
         let centred: Box3 =
             core::array::from_fn(|i| axis(gm, i) + axis(slope, i) + Ivl::new(-w, w));
+        // The rounding of the difference at the middle: a point's enclosure, as wide on
+        // every half as on the cell, so halving cannot take it out of the bound.
+        let rounding = (0..3)
+            .map(|i| 0.5 * (axis(gm, i).hi - axis(gm, i).lo))
+            .fold(0.0_f64, f64::max);
         Ok(match (norm(slope), norm(centred)) {
             (Ok(spread), Ok(centred)) => {
                 let bound = plain.min(centred);
-                (bound, spread <= 1.0e-3 * bound)
+                let settled = halving == Halving::StopsAtRounding
+                    && rounding.is_finite()
+                    && spread <= rounding;
+                (bound, spread <= 1.0e-3 * bound || settled)
             }
             _ => (plain, false),
         })
@@ -1724,7 +1749,7 @@ fn centred(
             used += 1;
             let (bound, small) = cell(s0, s1)?;
             let m = 0.5 * (s0 + s1);
-            if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
+            if small || bound <= enough || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
                 upper = upper.max(bound);
             } else {
                 split.push((s0, m, s1, bound));
@@ -1746,11 +1771,80 @@ fn centred(
             break;
         }
     }
-    Ok(upper)
+    Ok((upper, used))
+}
+
+/// Cells [`proved_apart`] encloses for one point before it gives the point up.
+const APART_BUDGET: usize = 256;
+
+/// Whether `first` over `a` is proved to leave `second` over `b` by more than `tol`: one of three
+/// points of `first` lies farther than `tol` from every point of `second`. `true` is a proof
+/// (every distance is a lower bound over a box of `second`), so every pairing of the two curves'
+/// points has a pair farther apart than `tol`, and no bound of [`curves`] over all of both, under
+/// any correspondence, is `tol` or less. `false` says nothing.
+///
+/// The cells of `second` that may come within `tol` of the point are halved, level by level. A
+/// cell wholly within `tol` of it ends the search for that point at once, so two curves that do
+/// lie together cost a few boxes, where the largest gap of two that do not is found by
+/// [`curves`] with thousands.
+pub(crate) fn proved_apart(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let ar = checked_range(a)?;
+    let br = checked_range(b)?;
+    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
+    'point: for s in [0.5, 0.25, 0.75] {
+        let along = |r: [f64; 2], clip: Ivl| (r[0] + (r[1] - r[0]) * s).max(clip.lo).min(clip.hi);
+        let p = p_curve.enclosure(Ivl::from(along(a, ar)))?;
+        // The point of `second` at the same share of its range is within `tol`: no proof here.
+        let paired = q_curve.enclosure(Ivl::from(along(b, br)))?;
+        if norm(difference(p, paired))? <= tol {
+            continue;
+        }
+        let mut used = 0_usize;
+        let mut cells = vec![(br.lo, br.hi)];
+        while !cells.is_empty() {
+            used += cells.len();
+            if used > APART_BUDGET {
+                continue 'point;
+            }
+            let mut near = Vec::new();
+            for (lo, hi) in cells {
+                let gap = difference(p, q_curve.enclosure(Ivl::new(lo, hi))?);
+                if norm_lower(gap)? > tol {
+                    continue;
+                }
+                let m = 0.5 * (lo + hi);
+                if norm(gap)? <= tol || !(lo < m && m < hi) {
+                    continue 'point;
+                }
+                near.extend([(lo, m), (m, hi)]);
+            }
+            cells = near;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+    curves_within(first, a, second, b, f64::NEG_INFINITY)
+}
+
+/// [`curves`] for a caller that takes any bound of at most `enough` as readily as the
+/// tightest one: the mean-value form ([`centred`]) does not refine a cell already within it.
+pub(crate) fn curves_within(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    enough: f64,
+) -> Result<f64> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1824,7 +1918,8 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             )
         })
     {
-        return centred(first, a, ar, second, b, br);
+        let stop = (Halving::StopsAtRounding, enough);
+        return centred(first, a, ar, second, b, br, stop).map(|(u, _)| u);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.
@@ -1997,6 +2092,133 @@ mod tests {
         assert!(bound.is_finite(), "{bound}");
         // Two checks of the pair's ranges, then one check and one data copy of each spline.
         assert!(reads <= 6, "{reads} whole-spline reads");
+    }
+
+    /// [`centred`]'s bound of `first` over `a` against `second` over `b` and the cells it
+    /// enclosed, halving as `halving` says. With the rounding stop the bound is also
+    /// [`curves`]'s for the pair, which dispatches it to [`centred`].
+    fn centred_cells(
+        first: &Curve,
+        a: [f64; 2],
+        second: &Curve,
+        b: [f64; 2],
+        halving: Halving,
+    ) -> (f64, usize) {
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let all = f64::NEG_INFINITY;
+        let (bound, cells) = centred(first, a, ar, second, b, br, (halving, all)).unwrap();
+        if halving == Halving::StopsAtRounding {
+            let through = curves(first, a, second, b).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "{a:?} {b:?}");
+        }
+        (bound, cells)
+    }
+
+    /// A polyline and the same polyline with a knot in the middle of each span, bounded
+    /// window by window between the knots of both, as a body's repair checks a trim it
+    /// cleaned against the original. The two agree to rounding on every window: each
+    /// window's bound stops halving at its 32 starting cells, where seven of the eight
+    /// went on to the 4,096-cell budget (4,064 cells), the derivative term never small
+    /// against a bound that is itself rounding.
+    #[test]
+    fn a_piece_against_itself_stops_halving_at_the_rounding_of_their_difference() {
+        let corners = [(0.1, 0.2), (1.3, 2.7), (3.1, 1.9), (4.7, 4.3), (6.1, 3.3)];
+        let first = spline(
+            corners.iter().map(|&(x, y)| cp(x, y, NOW)).collect(),
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        );
+        let mut halves = vec![cp(0.1, 0.2, NOW)];
+        for pair in corners.windows(2) {
+            let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+            halves.push(cp(0.5 * (x0 + x1), 0.5 * (y0 + y1), NOW));
+            halves.push(cp(x1, y1, NOW));
+        }
+        let mut knots = vec![0.0, 0.0];
+        knots.extend((1..8).map(|k| 0.5 * f64::from(k)));
+        knots.extend([4.0, 4.0]);
+        let second = spline(halves, 1, knots);
+        let bound = |halving: Halving| {
+            (0..8)
+                .map(|k| {
+                    let range = [0.5 * f64::from(k), 0.5 * f64::from(k + 1)];
+                    centred_cells(&first, range, &second, range, halving)
+                })
+                .fold((0.0_f64, 0), |(u, n), (b, c)| (u.max(b), n + c))
+        };
+        let (settled, cells) = bound(Halving::StopsAtRounding);
+        let (halved, halved_cells) = bound(Halving::PastRounding);
+        // Both rounding (the corners reach 6.1), the halved one a little lower.
+        assert!(settled < 1.0e-13 && halved <= settled, "{settled} {halved}");
+        assert_eq!(cells, 8 * 32, "{cells} cells");
+        // Before, seven of the eight windows halved to the budget (4,064 cells each).
+        assert!(halved_cells >= 7 * 4064, "{halved_cells} cells before");
+    }
+
+    /// Where two curves are apart by more than rounding, every bound and every count of
+    /// cells is the same, bit for bit, whether halving stops at the rounding or not: a
+    /// cell's derivative term within rounding is already small against such a bound. The
+    /// pairs are a wave and itself a parameter `gap` later.
+    #[test]
+    fn curves_apart_are_bounded_as_before_the_rounding_stop() {
+        let curve = wave(40, |_| NOW, &[]);
+        let mut compared = 0;
+        for gap in [1.0e-3, 1.0e-6, 1.0e-9] {
+            for a in [
+                [0.0, 36.0],
+                [3.0, 9.5],
+                [16.0, 17.0],
+                [16.25, 16.75],
+                [20.0, 35.9],
+            ] {
+                let b = [a[0] + gap, a[1] + gap];
+                let (now, cells) = centred_cells(&curve, a, &curve, b, Halving::StopsAtRounding);
+                let (before, cells_before) =
+                    centred_cells(&curve, a, &curve, b, Halving::PastRounding);
+                assert!(now > 1.0e-12, "{gap} over {a:?}: {now}");
+                assert_eq!(now.to_bits(), before.to_bits(), "{gap} over {a:?}");
+                assert_eq!(cells, cells_before, "{gap} over {a:?}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 15);
+    }
+
+    /// A bound within `enough` is not refined: two curves about `1e-4` apart, asked about
+    /// within `1e-3`, are settled on the 32 starting cells, and the bound still holds. Asked
+    /// about within less than their distance, the bound is the refined one, bit for bit.
+    #[test]
+    fn a_bound_within_enough_is_not_refined_and_one_past_it_is_the_same() {
+        let curve = wave(40, |_| NOW, &[]);
+        let (a, b) = ([3.0, 3.25], [3.0 + 1.0e-4, 3.25 + 1.0e-4]);
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let asked = |enough: f64| {
+            let stop = (Halving::StopsAtRounding, enough);
+            let (bound, cells) = centred(&curve, a, ar, &curve, b, br, stop).unwrap();
+            let through = curves_within(&curve, a, &curve, b, enough).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "within {enough}");
+            (bound, cells)
+        };
+        let k = Kernel::default();
+        let apart = (0..=200)
+            .map(|i| {
+                let t = a[0] + (a[1] - a[0]) * f64::from(i) / 200.0;
+                let p = curve.evaluate_point(&k, t).unwrap();
+                p.distance(curve.evaluate_point(&k, t + 1.0e-4).unwrap())
+            })
+            .fold(0.0_f64, f64::max);
+        let (refined, all) = asked(f64::NEG_INFINITY);
+        let (within, cells) = asked(1.0e-3);
+        assert!(refined < 1.0e-3 && within <= 1.0e-3, "{refined} {within}");
+        assert!(
+            apart <= within && refined <= within,
+            "{apart} {refined} {within}"
+        );
+        assert_eq!(cells, 32);
+        assert!(all > cells, "{all} cells refined");
+        let (past, past_cells) = asked(0.5 * apart);
+        assert_eq!(past.to_bits(), refined.to_bits());
+        assert_eq!(past_cells, all);
     }
 
     fn cp(x: f64, y: f64, w: f64) -> CPoint {

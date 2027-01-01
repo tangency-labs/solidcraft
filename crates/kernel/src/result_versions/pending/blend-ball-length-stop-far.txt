@@ -1,1 +1,0 @@
-blend: a ball patch's extension whose measured length is within one rounding of its points' coordinates of the length it was solved to is met, so a fillet that left a neighbouring ball patch far from the origin unextended now extends and trims it (#32235)

@@ -23,6 +23,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_registry::{Format as Codec, build_encoder};
 
 use crate::export_build::{self, Writes};
+use crate::usd_joints;
 use crate::{ExchangeError, ExportModel, ExportOptions, Exported, FREECAD_REFUSED, RHINO_IN_BROWSER};
 
 /// What a model is written as: [`crate::Format`]'s writable formats, and STEP, which only
@@ -34,6 +35,8 @@ pub(crate) enum Target {
     Usd,
     Step,
     Iges,
+    /// Read only: cadmpeg has no Creo writer.
+    Creo,
 }
 
 impl Target {
@@ -43,6 +46,7 @@ impl Target {
             crate::Format::Rhino => Target::Rhino,
             crate::Format::Usd => Target::Usd,
             crate::Format::Iges => Target::Iges,
+            crate::Format::Creo => Target::Creo,
         }
     }
 }
@@ -71,6 +75,7 @@ const RHINO: Writes = Writes {
     planar_pcurves: false,
     named_bodies: false,
     stated_pcurves: false,
+    own_meshes: false,
     solid_names: true,
     admit: Some(rhino_admits),
 };
@@ -98,6 +103,7 @@ const STEP: Writes = Writes {
     planar_pcurves: true,
     named_bodies: false,
     stated_pcurves: false,
+    own_meshes: true,
     solid_names: false,
     admit: None,
 };
@@ -116,6 +122,7 @@ const IGES: Writes = Writes {
     planar_pcurves: true,
     named_bodies: false,
     stated_pcurves: true,
+    own_meshes: false,
     solid_names: true,
     admit: None,
 };
@@ -168,7 +175,7 @@ pub(crate) fn needs(target: Target, options: &ExportOptions) -> crate::ExportNee
         Target::Rhino => Some(RHINO),
         Target::Step => Some(STEP),
         Target::Iges => Some(IGES),
-        Target::FreeCad => None,
+        Target::FreeCad | Target::Creo => None,
     };
     // A mesh beside every shape, as OpenUSD writes, or only meshes: every mesh is read.
     let every = options.meshes_only || writes.is_some_and(|w| w.brep_meshes);
@@ -192,6 +199,7 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
         Target::Rhino if cfg!(target_arch = "wasm32") => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
         Target::Rhino => (Codec::Rhino, RHINO_TARGET, RHINO),
         Target::FreeCad => return Err(unwritable(format!("{name}: {FREECAD_REFUSED}"))),
+        Target::Creo => return Err(unwritable(format!("{name}: Creo files cannot be exported: cadmpeg reads them and writes none"))),
         Target::Step => (Codec::Step, STEP_TARGET, STEP),
         Target::Iges => (Codec::Iges, IGES_TARGET, IGES),
     };
@@ -232,5 +240,15 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     }
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
-    Ok(Exported { bytes: out, warnings })
+    let mut in_file: std::collections::HashMap<_, _> =
+        if built.joints.is_empty() { Default::default() } else { usd_joints::joints_of(&built.ir).into_iter().collect() };
+    let joints = built
+        .joints
+        .into_iter()
+        .filter_map(|w| {
+            let file = in_file.remove(&w.feature)?;
+            Some(crate::WrittenJoint { joint: w.joint, limits_from: w.limits_from, linked: w.linked, file })
+        })
+        .collect();
+    Ok(Exported { bytes: out, warnings, joints })
 }

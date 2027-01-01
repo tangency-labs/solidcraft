@@ -175,6 +175,33 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        // A drag's frames run on a copy of the design and folded into one step: each frame says
+        // where to go from where the one before left the part, so the journal keeps them all.
+        "reach_frames" => {
+            s.execute("component.create", &json!({"name": "Slide"})).unwrap();
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+            let slide = s.doc.occurrence_of(s.doc.find_component("Slide").unwrap()).unwrap().id;
+            s.execute("occurrence.ground", &json!({"occurrence": slide, "grounded": false})).unwrap();
+            let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+            s.execute("joint.as_built", &json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"})).unwrap();
+            let mut frames = s.scratch().compute_commands(&[], None).unwrap();
+            for (from, to) in [(25.0, 35.0), (35.0, 36.0)] {
+                let params = json!({"occurrence": slide, "at": [from, 5, 5], "point": [to, 5, 5], "quiet": true, "continuous": true});
+                frames.execute_step("joint.reach", &params).unwrap();
+            }
+            s.accept_commands(frames).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"), "the frames continue the replay");
+            let mut replay = Session::default();
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            let x = |s: &Session| solidcraft_doc::joints::occurrence_world(&s.doc, slide)[3][0];
+            assert!((x(&s) - 11.0).abs() < 1e-6, "the drag moved the part 11: {}", x(&s));
+            assert!((x(&replay) - x(&s)).abs() < 1e-6, "the replay moves the part {}, the drag {}", x(&replay), x(&s));
+            println!("REACH_FRAMES_JOURNAL_OK");
+        }
         "form_replay" => {
             s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
             let commands = [
@@ -233,6 +260,33 @@ fn child() {
                 assert!(matches!(r, Err(crate::EngineError::Internal(..))), "{r:?}");
             }
             assert_eq!(s.doc.features.len(), 1, "the design is unchanged");
+        }
+        // A design with a kernel of its own, beside a program on solidcore: a panic in a command,
+        // then the process dies in a command on the design, or in one on a copy of it.
+        "own_kernel" | "own_kernel_copy" => {
+            let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+            let mut doc = (*s.doc).clone();
+            doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::only(probe);
+            s.doc = std::sync::Arc::new(doc);
+            assert!(s.execute("diagnostics.crash_test", &json!({"mode": "panic"})).is_err());
+            if mode == "own_kernel_copy" {
+                s = s.scratch();
+            }
+            let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        // The process dies after opening a design that runs on a kernel of its own: in the window, or in
+        // a session of its own beside it that built a box first.
+        "own_kernel_opened" | "own_kernel_opened_beside" => {
+            let path = std::env::temp_dir().join(format!("solidcraft-crash-own-kernel-{}.sc", std::process::id()));
+            s.execute("file.save", &json!({"path": path})).unwrap();
+            if mode == "own_kernel_opened_beside" {
+                s = s.fresh_for_background_work();
+                s.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
+            }
+            let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+            solidcraft_kernel::held_kernel::with_for_designs(probe, || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            let _ = std::fs::remove_file(path);
+            let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
         "drawing" => {
             s.execute("drawing.create", &json!({"name": "Broken"})).unwrap();
@@ -356,6 +410,14 @@ fn child() {
             end_session();
             println!("CLEAN_READ_ONLY_OK");
         }
+        // A caught failure the caller expects, then another panic inside such a call.
+        "expected" => {
+            let known = |m: &str| m == "no panel 7";
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("no panel 7"))).is_err());
+            assert!(list(&dir).is_empty(), "the expected panic is not a crash");
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("another failure 9"))).is_err());
+            println!("EXPECTED_OK");
+        }
         // A second install in the same process: the journal it opens is an orphan.
         "install_twice" => {
             install(dir.clone(), build());
@@ -404,6 +466,14 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let directory = fresh_dir("sketch-drag");
     let (output, ok) = run_child(&directory, "sketch_drag");
     assert!(ok && output.contains("SKETCH_DRAG_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn drag_frames_folded_into_one_step_replay_each_from_where_the_last_left_the_part() {
+    let directory = fresh_dir("reach-frames");
+    let (output, ok) = run_child(&directory, "reach_frames");
+    assert!(ok && output.contains("REACH_FRAMES_JOURNAL_OK"), "{output}");
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -575,6 +645,17 @@ fn a_panic_outside_commands_is_reported() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// #37497: a panic the caller catches and reports itself is not offered as a crash.
+#[test]
+fn an_expected_panic_writes_no_report() {
+    let d = fresh_dir("expected");
+    let (out, ok) = run_child(&d, "expected");
+    assert!(ok && out.contains("EXPECTED_OK"), "{out}");
+    let (_, v) = only_report(&d);
+    assert_eq!(v["message"], "another failure 9");
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_known_panic_that_ends_the_app_is_counted_not_reported_again_as_an_unclean_exit() {
     let d = fresh_dir("repeat");
@@ -726,6 +807,105 @@ fn different_exit_codes_between_commands_keep_separate_reports() {
     assert!(reports.iter().any(|s| s.count == 1 && s.message.contains("exit code 1)")));
     assert!(reports.iter().any(|s| s.count == 2 && s.message.contains("exit code 0xC0000005")));
     let _ = fs::remove_dir_all(&d);
+}
+
+/// A crash report names the kernel of the design it happened in, whatever the program runs on:
+/// for a panic caught in a command, and for a run that died in a command on the design or on a
+/// copy of it.
+#[test]
+fn a_crash_report_names_the_kernel_of_the_design() {
+    for mode in ["own_kernel", "own_kernel_copy"] {
+        let d = fresh_dir(mode);
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+        let kernels: std::collections::BTreeMap<String, Value> =
+            list(&d).into_iter().map(|s| (s.kind.clone(), read(&d, &s.id).unwrap()["kernel"]["route"].clone())).collect();
+        let want = ["command_panic", "unclean_exit"].map(|kind| (kind.to_string(), json!("all probe")));
+        assert_eq!(kernels, want.into(), "{mode}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// The same command that ends the app on two kernels is two reports, each naming its kernel, also where
+/// the design came to its kernel by a command since the journal's base.
+#[test]
+fn the_same_abort_on_two_kernels_is_two_reports() {
+    let d = fresh_dir("two_kernels");
+    for mode in ["abort", "own_kernel_opened", "own_kernel_opened"] {
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+    }
+    // The same again, in a program that asks the test kernel first for every design.
+    let journal = [
+        json!({"start": "2026-11-28T16:01:58Z", "version": "9.9.9", "kernel": {"route": "probe first, solidcore the rest"}}),
+        json!({"base": "new"}),
+        json!({"run": "diagnostics.crash_test", "params": {"mode": "abort"}}),
+    ];
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), journal.map(|line| format!("{line}\n")).concat()).unwrap();
+    assert!(run_child(&d, "none").1);
+    let reports: std::collections::BTreeMap<String, (u64, Value)> = list(&d)
+        .into_iter()
+        .map(|s| {
+            let report = read(&d, &s.id).unwrap();
+            (report["kernel"]["route"].as_str().unwrap().to_owned(), (s.count, report["base_kernel"]["route"].clone()))
+        })
+        .collect();
+    let want = [("all probe", 2, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
+    assert_eq!(reports, want.map(|(route, count, base)| (route.to_owned(), (count, base))).into());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Work beside the window that began on solidcore and then opened a design on another kernel: the report
+/// names both, so its replay begins where the work did.
+#[test]
+fn a_crash_beside_the_window_names_the_kernel_its_work_began_on() {
+    let d = fresh_dir("kernel_beside");
+    assert!(!run_child(&d, "own_kernel_opened_beside").1, "the child aborted");
+    assert!(run_child(&d, "none").1);
+    let (_, report) = only_report(&d);
+    assert_eq!((&report["kernel"]["route"], &report["base_kernel"]["route"]), (&json!("all probe"), &json!("all solidcore")), "{report}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A full journal still says that the design came to another kernel: a crash after that is this kernel's.
+#[test]
+fn a_full_journal_names_the_kernel_the_design_came_to() {
+    let d = fresh_dir("full_kernel");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let mut j = Journal::open(&d, &build(), now());
+    let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    let on_the_probe = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(probe), ..Document::default() };
+    j.bytes = MAX_JOURNAL_BYTES + 1;
+    j.run("doc.open", &json!({}));
+    j.follow(&std::sync::Arc::new(on_the_probe));
+    let read = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());
+    assert_eq!((read.full, read.kernel.unwrap()["route"].as_str()), (true, Some("all probe")));
+    drop(j);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A replay runs on the kernel the report names; one this build doesn't have is said, not passed over.
+#[test]
+fn a_report_is_replayed_on_the_kernel_it_names() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let report = |route: &str| json!({"kernel": {"route": route, "versions": {}}});
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let opened = json!({"kernel": {"route": "all probe"}, "base_kernel": {"route": "all solidcore"}});
+    let why = replay_on_its_kernel(&mut s, &opened).unwrap_err();
+    assert!(why.contains("probe"), "no command puts it there again in this build: {why}");
+    solidcraft_kernel::held_kernel::with_for_designs(probe, || {
+        replay_on_its_kernel(&mut s, &report("all solidcore")).unwrap();
+        assert_eq!(s.doc.runs_on.name(), None, "it ran on the program's");
+        replay_on_its_kernel(&mut s, &opened).unwrap();
+        assert_eq!(s.doc.runs_on.name(), None, "a command put it on the test kernel, and does so again");
+        replay_on_its_kernel(&mut s, &report("all probe")).unwrap();
+        assert_eq!(s.doc.runs_on.name(), Some("probe"));
+        let held = s.model.state().bodies.iter().all(|b| b.body.held_body().is_some_and(|body| body.backend().0 == "probe"));
+        assert!(held && s.model.state().bodies.len() == 1 && s.model.results.iter().all(|r| r.error.is_none()));
+        let why = replay_on_its_kernel(&mut s, &report("all gone")).unwrap_err();
+        assert!(why.contains("no kernel gone"), "{why}");
+    });
 }
 
 #[test]
@@ -999,6 +1179,32 @@ fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(!graphics_failure(&json!({"kind": "command_panic", "startup_phase": {"step": "device creation"}})));
 }
 
+/// A run that died in the "window" step (eframe making the window, its surface and the device)
+/// died in the graphics coming up, as the finer steps inside it do; "app setup", after, did not.
+#[test]
+fn a_death_while_making_the_window_is_a_graphics_failure() {
+    assert!(GRAPHICS_STEPS.contains(&"window"));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "window"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "app setup"}})));
+}
+
+/// The same for the journal a restart reads ([`dead_session`]): a death in "window" is graphics.
+#[test]
+fn a_dead_session_in_the_window_step_is_a_graphics_death() {
+    let d = fresh_dir("dead-session-window");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    for (pid, step) in [(5151, "window"), (5252, "app setup")] {
+        let lines = format!("{header}\n{{\"base\":\"new\"}}\n{{\"phase\":\"{step}\",\"ms\":400}}\n");
+        fs::write(d.join("sessions").join(format!("20261128-160158-{pid}-0.jsonl")), lines).unwrap();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 5151, from: now - 86_400, to: now };
+    assert!(dead_session(&d, &run).unwrap().graphics);
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 5252, ..run }).unwrap().graphics);
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// The renderer line reads back as the API, adapter, device type and driver, in the form the
 /// adapter step and the running app write it and in earlier releases' form.
 #[test]
@@ -1049,7 +1255,7 @@ fn startup_steps_survive_a_rebase_and_running_ends_startup() {
     let mut j = Journal::open(&d, &build(), now());
     j.phase = Some(json!({"phase": "first frame", "ms": 5}).to_string());
     j.environment = Some(json!({"environment": "Renderer: X"}).to_string());
-    j.rebase(&json!("new"), 1, None);
+    j.start_at(&json!("new"), 1, None, None);
     // Read through the journal's own handle, as `read_live_journal` does: Windows refuses a
     // second handle on a live journal's locked range (#1448).
     let r = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());
@@ -1193,6 +1399,16 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux, None));
     assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux, None));
     assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1", None));
+    // egui-wgpu's panic when a frame of the UI gets no staging buffer, which the window's painter
+    // catches (`window-gpu`'s `upload_buffers`) on the thread that draws the windows (#42766).
+    let refused = "Failed to create staging buffer for index data. Index count: 140949. Required index buffer size: 563796. Actual size 1126536 and capacity: 1126536 (bytes)";
+    let vendored = r"vendor\egui\crates\egui-wgpu\src\renderer.rs:1095";
+    let main = Some("main");
+    assert!(graphics_device_lost(refused, vendored, main));
+    assert!(graphics_device_lost(&refused.replace("index", "vertex"), "vendor/egui/crates/egui-wgpu/src/renderer.rs:1142", main));
+    assert!(!graphics_device_lost(refused, vendored, Some("picture")), "a thread that doesn't survive it");
+    assert!(!graphics_device_lost(refused, "crates/viewport-gpu/src/view.rs:10", main), "not inside egui-wgpu");
+    assert!(!graphics_device_lost("index out of bounds", vendored, main), "another panic there");
     // wgpu's panic for a lost device's poll, on the thread that releases it and survives it
     // (#27752). The same panic on another thread (a frame, a plugin screen's poll) ends the app
     // and is still a crash, as are wgpu's other fatal errors.
@@ -1200,6 +1416,7 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     let poll = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n";
     let releasing = Some("lost device");
     assert!(graphics_device_lost(poll, backend, releasing));
+    assert!(graphics_device_lost(poll, backend, Some("viewport pipelines")), "the startup check survives it");
     assert!(!graphics_device_lost(poll, backend, Some("main")), "a poll the thread doesn't survive");
     assert!(!graphics_device_lost(poll, backend, None));
     let submit = "Error in Queue::submit: Validation Error\n\nCaused by:\n  Parent device is lost\n";

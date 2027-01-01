@@ -1,1 +1,0 @@
-blend: a constant round about a circle (a hole or boss on a face square to it) is stored with the torus it is as its surface kind, not a surface of revolution (Tickets #8049)
