@@ -15274,6 +15274,101 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// The plate's block with a pocket: the wall `x = 0` from `y = 10` up to the picked edge at
+    /// (0, 33.768), a round wall of radius 1.544 and length 0.55 on from there, a wall sloping up to
+    /// (6, 35.84) and the back wall `y = 35.84` to `x = 30`.
+    fn pocket_beside_a_slope() -> Body {
+        let outer = Region2 {
+            outer: Loop2::polygon(
+                &[[-10.0, 0.0], [40.0, 0.0], [40.0, 55.0], [-10.0, 55.0]]
+                    .map(|[x, y]| Vec2::new(x, y)),
+            ),
+            holes: vec![],
+        };
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let block = extrude_planar_regions(&plane, &[outer], 0.0, 15.0).unwrap();
+        let pocket = common::built(|k| {
+            let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+            let line = |a, b| create_line_segment(a, b).map(KCurve::from);
+            let (c, r) = slope_arc();
+            let angle = |x: f64, y: f64| det::atan2(y - c[1], x - c[0]).to_degrees();
+            let curves = [
+                line(p(0.0, 10.0), p(30.0, 10.0))?,
+                line(p(30.0, 10.0), p(30.0, 35.84))?,
+                line(p(30.0, 35.84), p(6.0, 35.84))?,
+                line(p(6.0, 35.84), p(0.4808, 34.0327))?,
+                KCurve::from(create_arc(
+                    p(c[0], c[1]),
+                    r,
+                    angle(0.4808, 34.0327),
+                    angle(0.0, 33.768),
+                )?),
+                line(p(0.0, 33.768), p(0.0, 10.0))?,
+            ];
+            let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+            create_linear_sweep(k, &refs, solidcore::Vec3::Z, 15.0, true)
+        });
+        boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Centre and radius of the circle through (0, 33.768), (0.2264, 33.9207) and (0.4808, 34.0327):
+    /// the point as far from the first as from the other two.
+    fn slope_arc() -> ([f64; 2], f64) {
+        let (a, b) = ([0.2264, 33.9207 - 33.768], [0.4808, 34.0327 - 33.768]);
+        let half = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]) / 2.0;
+        let turn = a[0] * b[1] - a[1] * b[0];
+        let x = (half(a) * b[1] - half(b) * a[1]) / turn;
+        let y = (a[0] * half(b) - b[0] * half(a)) / turn;
+        ([x, 33.768 + y], x.hypot(y))
+    }
+
+    /// A chamfer of 1.098 down the wall and 2.196 along the round wall passes under the whole slope:
+    /// its flat meets the outline again on the back wall only, at (8.057, 35.84), and would add
+    /// 102.883. It was rolled onto the slope by its offsets, as a ball, and added 5.247. The
+    /// other way round its flat ends on the slope and is the size asked.
+    #[test]
+    fn a_chamfer_whose_flat_passes_under_the_next_face_is_refused() {
+        use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+        fixes();
+        let b = pocket_beside_a_slope();
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [0.0, 33.768, 7.5]);
+        let wall = [1.0, 0.0, 0.0];
+        let refused = chamfer_sides_facing(&b, &[e], 1.098, ChamferSecond::Distance(2.196), wall);
+        assert!(
+            matches!(refused, Err(Error::TooLarge { .. })),
+            "{refused:?}"
+        );
+        check(&b, before);
+
+        chamfer_sides_facing(&b, &[e], 2.196, ChamferSecond::Distance(1.098), wall).unwrap();
+        // from (0, 31.572) through the foot a chord of 1.098 round the arc, to the slope
+        let (c, r) = slope_arc();
+        let t = det::atan2(33.768 - c[1], -c[0]) - 2.0 * (1.098 / (2.0 * r)).asin();
+        let low = 33.768 - 2.196;
+        let rise = (c[1] + r * det::sin(t) - low) / (c[0] + r * det::cos(t));
+        let slope = (35.84 - 34.0327) / (6.0 - 0.4808);
+        let x = (34.0327 - slope * 0.4808 - low) / (rise - slope);
+        let meets = [x, low + rise * x];
+        // the wall, the arc's chord, the slope and the flat, and the arc's bulge past its chord
+        let corners = [[0.0, low], meets, [0.4808, 34.0327], [0.0, 33.768]];
+        let twice: f64 = (0..4)
+            .map(|i| {
+                let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % 4]);
+                x * v - u * y
+            })
+            .sum();
+        let round = 2.0 * (0.4808_f64.hypot(34.0327 - 33.768) / (2.0 * r)).asin();
+        let bulge = r * r * (round - round.sin()) / 2.0;
+        check(&b, before + 15.0 * (twice / 2.0 + bulge));
+    }
+
     #[test]
     fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
         fixes();
