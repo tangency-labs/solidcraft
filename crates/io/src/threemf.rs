@@ -1767,7 +1767,7 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
             Ok(_) => warnings.push(format!("build item {} has no triangles", k + 1)),
             Err(e) => warnings.push(format!("build item {}: {e}", k + 1)),
         }
-        left_out.append(&mut others);
+        left_out.extend(others);
     }
     if !left_out.is_empty() {
         let note = format!(
