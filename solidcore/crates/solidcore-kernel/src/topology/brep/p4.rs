@@ -2516,6 +2516,8 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
     stitch.strict_tolerance = strict_tolerance;
+    // only the Sew at a requested gap limit is strict here
+    stitch.state_squeezed_gaps = strict_tolerance;
     stitch.join_first = join_first.to_vec();
 
     let mut lists = None;

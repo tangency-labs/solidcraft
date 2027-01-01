@@ -71,10 +71,26 @@ pub(crate) fn mark(doc: &mut Document) {
 }
 
 impl Document {
+    /// Whether `self` has an active (unsuppressed and before any history marker) Unstitch without
+    /// explicit face picks whose piece names have not yet been settled (#42831).
+    pub fn has_active_unsettled_unstitch(&self) -> bool {
+        !self.unstitch_names_unsettled.is_empty()
+            && self.features.iter().enumerate().any(|(at, f)| {
+                !f.suppressed
+                    && self.marker.is_none_or(|m| at < m)
+                    && matches!(&f.kind, crate::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+                    && self.unstitch_names_unsettled.contains(&f.id)
+            })
+    }
+
     /// Whether an open has names an older build gave to settle: of the pieces joins split bodies
-    /// into, of the caps of two-sided extrudes, or of the faces of rounds.
+    /// into, of the caps of two-sided extrudes, of the faces of rounds, or of active unstitched
+    /// pieces.
     pub fn has_names_to_settle(&self) -> bool {
-        self.pieces_named_before || self.rounds_named_before || self.features.iter().any(|f| !f.old_cap_names.is_empty())
+        self.pieces_named_before
+            || self.rounds_named_before
+            || self.has_active_unsettled_unstitch()
+            || self.features.iter().any(|f| !f.old_cap_names.is_empty())
     }
 }
 

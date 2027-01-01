@@ -1,1 +1,0 @@
-blend: a round or chamfer of an inside corner runs on up to a top that starts to rise within its width, where it ended in a flat ledge beside the slope (#41953)

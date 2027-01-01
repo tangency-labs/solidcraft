@@ -83,6 +83,23 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Which model frames share datums
+
+`annotation.datum_system.list` reads the existing model frames across annotation planes.
+Omit `component` to list all components or pass `0` for the root. Each entry in `systems`
+gives the component, its ordered `datums` and the IDs of all `frames` that use them.
+
+For example, two tolerances relative to A then B share one entry even when their values
+differ. B then A is a different entry, as is A then B with a maximum material modifier on B.
+A frame without datum references uses no system.
+
+Each reference preserves its letters and material modifier. A unique match in the frame's
+component gives `status: "resolved"` and the datum feature ID in `datum`. If a letter has
+no match or several matches, the frame appears separately in `unresolved` with the affected
+references marked `missing` or `ambiguous`. Other references keep their IDs.
+This checks the saved links only. Use `annotation.datum.inspect` to check the geometry.
+The list is derived on each call and saves no new records.
+
 ## Finding missing checks in a first report
 
 Use `annotation.check.audit` when you have a checklist and a first report for
@@ -181,6 +198,54 @@ lengths. They are not changed: make the plane and its dimensions again.
 
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
+## Comparing checker runs on one design
+
+Run `annotation.check` with `{"coverage": true}` and keep the returned `coverage`
+object. Repeat on the same saved design with the next checker. Pass those two
+objects as `before` and `after` to `annotation.check.compare`. It reads neither
+the current model nor external files. Omitting `coverage` leaves the usual reply
+unchanged. Neither report certifies a design or contains supplier inspection results.
+
+Format 1 records a SHA-256 design fingerprint, the component scope,
+the standard and edition per component, the checker version and a revision per
+rule. For an unchanged saved design, `design_sha256` is the SHA-256 of the
+file bytes read at open or written at the last save. Opening the same file in
+a newer version can upgrade the document in memory without changing this hash.
+Re-saving it can change the bytes, so use the same file for both runs.
+
+With unsaved changes, pending moves or no file digest, `unsaved:` precedes
+the SHA-256 of the checked design JSON and any uncaptured placements. Two
+such reports can be compared only within one checker version. To compare
+versions, capture or revert pending moves, save once and check that file in
+both versions. A mix of saved and unsaved fingerprints, a different fingerprint,
+scope, standard, edition or an unsupported format gives reasons in
+`incompatible` and no comparisons.
+
+Each row names the record, its parent plane or sketch where present, its target,
+the component's full occurrence path and the rule. A face or edge is identified
+by a digest of its saved reference. A component check applies to each of its
+active placements, including repeated instances in subassemblies. The root path
+is empty unless the assembly annotation picks a child occurrence. A report over
+100,000 rows is refused. Use the same `component` filter
+in both runs for a smaller report.
+
+For example, the same bore can be checked at paths `[1,4]` and `[2,4]`. If
+`shape_mismatch` changes from `"evaluated"` to
+`{"unchecked":"insufficient geometry information"}` only at `[2,4]`, both runs
+can have zero findings. The comparison returns one entry in `lost_coverage`
+with that path and reason.
+
+- `lost_coverage` includes checks previously evaluated (with or without a finding)
+  that are now unchecked, not applicable or absent.
+- `newly_evaluated` requires an earlier explicit unchecked or not applicable row.
+- `changed_findings` compares two evaluated outcomes, including a finding that
+  appeared, changed or went away.
+- `unknown` includes rows with no earlier evidence. A missing row is null.
+  Rules missing from both reports cannot be detected by comparing runs.
+
+Rule revisions may differ. Row order is immaterial.
+Duplicate keys are refused.
 
 ## Flatness checks on the model
 
@@ -328,3 +393,84 @@ stacked frame, model evaluation, document persistence or UI/engine command is
 introduced. Tangent-plane/free-state modifiers, unequal profiles, common datums,
 auxiliary plane indicators and ISO 5459:2024's advanced datum operators also await
 separate validated grammar. Unknown variants fail rather than being approximated.
+
+## What is asked of a hole or a face
+
+`annotation.query` answers "what must this hole meet?" with each dimension, tolerance and
+datum feature once. Ask by a point on the model or a saved face or edge name (`on`), by the
+step that made it (`feature`), or by component, annotation plane, kind or state. Several
+conditions narrow the result. It reads the design and changes nothing. A name that doesn't say
+which step made a face, as on a body that 400 steps made one after another, counts for the step that made the
+body, and so does the end of a dimension on the outline of a whole body, which names no face or
+edge. On a body's section a dimension is on the faces cut there, as a hole's diameter on its wall.
+
+Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
+tolerances on that size and on the wall, and every datum those name. A datum that comes in
+only because a tolerance names it says so in `through`. A flat face gives what is on that face
+and the distances from it to another flat face, such as a wall's thickness or a step's depth, not
+the holes that open in it. A distance to a hole's centre is on the hole, also when the plane shows
+the whole face the hole opens in. Of a part placed more than once, ask for one placement with
+`path`: what is saved in the part is on each of them, and what an assembly's plane has on one is on
+that one only, also when the part was copied later or the face or edge is gone.
+
+Each entry has an `id` that lasts:
+
+| `id` | Is |
+|---|---|
+| `frame/7` | tolerance 7 |
+| `datum/5` | datum feature 5 |
+| `dimension/4/k1` | dimension `k1` on annotation plane 4 |
+
+It is made of the ids the design already saves. It stays the same when steps move, a body or
+datum letter gets another name, or the design is saved and opened, and a deleted one isn't given
+again. It holds inside one design.
+
+An entry whose face or edge is gone stays in the answer, with its `status` and the findings
+of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
+comes back with the step, and `lost` that the model no longer has it. A size on one edge then keeps
+the number it was saved with. A dimension between two places gives no number while either is gone,
+and `notes` says so: the design may since have saved one end where it is now and the other where it
+was. Two places on one face that was projected whole are saved together, so that number stays.
+Where a later step cut the face or edge in pieces, asking for any piece finds what was saved on
+the whole.
+
+The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
+shows. A dimension's `upper` and `lower` are worked out from its tolerance, and from its fit code for
+`H` and `h` in grades 6 to 11 up to 500 mm. For another code `notes` says so. A dimension with a
+quantity (`4×`) is one entry, and the design saves only the one feature it measures. A flatness with
+filter conditions lists them in `filters`, as its frame does. Dimensions of ordinary sketches are not
+in the answer yet: `annotation.list` has them. `standard` is a name and where it comes from, so
+another family of standards fits the same reply.
+
+## Repairing a dimension whose face is gone
+
+A dimension's face can go for good: a hole is replaced by another one, or a slot cuts a flat face in
+two. `annotation.rebind` shows what would change if that one end of the dimension went on another
+face or edge. The rest of it, its text, tolerance or fit, and the tolerances and datums on it, stays.
+So far it is only a preview: `dry_run: true` is needed, and nothing is saved.
+
+1. `annotation.query {"status": "lost"}` gives the dimension's `id` and the `name` of what its end
+   was on.
+2. `annotation.rebind {"id": "dimension/4/k1", "was": "<that name>", "dry_run": true}` lists the
+   faces that could take the end in `candidates`, each with a `reason` and the size it would give.
+   None is ever chosen, also when there is only one.
+3. The same call with `to`, a point on a face or an edge or a name from the list, gives the
+   dimension `before` and `after`: its size, limits and fit, and the axis or median plane that a
+   tolerance on it controls. `findings` is what `annotation.check` would say afterwards.
+
+| `reason` | The candidate is |
+|---|---|
+| `same_face` | the face the end was on, or a piece of it |
+| `same_place` | round about the same axis, or in the same plane |
+| `same_step` | made by the step that made the old one |
+| `same_kind` | another round or flat face that runs the right way |
+
+`uses` lists the datums and tolerances on the dimension and those that name one of these datums,
+`views` the annotation planes that show them, and `drawings` what drawings have on the same face or
+edge. A drawing keeps its own reference, so repairing the dimension doesn't change it.
+
+It refuses a flat face for a hole, a face that runs another way, a boss for a hole's fit, and a face
+on another part or another placement of the part. It also refuses a `was` that the dimension isn't
+on, because the dimension then changed since it was read. When a suppressed or failed step took the
+face away there is nothing to repair, and the reply says how to bring the step back. Angles, arc
+lengths and dimensions on a body's section can't be repaired yet.
