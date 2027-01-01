@@ -149,11 +149,12 @@ fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) ->
         Ok(made) => made.surface.as_ref().err(),
         Err(why) => Some(why),
     };
-    if refused.is_some_and(|why| !matches!(why, KernelError::Stopped(_)))
-        && let Ok(other) = chosen_from(body, at, r, handles, false)
-        && other.surface.is_ok()
-    {
-        return Ok(other);
+    if refused.is_some_and(|why| !matches!(why, KernelError::Stopped(_))) {
+        match chosen_from(body, at, r, handles, false) {
+            Ok(other) if other.surface.is_ok() => return Ok(other),
+            Err(stop @ KernelError::Stopped(_)) | Ok(Chosen { surface: Err(stop @ KernelError::Stopped(_)), .. }) => return Err(stop),
+            _ => {}
+        }
     }
     first
 }
