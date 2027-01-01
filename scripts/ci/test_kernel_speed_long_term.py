@@ -152,6 +152,17 @@ class Report(unittest.TestCase):
         self.assertLess(len(text), 65_536)
         self.assertIn("[Everything merged before the night of 27 December](https://github.com/o/r/compare/aaa2...aaa3)", text)
 
+    def test_a_table_of_hundreds_of_cases_ends_with_the_number_left_out(self):
+        row = {f"fillets/a-case-with-a-long-name-of-its-own-{n:03}": record("", [1.0], [3.0], fails=["slower: 3.00 s vs 1.00 s (3.0×)"]) for n in range(400)}
+        text, found, _ = self.report({"week": row, "month": row}, {"week": "aaa2", "month": "aaa1"})
+        self.assertLess(len(text), 65_536)
+        self.assertEqual(found, 800)
+        # Each table shows its first cases and says how many it leaves out.
+        for table in text.split("### Against main of ")[1:]:
+            rows = table.count("| `fillets/")
+            self.assertGreater(rows, 100)
+            self.assertIn(f"\n| {400 - rows} more, in [the run](https://run)'s results |", table)
+
 
 class Files(unittest.TestCase):
     def test_records_are_read_from_every_folder_and_a_cut_file_is_passed_over(self):

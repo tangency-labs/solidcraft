@@ -116,7 +116,9 @@ jobs:
               echo "Comparing with run $found, main at $sha"
               # The paths whose change makes main run the rig: kernel-rig.yml's push filter.
               mapfile -t paths < <(sed -n '/^  push:/,/^  workflow_call:/p' .github/workflows/kernel-rig.yml | sed -n 's/^      - "\(.*\)"$/:(glob)\1/p')
-              if [ "$EVENT_NAME" = schedule ] && [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$sha" HEAD -- "${paths[@]}"; then
+              # A Sunday runs all the same: it is compared with the weeks before, and its CLI is the
+              # one a later Sunday is compared with.
+              if [ "$EVENT_NAME" = schedule ] && [ "$(date -u +%u)" != 7 ] && [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$sha" HEAD -- "${paths[@]}"; then
                 echo "::notice::Nothing the kernel rig grades changed since last night ($sha): nothing to run."
                 run=false
               fi
@@ -383,7 +385,8 @@ jobs:
           for part in $BASES; do
             span=${part%%=*}
             mkdir -p "$RUNNER_TEMP/results/$span"
-            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p "kernel-speed-$span-results-*" -D "$RUNNER_TEMP/results/$span"
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p "kernel-speed-$span-results-*" -D "$RUNNER_TEMP/results/$span" \
+              || echo "::warning::The comparison over a $span recorded no results: the report leaves it out."
           done
           scripts/ci/kernel_speed_runs.sh > "$RUNNER_TEMP/runs.json"
           long_term() { python3 -I scripts/ci/kernel_speed_long_term.py "$1" --runs "$RUNNER_TEMP/runs.json" --run-id "$GITHUB_RUN_ID" --bases "$BASES" "${@:2}"; }

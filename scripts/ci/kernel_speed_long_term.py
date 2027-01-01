@@ -36,7 +36,9 @@ SPANS = {"week": (7, "a week before"), "month": (28, "four weeks before")}
 SLACK = 3
 # A night's step: this many times and seconds slower than the night before, on one runner...
 STEP_FACTOR, STEP_MIN_S = 1.2, 0.1
-# GitHub takes 65,536 characters; the lists of pull requests stop before that.
+# GitHub takes 65,536 characters: each of the two tables stops at the first number, and the lists
+# of pull requests, which give way to a link, at the second.
+MAX_TABLE = 25_000
 MAX_BODY = 60_000
 # The paths whose change makes main run the rig (kernel-rig.yml's push filter).
 RIG = ".github/workflows/kernel-rig.yml"
@@ -154,7 +156,11 @@ def report(runs, run_id, base_of, results, nights, limit, repo, run_url, subject
             f"| Case | What changed | Time tonight ({age}) | The night it jumped |",
             "|---|---|---|---|",
         ]
-        for case, record in sorted(slower.items()):
+        size = 0
+        for shown, (case, record) in enumerate(sorted(slower.items())):
+            if size > MAX_TABLE:
+                lines.append(f"| {len(slower) - shown} more, in [the run]({run_url})'s results | | | |")
+                break
             pair = seconds(record)
             time = f"{pair[1]:.2f} s ({pair[0]:.2f} s)" if pair else ""
             times = [(run, *seconds(nights[run["id"]][case])) for run in between if case in nights[run["id"]] and seconds(nights[run["id"]][case])]
@@ -164,6 +170,7 @@ def report(runs, run_id, base_of, results, nights, limit, repo, run_url, subject
             where = "; ".join(f"{name(day(run))}: {then:.2f} s to {now:.2f} s" for run, then, now in steps)
             what = "; ".join(record["fails"]).replace("|", "/")
             lines.append(f"| `{case}` | {what} | {time} | {where or 'no single night: smaller steps, or not its time'} |")
+            size += len(lines[-1]) + 1
         lines.append("")
     if not found:
         return "", 0

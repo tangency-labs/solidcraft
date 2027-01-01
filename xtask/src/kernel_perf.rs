@@ -847,7 +847,7 @@ fn at_limit(text: String, limit: f64) -> String {
     }
     text.replace(&format!("takes more than {SLOWDOWN_FACTOR}×"), &format!("takes more than {limit}×"))
         .replace("last night's main (", "the older main (")
-        .replace("cargo xtask perf --base-commit ", &format!("cargo xtask perf --slower-than {limit} --base-commit "))
+        .replace("cargo xtask perf ", &format!("cargo xtask perf --slower-than {limit} "))
 }
 
 /// The verdict `enforced`, also added to the GitHub job summary when there is one: after
@@ -1668,14 +1668,22 @@ echo 'RESULT'
     #[test]
     fn a_lower_limit_names_itself_and_its_older_base() {
         let finding = Finding { case: "ladder/3-heatsink".into(), fails: vec!["slower: 3.00 s vs 1.50 s".into()], ..Finding::default() };
-        let (report, _) = verdict_against("ladder", std::slice::from_ref(&finding), &BTreeMap::new(), 1, false, true, Some("0123abcd"));
-        let notes = annotations_against(&[finding], &BTreeMap::new(), None, Some("0123abcd")).join("\n");
-        let command = "cargo xtask perf --slower-than 1.5 --base-commit 0123abcd --ladder";
-        for text in [report, notes] {
+        let of = |base| {
+            let (report, _) = verdict_against("ladder", std::slice::from_ref(&finding), &BTreeMap::new(), 1, false, true, base);
+            [report, annotations_against(std::slice::from_ref(&finding), &BTreeMap::new(), None, base).join("\n")]
+        };
+        for text in of(Some("0123abcd")) {
             assert_eq!(at_limit(text.clone(), SLOWDOWN_FACTOR), text, "the nightly's own text stays");
             let weekly = at_limit(text, 1.5);
-            assert!(weekly.contains("the older main (0123abcd)") && weekly.contains(command), "{weekly}");
+            assert!(weekly.contains("the older main (0123abcd)"), "{weekly}");
+            assert!(weekly.contains("cargo xtask perf --slower-than 1.5 --base-commit 0123abcd --ladder"), "{weekly}");
             assert!(!weekly.contains("last night") && !weekly.contains("than 2×"), "{weekly}");
+        }
+        // A run by hand has no nightly's commit to name, and its command asks for the limit too.
+        for text in of(None) {
+            let local = at_limit(text, 1.5);
+            assert!(local.contains("cargo xtask perf --slower-than 1.5 --ladder"), "{local}");
+            assert!(!local.contains("cargo xtask perf --ladder"), "{local}");
         }
     }
 
