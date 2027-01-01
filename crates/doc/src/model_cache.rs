@@ -2597,6 +2597,7 @@ impl Model {
                 state: state.clone(),
                 unchecked: None,
                 unretried: false,
+                size_unsearched: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2930,6 +2931,7 @@ impl Model {
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
                 unretried: false,
+                size_unsearched: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones

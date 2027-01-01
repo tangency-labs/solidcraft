@@ -8695,8 +8695,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         && !s.keep_failed_features
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
-        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568), and
+        // `size_unsearched` so that it can search at rest.
+        return Err(if blend || res.unretried || res.size_unsearched { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
     // edit are kept as they are.

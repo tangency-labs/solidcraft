@@ -2903,6 +2903,40 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
+    /// #36093: a Surface Fillet too large for its sheets is refused for good in the first pass of a live
+    /// preview, as it is by OK, with "Certify geometry" on and off. The kernel sizes these itself, so
+    /// the radius that builds is named at once, also during a drag, with no search to leave for later.
+    /// The pass at rest says the same too: it runs as OK does, and builds no round OK refuses. Sheet A
+    /// is a strip 3 mm wide along the seam, plain and with a wider end.
+    #[test]
+    fn a_surface_fillet_too_large_says_in_both_previews_what_ok_says() {
+        let strip = json!([[0, 0], [40, 0], [40, 3], [0, 3]]);
+        let ending_wider = json!([[0, 0], [40, 0], [40, 6], [36, 6], [36, 3], [0, 3]]);
+        for (outline, certify) in [(&strip, true), (&strip, false), (&ending_wider, true), (&ending_wider, false)] {
+            solidcraft_kernel::rigor::following_designs(|| {
+                let mut s = Session::default();
+                s.doc_mut().certify_geometry = certify;
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+                run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Strip", "body_name": "A"}));
+                sheet(&mut s, "XZ", "B", [0.0, 0.0], [40.0, 30.0]);
+                let fillet = json!({"a": {"body": "A", "point": [20, 1, 0]}, "b": {"body": "B", "point": [20, 0, 1]}, "radius": "5.5 mm"});
+                let cmds = [("surface.fillet".to_string(), fillet.clone())];
+                let Err(first) = s.preview_world_evaluated(&cmds) else { panic!("5.5 mm is past the strip") };
+                assert!(!first.is_unretried(), "{outline} {certify}: {first}");
+                assert!(!first.is_size_unsearched(), "{outline} {certify}: {first}");
+                let mut rested = s.scratch();
+                rested.model.set_preview_at_rest(true);
+                let Err(shown) = rested.preview_world_evaluated(&cmds) else { panic!("5.5 mm is past the strip") };
+                let said = s.execute("surface.fillet", &fillet).unwrap_err().to_string();
+                assert!(said.contains("it builds at a radius of 2.99"), "{outline} {certify}: {said}");
+                assert_eq!(first.to_string(), said, "{outline} {certify}: in the drag");
+                assert_eq!(shown.to_string(), said, "{outline} {certify}: at rest");
+            });
+        }
+    }
+
     /// SolidCraft #44305: Surface Fillet between a leaning flat sheet and a 5 mm trough near the
     /// largest radius that fits must decrease smoothly in area across `0.885..=0.920 mm`, without
     /// jumping at radii where the rational spine subdivides a segment to unfold its control net.
