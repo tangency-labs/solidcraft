@@ -556,6 +556,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: false,
     });
@@ -3120,6 +3121,7 @@ fn a_cams_profile_is_meshed_once() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let work = counted(|| {
@@ -12321,6 +12323,7 @@ fn saved_model_states_share_origin_frames() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
     model.evaluate(&doc);
     let saved = model.saved(&doc).expect("saved model");
@@ -12524,6 +12527,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     doc.add_feature(
@@ -12753,6 +12757,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
@@ -12829,6 +12834,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         starts_at: None,
         constraint: Some(Constraint::Center),
         center_faces: false,
+        misalignment: None,
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
@@ -12876,6 +12882,7 @@ fn joint_test_slider(id: u64, a: crate::joints::JointOrigin, b: crate::joints::J
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         reverse: false,
     }
 }
@@ -13172,6 +13179,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     doc.add_feature(
@@ -13288,6 +13296,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     let mut model = Model::new();
@@ -13431,6 +13440,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     let mut model = Model::new();
@@ -14082,6 +14092,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: false,
     });
@@ -16997,6 +17008,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            misalignment: None,
             dynamics: Vec::new(),
             reverse: false,
         });
@@ -17239,6 +17251,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: false,
     });
@@ -23397,6 +23410,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            misalignment: None,
         });
     }
     let loose_occ = occ(&doc, loose);
@@ -23547,6 +23561,7 @@ fn cam_profile_uses_retained_curves() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();

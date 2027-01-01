@@ -48326,6 +48326,7 @@ pub fn combine_tool_placement(
             starts_at: None,
             constraint: Some(c.rule),
             center_faces: false,
+            misalignment: None,
             dynamics: Vec::new(),
             reverse: false,
         };

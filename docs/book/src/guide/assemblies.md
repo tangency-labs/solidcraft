@@ -316,6 +316,14 @@ for the plane or two-face case, or `joint.create` with `"type": "line_on_plane"`
 For a part with a datum at its middle, **Construct → Midplane** followed by a mate to that
 datum is also an option.
 
+Two parts whose holes are spaced a little differently, such as a metric pattern on an inch one,
+make two concentric constraints conflict. Give the second one
+`"misalignment": 0.1` in `assembly.constraint.create` or `assembly.constraint.edit`: it may then
+leave its axes up to 0.1 mm apart. The first constraint keeps its axes in line, and the second
+still turns the part about it. Give `misalignment` to both of two constraints to have each hole
+take half of the gap. A larger gap than allowed is still a conflict, and 0 puts the axes in line
+again. The Constrain dialog does not set it yet.
+
 A joint's Z offset, angle, values and the minimum and maximum of its limits can be typed as
 expressions over the design's parameters (`"offset": "gap + 2"`, `"values": ["travel"]`,
 `"limits": [[0, "travel"]]`). The joint keeps them and works them out again whenever the design

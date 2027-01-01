@@ -265,6 +265,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                misalignment: None,
                 dynamics: Vec::new(),
                 reverse: false,
             };
@@ -1509,4 +1510,87 @@ fn a_rule_between_two_datums_turns_the_part_over_only_when_flipped() {
             assert!(near(up, want, 1e-9), "{kind} {a} {b}, upside down {upside_down}, flip {flip}: {up:?}");
         }
     }
+}
+
+/// A grounded Base and a Lid on it, each a plate with a hole at every point of `base` and `lid`,
+/// the Lid off to the side and turned.
+fn drilled(base: &[[f64; 2]], lid: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    for (name, holes, z) in [("Base", base, 0.0), ("Lid", lid, 10.0)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 90, "width": 60, "height": 10, "corner": [-15, -15, z], "operation": "new"}));
+        for &[x, y] in holes {
+            run(&mut s, "solid.cylinder", json!({"base": [x, y, z], "radius": 3, "height": 10, "operation": "cut"}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let o = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    let o = occ(&s, "Lid");
+    run(&mut s, "occurrence.move", json!({"occurrence": o, "translate": [20, 40, 30], "rotate": 35, "axis": [0, 0, 1]}));
+    s
+}
+
+/// The concentric constraint between hole `i` of each part of [`drilled`].
+fn pin(s: &mut Session, base: &[[f64; 2]], lid: &[[f64; 2]], i: usize, extra: Value) -> Value {
+    let a = json!({"occurrence": "Base", "circle": [base[i][0] + 3.0, base[i][1], 10.0]});
+    // Picked where the Lid stands now.
+    let rim = place(s, "Lid", Vec3::new(lid[i][0] + 3.0, lid[i][1], 10.0));
+    let b = json!({"occurrence": "Lid", "circle": [rim.x, rim.y, rim.z]});
+    constrain(s, "concentric", a, b, extra)
+}
+
+/// How far apart, across the axis, hole `i` of the two parts stands.
+fn hole_gap(s: &Session, base: &[[f64; 2]], lid: &[[f64; 2]], i: usize) -> f64 {
+    let at = place(s, "Lid", Vec3::new(lid[i][0], lid[i][1], 10.0));
+    (at.x - base[i][0]).det_hypot(at.y - base[i][1])
+}
+
+/// Holes spaced 50 and 50.02 apart: exact concentric constraints conflict, a misaligned one takes
+/// the gap, two misaligned ones share it, and a gap beyond the allowed one still conflicts.
+#[test]
+fn a_misaligned_concentric_takes_a_small_gap_between_hole_spacings() {
+    let (base, lid): ([[f64; 2]; 2], [[f64; 2]; 2]) = ([[0.0, 0.0], [50.0, 0.0]], [[0.0, 0.0], [50.02, 0.0]]);
+    let gaps = |s: &Session| [hole_gap(s, &base, &lid, 0), hole_gap(s, &base, &lid, 1)];
+    let near_gaps = |s: &Session, want: [f64; 2]| {
+        let got = gaps(s);
+        assert!((got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4, "{got:?}, wanted {want:?}");
+    };
+    let mut s = drilled(&base, &lid);
+    pin(&mut s, &base, &lid, 0, json!({}));
+    let r = pin(&mut s, &base, &lid, 1, json!({}));
+    assert!(!clean(&r), "{r}");
+    // Allowed on the second: the first stays exact.
+    let r = run(&mut s, "assembly.constraint.edit", json!({"constraint": "Concentric2", "misalignment": 0.05}));
+    assert!(clean(&r), "{r}");
+    near_gaps(&s, [0.0, 0.02]);
+    // On both: each takes half.
+    let r = run(&mut s, "assembly.constraint.edit", json!({"constraint": "Concentric1", "misalignment": 0.05}));
+    assert!(clean(&r), "{r}");
+    near_gaps(&s, [0.01, 0.01]);
+    // On the first alone, it takes the gap.
+    let r = run(&mut s, "assembly.constraint.edit", json!({"constraint": "Concentric2", "misalignment": 0}));
+    assert!(clean(&r), "{r}");
+    near_gaps(&s, [0.02, 0.0]);
+    // Less than the gap allows nothing.
+    let r = run(&mut s, "assembly.constraint.edit", json!({"constraint": "Concentric1", "misalignment": 0.01}));
+    assert!(!clean(&r), "{r}");
+    let e = s.execute("assembly.constraint.edit", &json!({"constraint": "Concentric1", "misalignment": -1})).expect_err("negative").to_string();
+    assert!(e.contains("misalignment"), "{e}");
+}
+
+/// Three holes, each off a different way: the second turns the part about the first, and the third
+/// is left as far apart as that turn leaves it. The gap is worked out again when a hole moves.
+#[test]
+fn misaligned_concentrics_follow_the_turn_the_first_two_give() {
+    let base = [[0.0, 0.0], [50.0, 0.0], [0.0, 30.0]];
+    let lid = [[0.0, 0.0], [50.02, 0.0], [0.03, 30.04]];
+    let mut s = drilled(&base, &lid);
+    pin(&mut s, &base, &lid, 0, json!({}));
+    for i in [1, 2] {
+        let r = pin(&mut s, &base, &lid, i, json!({"misalignment": 0.1}));
+        assert!(clean(&r), "{r}");
+    }
+    let got = [0, 1, 2].map(|i| hole_gap(&s, &base, &lid, i));
+    assert!(got[0] < 1e-4 && (got[1] - 0.02).abs() < 1e-4 && (got[2] - 0.05).abs() < 1e-4, "{got:?}");
 }

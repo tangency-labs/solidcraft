@@ -68,6 +68,7 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: false,
     }

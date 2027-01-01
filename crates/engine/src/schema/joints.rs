@@ -1027,6 +1027,11 @@ pub struct CreateConstraintParams {
     /// other rule or reference is refused.
     #[serde(default)]
     pub center_faces: Option<bool>,
+    /// Concentric only: how far apart, in mm or an expression, this constraint may leave its two
+    /// axes, for holes spaced a little differently on the two parts. Default: 0, in line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub misalignment: Option<JointValue>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -1046,6 +1051,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
             center_faces: flag(&m, "center_faces")?,
+            misalignment: given(&m, "misalignment", JointValue::read)?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1077,6 +1083,10 @@ pub struct EditConstraintParams {
     /// it is. Any other rule or reference is refused.
     #[serde(default, deserialize_with = "present")]
     pub center_faces: Option<bool>,
+    /// Concentric only: how far apart, in mm or an expression, the two axes may be left; 0 puts
+    /// them in line again. Default: as it is.
+    #[serde(default, deserialize_with = "present")]
+    pub misalignment: Option<LengthExpr>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]

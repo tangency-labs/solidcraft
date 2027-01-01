@@ -168,5 +168,6 @@ pub(super) fn rigid_joint(id: u64, name: String, a: u64, m: &crate::Mat, b: u64)
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     }
 }

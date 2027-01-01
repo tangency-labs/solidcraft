@@ -951,6 +951,16 @@ changes this point without changing the selected geometry or its preview.
 - **In SolidCraft:** `spatial.center` is the rotation centre in world coordinates
   before applying the translation.
 - **For translators:** a control location. It does not add a sketch constraint.
+### misaligned constraint
+
+A concentric constraint that may leave its two axes a set distance apart, for holes that two
+parts space a little differently.
+
+- **In SolidCraft:** `misalignment` of `assembly.constraint.create` and
+  `assembly.constraint.edit`, in mm.
+- **For translators:** the axes are allowed to be out of line. The part itself is not misaligned
+  by mistake.
+
 ### Make symmetric
 
 A Form edit that pairs the control points through the cage layout and mirrors one side onto the

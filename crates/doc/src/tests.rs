@@ -8223,6 +8223,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     let mut kind = FeatureKind::CapturePosition {
@@ -8661,6 +8662,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
     let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
     rot_doc
@@ -8994,6 +8996,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
 
     let plane_a = doc
@@ -9626,6 +9629,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
     // Pre-capture feature in timeline (at index before CaptureJ) reading BodyJ's position via ConstructionPlane.
     let plane_j_pre = doc
@@ -9716,6 +9720,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
     });
     doc.add_feature(
         FeatureKind::CapturePosition {

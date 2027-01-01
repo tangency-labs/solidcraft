@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis|center (a between-faces reference midway between two faces); a, b: references, as joint.create's \
          origins (a planar face or a datum plane for a plane, a round face, circle or axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
          angle?: deg or an expression (needed for angle); flip?: turn b over; center_faces?: a mate between two planar faces only: true brings the two faces' \
-         centres together, so b moves sideways as well as across the gap (off by default: b keeps its place in the plane; any other rule or reference is refused); name? (default: the rule and a number, Mate1); quiet?. \
+         centres together, so b moves sideways as well as across the gap (off by default: b keeps its place in the plane; any other rule or reference is refused); misalignment?: concentric only: how far apart in mm this constraint may leave its axes, for holes spaced a little differently on the two parts. The first concentric constraint between the pair without it stays exact; with it on both of two, each takes half. A larger gap is still a conflict (default 0: in line); name? (default: the rule and a number, Mate1); quiet?. \
          Kept as a joint of the kind the rule needs (mate, flush and center planar, distance planar or point on plane, concentric cylindrical, \
          insert revolute, tangent line on plane, point on axis point on line), made where the parts are, so b moves no further than the \
          rule needs → joint, name, dof, conflicts, fixed as joint.create",
@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              (the references it has must fit it; the gap carries over); offset?: the gap (mm or an expression); angle?: an angle \
              rule's angle; flip?: true turns b over (from the new rule's way after a type change, else from how it faces now); \
              name?; suppressed?; quiet?; center_faces?: a mate between two planar faces only: true brings the two faces' centres together, \
-             false leaves b where it is in the plane (refused for any other rule or reference). Changed as joint.edit changes a joint: its values start again where its parts are \
+             false leaves b where it is in the plane (refused for any other rule or reference); misalignment?: concentric only, as create's; 0 puts the axes in line again. Changed as joint.edit changes a joint: its values start again where its parts are \
              → conflicts, errors, dof, fixed as joint.edit",
         ),
 ];
@@ -119,6 +119,23 @@ fn gap(j: &Joint) -> Value {
     j.exprs.offset.clone().map(Value::String).unwrap_or_else(|| json!(j.offset))
 }
 
+/// The furthest apart, in mm, a misaligned constraint may leave its axes.
+const MAX_MISALIGNMENT: f64 = 1000.0;
+
+/// The `misalignment` a command was given, in mm: `None` when it was not given. Only a concentric
+/// constraint takes one; 0 keeps the axes in line.
+fn misalignment(s: &Session, p: &Value, c: Constraint, cmd: &str) -> Result<Option<f64>> {
+    let Some(v) = p.get("misalignment") else { return Ok(None) };
+    if c != Constraint::Concentric {
+        return Err(bad(cmd, "`misalignment` takes a concentric constraint"));
+    }
+    let max = value(s, v, false, cmd)?;
+    if !(0.0..=MAX_MISALIGNMENT).contains(&max) {
+        return Err(bad(cmd, format!("`misalignment` must be 0 to {MAX_MISALIGNMENT} mm")));
+    }
+    Ok(Some(max))
+}
+
 /// Change a constraint in place: its rule, gap, angle, facing, name or suppression. The new rule is
 /// mapped onto a joint kind as `create` maps it, and the change goes through `joint.edit`, so the
 /// values start again where the parts are and the joint is solved as any edited joint is.
@@ -156,6 +173,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "center_faces").is_some() && !(c.unwrap_or(was) == Constraint::Mate && face_pick(&j.a) && face_pick(&j.b)) {
         return Err(bad(cmd, "`center_faces` takes a mate between two planar faces"));
     }
+    let allowed = misalignment(s, p, c.unwrap_or(was), cmd)?;
     let mut swap = false;
     if let Some(c) = c {
         let rule = kept(&s.model.state(), c, &j.a, &j.b, cmd)?;
@@ -190,6 +208,12 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(v) = bool_(p, "center_faces") {
             jj.center_faces = v;
         }
+        // Taken away, or left behind by a change to another rule: the axes are in line again.
+        let kept = allowed.or(jj.misalignment).filter(|max| *max > 0.0 && c.unwrap_or(was) == Constraint::Concentric);
+        if jj.misalignment.is_some() && kept.is_none() {
+            jj.offset_xy = [0.0; 2];
+        }
+        jj.misalignment = kept;
     }
     // As joint.edit changes a joint, keeping the rule just set through a change of kind.
     super::edit_joint(s, &Value::Object(q), false)
@@ -344,6 +368,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "center_faces").is_some() && !(c == Constraint::Mate && face_pick(&a) && face_pick(&b)) {
         return Err(bad(cmd, "`center_faces` takes a mate between two planar faces"));
     }
+    let allowed = misalignment(s, p, c, cmd)?.filter(|max| *max > 0.0);
     // The joint's own params: the kind and facing the rule needs, the rest as given.
     let mut q = p.clone();
     if let Some(m) = q.as_object_mut() {
@@ -354,6 +379,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         m.remove("limits");
         m.remove("offset_x");
         m.remove("offset_y");
+        m.remove("misalignment");
         m.insert("flip".into(), Value::Bool(flip));
         // No name, `null` or blank text: the rule's own name (`Mate1`), not a joint's.
         if !m.get("name").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {
@@ -371,5 +397,6 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     j.constraint = Some(c);
     j.center_faces = bool_(p, "center_faces") == Some(true);
+    j.misalignment = allowed;
     add_joint(s, j, &q, picked, cmd)
 }

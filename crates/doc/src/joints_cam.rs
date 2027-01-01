@@ -1122,6 +1122,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            misalignment: None,
             dynamics: Vec::new(),
             reverse: false,
         };
@@ -1217,6 +1218,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            misalignment: None,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,

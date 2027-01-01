@@ -323,7 +323,26 @@ fn reexpress(s: &mut Session) {
     if !changed.is_empty() {
         set_reexpressed(s.doc_mut(), changed);
     }
+    realign(s);
     reexpress_studies(s);
+}
+
+/// Work out the lateral offsets of misaligned concentric constraints again (a hole may have moved).
+fn realign(s: &mut Session) {
+    if s.doc.assembly.joints.iter().all(|j| j.misalignment.is_none()) {
+        return;
+    }
+    let mut changed = joints::misalignment_offsets(&s.doc, &s.model.state());
+    changed.retain(|(i, xy)| s.doc.assembly.joints.get(*i).is_some_and(|j| j.offset_xy != *xy));
+    if changed.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (i, xy) in changed {
+        if let Some(j) = doc.assembly.joints.get_mut(i) {
+            j.offset_xy = xy;
+        }
+    }
 }
 
 fn reexpress_studies(s: &mut Session) {
@@ -513,6 +532,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         starts_at,
         constraint,
         center_faces,
+        misalignment,
         dynamics,
         reverse,
     } = a;
@@ -534,6 +554,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         && *starts_at == b.starts_at
         && *constraint == b.constraint
         && *center_faces == b.center_faces
+        && *misalignment == b.misalignment
         && *dynamics == b.dynamics
         && *reverse == b.reverse
 }
@@ -3574,6 +3595,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: reverse_param(p, kind, cmd)?.unwrap_or(false),
     };
@@ -3650,6 +3672,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        misalignment: None,
         dynamics: Vec::new(),
         reverse: false,
     };
@@ -3789,6 +3812,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                misalignment: None,
                 dynamics: Vec::new(),
                 reverse: false,
             });

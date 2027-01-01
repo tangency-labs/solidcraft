@@ -5038,6 +5038,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
         dynamics: Vec::new(),
         reverse: false,
         center_faces: false,
+        misalignment: None,
     };
 
     let mut source_doc = Document {

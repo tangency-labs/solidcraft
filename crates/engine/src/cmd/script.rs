@@ -741,7 +741,7 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse, misalignment],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }

@@ -1066,6 +1066,10 @@ pub struct Joint {
     /// position (#14939).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub center_faces: bool,
+    /// A concentric constraint that may leave its two axes this far apart, in mm. `None` (the
+    /// default) keeps them in line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misalignment: Option<f64>,
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
@@ -5781,6 +5785,7 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         starts_at,
         constraint,
         center_faces,
+        misalignment,
         dynamics,
         reverse,
     } = was;
@@ -5805,6 +5810,7 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         && now.starts_at == *starts_at
         && now.constraint == *constraint
         && now.center_faces == *center_faces
+        && now.misalignment == *misalignment
         && now.dynamics == *dynamics
 }
 
@@ -6624,6 +6630,10 @@ impl Document {
         circle_at(self, st, o).map(|c| c.radius)
     }
 }
+
+#[path = "joints_misaligned.rs"]
+mod misaligned;
+pub use misaligned::misalignment_offsets;
 
 #[path = "joints_cam.rs"]
 pub mod cam;
@@ -7686,6 +7696,7 @@ mod tests {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                misalignment: None,
                 dynamics: Vec::new(),
                 reverse: false,
             })
