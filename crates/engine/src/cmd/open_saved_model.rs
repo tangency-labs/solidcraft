@@ -107,6 +107,8 @@ const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn 
 const CHANGED_AREA: &str = "its changed faces have an area of ";
 const CHANGED_VOLUME: &str = "volume ";
 const CHANGED_CENTRE: &str = "its centre of mass is at ";
+/// How the difference starts of a body the rebuild makes in several pieces ([`in_pieces`]).
+const IN_PIECES: &str = "1 body saved, ";
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -938,6 +940,28 @@ fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
     }
 }
 
+/// How the bodies `pieces` the rebuild makes of the one body `saved` differ from it, in plain words:
+/// how many there are, and what they come to together. One of them alone, the one with the saved
+/// body's name, would read as if the rest of the body were gone.
+fn in_pieces(saved: &ModelBody, pieces: &[&ModelBody]) -> String {
+    let mut said = format!("{IN_PIECES}{} rebuilt", pieces.len());
+    if !saved.body.is_mesh() && !pieces.iter().any(|piece| piece.body.is_mesh()) {
+        let counts = |b: &ModelBody| [b.body.face_count(), b.body.edge_count(), b.body.vertex_count()];
+        let was = counts(saved);
+        let is = pieces.iter().map(|piece| counts(piece)).fold([0; 3], |sum, more| std::array::from_fn(|i| sum[i] + more[i]));
+        for (what, (x, y)) in ["faces", "edges", "vertices"].into_iter().zip(was.into_iter().zip(is)) {
+            if x != y {
+                said.push_str(&format!(", {x} {what} saved, {y} rebuilt"));
+            }
+        }
+    }
+    // Also where they are the same: that nothing is missing is what a body in pieces leaves open.
+    if let (Some(x), Some(y)) = (volume(saved), pieces.iter().map(|piece| volume(piece)).sum::<Option<f64>>()) {
+        said.push_str(&format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"));
+    }
+    said
+}
+
 fn volume(b: &ModelBody) -> Option<f64> {
     solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)
 }
@@ -1316,6 +1340,8 @@ fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> 
 /// `rebuilt` (a Split Face that no longer divides leaves the shape as it was), a face's appearance
 /// finds no face on it, or a face that something else in the design names is not the same there
 /// ([`keeps_named_faces`]).
+///
+/// A body the rebuild makes in several pieces is compared with all of them ([`in_pieces`]).
 fn differing<'a, 'b>(
     saved: &'a ModelState,
     (model, rebuilt): (&solidcraft_doc::Model, &'b ModelState),
@@ -1331,18 +1357,27 @@ fn differing<'a, 'b>(
     };
     let mut changes = Vec::new();
     let mut more_of = Vec::new();
+    // A piece that goes with a body kept as saved is taken away with it.
+    let mut gone = BTreeSet::new();
     for body in &saved.bodies {
         let now = rebuilt.body(&body.name);
         if let Some(why) = difference(body, now).or_else(|| now.and_then(|now| lost(body, now))) {
+            let with = with_pieces(saved, rebuilt, &body.name, spent);
+            // Another body of a step that made several is no piece of this one.
+            let alone = saved.bodies.iter().filter(|b| b.feature == body.feature).count() == 1;
+            let of_it = |b: &&ModelBody| b.name == body.name || alone || split_off(rebuilt, b, &body.name) || lies_in(&b.body, &body.body);
+            let pieces: Vec<&ModelBody> = rebuilt.bodies.iter().filter(|b| with.contains(&b.name)).filter(of_it).collect();
+            // A piece of another body that took this one's name is no piece of it.
+            let namesake = now.is_some_and(|now| now.feature != body.feature && !split_off(rebuilt, now, &body.name));
+            let why = if now.is_some() && !namesake && pieces.len() > 1 { in_pieces(body, &pieces) } else { why };
             changes.push((body, Some(why), now.is_some()));
+            gone.extend(with);
             continue;
         }
         if linked_component(doc, body).is_none() && !more_bodies(saved, rebuilt, body, spent).is_empty() {
             more_of.push(body.name.as_str());
         }
     }
-    // A piece that goes with a body kept as saved is taken away with it.
-    let gone: BTreeSet<String> = changes.iter().flat_map(|(body, _, _)| with_pieces(saved, rebuilt, &body.name, spent)).collect();
     let new: BTreeSet<String> = more_of.into_iter().flat_map(|name| with_pieces(saved, rebuilt, name, spent)).collect();
     let extra = rebuilt
         .bodies
@@ -1661,7 +1696,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
             let now = rebuilt.body(&body.name);
             let volumes = match (volume(body), now.and_then(volume)) {
                 // `why` has them where they differ, and always for a mesh.
-                _ if why.contains(" mm³ rebuilt") => String::new(),
+                _ if why.contains(" mm³ rebuilt") || why.starts_with(IN_PIECES) => String::new(),
                 (Some(x), Some(y)) => format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
                 (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
                 (None, _) => String::new(),
@@ -2753,7 +2788,10 @@ fn keep_bodies(
                 continue;
             };
             if reshaped && !lost.iter().any(|(_, earlier)| earlier.contains(&then.name)) {
-                *why = Some(under);
+                // One in several pieces now is said to be so: `under` is of one of them.
+                if !why.as_deref().is_some_and(|why| why.starts_with(IN_PIECES)) {
+                    *why = Some(under);
+                }
             }
             bodies.push(then.name.clone());
         }
