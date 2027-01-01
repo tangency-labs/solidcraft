@@ -171,3 +171,64 @@ fn a_hole_named_on_its_cone_and_on_its_bore_takes_one_part_and_each_end_its_own(
         }
     }
 }
+
+/// An M6 flange nut (ISO 4161: flange Ø14.2, 6 high) is wider than the cone's outer rim (r = 7.1
+/// against 6.3), so it rests on the face around the mouth that was picked: under the plate its flange
+/// is on z = 0 and the nut hangs down to z = -6, on top it stands from z = 20 to 26. A countersink on
+/// the far side meets the bore in two half-circles (the seams of the two faces end on opposite
+/// sides), and the nut was seated on the top face, or at the cone's foot (z = 3) inside the plate.
+#[test]
+fn a_flange_nut_on_either_countersink_rests_on_the_face_around_it() {
+    let sunk = || json!({"type": "countersink", "cs_diameter": 12.6, "cs_angle": 90});
+    let far_only = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6.6, "far": sunk()}));
+        s
+    };
+    // 30 % up a cone (r = 3.3 + 0.9 = 4.2), and on the bore's wall 1 mm from the cone, off the seams:
+    // (0.6, 0.8) is a unit radial.
+    let point = |r: f64, z: f64| [20.0 + 0.6 * r, 15.0 + 0.8 * r, z];
+    let under = [point(4.2, 2.1), point(3.3, 4.0)];
+    let over = [point(4.2, 17.9), point(3.3, 16.0)];
+    for (hole, base, top) in
+        [("both ends", opened_plate(false), true), ("chamfers", opened_plate(true), true), ("the far side only", far_only(), false)]
+    {
+        let ends = [(1.0, &over, (20.0, 26.0)), (-1.0, &under, (-6.0, 0.0))];
+        for (way, points, (low, high)) in ends.into_iter().filter(|(way, ..)| top || *way < 0.0) {
+            for &at in points {
+                let plate = base.world_state().unwrap().body("Plate").unwrap().body.clone();
+                let face = (0..plate.face_count()).find(|&f| plate.point_lies_on_face(f, at.into(), 1e-6).unwrap().is_some()).unwrap();
+                for place in [json!({"at": at}), json!({"picks": [{"body": "Plate", "type": "face", "index": face, "point": at}]})] {
+                    let mut s = base.scratch();
+                    let mut args = json!({"family": "hex_nut_flange", "size": "M6", "name": "Nut"});
+                    args.as_object_mut().unwrap().extend(place.as_object().unwrap().clone());
+                    let r = run(&mut s, "parts.fastener", args);
+                    let (lo, hi) = bounds(&s, "Nut");
+                    let what = format!("countersunk at {hole}, {place}: {r} {lo:?} {hi:?}");
+                    assert!((r["directions"][0][2].as_f64().unwrap() - way).abs() < 1e-9, "faces out of the hole: {what}");
+                    assert!(((lo[0] + hi[0]) / 2.0 - 20.0).abs() < 0.05 && ((lo[1] + hi[1]) / 2.0 - 15.0).abs() < 0.05, "on the axis: {what}");
+                    assert!((lo[2] - low).abs() < 0.02 && (hi[2] - high).abs() < 0.02, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The nut on a far-side countersink is held by the name of the face it rests on. The hole is
+/// drilled upwards from z = 0, so its far countersink opens on the plate's top: the nut stands on
+/// z = 20, and on z = 28 once the plate is 28 thick.
+#[test]
+fn a_flange_nut_on_a_far_countersink_follows_the_plates_thickness() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate", "name": "Blank"}));
+    let far = json!({"type": "countersink", "cs_diameter": 12.6, "cs_angle": 90});
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 0], "direction": [0, 0, 1], "diameter": 6.6, "far": far}));
+    let at = [20.0 + 0.6 * 4.2, 15.0 + 0.8 * 4.2, 17.9];
+    run(&mut s, "parts.fastener", json!({"family": "hex_nut_flange", "size": "M6", "at": at, "name": "Nut"}));
+    for height in [20.0, 28.0] {
+        run(&mut s, "timeline.edit", json!({"feature": "Blank", "set": {"height": height}}));
+        let (lo, hi) = bounds(&s, "Nut");
+        assert!((lo[2] - height).abs() < 0.02 && (hi[2] - height - 6.0).abs() < 0.02, "plate {height} thick: {lo:?} {hi:?}");
+    }
+}
