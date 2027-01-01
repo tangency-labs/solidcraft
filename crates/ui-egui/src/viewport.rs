@@ -22061,8 +22061,15 @@ mod tests {
                 let drawn: Vec<Pos2> = path.parts.iter().flatten().filter_map(|at| proj.to_screen(*at)).collect();
                 // Along it, and straight out from its outermost places, each side of the reach of a pick.
                 probes.extend(drawn.iter().step_by(drawn.len().div_ceil(4).max(1)));
-                for out in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
-                    if let Some(edge) = drawn.iter().max_by(|a, b| a.to_vec2().dot(out).total_cmp(&b.to_vec2().dot(out))) {
+                let by_x = |a: &&Pos2, b: &&Pos2| a.x.total_cmp(&b.x);
+                let by_y = |a: &&Pos2, b: &&Pos2| a.y.total_cmp(&b.y);
+                for (edge, out) in [
+                    (drawn.iter().rev().min_by(by_x), vec2(-1.0, 0.0)),
+                    (drawn.iter().max_by(by_x), vec2(1.0, 0.0)),
+                    (drawn.iter().rev().min_by(by_y), vec2(0.0, -1.0)),
+                    (drawn.iter().max_by(by_y), vec2(0.0, 1.0)),
+                ] {
+                    if let Some(edge) = edge {
                         probes.extend([5.9, 6.1, 7.9, 8.1].map(|away| *edge + out * away));
                     }
                 }
@@ -22145,7 +22152,7 @@ mod tests {
         app.fit_view();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1600., 1600.)));
         let line = |i: usize| proj.to_screen(Vec3::new(90.0, 20.0 * i as f64, 0.0)).unwrap();
-        assert!(line(0).distance(line(1)) > 2.0 * CURVE_PICK_REACH, "the lines are well apart");
+        assert!(line(1).y + 2.0 * CURVE_PICK_REACH < line(0).y, "the lines are well apart");
         for i in [1, 5, 10] {
             let before = crate::sketch_display::CURVES_LOOKED_UP.with(std::cell::Cell::get);
             let hits = pick_hits(&app, &proj, line(i), PickOptions::default()).unwrap();
