@@ -22,6 +22,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Surface as BSurface};
 
 use super::{R, unsupported};
+use solidcore::math::det;
 
 /// A turn round the axis in the parameter of a form on the quarter grid.
 const FORM_TURN: f64 = 4.0;
@@ -29,14 +30,19 @@ const FORM_TURN: f64 = 4.0;
 /// a boundary lies off its surface by its edges' tolerances, far under a turn.
 const FORM_SLACK: f64 = 0.5;
 /// A pcurve's lift is accepted when its error bound is within this fraction of the tolerance.
-const LIFT: f64 = 0.1;
+pub(super) const LIFT: f64 = 0.1;
 /// How far (radians) a piece's angle range may lie past a quarter of a turn's boundary before the
 /// boundary counts as inside it: the form's parameter is only once differentiable there.
 const KINK_SLACK: f64 = 1e-9;
+/// The pcurve takes one slope for both sides of a joint of the edge's curve where that moves the
+/// lift by at most this fraction of what a piece's may be off by.
+const JOINT: f64 = 0.01;
 /// A safety factor on the bound for the rounding of its last, plain floating-point steps.
 const BOUND_ROUNDING: f64 = 1.000_001;
-/// Pieces one pcurve may have.
-const MAX_PIECES: usize = 4000;
+/// Pieces one pcurve may have, counted over a whole edge before `split_long_wound_edges` cuts it
+/// into edges whose pcurves each fit in a spline: a helix takes about 64 a quarter at a file's
+/// 1e-5 mm, so one that winds round all of a form of [`form::MAX_WOUND_QUARTERS`] fits.
+const MAX_PIECES: usize = 1 << 17;
 // The piece count's least bound (`hermite_pieces`) is at most its greatest.
 const _: () = assert!(16 <= MAX_PIECES / 4);
 /// Times a piece may be halved.
@@ -74,7 +80,7 @@ fn axis(label: &BSurface) -> R<Axis> {
             Box::new(move |_| r)
         }
         BSurface::Cone { radius_at_origin, half_angle, .. } => {
-            let (r, slope) = (*radius_at_origin, half_angle.tan());
+            let (r, slope) = (*radius_at_origin, det::tan(*half_angle));
             Box::new(move |h| r + h * slope)
         }
         _ => {
@@ -94,7 +100,7 @@ impl Axis {
         if !(round > 1e-18) {
             return Err(unsupported("an edge of a face that winds round its axis on the axis"));
         }
-        Ok(Spot { theta: y.atan2(x), height: r.dot(self.z), d_theta: (x * d.dot(self.y) - y * d.dot(self.x)) / round, d_height: d.dot(self.z) })
+        Ok(Spot { theta: det::atan2(y, x), height: r.dot(self.z), d_theta: (x * d.dot(self.y) - y * d.dot(self.x)) / round, d_height: d.dot(self.z) })
     }
 }
 
@@ -103,8 +109,8 @@ fn along(theta: f64) -> (f64, f64) {
     let q = (theta / FRAC_PI_2).floor();
     let psi = (theta - q * FRAC_PI_2).clamp(0.0, FRAC_PI_2);
     let eighth = FRAC_PI_8;
-    let t = (0.5 * psi - eighth).tan();
-    (form::param(theta), 0.25 * (1.0 + t * t) / eighth.tan())
+    let t = det::tan(0.5 * psi - eighth);
+    (form::param(theta), 0.25 * (1.0 + t * t) / det::tan(eighth))
 }
 
 /// A piece of the pcurve: its parameters, and at each end the angle followed from the start (not
@@ -118,6 +124,30 @@ struct End {
     du: f64,
     dv: f64,
     d_theta: f64,
+    /// The derivatives of the form parameter and the height the piece that ends here has at its
+    /// end, where they are not `du` and `dv`: at a joint of the edge's curve its speed may step
+    /// ([`Corner::Step`]).
+    before: Option<[f64; 2]>,
+    /// How far, per unit of their lengths, the slopes shared at a joint move the lift of the piece
+    /// before it and of the one after ([`Corner::Shared`]); 0 off the joints.
+    shared: [f64; 2],
+}
+
+/// What the edge's curve does at a joint of its pieces.
+enum Corner {
+    /// The pcurve takes one slope there, as its two one-sided slopes are one but for so much that
+    /// it hardly moves the pieces' lifts.
+    Shared {
+        /// The slopes of the form parameter and the height, where they are not those after the
+        /// joint: those before it, where the piece after it is so short that they serve it too.
+        slopes: Option<[f64; 2]>,
+        /// How far the lift of the piece before the joint and of the one after moves for it, per
+        /// unit of their lengths.
+        moved: [f64; 2],
+    },
+    /// Its speed steps, as where a quarter arc meets a shorter one of the same knot distance to
+    /// the turn: the slopes of the form parameter and the height before it.
+    Step([f64; 2]),
 }
 
 /// The cubic Hermite value at `s` in `[0, 1]` from values `p` and slopes `m` (per unit of `s`).
@@ -136,14 +166,53 @@ impl Axis {
         let s = self.spot(c, t)?;
         let theta = near.map_or(s.theta, |n| nearest(s.theta, n));
         let (u, scale) = along(theta);
-        Ok(End { t, theta, u, v: s.height, du: scale * s.d_theta, dv: s.d_height, d_theta: s.d_theta })
+        Ok(End { t, theta, u, v: s.height, du: scale * s.d_theta, dv: s.d_height, d_theta: s.d_theta, before: None, shared: [0.0; 2] })
+    }
+
+    /// What the edge's curve `source` does at its joint `at`, a stop of the pcurve's pieces that
+    /// lies on the joints from `joint` to `last` (one knot, or some a rounding apart taken as one
+    /// stop); the stops' pieces there are `before` and `after` long, and `target` is what a
+    /// piece's lift may be off by.
+    ///
+    /// The slope before the joint is the curve's over the last units in the last place up to
+    /// `joint`, the span's that ends there ([`curve_derivs_over`]); the one after is taken so
+    /// over the first from `last`. A cubic with one of its end slopes off by `d` is off by at
+    /// most `4/27 h |d|`.
+    fn corner(&self, source: &Source, at: &End, [joint, last]: [f64; 2], [before, after]: [f64; 2], target: f64) -> R<Corner> {
+        let ulp = |t: f64| (t.abs() * f64::EPSILON).max(f64::MIN_POSITIVE);
+        let slopes = |lo: f64, hi: f64| -> R<[f64; 2]> {
+            let d = source.derivs(lo, hi)?;
+            let (Some(p), Some(d)) = (d.first(), d.get(1)) else { return Err("an edge curve's derivatives".into()) };
+            let middle = |v: Ivl| 0.5 * (v.lo + v.hi);
+            let (x, y) = (middle(dot(p, self.x)) - self.origin.dot(self.x), middle(dot(p, self.y)) - self.origin.dot(self.y));
+            let turn = (x * middle(dot(d, self.y)) - y * middle(dot(d, self.x))) / (x * x + y * y);
+            Ok([along(at.theta).1 * turn, middle(dot(d, self.z))])
+        };
+        let left = slopes(joint - ulp(joint), joint)?;
+        let right = slopes(last, last)?;
+        let step = [right[0] - left[0], right[1] - left[1]];
+        // The lift's move: the radius times the angle's (at most `4 tan(pi/8)` of the form
+        // parameter's), and the height's along the ruling, as in [`lift_bound`].
+        let climb = det::hypot((self.radius)(1.0) - (self.radius)(0.0), 1.0);
+        let moved = (self.radius)(at.v).abs() * 4.0 * det::tan(FRAC_PI_8) * step[0].abs() + climb * step[1].abs();
+        let shared = 4.0 / 27.0 * moved;
+        let serves = |length: f64| shared * length <= JOINT * target;
+        Ok(if serves(before.max(after)) {
+            Corner::Shared { slopes: None, moved: [shared; 2] }
+        } else if serves(after) {
+            Corner::Shared { slopes: Some(left), moved: [0.0, shared] }
+        } else if serves(before) {
+            Corner::Shared { slopes: None, moved: [shared, 0.0] }
+        } else {
+            Corner::Step(left)
+        })
     }
 }
 
-/// The knots of a spline `curve` strictly inside `(a, b)` (none for any other curve).
+/// The knots of a spline `curve` in `(a, b]` (none for any other curve).
 fn knots_within(curve: &BCurve, a: f64, b: f64) -> Vec<f64> {
     match curve {
-        BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } => knots.iter().copied().filter(|k| *k > a && *k < b).collect(),
+        BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } => knots.iter().copied().filter(|k| *k > a && *k <= b).collect(),
         _ => Vec::new(),
     }
 }
@@ -159,15 +228,22 @@ pub(super) fn pcurve(label: &BSurface, curve: &BCurve, interval: [f64; 2], tol: 
     // curve's parameter, so the pieces join with a continuous first derivative, and each interior
     // knot is twofold: the shared end is then where the spline passes between its neighbouring
     // control points (`h2 (q - h1 q'/3) + h1 (q + h2 q'/3)` over `h1 + h2` is `q`), the same curve
-    // with two control points a piece rather than three ([`points_of`]).
+    // with two control points a piece rather than three ([`points_of`]). Where the edge's speed
+    // steps at a joint of its curve, the pcurve's does too: the shared end is a control point,
+    // its knot threefold.
     let mut knots = vec![a; 4];
     let mut points = vec![[first.u, first.v]];
     for (k, [p, q]) in done.iter().enumerate() {
         let h = q.t - p.t;
         points.push([p.u + h * p.du / 3.0, p.v + h * p.dv / 3.0]);
-        points.push([q.u - h * q.du / 3.0, q.v - h * q.dv / 3.0]);
+        let [du, dv] = q.before.unwrap_or([q.du, q.dv]);
+        points.push([q.u - h * du / 3.0, q.v - h * dv / 3.0]);
         if k + 1 < done.len() {
             knots.extend([q.t; 2]);
+            if q.before.is_some() {
+                knots.push(q.t);
+                points.push([q.u, q.v]);
+            }
         } else {
             points.push([q.u, q.v]);
         }
@@ -193,7 +269,9 @@ pub(super) fn piece_ends(label: &BSurface, curve: &BCurve, interval: [f64; 2], t
     Ok(std::iter::once(first.t).chain(done.iter().map(|[_, q]| q.t)).collect())
 }
 
-/// The control points of a pcurve of `pieces` pieces ([`pcurve`]): two a piece, and both ends.
+/// The control points of a pcurve of `pieces` pieces ([`pcurve`]): two a piece, and both ends. A
+/// joint its edge's speed steps at takes one more, at most one a piece: a part cut to
+/// [`super::WOUND_PCURVE_PART`] of these runs half over it at most, far under what a spline takes.
 pub(super) fn points_of(pieces: usize) -> usize {
     pieces.saturating_mul(2).saturating_add(2)
 }
@@ -215,23 +293,43 @@ fn hermite_pieces(label: &BSurface, curve: &BCurve, [a, b]: [f64; 2], tol: f64) 
     let n = ((total / FRAC_PI_8).ceil() as usize).clamp(16, MAX_PIECES / 4);
     // ... and each knot span of the edge's curve its own pieces (a short span between two grid
     // points would otherwise lie wholly between a piece's probes).
-    let mut stops: Vec<f64> = (1..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
+    // Each stop with the first and the last of the knots it lies on, if any.
+    let mut stops: Vec<(f64, Option<[f64; 2]>)> = (1..=n).map(|i| (a + (b - a) * i as f64 / n as f64, None)).collect();
     if a < b {
-        stops.extend(knots_within(curve, a, b));
-        stops.sort_by(f64::total_cmp);
-        stops.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (b - a));
+        stops.extend(knots_within(curve, a, b).into_iter().map(|k| (k, Some([k; 2]))));
+        stops.sort_by(|x, y| x.0.total_cmp(&y.0));
+        stops.dedup_by(|x, y| {
+            let one = (x.0 - y.0).abs() <= 1e-12 * (b - a);
+            if one && let Some([low, high]) = x.1 {
+                y.1 = Some([y.1.map_or(low, |k| k[0]), high]);
+            }
+            one
+        });
         if let Some(last) = stops.last_mut() {
-            *last = b;
+            last.0 = b;
         }
     }
     if stops.len() > MAX_PIECES / 4 {
         return Err(unsupported("an edge of a face that winds round its axis, whose curve has too many knot spans"));
     }
+    let target = LIFT * tol;
+    let source = Source::of(curve)?;
     let mut ends = vec![first];
-    for &t in &stops {
+    for (i, &(t, joints)) in stops.iter().enumerate() {
         let prev = ends.last().copied().ok_or("pcurve ends")?;
         let guess = prev.theta + 0.5 * (t - prev.t) * (prev.d_theta + ax.spot(&c, t)?.d_theta);
-        ends.push(ax.end(&c, t, Some(guess))?);
+        let mut end = ax.end(&c, t, Some(guess))?;
+        if let Some(joints) = joints {
+            let lengths = [t - prev.t, stops.get(i + 1).map_or(0.0, |next| next.0 - t)];
+            match ax.corner(&source, &end, joints, lengths, target)? {
+                Corner::Shared { slopes, moved } => {
+                    [end.du, end.dv] = slopes.unwrap_or([end.du, end.dv]);
+                    end.shared = moved;
+                }
+                Corner::Step(before) => end.before = Some(before),
+            }
+        }
+        ends.push(end);
     }
     let mut pieces: Vec<[End; 2]> = ends
         .windows(2)
@@ -244,14 +342,12 @@ fn hermite_pieces(label: &BSurface, curve: &BCurve, [a, b]: [f64; 2], tol: f64) 
     let mut halvings = vec![0u32; pieces.len()];
     pieces.reverse();
     halvings.reverse();
-    let target = LIFT * tol;
-    let source = Source::of(curve)?;
     while let Some([p, q]) = pieces.pop() {
         let depth = halvings.pop().unwrap_or(0);
         let h = q.t - p.t;
         let verdict = if (q.theta - p.theta).abs() > FRAC_PI_8 { Verdict::Unbounded } else { lift_bound(&ax, &source, [p, q])? };
         if let Verdict::Within(bound) = verdict
-            && bound * BOUND_ROUNDING <= target
+            && (bound + (p.shared[1] + q.shared[0]) * h) * BOUND_ROUNDING <= target
         {
             done.push([p, q]);
             continue;
@@ -274,6 +370,8 @@ fn hermite_pieces(label: &BSurface, curve: &BCurve, [a, b]: [f64; 2], tol: f64) 
             }
             _ => {
                 let at = p.t + 0.5 * h;
+                // (only which turn the angle is on hangs on this guess, so `q`'s angular speed is
+                // taken as it is after `q` even where it steps there)
                 let guess = hermite([p.theta, q.theta], [h * p.d_theta, h * q.d_theta], 0.5);
                 ax.end(&c, at, Some(guess))?
             }
@@ -467,19 +565,12 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     if !(range.lo - KINK_SLACK..=range.hi + KINK_SLACK).contains(&q.theta) {
         return Ok(Verdict::Unbounded);
     }
-    let first = (range.lo / FRAC_PI_2).floor();
-    let last = (range.hi / FRAC_PI_2).ceil();
-    let mut k = first;
-    while k <= last {
-        let boundary = k * FRAC_PI_2;
-        if (range.lo + KINK_SLACK..range.hi - KINK_SLACK).contains(&boundary) {
-            return Ok(Verdict::Kink(boundary));
-        }
-        k += 1.0;
+    if let Some(verdict) = quarter_boundary(range) {
+        return Ok(verdict);
     }
     // t = tan(psi/2 - pi/8) runs in [-tan(pi/8), tan(pi/8)] inside a quarter, with
     // dt/dtheta = (1 + t^2)/2, and du/dtheta = c (1 + t^2) for c = 1/(4 tan(pi/8)).
-    let reach = FRAC_PI_8.tan();
+    let reach = det::tan(FRAC_PI_8);
     let mut tangent: Series = [Ivl::from(0.0); 4];
     tangent[0] = Ivl::new(-reach, reach);
     for k in 0..3 {
@@ -498,14 +589,34 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     // u' = g(theta) * theta'; its third coefficient is u/4! * 4 = u / 6.
     let slope = series_mul(&g, &rate);
     let u4 = 6.0 * slope[3].mag();
-    let factor = h.abs().powi(4) / 384.0;
+    let factor = det::powi(h.abs(), 4) / 384.0;
     let (eu, ev) = (factor * u4, factor * v4);
     // The radius over the heights the spline can be at.
     let heights = Ivl::from(p.v) + span * v1;
     let radius = (ax.radius)(heights.lo - ev).abs().max((ax.radius)(heights.hi + ev).abs());
-    let climb = ((ax.radius)(1.0) - (ax.radius)(0.0)).hypot(1.0);
+    let climb = det::hypot((ax.radius)(1.0) - (ax.radius)(0.0), 1.0);
     let bound = radius * 4.0 * reach * eu + climb * ev;
     Ok(if bound.is_finite() { Verdict::Within(bound) } else { Verdict::Unbounded })
+}
+
+/// `Kink` at the first boundary of the form's quarters inside the angle range, `Unbounded` if the
+/// range starts too far out to step to one, `None` if none is inside.
+fn quarter_boundary(range: Ivl) -> Option<Verdict> {
+    let first = (range.lo / FRAC_PI_2).floor();
+    // Past 2^53 an f64 counter stops moving; a range starting that far off holds no useful boundary.
+    if !(first.abs() < 1e15) {
+        return Some(Verdict::Unbounded);
+    }
+    let last = (range.hi / FRAC_PI_2).ceil();
+    let mut k = first;
+    while k <= last {
+        let boundary = k * FRAC_PI_2;
+        if (range.lo + KINK_SLACK..range.hi - KINK_SLACK).contains(&boundary) {
+            return Some(Verdict::Kink(boundary));
+        }
+        k += 1.0;
+    }
+    None
 }
 
 /// The point of the piece `[p, q]` where the angle is `boundary` (bisected on the angle followed
@@ -719,9 +830,9 @@ mod tests {
     /// `spans` of them over the parameter 0 to 1, about the z axis of `frame`.
     fn helix([o, x, y, z]: [Vec3; 4], radius: f64, pitch: f64, spans: usize) -> BCurve {
         let step = TAU / 6.0;
-        let weight = (0.5 * step).cos();
+        let weight = det::cos(0.5 * step);
         let at = |turn: f64, r: f64, w: f64| {
-            let p = o + x * (r * turn.cos()) + y * (r * turn.sin()) + z * (pitch * turn / TAU);
+            let p = o + x * (r * det::cos(turn)) + y * (r * det::sin(turn)) + z * (pitch * turn / TAU);
             [w * p.x, w * p.y, w * p.z, w]
         };
         let mut knots = vec![0.0; 3];
@@ -755,9 +866,9 @@ mod tests {
         // The angle the helix is at, counting its turns, and its height.
         let place = |t: f64| {
             let d = on.point(t).unwrap() - o;
-            assert!((d.dot(x).hypot(d.dot(y)) - radius).abs() < 1e-9, "off the cylinder at {t}");
+            assert!((det::hypot(d.dot(x), d.dot(y)) - radius).abs() < 1e-9, "off the cylinder at {t}");
             let about = spans as f64 / 6.0 * TAU * t;
-            let angle = d.dot(y).atan2(d.dot(x));
+            let angle = det::atan2(d.dot(y), d.dot(x));
             (angle + TAU * ((about - angle) / TAU).round(), d.dot(z))
         };
         for interval in [[0.0176, 0.7958], [0.0855, 0.877], [0.0, 1.0]] {
@@ -781,5 +892,61 @@ mod tests {
         unwind(&loops, &mut pcs, [0.0, 8.0]).unwrap();
         let start = solidcore_ops::pcurve::eval(&pcs[1][0], 0.0).unwrap();
         assert!((start[0] - 0.5).abs() < 1e-12, "{start:?}");
+    }
+
+    /// #21750: a piece that starts a hair (1e-15) off the axis has its angle's rate enclosed
+    /// within about ±5e29, so its angle range spans more quarters than an f64 counter can step.
+    #[test]
+    fn a_piece_whose_angle_range_spans_more_quarters_than_a_float_can_count_is_unbounded() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ax = Axis {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x: Vec3::new(1.0, 0.0, 0.0),
+                y: Vec3::new(0.0, 1.0, 0.0),
+                z: Vec3::new(0.0, 0.0, 1.0),
+                radius: Box::new(|_| 1.0),
+            };
+            for i in 0..32 {
+                let gap = 1e-15 * (1.0 + f64::from(i) / 32.0);
+                let source = Source::Line { start: [gap, gap, 0.0], direction: [1.0, 1.0, 0.0] };
+                let end = |t: f64| End {
+                    t,
+                    theta: det::atan2(gap + t, gap + t),
+                    u: 0.0,
+                    v: 0.0,
+                    du: 0.0,
+                    dv: 0.0,
+                    d_theta: 0.0,
+                    before: None,
+                    shared: [0.0; 2],
+                };
+                let verdict = match lift_bound(&ax, &source, [end(0.0), end(1.0)]) {
+                    Ok(Verdict::Unbounded) => "unbounded".to_string(),
+                    Ok(Verdict::Kink(at)) => format!("a kink at {at}"),
+                    Ok(Verdict::Within(bound)) => format!("within {bound}"),
+                    Err(e) => e,
+                };
+                send.send((gap, verdict)).unwrap();
+            }
+        });
+        for _ in 0..32 {
+            let (gap, verdict) = receive.recv_timeout(std::time::Duration::from_secs(20)).expect("lift_bound did not return within 20 s");
+            assert_eq!(verdict, "unbounded", "gap {gap}");
+        }
+    }
+
+    /// A range that starts near its piece and only ends past the counter (a rate enclosed
+    /// lopsidedly) still gives the first boundary inside it, as on main.
+    #[test]
+    fn a_range_that_only_ends_past_the_float_counter_still_gives_its_first_quarter_boundary() {
+        let kink = |lo: f64, hi: f64| match quarter_boundary(Ivl::new(lo, hi)) {
+            Some(Verdict::Kink(at)) => Some(at),
+            _ => None,
+        };
+        assert_eq!(kink(-3.0, 1e30), Some(-FRAC_PI_2));
+        assert_eq!(kink(-3.0, f64::INFINITY), Some(-FRAC_PI_2));
+        assert_eq!(kink(0.1, 2e16), Some(FRAC_PI_2));
+        assert!(matches!(quarter_boundary(Ivl::new(-1e30, -3.0)), Some(Verdict::Unbounded)));
     }
 }

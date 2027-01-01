@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{FaceTable, MAX_FONT_BYTES, face_names, face_tables, font_files, normalize};
+use super::{FaceNames, FaceTable, MAX_FONT_BYTES, face_names, face_tables, font_files, normalize};
 
 /// Installed fonts to try, in order: `(family name, known files)`. A family may come back in a
 /// later row, when another font is to be tried before that file.
@@ -131,6 +131,21 @@ pub const HANGUL: Candidates = &[
     ("AppleGothic", &["/System/Library/Fonts/Supplemental/AppleGothic.ttf"]),
     // Linux
     ("NanumGothic", &["/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/nanum/NanumGothic.ttf"]),
+    (
+        "Noto Sans CJK KR",
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKkr-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKkr-Bold.otf",
+        ],
+    ),
 ];
 
 /// Thai: without one it shows as empty boxes in the interface (#1902).
@@ -173,10 +188,39 @@ pub const HEBREW: Candidates = &[
         "Noto Sans Hebrew",
         &[
             "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
+        ],
+    ),
+    (
+        "DejaVu Sans",
+        &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"],
+    ),
+];
+
+/// Georgian: Mkhedruli, Asomtavruli and Mtavruli are not in egui's built-in faces. The interface
+/// uses a candidate only if it draws Georgian; drawings do not search this list yet.
+pub const GEORGIAN: Candidates = &[
+    // Windows
+    ("Sylfaen", &["C:\\Windows\\Fonts\\sylfaen.ttf"]),
+    ("Segoe UI", &["C:\\Windows\\Fonts\\segoeui.ttf"]),
+    // macOS
+    ("SF Georgian", &["/System/Library/Fonts/SFGeorgian.ttf"]),
+    // Linux
+    (
+        "Noto Sans Georgian",
+        &[
+            "/usr/share/fonts/noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGeorgian-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGeorgian[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGeorgian-Regular.ttf",
         ],
     ),
     (
@@ -201,7 +245,10 @@ pub const ARABIC: Candidates = &[
         "Noto Sans Arabic",
         &[
             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
@@ -213,6 +260,313 @@ pub const ARABIC: Candidates = &[
         "DejaVu Sans",
         &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"],
     ),
+];
+
+/// Lao: Noto Sans Lao when installed, then system Lao faces (Leelawadee UI on Windows
+/// also covers Lao).
+pub const LAO: Candidates = &[
+    // Windows
+    (
+        "Noto Sans Lao",
+        &[
+            "C:\\Windows\\Fonts\\NotoSansLao-Regular.ttf",
+            "C:\\Windows\\Fonts\\NotoSansLao[wdth,wght].ttf",
+            "C:\\Windows\\Fonts\\NotoSansLao-VariableFont_wdth,wght.ttf",
+        ],
+    ),
+    ("Noto Sans Lao UI", &["C:\\Windows\\Fonts\\NotoSansLaoUI-Regular.ttf"]),
+    ("Lao UI", &["C:\\Windows\\Fonts\\LaoUI.ttf"]),
+    ("Leelawadee UI", &["C:\\Windows\\Fonts\\LeelawUI.ttf"]),
+    ("Leelawadee", &["C:\\Windows\\Fonts\\leelawad.ttf"]),
+    // macOS
+    ("Noto Sans Lao", &["/Library/Fonts/NotoSansLao-Regular.ttf"]),
+    ("Lao Sangam MN", &["/System/Library/Fonts/Supplemental/Lao Sangam MN.ttf", "/System/Library/Fonts/Lao Sangam MN.ttf"]),
+    ("Lao MN", &["/System/Library/Fonts/Supplemental/Lao MN.ttc", "/System/Library/Fonts/Lao MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Lao",
+        &[
+            "/usr/share/fonts/noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansLao[wdth,wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansLao-Regular.ttf",
+        ],
+    ),
+    ("Phetsarath OT", &["/usr/share/fonts/truetype/phetsarath/Phetsarath_OT.ttf", "/usr/share/fonts/opentype/phetsarath/Phetsarath_OT.otf"]),
+];
+
+/// Devanagari (Hindi, Marathi, Nepali, Sanskrit, etc.).
+pub const DEVANAGARI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Mangal", &["C:\\Windows\\Fonts\\mangal.ttf"]),
+    ("Aparajita", &["C:\\Windows\\Fonts\\aparaj.ttf"]),
+    ("Kokila", &["C:\\Windows\\Fonts\\kokila.ttf"]),
+    ("Utsaah", &["C:\\Windows\\Fonts\\utsaah.ttf"]),
+    (
+        "Noto Sans Devanagari",
+        &[
+            "C:\\Windows\\Fonts\\NotoSansDevanagari-Regular.ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wdth,wght].ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wght].ttf",
+        ],
+    ),
+    // macOS
+    ("Kohinoor Devanagari", &["/System/Library/Fonts/Supplemental/Kohinoor.ttc", "/System/Library/Fonts/Kohinoor.ttc"]),
+    ("Devanagari Sangam MN", &["/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", "/System/Library/Fonts/Devanagari Sangam MN.ttc"]),
+    ("Devanagari MT", &["/System/Library/Fonts/Supplemental/DevanagariMT.ttc"]),
+    ("ITF Devanagari", &["/System/Library/Fonts/Supplemental/ITFDevanagari.ttc"]),
+    ("Noto Sans Devanagari", &["/Library/Fonts/NotoSansDevanagari-Regular.ttf"]),
+    // Linux
+    (
+        "Noto Sans Devanagari",
+        &[
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+        ],
+    ),
+    (
+        "Lohit Devanagari",
+        &["/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf", "/usr/share/fonts/lohit-devanagari/Lohit-Devanagari.ttf"],
+    ),
+    ("Gargi", &["/usr/share/fonts/truetype/Gargi/Gargi.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Bengali (Bangla, Assamese, etc.).
+pub const BENGALI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Vrinda", &["C:\\Windows\\Fonts\\vrinda.ttf"]),
+    ("Shonar Bangla", &["C:\\Windows\\Fonts\\shonar.ttf"]),
+    // macOS
+    ("Kohinoor Bangla", &["/System/Library/Fonts/Supplemental/KohinoorBangla.ttc"]),
+    ("Bangla Sangam MN", &["/System/Library/Fonts/Supplemental/Bangla Sangam MN.ttc"]),
+    ("Bangla MN", &["/System/Library/Fonts/Supplemental/Bangla MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Bengali",
+        &[
+            "/usr/share/fonts/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansBengali[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansBengali[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansBengali-Regular.ttf",
+        ],
+    ),
+    ("Lohit Bengali", &["/usr/share/fonts/truetype/lohit-beng-bengali/Lohit-Bengali.ttf", "/usr/share/fonts/lohit-bengali/Lohit-Bengali.ttf"]),
+    ("Mukti Narrow", &["/usr/share/fonts/truetype/fonts-beng-extra/MuktiNarrow.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Gurmukhi (Punjabi).
+pub const GURMUKHI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Raavi", &["C:\\Windows\\Fonts\\raavi.ttf"]),
+    // macOS
+    ("Gurmukhi MN", &["/System/Library/Fonts/Supplemental/Gurmukhi MN.ttc"]),
+    ("Gurmukhi Sangam MN", &["/System/Library/Fonts/Supplemental/Gurmukhi Sangam MN.ttc"]),
+    ("Gurmukhi MT", &["/System/Library/Fonts/Supplemental/Gurmukhi.ttf"]),
+    // Linux
+    (
+        "Noto Sans Gurmukhi",
+        &[
+            "/usr/share/fonts/noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGurmukhi[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGurmukhi[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGurmukhi-Regular.ttf",
+        ],
+    ),
+    ("Lohit Gurmukhi", &["/usr/share/fonts/truetype/lohit-punjabi/Lohit-Gurmukhi.ttf", "/usr/share/fonts/lohit-gurmukhi/Lohit-Gurmukhi.ttf"]),
+    ("Saab", &["/usr/share/fonts/truetype/fonts-guru-extra/Saab.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Gujarati.
+pub const GUJARATI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Shruti", &["C:\\Windows\\Fonts\\shruti.ttf"]),
+    // macOS
+    ("Kohinoor Gujarati", &["/System/Library/Fonts/Supplemental/KohinoorGujarati.ttc"]),
+    ("Gujarati Sangam MN", &["/System/Library/Fonts/Supplemental/Gujarati Sangam MN.ttc"]),
+    ("Gujarati MT", &["/System/Library/Fonts/Supplemental/GujaratiMT.ttc"]),
+    // Linux
+    (
+        "Noto Sans Gujarati",
+        &[
+            "/usr/share/fonts/noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGujarati[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGujarati[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGujarati-Regular.ttf",
+        ],
+    ),
+    ("Lohit Gujarati", &["/usr/share/fonts/truetype/lohit-gujarati/Lohit-Gujarati.ttf", "/usr/share/fonts/lohit-gujarati/Lohit-Gujarati.ttf"]),
+    ("Padmaa", &["/usr/share/fonts/truetype/fonts-gujr-extra/padmaa-Medium-0.5.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Oriya (Odia).
+pub const ORIYA: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Kalinga", &["C:\\Windows\\Fonts\\kalinga.ttf"]),
+    // macOS
+    ("Oriya Sangam MN", &["/System/Library/Fonts/Supplemental/Oriya Sangam MN.ttc"]),
+    ("Oriya MN", &["/System/Library/Fonts/Supplemental/Oriya MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Oriya",
+        &[
+            "/usr/share/fonts/noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansOriya[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansOriya[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansOriya-Regular.ttf",
+        ],
+    ),
+    ("Lohit Odia", &["/usr/share/fonts/truetype/lohit-oriya/Lohit-Odia.ttf", "/usr/share/fonts/lohit-oriya/Lohit-Odia.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Tamil.
+pub const TAMIL: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Latha", &["C:\\Windows\\Fonts\\latha.ttf"]),
+    ("Vijaya", &["C:\\Windows\\Fonts\\vijaya.ttf"]),
+    // macOS
+    ("Tamil Sangam MN", &["/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc"]),
+    ("Tamil MN", &["/System/Library/Fonts/Supplemental/Tamil MN.ttc"]),
+    ("InaiMathi", &["/System/Library/Fonts/Supplemental/InaiMathi.ttc", "/System/Library/Fonts/Supplemental/InaiMathi-MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Tamil",
+        &[
+            "/usr/share/fonts/noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTamil[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTamil[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTamil-Regular.ttf",
+        ],
+    ),
+    ("Lohit Tamil", &["/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf", "/usr/share/fonts/lohit-tamil/Lohit-Tamil.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Telugu.
+pub const TELUGU: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Gautami", &["C:\\Windows\\Fonts\\gautami.ttf"]),
+    ("Vani", &["C:\\Windows\\Fonts\\vani.ttf"]),
+    // macOS
+    ("Kohinoor Telugu", &["/System/Library/Fonts/Supplemental/KohinoorTelugu.ttc"]),
+    ("Telugu Sangam MN", &["/System/Library/Fonts/Supplemental/Telugu Sangam MN.ttc"]),
+    ("Telugu MN", &["/System/Library/Fonts/Supplemental/Telugu MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Telugu",
+        &[
+            "/usr/share/fonts/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTelugu[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTelugu[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTelugu-Regular.ttf",
+        ],
+    ),
+    ("Lohit Telugu", &["/usr/share/fonts/truetype/lohit-telugu/Lohit-Telugu.ttf", "/usr/share/fonts/lohit-telugu/Lohit-Telugu.ttf"]),
+    ("Pothana2000", &["/usr/share/fonts/truetype/fonts-telu-extra/Pothana2000.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Kannada.
+pub const KANNADA: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Tunga", &["C:\\Windows\\Fonts\\tunga.ttf"]),
+    // macOS
+    ("Kannada Sangam MN", &["/System/Library/Fonts/Supplemental/Kannada Sangam MN.ttc"]),
+    ("Kannada MN", &["/System/Library/Fonts/Supplemental/Kannada MN.ttc"]),
+    ("Noto Sans Kannada", &["/System/Library/Fonts/Supplemental/NotoSansKannada.ttc"]),
+    // Linux
+    (
+        "Noto Sans Kannada",
+        &[
+            "/usr/share/fonts/noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansKannada[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansKannada[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansKannada-Regular.ttf",
+        ],
+    ),
+    ("Lohit Kannada", &["/usr/share/fonts/truetype/lohit-kannada/Lohit-Kannada.ttf", "/usr/share/fonts/lohit-kannada/Lohit-Kannada.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Malayalam.
+pub const MALAYALAM: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Kartika", &["C:\\Windows\\Fonts\\kartika.ttf"]),
+    // macOS
+    ("Malayalam Sangam MN", &["/System/Library/Fonts/Supplemental/Malayalam Sangam MN.ttc"]),
+    ("Malayalam MN", &["/System/Library/Fonts/Supplemental/Malayalam MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Malayalam",
+        &[
+            "/usr/share/fonts/noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansMalayalam[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansMalayalam[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansMalayalam-Regular.ttf",
+        ],
+    ),
+    ("Lohit Malayalam", &["/usr/share/fonts/truetype/lohit-malayalam/Lohit-Malayalam.ttf", "/usr/share/fonts/lohit-malayalam/Lohit-Malayalam.ttf"]),
+    ("Rachana", &["/usr/share/fonts/truetype/malayalam/Rachana-Regular.ttf"]),
+    ("Meera", &["/usr/share/fonts/truetype/malayalam/Meera-Regular.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
+];
+
+/// Sinhala.
+pub const SINHALA: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Iskoola Pota", &["C:\\Windows\\Fonts\\iskpota.ttf"]),
+    // macOS
+    ("Sinhala Sangam MN", &["/System/Library/Fonts/Supplemental/Sinhala Sangam MN.ttc"]),
+    ("Sinhala MN", &["/System/Library/Fonts/Supplemental/Sinhala MN.ttc"]),
+    // Linux
+    (
+        "Noto Sans Sinhala",
+        &[
+            "/usr/share/fonts/noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansSinhala[wdth,wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansSinhala[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansSinhala-Regular.ttf",
+        ],
+    ),
+    ("LKLUG", &["/usr/share/fonts/truetype/sinhala/lklug.ttf", "/usr/share/fonts/sinhala/lklug.ttf"]),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf", "/usr/share/fonts/gnu-free/FreeSans.otf"]),
 ];
 
 /// Largest character map read: a full CJK font's is about a megabyte.
@@ -269,7 +623,18 @@ impl Han {
 enum Script {
     Arabic,
     Hebrew,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
     Thai,
+    Lao,
     Hangul,
     Kana,
     Han,
@@ -280,7 +645,18 @@ fn script(c: char) -> Option<Script> {
     Some(match u32::from(c) {
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => Script::Hebrew,
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => Script::Arabic,
+        0x0900..=0x097F | 0xA8E0..=0xA8FF | 0x11B00..=0x11B5F => Script::Devanagari,
+        0x0980..=0x09FF => Script::Bengali,
+        0x0A00..=0x0A7F => Script::Gurmukhi,
+        0x0A80..=0x0AFF => Script::Gujarati,
+        0x0B00..=0x0B7F => Script::Oriya,
+        0x0B80..=0x0BFF | 0x11FC0..=0x11FFF => Script::Tamil,
+        0x0C00..=0x0C7F => Script::Telugu,
+        0x0C80..=0x0CFF => Script::Kannada,
+        0x0D00..=0x0D7F => Script::Malayalam,
+        0x0D80..=0x0DFF | 0x111E0..=0x111FF => Script::Sinhala,
         0x0E00..=0x0E7F => Script::Thai,
+        0x0E80..=0x0EFF => Script::Lao,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => Script::Hangul,
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Kana,
         0x2E80..=0x2FDF | 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF65 | 0x20000..=0x3FFFF => Script::Han,
@@ -293,7 +669,18 @@ pub(crate) fn script_name(c: char, han: Han) -> (&'static str, Option<&'static s
     match script(c) {
         Some(Script::Arabic) => ("Arabic", None),
         Some(Script::Hebrew) => ("Hebrew", None),
+        Some(Script::Devanagari) => ("Devanagari", None),
+        Some(Script::Bengali) => ("Bengali", None),
+        Some(Script::Gurmukhi) => ("Gurmukhi", None),
+        Some(Script::Gujarati) => ("Gujarati", None),
+        Some(Script::Oriya) => ("Oriya", None),
+        Some(Script::Tamil) => ("Tamil", None),
+        Some(Script::Telugu) => ("Telugu", None),
+        Some(Script::Kannada) => ("Kannada", None),
+        Some(Script::Malayalam) => ("Malayalam", None),
+        Some(Script::Sinhala) => ("Sinhala", None),
         Some(Script::Thai) => ("Thai", None),
+        Some(Script::Lao) => ("Lao", None),
         Some(Script::Hangul) => ("Hangul", None),
         Some(Script::Kana) => ("Kana", None),
         Some(Script::Han) => ("Han", Some(han.name())),
@@ -325,6 +712,18 @@ struct Search {
     answers: HashMap<Query, Answer>,
     asked: HashSet<Query>,
     running: bool,
+    #[cfg(any(test, feature = "test-font-gate"))]
+    held: HashSet<char>,
+}
+
+impl Search {
+    fn answer(&self, query: &Query, _wait: bool) -> Option<&Answer> {
+        #[cfg(any(test, feature = "test-font-gate"))]
+        if !_wait && self.held.contains(&query.ch) {
+            return None;
+        }
+        self.answers.get(query)
+    }
 }
 
 fn state() -> std::sync::MutexGuard<'static, Search> {
@@ -375,7 +774,19 @@ impl WebFont {
                 Han::TraditionalChinese => WebFont::TraditionalChinese,
                 Han::Korean => WebFont::Korean,
             },
-            Script::Hebrew | Script::Thai => return None,
+            Script::Hebrew
+            | Script::Devanagari
+            | Script::Bengali
+            | Script::Gurmukhi
+            | Script::Gujarati
+            | Script::Oriya
+            | Script::Tamil
+            | Script::Telugu
+            | Script::Kannada
+            | Script::Malayalam
+            | Script::Sinhala
+            | Script::Thai
+            | Script::Lao => return None,
         })
     }
 
@@ -464,12 +875,16 @@ pub(crate) fn answered(query: &Query) -> Answer {
         }
         return web_answers(std::slice::from_ref(query)).into_iter().flatten().next().flatten();
     }
-    state().answers.get(query).cloned().flatten()
+    state().answer(query, false).cloned().flatten()
 }
 
 /// The answers to `queries`, in order. With `wait` the search runs here; else the ones not known
 /// yet go to a thread, and this is None until they are in (a system with no threads waits).
 pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
+    answers_with_worker(queries, wait, || std::thread::Builder::new().name("font-search".into()).spawn(run_asked).map(drop))
+}
+
+pub(crate) fn answers_with_worker(queries: &[Query], wait: bool, start_worker: impl FnOnce() -> std::io::Result<()>) -> Option<Vec<Answer>> {
     if queries.iter().all(|query| query.dirs.is_empty()) {
         return web_answers(queries);
     }
@@ -481,9 +896,9 @@ pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
             if !search.running {
                 search.running = true;
                 drop(search);
-                if std::thread::Builder::new().name("font-search".into()).spawn(run_asked).is_err() {
+                if start_worker().is_err() {
                     run_asked();
-                    return known(queries);
+                    return known(queries, false);
                 }
             }
             return None;
@@ -493,12 +908,12 @@ pub(crate) fn answers(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
     if !unknown.is_empty() {
         store(search(&unknown));
     }
-    known(queries)
+    known(queries, wait)
 }
 
-fn known(queries: &[Query]) -> Option<Vec<Answer>> {
+fn known(queries: &[Query], wait: bool) -> Option<Vec<Answer>> {
     let search = state();
-    queries.iter().map(|query| search.answers.get(query).cloned()).collect()
+    queries.iter().map(|query| search.answer(query, wait).cloned()).collect()
 }
 
 fn store(found: Vec<(Query, Answer)>) {
@@ -587,7 +1002,18 @@ fn candidates(ch: char, han: Han) -> Candidates {
     match script(ch) {
         Some(Script::Arabic) => ARABIC,
         Some(Script::Hebrew) => HEBREW,
+        Some(Script::Devanagari) => DEVANAGARI,
+        Some(Script::Bengali) => BENGALI,
+        Some(Script::Gurmukhi) => GURMUKHI,
+        Some(Script::Gujarati) => GUJARATI,
+        Some(Script::Oriya) => ORIYA,
+        Some(Script::Tamil) => TAMIL,
+        Some(Script::Telugu) => TELUGU,
+        Some(Script::Kannada) => KANNADA,
+        Some(Script::Malayalam) => MALAYALAM,
+        Some(Script::Sinhala) => SINHALA,
         Some(Script::Thai) => THAI,
+        Some(Script::Lao) => LAO,
         Some(Script::Hangul) => HANGUL,
         Some(Script::Kana) => JAPANESE,
         Some(Script::Han) => han.candidates(),
@@ -595,18 +1021,37 @@ fn candidates(ch: char, han: Han) -> Candidates {
     }
 }
 
-/// The first of the list's known files, lying in the query's folders, with the character: the
-/// face of the family in the style asked for, or else the file's first.
+/// How near a face's style is to the one asked for, up to [`IN_STYLE`]: bold counts before italic.
+fn style_rank(face: &FaceNames, query: &Query) -> u32 {
+    2 * u32::from(face.bold == query.bold) + u32::from(face.italic == query.italic)
+}
+
+/// The [`style_rank`] of a face in the style asked for.
+const IN_STYLE: u32 = 3;
+
+/// The first of the list's families with a known file, lying in the query's folders, with the
+/// character: of the family's files, the face nearest the style asked for, the first of equals.
 fn known_face(query: &Query) -> Option<(PathBuf, u32)> {
     for (family, files) in candidates(query.ch, query.han) {
         let want = normalize(family);
+        let mut best: Option<(u32, (PathBuf, u32))> = None;
         for path in files.iter().filter_map(|file| located(&query.dirs, file)) {
             let faces = face_names(&path);
             let Some(face) = faces.iter().rev().max_by_key(|face| face.score(&want, query.bold, query.italic)) else { continue };
+            let rank = style_rank(face, query);
+            if best.as_ref().is_some_and(|(found, _)| *found >= rank) {
+                continue;
+            }
             let tables = face_tables(&path, b"cmap", MAX_CMAP);
             if tables.iter().any(|table| table.index == face.index && sets(table, query.ch)) {
-                return Some((path, face.index));
+                best = Some((rank, (path, face.index)));
+                if rank == IN_STYLE {
+                    break;
+                }
             }
+        }
+        if let Some((_, found)) = best {
+            return Some(found);
         }
     }
     None
@@ -622,32 +1067,71 @@ fn located(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
     dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
-/// The first face in the folders, in sorted order, with outlines and each query's character.
-fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> {
+/// The first face in the folders, in sorted order, with outlines and each query's character; one in
+/// the style asked for goes before an earlier one in another (`Sans-Bold.ttf` sorts before
+/// `Sans.ttf`), and when there is none the nearest in style answers.
+fn last_resort(dirs: &[PathBuf], left: Vec<&Query>) -> Vec<(Query, Answer)> {
     let mut out = Vec::with_capacity(left.len());
+    let mut left: Vec<(&Query, Option<(u32, (PathBuf, u32))>)> = left.into_iter().map(|query| (query, None)).collect();
     for path in font_files(dirs) {
         if left.is_empty() {
             break;
         }
-        if std::fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_FONT_BYTES) {
+        if placeholder(&path) || std::fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_FONT_BYTES) {
             continue;
         }
         for face in face_tables(&path, b"cmap", MAX_CMAP) {
-            left.retain(|query| {
-                let has = sets(&face, query.ch);
-                if has {
-                    out.push(((*query).clone(), Some((path.clone(), face.index))));
+            left.retain_mut(|(query, other)| {
+                if !sets(&face, query.ch) {
+                    return true;
                 }
-                !has
+                let rank = face_names(&path).iter().find(|names| names.index == face.index).map_or(0, |names| style_rank(names, query));
+                if rank == IN_STYLE {
+                    out.push(((*query).clone(), Some((path.clone(), face.index))));
+                    return false;
+                }
+                if other.as_ref().is_none_or(|(found, _)| rank > *found) {
+                    *other = Some((rank, (path.clone(), face.index)));
+                }
+                true
             });
         }
     }
-    out.extend(left.into_iter().map(|query| (query.clone(), None)));
+    out.extend(left.into_iter().map(|(query, other)| (query.clone(), other.map(|(_, face)| face))));
     out
+}
+
+/// A font whose glyphs stand in for characters rather than set them: the Last Resort font
+/// (macOS's `/System/Library/Fonts/LastResort.otf`, Unicode's `LastResort-Regular.ttf` and
+/// `LastResortHE-Regular.ttf`) maps every code point, unassigned ones too, to a box naming its
+/// block. Text "set" in it would be boxes, so it is never a fallback.
+pub(super) fn placeholder(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| normalize(&stem.to_string_lossy()).contains("lastresort"))
 }
 
 /// Whether a face has outlines and a glyph for `ch`, by its character map.
 fn sets(face: &FaceTable, ch: char) -> bool {
     let Some(cmap) = face.table.as_deref().filter(|_| face.outlines).and_then(ttf_parser::cmap::Table::parse) else { return false };
     cmap.subtables.into_iter().filter(|table| table.is_unicode()).any(|table| table.glyph_index(u32::from(ch)).is_some_and(|glyph| glyph.0 != 0))
+}
+
+/// A held character stays pending for nonblocking reads even if its answer is already cached.
+/// The search can finish on the caller's thread when the OS cannot start a worker.
+#[cfg(any(test, feature = "test-font-gate"))]
+pub mod gate {
+    use super::state;
+
+    /// Holds back the answer for `ch` until the returned hold is dropped.
+    pub fn hold(ch: char) -> Hold {
+        state().held.insert(ch);
+        Hold(ch)
+    }
+
+    pub struct Hold(char);
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            state().held.remove(&self.0);
+        }
+    }
 }

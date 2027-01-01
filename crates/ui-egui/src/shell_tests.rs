@@ -17,7 +17,7 @@ fn assert_panel_host_preserves_design(h: &mut Harness, exercise: impl FnOnce(&mu
     let recomputed = h.app.session.model.recomputed;
     let camera = h.app.cam;
     let render_domain = h.app.viewport.rect;
-    let sample_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(1.0, 2.0, 3.0)];
+    let sample_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0)];
     let screen_points = render_domain.map(|domain| sample_points.map(|point| crate::viewport::projection(&h.app, domain).to_screen(point)));
     let preferences = serde_json::to_value(&h.app.preferences).unwrap();
     exercise(h);
@@ -188,11 +188,16 @@ fn host_keeps_legacy_canvas_cloud_and_attachment_drafts_with_only_visible_footpr
     png.extend(400u32.to_be_bytes());
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
-    let data = solidcraft_engine::doc::canvas::base64_encode(&png);
-    let canvas = h.app.run("canvas.insert", json!({"data":data,"plane":"XY","width":80})).unwrap()["canvas"].as_u64().unwrap();
+    let data = crate::scenario::image_file(&png);
+    let canvas = solidcraft_engine::doc::ids::ObjectId::from_json(
+        &h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"],
+    )
+    .unwrap();
     let path = h.dir.join("legacy-editor.xyz");
     std::fs::write(&path, "0 0 0 255 0 0\n1 0 0 0 255 0\n").unwrap();
-    let cloud = h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    let cloud =
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"])
+            .unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     let sketch = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -318,6 +323,8 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             image: false,
             context: Default::default(),
             files: Vec::new(),
+            quotes: Vec::new(),
+            request: None,
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
@@ -465,7 +472,7 @@ fn actual_tabs_preset_raw_widget_drag_retains_the_inactive_editor_identity_and_d
         let source_id = SectionId::new("specimen-section-0").unwrap();
         let destination_id = SectionId::new("specimen-section-1").unwrap();
         let body = h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|section| section.instance == editor).unwrap().body.unwrap();
-        let draft_label = h.app.tr("ui.panel_fixture.draft").to_string();
+        let draft_label = h.app.tr_by_id("ui.panel_fixture.draft").to_string();
         let mut edit_at = None;
         for _ in 0..8 {
             let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
@@ -798,7 +805,7 @@ fn host_full_canvas_and_same_pass_controls_follow_actual_sizing_footprints_witho
                     assert_eq!(frame.layout.render_domain, logical_rect(domain));
                     assert_eq!(frame.layout.viewport, Some(logical_rect(domain)));
                     assert_eq!(h.app.cam, camera);
-                    let model_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)]
+                    let model_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)]
                         .map(|point| crate::viewport::projection(&h.app, domain).to_screen(point));
                     if let Some(first) = first_projection {
                         assert_eq!(model_points, first, "the newly visible panel cannot shift model pixels or framing");
@@ -897,12 +904,12 @@ fn first_invisible_host_sizing_pass_allows_real_wheel_navigation_and_the_visible
 #[test]
 fn actual_host_fit_and_centring_respect_the_shared_sketch_options_at_both_scales() {
     use crate::panel_runtime::logical_rect;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     for scale in [1.0, 2.0] {
         let mut h = Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.call("ui.resize", json!({"width":1400,"height":1000}));
         h.call("ui.prefs", json!({"ui_scale":scale}));
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -994,7 +1001,8 @@ fn actual_host_document_switch_and_lost_pointer_cancel_pending_drag() {
         } else {
             h.frame_with(vec![egui::Event::PointerGone]);
         }
-        panel_host_pointer(&mut h, drop, false);
+        // Let go outside the window: empty canvas inside it floats the panel.
+        panel_host_pointer(&mut h, egui::pos2(-20.0, -20.0), false);
         h.frames(2);
         assert!(h.app.universal_panel_frame().unwrap().preview.is_none());
         assert_eq!(h.app.panel_runtime().unwrap().layout().layout(), &before);
@@ -1066,7 +1074,34 @@ fn universal_host_scenarios_drive_real_shared_actions_and_leave_the_fixture_disa
         for (index, step) in steps.as_array().unwrap().iter().enumerate() {
             let action_before =
                 (step["params"]["command"] == "panel.action").then(|| crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap());
-            h.step(step).unwrap_or_else(|reason| panic!("{name}: step {index}: {reason}"));
+            // The shared-actions scenario moves specimen-0 through all four zones. Its
+            // action labels are shared by other panels: select the actual fixture controls
+            // by instance rather than the first accessible widget with the same label.
+            use crate::panel_runtime::{HostControlTarget, HostPointerTarget, HostSharedAction};
+            use solidcraft_engine::panels::{InstanceId, Zone};
+            let instance = InstanceId::new("specimen-0").unwrap();
+            let widget = step["widget"].as_str();
+            let zone = match widget {
+                Some("Floating") => Some(Zone::Floating),
+                Some("Right") => Some(Zone::Right),
+                Some("Bottom") => Some(Zone::Bottom),
+                Some("Left") => Some(Zone::Left),
+                _ => None,
+            };
+            if name == "shared actions" && widget == Some("Panel actions") {
+                panel_host_semantic_click(&mut h, HostControlTarget::Pointer(HostPointerTarget::Menu { instance }));
+            } else if name == "shared actions"
+                && let Some(zone) = zone
+            {
+                panel_host_semantic_click(&mut h, HostControlTarget::Shared { instance: instance.clone(), action: HostSharedAction::Move(zone) });
+                assert_eq!(
+                    h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+                    zone,
+                    "{name}: step {index}: the move must land the fixture in the selected zone"
+                );
+            } else {
+                h.step(step).unwrap_or_else(|reason| panic!("{name}: step {index}: {reason}"));
+            }
             if let Some(action_before) = action_before {
                 let after = crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap();
                 let applies = |value: &serde_json::Value| {
@@ -1216,7 +1251,7 @@ fn both_modes_keep_their_geometry_and_fit_clear_of_covered_rects() {
             assert!(!layout.drawable.intersect(covered).is_positive(), "{layout:?} {covered:?}");
         }
         let projection = crate::viewport::projection(&h.app, viewport);
-        for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)] {
+        for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)] {
             assert!(layout.drawable.contains(projection.to_screen(point).unwrap()));
         }
         h.app.start("solid.extrude");
@@ -1253,9 +1288,10 @@ fn cards_block_model_hover_wheel_and_drag_but_the_gap_remains_viewport() {
 #[test]
 fn sketch_options_and_compass_share_measured_clearance() {
     for style in [crate::prefs::NavigatorStyle::Axes] {
-        for (width, height, scale) in [(1400.0, 900.0, 1.0), (700.0, 720.0, 2.0)] {
+        // At 2× the window is 550×450 points: the Browser gives Sketch Options the room.
+        for (width, height, scale) in [(1400.0, 900.0, 1.0), (1100.0, 900.0, 2.0)] {
             let mut h = Harness::new();
-            h.app.preferences.navigator_style = style;
+            h.app.preferences.navigation.navigator_style = style;
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.call("ui.prefs", json!({"ui_scale":scale}));
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -1270,7 +1306,7 @@ fn sketch_options_and_compass_share_measured_clearance() {
             assert!(palette.contains(crate::scenario::handle_at("sketch_palette:look_at").unwrap()));
             let proj = crate::viewport::projection(&h.app, layout.viewport);
             let usable = layout.usable.as_ref().expect("shared usable region");
-            for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 0.0, 0.0)] {
+            for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)] {
                 let projected = proj.to_screen(point).unwrap();
                 assert!(
                     usable.free.iter().any(|piece| crate::panel_runtime::egui_rect(*piece).contains(projected)),
@@ -1278,7 +1314,7 @@ fn sketch_options_and_compass_share_measured_clearance() {
                 );
             }
             if width > 1000.0 {
-                h.app.start("construct.plane.offset");
+                h.app.start("sketch.offset");
                 h.settle();
                 let dialog = h.app.viewport.dialog_rect.unwrap();
                 let viewport = h.app.viewport.rect.unwrap();
@@ -1297,8 +1333,10 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
     for style in [crate::prefs::NavigatorStyle::Axes] {
         for height in [475, 385, 300] {
             let mut h = Harness::new();
-            h.app.preferences.navigator_style = style;
-            h.call("ui.resize", json!({"width":700,"height":height}));
+            h.app.preferences.navigation.navigator_style = style;
+            // 550 points wide at 2×: wide enough for Sketch Options beside the view, once the
+            // Browser has given it the room.
+            h.call("ui.resize", json!({"width":1100,"height":height}));
             h.call("ui.prefs", json!({"ui_scale":2.0}));
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             // Main's open/untied-end feedback also consumes footer space.
@@ -1340,16 +1378,21 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
 fn selection_drag_released_over_a_card_leaves_no_rubber_band() {
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1400,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
     h.settle();
     let ribbon = rect_of("ribbon:card").unwrap();
-    let viewport = h.app.viewport.rect.unwrap();
-    h.call(
-        "ui.drag",
-        json!({"x0":viewport.right()-20.0,"y0":viewport.bottom()-100.0,
-        "x1":ribbon.right()-12.0,"y1":ribbon.bottom()-28.0,"steps":12}),
-    );
+    // The body's corners on screen: the box runs from below left of them up to the ribbon card.
+    let corners: Vec<_> = (0..8).filter_map(|k| h.at(&json!({"world":[40*(k&1),30*((k>>1)&1),20*(k>>2)]})).ok()).collect();
+    let (left, right) = corners.iter().fold((f64::MAX, f64::MIN), |(l, r), c| (l.min(c[0]), r.max(c[0])));
+    let (top, bottom) = corners.iter().fold((f64::MAX, f64::MIN), |(t, b), c| (t.min(c[1]), b.max(c[1])));
+    let (x0, y0, x1) = (left - 40.0, bottom + 40.0, right + 40.0);
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":ribbon.bottom()-28.0,"steps":12}));
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty());
+    // Control: the same box let go on the open canvas above the body selects it.
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":top-20.0,"steps":12}));
+    assert!(!h.app.session.selection.is_empty(), "the box holds the body");
 }
 
 #[test]
@@ -1635,6 +1678,103 @@ fn embed_keeps_model_panels_without_application_chrome() {
 }
 
 #[test]
+fn embed_keys_show_hide_and_look_but_never_edit() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.app.embedded = true;
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"operation":"new_body","body_name":"One"})).unwrap();
+    h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    h.app.run("solid.box", json!({"center":[60,0,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Two"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.settle();
+    let features = h.app.session.doc.features.len();
+
+    // V hides what is selected and shows it again: a body, then a component.
+    let body = json!({"items":[Sel::Body { name: "One".into() }]});
+    h.app.run("select.set", body.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["One"], "V hides the selected body");
+    h.app.run("select.set", body.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "V shows it again");
+    let path = vec![h.app.session.doc.occurrences.first().unwrap().id];
+    let component = json!({"items":[Sel::Occurrence { path: path.clone() }]});
+    h.app.run("select.set", component.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.occurrence_hidden(&path), "V hides the selected component");
+    h.app.run("select.set", component).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&path), "V shows it again");
+
+    // Keys that edit, handle files or open Preferences do nothing.
+    h.app.run("select.set", body).unwrap();
+    let (docs, revision) = (h.app.docs.count(), h.app.session.revision);
+    for key in ["E", "F", "Q", "M", "L", "S", "Delete", "Backspace", "F2"] {
+        h.step(&json!({"key":key})).unwrap();
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open, "{key} starts nothing");
+    }
+    for key in ["N", "O", "S", "W", "Z", "Y", "Comma"] {
+        h.step(&json!({"key":key,"cmd":true})).unwrap();
+    }
+    h.settle();
+    assert_eq!((h.app.docs.count(), h.app.session.revision, h.app.session.doc.features.len()), (docs, revision, features));
+    assert!(!h.app.file_picker_busy() && !h.app.prefs_window.shell.open);
+    assert!(h.app.session.has_selection(), "none of them took the selection");
+
+    // Escape lets go of the selection and Select All takes it again.
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(!h.app.session.has_selection());
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    assert!(h.app.session.has_selection());
+
+    // A key the person moved Show/Hide to works in its place.
+    crate::keymap::bind(&mut h.app, "ui.toggle_visibility", "Y", true).unwrap();
+    h.app.run("select.set", json!({"items":[Sel::Body { name: "One".into() }]})).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    h.step(&json!({"key":"Y"})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["One"]);
+}
+
+/// In the view-only embed too an arrow key does one thing: with the keyboard in the Browser it goes
+/// through the rows and leaves the view alone, after a click in the view it turns the view.
+#[test]
+fn embed_arrow_keys_go_through_the_browser_or_turn_the_view_never_both() {
+    let mut h = Harness::new();
+    h.app.embedded = true;
+    h.app.home.open = false;
+    h.app.preferences.navigation.look_at_anim = false;
+    for x in [0, 30] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"base":[x, 0, 0]})).unwrap();
+    }
+    h.step(&json!({"call":"ui.view","params":{"view":"front"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"row:Body1"}})).unwrap();
+    h.frames(2);
+    assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "a click on a row gives the Browser the keyboard");
+    let before = h.app.cam;
+    h.step(&json!({"key":"ArrowDown"})).unwrap();
+    h.frames(2);
+    let selected = format!("{:?}", h.app.session.selection);
+    assert!(selected.contains("Body2"), "Down goes to the next row: {selected}");
+    for key in ["ArrowUp", "ArrowLeft", "ArrowRight"] {
+        h.step(&json!({"key":key})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(h.app.cam, before, "the view stays as it was");
+
+    let rect = h.app.viewport.rect.expect("the view is laid out");
+    h.step(&json!({"click":[rect.right() - 60.0, rect.center().y]})).unwrap();
+    h.frames(2);
+    assert!(!crate::browser::has_keyboard(&h.app, &h.ctx), "a click in the view takes the keyboard back");
+    h.step(&json!({"key":"ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert_ne!(h.app.cam, before, "and the arrow turns the view");
+}
+
+#[test]
 fn embed_editor_keeps_the_ribbon_and_leaves_files_to_the_host() {
     let mut h = Harness::new();
     h.settle();
@@ -1676,6 +1816,68 @@ fn sketched(h: &mut Harness) {
 }
 
 #[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
+fn document_import_keeps_the_last_fillet_with_validation_off() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("diagnostics.validation", json!({"mode": "off"})).unwrap();
+    // The bar's top edge runs into the boss's round. The per-feature check can
+    // refuse this last fillet even though it builds with validation off (#32858).
+    h.app.run("solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[16, 12, 10]], "radius": 2})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges": [[60, -15, 10]], "radius": 0.5})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let direct = volume(&mut h);
+
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+    let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let last = h.app.session.model.results.last().unwrap();
+    assert_eq!(last.id, fillet);
+    assert!(!last.skipped && last.error.is_none(), "last fillet skipped or failed: {:?}", last.error);
+    let imported = volume(&mut h);
+    assert!((imported - direct).abs() <= 1e-9 * direct, "imported volume {imported} vs direct {direct}");
+}
+
+#[test]
 fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     let mut h = Harness::new();
     h.app.embed_editor = true;
@@ -1686,7 +1888,10 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     assert_eq!(kept["ok"], true, "{kept}");
     let kept = &kept["result"];
     assert_eq!((kept["format"].as_str(), kept["dirty"].as_bool()), (Some("json"), Some(true)));
-    assert_eq!(kept["revision"], h.call("document.revision", json!({}))["result"]["revision"], "the revision that follows the design");
+    let now = h.call("document.revision", json!({}))["result"].clone();
+    assert_eq!(kept["revision"], now["revision"], "the revision that follows the design");
+    // Which design was read (#25218): the id `document.revision` gives for it.
+    assert!(kept["document_id"].is_string() && kept["document_id"] == now["document_id"], "{} {now}", kept["document_id"]);
     let text = kept["text"].as_str().unwrap().to_string();
     let timeline = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     let before = timeline(&h);
@@ -1766,41 +1971,74 @@ fn status_bar_spans_the_window_below_history_in_both_layouts_and_is_covered() {
     }
 }
 
+/// The sketch state shows in the sketch panel, never drawn over the view: the in-view status
+/// line was removed by the owner's decision, so the view paints no "Sketch1 — ..." text.
 #[test]
-fn viewport_sketch_status_distinguishes_empty_and_constrained_geometry() {
+fn sketch_status_shows_in_the_panel_and_not_over_the_view() {
     for mode in [LayoutMode::Docked, LayoutMode::Floating] {
         let mut h = Harness::new();
         h.call("ui.set", json!({"layout":mode}));
         let corner = |h: &Harness| painted_texts(h).into_iter().filter(|t| t.starts_with("Sketch1 — ")).collect::<Vec<_>>();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
-        assert_eq!(corner(&h), ["Sketch1 — No geometry yet"], "{mode:?}: an empty sketch is not fully constrained");
-        assert!(h.widget("No geometry yet").is_some(), "the palette agrees with the viewport");
+        assert!(corner(&h).is_empty(), "{mode:?}: no status over the view");
+        assert!(h.widget("No geometry yet").is_some(), "{mode:?}: an empty sketch is not fully constrained");
 
         let rectangle = h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.settle();
-        assert_eq!(corner(&h), ["Sketch1 — 2 degrees of freedom"], "the rectangle's width and height are free");
+        assert!(h.widget("2 degrees of freedom left").is_some(), "the rectangle's width and height are free");
         h.app.run("sketch.constraint.fix", json!({"entities":rectangle["curves"]})).unwrap();
         h.settle();
-        assert_eq!(corner(&h), ["Sketch1 — fully constrained"], "drawn geometry can be fully constrained");
+        assert!(h.widget("Fully constrained").is_some(), "drawn geometry can be fully constrained");
+        assert!(corner(&h).is_empty(), "{mode:?}: no status over the view");
 
         h.app.run("edit.undo", json!({})).unwrap();
-        h.settle();
-        assert_eq!(corner(&h), ["Sketch1 — 2 degrees of freedom"]);
         h.app.run("edit.undo", json!({})).unwrap();
         h.settle();
-        assert_eq!(corner(&h), ["Sketch1 — No geometry yet"], "undoing the geometry restores the empty status");
+        assert!(h.widget("No geometry yet").is_some(), "undoing the geometry restores the empty status");
+    }
+}
+
+/// Tile and mode chrome only tells views apart (`ui_kit::disambiguates`): with one view, sketching
+/// draws no green frame round the view, no "Model · Sketch1" label and no "Editing" pill, and the
+/// view's tab keeps its own name and colour. Overlay removed by owner decision.
+#[test]
+fn a_single_view_shows_no_tile_or_sketch_mode_chrome() {
+    fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            shape => out.push(shape),
+        }
+    }
+    for mode in [LayoutMode::Docked, LayoutMode::Floating] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout":mode}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert_eq!(crate::view_windows::strip_views(&h.app).len(), 1, "{mode:?}: one view");
+        assert!(!crate::ui_kit::disambiguates(1) && crate::ui_kit::disambiguates(2));
+        let texts = painted_texts(&h);
+        assert!(!texts.iter().any(|t| t == "Editing" || t.contains(" · Sketch1")), "{mode:?}: no sketch label or pill: {texts:?}");
+        let t = solidcraft_theme::Tokens::get();
+        let mut shapes = Vec::new();
+        h.shapes.iter().for_each(|s| walk(&s.shape, &mut shapes));
+        let frame = shapes.iter().find(|shape| {
+            matches!(shape, egui::Shape::Rect(rect) if rect.stroke.color == t.sketch_accent && rect.rect.width() > 300.0 && rect.rect.height() > 200.0)
+        });
+        assert!(frame.is_none(), "{mode:?}: no green frame round the view: {frame:?}");
+        assert!(rect_of(&format!("view:title:{}", h.app.docs.views.active().id)).is_none(), "{mode:?}: no view name pill");
     }
 }
 
 #[test]
-fn status_bar_names_what_is_edited_and_the_sketch_state_and_replaces_the_views_corner_text() {
+fn status_bar_names_what_is_edited_and_the_sketch_state() {
     use crate::status_bar::SketchState;
     let mut h = Harness::new();
     let corner = |h: &Harness| painted_texts(h).into_iter().filter(|t| t.starts_with("Sketch1 — ")).collect::<Vec<_>>();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.settle();
-    assert_eq!(corner(&h), ["Sketch1 — No geometry yet"], "without the bar the state stays in the view's corner");
+    // The in-view status line was removed by the owner's decision: nothing in the corner, bar or not.
+    assert!(corner(&h).is_empty(), "the view's corner shows no state");
     h.call("ui.prefs", json!({"status_bar": true}));
     h.settle();
     let contents = crate::status_bar::contents(&h.app);
@@ -1812,7 +2050,7 @@ fn status_bar_names_what_is_edited_and_the_sketch_state_and_replaces_the_views_c
     let Some(SketchState::Under(dof)) = contents.sketch else { panic!("{contents:?}") };
     assert!(dof > 0);
     let texts = painted_texts(&h);
-    assert!(corner(&h).is_empty(), "with the bar on, the view's corner shows no state: {texts:?}");
+    assert!(corner(&h).is_empty(), "the view's corner shows no state: {texts:?}");
     assert!(texts.contains(&format!("Under constrained ({dof} degrees of freedom)")), "{texts:?}");
     assert!(texts.iter().any(|t| t == "Editing Sketch1") && texts.iter().any(|t| t == "mm"), "{texts:?}");
     assert!(crate::scenario::handle_at("status:editing").unwrap().x < crate::scenario::handle_at("status:sketch").unwrap().x);
@@ -1839,6 +2077,33 @@ fn status_bar_names_what_is_edited_and_the_sketch_state_and_replaces_the_views_c
     assert_eq!(crate::i18n::tr_name("Sketch1"), "スケッチ1");
 }
 
+/// W64: the bar names what is selected in the view by kind, and counts a weld picked in its folder; with nothing
+/// selected it shows neither.
+#[test]
+fn status_bar_counts_what_is_selected() {
+    use crate::scenario::handle_at;
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"status_bar": true}));
+    let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.app.session.clear_selection();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 0);
+    assert!(handle_at("status/selection").is_none());
+    // the T joint's two parts
+    let bodies: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    h.app.session.selection = bodies.into_iter().map(|name| solidcraft_engine::Sel::Body { name }).collect();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 2);
+    assert!(painted_texts(&h).iter().any(|t| t == "2 bodies"), "{:?}", painted_texts(&h));
+    assert!(handle_at("status/selection").unwrap().x < handle_at("status:units").unwrap().x);
+    h.app.session.clear_selection();
+    crate::browser::pick_weld(&mut h.app, weld, false);
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 1);
+    assert!(painted_texts(&h).iter().any(|t| t == "1 selected"), "{:?}", painted_texts(&h));
+}
+
 #[test]
 fn status_bar_units_open_the_units_menu_above_the_bar_and_change_units_in_one_undo_step() {
     let mut h = Harness::new();
@@ -1858,7 +2123,7 @@ fn status_bar_units_open_the_units_menu_above_the_bar_and_change_units_in_one_un
     let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect();
     assert_eq!(labels, crate::prefs::UNITS);
     // The list opens above the bar, inside the window.
-    let list = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_context_menu"))).unwrap();
+    let list = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
     assert!(list.bottom() <= button.top() + 0.5 && list.top() >= 0.0, "{list:?} {button:?}");
     assert_eq!(h.app.session.undo.len(), undo, "opening the menu changes nothing");
     h.call("ui.menuPick", json!({"item":"in"}));
@@ -1894,6 +2159,7 @@ fn title_bar_pills_open_their_pages_and_the_x_turns_off_only_that_pill() {
     let (donate, discord) = (rect_of("titlebar:kofi").unwrap(), rect_of("titlebar:discord").unwrap());
     assert!(donate.right() < discord.left() && discord.right() < report.left(), "{donate:?} {discord:?} {report:?}");
     assert!(h.app.preferences.show_donate_button && h.app.preferences.show_discord_button, "both on by default");
+    let bar_shown = |h: &Harness, id: &str| h.app.toolbar_custom.app_bar.items.iter().find(|p| p.id == id).unwrap().shown;
     for (handle, url) in [("titlebar:kofi", "https://ko-fi.com/bherbruck"), ("titlebar:discord", "https://discord.gg/FtU4NQNVDH")] {
         h.step(&json!({"click":{"handle":handle}})).unwrap();
         assert_eq!(opened_url(&mut h).as_deref(), Some(url), "{handle}");
@@ -1903,12 +2169,19 @@ fn title_bar_pills_open_their_pages_and_the_x_turns_off_only_that_pill() {
     h.step(&json!({"click":{"handle":"titlebar:kofi:hide"}})).unwrap();
     h.settle();
     assert_eq!(opened_url(&mut h), None, "the x only hides");
-    assert!(!h.app.preferences.show_donate_button && h.app.preferences.show_discord_button);
+    // Bar dismissal now hides only its saved placement, leaving legacy preferences unchanged.
+    assert!(!bar_shown(&h, "donate") && bar_shown(&h, "discord"));
+    assert!(h.app.preferences.show_donate_button && h.app.preferences.show_discord_button);
     assert!(rect_of("titlebar:kofi").is_none() && rect_of("titlebar:discord").is_some() && rect_of("titlebar:report").is_some());
     h.step(&json!({"click":{"handle":"titlebar:discord:hide"}})).unwrap();
     h.settle();
-    assert!(!h.app.preferences.show_discord_button && rect_of("titlebar:discord").is_none());
+    assert!(!bar_shown(&h, "discord") && rect_of("titlebar:discord").is_none());
+    assert!(h.app.preferences.show_donate_button && h.app.preferences.show_discord_button);
     h.call("ui.prefs", json!({"show_donate_button": true, "show_discord_button": true}));
+    h.settle();
+    assert!(rect_of("titlebar:kofi").is_none() && rect_of("titlebar:discord").is_none(), "legacy visibility cannot undo personal bar hiding");
+    let reset = h.call("engine.execute", json!({"command":"ui.appBarReset","params":{}}));
+    assert_eq!(reset["ok"], true, "{reset}");
     h.settle();
     assert!(rect_of("titlebar:kofi").is_some() && rect_of("titlebar:discord").is_some());
 }
@@ -1934,9 +2207,11 @@ fn an_organizations_policy_says_managed_by_in_the_bar_preferences_and_about() {
     h.settle();
     let badge = rect_of("titlebar:managed").expect("the bar says it is managed");
     let report = rect_of("titlebar:report").unwrap();
-    assert!(badge.right() <= report.left(), "{badge:?} {report:?}");
     let (donate, discord) = (rect_of("titlebar:kofi").unwrap(), rect_of("titlebar:discord").unwrap());
-    assert!(badge.right() < donate.left() && badge.right() < discord.left(), "the badge sits left of the link pills: {badge:?} {donate:?}");
+    // Transients have ordinary End-stack slots; their old position before the links is no longer fixed.
+    for other in [report, donate, discord] {
+        assert!(!badge.intersects(other), "{badge:?} overlaps another bar item {other:?}");
+    }
     assert!(h.widget("Managed by ACME").is_some(), "a wide bar names the organization");
     assert!(!h.app.prefs_window.shell.open);
     h.step(&json!({"click":{"handle":"titlebar:managed"}})).unwrap();
@@ -1957,8 +2232,16 @@ fn an_organizations_policy_says_managed_by_in_the_bar_preferences_and_about() {
         h.call("ui.resize", json!({"width": width, "height": 600}));
         h.settle();
         if let Some(badge) = rect_of("titlebar:managed") {
-            let report = rect_of("titlebar:report").unwrap();
-            assert!(badge.right() <= report.left() && badge.right() <= width, "{width}: {badge:?} {report:?}");
+            assert!(badge.right() <= width, "{width}: {badge:?} leaves the bar");
+            if let Some(report) = rect_of("titlebar:report") {
+                assert!(!badge.intersects(report), "{width}: {badge:?} overlaps Report a bug {report:?}");
+            } else {
+                // A narrow bar may overflow Report a bug, but must keep it reachable through More.
+                h.step(&json!({"click":{"handle":"appbar:overflow"}})).unwrap();
+                h.frames(2);
+                assert!(rect_of("menu:appbar:overflow:report").is_some());
+                h.step(&json!({"key":"Escape"})).unwrap();
+            }
         }
     }
 }
@@ -2008,8 +2291,8 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let button = rect_of("status:navigation").unwrap();
     assert!(rect_of("status:bar").unwrap().contains_rect(button));
     assert!(button.right() < rect_of("status:units").unwrap().left(), "the mapping sits left of the units");
-    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion");
-    assert!(painted_texts(&h).iter().any(|t| t == "Fusion"));
+    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion (Middle pan, Shift orbit)");
+    assert!(painted_texts(&h).iter().any(|t| t == "Fusion (Middle pan, Shift orbit)"));
     h.step(&json!({"click":{"handle":"status:navigation"}})).unwrap();
     h.settle();
     assert_eq!(h.app.menu.target, Target::Navigation);
@@ -2017,13 +2300,17 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let menu = crate::context_menu::items(&h.app, &Target::Navigation);
     let labels: Vec<_> = menu.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels, crate::prefs::NAV_PRESETS.iter().map(|preset| preset.translated_label()).collect::<Vec<_>>());
-    assert_eq!(menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Fusion"]);
-    let list = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_context_menu"))).unwrap();
+    assert!(labels.contains(&"Onshape (Right-drag orbit)"));
+    assert_eq!(
+        menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        ["Fusion (Middle pan, Shift orbit)"]
+    );
+    let list = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
     assert!(list.bottom() <= button.top() + 0.5 && list.top() >= 0.0, "{list:?} {button:?}");
     // Each mapping, picked from the menu, sets what Preferences › Navigation sets for it.
     for preset in crate::prefs::NAV_PRESETS {
         let mut expected = h.app.preferences.clone();
-        crate::prefs::choose_nav_preset(&mut expected, preset);
+        expected.navigation.choose_preset(preset);
         if h.app.viewport.context_menu.is_none() {
             h.step(&json!({"click":{"handle":"status:navigation"}})).unwrap();
             h.settle();
@@ -2094,6 +2381,36 @@ fn a_larger_interface_scale_in_a_narrow_window_keeps_drawing() {
     }
     h.frames(3);
     assert!(h.app.viewport.rect.unwrap().is_positive());
+}
+
+#[test]
+fn history_centres_its_buttons_in_a_side_column_but_not_in_the_bottom_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.history_play_button = true;
+    h.call("ui.resize", json!({"width":1280,"height":800}));
+    // Play is the middle one of the five buttons.
+    let play = |h: &Harness| {
+        let card = h.app.shell.history.expect("the History is drawn");
+        (crate::scenario::handle_at("history:play").expect("Play is drawn") - card.center_top(), card)
+    };
+    for _ in 0..2 {
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        h.frames(8);
+        let (at, card) = play(&h);
+        assert!(at.x.abs() < 1.0, "a side column centres Play: {at:?} in {card:?}");
+        // The bottom row as the 2D Timeline, made so narrow that its buttons wrap below the header.
+        h.app.run("view.history_layout", json!({"dock":"bottom"})).unwrap();
+        h.app.preferences.timeline_2d = true;
+        h.frames(8);
+        h.app.run_panel_command("panel.resize", &json!({"target":{"type":"instance","id":"history"},"size":{"width":300,"height":300}})).unwrap();
+        h.frames(8);
+        let (at, card) = play(&h);
+        assert!(card.width() < 320.0 && at.y > crate::panel_runtime::HostMetrics::default().header_height, "the buttons wrap: {at:?} in {card:?}");
+        assert!(at.x > 20.0, "the bottom row keeps its buttons at the end: {at:?} in {card:?}");
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+    }
 }
 
 #[test]

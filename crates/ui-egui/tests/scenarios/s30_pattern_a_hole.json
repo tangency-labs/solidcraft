@@ -110,7 +110,7 @@
   }
  },
  {
-  "click": {"handle": "dialog:Spacing"}
+  "click": {"handle": "dialog:ui.pattern_pitch"}
  },
  {
   "key": "A",

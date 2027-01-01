@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, find, find_within};
 use crate::{Sel, Session};
@@ -24,15 +25,15 @@ fn pattern(text: &str) -> Pattern {
 fn assembly() -> Session {
     let mut s = Session::default();
     let script = json!({"commands": [
-        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate"}},
+        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate", "name": "Shape A"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt holes"}},
         {"command": "sketch.circle.center", "params": {"center": [40, 20], "diameter": 22}},
         {"command": "sketch.finish", "params": {}},
         {"command": "construct.plane.offset", "params": {"base": "XY", "offset": 150, "name": "Bolt line"}},
         {"command": "component.create", "params": {"name": "Column"}},
-        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web"}},
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web", "name": "Shape B"}},
         {"command": "component.create", "params": {"name": "Bolt M20", "parent": "Column"}},
-        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank"}},
+        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank", "name": "Shape C"}},
         {"command": "component.activate", "params": {"component": "Column"}},
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "translate": [0, 0, 120]}},
         {"command": "component.activate", "params": {"component": "root"}},
@@ -40,7 +41,7 @@ fn assembly() -> Session {
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [150, 0, -60]}},
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [190, 0, -60]}},
         {"command": "component.create", "params": {"name": "Washer M20"}},
-        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer"}},
+        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer", "name": "Shape D"}},
         {"command": "component.activate", "params": {"component": "root"}}
     ]});
     if let Err(e) = s.run_script(&script) {
@@ -85,6 +86,24 @@ fn the_matched_part_of_a_name_is_marked() {
     assert_eq!(span("x", "İx"), Some(2..3));
     assert_eq!(span("bolt", "Washer"), None);
     assert_eq!(span("*:1", "Bolt M20:1"), None);
+}
+
+/// A name can hold an accent as a mark of its own (macOS often stores file names that way, and
+/// names taken from files keep them), while typing gives the one composed letter.
+#[test]
+fn accents_stored_as_separate_marks_are_found() {
+    let name = "Geha\u{308}use 1"; // "Gehäuse 1", decomposed
+    for text in ["häuse", "GEHÄUSE", "geh?use*", "ha\u{308}use"] {
+        assert!(pattern(text).matches(name), "{text}");
+    }
+    assert!(!pattern("gehause").matches(name), "an accent still counts");
+    assert!(pattern("a\u{308}").matches("Gehäuse"), "a decomposed query finds a composed name");
+    assert_eq!(pattern("häu").span(name), Some(2..7));
+    assert_eq!(pattern("se 1").span(name), Some(7..11));
+    // Hangul kept as its jamo.
+    let jamo = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"; // "한글"
+    assert!(pattern("한글").matches(jamo));
+    assert_eq!(pattern("글").span(jamo), Some(9..18));
 }
 
 #[test]
@@ -240,15 +259,31 @@ fn kinds_narrow_a_search_and_alone_list_everything_of_a_kind() {
 #[test]
 fn every_kind_is_counted_whatever_is_listed() {
     let s = assembly();
-    // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint.
+    // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint, no canvas.
     let counts = |search: &crate::browser_find::Search| Kind::ALL.map(|k| search.count(k));
     let all = find(&s, Some(&pattern("bolt")), &[]);
-    assert_eq!(counts(&all), [6, 6, 1, 1, 0]);
+    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
     let bodies = find(&s, Some(&pattern("bolt")), &[Kind::Body]);
-    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0]));
-    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0]);
+    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
     // No text: every kind the design has.
-    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1]);
+    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0, 10, 0, 0, 0]);
+}
+
+#[test]
+fn joint_origin_search_distinguishes_a_joint_with_the_same_name() {
+    let mut s = assembly();
+    run(&mut s, "joint.origin", json!({"name":"Washer seat","occurrence":0,"point":[2,3,4]}));
+    let results = run(&mut s, "browser.find", json!({"text":"seat","kinds":["joint"]}));
+    assert_eq!(results["total"], 2);
+    let joint = &results["found"][0];
+    assert_eq!(joint["key"], s.doc.assembly.joints[0].id.to_string());
+    assert!(joint.get("item").is_none());
+    let origin = &results["found"][1];
+    assert_eq!(origin["key"], "joint-origin:Washer seat");
+    assert_eq!(origin["item"], json!({"type":"joint_origin","name":"Washer seat"}));
+    run(&mut s, "select.set", json!({"items":[origin["item"]]}));
+    assert_eq!(s.selection, [Sel::JointOrigin { name: "Washer seat".into() }]);
 }
 
 #[test]
@@ -318,7 +353,8 @@ fn browser_find_checks_its_params() {
         json!({"kinds": "body"}),
         json!({"kinds": ["bodies"]}),
         json!({"kinds": [1]}),
-        json!({"kinds": ["body", "body", "body", "body", "body", "body"]}),
+        // one more than there are kinds
+        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body", "body", "body", "body"]}),
         json!({"text": null, "kinds": null}),
         json!({"text": "bolt", "kinds": [null]}),
     ] {
@@ -362,17 +398,17 @@ fn a_body_removed_later_is_not_found_while_a_sketch_is_edited() {
 #[test]
 fn construction_axes_and_points_are_found_and_select_as_their_rows() {
     let mut s = Session::default();
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
-    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
-    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}));
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}))["feature"].as_u64();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64();
+    let peg = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}))["feature"].as_u64();
     let found = find(&s, None, &[Kind::Construction]);
     let items: Vec<(&str, Option<Sel>)> = found.found.iter().map(|f| (f.name.as_str(), f.item.clone())).collect();
     assert_eq!(
         items,
         [
-            ("Shelf", Some(Sel::Plane { name: "Shelf".into() })),
-            ("Spine", Some(Sel::Axis { name: "Spine".into() })),
-            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into() })),
+            ("Shelf", Some(Sel::Plane { name: "Shelf".into(), feature: shelf })),
+            ("Spine", Some(Sel::Axis { name: "Spine".into(), feature: spine })),
+            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into(), feature: peg })),
         ]
     );
     assert_eq!(names(&s, "peg", &[]), [(Kind::Construction, "Peg".to_string(), vec![])]);
@@ -398,4 +434,172 @@ fn a_feature_after_the_history_marker_is_not_found() {
     let found = names(&s, "sketch", &[]);
     assert_eq!(found.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>(), ["Early sketch"]);
     assert!(names(&s, "late", &[]).is_empty());
+}
+
+/// Canvases are found by name, counted per kind, listed before folders in browser order, and
+/// filtered with `kinds: ["canvas"]`.
+#[test]
+fn canvases_are_found_counted_and_filtered_by_kind() {
+    let mut s = Session::default();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::tests::image_file(&png);
+    let front =
+        run(&mut s, "canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}))["canvas"].as_u64().unwrap();
+    let side = run(&mut s, "canvas.insert", json!({"path": data, "plane": "XZ", "width": 80, "name": "Side blueprint"}))["canvas"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Front housing"}));
+
+    let all_canvases = find(&s, None, &[Kind::Canvas]);
+    assert_eq!(all_canvases.total, 2);
+    assert_eq!(all_canvases.count(Kind::Canvas), 2);
+    assert_eq!(all_canvases.count(Kind::Body), 1);
+    assert_eq!(
+        all_canvases.found.iter().map(|f| (f.kind, f.name.as_str(), f.key.as_str(), f.item.is_none())).collect::<Vec<_>>(),
+        [(Kind::Canvas, "Front blueprint", front.to_string().as_str(), true), (Kind::Canvas, "Side blueprint", side.to_string().as_str(), true),]
+    );
+
+    // Canvases appear before Bodies in browser order.
+    let front_hits = find(&s, Some(&pattern("front")), &[]);
+    assert_eq!(front_hits.total, 2);
+    assert_eq!(front_hits.found[0].kind, Kind::Canvas);
+    assert_eq!(front_hits.found[1].kind, Kind::Body);
+
+    // `browser.find` accepts `"canvas"` in `kinds`.
+    let listed = run(&mut s, "browser.find", json!({"text": "side", "kinds": ["canvas"]}));
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["found"][0]["kind"], "canvas");
+    assert_eq!(listed["found"][0]["name"], "Side blueprint");
+    assert_eq!(listed["found"][0]["key"], side.to_string());
+    assert!(listed["found"][0].get("item").is_none());
+}
+
+/// Welds and their symbols are found by number, by type and by label, in the group that holds them;
+/// a symbol deleted from the model is not.
+#[test]
+fn welds_and_their_symbols_are_found_by_number_type_and_label() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let mut spot = |x: u32| {
+        let picks = json!({"point": [{"point": [x, 20, 30]}]});
+        run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": picks}))["id"].as_u64().unwrap()
+    };
+    let (one, two) = (spot(20), spot(60));
+    let group = run(&mut s, "browser.group", json!({"folder": "welds", "name": "Frame", "items": [two.to_string()]}))["group"].as_u64().unwrap();
+    let found = |s: &Session, text: &str| -> Vec<(Kind, u64)> {
+        find(s, Pattern::new(text).as_ref(), &[]).found.iter().map(|f| (f.kind, f.key.parse().unwrap())).collect()
+    };
+    let both = |id: u64| vec![(Kind::Weld, id), (Kind::WeldSymbol, id)];
+    // The Welds folder's rows, then the Weld Symbols'.
+    assert_eq!(found(&s, "spot"), [(Kind::Weld, one), (Kind::Weld, two), (Kind::WeldSymbol, one), (Kind::WeldSymbol, two)]);
+    assert_eq!(found(&s, "w2"), both(two));
+    assert_eq!(found(&s, "w2 spot"), both(two));
+    // A weld that holds a weld-on part is found by the part and its size (W207), no longer by its type.
+    let as_it_was = s.doc.welds[1].settings.clone();
+    s.doc_mut().welds[1].settings.weld_type = "stud".into();
+    s.doc_mut().welds[1].settings.on_part = Some(serde_json::from_value(json!({"what": "nut", "name": "M8 ISO 21670"})).unwrap());
+    assert_eq!(found(&s, "nut m8"), both(two));
+    assert!(found(&s, "w2 stud").is_empty());
+    s.doc_mut().welds[1].settings = as_it_was;
+    // A weld with a label is listed under it, and still found by its number.
+    s.doc_mut().welds[1].label = Some("Rail".into());
+    assert_eq!(found(&s, "rail"), both(two));
+    assert_eq!(found(&s, "w2"), both(two));
+    run(&mut s, "weld.symbol.delete", json!({"ids": [one]}));
+    assert_eq!(found(&s, "w1"), [(Kind::Weld, one)]);
+    let listed = run(&mut s, "browser.find", json!({"text": "rail", "kinds": ["weld", "weld_symbol"]}));
+    assert_eq!(listed["total"], 2);
+    assert_eq!(listed["found"][0]["groups"], json!([group]));
+    assert!(listed["found"][1].get("groups").is_none(), "the symbols have groups of their own");
+}
+
+#[test]
+fn features_are_searchable_by_name_and_kind_in_each_placement() {
+    let mut s = assembly();
+    let result = run(&mut s, "browser.find", json!({"text":"shape c", "kinds":["feature"]}));
+    assert_eq!(result["total"], 6);
+    let feature = s.doc.find_feature("Shape C").unwrap().id;
+    let found = result["found"].as_array().unwrap();
+    assert!(found.iter().all(|row| row["kind"] == "feature" && row["item"] == json!({"type":"feature","id":feature})));
+    let paths: std::collections::HashSet<_> = found.iter().map(|row| row["path"].to_string()).collect();
+    assert_eq!(paths.len(), 6);
+}
+
+#[test]
+fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+    let fasteners = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Fasteners", "items": ["Body1"]}))["group"].as_u64().unwrap();
+    let bolts = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Hex Bolts", "parent": fasteners}))["group"].as_u64().unwrap();
+    let sketch_group = run(&mut s, "browser.group", json!({"folder": "sketches", "name": "Layout Sketches"}))["group"].as_u64().unwrap();
+
+    // Exact #26235 repro: searching for the group name finds the group.
+    let direct = run(&mut s, "browser.find", json!({"text": "Fasteners"}));
+    assert_eq!(direct["total"], 1, "{direct}");
+    assert_eq!(direct["found"][0]["kind"], "group");
+    assert_eq!(direct["found"][0]["name"], "Fasteners");
+    assert_eq!(direct["found"][0]["key"], fasteners.to_string());
+    assert!(direct["found"][0].get("item").is_none());
+
+    // Filtering by kinds: ["group"] lists every group across folders.
+    let only_groups = run(&mut s, "browser.find", json!({"kinds": ["group"]}));
+    assert_eq!(only_groups["total"], 3, "{only_groups}");
+    let keys: Vec<String> = only_groups["found"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect();
+    assert_eq!(keys, [fasteners.to_string(), bolts.to_string(), sketch_group.to_string()]);
+
+    // Groups inside a placed component are returned per occurrence with the placement path.
+    let created = run(&mut s, "component.create", json!({"name": "Bracket"}));
+    let comp = created["component"].as_u64().unwrap();
+    let occ1 = created["occurrence"].as_u64().unwrap();
+    let hardware = run(&mut s, "browser.group", json!({"component": comp, "folder": "bodies", "name": "Hardware"}))["group"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": "Bracket", "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+
+    let placed = run(&mut s, "browser.find", json!({"text": "hard*", "kinds": ["group"]}));
+    assert_eq!(placed["total"], 2, "{placed}");
+    let found = placed["found"].as_array().unwrap();
+    let hardware_key = hardware.to_string();
+    assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
+    assert_eq!(found[0]["path"], json!([occ1]));
+    assert_eq!(found[1]["path"], json!([occ2]));
+
+    // #28059: `"components"` groups are searchable by name and kind too.
+    let comp_group = run(&mut s, "browser.group", json!({"folder": "components", "name": "Mounted Brackets", "items": [occ1.to_string()]}))["group"]
+        .as_u64()
+        .unwrap();
+    let comp_found = run(&mut s, "browser.find", json!({"text": "Mounted", "kinds": ["group"]}));
+    assert_eq!(comp_found["total"], 1, "{comp_found}");
+    assert_eq!(comp_found["found"][0]["key"], comp_group.to_string());
+    assert_eq!(comp_found["found"][0]["path"], json!([]));
+}
+
+/// #28547: a grouped item says which groups hold it, and a key that names nothing in the
+/// folder is refused instead of making an empty group.
+#[test]
+fn a_grouped_item_names_its_groups_and_an_unknown_key_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Body2"}));
+    let frame = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Frame"}))["group"].as_u64().unwrap();
+    let rails =
+        run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Rails", "parent": frame, "items": ["Body1"]}))["group"].as_u64().unwrap();
+
+    let found = run(&mut s, "browser.find", json!({"kinds": ["body", "group"]}));
+    let groups_of = |name: &str| found["found"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().get("groups").cloned();
+    assert_eq!(groups_of("Body1"), Some(json!([frame, rails])), "{found}");
+    assert_eq!(groups_of("Rails"), Some(json!([frame])), "{found}");
+    assert_eq!(groups_of("Body2"), None, "{found}");
+    assert_eq!(groups_of("Frame"), None, "{found}");
+
+    let before = s.doc.browser_groups.clone();
+    for (command, params) in [
+        ("browser.group", json!({"folder": "bodies", "items": ["Body2", "Nothing"]})),
+        ("browser.group", json!({"folder": "sketches", "items": ["Body2"]})),
+        ("browser.move", json!({"folder": "bodies", "items": ["Nothing"], "group": frame})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("component 0 has no"), "{command} {params}: {e}");
+    }
+    assert_eq!(s.doc.browser_groups, before, "nothing changed");
 }

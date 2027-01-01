@@ -8,6 +8,10 @@
 // the download instead of mixing into the kept build. A new build changes this file, so the
 // browser installs the new worker, which keeps the whole new build before taking over.
 //
+// A large file (the app's wasm) is listed with the SHA-256 of each of its `parts` too, and is kept
+// part by part, so it is never in memory whole: Safari needed three times the file's size to keep it
+// in one piece, and a phone ended the page (#42290). `stored` puts the parts together again.
+//
 // A launch only ever starts a build whose every file is kept, so a half-downloaded update can't
 // break it. It asks for `build.json` (waiting at most NAVIGATE_TIMEOUT_MS): offline, slow or
 // unchanged, the kept build starts; when a new build is deployed, it is downloaded first
@@ -51,6 +55,9 @@ const PAGE_LOADING_MS = 10 * 60 * 1000;
 
 const url = (file) => new URL(file, self.registration.scope).href;
 const has = (name, entry) => caches.match(url(entry), { cacheName: name }).then(Boolean);
+/** A kept build holds its whole app: COMPLETE, or kept by an earlier worker that left the separate
+ * Forms worker's files for later ("build-usable"); this build has none. */
+const whole = async (name) => (await has(name, COMPLETE)) || has(name, "build-usable");
 
 /** Run `fn` while using the cache `name`: it isn't deleted meanwhile. */
 const using = (name, fn) => navigator.locks.request(name, { mode: "shared" }, fn);
@@ -61,9 +68,78 @@ const drop = (name, unwanted) =>
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** The answer for a file, fetched with HTTP cache mode `mode`. */
+async function ask(file, mode, signal) {
+  const response = await fetch(new Request(url(file), { cache: mode }), { signal });
+  if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+  return response;
+}
+
+/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
+async function download(file, sha256, mode, signal) {
+  const response = await ask(file, mode, signal);
+  const body = await response.arrayBuffer();
+  if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
+  return [body, response.headers];
+}
+
+/** Where part `i` of the file at `at` is kept (index.html writes the same entries). */
+const part = (at, i) => `${at}~part/${i}`;
+
+/** Keep a large file as it arrives, each part once its SHA-256 is this build's. */
+async function keepParts(cache, { file, parts, part_size: size }, response) {
+  const headers = { "Content-Type": response.headers.get("Content-Type") || "" };
+  const reader = response.body.getReader(), buffer = new Uint8Array(size);
+  let filled = 0, i = 0;
+  const put = async () => {
+    const bytes = buffer.subarray(0, filled);
+    if (hex(await crypto.subtle.digest("SHA-256", bytes)) !== parts[i]) throw new Error(`${file}: not this build's`);
+    await cache.put(part(url(file), i), new Response(bytes, { headers }));
+    i += 1;
+    filled = 0;
+  };
+  try {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) {
+      for (let rest = read.value; rest.length; ) {
+        const some = rest.subarray(0, size - filled);
+        buffer.set(some, filled);
+        filled += some.length;
+        rest = rest.subarray(some.length);
+        if (filled === size) await put();
+      }
+    }
+    if (filled) await put();
+    if (i !== parts.length) throw new Error(`${file}: incomplete`);
+  } catch (error) {
+    reader.cancel().catch(() => {});
+    throw error;
+  }
+}
+
 /**
- * Keep every file of a build (an earlier partial download is resumed); resolves to its cache's
- * name. The first file that fails cancels the others.
+ * The kept copy of `request`'s file in the cache `name`, its parts put together. Only a complete build
+ * has all of them. A `Blob`, not a stream: with a stream, `web-offline-test` met #14591 more often.
+ */
+async function stored(request, name) {
+  const kept = await caches.match(request, { cacheName: name, ignoreSearch: true });
+  if (kept) return kept;
+  const at = request.url.split(/[?#]/)[0];
+  const find = (i) => caches.match(part(at, i), { cacheName: name });
+  if (!(await find(0))) return undefined;
+  // In use while it is read: without a part that is deleted meanwhile, the file would look whole.
+  return using(name, async () => {
+    let next = await find(0), i = 0;
+    if (!next || !(await whole(name))) return undefined;
+    const headers = next.headers, parts = [];
+    for (; next; next = await find(++i)) parts.push(await next.blob());
+    return new Response(new Blob(parts), { headers });
+  });
+}
+
+/**
+ * Keep every file of a build (an earlier partial download is resumed, and what a first visit's page
+ * already kept is used: index.html puts only files with this build's SHA-256 here); resolves to
+ * its cache's name. The first file that fails cancels the others.
  */
 function keep(version, files) {
   const name = CACHE_PREFIX + version;
@@ -73,15 +149,22 @@ function keep(version, files) {
     if (await has(name, COMPLETE)) return name;
     const cancel = new AbortController();
     const results = await Promise.allSettled(
-      files.map(async ({ file, sha256 }) => {
+      files.map(async (listed) => {
+        const { file, sha256, parts } = listed;
         try {
           if (await cache.match(url(file))) return;
-          // `no-cache`: revalidate with the server, so a stale HTTP-cached page never mixes builds.
-          const response = await fetch(new Request(url(file), { cache: "no-cache" }), { signal: cancel.signal });
-          if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
-          const body = await response.arrayBuffer();
-          if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
-          await cache.put(url(file), new Response(body, { headers: response.headers }));
+          if (parts) {
+            // Parts are kept in order: with the last one, all are there.
+            if (await cache.match(part(url(file), parts.length - 1))) return;
+            const from = async (mode) => keepParts(cache, listed, await ask(file, mode, cancel.signal));
+            return await from("force-cache").catch(() => from("no-cache"));
+          }
+          // The browser's HTTP cache first (the page has just loaded most files), which saves asking
+          // the server. A copy only counts when its SHA-256 is this build's, so a stale one never mixes
+          // builds; anything else is revalidated with the server (`no-cache`).
+          const cached = await download(file, sha256, "force-cache", cancel.signal).catch(() => null);
+          const [body, headers] = cached || (await download(file, sha256, "no-cache", cancel.signal));
+          await cache.put(url(file), new Response(body, { headers }));
         } catch (error) {
           cancel.abort();
           throw error;
@@ -131,7 +214,7 @@ async function inUse() {
 async function sweep() {
   for (const name of await caches.keys()) {
     if (!name.startsWith(CACHE_PREFIX) || name === CACHE) continue;
-    await drop(name, async () => !(await has(name, COMPLETE)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
+    await drop(name, async () => !(await whole(name)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
   }
 }
 
@@ -235,16 +318,28 @@ async function launchOrKept(event) {
   return page;
 }
 
-/** A page's files come from the build it started, else the network. */
+/** A page's files (and its workers') come from the build it started, else the network. */
 async function asset(event) {
   const build = await startedBy(event.clientId).catch(() => null);
+  // A dedicated worker a page starts (the Forms compute worker, which runs the page's own wasm) gets
+  // its files from the page's build too.
+  if (event.request.destination === "worker" && event.resultingClientId && build) await started(event.resultingClientId, build).catch(() => {});
+  if (build && build !== NETWORK) {
+    const kept = await stored(event.request, build);
+    if (kept) return kept;
+  }
+  // A worker whose page isn't known (a browser that doesn't say which worker a worker script
+  // starts): this service worker's build's copy, else the network. The app's script is named after
+  // its contents, so its copy is the page's own.
+  if (!build && (await self.clients.get(event.clientId).catch(() => null))?.type === "worker") {
+    return (await stored(event.request, CACHE)) || fetch(event.request);
+  }
   // A page whose build is not known, or whose build's copy is gone, would get another build's files
   // (a mixed page that never starts). It fails visibly instead: reloading starts a whole build.
   if (!build || (build !== NETWORK && !(await caches.has(build)))) {
     return new Response("This page's version of the app is no longer kept. Reload the page.", { status: 503, headers: { "Content-Type": "text/plain" } });
   }
-  const kept = build === NETWORK ? null : await caches.match(event.request, { cacheName: build, ignoreSearch: true });
-  return kept || fetch(event.request);
+  return fetch(event.request);
 }
 
 self.addEventListener("fetch", (event) => {

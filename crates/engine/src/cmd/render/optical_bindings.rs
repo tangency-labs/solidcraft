@@ -24,8 +24,10 @@ fn resolve_each<T>(
     let mut result = Vec::new();
     result.try_reserve_exact(bindings.len()).map_err(|_| bad(command, "optical request allocation failed"))?;
     for binding in bindings.iter() {
-        let name = identities.get(&binding.target).ok_or_else(|| bad(command, "saved optical target changed; explicit rebinding required"))?;
-        let index = visible.get(name.as_str()).ok_or_else(|| bad(command, "saved optical target is hidden or absent"))?;
+        let name = identities
+            .get(&binding.target)
+            .ok_or_else(|| super::stale_target(command, "optical", &binding.target, "changed; explicit rebinding required"))?;
+        let index = visible.get(name.as_str()).ok_or_else(|| super::stale_target(command, "optical", &binding.target, "is hidden or absent"))?;
         result.push(convert(*index, name, binding.optics)?);
     }
     Ok(result)
@@ -155,7 +157,7 @@ mod tests {
         let saved = s.doc.to_json();
         assert_eq!(s.doc.features, geometry);
         assert_eq!(s.doc.materials, physical);
-        let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+        let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
         assert_eq!(reopened.render, s.doc.render);
         let scene = crate::product_scene::extract(&s).unwrap();
         assert_eq!(resolve(&s, &scene, &s.doc.render.setups["Studio"].optics, "check").unwrap().len(), 1);
@@ -210,7 +212,7 @@ mod tests {
             s.doc.render.setups["CPU glass"].optics.iter().next().unwrap().optics.boundary,
             solidcraft_doc::render_optics::OpticalBoundary::ClosedMesh
         );
-        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
         assert_eq!(reopened.render, s.doc.render);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(*s.doc, *before);

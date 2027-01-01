@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::OccurrenceTree;
 use crate::*;
@@ -71,6 +71,7 @@ fn occurrence(id: u64, component: u64, parent: u64) -> Occurrence {
         parent,
         name: format!("C{component}:{id}"),
         transform: rigid(t, Vec3::ZERO, Vec3::Z, 0.01 * id as f64),
+        base_transform: None,
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
@@ -113,12 +114,15 @@ fn shapes() -> Vec<(&'static str, Document)> {
     ]
 }
 
+/// For every document of `shapes`, the tree gives the placements the scan gave, in the same
+/// order, and `inside_component` answers as its scan did. That second check tries every pair of
+/// ids, so a shape of a hundred occurrences or more is left out of it.
 #[test]
 fn the_walk_is_the_scanning_walk_for_every_shape() {
     for (name, doc) in shapes() {
         let walked = doc.placements();
         assert_eq!(walked, scanning_placements(&doc), "{name}");
-        assert_eq!(OccurrenceTree::new(&doc).placements_with(|o| o.transform), walked, "{name}");
+        assert_eq!(OccurrenceTree::new(&doc).placements_with(|_, o| o.transform), walked, "{name}");
         if doc.occurrences.len() < 100 {
             assert_eq!(same_inside(&doc), Ok(()), "{name}");
         }
@@ -150,11 +154,13 @@ fn children_are_listed_in_document_order() {
     assert!(ids(2).is_empty());
 }
 
+/// `placements_with` places each occurrence by the transform its caller gives for it, not by
+/// the occurrence's own, and what is inside a moved occurrence moves with it.
 #[test]
 fn a_walk_uses_the_transform_it_is_given() {
     let doc = with(vec![occurrence(1, 1, 0), occurrence(2, 2, 1)]);
     let moved = rigid(Vec3::new(0.0, 0.0, 9.0), Vec3::ZERO, Vec3::Z, 0.0);
-    let walked = OccurrenceTree::new(&doc).placements_with(|o| if o.id == 1 { moved } else { o.transform });
+    let walked = OccurrenceTree::new(&doc).placements_with(|_, o| if o.id == 1 { moved } else { o.transform });
     let child = &doc.occurrences[1].transform;
     assert_eq!(walked[1], (1, vec![1], moved));
     assert_eq!(walked[2], (2, vec![1, 2], mat_mul(&moved, child)));
@@ -252,4 +258,50 @@ fn benchmark_placements_walk() {
             );
         }
     }
+}
+
+#[test]
+fn completeness_matches_the_children_of_every_reached_placement() {
+    for (name, doc) in shapes() {
+        let tree = OccurrenceTree::new(&doc);
+        let walked = doc.placements();
+        let children: usize = walked.iter().map(|(component, ..)| tree.children(*component).len()).sum();
+        assert_eq!(doc.placements_complete(), walked.len() == 1 + children, "{name}");
+    }
+}
+
+#[test]
+fn completeness_depends_on_which_parents_still_have_children() {
+    assert!(assembly(369, 270, 0).placements_complete()); // 100,000 including the root.
+    let mut doc = assembly(250, 399, 0);
+    assert!(doc.placements_complete()); // 100,001, but only leaves are pending.
+    assert!(!assembly(251, 399, 0).placements_complete());
+
+    // There are exactly 100,000 placements before the final parent expands its 399 leaves.
+    let mut exact = assembly(250, 399, 0);
+    exact.occurrences.extend((0..398).map(|i| occurrence(1000 + i, 500, 0)));
+    assert!(exact.placements_complete());
+    exact.occurrences.push(occurrence(1398, 500, 0));
+    assert!(!exact.placements_complete());
+
+    // Visit a small branch first, so the last big group still fits into the walk.
+    let small = doc.occurrences.len();
+    doc.occurrences.push(occurrence(1000, 500, 0));
+    doc.occurrences.push(occurrence(1001, 501, 500));
+    assert!(doc.placements_complete());
+    // The same occurrences in a different order leave the small branch unexpanded.
+    doc.occurrences.swap(0, small);
+    assert!(!doc.placements_complete());
+}
+
+#[test]
+fn the_walk_says_when_it_stopped_short() {
+    let complete = |doc: &Document| OccurrenceTree::new(doc).walk_from(0, |_, o| o.transform).1;
+    assert!(complete(&chain(64)) && complete(&chain(65)), "the deepest walked level has no children");
+    assert!(!complete(&chain(66)), "a branch left past the depth cap");
+    let (_, wide) = shapes().pop().unwrap();
+    assert!(!complete(&wide), "stopped at MAX_PLACEMENTS");
+    assert!(wide.all_placements_within(0).is_none());
+    // Below the root the same walk is complete when the subtree is.
+    assert_eq!(chain(66).all_placements_within(10).map(|p| p.len()), Some(57));
 }

@@ -113,12 +113,20 @@ pub const SETTLE_AFTER_SECONDS: f64 = 0.25;
 /// How far a reading may wander, in calibrated units, and still count as not changing.
 pub const SETTLE_WANDER: i16 = 3;
 
-/// Drops readings that have stopped changing close to the dead zone: a hand leaning on the cap
-/// pushes it a little and holds it there, which shouldn't creep the view, while a push meant to
-/// move it keeps changing or goes further. Past [`SETTLE_SHARE`] a steady reading is a held push
-/// and stays. Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`]
-/// device once a frame: a trackball's slow roll is a steady reading that is meant, and a device
-/// without a calibration is read as it reports.
+/// Drops a reading that has stopped changing close to the dead zone on every axis: a hand leaning
+/// on the cap, or a cap that sprang back a little off its rest, pushes it a little and holds it
+/// there, which shouldn't creep the view, while a push meant to move it keeps changing or goes
+/// further. Past [`SETTLE_SHARE`] a steady reading is a held push and stays.
+///
+/// The cap is one thing: while any axis is in use (past the band, or still changing), every axis
+/// is kept, however small and steady, so a gentle pan held through a turn keeps panning and a
+/// gentle turn held through a pan keeps turning (#32226). Only when all six are quiet does the
+/// reading drop to rest, within [`SETTLE_AFTER_SECONDS`]: a brief, slight drift once the hand is
+/// off, quickly corrected, is the price of never cutting a motion that is meant.
+///
+/// Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`] device
+/// once a frame: a trackball's slow roll is a steady reading that is meant, and a device without a
+/// calibration is read as it reports.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Settle {
     last: [i16; 6],
@@ -131,15 +139,23 @@ impl Settle {
     pub fn filter(&mut self, reading: [i16; 6], seconds: f64) -> [i16; 6] {
         let seconds = if seconds.is_finite() { seconds.clamp(0.0, 1.0) } else { 0.0 };
         let band = (SETTLE_SHARE * f64::from(FULL_SCALE)).round() as i32;
-        std::array::from_fn(|axis| {
-            let value = reading[axis];
+        for (axis, &value) in reading.iter().enumerate() {
             if (i32::from(value) - i32::from(self.last[axis])).abs() <= i32::from(SETTLE_WANDER) {
                 self.steady[axis] += seconds;
             } else {
                 (self.last[axis], self.steady[axis]) = (value, 0.0);
             }
-            if i32::from(value).abs() <= band && self.steady[axis] >= SETTLE_AFTER_SECONDS { 0 } else { value }
-        })
+        }
+        let band_sq = i64::from(band) * i64::from(band);
+        let square = |values: &[i16]| values.iter().map(|&v| i64::from(v) * i64::from(v)).sum::<i64>();
+        // In use: an axis past the band or still changing, or a push past the band spread over a
+        // group's axes (a diagonal of two small values). Translation and rotation are measured
+        // apart, as their units are, but either keeps the whole reading (#32226).
+        let axis_active =
+            reading.iter().zip(self.steady).any(|(&value, steady)| value != 0 && (i32::from(value).abs() > band || steady < SETTLE_AFTER_SECONDS));
+        let active = axis_active || square(&reading[0..3]) > band_sq || square(&reading[3..6]) > band_sq;
+        // Not in use: every axis that isn't 0 is within the band and has stayed put, so all drop.
+        if active { reading } else { [0; 6] }
     }
 }
 
@@ -339,7 +355,21 @@ impl Recording {
     /// How far raw axis `source` went from `rest` with a hand on the cap: the [`TOUCH_PERCENTILE`]th
     /// of its distances, so the jolt of a few frames doesn't count; 0 without readings.
     fn touch_wander(&self, source: usize, rest: f64) -> f64 {
-        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| (f64::from(value) - rest).abs()).collect();
+        self.touch_percentile(source, |value| (value - rest).abs())
+    }
+
+    /// How far raw axis `source` went below and above `rest` with a hand on the cap: each way the
+    /// [`TOUCH_PERCENTILE`]th of its distances that way, a reading on the other side counting as
+    /// none. A hand leaning one way then doesn't hide a push the other way, which can be shorter
+    /// than the lean on a device that goes further one way; 0 without readings.
+    fn touch_range(&self, source: usize, rest: f64) -> [f64; 2] {
+        [self.touch_percentile(source, |value| (rest - value).max(0.0)), self.touch_percentile(source, |value| (value - rest).max(0.0))]
+    }
+
+    /// The [`TOUCH_PERCENTILE`]th of `distance` over raw axis `source`'s readings with a hand on
+    /// the cap; 0 without readings.
+    fn touch_percentile(&self, source: usize, distance: impl Fn(f64) -> f64) -> f64 {
+        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| distance(f64::from(value))).collect();
         away.sort_by(f64::total_cmp);
         let index = (away.len() as f64 * TOUCH_PERCENTILE).ceil() as usize;
         index.checked_sub(1).and_then(|index| away.get(index)).copied().unwrap_or(0.0)
@@ -559,11 +589,10 @@ pub enum Stage {
 /// The guided calibration: it records the cap at rest, then each of [`STEPS`] in turn, and moves
 /// on by itself, so the user's hand stays on the cap. A step is done once the cap has been held
 /// out for [`HOLD_SECONDS`] in one go and let go. Before calibration nothing says how far a raw
-/// axis goes, so "held out" only means some raw axis is at least twice as far from rest as it
-/// wandered at rest, each axis measured against its own wander: the least [`Recording::solve`]
-/// accepts. So whatever the solver would accept can be recorded, a noisy axis doesn't hold up a
-/// quiet one, and the solver judges whether each direction went far enough. "Let go" means every
-/// raw axis is back within its rest wander, or the reading has gone steady close to rest
+/// axis goes. A push must move at least one axis beyond what a hand resting on the cap did,
+/// and at least twice as far from rest as that axis wandered with hands off. A noisy axis
+/// doesn't hold up a quiet one. "Let go" means every axis is back within its rest or touch
+/// wander, or the reading has gone steady close to rest
 /// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]).
 ///
 /// A trackball can't be held out: its reading is a speed, back at rest whenever the ball stops,
@@ -576,6 +605,9 @@ pub struct Wizard {
     stage: Stage,
     kind: Kind,
     recording: Recording,
+    /// How far below and above rest a resting hand moved each raw axis. Zero for a trackball,
+    /// which skips Touch.
+    touch_range: [[f64; 2]; 6],
     /// Seconds spent in the current stage: at rest, or held out.
     seconds: f64,
     /// The dead zone the user set while calibrating, which the result carries.
@@ -608,6 +640,7 @@ impl Default for Wizard {
             stage: Stage::Rest,
             kind: Kind::default(),
             recording: Recording::default(),
+            touch_range: [[0.0; 2]; 6],
             seconds: 0.0,
             dead_zone_share: 0.0,
             run: Samples::default(),
@@ -756,6 +789,11 @@ impl Wizard {
                 }
                 self.seconds += seconds;
                 if self.seconds >= TOUCH_SECONDS {
+                    // Compute the same percentile as the dead zone once, not on every reading.
+                    self.touch_range = std::array::from_fn(|r| {
+                        let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+                        self.recording.touch_range(r, rest)
+                    });
                     let first = self.next_step(0);
                     self.enter(first);
                 }
@@ -774,8 +812,8 @@ impl Wizard {
                     return;
                 }
                 self.settled = None;
-                let away = self.away(raw);
                 let offsets = self.offsets(raw);
+                let away = self.away(offsets);
                 for ((peak, reach), offset) in self.peaks.iter_mut().zip(&mut self.reach).zip(offsets) {
                     *peak = peak.max(offset);
                     *reach = reach.max(offset);
@@ -919,9 +957,17 @@ impl Wizard {
         }
     }
 
-    /// How far each raw axis is from rest, in raw units.
+    /// A resting hand counts as rest for the hold and the peak used to detect release (#32862):
+    /// a reading no further from rest than the hand went that way during Touch. The other way
+    /// stays a push, so a lean towards the long side of a device that goes further one way
+    /// doesn't swallow the whole of its short side.
     fn offsets(&self, raw: [i16; 6]) -> [f64; 6] {
-        std::array::from_fn(|r| (f64::from(raw[r]) - self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest)).abs())
+        std::array::from_fn(|r| {
+            let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+            let offset = f64::from(raw[r]) - rest;
+            let [below, above] = self.touch_range[r];
+            if (-below..=above).contains(&offset) { 0.0 } else { offset.abs() }
+        })
     }
 
     /// How far apart raw axis `r`'s readings may be and still be one position: its noise's whole
@@ -942,12 +988,13 @@ impl Wizard {
     /// How far the reading is from rest, on the raw axis furthest out, as a share of what counts as
     /// held out for that axis (twice its rest wander, at least one unit): 1 or more is held out,
     /// half or less is back within its wander.
-    fn away(&self, raw: [i16; 6]) -> f64 {
-        raw.iter()
+    fn away(&self, offsets: [f64; 6]) -> f64 {
+        offsets
+            .into_iter()
             .enumerate()
-            .map(|(r, &value)| {
-                let (rest, wander) = self.recording.rest.rest_and_wander(r).unwrap_or((0.0, 0.0));
-                (f64::from(value) - rest).abs() / (2.0 * wander).max(1.0)
+            .map(|(r, offset)| {
+                let wander = self.recording.rest.rest_and_wander(r).map_or(0.0, |(_, wander)| wander);
+                offset / (2.0 * wander).max(1.0)
             })
             .fold(0.0, f64::max)
     }
@@ -1256,6 +1303,59 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(0));
         assert_eq!(wizard.progress(), 0.0);
         assert!(!wizard.recording.has_step(0));
+    }
+
+    /// #32862: a cap silent with hands off can keep reporting a slight lean under a resting hand.
+    #[test]
+    fn a_resting_hand_neither_completes_a_step_nor_joins_two_nudges() {
+        let mut wizard = Wizard::default();
+        let hand = [12, -5, 3, 0, 4, -30];
+        hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+        hold(&mut wizard, hand, TOUCH_SECONDS);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+
+        // Leave the hand where it was during Touch, then lift it off.
+        hold(&mut wizard, hand, 0.5);
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+
+        // Two short pushes with the hand still on the cap between them.
+        for _ in 0..2 {
+            hold(&mut wizard, PRO[0], 0.24);
+            hold(&mut wizard, hand, 0.1);
+        }
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+        assert!(!wizard.recording.has_step(0));
+
+        hold(&mut wizard, PRO[0], 0.5);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+    }
+
+    #[test]
+    fn resting_on_the_long_side_does_not_hide_the_short_push() {
+        for sign in [1, -1] {
+            let hand = [60 * sign, 0, 0, 0, 0, 0];
+            let mut wizard = Wizard::default();
+            hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+            hold(&mut wizard, hand, TOUCH_SECONDS + 0.5);
+            hold(&mut wizard, [0; 6], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(0));
+            let mut steps = PRO;
+            steps[0] = [500 * sign, 0, 0, 0, 0, 0];
+            steps[1] = [-50 * sign, 0, 0, 0, 0, 0];
+            for (index, reading) in steps.into_iter().enumerate() {
+                assert_eq!(wizard.stage(), Stage::Step(index));
+                hold(&mut wizard, reading, 0.5);
+                hold(&mut wizard, [0; 6], 0.1);
+            }
+            let calibration = wizard.result().unwrap().unwrap();
+            assert_eq!(calibration.apply(steps[1])[0], -FULL_SCALE);
+            assert!(calibration.axes[0].dead_zone <= 12);
+        }
     }
 
     #[test]
@@ -2020,5 +2120,68 @@ mod tests {
         assert_eq!(frames(&mut settle, [0, 0, 0, 0, 0, 200], 2.0)[5], 200);
         // Each axis on its own, and nothing odd for odd times.
         assert!(settle.filter([10, -10, 0, 0, 0, 0], f64::NAN).iter().all(|v| v.abs() <= 10));
+    }
+
+    #[test]
+    fn slow_multi_axis_motion_keeps_both_axes_active_without_locking() {
+        let mut settle = Settle::default();
+        let frames = |settle: &mut Settle, reading: [i16; 6], seconds: f64| {
+            let mut out = [0; 6];
+            for _ in 0..(seconds / 0.02).round() as usize {
+                out = settle.filter(reading, 0.02);
+            }
+            out
+        };
+        // Slow simultaneous 3D rotation on Pitch (axis 3) and Yaw (axis 4):
+        // Pitch changes slowly every 0.1s while Yaw stays relatively steady at 30.
+        // Under per-axis clamping, Yaw would freeze to 0 after 0.25s (#20256, #14273).
+        let _ = frames(&mut settle, [0, 0, 0, 28, 30, 0], 0.1);
+        let _ = frames(&mut settle, [0, 0, 0, 31, 30, 0], 0.1);
+        let out = frames(&mut settle, [0, 0, 0, 33, 30, 0], SETTLE_AFTER_SECONDS);
+        assert_eq!(out[3], 33, "pitch moves");
+        assert_eq!(out[4], 30, "yaw does not lock or clamp to zero while pitch is active");
+
+        // A held diagonal push whose composite deflection exceeds the settle band stays:
+        // 55^2 + 55^2 = 6050 > 4900 (70^2)
+        let diag = frames(&mut settle, [55, 55, 0, 0, 0, 0], 1.0);
+        assert_eq!((diag[0], diag[1]), (55, 55), "held diagonal push stays");
+
+        // An active push in translation (e.g. pan X = 200) with a slight, steady turn (Yaw = 30)
+        // keeps both: the cap is in use, so nothing of it is cut (#32226).
+        let pushed_with_lean = frames(&mut settle, [200, 0, 0, 0, 30, 0], SETTLE_AFTER_SECONDS + 0.05);
+        assert_eq!(pushed_with_lean[0], 200, "pan remains active");
+        assert_eq!(pushed_with_lean[4], 30, "the gentle turn held with it stays");
+    }
+
+    /// The motion of #32226: a firm turn with a gentle, steady pan held through it, and the other
+    /// way round. While any axis is in use nothing is cut, however small and steady; once every
+    /// axis is quiet near rest the whole reading drops within the settle time.
+    #[test]
+    fn a_gentle_pan_held_through_a_turn_keeps_panning_until_the_whole_cap_is_quiet() {
+        let mut settle = Settle::default();
+        // 0.02 s frames, the pan wobbling by 1 (well within the wander), the turn changing.
+        let mut last = [0; 6];
+        for frame in 0..100 {
+            let wobble = if frame % 2 == 0 { 0 } else { 1 };
+            let turn = 150 + frame;
+            last = settle.filter([0, 0, 40 + wobble, turn, 0, 0], 0.02);
+            assert_eq!(last[2], 40 + wobble, "frame {frame}: the pan is kept while the cap turns");
+        }
+        assert_eq!(last[3], 249);
+        // A firm, steady pan with a gentle, steady turn: the pan is past the band, so the turn stays.
+        for _ in 0..100 {
+            last = settle.filter([0, 0, 250, 0, 0, 25], 0.02);
+        }
+        assert_eq!((last[2], last[5]), (250, 25), "a held pan keeps the gentle turn");
+        // The hand comes off: what is left is small and steady on every axis, so all of it drops,
+        // within the settle time and not before.
+        let mut frames_to_rest = 0;
+        while settle.filter([0, 0, 12, 0, 0, -9], 0.02) != [0; 6] {
+            frames_to_rest += 1;
+            assert!(frames_to_rest < 100, "a quiet cap comes to rest");
+        }
+        assert!((f64::from(frames_to_rest) * 0.02 - SETTLE_AFTER_SECONDS).abs() <= 0.021, "{frames_to_rest} frames");
+        // And the first change of any axis moves the whole cap again at once.
+        assert_eq!(settle.filter([0, 0, 12, 0, 0, -20], 0.02), [0, 0, 12, 0, 0, -20]);
     }
 }

@@ -2,6 +2,11 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
+use std::borrow::Borrow;
+use std::sync::Arc;
+
+use solidcore_ops::BodyQueries;
+
 use crate::{Brep, Result, core};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
@@ -43,6 +48,38 @@ pub enum PointClass {
     OnBoundary,
 }
 
+/// Points classified against one body one after another ([`Brep::classify_point`]), where each may
+/// depend on the last answer: the copy of the body and the search structures a classification
+/// builds are made for the first point and kept for the rest, as [`Brep::classify_points`] shares
+/// them among points known up front.
+#[derive(Debug)]
+pub struct PointQueries {
+    brep: Arc<Brep>,
+    queries: BodyQueries<Held>,
+}
+
+/// A handle that keeps the body its queries are of.
+#[derive(Debug)]
+struct Held(Arc<Brep>);
+
+impl Borrow<core::Body> for Held {
+    fn borrow(&self) -> &core::Body {
+        self.0.core()
+    }
+}
+
+impl PointQueries {
+    /// The queries of `brep`; nothing is made until the first point.
+    pub fn of_body(brep: Arc<Brep>) -> PointQueries {
+        PointQueries { queries: BodyQueries::new(Held(Arc::clone(&brep))), brep }
+    }
+
+    /// [`Brep::classify_point`] of the body.
+    pub fn classify_point(&mut self, p: [f64; 3]) -> Result<PointClass> {
+        core::classify_next(&mut self.queries, self.brep.core(), p)
+    }
+}
+
 impl Brep {
     /// Where `p` (mm) lies against this body, decided exactly on its curves and surfaces (no
     /// tessellation) by SMLib's `SmBrep::Point3DClassify` at the body's own zone tolerance: on
@@ -67,6 +104,13 @@ impl Brep {
     /// shell) has volume 0 and no inertia, its faces' area and the centroid of that area.
     pub fn mass_properties(&self, relative_accuracy: f64) -> Result<MassProperties> {
         core::mass_properties(self.core(), relative_accuracy)
+    }
+
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Brep::mass_properties`]' work and leaving on the body what that leaves. `false` says
+    /// nothing (a thin shell, a body turned inside out): [`Brep::mass_properties`] then decides.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        core::clearly_encloses_volume(self.core())
     }
 
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
@@ -94,6 +138,18 @@ impl Brep {
         core::curve_face_gap_bound(self.core(), curve, interval, face, floor)
     }
 
+    /// [`Self::curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+    /// a bound of the same distance that stays near it where the face turns back over that side.
+    pub fn curve_face_side_gap_bound(
+        &self,
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        face: usize,
+        floor: f64,
+    ) -> Result<Option<f64>> {
+        core::curve_face_side_gap_bound(self.core(), curve, interval, face, floor)
+    }
+
     /// Total area of every face, each counted once, so sheets and open shells too.
     pub fn area(&self, relative_accuracy: f64) -> Result<f64> {
         core::area(self.core(), relative_accuracy)
@@ -103,6 +159,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.
@@ -168,7 +225,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = ((rb - rt).det_powi(2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),

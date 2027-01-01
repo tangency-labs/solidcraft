@@ -2,7 +2,7 @@
 
 Logo files for stickers, shirts, the web and social posts. Everything in `logo/` is drawn
 from the app icon (`assets/icons/app/macos/source/SolidCraft.icon/Assets/03-solid-blue-cutout.svg`),
-which is also the last frame of the loading animation (`assets/styles/web/loading-logo.svg`).
+and `logo/solidcraft-mark.svg` is the mark the web app's loading screen shows.
 The SVGs are plain paths: no scripts, fonts, animation or external links, so any printer can use them.
 
 ## Files
@@ -37,10 +37,10 @@ Other colours, all already used in the project:
 
 | Colour | Hex | Where it comes from |
 |---|---|---|
-| Wordmark blue | `#15499e` | loading logo `--word` |
+| Wordmark blue | `#15499e` | the wordmark (`logo/solidcraft-wordmark.svg`) |
 | Interface accent | `#2678da` | light theme `accent` token (`crates/theme/src/palettes.rs`) |
-| Light background | `#e8ebf0` | web loading screen (`assets/styles/web/loading.css`) |
-| Dark background | `#1f232b` | dark theme `file_background` token |
+| Light background | `#e8ebf0` | web loading screen, light (`assets/styles/web/loading.css`) |
+| Dark background | `#1f232b` | dark theme `file_background` token; web loading screen, dark |
 | Black / white | `#000000` / `#ffffff` | one-colour versions only |
 
 If a printer can't do gradients, use the one-colour files, or fill every face with `#2678da`.
@@ -63,8 +63,8 @@ If a printer can't do gradients, use the one-colour files, or fill every face wi
 
 ## Name and logo
 
-The SolidCraft code and these files are licensed MIT OR Apache-2.0 (see the [README](../../README.md#licence)),
-so you may copy and change them. The name SolidCraft and this logo identify the SolidCraft
+The SolidCraft code is licensed MIT OR Apache-2.0 (see the [README](../../README.md#licence)); these
+files are not (see Licence below). The name SolidCraft and this logo identify the SolidCraft
 project. Use them to refer to the project, for example in an article, a talk, or a sticker for a
 meetup. If you publish a fork or a modified build, give it its own name and logo so people
 don't mistake it for SolidCraft.
@@ -74,6 +74,6 @@ The wordmark is set in IBM Plex Sans Bold (SIL Open Font License 1.1, the interf
 
 ## Licence
 
-The SolidCraft name, logo and brand kit are under the SolidCraft Brand and Interface Licence
+The SolidCraft name, logo and brand kit are under the SolidCraft Brand Licence
 ([LICENSE-BRAND](../../LICENSE-BRAND)). Using them for anything other than SolidCraft needs the
 maintainers' written permission first.

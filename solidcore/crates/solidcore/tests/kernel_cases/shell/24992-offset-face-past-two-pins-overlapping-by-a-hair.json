@@ -1,0 +1,91 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b17": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b17"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b18"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b18"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b19"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "offset_faces",
+   "outputs": [
+    "b20"
+   ],
+   "params": {
+    "distance": 0.07,
+    "faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 5
+      }
+     ],
+     "points": [
+      [
+       -0.911862453842643,
+       0.06859862679975537,
+       0.0
+      ]
+     ],
+     "tolerance": 0.005771580560047664
+    }
+   }
+  }
+ ],
+ "case": "24992-offset-face-past-two-pins-overlapping-by-a-hair",
+ "expected": {
+  "body_count": 1,
+  "method": "block 4x4x(1+0.07) = 17.12, plus two pins of length 0.07 less the lens they share: 0.07 (2 pi 0.07^2 - (2 0.07^2 acos(0.069995/0.07) - 2 0.069995 sqrt(0.07^2 - 0.069995^2))) = 0.0021551318; V = 17.1221551318",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24992"
+  ],
+  "tolerance": {
+   "rel": 1e-09
+  },
+  "volume_mm3": 17.12215513177949,
+  "what": "Offset Face moves a block's bottom out 0.07 past two pins of radius 0.07 that overlap by 0.00001"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "24992-offset-face-past-two-pins-overlapping-by-a-hair.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b20"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#24992"
+ ],
+ "ungraded": [],
+ "what": "a 4 x 4 x 1 block (corner (-2, -2, 0)) with two pins of radius 0.07 and length 0.14 hanging from its bottom at x 1.5, y -0.069995 and +0.069995 (they overlap by 0.00001; the boolean makes one touch of it, a vertex of the bottom's outline within its tolerance of both pins), the bottom moved out 0.07 past them (the issue's smallest repro of stress corpus S4052, whose part is a half torus). The block is 4 x 4 x 1.07 = 17.12 and the pins stand 0.07 below it, their section the two disks less the lens they share, 2 r^2 acos(y / r) - 2 y sqrt(r^2 - y^2) = 1.1155e-8: 17.12 + 0.07 (2 pi 0.07^2 - 1.1155347e-8) = 17.1221551318",
+ "why_not": []
+}

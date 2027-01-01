@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.path_plane_across": "Across",
+    "ui.path_plane_along": "Along"
+  },
+  "ar": {
+    "ui.path_plane_across": "عرضي",
+    "ui.path_plane_along": "طولي"
+  },
+  "de": {
+    "ui.path_plane_across": "Quer",
+    "ui.path_plane_along": "Längs"
+  },
+  "he": {
+    "ui.path_plane_across": "לרוחב",
+    "ui.path_plane_along": "לאורך"
+  },
+  "ja": {
+    "ui.path_plane_across": "横断",
+    "ui.path_plane_along": "沿う"
+  },
+  "ko": {
+    "ui.path_plane_across": "가로",
+    "ui.path_plane_along": "세로"
+  },
+  "vi": {
+    "ui.path_plane_across": "Ngang",
+    "ui.path_plane_along": "Dọc"
+  },
+  "zh": {
+    "ui.path_plane_across": "横切",
+    "ui.path_plane_along": "沿路径"
+  }
+}

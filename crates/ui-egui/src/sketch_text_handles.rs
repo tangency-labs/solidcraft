@@ -4,12 +4,13 @@
 //! `sketch.edit_text` live; the whole gesture is one undo step and Esc cancels it (the drag
 //! shares [`crate::viewport::Viewport::text_drag`] with moving a text, so it ends and cancels
 //! the same way). A drag from anywhere else inside the frame moves the text ([`grab_inside`]).
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec2;
 use egui::{Align2, CursorIcon, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, LinkSource};
 
 use crate::SolveApp;
@@ -35,6 +36,9 @@ struct Frame {
     angle: f64,
     min: Vec2,
     max: Vec2,
+    /// The width of the box the text is laid out in (0: none).
+    width: f64,
+    letter_spacing: f64,
 }
 
 impl Frame {
@@ -59,7 +63,7 @@ impl Frame {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -76,8 +80,8 @@ struct Drag {
     grab: Grab,
     /// The text as it was when the drag started.
     start: Frame,
-    /// Undo depth at the start: every frame folds into one step.
-    depth: usize,
+    /// The undo history at the start: every frame folds into one step.
+    before: crate::undo_merge::GestureStart,
     /// Where the pointer went down (sketch coordinates).
     press: Vec2,
 }
@@ -97,6 +101,9 @@ fn target(app: &SolveApp) -> Option<String> {
     }
     let entity = crate::sketch_text::selected_entity(app)?;
     let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    if sk.closed_group_with(&entity).is_some() {
+        return None;
+    }
     sk.curves.iter().find(|c| c.id == entity)?.link.clone()
 }
 
@@ -111,7 +118,16 @@ fn frame(app: &SolveApp, link: &str) -> Option<Frame> {
     if style.path.is_some() {
         return None;
     }
-    let mut f = Frame { link: link.to_owned(), at: *at, height: *height, angle: *angle, min: Vec2::ZERO, max: Vec2::ZERO };
+    let mut f = Frame {
+        link: link.to_owned(),
+        at: *at,
+        height: *height,
+        angle: *angle,
+        min: Vec2::ZERO,
+        max: Vec2::ZERO,
+        width: style.width,
+        letter_spacing: style.letter_spacing,
+    };
     let mut first = true;
     for p in sk.link_curves(link).into_iter().flat_map(|ci| sk.polyline(ci)) {
         let q = f.to_local(p);
@@ -192,7 +208,7 @@ pub(crate) fn grab_inside(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Hit>
     let ss = state.sketch(sketch)?;
     let curve = ss.sketch.curves.iter().find(|c| c.id == id)?;
     let straight = matches!(curve.kind, CurveKind::Line { .. });
-    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at) })
+    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at), ink_frame: None })
 }
 
 /// Where the pointer is on the active sketch's plane.
@@ -210,7 +226,7 @@ pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Ok(result) = app.session.execute("edit.checkpoint", &json!({})) else { return false };
     let Some(checkpoint) = result["checkpoint"].as_u64() else { return false };
     app.viewport.text_drag = Some((checkpoint, start.link.clone()));
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, depth: app.session.undo.len(), press: at }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, before: crate::undo_merge::GestureStart::of(&app.session.undo), press: at }));
     true
 }
 
@@ -249,7 +265,7 @@ fn follow(d: &Drag, to: Vec2, shift: bool) -> Option<(Vec2, f64, f64)> {
             if a.len() < 1e-9 || b.len() < 1e-9 {
                 return None;
             }
-            let mut turn = b.y.atan2(b.x) - a.y.atan2(a.x);
+            let mut turn = b.y.det_atan2(b.x) - a.y.det_atan2(a.x);
             if shift {
                 let step = ANGLE_STEP_DEG.to_radians();
                 turn = ((f.angle + turn) / step).round() * step - f.angle;
@@ -271,9 +287,17 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         params["angle"] = json!(angle.to_degrees());
     } else {
         params["height"] = json!(height);
+        // The box and the letter spacing scale with the text, so the lines break where they did.
+        if d.start.width > 0.0 {
+            let scale = height / d.start.height;
+            params["width"] = json!(d.start.width * scale);
+            if d.start.letter_spacing != 0.0 {
+                params["letter_spacing"] = json!(d.start.letter_spacing * scale);
+            }
+        }
     }
     if app.session.execute("sketch.edit_text", &params).is_ok() {
-        app.session.undo.truncate(d.depth + 1);
+        d.before.fold(&mut app.session.undo);
     }
 }
 
@@ -281,8 +305,28 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     let _ = app.session.execute("sketch.drag_end", &json!({}));
-    app.session.undo.truncate(d.depth + 1);
+    d.before.fold(&mut app.session.undo);
     crate::sketch_text_move::end_drag(app);
+}
+
+/// Draw the box a text is laid out in: the one the Text tool is dragging out, or that of the text
+/// open in Edit Text.
+pub(crate) fn show_box(app: &SolveApp, painter: &Painter, proj: &Proj) {
+    let to = app.tool.as_ref().filter(|t| t.cmd == "sketch.text").and_then(|t| t.hover.as_ref()).map(|h| h.0);
+    let corners = if let (Some(from), Some(to), Some(_)) = (app.viewport.text_box_from, to, app.viewport.tool_click) {
+        Some([from, Vec2::new(to.x, from.y), to, Vec2::new(from.x, to.y)])
+    } else {
+        crate::sketch_text::open_link(app).and_then(|link| frame(app, &link)).filter(|f| f.width > 0.0).map(|f| {
+            let (low, high) = (f.min.y, f.max.y);
+            [Vec2::new(0.0, low), Vec2::new(f.width, low), Vec2::new(f.width, high), Vec2::new(0.0, high)].map(|q| f.to_sketch(q))
+        })
+    };
+    let Some(corners) = corners else { return };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(plane) = app.session.active_sketch.and_then(|id| state.sketch(id)).map(|ss| ss.plane) else { return };
+    let [a, b, c, d] = corners.map(|q| proj.to_screen(plane.to_world(q)));
+    let Some(outline) = [a, b, c, d, a].into_iter().collect::<Option<Vec<_>>>() else { return };
+    painter.extend(crate::ui_kit::dashed_line(&outline, painter.clip_rect(), Stroke::new(1.0, Tokens::get().accent), 5.0, 4.0));
 }
 
 /// Draw the frame and its handles (and, while dragging, the value being changed).
@@ -327,7 +371,10 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj
             }
             Grab::Rotate => format!("{:.1}°", f.angle.to_degrees()),
         };
-        painter.text(p + vec2(14.0, -14.0), Align2::LEFT_BOTTOM, label, FontId::proportional(solidcraft_theme::Tokens::get().font_body), tk.accent);
+        let galley = painter.layout_no_wrap(label, FontId::proportional(solidcraft_theme::Tokens::get().font_body), tk.accent);
+        let value = Align2::LEFT_BOTTOM.anchor_size(p + vec2(14.0, -14.0), galley.size());
+        let value = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, value);
+        painter.galley(value.min, galley, tk.accent);
     }
 }
 
@@ -336,11 +383,11 @@ mod tests {
     use super::*;
 
     fn frame_at(at: Vec2, angle: f64) -> Frame {
-        Frame { link: "t".into(), at, height: 10.0, angle, min: Vec2::new(0.0, 0.0), max: Vec2::new(20.0, 10.0) }
+        Frame { link: "t".into(), at, height: 10.0, angle, min: Vec2::new(0.0, 0.0), max: Vec2::new(20.0, 10.0), width: 0.0, letter_spacing: 0.0 }
     }
 
     fn drag(grab: Grab, start: Frame, press: Vec2) -> Drag {
-        Drag { grab, start, depth: 0, press }
+        Drag { grab, start, before: crate::undo_merge::GestureStart::of(&[]), press }
     }
 
     #[test]
@@ -472,6 +519,26 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before.0);
+    }
+
+    /// #16738: the box and the letter spacing grow with the text, so its lines break where they did.
+    #[test]
+    fn dragging_a_corner_of_a_boxed_text_scales_its_box_and_letter_spacing() {
+        let (mut h, link) = setup();
+        h.app.run("sketch.edit_text", json!({"link": link, "text": "I I", "width": 18, "letter_spacing": 2})).unwrap();
+        h.app.cam.distance = 90.0;
+        h.frames(3);
+        let f = frame(&h.app, &link).unwrap();
+        let pivot = f.to_sketch(f.min);
+        let target = pivot + (f.to_sketch(f.max) - pivot) * 0.5;
+        h.step(&json!({"drag":[{"handle":"text_corner_2"},{"sketch":[target.x,target.y]}],"steps":6})).unwrap();
+        h.frames(2);
+        let after = frame(&h.app, &link).unwrap();
+        let s = after.height / f.height;
+        assert!((s - 0.5).abs() < 0.05, "{s}");
+        assert!((after.width - 18.0 * s).abs() < 1e-9 && (after.letter_spacing - 2.0 * s).abs() < 1e-9);
+        // Still one line: as tall as it was, times the scale.
+        assert!((after.max.y - after.min.y - s * (f.max.y - f.min.y)).abs() < 1e-6);
     }
 
     #[test]

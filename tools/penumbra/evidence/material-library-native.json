@@ -1,0 +1,44 @@
+{
+  "checkpoint": {
+    "github_base": "098dc7f548da91272ed6e90ef6c8010bda258b2d",
+    "adapter_code": "058c2804a7b75bc433054de620426b23b8daa3ab616983b511ed4d9b7d3e527b",
+    "source_restored": true
+  },
+  "native_frames": {
+    "radeon": {
+      "png_exr_reopen_exact": true,
+      "wood_x_gradient_energy": 0.9795100531917803,
+      "wood_y_gradient_energy": 0.02048462322271507,
+      "wood_dominant_pitch_mm": [
+        1.4666666666666668,
+        1.4666666666666668
+      ],
+      "fdm_x_gradient_energy": 0.9994180016228962,
+      "fdm_pitch_mm": 0.20317460317460317,
+      "fdm_relative_residual": 0.2659380128032771
+    },
+    "software": {
+      "png_exr_reopen_exact": true,
+      "wood_x_gradient_energy": 0.9789865200840802,
+      "wood_y_gradient_energy": 0.020973033502208322,
+      "wood_dominant_pitch_mm": [
+        1.4666666666666668,
+        1.4666666666666668
+      ],
+      "fdm_x_gradient_energy": 0.9987796479284126,
+      "fdm_pitch_mm": 0.20317460317460317,
+      "fdm_relative_residual": 0.2659574243276765
+    }
+  },
+  "apply_contract": {
+    "reapplied_saved_project": true,
+    "existing_file_untouched": true,
+    "invalid_plan_writes_nothing": true,
+    "input_project_untouched": true,
+    "embedded_unique_assets": 2
+  },
+  "injected_bad_frames": {
+    "wood-y": "lost orthogonal wood grain or world scale: (0.9795100531917803, 1.4666666666666668), (0.9795100531917803, 1.4666666666666668)",
+    "pla": "missing directional finish"
+  }
+}

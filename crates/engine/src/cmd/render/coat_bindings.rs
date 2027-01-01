@@ -22,7 +22,9 @@ pub(super) fn apply(s: &Session, scene: &mut ProductScene, bindings: &CoatBindin
     // captured-name index is bounded by the 64 requested targets, not scene size.
     let mut visible = BTreeMap::new();
     for binding in bindings.iter() {
-        let name = identities.get(&binding.target).ok_or_else(|| bad(command, "saved clear-coat target changed; explicit rebinding required"))?;
+        let name = identities
+            .get(&binding.target)
+            .ok_or_else(|| super::stale_target(command, "clear-coat", &binding.target, "changed; explicit rebinding required"))?;
         if visible.insert(name.as_str(), None).is_some() {
             return Err(bad(command, "ambiguous stable clear-coat world target"));
         }
@@ -40,8 +42,14 @@ pub(super) fn apply(s: &Session, scene: &mut ProductScene, bindings: &CoatBindin
         return Err(bad(command, "clear-coat capture capacity exceeds admission"));
     }
     for binding in bindings.iter() {
-        let name = identities.get(&binding.target).ok_or_else(|| bad(command, "saved clear-coat target changed; explicit rebinding required"))?;
-        let index = visible.get(name.as_str()).copied().flatten().ok_or_else(|| bad(command, "saved clear-coat target is hidden or absent"))?;
+        let name = identities
+            .get(&binding.target)
+            .ok_or_else(|| super::stale_target(command, "clear-coat", &binding.target, "changed; explicit rebinding required"))?;
+        let index = visible
+            .get(name.as_str())
+            .copied()
+            .flatten()
+            .ok_or_else(|| super::stale_target(command, "clear-coat", &binding.target, "is hidden or absent"))?;
         let body = scene.meshes.get(index).ok_or_else(|| bad(command, "clear-coat target disappeared"))?;
         if body.transmission.is_some() || body.faces.iter().any(|face| face.transmission.is_some()) {
             return Err(bad(command, "saved clear coat requires an opaque target, including zero-weight authored coats"));
@@ -53,11 +61,13 @@ pub(super) fn apply(s: &Session, scene: &mut ProductScene, bindings: &CoatBindin
         }) {
             return Err(bad(command, "CPU clear-coat targets cannot share Glass, selected reflection or anisotropy overrides"));
         }
-        resolved.push((index, name.as_str(), binding.coat.to_runtime().map_err(|e| bad(command, e.to_string()))?));
+        let coat = binding.coat.to_runtime().map_err(|e| bad(command, e.to_string()))?;
+        let flakes = binding.coat.flake_layer().map_err(|e| bad(command, e.to_string()))?;
+        resolved.push((index, name.as_str(), coat, flakes));
     }
     drop(visible);
-    for (index, name, coat) in resolved {
-        super::clear_coat::apply_one(scene, index, name, coat, command)?;
+    for (index, name, coat, flakes) in resolved {
+        super::clear_coat::apply_one(scene, index, name, coat, flakes, command)?;
     }
     Ok(())
 }

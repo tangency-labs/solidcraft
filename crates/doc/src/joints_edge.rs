@@ -8,7 +8,7 @@
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::{EdgeAxis, Snap, component_bodies, frame};
@@ -52,7 +52,7 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
     let beside: Vec<usize> = if b.body.is_mesh() {
         Vec::new()
     } else {
-        b.body.record().edges.get(i).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
+        b.body.topology().edge_uses(i).map(|uses| uses.map(|u| u.face as usize).collect()).unwrap_or_default()
     };
     let infos = b.joint_faces()?;
     let planar = |f: usize| infos.iter().find(|x| x.index == f).and_then(|x| x.plane_normal.map(|n| (x.index, n, x.centroid, x.area)));
@@ -115,11 +115,19 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     let Snap::Edge { pick, edge, face, corner, axis } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     let gone = |what: &str| DocError::Invalid(format!("joint origin: {what} no longer exists (edit the joint to pick again)"));
-    let found = component_bodies(doc, st, comp).into_iter().find_map(|b| {
-        let (m, inv) = placement(doc, b);
-        let local = apply_point(&inv, *pick);
-        edge_index(b, edge.as_deref(), local).map(|i| (b, i, local, m))
-    });
+    // The bodies of one import share their edge names: the edge is the one nearest the pick, not
+    // the first body's.
+    let found = component_bodies(doc, st, comp)
+        .into_iter()
+        .filter_map(|b| {
+            let (m, inv) = placement(doc, b);
+            let local = apply_point(&inv, *pick);
+            let i = edge_index(b, edge.as_deref(), local)?;
+            let away = b.mesh().edges.get(i)?.windows(2).map(|w| local.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+            Some((away, (b, i, local, m)))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, found)| found);
     let (b, i, pick, placed) = found.ok_or_else(|| match edge {
         Some(n) => gone(&format!("the edge `{n}`")),
         None => DocError::Invalid("joint origin: no edge there".into()),
@@ -191,8 +199,6 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         .ok_or_else(|| DocError::Invalid("joint origin: no edge there".into()))?;
     // The picks in the body's own coordinates; the snap keeps the pick as given.
     let (local, on, corner) = (apply_point(&inv, pick), on.map(|p| apply_point(&inv, p)), corner.map(|c| apply_point(&inv, c)));
-    let names = crate::naming::edge_names(b);
-    let face_names = crate::naming::face_names(b);
     let m = b.mesh();
     let beside: Vec<usize> = m.edge_faces.get(i).map(|fs| fs.iter().map(|f| *f as usize).collect()).unwrap_or_default();
     let face_index = match on {
@@ -208,7 +214,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         }
         None => face_of(b, i, None, local)?.0,
     };
-    let face = face_names.get(face_index).cloned().filter(|n| !n.is_empty());
+    let face = b.picked_face_name(face_index, on.unwrap_or(local));
     let corner = match corner {
         None => None,
         Some(c) => {
@@ -228,16 +234,24 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
                 .find(|(_, f)| meeting(&[end], f, t).is_some())
                 .map(|(j, _)| j)
                 .ok_or_else(|| DocError::Invalid("joint origin: no other edge of the face meets that end (a round edge has no corner)".into()))?;
-            Some(
-                names
-                    .get(other)
-                    .cloned()
-                    .filter(|n| !n.is_empty())
-                    .ok_or_else(|| DocError::Invalid("joint origin: the corner's other edge has no name".into()))?,
-            )
+            Some(b.picked_edge_name(other, end).ok_or_else(|| DocError::Invalid("joint origin: the corner's other edge has no name".into()))?)
         }
     };
-    Ok(Snap::Edge { pick, edge: names.get(i).cloned().filter(|n| !n.is_empty()), face, corner, axis: None })
+    Ok(Snap::Edge { pick, edge: b.picked_edge_name(i, local), face, corner, axis: None })
+}
+
+/// What the corner's other edge `name` of an edge snap is called in `now`, when in `old` it was
+/// called by the numbers of its faces (its body was past the naming limit) and `now` names them.
+/// The snap's one point lies on its first edge, so from `now` alone nobody could tell which end the
+/// number meant: the edge is the one that runs where it ran in `old`. `None` when there is none.
+pub fn renumbered_corner(old: &ModelState, now: &ModelState, name: &str) -> Option<String> {
+    let first = name.split('|').next()?;
+    let was = old.bodies.iter().find(|b| crate::naming::is_own_number(b, first))?;
+    let j = crate::naming::edge_names(was).iter().position(|n| n == name)?;
+    let at = solidcraft_kernel::edge_middle(&was.body, j).ok().flatten()?;
+    let b = now.body(&was.name)?;
+    let (_, i) = solidcraft_kernel::comb_edge_near(&b.body, at).ok().flatten().filter(|(away, _)| *away <= tol(b) * 0.05)?;
+    crate::naming::edge_names(b).into_iter().nth(i).filter(|n| !n.is_empty() && n != name)
 }
 
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the

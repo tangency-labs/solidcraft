@@ -1,7 +1,7 @@
 //! Headless test fixtures. Callers retain frame counts, input and command parameters.
 use crate::{Services, SolveApp, scenario::Harness};
 use serde_json::{Value, json};
-use solidcraft_engine::{Sel, Session};
+use solidcraft_engine::Sel;
 
 // The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
 pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
@@ -31,6 +31,7 @@ pub(crate) const KIT_COMPONENTS: &[&str] = &[
     "nav_bar_layout.rs",
     "nav_bar_tests.rs",
     "navigation_bar.rs",
+    "panel_runtime",
     "prefs_window.rs",
     "prefs_window_tests.rs",
     "ribbon.rs",
@@ -78,7 +79,10 @@ pub(crate) fn guard_file(name: &str) -> std::path::PathBuf {
         return kit_src().join(if kit == "mod.rs" { "lib.rs" } else { kit });
     }
     if KIT_COMPONENTS.iter().any(|component| name.starts_with(component)) {
-        return kit_src().join(name);
+        let kit_path = kit_src().join(name);
+        if kit_path.exists() {
+            return kit_path;
+        }
     }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)
 }
@@ -91,7 +95,7 @@ pub(crate) fn host_data() {
 }
 
 pub(crate) fn app_with_script(script: Value) -> SolveApp {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.run_script(&script).unwrap();
     SolveApp::new(session, Services::default())
 }
@@ -104,6 +108,20 @@ pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     for (id, params) in commands {
         app.run(&id, params).unwrap();
     }
+}
+
+/// Run `id` for a test fixture. A command Assemble mode refuses (one that builds geometry) runs
+/// with the mode left for it and entered again after, so a fixture can add a part between drags.
+pub(crate) fn run_around_assemble(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    use solidcraft_engine::cmd::mode::{Verdict, verdict};
+    let blocked = solidcraft_engine::find_command(id).is_some_and(|spec| verdict(&app.session, spec) == Verdict::Blocked);
+    if !blocked || !app.session.assembling() {
+        return app.run(id, params);
+    }
+    app.run("assemble.finish", json!({}))?;
+    let reply = app.run(id, params);
+    app.run("assemble.begin", json!({}))?;
+    reply
 }
 
 pub(crate) fn play(h: &mut Harness) {
@@ -181,4 +199,122 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
         .flat_map(|r| (0..24).map(move |k| at + egui::Vec2::angled(k as f32 * std::f32::consts::TAU / 24.0) * r as f32))
         .filter(|p| !skip(*p) && lit(h, *p) == want)
         .collect()
+}
+
+thread_local! {
+    /// How far [`skip_wall_clock`] moved this test's wall clock on.
+    static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
+/// loaded that `ms` go by between two frames.
+pub(crate) fn skip_wall_clock(ms: f64) {
+    WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).
+pub(crate) fn wall_clock_skipped_ms() -> f64 {
+    WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The status clock of the scenario harness running on this test's thread, in ms.
+    static HARNESS_STATUS_CLOCK_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the harness's status clock, which an app without its own ([`crate::SolveApp::status_clock_ms`]
+/// is `None` until its first frame) ages its status message on.
+pub(crate) fn set_harness_status_clock(ms: f64) {
+    HARNESS_STATUS_CLOCK_MS.with(|c| c.set(Some(ms)));
+}
+
+/// The harness's status clock on this thread, if a harness has run.
+pub(crate) fn harness_status_clock() -> Option<f64> {
+    HARNESS_STATUS_CLOCK_MS.with(std::cell::Cell::get)
+}
+
+/// Save the complete native panel, including its feature footer, for requested visual evidence.
+pub(crate) fn capture_tool_panel(app: &mut SolveApp, path: std::ffi::OsString) {
+    capture_tool_panel_with_card(app, path, None);
+}
+
+pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::OsString, open_card: Option<&str>) {
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 3200.0));
+    let mut textures = Default::default();
+    for index in 0..7 {
+        let mut events = Vec::new();
+        if let Some(title) = open_card.filter(|_| matches!(index, 3 | 4)) {
+            let pos = crate::scenario::handle_at(&format!("dialog:card_header:{title}")).unwrap();
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: index == 3, modifiers: Default::default() });
+        } else if index == 5 {
+            events.push(egui::Event::PointerGone);
+        }
+        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        if index == 6 {
+            let rect = crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            crate::ui_kit::test_raster(&ctx, frame.shapes, frame.pixels_per_point, rect.expand(5.0), &textures).save(&path).unwrap();
+        }
+    }
+}
+
+/// Hold the top face of a 60 × 40 plate while crossing a cap whose centre is
+/// offset from the plate's. Both clicks project to the same screen position.
+pub(crate) fn pick_covered_plate_center(command: &str, through: bool) -> Harness {
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[30,20,5],"distance":160}));
+    h.app.start(command);
+    if command == "solid.align" {
+        h.app.dialog.as_mut().unwrap().active = 1;
+    }
+    h.frames(3);
+    assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
+    if through {
+        h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
+        assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
+    }
+    h.step(&json!({"move":{"world":[8,30,10]}})).unwrap();
+    // Scenario clicks first hover without modifiers. Keep Shift down across
+    // the whole crossing here, including the frame that moves over the cap.
+    let [x, y] = h.at(&json!({"world":[30,20,10]})).unwrap();
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(x as f32, y as f32))], egui::Modifiers::SHIFT);
+    assert!(h.app.viewport.holding_points);
+    assert!(h.app.viewport.woken.points.iter().any(|p| p.body == "Plate" && p.at.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6));
+    h.call("ui.click", json!({"x":x,"y":y,"shift":true}));
+    h
+}
+
+/// A body with a readable record whose backend cannot make its display triangles.
+pub(crate) fn untessellatable_body(name: &str, model: &solidcraft_engine::doc::ModelBody) -> solidcraft_engine::doc::ModelBody {
+    use solidcraft_engine::kernel::{Body, api};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Broken(api::record::brep::Brep);
+    impl api::HeldBody for Broken {
+        fn backend(&self) -> api::BackendId {
+            api::BackendId("test")
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn export(&self) -> Result<api::Exported, api::BackendError> {
+            Ok(api::Exported { record: self.0.clone(), history: None })
+        }
+        fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<api::HeldMesh, api::BackendError>> {
+            Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+        }
+    }
+
+    let broken = Body::held(Arc::new(Broken(model.body.try_record().unwrap().clone())));
+    solidcraft_engine::doc::ModelBody::new(name.into(), broken, 2)
 }

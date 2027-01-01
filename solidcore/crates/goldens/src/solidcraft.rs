@@ -12,7 +12,7 @@
 //! unit's golden and verdicts never fail the run. A step that reaches unported code stops
 //! the case as `DEFERRED` on the unit returned in [`SolidError::Unported`]; a step whose
 //! `SM_API` entry point has no Rust function yet is deferred on the unit that owns that
-//! entry point (`harness/callgraph/units.json`), and one with no `SM_API` entry point at
+//! entry point, and one with no `SM_API` entry point at
 //! all says so. Nothing is skipped or faked.
 
 use std::collections::BTreeMap;
@@ -53,6 +53,7 @@ use solidcore::SolidError;
 
 use crate::ssi::glob_match;
 use crate::HarnessError;
+use solidcore::math::det;
 
 /// Relative accuracy passed to `SmApiBrepComputeVolume`: its finest (upstream clamps
 /// to `[1e-8, 1e-1]`). The cases check volumes to absolute tolerances as tight as
@@ -954,7 +955,7 @@ pub fn validate(case: &Case) -> Result<(), String> {
 /// What blocks a deferred case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deferral {
-    /// The plan unit that will port the missing code, or `no SM_API entry point`.
+    /// The registered unit that owns the missing code, or `no SM_API entry point`.
     pub blocked_by: String,
     /// The upstream symbol (or what is missing).
     pub symbol: String,
@@ -1296,7 +1297,7 @@ fn cylinder(k: &mut Kernel, origin: P3, axis: P3, radius: f64, height: f64) -> R
             Some(TransformObject::Brep(&mut b)),
             p3(origin),
             turn,
-            cos.acos().to_degrees(),
+            det::acos(cos).to_degrees(),
         )
         .map_err(|e| solid(&e))?;
     }
@@ -1499,7 +1500,7 @@ fn step_rust(k: &mut Kernel, bodies: &mut BTreeMap<String, Brep>, step: &Step) -
                 let (u, v) = match path.first() {
                     Some(Seg::Line { from, to }) => (to[0] - from[0], to[1] - from[1]),
                     Some(Seg::Arc { start_deg, .. }) => {
-                        let (s, c) = start_deg.to_radians().sin_cos();
+                        let (s, c) = det::sin_cos(start_deg.to_radians());
                         (-s, c)
                     }
                     _ => return Err(Run::Error("pipe path starts with no line or arc".into())),
@@ -1529,7 +1530,7 @@ fn step_rust(k: &mut Kernel, bodies: &mut BTreeMap<String, Brep>, step: &Step) -
                         Some(TransformObject::Curve(&mut circle)),
                         Vec3::new(0.0, 0.0, 0.0),
                         axis,
-                        cos.acos().to_degrees(),
+                        det::acos(cos).to_degrees(),
                     )
                     .map_err(|e| solid(&e))?;
                 }
@@ -1676,7 +1677,7 @@ fn step_rust(k: &mut Kernel, bodies: &mut BTreeMap<String, Brep>, step: &Step) -
 /// Upstream's first `SmBSplineSurface::CalculateBoundingBox` makes it through the virtual
 /// `GetOrCreateGwNurbPointer`; the port's bounding box is a `const` method and returns
 /// `SM_ERR` instead, so the volume of such a body would fail here (recorded in
-/// plan/findings/query.brep--boolean-results-need-their-analytic-nurbs.md).
+/// finding `query.brep--boolean-results-need-their-analytic-nurbs`).
 fn make_missing_nurbs(k: &Kernel, b: &mut Brep) -> Result<(), SolidError> {
     for f in b.face_list().to_vec() {
         let Ok(face) = b.face_mut(f) else { continue };
@@ -1755,10 +1756,7 @@ fn measure(k: &Kernel, b: &mut Brep) -> Result<Measured, SolidError> {
 /// resolve the same fields).
 fn enable_fix(k: &mut Kernel, name: &str) -> Result<(), String> {
     let field = match name {
-        "analytic_copy_keeps_parameterization" => &mut k.fixes.analytic_copy_keeps_parameterization,
-        "ssi_low_angle_start_on_probation" => &mut k.fixes.ssi_low_angle_start_on_probation,
         "fillet_trace_reaches_rails" => &mut k.fixes.fillet_trace_reaches_rails,
-        "offset_extension_as_itself" => &mut k.fixes.offset_extension_as_itself,
         _ => k
             .fixes
             .flag_mut(name)
@@ -2479,10 +2477,8 @@ mod tests {
     #[test]
     fn fixes_are_enabled_by_name() {
         let mut k = Kernel::default();
-        enable_fix(&mut k, "offset_extension_as_itself").unwrap();
-        enable_fix(&mut k, "analytic_copy_keeps_parameterization").unwrap();
-        assert!(k.fixes.offset_extension_as_itself);
-        assert!(k.fixes.analytic_copy_keeps_parameterization);
+        enable_fix(&mut k, "fillet_trace_reaches_rails").unwrap();
+        assert!(k.fixes.fillet_trace_reaches_rails);
         assert!(enable_fix(&mut k, "no_such_fix").is_err());
     }
 
@@ -2545,17 +2541,13 @@ mod tests {
 
     #[test]
     #[ignore = "nightly: runs the whole SolidCraft corpus (.github/workflows/nightly.yml)"]
-    fn deferrals_name_a_plan_unit() {
-        let units: Vec<String> = crate::plan::load(&crate::case::repo_root())
-            .unwrap()
-            .into_iter()
-            .map(|u| u.id)
-            .collect();
+    fn deferrals_name_a_registered_unit() {
+        let units: Vec<&str> = crate::registry().iter().map(|r| r.id()).collect();
         for l in all() {
             if let Run::Deferred(d) = run_rust(&l.case) {
                 assert!(
                     d.blocked_by == "no SM_API entry point"
-                        || units.contains(&d.blocked_by)
+                        || units.contains(&d.blocked_by.as_str())
                         || l.case.refused_by.as_ref().map(|r| &r.issue) == Some(&d.blocked_by),
                     "{}: {d:?}",
                     l.id
@@ -2669,6 +2661,51 @@ mod tests {
     }
 
     #[test]
+    fn a_round_past_its_wall_within_the_tolerance_is_trimmed_at_its_crease() {
+        // SolidCraft #190, generic-blend §3.4, with `fillet_trace_reaches_rails` as
+        // SolidCraft runs it (the corner's rail meets the seam's line below the wall): a
+        // round that passes the rim within the
+        // tolerance is trimmed at its crease. In a radial section the arc keeps radius
+        // r, tangent to the top and to the wall continued below the bottom: centre
+        // (a, -(r - h)) with a = 13 - r. The bottom cuts it at a + x, x = sqrt(r² -
+        // (r - h)²), 2.5e-7 inside the rim. Revolve the cut above the arc,
+        // 2π ∫₀ˣ (a + u)(r - sqrt(r² - u²)) du, and the ring a + x .. 13 of height h.
+        use std::f64::consts::PI;
+        let (r, h, rim) = (2.001_f64, 2.0, 13.0);
+        let x = (2.0 * r * h - h * h).sqrt();
+        let a = rim - r;
+        let q = (x * (r - h) + r * r * det::atan2(x, r - h)) / 2.0;
+        let moment = r * x * x / 2.0 + (det::powi(r - h, 3) - det::powi(r, 3)) / 3.0;
+        let ring = PI * h * (rim * rim - det::powi(a + x, 2));
+        let removed = 2.0 * PI * (a * (r * x - q) + moment) + ring;
+        let disc = PI * rim * rim * h;
+        let case: Case = serde_json::from_value(json!({
+            "name": "disc-round-past-its-wall",
+            "fixes": ["fillet_trace_reaches_rails"],
+            "steps": [
+                {"op": "cylinder", "id": "disc", "origin": [0.0, 0.0, 0.0], "radius": 13.0,
+                 "height": 2.0},
+                {"op": "fillet", "id": "result", "body": "disc", "edges": [[0.0, 13.0, 2.0]],
+                 "radius": 2.001}
+            ],
+            "expect": {"lumps": 1, "manifold": true, "cylinder_faces_max": 0,
+                       // the integrator's relative accuracy; the arc through the rim
+                       // itself would be 3.9e-5 larger, a round of 2.000 or 2.002 0.066
+                       "volume": {"value": disc - removed,
+                                  "tol": disc * VOLUME_ACCURACY,
+                                  "formula": "disc minus the cut above the crease-trimmed arc"}}
+        }))
+        .unwrap();
+        validate(&case).unwrap();
+        let run = run_rust(&case);
+        assert_eq!(verdict(&case.expect, &run).0, "PASS", "{run:?}");
+        let Run::Done(m) = run else {
+            panic!("no rounded disc");
+        };
+        assert_eq!(m.topology, [3, 3, 2]);
+    }
+
+    #[test]
     fn refused_fit_size_is_checked_against_the_refusal() {
         let e: Expect = serde_json::from_value(json!({
             "refused": {"step": "result", "error": "status 1001",
@@ -2709,7 +2746,6 @@ mod tests {
         // blend's checks the refusal reports the largest radius that builds, 3.
         let case: Case = serde_json::from_value(json!({
             "name": "bar-round-too-large",
-            "fixes": ["fillet_refuse_overlapping_bands"],
             "steps": [
                 {"op": "box", "id": "bar", "origin": [14.0, 0.0, 0.0], "size": [14.0, 6.0, 10.0]},
                 {"op": "fillet", "id": "result", "body": "bar",

@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
+use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::joints::cam::CamProfile;
-use solidcraft_doc::joints::{Assembly, Coupling, JointOrigin, Size};
+use solidcraft_doc::joints::{Assembly, AxisRef, AxisTarget, Coupling, JointOrigin, Size};
 use solidcraft_doc::persistent_name::{Base, FaceName, FeatureId, Place};
 
 use crate::{EngineError, Result};
@@ -41,6 +42,7 @@ fn budget(assembly: &Assembly) -> Result<()> {
         assembly.contact_sets.len(),
         assembly.studies.len(),
         assembly.exploded.len(),
+        assembly.rigid_groups.len(),
     ];
     if counts.iter().any(|n| *n > MAX_RECORDS) {
         return Err(invalid("too many assembly records"));
@@ -178,7 +180,7 @@ fn validate_map<K: Ord, V: Ord>(map: &BTreeMap<K, V>) -> Result<()> {
 
 /// Remap certified naming tokens, rather than replacing digit substrings (F1 must not
 /// alter F10). Body-based legacy names are remapped only through an explicit identity map.
-fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
     let body = name.match_indices(':').filter_map(|(end, _)| bodies.get_key_value(name.get(..end)?)).next_back();
     // A name that reads, on no copied body's prefix (whose name may look like a feature token),
     // is remapped by its structure: every feature that made a face must map; one around a piece
@@ -247,7 +249,14 @@ fn origin(
     bodies: &BTreeMap<String, String>,
     doc: &Document,
 ) -> Option<JointOrigin> {
-    fn datum_side(snap: &mut solidcraft_doc::joints::Snap, occurrences: &BTreeMap<u64, u64>, doc: &Document) -> Option<()> {
+    /// Puts the plane or axis a snap is on, on the copy's own.
+    fn plane_or_axis(
+        snap: &mut solidcraft_doc::joints::Snap,
+        occurrences: &BTreeMap<u64, u64>,
+        features: &BTreeMap<u64, u64>,
+        bodies: &BTreeMap<String, String>,
+        doc: &Document,
+    ) -> Option<()> {
         let remap = |d: &mut solidcraft_doc::construct::DatumRef| -> Option<()> {
             // A datum side names an exact placement by its complete occurrence path. A path that
             // ends inside the copied tree is rewritten to the copy's own walk (the source's
@@ -257,15 +266,23 @@ fn origin(
             Some(())
         };
         match snap {
-            solidcraft_doc::joints::Snap::Plane { plane, .. } => {
-                if let solidcraft_doc::PlaneRef::Datum { datum } = plane.as_mut() {
-                    remap(datum)?;
+            solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_mut() {
+                solidcraft_doc::PlaneRef::Datum { datum } => remap(datum)?,
+                // `None`: a plane built on a placement's datum is refused, not left on the original's.
+                plane => solidcraft_doc::remap_plane_clone(plane, features, bodies, &BTreeMap::new(), None).ok()?,
+            },
+            solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_mut() {
+                AxisRef::Target(AxisTarget::Datum { datum } | AxisTarget::Geo { geo: GeoRef::Datum { datum } }) => remap(datum)?,
+                AxisRef::Target(AxisTarget::Construction { feature } | AxisTarget::Geo { geo: GeoRef::Axis { feature } }) => {
+                    feature.0 = *features.get(&feature.0)?;
                 }
-            }
-            solidcraft_doc::joints::Snap::Axis { axis, .. } => {
-                if let solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Datum { datum }) = axis.as_mut() {
-                    remap(datum)?;
-                }
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::SketchCurve { sketch, .. } }) => *sketch = *features.get(sketch)?,
+                // An axis on a face of a copied body: the same face of the copy's body.
+                AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { body: Some(body), .. } }) => *body = bodies.get::<str>(body.as_ref())?.into(),
+                _ => {}
+            },
+            solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
+                plane_or_axis(inner, occurrences, features, bodies, doc)?;
             }
             _ => {}
         }
@@ -274,7 +291,13 @@ fn origin(
     let mut out = origin.clone();
     out.occurrence = *occurrences.get(&origin.occurrence)?;
     out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
-    datum_side(&mut out.snap, occurrences, doc)?;
+    plane_or_axis(&mut out.snap, occurrences, features, bodies, doc)?;
+    if let Some(feature) = out.snap.secondary_axis_feature_mut() {
+        *feature = *features.get(feature)?;
+    }
+    if let Some(sketch) = out.snap.sketch_feature_mut() {
+        *sketch = *features.get(sketch)?;
+    }
     for face in out.snap.face_names_mut() {
         *face = face_name(face, features, bodies)?;
     }
@@ -288,6 +311,7 @@ fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
 /// Called with a scratch document after geometry cloning. Only wholly internal records
 /// are copied; cross-boundary relationships are reported and omitted without truncation.
 /// The assembly is swapped in only after every map, allocation and aggregate check passes.
+#[cfg(test)]
 pub(super) fn clone_assembly(
     doc: &mut Document,
     source: &Document,
@@ -353,7 +377,17 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
-    for old in &source.assembly.joints {
+    // The joints a flexible occurrence of a linked subassembly has from its linked design, and
+    // its pose, are that link's: a copy that is no occurrence of the link is rigid, as the
+    // linked design was saved.
+    let linked: BTreeSet<u64> = source
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.flexible.values())
+        .flat_map(|joints| joints.values().copied())
+        .collect();
+    for old in source.assembly.joints.iter().filter(|old| !linked.contains(&old.id)) {
         if !occurrences.contains_key(&old.a.occurrence) && !occurrences.contains_key(&old.b.occurrence) {
             continue;
         }
@@ -454,6 +488,26 @@ pub(super) fn clone_assembly_with_joint_ids(
         } else {
             report(&mut messages, "exploded view", &old.name);
         }
+    }
+    // A rigid group goes with its parts: the copy holds the copies of the parts it held, under
+    // the copy of its component (reached through any placement of that component).
+    for old in &source.assembly.rigid_groups {
+        let members: Vec<u64> = old.members.iter().filter_map(|m| occurrences.get(m).copied()).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let copied = source
+            .occurrences
+            .iter()
+            .filter(|o| o.component == old.component)
+            .find_map(|o| occurrences.get(&o.id))
+            .and_then(|new| doc.occurrences.iter().find(|o| o.id == *new));
+        let Some(component) = copied.map(|o| o.component) else { continue };
+        if component == 0 || a.rigid_groups.iter().any(|g| g.component == component) {
+            continue;
+        }
+        let name = doc.components.iter().find(|c| c.id == component).map_or_else(|| old.name.clone(), |c| c.name.clone());
+        a.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: next_id(&mut item_id)?, name, component, members });
     }
     budget(&a)?;
     doc.next_id = item_id.checked_add(1).ok_or_else(|| invalid("assembly identifier space is exhausted"))?;

@@ -89,10 +89,10 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
         "library:entry:0",
         "library:apply",
         "library:export",
-        "dialog:button::Open library...",
+        "dialog:button::Open library…",
         "dialog:button::Load library",
         "dialog:button::Apply library appearance",
-        "dialog:button::Export design library...",
+        "dialog:button::Export design library…",
     ] {
         assert!(crate::scenario::handle_at(handle).is_some(), "missing {handle}");
     }
@@ -118,7 +118,7 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
 
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let revision = h.app.session.revision;
-    h.step(&json!({"widget":"Export design library..."}))?;
+    h.step(&json!({"widget":"Export design library…"}))?;
     let exported = h.dir.join("my-library.solidcraft-library.json");
     let catalog = Catalog::read(&exported.to_string_lossy())?;
     assert_eq!(catalog.entries.len(), 1);
@@ -294,6 +294,13 @@ fn catalog_clicked_material_import_renames_conflicts_and_closing_never_assigns_b
         h.step(&json!({"click":{"handle":"library:material-name"}})).unwrap();
         h.step(&json!({"key":"A","cmd":true})).unwrap();
         h.step(&json!({"text":"Copied substrate"})).unwrap();
+        h.step(&json!({"click":{"handle":"library:search"}})).unwrap();
+        h.step(&json!({"text":"substrate"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        let Some(Kind::Appearance(state)) = h.app.dialog.as_ref().map(|dialog| &dialog.kind) else { panic!("search keys closed the tool") };
+        assert!(state.local.selected.is_some(), "filtering retained the matching material");
+        assert_eq!(state.local.material_name, "Copied substrate");
         h.step(&json!({"click":{"handle":"library:material-import"}})).unwrap();
         let mut expected = original;
         expected.name = "Copied substrate".into();
@@ -316,4 +323,147 @@ fn catalog_clicked_material_import_renames_conflicts_and_closing_never_assigns_b
         assert_eq!(reopened.user_material("Copied substrate"), Some(&expected));
         assert_eq!(reopened.user_materials, h.app.session.doc.user_materials);
     }
+}
+
+/// #20361: the panel's checkbox keeps a loaded local library, so the panel opens with it loaded
+/// again; cleared, the panel opens with no library, as it did before.
+#[test]
+fn a_kept_local_library_is_loaded_again_when_the_panel_opens() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    let path = h.dir.join("filaments.json").to_string_lossy().into_owned();
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    source.execute("appearance.assign", &json!({"bodies":["Body1"],"appearance":"PLA - Jade","color":[40,160,120],"opacity":1.0})).unwrap();
+    source.execute("library.export", &json!({"path":path})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let open = |h: &mut Harness| {
+        h.app.dialog = None;
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+    };
+    let loaded = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Appearance(k) => (k.local.path.clone(), k.local.catalog.as_ref().map(|c| c.entries.len())),
+        _ => panic!("appearance editor"),
+    };
+    open(&mut h);
+    assert!(h.app.preferences.appearance_library.is_empty(), "nothing is kept by default");
+    if let Some(Kind::Appearance(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.local.path = path.clone();
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"Load library"})).unwrap();
+    h.step(&json!({"click":{"handle":"library:keep"}})).unwrap();
+    assert_eq!(h.app.preferences.appearance_library, path);
+    open(&mut h);
+    assert_eq!(loaded(&h), (path.clone(), Some(1)), "loaded with no click");
+    h.step(&json!({"click":{"handle":"library:keep"}})).unwrap();
+    assert!(h.app.preferences.appearance_library.is_empty());
+    open(&mut h);
+    assert_eq!(loaded(&h), (String::new(), None));
+    // A kept library that no longer reads says so, and the panel still opens.
+    h.app.preferences.appearance_library = h.dir.join("gone.json").to_string_lossy().into_owned();
+    open(&mut h);
+    assert_eq!(loaded(&h).1, None);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Appearance(k) if k.note.is_some()));
+}
+
+/// #20361: Library > Favorites shows the looks `appearance.favorite` marked, from the built-in
+/// library and from the loaded local library, under the key that command keeps them by.
+#[test]
+fn favorites_show_the_marked_library_and_local_looks() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    let path = h.dir.join("filaments.json").to_string_lossy().into_owned();
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    source.execute("appearance.assign", &json!({"bodies":["Body1"],"appearance":"PETG - Amber","color":[200,120,20],"opacity":0.9})).unwrap();
+    source.execute("library.export", &json!({"path":path})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let catalog = h.app.run("appearance.library", json!({})).unwrap();
+    let plain = catalog["appearances"].as_array().unwrap().iter().find(|e| e.get("id").is_none()).unwrap().clone();
+    h.app.run("appearance.favorite", json!({"look":plain,"favorite":true})).unwrap();
+    h.app.run("appearance.favorite", json!({"look":{"name":"PETG - Amber","color":"#c87814","opacity":0.9},"favorite":true})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("appearance.assign");
+    if let Some(Kind::Appearance(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.local.path = path;
+        k.category = crate::dialogs_appearance::FAVORITES;
+    }
+    h.frames(3);
+    assert!(h.widget("Favorites").is_some(), "the Library choice");
+    let names = |h: &mut Harness| {
+        let lib = crate::dialogs_appearance::library(&mut h.app);
+        let Some(Kind::Appearance(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("appearance editor") };
+        crate::dialogs_appearance::favorites(&h.app, lib, k).into_iter().map(|l| l.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut h), [plain["name"].as_str().unwrap()], "the local library isn't loaded yet");
+    h.step(&json!({"widget":"Load library"})).unwrap();
+    assert_eq!(names(&mut h), [plain["name"].as_str().unwrap(), "PETG - Amber"]);
+    h.app.run("appearance.favorite", json!({"look":plain,"favorite":false})).unwrap();
+    assert_eq!(names(&mut h), ["PETG - Amber"]);
+}
+
+/// The dialog on `Body1` of a new design, with a library file of twenty looks loaded.
+fn twenty_looks(select: bool) -> Result<Harness, String> {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1900}));
+    let path = h.dir.join("twenty-looks.json").to_string_lossy().into_owned();
+    let mut source = Session::default();
+    for n in 1..=20 {
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).map_err(|e| e.to_string())?;
+        source
+            .execute("appearance.assign", &json!({"bodies":[format!("Body{n}")],"appearance":format!("Look {n:02}"),"color":[n * 12, 120, 70]}))
+            .map_err(|e| e.to_string())?;
+    }
+    source.execute("library.export", &json!({"path":path,"format":"solidcraft-library/2"})).map_err(|e| e.to_string())?;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10}))?;
+    if select {
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    }
+    start_appearance(&mut h)?;
+    if let Some(dialog) = &mut h.app.dialog
+        && let Kind::Appearance(state) = &mut dialog.kind
+    {
+        state.local.path = path;
+    }
+    h.frames(3);
+    h.step(&json!({"widget":"Load library"}))?;
+    h.frames(2);
+    Ok(h)
+}
+
+#[test]
+fn fifteen_looks_of_a_library_show_without_scrolling() {
+    let h = twenty_looks(true).unwrap();
+    for n in 0..15 {
+        let handle = format!("library:entry:{n}");
+        assert!(crate::scenario::handle_at(&handle).is_some(), "{handle} is out of sight");
+    }
+    drop(h);
+}
+
+#[test]
+fn double_clicking_a_library_look_applies_it_and_one_click_only_chooses_it() {
+    let mut h = twenty_looks(true).unwrap();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"library:entry:2"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo, "one click only chooses the look");
+    h.step(&json!({"click":{"handle":"library:entry:6"},"double":true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.appearances.bodies["Body1"].name, "Look 07");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "a double-click is one step");
+}
+
+#[test]
+fn double_clicking_a_library_look_with_nothing_selected_says_what_to_select() {
+    let mut h = twenty_looks(false).unwrap();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"library:entry:0"},"double":true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo);
+    let Some(Kind::Appearance(state)) = h.app.dialog.as_ref().map(|dialog| &dialog.kind) else { panic!("the dialog closed") };
+    assert_eq!(state.note.as_deref(), Some("Select bodies or faces first, then double-click the look."));
 }

@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.weld.notice.standard_unknown": "This version doesn't know the symbol standard \"{name}\". The weld is built without its symbol and held to ISO limits. Saving keeps the name.",
+    "ui.weld.notice.standards_unknown": "This version doesn't know the weld symbol standard \"{name}\" (welds: {count}). They are built without their symbol and held to ISO limits. Saving keeps the name."
+  }
+}

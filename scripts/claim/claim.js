@@ -90,7 +90,7 @@ function linkedPulls(timeline, context, number) {
     const src = ev.event === 'cross-referenced' && ev.source && ev.source.issue;
     if (src && src.pull_request && src.state === 'open' &&
         src.repository?.full_name?.toLowerCase() === repo &&
-        referencedIssues(src.title, src.body).includes(number)) {
+        referencedIssues(src.title, src.body, context.repo).includes(number)) {
       seen.set(src.number, src);
     }
   }
@@ -196,6 +196,12 @@ async function claim(github, context, now) {
       if (status.release) held = false;
     }
     if (held) {
+      // GitHub doesn't assign people who aren't collaborators: with nobody assigned, the bot's
+      // "Claimed by" reply is the record of who holds the issue, and it may name the commenter.
+      if (!assignees.length && recordedClaimant(await getTimeline(github, context, n)) === user) {
+        await react(github, context, '+1'); // already theirs
+        return;
+      }
       await react(github, context, 'eyes');
       const who = assignees.length ? assignees.map((a) => '@' + a).join(', ') + ' has' : 'Someone has';
       const when = maintained || !status ? '' : ` The claim lapses on ${fmt(status.expires)} unless there's progress.`;
@@ -275,13 +281,32 @@ async function handleComment({ github, context, now = Date.now() }) {
   return cmd;
 }
 
-// Issue numbers a PR claims: `#N` in its title (`<summary> (#N)`) and closing keywords in its body.
+function repoFullName(repo) {
+  if (!repo) return null;
+  if (typeof repo === 'string') return repo.toLowerCase();
+  if (repo.owner && repo.repo) return `${repo.owner}/${repo.repo}`.toLowerCase();
+  return null;
+}
+
+// Issue numbers a PR claims: `#N` in its title (`<summary> (#N)`) and closing keywords in its body
+// (`Fixes #N`, `Fixes owner/repo#N`, or `Fixes https://github.com/owner/repo/issues/N`).
+// Repo-qualified references match only when they name `repo` (case-insensitively).
 const MAX_REFS = 5;
-function referencedIssues(title, body) {
+function referencedIssues(title, body, repo) {
   const found = new Set();
   for (const m of String(title || '').matchAll(/(?:^|[\s(])#(\d{1,7})\b/g)) found.add(Number(m[1]));
-  const closing = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d{1,7})\b/gi;
-  for (const m of String(body || '').matchAll(closing)) found.add(Number(m[1]));
+  const expectedRepo = repoFullName(repo);
+  const closing =
+    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:#(\d{1,7})\b|([A-Za-z0-9-]+\/[\w.-]+)#(\d{1,7})\b|https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9-]+\/[\w.-]+)\/issues\/(\d{1,7})\/?(?=[?#\s.,;:!)\]>'"]|$))/gi;
+  for (const m of String(body || '').matchAll(closing)) {
+    if (m[1]) {
+      found.add(Number(m[1]));
+    } else {
+      const refRepo = (m[2] || m[4] || '').toLowerCase();
+      const num = Number(m[3] || m[5]);
+      if (expectedRepo && refRepo === expectedRepo) found.add(num);
+    }
+  }
   return [...found].filter((n) => n > 0).slice(0, MAX_REFS);
 }
 
@@ -293,7 +318,7 @@ async function handlePull({ github, context }) {
   const author = pull.user && pull.user.login;
   if (!author || pull.user.type === 'Bot' || author.endsWith('[bot]')) return [];
   const claimed = [];
-  for (const n of referencedIssues(pull.title, pull.body)) {
+  for (const n of referencedIssues(pull.title, pull.body, context.repo)) {
     if (n === pull.number) continue;
     let issue;
     try {
@@ -312,6 +337,8 @@ async function handlePull({ github, context }) {
       continue;
     }
     if (assignees.length || hasLabel(issue)) {
+      // The author may hold the issue without being assigned (see recordedClaimant): their own PR.
+      if (!assignees.length && recordedClaimant(await getTimeline(github, context, n)) === author) continue;
       const who = assignees.length ? assignees.map((a) => '@' + a).join(', ') : 'someone else';
       await github.rest.issues.createComment({
         ...repoArgs(context),

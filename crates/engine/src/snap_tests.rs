@@ -4,8 +4,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::snap::{SnapKind, SnapPoint, SnapSource, snap_points, snap_points_from};
 use crate::{Sel, Session};
@@ -171,6 +172,70 @@ fn a_rounded_outline_offers_its_tangent_corners_and_its_rounds_centres() {
     assert!(same(&of(&got, SnapKind::Middle), &middles, 1e-9), "{got:?}");
 }
 
+fn slot_plate(start: [i32; 2], end: [i32; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":50,"width":42,"height":3,"corner":[-12,-12,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":3}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0":start,"p1":end,"width":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":3,"direction":"negative","operation":"cut","profiles":"all"}));
+    s
+}
+
+#[test]
+fn joint_slot_middle_keeps_both_end_centres_and_takes_the_selected_rim_normal() {
+    let s = slot_plate([12, 16], [0, 0]);
+    for (z, normal) in [(0.0, -Vec3::Z), (3.0, Vec3::Z)] {
+        let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
+        let ordinary = snap_points_from(&s, &rim);
+        let slots = crate::snap::joint_slot_points(&s, &rim, &ordinary);
+        let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+        for end in [Vec3::new(0.0, 0.0, z), Vec3::new(12.0, 16.0, z)] {
+            assert!(ordinary.iter().any(|(p, _)| p.kind == SnapKind::Centre && p.at.dist(end) < 1e-9));
+        }
+        let (p, source) = (&slot.point, &slot.source);
+        assert_eq!(p.kind, SnapKind::Middle);
+        assert!(p.at.dist(Vec3::new(6.0, 8.0, z)) < 1e-9, "{p:?}");
+        assert!(source.normal.unwrap().dist(normal) < 1e-9);
+        assert!(source.face.is_some() && source.edge.is_none());
+        assert_eq!(slot.sketch_point(&s, &[]).is_some(), z == 3.0, "only the top lies on the sketch");
+    }
+}
+
+#[test]
+fn joint_slot_middle_rejects_a_missing_wall_and_leaves_ordinary_points_fixed() {
+    let mut s = slot_plate([12, 16], [0, 0]);
+    let rim = face(&s, |p| p.z.abs() < 1e-9);
+    let slots = crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim));
+    let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+    let names = slot.source.slot_names(&s, &slot.point.body).unwrap();
+    let mut origin = json!({"name":"Bottom","occurrence":0,"point":[6,8,0],"z":[0,0,-1]});
+    run(&mut s, "joint.origin", origin.clone());
+    let fixed = serde_json::to_value(&s.doc.assembly.origins[0].origin.snap).unwrap();
+    assert!(fixed.get("slot_faces").is_none(), "{fixed}");
+    origin["name"] = json!("Tracked");
+    origin["slot_faces"] = json!(names);
+    run(&mut s, "joint.origin", origin.clone());
+    let mut lost = s.doc.assembly.origins[1].origin.clone();
+    let solidcraft_doc::joints::Snap::Point { slot_faces: Some(faces), .. } = &mut lost.snap else { panic!("{lost:?}") };
+    faces[2] = faces[1].clone();
+    assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &lost).is_err());
+    origin["name"] = json!("Missing");
+    origin["slot_faces"][2] = json!("F999999:missing");
+    assert!(s.execute("joint.origin", &origin).is_err());
+    origin["slot_faces"] = json!(["only one"]);
+    assert!(s.execute("joint.origin", &origin).is_err());
+    assert_eq!(s.doc.assembly.origins.len(), 2);
+}
+
+#[test]
+fn joint_slot_middle_needs_one_closed_slot() {
+    for (s, z) in [(plate(), 10.0), (slot_plate([-20, 0], [20, 0]), 3.0)] {
+        let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
+        assert!(crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim)).is_empty());
+    }
+}
+
 #[test]
 fn a_moved_parts_face_offers_its_points_where_the_part_stands() {
     let mut s = plate();
@@ -318,4 +383,126 @@ fn nearby_holes_far_from_the_origin_keep_a_centre_each() {
     // A point found twice, rounded a little differently, is still one.
     let twice = vec![(a, SnapKind::End, rim(a)), (a + Vec3::new(1e-9, 0.0, 0.0), SnapKind::End, rim(a))];
     assert_eq!(crate::snap::merged(twice, "Body1").len(), 1);
+}
+
+/// Where the kernel joins two pieces of one edge (a ball's seam ending on a rim, #18508) the
+/// pick finds no vertex, and an edge's snap points offer no end there either: for a ball cut by
+/// a slot, its seam ends on the x = 7 wall's rim at `(7, 0, 12.5 − √(12.5² − 7²))`; for a ball
+/// with its top cut off level, on the ring of pieces at z = 15.
+#[test]
+fn an_edge_a_balls_seam_splits_offers_no_end_where_its_pieces_meet() {
+    let slot = json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"});
+    let cap = json!({"corner": [-20, -20, 15], "length": 40, "width": 40, "height": 15, "operation": "cut"});
+    let seam_end = Vec3::new(7.0, 0.0, 12.5 - (12.5f64 * 12.5 - 49.0).sqrt());
+    for (name, cut) in [("slot", slot), ("cap", cap)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 12.5, "center": [0, 0, 12.5]}));
+        run(&mut s, "solid.box", cut);
+        let st = s.model.state();
+        let b = st.bodies.first().unwrap();
+        let m = b.mesh();
+        let ends = b.running_on();
+        let inside: Vec<Vec3> = (0..m.edges.len())
+            .flat_map(|i| [(i, 0), (i, 1)])
+            .filter(|&(i, k)| ends.at(i, k))
+            .filter_map(|(i, k)| if k == 0 { m.edges[i].first() } else { m.edges[i].last() }.copied())
+            .collect();
+        assert!(!inside.is_empty(), "{name}: the seam ends on a rim");
+        if name == "slot" {
+            assert!(inside.iter().any(|p| p.dist(seam_end) < 1e-6), "{name}: {inside:?}");
+        }
+        for (i, e) in m.edges.iter().enumerate().filter(|(i, _)| m.edge_pickable(*i)) {
+            let got = snap_points(&s, &sel(json!({"type": "edge", "body": b.name, "index": i, "point": e[e.len() / 2]})));
+            let at_join: Vec<Vec3> = of(&got, SnapKind::End).into_iter().filter(|p| inside.iter().any(|q| q.dist(*p) < 1e-6)).collect();
+            assert!(at_join.is_empty(), "{name}, edge {i}: an end where two pieces meet {at_join:?} in {got:?}");
+        }
+    }
+}
+
+/// The plate with its four upright edges rounded.
+fn rounded_plate() -> Session {
+    let mut s = plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5], [60, 0, 5], [0, 40, 5], [60, 40, 5]], "radius": 4}));
+    s
+}
+
+/// Hovering a round reads the surface of that face only. It read every face's of the body, to
+/// find a slot the round could be one end of, which no snap point needs: seconds on a body of
+/// complex fillets (#30787).
+#[test]
+fn hovering_a_round_reads_no_other_faces_surface() {
+    use crate::cmd::measure_sel::{measured_shape, surfaces_read};
+    let s = rounded_plate();
+    let faces = s.model.state().bodies[0].body.face_count();
+    let round = face(&s, |p| p.x <= 4.0 + 1e-9 && p.y <= 4.0 + 1e-9);
+    let before = surfaces_read();
+    let points = snap_points(&s, &round);
+    assert_eq!(surfaces_read() - before, 2, "the round's own, for its shape and its ends' centres");
+    assert_eq!(points.len(), 2, "the centres of its two ends: {points:?}");
+    let before = surfaces_read();
+    assert!(measured_shape(&s, &round).is_some());
+    assert!(surfaces_read() - before > faces, "a measurement looks for the slot");
+}
+
+/// The shape a hover asks for is the one a measurement finds, on every face and edge.
+#[test]
+fn a_hovered_shape_is_the_measured_one() {
+    use crate::cmd::measure_sel::measured_shape;
+    use crate::cmd::shape_of;
+    let s = rounded_plate();
+    let st = s.model.state();
+    let b = &st.bodies[0];
+    let m = b.mesh();
+    for index in 0..b.body.face_count() {
+        let sel = Sel::Face { body: b.name.clone(), index, point: Vec3::ZERO };
+        assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "face {index}");
+    }
+    for (index, e) in m.edges.iter().enumerate() {
+        let sel = Sel::Edge { body: b.name.clone(), index, point: e[e.len() / 2] };
+        assert!(shape_of(&s, &sel).is_some());
+        assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "edge {index}");
+    }
+}
+
+/// The bore is cut through ten millimetres of material, not the full 12 mm of the cutter.
+#[test]
+fn placement_snaps_use_the_trimmed_cylinders_axial_middle() {
+    let s = plate();
+    let wall = face(&s, |p| ((p - Vec3::new(15.0, 20.0, p.z)).len() - 3.0).abs() < 1e-3);
+    let found = crate::snap::placement_points_from(&s, &wall);
+    assert_eq!(found.len(), 3, "{found:?}");
+    let (mid, source) = found.iter().find(|(p, _)| p.kind == SnapKind::AxisMiddle).unwrap();
+    assert!(mid.at.dist(Vec3::new(15., 20., 5.)) < 1e-9);
+    assert!(source.normal.unwrap().z.abs() > 1.0 - 1e-9);
+    assert!(source.face.is_some() && source.edge.is_none());
+    assert_eq!(mid.body, "Body1");
+    let end_centres: Vec<_> = found.iter().filter(|(p, _)| p.kind == SnapKind::Centre).map(|(p, _)| p.at).collect();
+    assert!(same(&end_centres, &[Vec3::new(15., 20., 0.), Vec3::new(15., 20., 10.)], 1e-9));
+    let flat = face(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    assert_eq!(crate::snap::placement_points_from(&s, &flat), snap_points_from(&s, &flat));
+}
+
+/// The points of a face need no edge's exact length: only a measurement shows a perimeter. The rims
+/// where two round bores cross are splines, whose length is worked out step by step along them, and a
+/// drag in Assemble mode reads up to 1,800 faces when it begins: seconds on a few threaded screws
+/// (#35177).
+#[test]
+fn the_points_of_a_face_work_out_no_edge_length() {
+    use crate::cmd::measure_sel::measured_shape;
+    use crate::tests::exact_edge_lengths::take;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40}));
+    run(&mut s, "solid.cylinder", json!({"radius": 9, "height": 50, "base": [30, 20, -5], "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 50, "base": [30, -5, 20], "axis": "Y", "operation": "cut"}));
+    let (name, faces) = {
+        let st = s.model.state();
+        (st.bodies[0].name.clone(), st.bodies[0].body.face_count())
+    };
+    let each: Vec<Sel> = (0..faces).map(|index| Sel::Face { body: name.clone(), index, point: Vec3::ZERO }).collect();
+    take();
+    let points: usize = each.iter().map(|sel| snap_points_from(&s, sel).len()).sum();
+    assert_eq!(take(), 0, "no exact length for a face's points");
+    assert!(points >= 6 * 9, "each flat face gives its centre, corners and middles: {points}");
+    assert!(each.iter().all(|sel| measured_shape(&s, sel).is_some()));
+    assert!(take() > 0, "a measurement does work out the crossing rims' lengths");
 }

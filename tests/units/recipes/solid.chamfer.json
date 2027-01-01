@@ -1,0 +1,282 @@
+[
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.chamfer",
+      "params": {
+        "distance": "$V",
+        "distance2": "0.9 in",
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ]
+      }
+    },
+    "field": ".distance",
+    "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 67.351921,
+        "text": 67.351921,
+        "unit": 67.351921
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.chamfer",
+      "params": {
+        "distance": "0.9 in",
+        "distance2": "$V",
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ]
+      }
+    },
+    "field": ".distance2",
+    "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 67.351921,
+        "text": 67.351921,
+        "unit": 67.351921
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.chamfer",
+      "params": {
+        "distance": "0.25 in",
+        "edges": [
+          [
+            101.6,
+            0,
+            "$V"
+          ]
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 67.351921,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.chamfer): invalid parameters for `solid.chamfer`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.chamfer",
+      "params": {
+        "distance": "0.25 in",
+        "edges": [
+          {
+            "point": [
+              101.6,
+              0,
+              "$V"
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 67.351921,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.chamfer): invalid parameters for `solid.chamfer`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

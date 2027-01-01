@@ -140,8 +140,8 @@ def test_a_centred_row_measured_from_the_origin_survives_reaching_zero():
     assert body["center_of_mass"][0] == pytest.approx(0, abs=1e-3)
 
 
-def test_pattern_counts_run_from_1_to_1000_and_a_range_rule_does_not_stop_0():
-    with pytest.raises(SolidCraftError, match="pattern count must be 1…1000"):
+def test_pattern_counts_run_from_1_to_10000_and_a_range_rule_does_not_stop_0():
+    with pytest.raises(SolidCraftError, match=r"pattern count must be 1…10000(?!\d)"):
         execute([
             *holes("2"),
             cmd("config.configure", params=["n"]),
@@ -152,15 +152,19 @@ def test_pattern_counts_run_from_1_to_1000_and_a_range_rule_does_not_stop_0():
         ])
 
 
-def test_a_fractional_count_rounds_to_the_nearest_whole_number():
-    def copies(n):
+def test_a_fractional_count_is_refused_unless_explicitly_rounded():
+    def copies(n, count="n"):
         return len(execute([
             cmd("parameters.add", name="n", expression=n, unit=""),
             cmd("solid.cylinder", diameter="2 mm", height="2 mm", operation="new", body_name="Pin", name="Pin"),
-            cmd("solid.pattern.rectangular", bodies=["Pin"], dir1=[1, 0, 0], count1="n", spacing1="10 mm"),
+            cmd("solid.pattern.rectangular", bodies=["Pin"], dir1=[1, 0, 0], count1=count, spacing1="10 mm"),
         ])["bodies"])
 
-    assert (copies("6.4"), copies("6.5")) == (6, 7)
+    assert copies("6") == 6
+    for n, rounded in (("6.4", 6), ("6.5", 7)):
+        with pytest.raises(SolidCraftError, match="a count must be a whole number"):
+            copies(n)
+        assert copies(n, "round(n)") == rounded
 
 
 HEXAGON = [
@@ -171,18 +175,18 @@ HEXAGON = [
 ]
 
 
-def test_a_circumscribed_polygon_needs_the_polygon_constraint():
-    assert sketch_dof(HEXAGON) == 1
+def test_a_circumscribed_polygon_is_regular_without_an_extra_polygon_constraint():
+    assert sketch_dof(HEXAGON) == 0
     assert sketch_dof([*HEXAGON, cmd("sketch.constraint.polygon", lines=[f"l{i}" for i in range(1, 7)])]) == 0
 
 
-def test_round_features_measure_about_1e_4_off():
+def test_round_features_measure_to_rounding():
     body = execute([cmd("solid.cylinder", diameter="20 mm", height="10 mm")])["bodies"][0]
     error = abs(body["volume_mm3"] / (pi * 100 * 10) - 1)
-    assert 1e-7 < error < 1.5e-4
+    assert error < 1e-9
 
 
-def test_shallow_arcs_measure_much_worse_than_round_features():
+def test_shallow_arcs_measure_to_rounding_too():
     radius, span = 1000, radians(20)
     half = radius * sin(span / 2)
     rise = radius - radius * cos(span / 2)
@@ -194,7 +198,7 @@ def test_shallow_arcs_measure_much_worse_than_round_features():
         cmd("solid.extrude", sketch="Segment sketch", distance="10 mm"),
     ])["bodies"][0]
     exact = radius ** 2 / 2 * (span - sin(span)) * 10
-    assert 2e-4 < abs(body["volume_mm3"] / exact - 1) < 5e-3
+    assert abs(body["volume_mm3"] / exact - 1) < 1e-9
 
 
 def test_centre_of_mass_and_bounding_box_measure_within_5e_5_of_the_part_size():
@@ -212,7 +216,7 @@ def test_centre_of_mass_and_bounding_box_measure_within_5e_5_of_the_part_size():
     assert abs(body["center_of_mass"][1] - 4 * radius / (3 * pi)) < 5e-5 * size
 
 
-def test_expressions_have_no_conditionals_and_sign_of_zero_is_one():
+def test_expressions_have_no_conditionals_and_sign_of_zero_is_zero():
     def evaluate(expression):
         done = subprocess.run(
             ["solidcraft-cli", "exec", "expr.evaluate", json.dumps({"expression": expression, "kind": "unitless"})],
@@ -221,8 +225,10 @@ def test_expressions_have_no_conditionals_and_sign_of_zero_is_one():
         return json.loads(done.stdout)
 
     assert not evaluate("if(1 > 0, 1, 2)")["ok"]
-    assert evaluate("sign(0)")["value"] == 1
+    assert evaluate("sign(0)")["value"] == 0
+    assert evaluate("sign(-0)")["value"] == 0
     assert evaluate("sign(-3)")["value"] == -1
+    assert evaluate("sign(3)")["value"] == 1
     assert evaluate("log(100)")["value"] == 2
     with pytest.raises(SolidCraftError, match="got an angle"):
         execute([cmd("parameters.add", name="a", expression="atan(1)", unit="")])
@@ -332,8 +338,8 @@ def test_slot_ids_count_on_from_the_curves_before_it():
         cmd("sketch.rectangle.two_point", p0=[-30, -20], p1=[30, 20]),
         cmd("sketch.slot.overall", p0=[-10, 0], p1=[10, 0], width=4),
     ])[-2]["created"]
-    assert created["curves"] == ["l5", "a1", "l6", "a2"]
-    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center"]
+    assert created["curves"] == ["l5", "a1", "l6", "a2", "l7"]
+    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center", "p9", "p10", "p11"]
 
 
 def test_two_concentric_circles_extrude_as_a_ring():
@@ -368,14 +374,14 @@ def test_a_hole_sketch_under_the_part_drills_up_into_it(offset):
     assert body["center_of_mass"][2] > 5
 
 
-def test_a_fillet_between_curved_faces_stops_the_shell():
+def test_a_fillet_between_curved_faces_no_longer_stops_the_shell():
     neck = [
         cmd("solid.cylinder", radius=8, height=20, body_name="C"),
         cmd("solid.sphere", radius=15, center=[0, 0, 30], operation="join", targets=["C"]),
     ]
     shell = cmd("solid.shell", faces=[[0, 0, 0]], thickness=1.5)
-    with pytest.raises(SolidCraftError, match="offset: only bodies with planes"):
-        execute([*neck, cmd("solid.fillet", edges=[[8, 0, 30 - (15 ** 2 - 8 ** 2) ** 0.5]], radius=2), shell])
+    body = execute([*neck, cmd("solid.fillet", edges=[[8, 0, 30 - (15 ** 2 - 8 ** 2) ** 0.5]], radius=2), shell])["bodies"][0]
+    assert body["volume_mm3"] > 0
     execute([*neck, shell])
 
 
@@ -389,13 +395,13 @@ FILLET_CENTROID = (10 - 3 * pi) / (12 - 3 * pi)  # distance of a fillet's cross-
 
 
 def test_an_open_rim_is_rounded_after_the_shell():
-    with pytest.raises(SolidCraftError, match="offset"):
-        execute([*OPEN_BOX, RIM, SHELL])
+    before = execute([*OPEN_BOX, RIM, SHELL])["bodies"][0]
     outer = (40 * 30 - (4 - pi) * 9) * 20
     cavity = (36 * 26 - (4 - pi) * 1) * 18
     rim = (1 - pi / 4) * (2 * (40 - 6) + 2 * (30 - 6) + 2 * pi * (3 - FILLET_CENTROID))
     body = execute([*OPEN_BOX, SHELL, RIM])["bodies"][0]
     assert body["volume_mm3"] == pytest.approx(outer - cavity - rim, rel=2e-4)
+    assert before["volume_mm3"] == pytest.approx(body["volume_mm3"], rel=2e-4)
 
 
 def test_the_centre_of_a_centred_rectangle_is_p5():
@@ -446,11 +452,11 @@ def standoffs_at(standoffs: list, height: float) -> tuple[float, dict]:
     return gap, {f["name"]: f["warning"] for f in high["timeline"] if f.get("warning")}
 
 
-def test_a_boolean_retry_reports_tool_displacement_without_excess_material():
+def test_a_standoff_with_a_pilot_no_longer_reports_tool_displacement():
     gap, warned = standoffs_at(TWO_CYLINDERS, 7)
     assert abs(gap) < 0.5
     assert "Standoff" not in warned
-    assert "tool displacement" in warned["Pilot"]
+    assert "Pilot" not in warned
 
 
 def test_sinking_the_join_removes_the_warning():

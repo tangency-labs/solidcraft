@@ -1,0 +1,4 @@
+{
+  "issue": "tangency-labs/solidcraft#25734",
+  "reason": "the shell refuses the 1.5 mm wall as 'an edge of the wall closes to nothing' (a thin crest the 20 mm plate does not have), at the r3 round along the arc face's bottom edge, which runs out on the flat sides at 153 degree corners; at r3, walls of 1 and 0.375 mm build and 0.75 and 0.5 mm fail with a bare status 1001, and rounds of r1, 3.5 and 4 build at 1.5 mm"
+}

@@ -1,0 +1,70 @@
+{
+  "en": {
+    "ASSEMBLE MODE": "ASSEMBLE MODE",
+    "cmd.assemble.begin": "Assemble Mode",
+    "cmd.assemble.finish": "Finish Assemble",
+    "help.assemble.begin": "Enters Assemble mode, for putting parts together by hand: drag a part to move it, and Alt-drag a free part to turn it. Commands that make or change geometry wait until you finish.",
+    "help.assemble.finish": "Leaves Assemble mode, keeping what you did in it as one undo step. The parts stay where you dragged them.",
+    "cmd.assemble.cancel": "Cancel Assemble",
+    "help.assemble.cancel": "Leaves Assemble mode without keeping what changed in it: every part goes back to where it was when the mode began. Undo brings the work back.",
+    "FINISH ASSEMBLE": "FINISH ASSEMBLE"
+  },
+  "ar": {
+    "ASSEMBLE MODE": "وضع التجميع",
+    "cmd.assemble.begin": "وضع التجميع",
+    "cmd.assemble.finish": "إنهاء التجميع",
+    "help.assemble.begin": "يدخل وضع التجميع لتركيب الأجزاء يدويًا: اسحب جزءًا لتحريكه، واسحب جزءًا حرًا مع الضغط على Alt لتدويره. تنتظر الأوامر التي تنشئ الأشكال الهندسية أو تغيّرها حتى تُنهي الوضع.",
+    "help.assemble.finish": "يغادر وضع التجميع ويحتفظ بما فعلته فيه كخطوة تراجع واحدة. تبقى الأجزاء حيث سحبتها.",
+    "cmd.assemble.cancel": "إلغاء التجميع",
+    "help.assemble.cancel": "يغادر وضع التجميع دون الاحتفاظ بما تغيّر فيه: يعود كل جزء إلى مكانه عند بدء الوضع. يعيد التراجع العمل.",
+    "FINISH ASSEMBLE": "إنهاء التجميع"
+  },
+  "he": {
+    "ASSEMBLE MODE": "מצב הרכבה",
+    "cmd.assemble.begin": "מצב הרכבה",
+    "cmd.assemble.finish": "סיום הרכבה",
+    "help.assemble.begin": "נכנס למצב הרכבה, לחיבור חלקים ביד: גרור חלק כדי להזיז אותו, וגרור חלק חופשי עם Alt כדי לסובב אותו. פקודות שיוצרות או משנות גיאומטריה ממתינות עד שתסיים.",
+    "help.assemble.finish": "יוצא ממצב הרכבה ושומר את מה שעשית בו כצעד ביטול אחד. החלקים נשארים במקום שאליו גררת אותם.",
+    "cmd.assemble.cancel": "ביטול הרכבה",
+    "help.assemble.cancel": "יוצא ממצב הרכבה בלי לשמור את מה שהשתנה בו: כל חלק חוזר למקום שבו היה כשהמצב התחיל. ביטול מחזיר את העבודה.",
+    "FINISH ASSEMBLE": "סיום הרכבה"
+  },
+  "ja": {
+    "ASSEMBLE MODE": "アセンブルモード",
+    "cmd.assemble.begin": "アセンブルモード",
+    "cmd.assemble.finish": "アセンブルを終了",
+    "help.assemble.begin": "部品を手で組み付けるアセンブルモードに入ります。部品をドラッグすると移動し、拘束のない部品を Alt キーを押しながらドラッグすると回転します。形状を作成・変更するコマンドは終了するまで使えません。",
+    "help.assemble.finish": "アセンブルモードを終了し、モード中の操作を1回の元に戻す操作としてまとめます。部品はドラッグした位置に残ります。",
+    "cmd.assemble.cancel": "アセンブルをキャンセル",
+    "help.assemble.cancel": "モード中の変更を残さずにアセンブルモードを終了します。各部品はモード開始時の位置に戻ります。元に戻すで作業を復元できます。",
+    "FINISH ASSEMBLE": "アセンブルを終了"
+  },
+  "vi": {
+    "ASSEMBLE MODE": "CHẾ ĐỘ LẮP RÁP",
+    "cmd.assemble.begin": "Chế độ lắp ráp",
+    "cmd.assemble.finish": "Hoàn tất lắp ráp",
+    "help.assemble.begin": "Vào chế độ lắp ráp để ghép các chi tiết bằng tay: kéo một chi tiết để di chuyển nó, và giữ Alt rồi kéo một chi tiết tự do để xoay nó. Các lệnh tạo hoặc thay đổi hình học chờ đến khi bạn hoàn tất.",
+    "help.assemble.finish": "Thoát chế độ lắp ráp, giữ những gì bạn đã làm trong đó thành một bước hoàn tác. Các chi tiết ở lại nơi bạn đã kéo chúng tới.",
+    "cmd.assemble.cancel": "Hủy lắp ráp",
+    "help.assemble.cancel": "Thoát chế độ lắp ráp mà không giữ những thay đổi trong đó: mọi chi tiết trở về vị trí khi bắt đầu chế độ. Hoàn tác sẽ đưa công việc trở lại.",
+    "FINISH ASSEMBLE": "HOÀN TẤT LẮP RÁP"
+  },
+  "zh": {
+    "ASSEMBLE MODE": "装配模式",
+    "cmd.assemble.begin": "装配模式",
+    "cmd.assemble.finish": "完成装配",
+    "help.assemble.begin": "进入装配模式，手动组装零件：拖动零件可移动它，按住 Alt 拖动自由零件可旋转它。创建或更改几何的命令要等完成后才能使用。",
+    "help.assemble.finish": "退出装配模式，并将其中的操作合并为一个撤销步骤。零件保留在拖动到的位置。",
+    "cmd.assemble.cancel": "取消装配",
+    "help.assemble.cancel": "退出装配模式且不保留其中的更改：每个零件回到进入模式时的位置。撤销可恢复这些操作。",
+    "FINISH ASSEMBLE": "完成装配"
+  },
+  "de": {
+    "cmd.assemble.cancel": "Zusammenbau abbrechen",
+    "help.assemble.cancel": "Verlässt den Zusammenbaumodus, ohne die Änderungen darin zu behalten: Jedes Teil kehrt an seine Position vom Beginn des Modus zurück. Rückgängig holt die Arbeit zurück."
+  },
+  "ko": {
+    "cmd.assemble.cancel": "조립 취소",
+    "help.assemble.cancel": "조립 모드에서 변경한 내용을 유지하지 않고 나갑니다. 모든 부품이 모드를 시작할 때의 위치로 돌아갑니다. 실행 취소로 작업을 되돌릴 수 있습니다."
+  }
+}

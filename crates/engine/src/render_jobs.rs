@@ -78,7 +78,9 @@ pub struct RenderQueueState {
     pub error: Option<String>,
 }
 
-pub(crate) struct Jobs {
+/// A session's render jobs. Public only for the engine's tests in tests/unit/.
+#[doc(hidden)]
+pub struct Jobs {
     owner: u64,
     serial: u64,
     generation: u64,
@@ -95,6 +97,12 @@ pub(crate) struct Jobs {
     pub(crate) native_batch: Option<crate::render_preparation::batch::NativeState>,
     pub(crate) native_epoch: u64,
     comparison: Option<[Option<JobId>; 2]>,
+    /// Runtime-only: jobs started by this session are interactive-viewport jobs
+    /// (`JobOptions::live_preview`). Never copied into a scratch or saved anywhere.
+    pub(crate) live_preview: bool,
+    /// Runtime-only: jobs started by this session are read for their final image alone
+    /// (`JobOptions::no_previews`). Never copied into a scratch or saved anywhere.
+    pub(crate) no_previews: bool,
 }
 
 impl Default for Jobs {
@@ -116,6 +124,8 @@ impl Default for Jobs {
             native_batch: None,
             native_epoch: 0,
             comparison: None,
+            live_preview: false,
+            no_previews: false,
         }
     }
 }
@@ -208,7 +218,7 @@ impl Jobs {
         prepared: solidcraft_render::job::PreparedSubmission,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared(revision, &mut Some(prepared), replace, shot)
     }
 
@@ -218,7 +228,7 @@ impl Jobs {
         slot: &mut Option<solidcraft_render::job::PreparedSubmission>,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared_inner(revision, slot, replace, shot, None)
     }
     pub(crate) fn try_start_prepared_inner(
@@ -228,7 +238,7 @@ impl Jobs {
         replace: bool,
         shot: Option<String>,
         ticket: Option<crate::render_preparation::batch::Ticket>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         let prepared = slot.as_ref().ok_or_else(|| JobError::new(ErrorCode::InvalidRequest, "prepared render was already consumed"))?;
         let batch_next = if let Some(ticket) = ticket {
             let native = self
@@ -262,6 +272,7 @@ impl Jobs {
             return Err(JobError::new(ErrorCode::WrongOwner, "prepared render host changed before enqueue"));
         }
         prepared.check_cancel()?;
+        let mut replaced = Vec::new();
         if replace {
             for job in self.live.drain(..) {
                 let mut status = job.handle.cancel()?;
@@ -270,6 +281,10 @@ impl Jobs {
                 // publication; the host can finish releasing its buffers asynchronously.
                 if !status.progress.phase.terminal() {
                     status.progress.phase = Phase::Cancelled;
+                }
+                if status.progress.phase == Phase::Cancelled {
+                    replaced.push(status.job);
+                    status.error = Some(JobError::new(ErrorCode::Cancelled, "render job was replaced by a new render"));
                 }
                 self.history.push_back(status);
             }
@@ -297,7 +312,7 @@ impl Jobs {
             }
             self.batch_job = Some(status.job);
         }
-        Ok(status)
+        Ok((status, replaced))
     }
 
     pub(crate) fn regrade(
@@ -340,7 +355,8 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
+    #[doc(hidden)]
+    pub fn handle(&self, id: JobId) -> Result<JobHandle, JobError> {
         self.check_owner(id)?;
         self.live
             .iter()
@@ -369,7 +385,8 @@ impl Jobs {
     /// Snapshot existing status without collecting or evicting registry owners.
     /// Native queue polling uses this path; ordinary status/result APIs retain
     /// their existing explicit collection semantics.
-    pub(crate) fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn peek_status(&self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         if let Some(handle) =
             self.live.iter().map(|job| &job.handle).chain(self.completed.iter().map(|result| &result.handle)).find(|handle| handle.id() == id)
@@ -383,13 +400,31 @@ impl Jobs {
             .ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
     }
 
-    pub(crate) fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
+    #[doc(hidden)]
+    pub fn status(&mut self, id: JobId) -> Result<JobStatus, JobError> {
         self.check_owner(id)?;
         self.collect()?;
         if let Ok(handle) = self.handle(id) {
             return handle.status();
         }
         self.history.iter().find(|s| s.job == id).cloned().ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
+    }
+
+    /// The job submitted last that has ended, whether it has an image or not: `render.export` asks
+    /// this before taking a selected result without a named job, because while the newest render
+    /// ended without one the selected result is an older picture (#23754).
+    ///
+    /// Newest by `serial`, not by which entry sits last. `collect` appends in the order live jobs
+    /// turn terminal, so a job cancelled while still queued is retained ahead of a job that was
+    /// already running and completes after it: measured in one history as
+    /// `[(2, Cancelled), (1, Completed)]`. Reading the last entry there calls the older job the
+    /// newest, and an unnamed export writes the image the guard exists to refuse.
+    pub(crate) fn newest_terminal(&self) -> Option<JobStatus> {
+        self.history
+            .iter()
+            .filter(|status| status.progress.phase.terminal())
+            .max_by(|a, b| (a.job.session, a.job.serial, a.job.generation).cmp(&(b.job.session, b.job.serial, b.job.generation)))
+            .cloned()
     }
 
     pub(crate) fn pin(&mut self, id: Option<JobId>) -> Result<Option<solidcraft_render::job::FrameInfo>, JobError> {
@@ -422,8 +457,23 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+    #[doc(hidden)]
+    pub fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+        self.check_owner(id)?;
         self.collect()?;
+        // A retained terminal status is still a known job, even when its
+        // image handle was released. Report why no image can be exported.
+        if let Some(status) = self.history.iter().find(|status| status.job == id) {
+            match status.progress.phase {
+                Phase::Cancelled => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::Cancelled, "render job was cancelled")));
+                }
+                Phase::Failed => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::NotCompleted, "render job failed")));
+                }
+                _ => {}
+            }
+        }
         self.handle(id)?.frame()?.ok_or_else(|| JobError::new(ErrorCode::NotCompleted, "render has no completed image"))
     }
 }
@@ -699,13 +749,29 @@ impl crate::Session {
         self.render_jobs.host.as_ref()
     }
 
+    /// Mark this session as the interactive viewport's private one: its `render.start` jobs
+    /// may publish raw RGBA8 previews at a time-based cadence (`JobOptions::live_preview`).
+    /// Their final image, digests and every other job are unchanged.
+    pub fn set_render_live_preview(&mut self, live: bool) {
+        self.render_jobs.live_preview = live;
+    }
+
+    /// Mark this session's clients as reading only final images (the headless CLI waits for a
+    /// job and exports it): its `render.start` jobs publish no provisional passes
+    /// (`JobOptions::no_previews`). Their final image and digests are unchanged. A session that
+    /// polls `render.status` for previews must not set it.
+    pub fn set_render_final_images_only(&mut self, only: bool) {
+        self.render_jobs.no_previews = only;
+    }
+
     /// Explicit native CLI waiting is separate from non-blocking status commands.
     pub fn render_job_handle(&self, id: JobId) -> crate::Result<JobHandle> {
         self.render_jobs.handle(id).map_err(job_error)
     }
 }
 
-pub(crate) fn job_error(error: JobError) -> crate::EngineError {
+#[doc(hidden)]
+pub fn job_error(error: JobError) -> crate::EngineError {
     crate::EngineError::Other(error.to_string())
 }
 
@@ -725,6 +791,36 @@ mod displayed_result_tests {
         }
         panic!("bounded result fixture did not finish")
     }
+
+    /// The history is appended in the order live jobs turn terminal, not the order they were
+    /// submitted: a job cancelled while still queued enters it ahead of a job that was already
+    /// running, and that job's own status lands after it once it completes. The newest render the
+    /// export guard asks about is the one submitted last, whichever of the two ended first (#23754).
+    #[test]
+    fn newest_terminal_reads_submission_order_where_the_history_records_ending_order() {
+        let mut s = crate::Session::default();
+        let host = CpuHost::cooperative();
+        s.set_render_job_host(Some(host.clone())).unwrap();
+        let running = complete(&mut s, [200, 0, 0]);
+        let queued = complete(&mut s, [0, 200, 0]);
+        s.render_jobs.collect().unwrap();
+        assert!(queued.serial > running.serial, "the second job was submitted later");
+        // The history as that interleaving fills it: the queued job retained as cancelled first,
+        // the job that had been running completing afterwards and landing behind it.
+        let cancelled = {
+            let mut status = s.render_jobs.status(queued).unwrap();
+            status.progress.phase = Phase::Cancelled;
+            status.error = Some(JobError::new(ErrorCode::Cancelled, "cancelled while still queued"));
+            status.frame = None;
+            status
+        };
+        let completed = s.render_jobs.status(running).unwrap();
+        s.render_jobs.history = VecDeque::from([cancelled, completed]);
+        let newest = s.render_jobs.newest_terminal().unwrap();
+        assert_eq!(newest.job, queued, "the job submitted last, not the one that ended last");
+        assert_eq!(newest.progress.phase, Phase::Cancelled, "and it is a render left without an image");
+    }
+
     #[test]
     fn explicit_display_pin_selects_exact_bytes_within_bounded_retention() {
         let mut s = crate::Session::default();
@@ -755,11 +851,11 @@ mod displayed_result_tests {
         assert!(s.execute("render.result.pin", &json!({"job":reply["job"]})).is_err(), "a pending result is never exportable");
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn first_native_plan(s: &mut crate::Session) -> (crate::render_preparation::batch::Plan, JobId) {
+    fn native_batch_roundtrip<T>(
+        claim: crate::render_preparation::batch::Claim,
+        finish: impl FnOnce(&mut crate::render_preparation::batch::Prepared) -> T,
+    ) -> T {
         use crate::render_preparation::batch;
-        use solidcraft_render::job::CancelToken;
-        let mut params = Some(json!({}));
-        let claim = batch::claim(s, &mut params, &mut None, CancelToken::default()).unwrap();
         let (ready, receiver) = std::sync::mpsc::sync_channel(1);
         let (returning, returned) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
@@ -768,12 +864,108 @@ mod displayed_result_tests {
                 drop(returned.recv().unwrap());
             });
         });
-        let mut prepared = receiver.recv().unwrap();
-        assert_eq!(batch::finish_retained(s, &mut prepared).unwrap(), json!({"queued":2}));
-        let plan = batch::take_plan(&mut prepared).unwrap().unwrap();
+        let mut prepared = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let result = finish(&mut prepared);
         returning.send(prepared).unwrap();
         thread.join().unwrap();
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn first_native_plan(s: &mut crate::Session, input: serde_json::Value) -> (crate::render_preparation::batch::Plan, JobId) {
+        use crate::render_preparation::batch;
+        use solidcraft_render::job::CancelToken;
+        let mut params = Some(input);
+        let claim = batch::claim(s, &mut params, &mut None, CancelToken::default()).unwrap();
+        let plan = native_batch_roundtrip(claim, |prepared| {
+            assert_eq!(batch::finish_retained(s, prepared).unwrap(), json!({"queued":2}));
+            batch::take_plan(prepared).unwrap().unwrap()
+        });
         (plan, s.render_queue_state().job.unwrap())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_batch_saved_settings_oversized_second_shot_retires_plan_and_keeps_first_result() {
+        use crate::render_preparation::batch;
+        use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, ProductScene, RenderFeature, RenderMode, job};
+        use std::time::{Duration, Instant};
+
+        // Protocol fixture only. Exercise the real saved-job lowering and host
+        // limits with a tiny CPU-encoded result and no graphics device.
+        struct Limited;
+        impl job::ImageExecutor for Limited {
+            fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+                let mut descriptor = CpuHost::cooperative().descriptor()?;
+                descriptor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+                descriptor.profiles[0].mode = RenderMode::Final;
+                descriptor.profiles[0].features.push(RenderFeature::Progressive);
+                descriptor.limits.max_dimension = 128;
+                Ok(descriptor)
+            }
+            fn admit(&self, scene: &ProductScene, request: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+                job::admit(scene, request)
+            }
+            fn begin(
+                &self,
+                _: ProductScene,
+                request: job::ImageRequest,
+                _: job::JobOptions,
+                cancel: job::CancelToken,
+            ) -> job::Result<Box<dyn job::ImageWork>> {
+                assert_eq!((request.width, request.height), (8, 8));
+                Ok(Box::new(job::PngTask::new(&request, [20, 40, 60, 255].repeat(64), cancel)?))
+            }
+        }
+
+        let mut s = crate::Session::default();
+        s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":20,"height":3})).unwrap();
+        let host = job::ImageHost::with_executor(Arc::new(Limited)).unwrap();
+        s.register_render_job_host(host.clone()).unwrap();
+        let limit = host.descriptor().unwrap().limits.max_dimension;
+        for (name, width) in [("A", 8), ("B", limit + 1)] {
+            s.execute(
+                "render.settings.set",
+                &json!({"name":name,"set":{"mode":"final","width":width,"height":8,
+                "job":{"method":"gpu_path","options":{"samples":1,"seed":37,"max_depth":2,"linear_exr":false}}}}),
+            )
+            .unwrap();
+        }
+        let doc = s.doc.clone();
+        let history = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
+        let (plan, first) = first_native_plan(&mut s, json!({"saved_settings":true}));
+        let handle = s.render_job_handle(first).unwrap();
+        let timeout = Duration::from_secs(30);
+        assert_eq!(handle.wait_timeout(timeout).unwrap().progress.phase, Phase::Completed);
+        let deadline = Instant::now() + timeout;
+        while !handle.work_released() {
+            assert!(Instant::now() < deadline, "first shot did not retire");
+            std::thread::yield_now();
+        }
+        let png = handle.frame().unwrap().unwrap().png().to_vec();
+        let bytes = plan.retained_bytes();
+        let held = host.admitted_bytes();
+        assert!(bytes > 0 && held > bytes);
+        let claim = batch::claim_next(&mut s, &mut Some(plan), job::CancelToken::default()).unwrap().unwrap();
+        native_batch_roundtrip(claim, |rejected| {
+            let error = batch::finish_retained(&mut s, rejected).unwrap_err().to_string();
+            assert!(error.contains("width exceeds limit"), "{error}");
+            let queue = s.render_queue_state();
+            assert_eq!(queue.error.as_deref(), Some(error.as_str()));
+            assert_eq!((queue.running, queue.waiting, queue.preparing, queue.job), (0, 0, false, None));
+            assert!(batch::take_plan(rejected).is_err());
+            assert_eq!(host.admitted_bytes(), held, "the owner must keep the plan funded until retirement");
+        });
+        assert_eq!(host.admitted_bytes(), held - bytes);
+        let results = s.render_retained_results().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].shot.as_deref(), Some("A"));
+        assert_eq!(results[0].frame.job, first);
+        assert_eq!(s.render_job_handle(first).unwrap().frame().unwrap().unwrap().png(), png);
+        assert!(Arc::ptr_eq(&doc, &s.doc));
+        assert_eq!(history, (s.revision, s.undo.len(), s.redo.len(), s.is_dirty()));
+        s.render_batch_ready().unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -792,7 +984,7 @@ mod displayed_result_tests {
             for name in ["A", "B"] {
                 s.execute("render.settings.set", &json!({"name":name,"set":{"width":2,"height":1,"job":{"method":"raster"}}})).unwrap();
             }
-            let (plan, first) = first_native_plan(&mut s);
+            let (plan, first) = first_native_plan(&mut s, json!({}));
             for _ in 0..10_000 {
                 if s.render_job_handle(first).unwrap().status().unwrap().progress.phase.terminal() {
                     break;
@@ -869,7 +1061,7 @@ mod displayed_result_tests {
         for name in ["A", "B"] {
             s.execute("render.settings.set", &json!({"name":name,"set":{"width":2,"height":1,"job":{"method":"raster"}}})).unwrap();
         }
-        let (plan, job) = first_native_plan(&mut s);
+        let (plan, job) = first_native_plan(&mut s, json!({}));
         let document = s.doc.clone();
         let model = s.model.state();
         let handle = s.render_job_handle(job).unwrap();
@@ -968,7 +1160,7 @@ mod displayed_result_tests {
             for name in ["A", "B"] {
                 s.execute("render.settings.set", &json!({"name":name,"set":{"width":2,"height":1,"job":{"method":"raster"}}})).unwrap();
             }
-            let (plan, job) = first_native_plan(&mut s);
+            let (plan, job) = first_native_plan(&mut s, json!({}));
             let handle = s.render_job_handle(job).unwrap();
             if cancelled {
                 assert_eq!(handle.cancel().unwrap().progress.phase, Phase::Cancelled);

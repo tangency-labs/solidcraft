@@ -1,0 +1,26 @@
+{
+  "en": {
+    "browser.hidden_by_folder": "Hidden by the folder {folder}. Show the folder to see it."
+  },
+  "ar": {
+    "browser.hidden_by_folder": "مخفي بواسطة المجلد {folder}. أظهر المجلد لرؤيته."
+  },
+  "de": {
+    "browser.hidden_by_folder": "Durch den Ordner {folder} ausgeblendet. Blenden Sie den Ordner ein, um es zu sehen."
+  },
+  "he": {
+    "browser.hidden_by_folder": "מוסתר על ידי התיקייה {folder}. הציגו את התיקייה כדי לראות אותו."
+  },
+  "ja": {
+    "browser.hidden_by_folder": "フォルダー「{folder}」により非表示になっています。表示するには、このフォルダーを表示してください。"
+  },
+  "ko": {
+    "browser.hidden_by_folder": "{folder} 폴더가 숨겨져 있어 표시되지 않습니다. 보려면 폴더를 표시하세요."
+  },
+  "vi": {
+    "browser.hidden_by_folder": "Bị ẩn bởi thư mục {folder}. Hiển thị thư mục để xem."
+  },
+  "zh": {
+    "browser.hidden_by_folder": "已被文件夹“{folder}”隐藏。显示该文件夹即可看到。"
+  }
+}

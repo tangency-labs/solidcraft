@@ -1,0 +1,50 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.text",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "height": "0.5 in",
+        "text": "II"
+      }
+    },
+    "field": ".at[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1.953549,
+        "text": 8.053549,
+        "unit": 8.053549
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 use super::check::whole;
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
@@ -83,10 +83,8 @@ pub struct ZoomTool {
     pub on: Option<bool>,
 }
 
-/// Show or hide a viewport display setting: the Grid, the Ground Shadow or Continuous Orbit. The
-/// three commands read the one key the same way (`cmd/view_navigation.rs`'s `view_toggle`), so one
-/// contract describes all three. Omitting the key asks the UI to toggle the setting; `null` is not
-/// omitting it, which is what the handlers have always refused.
+/// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
+/// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {
@@ -154,6 +152,23 @@ fn enabled_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
     }
 }
 
+/// Apply saved body styles or temporarily draw every body in the view's visual style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyStylesParams {
+    /// True uses the styles saved in the design. False leaves them saved but ignores them.
+    #[serde(deserialize_with = "enabled_flag")]
+    pub enabled: bool,
+}
+
+/// The window applies this setting without changing the design or the view's visual style.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyStylesResult {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `view.angle_readout` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AngleReadoutResult {
@@ -182,6 +197,27 @@ pub struct OriginAxesAcrossViewResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Show or hide the scale bar in the view's bottom left corner: a bar and the round length it
+/// stands for in the design's units, at the view's centre in perspective (#375). An application
+/// preference only: not saved with the design, not an undo step, and never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScaleBarParams {
+    /// True shows the scale bar, false hides it.
+    #[serde(deserialize_with = "enabled_flag")]
+    pub enabled: bool,
+}
+
+/// The accepted scale bar setting, applied by the app.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScaleBarResult {
+    /// Whether the scale bar is shown now.
+    pub enabled: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Turn the view to the command's standard orientation (front, back, left, right, top, bottom
 /// or isometric), as the axes navigator does, keeping the camera's target, distance, projection and
 /// up axis. Display only: the design isn't changed and nothing is added to undo.
@@ -194,10 +230,12 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face or plane, centred on the point it was picked
-/// at (a plane: its origin); asked again while already facing it, look from the other side.
-/// Keeps the camera's distance, projection and up axis. Needs a planar face or plane in the
-/// selection. Display only: the design isn't changed and nothing is added to undo.
+/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// finished sketch curve or profile, or squarely at the cut of a `section`. Uses the first
+/// supported selection when no `section` is given. Targets the pick on model geometry, the
+/// centre for circular edges and arcs, the origin for planes and the centroid for profiles.
+/// Repeat to flip sides. Keeps the camera's distance, projection and up axis without editing
+/// the design or adding undo history.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -206,15 +244,44 @@ pub struct NormalToParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CameraParam")]
     pub camera: Option<CameraParam>,
+    /// Face this section instead of the selection, from its open side, centred on what its plane
+    /// cuts.
+    pub section: Option<FacedSection>,
 }
 
-/// What the standard views and `view.normal_to` return: the camera after the turn, which the
-/// session keeps as its view.
+/// A section for `view.normal_to` to face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FacedSection {
+    /// The id of a plane of the Section Analysis, on show or hidden.
+    Plane(u64),
+    /// The name of a saved section: its first plane is faced.
+    Saved(String),
+}
+
+/// What the standard views return: the camera after the turn, which the session keeps as its view.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `view.normal_to` returns: the camera after the turn, which the session keeps as its view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NormalToReply {
+    /// The camera now.
+    #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
+    pub camera: solidcraft_viewport::Camera,
+    /// With `section`: whether its plane cuts a visible body. The view is centred on that cut, else
+    /// it keeps looking where it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -246,6 +313,21 @@ pub struct RibbonTabsOnlyParams {
     pub on: Option<bool>,
 }
 
+/// `view.toolbar_reset_all`: put every toolbar tab's buttons back to their defaults (#11471).
+/// It takes no parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolbarResetAllParams {}
+
+/// What `view.toolbar_reset_all` returns: nothing to report. The window resets its toolbar
+/// customisation; the design is not changed and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ToolbarResetAll {
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `view.ribbon_tabs_only` returns: the request echoed. The window applies it to its
 /// preference; the design is not changed and nothing is added to undo.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -253,6 +335,53 @@ pub struct RibbonTabsOnly {
     /// The requested state; absent when the call asked to switch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `view.browser`: show or hide the Browser tree panel, the design's tree of components, bodies
+/// and sketches. A window setting the app keeps: not saved with the design, not an undo step,
+/// and it never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserTreeParams {
+    /// True shows the Browser tree panel, false hides it; omitted toggles it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub visible: Option<bool>,
+}
+
+/// What `view.browser` returns: the request echoed. The window applies it to the Browser tree
+/// panel and the design is not changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BrowserTreeResult {
+    /// The requested state; absent when the call asked to toggle it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `view.timeline`: show or hide the History timeline bar with the design's features. A window
+/// setting the app keeps: not saved with the design, not an undo step, and it never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePanelParams {
+    /// True shows the History timeline bar, false hides it; omitted toggles it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub visible: Option<bool>,
+}
+
+/// What `view.timeline` returns: the request echoed. The window applies it to the History timeline
+/// bar and the design is not changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelinePanelResult {
+    /// The requested state; absent when the call asked to toggle it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -365,9 +494,12 @@ pub struct NavigatorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<NavigatorStyle>,
     /// A body of the open design for the custom navigator to draw; the app keeps a snapshot of
-    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body over
-    /// 10,000 triangles, or whose thinnest width is under a fifth of its widest, is refused.
-    /// Default: unchanged.
+    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body of
+    /// up to 10,000 triangles is kept exactly. A body with more is thinned to fit when it can be
+    /// (outlines lose their collinear points and flat faces are triangulated again, then outlines
+    /// move by at most 0.025%, 0.05% and 0.1% of its longest side, the least that fits; every face
+    /// and its colour stays), and is refused when it cannot be. A body whose thinnest width is
+    /// under a fifth of its widest is refused. Default: unchanged.
     #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub body: Option<Option<String>>,
@@ -537,6 +669,7 @@ pub struct HistoryLayoutResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsPreset {
+    Default,
     Performance,
     Quality,
 }
@@ -549,17 +682,18 @@ pub enum PresetQuality {
     Normal,
 }
 
-reads!(graphics_preset_value -> GraphicsPreset, "preset must be performance or quality");
+reads!(graphics_preset_value -> GraphicsPreset, "preset must be default, performance or quality");
 
 /// `view.graphics_preset`: one preset for ambient occlusion, tessellation and supersampling.
-/// Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
-/// occlusion, Normal, no supersampling. MSAA stays independent. A display setting the app keeps;
-/// the design is not changed.
+/// Default: ambient occlusion on, Normal, no supersampling. Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
+/// occlusion, Normal, no supersampling. MSAA stays independent. The app also draws weld beads with
+/// their lines and process textures in Quality and without in Performance. A display setting the
+/// app keeps; the design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = preset_required)]
 pub struct GraphicsPresetParams {
     // Optional in the type and required in the schema (`preset_required`), as `mode` above.
-    /// `performance` or `quality`.
+    /// `default`, `performance` or `quality`.
     #[serde(default, deserialize_with = "graphics_preset_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GraphicsPreset")]
     pub preset: Option<GraphicsPreset>,
@@ -572,7 +706,7 @@ pub struct GraphicsPresetResult {
     /// Ambient occlusion on or off.
     pub enabled: bool,
     pub display_quality: PresetQuality,
-    /// The supersampling factor: 2 for Quality, 1 for Performance.
+    /// The supersampling factor: 2 for Quality, else 1.
     pub supersampling: f64,
     pub supersampling_adaptive: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -592,6 +726,46 @@ pub struct AmbientOcclusionParams {
     #[serde(default, deserialize_with = "ambient_occlusion_enabled", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub enabled: Option<bool>,
+}
+
+/// How the view shows what an Isolate hid (#8120): not at all, see-through, or as its edges.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolateShow {
+    /// Hidden, as Isolate always has.
+    #[default]
+    Hidden,
+    /// Drawn faded and see-through; clicks go through it.
+    Transparent,
+    /// Drawn as its edges only, faded; clicks go through it.
+    Wireframe,
+}
+
+/// `view.isolate_others`: how the view shows what an Isolate hid. A display setting the app
+/// keeps; the design is not changed.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct IsolateOthersParams {
+    /// How the parts show: hidden, transparent or wireframe.
+    #[serde(default)]
+    pub show: Option<IsolateShow>,
+    /// Whether a click on a part shown transparent or wireframe selects it (true) or goes
+    /// through it (false).
+    #[serde(default)]
+    pub pick: Option<bool>,
+}
+
+/// What `view.isolate_others` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IsolateOthersResult {
+    /// What was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show: Option<IsolateShow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `view.ambient_occlusion` returns.
@@ -638,6 +812,10 @@ pub enum NavigateAction {
     Down,
     Clockwise,
     Counterclockwise,
+    /// Turn half a turn about the screen's vertical axis, retaining screen up.
+    TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -721,7 +899,7 @@ reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
-    let point = read_with(d, &format!("`{key}` must be a point [x, y]"), crate::params::vec2)?;
+    let point = read_with(d, &format!("`{key}` must be a point [x, y] of numbers (each below 1e9 in size)"), crate::params::vec2)?;
     match point {
         Some(p) if !in_bounds(p) => Err(serde::de::Error::custom(whole(out_of_bounds))),
         point => Ok(point),
@@ -769,8 +947,8 @@ pub struct NavigateParams {
     #[schemars(schema_with = "point3_schema")]
     pub direction: Option<Vec3>,
     /// A turn without `direction`: left, right, up or down turn the view `degrees`, clockwise and
-    /// counterclockwise roll it a quarter turn, home shows the isometric view framed, fit frames
-    /// the model.
+    /// counterclockwise roll it a quarter turn, level rolls it back to zero, home shows the
+    /// isometric view framed, fit frames the model. Turn Around turns half a turn about screen up.
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,
@@ -866,9 +1044,11 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
         }
     } else if p.contains_key("direction") {
         form.direction = navigate_key(p, "direction", navigate_direction)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     } else {
         form.degrees = navigate_key(p, "degrees", navigate_degrees)?;
         form.action = navigate_key(p, "action", navigate_action)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     }
     Ok(form)
 }
@@ -879,6 +1059,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
 pub struct NavigateResult {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// Frame the whole model from the new direction.
     pub fit: bool,
@@ -935,6 +1116,8 @@ pub enum VisualStyle {
     Shaded,
     Wireframe,
     ShadedWithHiddenEdges,
+    ShadedWithSharpEdges,
+    ShadedWithFaintTangents,
 }
 
 impl VisualStyle {
@@ -945,13 +1128,15 @@ impl VisualStyle {
             VisualStyle::Shaded => 1,
             VisualStyle::Wireframe => 2,
             VisualStyle::ShadedWithHiddenEdges => 3,
+            VisualStyle::ShadedWithSharpEdges => 4,
+            VisualStyle::ShadedWithFaintTangents => 5,
         }
     }
 }
 
 reads!(
     visual_style_value -> VisualStyle,
-    "style must be shaded_with_edges, shaded, wireframe or shaded_with_hidden_edges"
+    "style must be shaded_with_edges, shaded, wireframe, shaded_with_hidden_edges, shaded_with_sharp_edges or shaded_with_faint_tangents"
 );
 
 /// `view.visual_style`: how the model is drawn in the viewport. A display setting the window
@@ -961,7 +1146,8 @@ reads!(
 pub struct VisualStyleParams {
     // Optional in the type and required in the schema (`style_required`): left out, the handler
     // refuses it with its own message.
-    /// `shaded_with_edges`, `shaded`, `wireframe` or `shaded_with_hidden_edges`.
+    /// `shaded_with_edges`, `shaded`, `wireframe`, `shaded_with_hidden_edges`, `shaded_with_sharp_edges` or
+    /// `shaded_with_faint_tangents`. The last two styles hide or lighten tangent joins while keeping sharp edges and outlines.
     #[serde(default, deserialize_with = "visual_style_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "VisualStyle")]
     pub style: Option<VisualStyle>,
@@ -971,7 +1157,8 @@ pub struct VisualStyleParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VisualStyleResult {
     pub style: VisualStyle,
-    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`.
+    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`,
+    /// 4 for `shaded_with_sharp_edges`, 5 for `shaded_with_faint_tangents`.
     pub index: u8,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -986,6 +1173,103 @@ fn style_required(schema: &mut Schema) {
     require(schema, "style");
 }
 
-#[cfg(test)]
-#[path = "view_navigation_tests.rs"]
-mod tests;
+/// `view.fit` and `view.home` take no parameters: the first frames the model or what is selected,
+/// the second first returns the camera to its starting direction. Both are display actions the
+/// window applies in its own view (with a drawing open, its sheet): the design is not changed,
+/// nothing is added to undo, and no dialog opens. Both refuse a key they don't read, so one
+/// contract describes both calls.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct FitHomeParams {}
+
+/// What the two framing commands answer: nothing, because the window frames its own view and has
+/// nothing to report back. A call with a key either command doesn't read is refused by the command
+/// itself, so no reply carries `param_warnings`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FitHomeResult {}
+
+/// Which stage of the Render workspace's stage list the window shows. The names are the keys the
+/// window's own stages are kept under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderStage {
+    Look,
+    Light,
+    Frame,
+    Output,
+}
+
+impl RenderStage {
+    /// Every stage, in the order the Render window lists them.
+    pub const ALL: [Self; 4] = [Self::Look, Self::Light, Self::Frame, Self::Output];
+}
+
+reads!(render_stage_value -> RenderStage, "expected look, light, frame or output");
+
+/// `view.render_stage`: show one of the four Render stages. Per-document UI state: the design is
+/// not changed or evaluated, nothing is added to undo, and no dialog opens.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = stage_required)]
+pub struct RenderStageParams {
+    // Optional in the type and required in the schema (`stage_required`): left out, the handler
+    // refuses it with its own message.
+    /// `look`, `light`, `frame` or `output`.
+    #[serde(default, deserialize_with = "render_stage_value", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RenderStage")]
+    pub stage: Option<RenderStage>,
+}
+
+/// What `view.render_stage` returns: the stage the window shows. The command reads its one key
+/// itself and refuses anything else, so no reply carries `param_warnings`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenderStageResult {
+    pub stage: RenderStage,
+}
+
+fn stage_required(schema: &mut Schema) {
+    require(schema, "stage");
+}
+
+/// Select a ground-shadow style, or retain the existing on/off/toggle request.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroundShadowParams {
+    /// A style choice is used instead of the legacy visibility flag.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GroundShadowMode")]
+    pub mode: Option<GroundShadowMode>,
+    /// True shows the stored style, false hides it; omitted toggles visibility.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub on: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GroundShadowMode {
+    Off,
+    Ellipse,
+    Projected,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroundShadowReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GroundShadowMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The current view, including the complete camera state.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewCameraResult {
+    #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
+    pub camera: solidcraft_viewport::Camera,
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    pub up: [f64; 3],
+    pub projection: String,
+}

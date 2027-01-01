@@ -11,19 +11,33 @@
 //! outside the other, found from where the line crosses the two surfaces. Nothing here
 //! intersects the two surfaces, so bodies that share almost every face (two versions of one
 //! part) compare as well as any others.
+//!
+//! Two B-reps are compared the same way from points of their exact faces ([`compare_samples`]):
+//! the caller samples the faces, measures each point's distance to the other body and tells which
+//! deviating points lie in it, all on the exact geometry, and measures the regions' volumes
+//! itself, from cuts or along lines whose crossings it gives ([`line_volume`]). It hands the
+//! points over in parts ([`Taken`]), of which only the deviating ones are kept.
 
 use crate::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::{Aabb3, Mesh};
-use solidcore_record::Vec3;
+use cad_geom::simplify::closest_on_triangle;
+use cad_values::Vec3;
 
 /// Runs a job for every index below `n`: the jobs are independent, so any order and any number
 /// of threads will do. [`serial`] runs them one after another; a caller with threads passes one
 /// that spreads them. A job that did not run (it panicked on another thread) runs again on the
 /// calling thread.
 pub type Each<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync);
+
+/// Poll checked periodically during [`compare_until`] to cancel long work.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+fn stopped(stop: Option<Stop>) -> bool {
+    stop.is_some_and(|s| s())
+}
 
 /// [`Each`] on the calling thread.
 pub fn serial(n: usize, job: &(dyn Fn(usize) + Sync)) {
@@ -87,7 +101,8 @@ pub struct Lines {
     /// (for Z: X, then Y) (mm).
     pub spacing: [f64; 2],
     pub count: usize,
-    /// Lines left out because they crossed a mesh an odd number of times (a gap in it).
+    /// Lines left out because they crossed a surface more or less often than they left it (a gap
+    /// in it), or because the caller could not follow them ([`line_volume`]).
     pub skipped: usize,
 }
 
@@ -123,49 +138,14 @@ pub struct Comparison {
     pub regions: Vec<Region>,
     /// Regions found beyond [`CompareOptions::max_regions`] (not measured).
     pub unlisted: usize,
+    /// Samples further than the tolerance from the other surface that are in no region, because
+    /// which body has the material there could not be told ([`Inside`]'s `None`); always 0 for
+    /// two meshes.
+    pub unplaced: usize,
     /// The sample spacing used (mm).
     pub spacing: f64,
     /// The sampled area of each face of `a` and of `b`, by `tri_face` id (mm²).
     pub face_area: [HashMap<u32, f64>; 2],
-}
-
-/// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).
-pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let den = d1 - d3;
-        return if den > 0.0 { a + ab * (d1 / den) } else { a };
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let den = d2 - d6;
-        return if den > 0.0 { a + ac * (d2 / den) } else { a };
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let den = (d4 - d3) + (d5 - d6);
-        return if den > 0.0 { b + (c - b) * ((d4 - d3) / den) } else { b };
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
 }
 
 fn comp(v: Vec3, k: usize) -> f64 {
@@ -348,6 +328,45 @@ impl TriangleTree {
         }
         out
     }
+
+    /// Where the line through `at` along `axis` (0 = X, 1 = Y, 2 = Z) crosses the mesh, for
+    /// [`line_volume`]: (coordinate along the axis, +1 in / -1 out) for each triangle it crosses,
+    /// by the test the volumes of two meshes' regions take.
+    pub fn crossings(&self, at: Vec3, axis: usize) -> Vec<(f64, i8)> {
+        let point = Aabb3 { min: at, max: at };
+        let across = (comp(at, (axis + 1) % 3), comp(at, (axis + 2) % 3));
+        let tris = self.column(&point, axis).into_iter().filter_map(|i| self.tris.get(i));
+        tris.filter_map(|t| Some((line_meets(t, axis, across)?, entering(t, axis)?))).collect()
+    }
+}
+
+/// Whether a line towards +`k` enters (+1) or leaves (-1) the mesh through triangle `t`: it enters
+/// where the outward normal points against it. `None` for a triangle along the line.
+fn entering(t: &[Vec3; 3], k: usize) -> Option<i8> {
+    let nk = comp((t[1] - t[0]).cross(t[2] - t[0]), k);
+    (nk != 0.0 && nk.is_finite()).then_some(if nk < 0.0 { 1 } else { -1 })
+}
+
+/// Where the line along axis `k` at (`pu`, `pv`) across it (the next two axes in turn) crosses
+/// triangle `t`: the coordinate along the axis. Watertight edge tests (Woop, Benthin & Wald, JCGT
+/// 2013) in the plane across the axis: two triangles get exactly opposite values on the edge they
+/// share.
+fn line_meets(t: &[Vec3; 3], k: usize, (pu, pv): (f64, f64)) -> Option<f64> {
+    let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
+    let at = |p: Vec3| (comp(p, ku) - pu, comp(p, kv) - pv);
+    let ((ax, ay), (bx2, by), (cx, cy)) = (at(t[0]), at(t[1]), at(t[2]));
+    let u = cx * by - cy * bx2;
+    let v = ax * cy - ay * cx;
+    let w = bx2 * ay - by * ax;
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+        return None;
+    }
+    let det = u + v + w;
+    if det == 0.0 {
+        return None;
+    }
+    let along = (u * comp(t[0], k) + v * comp(t[1], k) + w * comp(t[2], k)) / det;
+    along.is_finite().then_some(along)
 }
 
 fn longest_edge(t: &[Vec3; 3]) -> f64 {
@@ -405,7 +424,10 @@ fn for_each_sample(t: &[Vec3; 3], h: f64, stack: &mut Vec<[Vec3; 3]>, mut f: imp
 
 /// The spacing at which `mesh` needs about `max` sample points (at least `want`; a mesh whose
 /// triangles alone need more gets one piece per triangle).
-fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
+fn spacing_for(mesh: &Mesh, want: f64, max: usize, stop: Option<Stop>) -> Option<f64> {
+    if stopped(stop) {
+        return None;
+    }
     let tris: Vec<[Vec3; 3]> = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).filter(|t| t.iter().all(|p| p.is_finite())).collect();
     // Every piece is sampled at its centre and its corners, each corner once: a triangulated
     // surface has about half as many corners as triangles, so 1.5 samples a piece.
@@ -418,6 +440,9 @@ fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
     // First from the estimate, cheaply; then from the exact count, which the estimate can be
     // a few times under (long thin triangles, the halving's steps).
     for _ in 0..40 {
+        if stopped(stop) {
+            return None;
+        }
         let total = tris.iter().map(|t| 1.5 * pieces_estimate(t, h)).sum::<f64>();
         if total <= max || total <= fewest * 1.001 {
             break;
@@ -426,35 +451,38 @@ fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
         h = coarser(h, total);
     }
     let mut stack = Vec::new();
-    let mut count = |h: f64| {
+    let mut count = |h: f64| -> Option<f64> {
         let mut pieces = 0usize;
-        for t in &tris {
+        for (i, t) in tris.iter().enumerate() {
+            if i & 1023 == 0 && stopped(stop) {
+                return None;
+            }
             for_each_sample(t, h, &mut stack, |_, w| pieces += usize::from(w > 0.0));
         }
-        1.5 * pieces as f64
+        Some(1.5 * pieces as f64)
     };
-    let mut total = count(h);
+    let mut total = count(h)?;
     for _ in 0..12 {
         if total <= max || total <= fewest * 1.001 {
             break;
         }
         over = Some(h);
         h = coarser(h, total);
-        total = count(h);
+        total = count(h)?;
     }
     // The count falls in steps (each halving doubles a triangle's pieces), so the last step may
     // have gone a step too far: the finest spacing within the budget lies between.
     if let Some(mut lo) = over.filter(|_| total <= max) {
         for _ in 0..10 {
             let mid = (lo * h).sqrt();
-            if count(mid) <= max {
+            if count(mid)? <= max {
                 h = mid;
             } else {
                 lo = mid;
             }
         }
     }
-    h
+    Some(h)
 }
 
 /// Triangles one job samples.
@@ -467,6 +495,8 @@ struct Off {
     d: f64,
     w: f64,
     face: u32,
+    /// Whether it lies in the other body, where a sample's measure told it ([`Sample::inside`]).
+    inside: Option<bool>,
 }
 
 #[derive(Default)]
@@ -481,54 +511,89 @@ struct Part {
     face_area: HashMap<u32, f64>,
 }
 
-/// Runs `job` for every index below `n` through `each` and returns the results in order.
-fn gather<T: Send + Sync>(n: usize, each: Each, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let slots: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+impl Part {
+    /// Adds one sample to the sums; it comes back where it lies further than `tol` from the other
+    /// surface.
+    fn count(&mut self, s: Sample, tol: f64) -> Option<Off> {
+        let Sample { point: p, area: w, face, distance: d, inside } = s;
+        self.points += 1;
+        if w > 0.0 {
+            *self.face_area.entry(face).or_default() += w;
+        }
+        self.sum += w * d;
+        self.weight += w;
+        if d > self.max {
+            self.max = d;
+            self.at = p;
+        }
+        (d > tol).then(|| {
+            self.beyond += w;
+            Off { p, d, w, face, inside }
+        })
+    }
+}
+
+/// Runs `job` for every index below `n` through `each` and returns the results in order, or
+/// `None` if `stop` fires (skipping any inline fallback for unfinished items).
+fn gather<T: Send + Sync>(n: usize, each: Each, stop: Option<Stop>, job: impl Fn(usize) -> Option<T> + Sync) -> Option<Vec<T>> {
+    if stopped(stop) {
+        return None;
+    }
+    let slots: Vec<OnceLock<Option<T>>> = (0..n).map(|_| OnceLock::new()).collect();
     each(n, &|i| {
+        if stopped(stop) {
+            return;
+        }
         if let Some(slot) = slots.get(i) {
             let _ = slot.set(job(i));
         }
     });
-    slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| job(i))).collect()
+    if stopped(stop) {
+        return None;
+    }
+    slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| if stopped(stop) { None } else { job(i) })).collect()
 }
 
-/// How far the samples of `from` lie from the surface in `to` (distances capped at `cap`).
-fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Each) -> Part {
-    let n = from.triangles.len();
-    let parts = gather(n.div_ceil(CHUNK), each, |k| {
-        let mut part = Part::default();
-        let mut seen: HashSet<[u64; 3]> = HashSet::new();
-        let mut stack = Vec::new();
-        for ti in k * CHUNK..((k + 1) * CHUNK).min(n) {
-            let Some(t) = from.triangles.get(ti).and_then(|t| from.tri(t)) else { continue };
-            if !t.iter().all(|p| p.is_finite()) {
-                continue;
-            }
-            let face = from.tri_face.get(ti).copied().unwrap_or(0);
-            for_each_sample(&t, h, &mut stack, |p, w| {
-                // A corner is shared by the pieces around it: measured once.
-                if w == 0.0 && !seen.insert([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
-                    return;
-                }
-                let d = to.nearest(p).map_or(cap, |(d, _)| d.min(cap));
-                part.points += 1;
-                if w > 0.0 {
-                    *part.face_area.entry(face).or_default() += w;
-                }
-                part.sum += w * d;
-                part.weight += w;
-                if d > part.max {
-                    part.max = d;
-                    part.at = p;
-                }
-                if d > tol {
-                    part.beyond += w;
-                    part.off.push(Off { p, d, w, face });
-                }
-            });
+/// `mesh`'s triangles, [`CHUNK`] at a time, each time with the index of the first.
+fn triangle_chunks(mesh: &Mesh) -> Vec<(usize, &[[u32; 3]])> {
+    mesh.triangles.chunks(CHUNK).enumerate().map(|(k, some)| (k * CHUNK, some)).collect()
+}
+
+/// Calls `f` with every sample of a chunk of `mesh`'s triangles ([`triangle_chunks`]): the point,
+/// the area it stands for and the triangle's face. A corner is shared by the pieces around it:
+/// given once. `None` once `stop` fires.
+fn chunk_samples(mesh: &Mesh, (first, some): (usize, &[[u32; 3]]), h: f64, stop: Option<Stop>, mut f: impl FnMut(Vec3, f64, u32)) -> Option<()> {
+    let mut seen: HashSet<[u64; 3]> = HashSet::new();
+    let mut stack = Vec::new();
+    for (ti, t) in (first..).zip(some) {
+        if (ti & 63) == 0 && stopped(stop) {
+            return None;
         }
-        part
-    });
+        let Some(t) = mesh.tri(t).filter(|t| t.iter().all(|p| p.is_finite())) else { continue };
+        let face = mesh.tri_face.get(ti).copied().unwrap_or(0);
+        for_each_sample(&t, h, &mut stack, |p, w| {
+            if w != 0.0 || seen.insert([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
+                f(p, w, face);
+            }
+        });
+    }
+    Some(())
+}
+
+/// How far the samples of `from` lie from the other surface, as `to` measures a point's
+/// distance to it (capped at `cap`).
+fn deviate(from: &Mesh, to: &(dyn Fn(Vec3) -> f64 + Sync), h: f64, tol: f64, cap: f64, each: Each, stop: Option<Stop>) -> Option<Part> {
+    let chunks = triangle_chunks(from);
+    let parts = gather(chunks.len(), each, stop, |k| {
+        let mut part = Part::default();
+        chunk_samples(from, *chunks.get(k)?, h, stop, |p, w, face| {
+            let d = to(p).min(cap);
+            if let Some(off) = part.count(Sample { point: p, area: w, face, distance: d, inside: None }, tol) {
+                part.off.push(off);
+            }
+        })?;
+        Some(part)
+    })?;
     let mut all = Part::default();
     for p in parts {
         if p.max > all.max {
@@ -544,7 +609,7 @@ fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Eac
             *all.face_area.entry(f).or_default() += w;
         }
     }
-    all
+    Some(all)
 }
 
 fn deviation(p: &Part) -> Deviation {
@@ -571,28 +636,35 @@ struct Pt {
 
 /// The deviating samples of `from` with their sides: outside the other mesh, they bound
 /// material only `from` has; inside it, material only the other has.
-fn sided(mut off: Vec<Off>, other: &Mesh, from_a: bool, each: Each) -> Vec<Pt> {
+fn sided(mut off: Vec<Off>, other: &Mesh, from_a: bool, each: Each, stop: Option<Stop>) -> Option<Vec<Pt>> {
     if off.len() > MAX_OFF {
         let k = off.len().div_ceil(MAX_OFF);
         off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
     }
     if off.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
+    }
+    if stopped(stop) {
+        return None;
     }
     let inside = other.inside_index();
     let off = &off;
-    let parts = gather(off.len().div_ceil(CHUNK), each, |k| {
-        off.iter()
-            .skip(k * CHUNK)
-            .take(CHUNK)
-            .map(|o| {
-                let within = inside.contains(o.p);
-                let side = if within == from_a { Side::OnlyInB } else { Side::OnlyInA };
-                Pt { off: *o, from_a, side }
-            })
-            .collect::<Vec<_>>()
-    });
-    parts.into_iter().flatten().collect()
+    let parts = gather(off.len().div_ceil(CHUNK), each, stop, |k| {
+        if stopped(stop) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(CHUNK.min(off.len().saturating_sub(k * CHUNK)));
+        for (idx, o) in off.iter().skip(k * CHUNK).take(CHUNK).enumerate() {
+            if idx & 63 == 0 && stopped(stop) {
+                return None;
+            }
+            let within = inside.contains(o.p);
+            let side = if within == from_a { Side::OnlyInB } else { Side::OnlyInA };
+            out.push(Pt { off: *o, from_a, side });
+        }
+        Some(out)
+    })?;
+    Some(parts.into_iter().flatten().collect())
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -624,17 +696,26 @@ fn union(parent: &mut [usize], a: usize, b: usize) -> bool {
 /// Groups of samples (indices into `pts`), one side each: samples in the same or neighbouring
 /// cells of a grid of `cell` join, and so do groups of one side whose boxes, grown by `cell`,
 /// overlap (so that no two regions measure the same material).
-fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
+fn clusters(pts: &[Pt], cell: f64, stop: Option<Stop>) -> Option<Vec<Vec<usize>>> {
+    if stopped(stop) {
+        return None;
+    }
     let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
     let mut cells: HashMap<(bool, i64, i64, i64), usize> = HashMap::new();
     let mut of_point = Vec::with_capacity(pts.len());
-    for pt in pts {
+    for (i, pt) in pts.iter().enumerate() {
+        if i & 1023 == 0 && stopped(stop) {
+            return None;
+        }
         let (x, y, z) = key(pt.off.p);
         let next = cells.len();
         of_point.push(*cells.entry((pt.side == Side::OnlyInA, x, y, z)).or_insert(next));
     }
     let mut parent: Vec<usize> = (0..cells.len()).collect();
-    for (&(s, x, y, z), &id) in &cells {
+    for (ci, (&(s, x, y, z), &id)) in cells.iter().enumerate() {
+        if ci & 1023 == 0 && stopped(stop) {
+            return None;
+        }
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
@@ -648,6 +729,9 @@ fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
     let groups_of = |parent: &mut [usize]| -> Vec<usize> { of_point.iter().map(|&c| find(parent, c)).collect() };
     // Join groups of one side whose grown boxes overlap, until none do (sort and sweep along X).
     for _ in 0..16 {
+        if stopped(stop) {
+            return None;
+        }
         let groups = groups_of(&mut parent);
         let mut boxes: HashMap<usize, (Side, Aabb3)> = HashMap::new();
         for (pt, g) in pts.iter().zip(&groups) {
@@ -676,7 +760,7 @@ fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
     }
     let mut out: Vec<Vec<usize>> = by.into_values().collect();
     out.sort_by_key(|g| g.first().copied().unwrap_or(0));
-    out
+    Some(out)
 }
 
 /// Line and triangle pairs tested for one region, at most; beyond it, its volume is not measured.
@@ -686,27 +770,79 @@ const MAX_LINE_WORK: usize = 200_000_000;
 /// the edges and corners of a mesh are rare).
 const LINE_OFFSET: [f64; 2] = [0.513_72, 0.527_18];
 
+enum VolumeResult {
+    Done((f64, Vec3, Aabb3, Lines)),
+    OverWork,
+    Cancelled,
+    /// Not measured here: the caller measures the region's volume itself ([`compare_samples`]).
+    Skipped,
+}
+
+/// The lines a region's volume is integrated along: `nu` × `nv` lines along axis `k` (the box's
+/// shortest) through the box, `du` and `dv` apart across it, from `t0` to `t1` along it.
+struct LineGrid {
+    k: usize,
+    ku: usize,
+    kv: usize,
+    nu: usize,
+    nv: usize,
+    du: f64,
+    dv: f64,
+    u0: f64,
+    v0: f64,
+    t0: f64,
+    t1: f64,
+    /// The box's centre: the centre of a region the lines find no material in.
+    centre: Vec3,
+}
+
+impl LineGrid {
+    fn new(bx: &Aabb3, max_lines: usize) -> LineGrid {
+        let size = bx.size();
+        let k = if size.x <= size.y && size.x <= size.z {
+            0
+        } else if size.y <= size.z {
+            1
+        } else {
+            2
+        };
+        let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
+        let (eu, ev) = (comp(size, ku), comp(size, kv));
+        let max_lines = max_lines.max(1);
+        let ds = (eu * ev / max_lines as f64).sqrt();
+        let count = |e: f64| if ds > 0.0 && ds.is_finite() { (e / ds).ceil().clamp(1.0, max_lines as f64) as usize } else { 1 };
+        let (nu, nv) = (count(eu), count(ev));
+        let (du, dv) = (eu / nu as f64, ev / nv as f64);
+        LineGrid {
+            k,
+            ku,
+            kv,
+            nu,
+            nv,
+            du,
+            dv,
+            u0: comp(bx.min, ku),
+            v0: comp(bx.min, kv),
+            t0: comp(bx.min, k),
+            t1: comp(bx.max, k),
+            centre: bx.center(),
+        }
+    }
+
+    fn u(&self, i: usize) -> f64 {
+        self.u0 + (i as f64 + LINE_OFFSET[0]) * self.du
+    }
+
+    fn v(&self, j: usize) -> f64 {
+        self.v0 + (j as f64 + LINE_OFFSET[1]) * self.dv
+    }
+}
+
 /// The volume of the material only `side`'s mesh has inside `bx`, from lines along the box's
-/// shortest axis: (volume, centre, box, lines), or `None` when that would take too much work.
-fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: usize) -> Option<(f64, Vec3, Aabb3, Lines)> {
-    let size = bx.size();
-    let k = if size.x <= size.y && size.x <= size.z {
-        0
-    } else if size.y <= size.z {
-        1
-    } else {
-        2
-    };
-    let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
-    let (eu, ev) = (comp(size, ku), comp(size, kv));
-    let max_lines = max_lines.max(1);
-    let ds = (eu * ev / max_lines as f64).sqrt();
-    let count = |e: f64| if ds > 0.0 && ds.is_finite() { (e / ds).ceil().clamp(1.0, max_lines as f64) as usize } else { 1 };
-    let (nu, nv) = (count(eu), count(ev));
-    let (du, dv) = (eu / nu as f64, ev / nv as f64);
-    let (u0, v0, t0, t1) = (comp(bx.min, ku), comp(bx.min, kv), comp(bx.min, k), comp(bx.max, k));
-    let line_u = |i: usize| u0 + (i as f64 + LINE_OFFSET[0]) * du;
-    let line_v = |j: usize| v0 + (j as f64 + LINE_OFFSET[1]) * dv;
+/// shortest axis: `Done`, `OverWork` when that would take too much work, or `Cancelled`.
+fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: usize, stop: Option<Stop>) -> VolumeResult {
+    let g = LineGrid::new(bx, max_lines);
+    let (k, ku, kv, nu, nv, du, dv, u0, v0) = (g.k, g.ku, g.kv, g.nu, g.nv, g.du, g.dv, g.u0, g.v0);
     // The lines whose positions fall in [lo, hi].
     let span = |lo: f64, hi: f64, origin: f64, step: f64, offset: f64, n: usize| -> Option<(usize, usize)> {
         if !(step > 0.0) {
@@ -720,14 +856,12 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
     let mut hits: Vec<(u32, f64, i8, u8)> = Vec::new();
     let mut work = 0usize;
     for (m, tree) in trees.iter().enumerate() {
-        for ti in tree.column(bx, k) {
-            let Some(t) = tree.tris.get(ti) else { continue };
-            let nk = comp((t[1] - t[0]).cross(t[2] - t[0]), k);
-            if nk == 0.0 || !nk.is_finite() {
-                continue;
+        for (idx, ti) in tree.column(bx, k).into_iter().enumerate() {
+            if idx & 63 == 0 && stopped(stop) {
+                return VolumeResult::Cancelled;
             }
-            // Lines run towards +axis: they enter where the outward normal points against them.
-            let sign: i8 = if nk < 0.0 { 1 } else { -1 };
+            let Some(t) = tree.tris.get(ti) else { continue };
+            let Some(sign) = entering(t, k) else { continue };
             let tb = box_of(t);
             let (Some((i0, i1)), Some((j0, j1))) = (
                 span(comp(tb.min, ku), comp(tb.max, ku), u0, du, LINE_OFFSET[0], nu),
@@ -737,47 +871,45 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
             };
             work = work.saturating_add((i1 - i0 + 1).saturating_mul(j1 - j0 + 1));
             if work > MAX_LINE_WORK {
-                return None;
+                return VolumeResult::OverWork;
             }
             for i in i0..=i1 {
-                let pu = line_u(i);
+                let pu = g.u(i);
                 for j in j0..=j1 {
-                    let pv = line_v(j);
-                    // Watertight edge tests (Woop, Benthin & Wald, JCGT 2013) in the plane across
-                    // the axis: two triangles get exactly opposite values on the edge they share.
-                    let at = |p: Vec3| (comp(p, ku) - pu, comp(p, kv) - pv);
-                    let ((ax, ay), (bx2, by), (cx, cy)) = (at(t[0]), at(t[1]), at(t[2]));
-                    let u = cx * by - cy * bx2;
-                    let v = ax * cy - ay * cx;
-                    let w = bx2 * ay - by * ax;
-                    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
-                        continue;
-                    }
-                    let det = u + v + w;
-                    if det == 0.0 {
-                        continue;
-                    }
-                    let along = (u * comp(t[0], k) + v * comp(t[1], k) + w * comp(t[2], k)) / det;
-                    if let (true, Ok(line)) = (along.is_finite(), u32::try_from(i * nv + j)) {
+                    let pv = g.v(j);
+                    if let (Some(along), Ok(line)) = (line_meets(t, k, (pu, pv)), u32::try_from(i * nv + j)) {
                         hits.push((line, along, sign, m as u8));
                     }
                 }
             }
         }
     }
+    integrate(&g, hits, side, 0, stop)
+}
+
+/// The material only `side`'s body has along the lines of `g`, from where each line crosses the
+/// two bodies (`hits`: line, coordinate along the axis, +1 in / -1 out, body 0 = a or 1 = b), in
+/// any order; `skipped` lines were left out already. `Done`, or `Cancelled`.
+fn integrate(g: &LineGrid, mut hits: Vec<(u32, f64, i8, u8)>, side: Side, skipped: usize, stop: Option<Stop>) -> VolumeResult {
+    let (k, nv, du, dv, t0, t1) = (g.k, g.nv, g.du, g.dv, g.t0, g.t1);
     hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let wanted = |w: [i32; 2]| match side {
         Side::OnlyInA => w[0] > 0 && w[1] <= 0,
         Side::OnlyInB => w[1] > 0 && w[0] <= 0,
     };
-    let (mut length, mut moment, mut found, mut skipped) = (0.0, Vec3::ZERO, Aabb3::EMPTY, 0);
+    let (mut length, mut moment, mut found, mut skipped) = (0.0, Vec3::ZERO, Aabb3::EMPTY, skipped);
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     let mut rest = hits.as_slice();
+    let mut line_steps = 0usize;
     while let Some(first) = rest.first() {
+        if line_steps & 255 == 0 && stopped(stop) {
+            return VolumeResult::Cancelled;
+        }
+        line_steps += 1;
         let line = first.0;
         let (this, after) = rest.split_at(rest.iter().take_while(|h| h.0 == line).count());
         rest = after;
-        let (pu, pv) = (line_u(line as usize / nv), line_v(line as usize % nv));
+        let (pu, pv) = (g.u(line as usize / nv), g.v(line as usize % nv));
         let (mut w, mut last) = ([0i32; 2], [None::<(f64, i8)>; 2]);
         let mut prev = f64::NEG_INFINITY;
         pieces.clear();
@@ -816,28 +948,110 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
             found.add(from_axes(k, pu + du * 0.5, pv + dv * 0.5, s1));
         }
     }
-    let centre = if length > 0.0 { moment / length } else { bx.center() };
-    Some((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: nu * nv, skipped }))
+    let centre = if length > 0.0 { moment / length } else { g.centre };
+    VolumeResult::Done((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: g.nu * nv, skipped }))
+}
+
+/// Where one line crosses one body, for [`line_volume`]: (coordinate along the line's axis, +1
+/// where the line enters the body, -1 where it leaves), over the whole line, in any order; `None`
+/// for a line that could not be followed, which is left out.
+pub type Crossed = Option<Vec<(f64, i8)>>;
+
+/// Where lines cross the two bodies, for [`line_volume`]: given a point of each line and their
+/// axis, each body's answer for each line, in order; `None` to stop.
+pub type Crossings<'a> = &'a dyn Fn(&[Vec3], usize) -> Option<[Vec<Crossed>; 2]>;
+
+/// Lines [`line_volume`] asks about at once.
+const LINES_AT_ONCE: usize = 1024;
+
+/// A region's volume measured along lines ([`line_volume`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LineVolume {
+    /// The volume (mm³), its centre and box.
+    pub volume: f64,
+    pub center: Vec3,
+    pub bbox: Aabb3,
+    pub lines: Lines,
+}
+
+/// The volume of the material only `side`'s body has inside `bx`, from about `max_lines` lines
+/// along the box's shortest axis, as [`compare`] measures a region's: `crossings` gives, for the
+/// lines through some points along an axis (0 = X, 1 = Y, 2 = Z), where each crosses each body.
+/// `None` once `stop` fires or `crossings` gives none.
+pub fn line_volume(bx: &Aabb3, side: Side, max_lines: usize, stop: Stop, crossings: Crossings) -> Option<LineVolume> {
+    let g = LineGrid::new(bx, max_lines);
+    let mut hits: Vec<(u32, f64, i8, u8)> = Vec::new();
+    let mut skipped = 0;
+    let lines: Vec<(u32, Vec3)> = (0..g.nu)
+        .flat_map(|i| (0..g.nv).map(move |j| (i, j)))
+        .filter_map(|(i, j)| Some((u32::try_from(i * g.nv + j).ok()?, from_axes(g.k, g.u(i), g.v(j), g.t0))))
+        .collect();
+    for some in lines.chunks(LINES_AT_ONCE) {
+        if stop() {
+            return None;
+        }
+        let at: Vec<Vec3> = some.iter().map(|l| l.1).collect();
+        let [in_a, in_b] = crossings(&at, g.k)?;
+        let mut answers = in_a.into_iter().zip(in_b);
+        for &(line, _) in some {
+            let Some((Some(a), Some(b))) = answers.next() else {
+                skipped += 1;
+                continue;
+            };
+            for (m, list) in [(0, a), (1, b)] {
+                hits.extend(list.into_iter().filter(|(t, _)| t.is_finite()).map(|(t, sign)| (line, t, sign, m)));
+            }
+        }
+    }
+    match integrate(&g, hits, side, skipped, Some(stop)) {
+        VolumeResult::Done((volume, center, bbox, lines)) => Some(LineVolume { volume, center, bbox, lines }),
+        _ => None,
+    }
 }
 
 /// Compare the closed meshes `a` and `b` (in one frame): see the module documentation.
 pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison {
-    let tol = if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 };
+    compare_inner(a, b, o, each, None).unwrap_or_default()
+}
+
+/// Like [`compare`], stopping early and returning `None` once `stop()` turns true.
+pub fn compare_until(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Stop) -> Option<Comparison> {
+    compare_inner(a, b, o, each, Some(stop))
+}
+
+fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Option<Stop>) -> Option<Comparison> {
+    let tol = tolerance_of(o);
     let max_points = o.max_points.max(1);
-    let h = spacing_for(a, o.spacing, max_points).max(spacing_for(b, o.spacing, max_points));
+    let h = spacing_for(a, o.spacing, max_points, stop)?.max(spacing_for(b, o.spacing, max_points, stop)?);
     let cap = a.bounds().union(&b.bounds()).diagonal().max(1.0);
-    let Ok([ta, tb]) = <[TriangleTree; 2]>::try_from(gather(2, each, |i| TriangleTree::new(if i == 0 { a } else { b }))) else {
-        return Comparison::default();
+    let Ok([ta, tb]) = <[TriangleTree; 2]>::try_from(gather(2, each, stop, |i| Some(TriangleTree::new(if i == 0 { a } else { b })))?) else {
+        return Some(Comparison::default());
     };
-    let mut pa = deviate(a, &tb, h, tol, cap, each);
-    let mut pb = deviate(b, &ta, h, tol, cap, each);
+    let near = |tree: &TriangleTree, p: Vec3| tree.nearest(p).map_or(cap, |(d, _)| d);
+    let mut pa = deviate(a, &|p| near(&tb, p), h, tol, cap, each, stop)?;
+    let mut pb = deviate(b, &|p| near(&ta, p), h, tol, cap, each, stop)?;
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
-    let mut pts = sided(pa.off, b, true, each);
-    pts.extend(sided(pb.off, a, false, each));
+    let mut pts = sided(pa.off, b, true, each, stop)?;
+    pts.extend(sided(pb.off, a, false, each, stop)?);
     // Samples on one surface are at most `h` apart, and the two surfaces at a region's rim come
     // within the tolerance of each other: cells of that size keep a region together.
     let cell = h.max(3.0 * tol).max(1e-6);
+    let (regions, unlisted) = regions_of(&pts, cell, o, each, stop, &|bx, side| region_volume([&ta, &tb], bx, side, o.max_lines, stop))?;
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced: 0, spacing: h, face_area })
+}
+
+/// The regions the deviating samples `pts` make (clustered in cells of `cell`), largest first,
+/// the most [`CompareOptions::max_regions`] of them, each measured by `volume` on its box grown
+/// by `cell`; with how many more there are. `None` once `stop` fires.
+fn regions_of(
+    pts: &[Pt],
+    cell: f64,
+    o: &CompareOptions,
+    each: Each,
+    stop: Option<Stop>,
+    volume: &(dyn Fn(&Aabb3, Side) -> VolumeResult + Sync),
+) -> Option<(Vec<Region>, usize)> {
     struct Found {
         side: Side,
         area: [f64; 2],
@@ -847,7 +1061,7 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
         faces: [Vec<(u32, f64)>; 2],
         weight: f64,
     }
-    let mut found: Vec<Found> = clusters(&pts, cell)
+    let mut found: Vec<Found> = clusters(pts, cell, stop)?
         .iter()
         .filter_map(|g| {
             let first = pts.get(*g.first()?)?;
@@ -887,10 +1101,17 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
     found.sort_by(|x, y| y.weight.total_cmp(&x.weight).then(y.max.total_cmp(&x.max)));
     let unlisted = found.len().saturating_sub(o.max_regions);
     found.truncate(o.max_regions);
-    let measured = gather(found.len(), each, |i| {
-        let f = found.get(i)?;
-        region_volume([&ta, &tb], &f.bbox.inflated(cell), f.side, o.max_lines)
-    });
+    let measured = gather(found.len(), each, stop, |i| {
+        let res = match found.get(i) {
+            Some(f) => volume(&f.bbox.inflated(cell), f.side),
+            None => VolumeResult::OverWork,
+        };
+        match res {
+            VolumeResult::Cancelled => None,
+            VolumeResult::OverWork | VolumeResult::Skipped => Some(None),
+            VolumeResult::Done(v) => Some(Some(v)),
+        }
+    })?;
     let mut regions: Vec<Region> = found
         .into_iter()
         .zip(measured)
@@ -918,7 +1139,144 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
         .collect();
     let key = |r: &Region| if r.volume.is_finite() { r.volume } else { -1.0 };
     regions.sort_by(|x, y| key(y).total_cmp(&key(x)).then(y.max_deviation.total_cmp(&x.max_deviation)));
-    Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area }
+    Some((regions, unlisted))
+}
+
+/// A point of one body's surface for [`compare_samples`]: where it lies, the area of the
+/// surface it stands for (mm²), its face, its distance to the other body's surface (mm), and
+/// whether it lies in that body where the distance's measure told it.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub point: Vec3,
+    pub area: f64,
+    pub face: u32,
+    pub distance: f64,
+    pub inside: Option<bool>,
+}
+
+/// The spacing [`mesh_samples`] of `mesh` are taken at: `spacing`, or coarser so that there are
+/// about `max_points` of them. `None` once `stop` fires.
+pub fn mesh_spacing(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) -> Option<f64> {
+    spacing_for(mesh, spacing, max_points.max(1), Some(stop))
+}
+
+/// The samples of a closed mesh's surface as [`compare`] takes them, for [`compare_samples`] (a
+/// mesh body, whose triangles are its surface): the corners of its triangles (once each, standing
+/// for no area) and the centres of pieces at most `spacing` across ([`mesh_spacing`]). They go to
+/// `take` in parts of `about` (at least one), their distances left NaN for it to fill. `None`
+/// once `stop` fires or `take` gives none.
+pub fn mesh_samples(mesh: &Mesh, spacing: f64, about: usize, stop: Stop, take: &mut dyn FnMut(Vec<Sample>) -> Option<()>) -> Option<()> {
+    let about = about.max(1);
+    let mut part = Vec::new();
+    // `None` once `take` gave none: the rest of the chunk is passed over.
+    let mut going = Some(());
+    for chunk in triangle_chunks(mesh) {
+        chunk_samples(mesh, chunk, spacing, Some(stop), |point, area, face| {
+            if going.is_none() {
+                return;
+            }
+            part.push(Sample { point, area, face, distance: f64::NAN, inside: None });
+            if part.len() >= about {
+                going = take(std::mem::take(&mut part));
+            }
+        })?;
+        going?;
+    }
+    if part.is_empty() { Some(()) } else { take(part) }
+}
+
+/// The samples of one body for [`compare_samples`], taken in parts ([`Taken::add`]): the sums over
+/// all of them, and those that lie further than the tolerance from the other body. The others are
+/// not kept, and of the deviating ones about [`MAX_OFF`] at most: beyond it every second is
+/// dropped, those left standing for them, as often as it takes.
+pub struct Taken {
+    tol: f64,
+    part: Part,
+    /// The deviating samples kept, at most.
+    most: usize,
+    /// Of the deviating samples every `every`th is kept, `turn` of them met so far.
+    every: usize,
+    turn: usize,
+}
+
+impl Taken {
+    /// None yet, to be compared with `o`'s tolerance.
+    pub fn new(o: &CompareOptions) -> Taken {
+        Taken { tol: tolerance_of(o), part: Part::default(), most: MAX_OFF, every: 1, turn: 0 }
+    }
+
+    /// Takes `samples`, the next of the body's, their distances measured.
+    pub fn add(&mut self, samples: &[Sample]) {
+        for s in samples {
+            let Some(off) = self.part.count(*s, self.tol) else { continue };
+            if self.turn.is_multiple_of(self.every) {
+                self.part.off.push(Off { w: off.w * self.every as f64, ..off });
+            }
+            self.turn += 1;
+            if self.part.off.len() > self.most {
+                let mut at = 0usize;
+                self.part.off.retain_mut(|o| {
+                    o.w *= 2.0;
+                    at += 1;
+                    at % 2 == 1
+                });
+                self.every *= 2;
+            }
+        }
+    }
+
+    /// How many were taken.
+    pub fn points(&self) -> usize {
+        self.part.points
+    }
+}
+
+/// The tolerance `o` asks for, 0.01 mm for one that is no number.
+fn tolerance_of(o: &CompareOptions) -> f64 {
+    if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 }
+}
+
+/// Whether points lie in the other body, for [`compare_samples`]: given `true` for points of `a`
+/// (asking about `b`) and `false` for points of `b` (asking about `a`), and how far each lies from
+/// the other body's surface, one answer a point, in order (`None` for a point it cannot tell, such as one within the other body's own tolerance of
+/// its surface: counted in [`Comparison::unplaced`]); `None` to stop the comparison.
+pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3], &[f64]) -> Option<Vec<Option<bool>>> + Sync);
+
+/// Compare two bodies from points of their surfaces: `a` and `b` are each body's samples, about
+/// `spacing` apart, each with the area it stands for and its distance to the other body, measured
+/// by the caller (on the exact surfaces), taken in parts ([`Taken`]). Samples further than the tolerance from the other body
+/// are the deviating surface; `inside` tells which of those lie in the other body, where their
+/// measure did not, and so which body has the material there, as [`compare`] does with a mesh;
+/// they make the regions as there.
+/// The regions' volumes are not measured here (NaN, with their surfaces' box and its centre): the
+/// caller measures them, exactly or with [`line_volume`]. `None` once `stop` fires or `inside`
+/// gives none.
+pub fn compare_samples(a: Taken, b: Taken, spacing: f64, o: &CompareOptions, each: Each, stop: Stop, inside: Inside) -> Option<Comparison> {
+    let tol = tolerance_of(o);
+    let (mut pa, mut pb) = (a.part, b.part);
+    let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
+    let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
+    let (mut pts, mut unplaced) = (Vec::new(), 0);
+    for (mut off, from_a) in [(pa.off, true), (pb.off, false)] {
+        if stop() {
+            return None;
+        }
+        // The points whose measure did not tell their side are asked about.
+        let (at, far): (Vec<Vec3>, Vec<f64>) = off.iter().filter(|o| o.inside.is_none()).map(|o| (o.p, o.d)).unzip();
+        if !at.is_empty() {
+            let told = inside(from_a, &at, &far)?;
+            off.iter_mut().filter(|o| o.inside.is_none()).zip(told).for_each(|(o, w)| o.inside = w);
+        }
+        unplaced += off.iter().filter(|o| o.inside.is_none()).count();
+        // A sample in the other body bounds material only the other has; outside it, its own.
+        pts.extend(
+            off.into_iter().filter_map(|o| o.inside.map(|w| Pt { off: o, from_a, side: if w == from_a { Side::OnlyInB } else { Side::OnlyInA } })),
+        );
+    }
+    let h = if spacing.is_finite() && spacing > 0.0 { spacing } else { o.spacing };
+    let cell = h.max(3.0 * tol).max(1e-6);
+    let (regions, unlisted) = regions_of(&pts, cell, o, each, Some(stop), &|_, _| VolumeResult::Skipped)?;
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced, spacing: h, face_area })
 }
 
 #[cfg(test)]

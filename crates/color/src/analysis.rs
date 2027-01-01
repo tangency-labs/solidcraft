@@ -11,6 +11,10 @@ pub struct AnalysisColors {
     /// to light yellow in one straight blend, so the lightness rises the whole way and the scale
     /// reads with hue lost too (#975).
     pub curvature: [[f32; 3]; 3],
+    /// Thickness Analysis out-of-range clipped colours: below `min` (black) and above `max`
+    /// (white). Both are achromatic so they read the same in every colour vision mode and in
+    /// greyscale prints.
+    pub thickness_clip: [[f32; 3]; 2],
     /// Stripe the negative draft and blocked faces too, so colour is not the only cue.
     pub hatch: bool,
 }
@@ -21,6 +25,7 @@ impl AnalysisColors {
         draft: [[0.20, 0.75, 0.30], [0.95, 0.80, 0.15], [0.85, 0.22, 0.20]],
         access: [[0.20, 0.75, 0.30], [0.85, 0.22, 0.20]],
         curvature: [[0.08, 0.12, 0.45], [0.53, 0.51, 0.425], [0.98, 0.90, 0.40]],
+        thickness_clip: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
         hatch: false,
     };
 }

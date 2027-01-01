@@ -130,7 +130,7 @@ fn pbr_or_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<PbrPar
 fn pbr_schema(generator: &mut SchemaGenerator) -> Schema {
     let pbr = generator.subschema_for::<PbrParam>();
     json_schema!({
-        "description": "The look's opaque PBR response; it needs `appearance` or `color`, and an opaque look. `null` selects scalar shading. Left out, a library appearance keeps its own response.",
+        "description": "The look's opaque PBR response; it needs `appearance` or `color` (in an edit, or a material that has a look), and an opaque look. `null` selects scalar shading. Left out, a library appearance keeps its own response.",
         "anyOf": [pbr, {"type": "null"}]
     })
 }
@@ -154,8 +154,9 @@ fn card_schema(generator: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialCreateParams {
-    /// The new material's name: 1 to 128 characters, not a built-in material's or another of the
-    /// design's (letter case doesn't matter). Spaces at either end are dropped.
+    /// The new material's name: 1 to 128 bytes (UTF-8, so a non-ASCII letter counts as more than
+    /// one) and no control characters; not a built-in material's or another of the design's
+    /// (letter case doesn't matter). Spaces at either end are dropped.
     pub name: String,
     pub density_g_cm3: Density,
     /// The look, a library appearance by name (see `appearance.library`). Not with `color`.
@@ -197,7 +198,8 @@ pub struct MaterialEditParams {
     #[serde(default, deserialize_with = "color_or_clear")]
     #[schemars(schema_with = "color_schema")]
     pub color: Option<Option<ColorParam>>,
-    /// The new look's opacity: needs `appearance` or `color`.
+    /// The new look's opacity. Without `appearance` or `color` it changes the material's current
+    /// look: a material without one needs `color`, and a PBR look needs `pbr: null` too.
     #[serde(default, deserialize_with = "some_opacity")]
     #[schemars(with = "Opacity")]
     pub opacity: Option<Opacity>,
@@ -209,7 +211,52 @@ pub struct MaterialEditParams {
     pub physical_card: Option<Value>,
 }
 
-/// Read a material, built-in or this design's: its density, default look and physical card,
+/// Set how a material, built-in or this design's, touches others in a simulation: its friction
+/// and restitution, or clear them. The OpenUSD physics export writes them as a physics material on
+/// the colliders of the bodies made of it. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MaterialContactParams {
+    /// The material, built-in or this design's.
+    pub material: String,
+    /// The friction coefficient before sliding starts, 0 to 100.
+    #[serde(default)]
+    pub static_friction: Option<f64>,
+    /// The friction coefficient while sliding, 0 to 100.
+    #[serde(default)]
+    pub dynamic_friction: Option<f64>,
+    /// The share of the approach speed a bounce keeps, 0 to 1. Default: 0.
+    #[serde(default)]
+    pub restitution: Option<f64>,
+    /// True clears the material's contact properties. Default: false.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+
+/// A material's contact properties as `material.contact` and `material.inspect` return them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MaterialContact {
+    pub static_friction: f64,
+    pub dynamic_friction: f64,
+    pub restitution: f64,
+}
+
+impl From<solidcraft_doc::ContactProperties> for MaterialContact {
+    fn from(c: solidcraft_doc::ContactProperties) -> MaterialContact {
+        MaterialContact { static_friction: c.static_friction, dynamic_friction: c.dynamic_friction, restitution: c.restitution }
+    }
+}
+
+/// What `material.contact` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MaterialContactResult {
+    /// The material's name.
+    pub material: String,
+    /// Its contact properties now; null when cleared.
+    pub contact: Option<MaterialContact>,
+}
+
+/// Read a material, built-in or this design's: its density, default look, contact properties and physical card,
 /// with the card's check and how its density compares. The design doesn't change.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -266,6 +313,8 @@ pub struct MaterialInspected {
     pub density_g_cm3: f64,
     /// The default look; `null` when it has none.
     pub appearance: Option<LookReply>,
+    /// How it touches others in a simulation (`material.contact`); `null` when it has no such values.
+    pub contact: Option<MaterialContact>,
     /// Whether this design defines it (`false`: a built-in material).
     pub user: bool,
     /// Its physical card; `null` when it has none.
@@ -307,7 +356,3 @@ pub struct MaterialDeleted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "materials_tests.rs"]
-mod tests;

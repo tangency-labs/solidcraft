@@ -493,11 +493,11 @@ fn rust_op(
     c: &mut BSplineCurve,
     other: Option<&mut BSplineCurve>,
     o: &mut Vec<f64>,
-    fixes: &UpstreamFixes,
+    fixes: UpstreamFixes,
 ) -> Result<(), Fail> {
     let ivl = |a: f64, b: f64| Extent1d::from_min_max(a, b);
     let k = Kernel {
-        fixes: *fixes,
+        fixes,
         ..Kernel::default()
     };
     match op {
@@ -577,11 +577,11 @@ fn rust_op(
 }
 
 fn rust(i: &Inputs) -> Result<Output, HarnessError> {
-    rust_with_fixes(i, &UpstreamFixes::default())
+    rust_with_fixes(i, UpstreamFixes::default())
 }
 
 /// [`rust`] with the opt-in `fixes` (runner tests only; the gate runs the default).
-fn rust_with_fixes(i: &Inputs, fixes: &UpstreamFixes) -> Result<Output, HarnessError> {
+fn rust_with_fixes(i: &Inputs, fixes: UpstreamFixes) -> Result<Output, HarnessError> {
     let mut this = build_this(&i.this)?;
     let mut other = match &i.op {
         OpIn::Join { other, .. } | OpIn::Gap { other, .. } => Some(build_this(other)?),
@@ -1150,7 +1150,7 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let i: Inputs = serde_json::from_value(case["inputs"].clone()).unwrap();
             assert!(matches!(i.op, OpIn::Assert { .. }), "{name}");
-            let a = rust_with_fixes(&i, &fixes).unwrap();
+            let a = rust_with_fixes(&i, fixes).unwrap();
             // every one fails a test: 3 (first points coincide) or 13/14 (the minimum radius)
             assert_eq!(a.values["flag"], [0.0], "{name}: {a:?}");
         }

@@ -1,0 +1,21 @@
+[
+  {"note": "Insert Edge with Whole edge loop and Position At cursor on a mirrored two-quad sheet: Distance 25 % puts the loop a quarter of the right half from its nearer end, and the mirrored loop comes with it in one Undo step."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "face", "dimensions": [40, 20, 1], "segments": [2, 1, 1], "levels": 1}}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.symmetry", "params": {"axis": 0}}},
+  {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
+  {"click": {"handle": "forms_insert_edge"}},
+  {"click": {"handle": "forms_insert_whole_loop"}},
+  {"widget": "Middle"},
+  {"widget": "At cursor"},
+  {"click": {"handle": "dialog:row:forms_insert_distance"}},
+  {"text": "25 %"},
+  {"until": {"not_shown": "Updating preview…"}},
+  {"move": {"world": [13.594, -8.594, 0]}},
+  {"frames": 5},
+  {"until": {"not_shown": "Updating preview…"}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 1}}},
+  {"click": {"world": [13.594, -8.594, 0]}},
+  {"until": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 2}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 6, 0], "value": 15}}}
+]

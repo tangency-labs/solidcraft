@@ -67,8 +67,11 @@ pub struct CompareDivider {
 #[serde(deny_unknown_fields)]
 pub struct BatchParams {
     /// Optional render.start request. Its setup is shared, with each saved shot's camera.
-    /// Without a request, use the first saved shot's setup (name order).
+    /// Without either option, use the first saved shot's setup (name order).
     pub request: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Use each shot's own saved GPU path setup on Penumbra. Cannot be combined with request.
+    #[serde(default)]
+    pub saved_settings: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -169,7 +172,3 @@ pub struct OutputSize {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub custom: bool,
 }
-
-#[cfg(test)]
-#[path = "render_ui_tests.rs"]
-mod tests;

@@ -6,7 +6,12 @@
 
 use super::{HdrError, HdrErrorCode as ErrorCode, Result, check_cancelled};
 use serde::Serialize;
-use std::{io::Cursor, sync::Arc};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    io::Cursor,
+    sync::{Arc, OnceLock},
+};
 
 pub const MAX_HDR_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HDR_WIDTH: u32 = 2048;
@@ -43,6 +48,7 @@ pub struct HdrInfo {
 pub struct HdrSource {
     bytes: Arc<Vec<u8>>,
     info: HdrInfo,
+    sha256: Arc<OnceLock<([u8; 32], String)>>,
 }
 
 impl HdrSource {
@@ -114,7 +120,7 @@ impl HdrSource {
             primaries,
             offset,
         };
-        Ok(Self { bytes: Arc::new(bytes), info })
+        Ok(Self { bytes: Arc::new(bytes), info, sha256: Arc::new(OnceLock::new()) })
     }
     pub fn info(&self) -> &HdrInfo {
         &self.info
@@ -124,6 +130,22 @@ impl HdrSource {
     }
     pub fn retained_encoded_bytes(&self) -> u64 {
         self.bytes.capacity() as u64
+    }
+    fn sha256_entry(&self) -> &([u8; 32], String) {
+        self.sha256.get_or_init(|| {
+            let digest: [u8; 32] = Sha256::digest(self.bytes.as_slice()).into();
+            let mut hex = String::with_capacity(64);
+            for byte in digest {
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            (digest, hex)
+        })
+    }
+    pub fn sha256_bytes(&self) -> &[u8; 32] {
+        &self.sha256_entry().0
+    }
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_entry().1
     }
     pub fn validate(&self, cancelled: impl Fn() -> bool) -> Result<()> {
         check_cancelled(&cancelled)?;
@@ -148,10 +170,6 @@ impl HdrSource {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "hdr_tests.rs"]
-mod tests;
 
 enum Stage {
     Start,
@@ -307,5 +325,43 @@ impl Rows {
         self.row = self.row.checked_add(1).ok_or_else(|| invalid("HDR row overflow"))?;
         self.stage = if self.row == self.source.info.height { Stage::Done } else { Stage::Start };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "hdr_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod cache_tests {
+    use super::*;
+
+    fn sample_hdr(pixel: [u8; 4]) -> Vec<u8> {
+        let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        for _ in 0..8 {
+            bytes.extend_from_slice(&pixel);
+        }
+        bytes
+    }
+
+    #[test]
+    fn hdr_source_memoizes_sha256_across_clones() {
+        let bytes = sample_hdr([128, 64, 32, 131]);
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        let expected_hex = format!("{:x}", Sha256::digest(&bytes));
+        let source = HdrSource::new(bytes).unwrap();
+        assert!(source.sha256.get().is_none(), "digest is lazy until requested");
+
+        let cloned = source.clone();
+        assert_eq!(source.sha256_bytes(), &expected);
+        assert_eq!(source.sha256_hex(), expected_hex);
+        assert!(cloned.sha256.get().is_some(), "clones share the memoized digest");
+        assert!(std::ptr::eq(source.sha256_bytes().as_ptr(), cloned.sha256_bytes().as_ptr()));
+        assert!(std::ptr::eq(source.sha256_hex().as_ptr(), cloned.sha256_hex().as_ptr()));
+
+        let distinct = HdrSource::new(sample_hdr([129, 64, 32, 131])).unwrap();
+        assert_ne!(distinct.sha256_bytes(), source.sha256_bytes());
+        assert_ne!(distinct.sha256_hex(), source.sha256_hex());
     }
 }

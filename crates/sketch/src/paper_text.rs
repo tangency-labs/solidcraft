@@ -9,8 +9,9 @@
 //! - Bold takes the family's bold face, and is refused without one; an italic takes its italic
 //!   face, or leans as sketch text's made-up italic does.
 //! - A face is admitted once a process, the first time it is asked for (#4890 F2). Any face with
-//!   outlines is: a variable one at its default instance (what a PDF draws), with the cap height sketch
-//!   text scales it by, and what its tables lack made up for:
+//!   outlines is: a variable one at Regular on its weight axis, whatever its default instance (a PDF
+//!   draws the outlines set here), with the cap height sketch text scales it by, and what its tables
+//!   lack made up for:
 //!   - a PostScript name of what a PDF name can hold of its own, else of its family and style, else
 //!     `Font-` and the start of its id;
 //!   - without a `post` table, no italic angle, and a fixed pitch when every glyph advances alike;
@@ -19,8 +20,9 @@
 //!
 //!   How a PDF may carry it ([`Embed`]) comes from its embedding permissions. A bitmap or colour-only
 //!   face, with no outlines to fill, is refused.
-//! - A character the font has no glyph for falls back, per character, to an installed font that
-//!   has it ([`fallback`]): the same em size as the text's own font, on its baseline and pitch. The
+//! - A missing diameter sign falls back directly to the bundled drawing symbols. Other missing
+//!   characters fall back to an installed font ([`fallback`]), then to bundled drawing symbols.
+//!   Each fallback uses the same em size as the text's own font, on its baseline and pitch. The
 //!   runs of a line split by direction, then by font. A space, a digit or punctuation stays with the
 //!   run it follows when that font has it; a mark stays with its letter. A font fallen back to is
 //!   shaped, with the drawing's language, and takes its nearest style: bold or italic isn't refused
@@ -34,25 +36,37 @@
 //!   font each ([`fallback`]). Text is refused with [`SketchError::FontPending`], whichever way it's
 //!   asked for, until each font it asked the web app for has come or failed.
 //! - Lines break at `\n` (and between words, to a width: [`paper_lines`]), a line pitch apart,
-//!   and are aligned as sketch text's are. A line with right-to-left characters is a run per
-//!   direction, shaped. Every run of a line starts where the line does, its glyphs placed along the
-//!   whole line. A text is measured once ([`PaperLines`]) and set from what was measured.
+//!   and are aligned as sketch text's are. Runs split by direction, font and the scene's per-run
+//!   bounds. Every run of a line starts where the line does, its glyphs placed along the whole line.
+//!   A text is measured once ([`PaperLines`]) and set from what was measured.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cad_values::{Loop2, Vec2};
 use sha2::{Digest, Sha256};
-use solidcore_record::{Loop2, Vec2};
 use solidcraft_geom::paper::text::{
-    Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, PlacedGlyph, TextRun, is_postscript_char,
+    Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, MAX_RUN_GLYPHS, MAX_RUN_TEXT_BYTES, PlacedGlyph,
+    TextRun, is_postscript_char,
 };
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, check_family, face_at, face_family, find_style_in, font_data, font_dirs, normalize};
+use crate::fonts::{
+    DEFAULT_FONT_FAMILY, FontData, check_family, drawing_symbols, face_at, face_family, find_style_in, font_data, font_dirs, normalize,
+    variable_regular,
+};
 use crate::model::{Result, SketchError};
-use crate::text::{LaidLine, Laying, MAX_TEXT_CHARS, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
+use crate::text::{LaidLine, MAX_TEXT_CHARS, MixedLineError, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
+
+/// Most characters in one text on paper: as many as a note's or a cell's text holds
+/// ([`solidcraft_geom::cell::MAX_TEXT_BYTES`], at least a byte each), so any text a sheet keeps is set.
+/// A sketch's text, which becomes sketch curves, keeps [`MAX_TEXT_CHARS`]; text on paper is held by
+/// its scene's records instead ([`solidcraft_geom::paper::MAX_RECORDS`]).
+pub const MAX_PAPER_TEXT_CHARS: usize = solidcraft_geom::cell::MAX_TEXT_BYTES;
 
 /// Most faces kept admitted at once (each holds its file's bytes); past it the table starts again.
 const MAX_ADMITTED: usize = 16;
@@ -61,6 +75,8 @@ const MAX_ADMITTED: usize = 16;
 /// with no glyphs yet, or why it can't be set on paper.
 type Admitted = HashMap<(Option<PathBuf>, u32), std::result::Result<Font, String>>;
 static ADMITTED: OnceLock<Mutex<Admitted>> = OnceLock::new();
+static DRAWING_SYMBOLS_ON_PAPER: OnceLock<std::result::Result<Font, String>> = OnceLock::new();
+const DRAWING_SYMBOLS: [char; 4] = ['↧', '⌀', '⌴', '⌵'];
 
 /// `text` on paper in the font `family` (None or empty: the built-in font), in the drawing's
 /// `language`, its first line's baseline starting at `at` (sheet mm) and turned `angle` radians about
@@ -162,7 +178,6 @@ impl PaperTextFlow {
     }
 
     fn issue(text: &str, runs: &[TextRun], run_ranges: Vec<std::ops::Range<u32>>) -> Result<Self> {
-        use solidcraft_geom::paper::text::MAX_RUN_TEXT_BYTES;
         if text.chars().take(MAX_TEXT_CHARS + 1).count() > MAX_TEXT_CHARS
             || text.len() > MAX_RUN_TEXT_BYTES
             || runs.len() > MAX_TEXT_CHARS
@@ -245,7 +260,6 @@ impl PaperSourceFlow {
     }
 
     fn issue(text: &str, runs: &[TextRun], run_spans: Vec<Vec<std::ops::Range<u32>>>, wrapped: bool) -> Result<Self> {
-        use solidcraft_geom::paper::text::MAX_RUN_TEXT_BYTES;
         if text.chars().take(MAX_TEXT_CHARS + 1).count() > MAX_TEXT_CHARS
             || text.len() > MAX_RUN_TEXT_BYTES
             || runs.len() > MAX_TEXT_CHARS
@@ -353,7 +367,6 @@ fn flow_invalid(reason: &str) -> SketchError {
 
 fn flow_fingerprint(run: &TextRun, records: &mut usize) -> Result<[u8; 32]> {
     use solidcraft_geom::paper::MAX_RECORDS;
-    use solidcraft_geom::paper::text::{MAX_RUN_GLYPHS, MAX_RUN_TEXT_BYTES};
     if run.glyphs.is_empty() || run.glyphs.len() > MAX_RUN_GLYPHS || run.text.len() > MAX_RUN_TEXT_BYTES || run.clusters.len() > run.glyphs.len() {
         return Err(flow_invalid("a run exceeds the paper record bounds"));
     }
@@ -489,7 +502,7 @@ impl PaperLines {
         if self.runs.is_empty() {
             return Ok(None);
         }
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = angle.det_sin_cos();
         let place = |((along, down), run): &((f64, f64), TextRun)| TextRun {
             origin: at + Vec2::new(along * cos + down * sin, along * sin - down * cos),
             angle,
@@ -519,7 +532,7 @@ pub fn paper_lines_in(
     wrap: Option<f64>,
     style: &TextStyle,
 ) -> Result<PaperLines> {
-    measure(dirs, text, family, language, height, wrap, style, true)
+    measure(dirs, text, family, language, height, wrap.map(Wrap::Words), style, true)
 }
 
 /// [`paper_lines_in`] for the window's thread, as [`paper_text_now`] is [`paper_text_in`]'s: it refuses
@@ -533,7 +546,7 @@ pub fn paper_lines_now(
     wrap: Option<f64>,
     style: &TextStyle,
 ) -> Result<PaperLines> {
-    measure(dirs, text, family, language, height, wrap, style, false)
+    measure(dirs, text, family, language, height, wrap.map(Wrap::Words), style, false)
 }
 
 /// A drawing's lettering for its sheet's texts: the font `family` (empty: the built-in font) and
@@ -559,12 +572,24 @@ impl PaperFonts {
 
     /// `text` measured as [`paper_lines`] measures it.
     pub fn lines(&self, text: &str, height: f64, wrap: Option<f64>, style: &TextStyle) -> Result<PaperLines> {
-        measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap, style, self.wait)
+        measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap.map(Wrap::Words), style, self.wait)
+    }
+
+    /// `text` on rows at most `width` wide, as [`Self::lines`] breaks it and also between two characters of
+    /// Chinese or Japanese, which have no spaces ([`breaks_between`]). A title block's rule (#22084): notes and
+    /// tables break between words only, as the releases before did. Its time follows the text's length, where
+    /// [`Self::lines`]' follows the square of a row's.
+    pub fn rows(&self, text: &str, height: f64, width: f64, style: &TextStyle) -> Result<PaperLines> {
+        measure(&self.dirs, text, Some(&self.family), &self.language, height, Some(Wrap::Characters(width)), style, self.wait)
     }
 
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
     /// For wrapped text, use [`Self::lines`] and [`PaperLines::set_with_flow`].
     pub fn text_with_flow(&self, text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<FlowedPaperText> {
+        // A flow binds its text to one run's bytes: it keeps a sketch text's bound.
+        if text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SketchError::TooLarge);
+        }
         let measured = self.lines(text, height, None, style)?;
         let (runs, fonts) = measured.set(at, angle)?.unwrap_or_default();
         let ranges = measured
@@ -604,6 +629,61 @@ impl<T> From<Result<T>> for Outcome<T> {
     }
 }
 
+/// Where [`measure`] breaks a paragraph wider than a width, in millimetres.
+#[derive(Clone, Copy)]
+enum Wrap {
+    /// Between words ([`paper_lines`]).
+    Words(f64),
+    /// Between words, and between characters of Chinese and Japanese ([`PaperFonts::rows`]).
+    Characters(f64),
+}
+
+/// Whether a row may end after `before` and the next start with `after`, with no space between them: where
+/// one of the two is Chinese or Japanese, but never before a closing mark, a small kana or a sign that belongs
+/// to what it follows, nor after an opening mark. The same marks as the window's own text has (egui's
+/// `is_cjk_break_allowed`). Korean has spaces. Lao has none and would need a dictionary: it breaks at the
+/// spaces it has.
+fn breaks_between(before: char, after: char) -> bool {
+    let wide = |c: char| {
+        matches!(c, '\u{3000}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FF01}'..='\u{FF9F}' | '\u{20000}'..='\u{3FFFF}')
+    };
+    const NEVER_FIRST: &str = concat!(
+        ")]}｝〕〉》」』】〙〗〟'\"｠»›’”、。，．・：；？！･､｡｣:;,.?!‼⁇⁈⁉…‥—–‐゠〜～-/／％%‰℃°′″ー々〻ヽヾゝゞ",
+        "ァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯｰﾞﾟ",
+        "）］\u{3000}\u{3099}\u{309A}\u{A0}\u{202F}\u{2060}\u{200D}"
+    );
+    const NEVER_LAST: &str = "([{｛〔〈《「『【〘〖〝｟«‹‘“（［｢¥￥$＄£￡€№\u{A0}\u{202F}\u{2060}\u{200D}";
+    // A mark on the letter before it stays there: combining marks, and what chooses a letter's form.
+    let joins = matches!(after, '\u{300}'..='\u{36F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
+    (wide(before) || wide(after)) && !joins && !NEVER_FIRST.contains(after) && !NEVER_LAST.contains(before)
+}
+
+/// `paragraph`'s pieces that stay whole on a row, by `wrap`: each one's bytes in it, and whether a space
+/// comes before it.
+fn pieces(paragraph: &str, wrap: Wrap) -> Vec<(Range<usize>, bool)> {
+    let mut pieces = Vec::new();
+    let mut offset = 0usize;
+    for word in paragraph.split(' ') {
+        let (mut start, mut spaced) = (offset, true);
+        offset += word.len() + 1;
+        if matches!(wrap, Wrap::Characters(_)) {
+            let mut last = None;
+            for (at, c) in word.char_indices() {
+                if last.is_some_and(|last| breaks_between(last, c)) {
+                    pieces.push((start..offset - word.len() - 1 + at, spaced));
+                    (start, spaced) = (offset - word.len() - 1 + at, false);
+                }
+                last = Some(c);
+            }
+        }
+        if !word.is_empty() {
+            pieces.push((start..offset - 1, spaced));
+        }
+    }
+    pieces
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure(
     dirs: &[PathBuf],
@@ -611,37 +691,42 @@ fn measure(
     family: Option<&str>,
     language: &str,
     height: f64,
-    wrap: Option<f64>,
+    wrap: Option<Wrap>,
     style: &TextStyle,
     wait: bool,
 ) -> Result<PaperLines> {
-    if text.chars().count() > MAX_TEXT_CHARS {
-        return Err(SketchError::TooLarge);
+    if text.chars().count() > MAX_PAPER_TEXT_CHARS {
+        return Err(SketchError::Invalid(format!("a text on paper is at most {MAX_PAPER_TEXT_CHARS} characters")));
     }
     check_height(height)?;
     check_spacing(style)?;
     if style.path.is_some() {
         return Err(SketchError::Invalid("text on paper follows no path".into()));
     }
-    if wrap.is_some_and(|w| !w.is_finite()) {
+    if wrap.is_some_and(|(Wrap::Words(w) | Wrap::Characters(w))| !w.is_finite()) {
         return Err(SketchError::Invalid("a width to wrap text to must be finite".into()));
     }
     let (data, font, family) = paper_face(dirs, family, style.bold, style.italic)?;
-    let metrics = TextMetrics::new(&data, style)?;
+    let mut metrics = TextMetrics::new(&data, style)?;
+    metrics.on_paper = true;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
     // The fonts this text falls back to, and which sets each character its own font lacks.
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).collect();
     let (others, found) = fallback_faces(dirs, language, text, &lacking, style, wait)?;
     let mut faces = vec![&metrics];
-    let other_metrics = others.iter().map(|(data, _)| TextMetrics::new(data, style)).collect::<Result<Vec<_>>>()?;
+    let mut other_metrics = others.iter().map(|(data, _)| TextMetrics::new(data, style)).collect::<Result<Vec<_>>>()?;
+    for metrics in &mut other_metrics {
+        metrics.on_paper = true;
+    }
     faces.extend(&other_metrics);
     let mut records: Vec<Font> = std::iter::once(font).chain(others.iter().map(|(_, font)| font.clone())).collect();
     // Every font takes the same em size.
     let own_em = f64::from(records[0].units_per_em);
     let scales: Vec<f64> = records.iter().map(|font| k * own_em / f64::from(font.units_per_em)).collect();
+    let lang = (!language.is_empty()).then_some(language);
     let lay = |line: &str| {
         if metrics.missing(line).is_empty() {
-            Ok(metrics.laid_out(line, k))
+            Ok(metrics.laid_out_with_language(line, k, lang))
         } else {
             mixed_line(line, &faces, &found, &scales, language, &family, dirs.is_empty())
         }
@@ -657,34 +742,38 @@ fn measure(
             laid.push((paragraph.to_string(), lay(paragraph)?, (base..base + paragraph.len()).collect()));
             continue;
         };
-        let mut offset = base;
-        let mut words = paragraph.split(' ').filter_map(|word| {
-            let start = offset;
-            offset += word.len() + 1;
-            (!word.is_empty()).then_some((word, start))
-        });
-        let Some((first, start)) = words.next() else {
+        let pieces = pieces(paragraph, wrap);
+        if pieces.is_empty() {
             laid.push((String::new(), lay("")?, Vec::new()));
             continue;
-        };
-        let mut line = (first.to_string(), lay(first)?, (start..start + first.len()).collect::<Vec<_>>());
-        for (word, start) in words {
-            let longer = format!("{} {word}", line.0);
-            let wider = lay(&longer)?;
-            if wider.width <= wrap {
-                let space = line.2.last().and_then(|index| index.checked_add(1)).ok_or_else(|| flow_invalid("missing wrapped word"))?;
-                line.2.push(space);
-                line.2.extend(start..start + word.len());
-                line.0 = longer;
-                line.1 = wider;
-            } else {
-                let next = (word.to_string(), lay(word)?, (start..start + word.len()).collect());
-                laid.push(std::mem::replace(&mut line, next));
-            }
         }
-        laid.push(line);
+        // A row of these pieces: its text, one space for each run of them, and its original bytes.
+        let row = |row: &[(Range<usize>, bool)]| -> Result<(String, LaidLine, Vec<usize>)> {
+            let (mut line, mut bytes) = (String::new(), Vec::<usize>::new());
+            for (piece, spaced) in row {
+                if let (true, Some(last)) = (*spaced, bytes.last().copied()) {
+                    line.push(' ');
+                    bytes.push(last + 1);
+                }
+                line.push_str(paragraph.get(piece.clone()).ok_or_else(|| flow_invalid("missing wrapped word"))?);
+                bytes.extend(base + piece.start..base + piece.end);
+            }
+            let set = lay(&line)?;
+            Ok((line, set, bytes))
+        };
+        let mut rest = pieces.as_slice();
+        // How many pieces the row before took: the next one's likely number.
+        let mut likely = 1usize;
+        while !rest.is_empty() {
+            let (count, set) = match wrap {
+                Wrap::Words(width) => longest_by_one(rest.len(), |count| row(&rest[..count]), |set| set.1.width <= width)?,
+                Wrap::Characters(width) => longest_by_halves(rest.len(), likely, |count| row(&rest[..count]), |set| set.1.width <= width)?,
+            };
+            laid.push(set);
+            (rest, likely) = (&rest[count..], count);
+        }
     }
-    let lean = SLANT_DEG.to_radians().tan();
+    let lean = SLANT_DEG.to_radians().det_tan();
     let mut placed: Vec<(usize, (f64, f64), TextRun)> = Vec::new();
     let mut source_spans = Vec::new();
     for (row, (line, laid, source)) in laid.iter().enumerate() {
@@ -692,14 +781,17 @@ fn measure(
         let start = (style.align.start(laid.width), row as f64 * pitch);
         for run in laid.runs.iter().filter(|run| !run.glyphs.is_empty()) {
             let bytes = source.get(run.text.clone()).ok_or_else(|| flow_invalid("run text is outside its measured line"))?;
-            source_spans.push(source_byte_spans(bytes)?);
             let (glyphs, text, clusters) = run_records(laid, run, line)?;
             let record = records.get(run.face).ok_or_else(|| SketchError::Invalid("a run in a font it wasn't given".into()))?;
             let slant = if style.italic && !record.metrics.flags.italic { lean } else { 0.0 };
             // Placed by `PaperLines::set`.
             let origin = Vec2::new(0.0, 0.0);
             let run_record = TextRun { font: record.id, scale: scales[run.face], origin, angle: 0.0, slant, glyphs, text, clusters, rtl: run.rtl };
-            placed.push((run.face, start, run_record));
+            for (range, part) in split_run(run_record)? {
+                let part_bytes = bytes.get(range).ok_or_else(|| flow_invalid("split run text is outside its measured run"))?;
+                source_spans.push(source_byte_spans(part_bytes)?);
+                placed.push((run.face, start, part));
+            }
         }
     }
     for (face, _, run) in &placed {
@@ -719,6 +811,44 @@ fn measure(
     Ok(PaperLines { lines, pitch, runs, fonts: fonts.into_values().collect(), source: text.to_string(), source_spans, wrapped: wrap.is_some() })
 }
 
+/// The first of 1, 2, 3… up to `most` pieces, at least 1, whose next one doesn't `fit`, with what `set` makes
+/// of it: the rule rows had before there was another, one word more at a time.
+fn longest_by_one<T>(most: usize, set: impl Fn(usize) -> Result<T>, fits: impl Fn(&T) -> bool) -> Result<(usize, T)> {
+    let mut best = (1, set(1)?);
+    while best.0 < most {
+        let next = set(best.0 + 1)?;
+        if !fits(&next) {
+            break;
+        }
+        best = (best.0 + 1, next);
+    }
+    Ok(best)
+}
+
+/// As many pieces up to `most`, at least 1, as `fit`, with what `set` makes of them: from the `likely` number up
+/// in steps that double, then by halves. As more pieces are wider, that is the most that fit.
+fn longest_by_halves<T>(most: usize, likely: usize, set: impl Fn(usize) -> Result<T>, fits: impl Fn(&T) -> bool) -> Result<(usize, T)> {
+    let mut best = (1, set(1)?);
+    if best.0 == most || !fits(&best.1) {
+        return Ok(best);
+    }
+    // The fewest that are known not to fit.
+    let mut over = most + 1;
+    let mut next = likely.clamp(2, most);
+    let mut step = 1;
+    while best.0 + 1 < over {
+        let tried = set(next)?;
+        if fits(&tried) {
+            best = (next, tried);
+        } else {
+            over = next;
+        }
+        next = if over > most { (best.0 + step).min(most) } else { best.0 + (over - best.0) / 2 };
+        step *= 2;
+    }
+    Ok(best)
+}
+
 /// The fonts `lacking` falls back to, each with its record, and the font (by its place among
 /// them, counting the text's own as 0) that sets each character; a character no font has isn't
 /// there. Refused with [`SketchError::FontPending`] while they are being looked for, unless `wait`.
@@ -735,22 +865,38 @@ fn fallback_faces(
         return Ok((others, found));
     }
     let han = Han::of(language, text);
-    let queries: Vec<Query> = lacking.iter().map(|ch| Query::new(dirs, han, style.bold, style.italic, *ch)).collect();
+    // A diameter dimension can be set immediately, even before the system font search runs.
+    let search = lacking.iter().copied().filter(|ch| *ch != '⌀');
+    let queries: Vec<Query> = search.clone().map(|ch| Query::new(dirs, han, style.bold, style.italic, ch)).collect();
     let answers = fallback::answers(&queries, wait).ok_or(SketchError::FontPending)?;
     let mut places: HashMap<(PathBuf, u32), usize> = HashMap::new();
-    for (ch, answer) in lacking.iter().zip(answers) {
+    for (ch, answer) in search.zip(answers) {
         let Some(key) = answer else { continue };
         let place = match places.get(&key) {
             Some(place) => *place,
             None => {
                 // A face that can't be set on paper sets nothing: its characters are refused by name.
-                let Some(face) = face_at(&key.0, key.1).and_then(|data| admitted(&data).ok().map(|font| (data, font))) else { continue };
+                let Some(face) = face_at(&key.0, key.1).map(regular).and_then(|data| admitted(&data).ok().map(|font| (data, font))) else { continue };
                 others.push(face);
                 places.insert(key, others.len());
                 others.len()
             }
         };
-        found.insert(*ch, place);
+        found.insert(ch, place);
+    }
+    // Keep any font the drawing already uses for the other hole callout symbols.
+    if DRAWING_SYMBOLS.iter().any(|ch| lacking.contains(ch) && !found.contains_key(ch)) {
+        let data = drawing_symbols();
+        let font = DRAWING_SYMBOLS_ON_PAPER
+            .get_or_init(|| admit(&data))
+            .as_ref()
+            .map_err(|e| SketchError::Invalid(format!("the drawing symbol font can't be set on paper: {e}")))?;
+        others.push((data, font.clone()));
+        for ch in DRAWING_SYMBOLS {
+            if lacking.contains(&ch) {
+                found.entry(ch).or_insert(others.len());
+            }
+        }
     }
     Ok((others, found))
 }
@@ -765,70 +911,14 @@ fn mixed_line(
     family: &str,
     on_the_web: bool,
 ) -> Result<LaidLine> {
-    let invalid = || SketchError::Invalid("a run of text the font can't shape".into());
-    let spans = font_spans(line, faces, found).map_err(|missing| {
-        let chars: String = missing.iter().map(|c| format!(" {c:?}")).collect();
-        let web = if on_the_web { format!(": {}", fallback::WEB_COVERS) } else { String::new() };
-        SketchError::Invalid(format!("the font {family} has no glyph for{chars}, and no other font here has one{web}"))
-    })?;
-    let info = unicode_bidi::BidiInfo::new(line, None);
-    let mut laying = Laying::default();
-    for paragraph in &info.paragraphs {
-        let (levels, level_runs) = info.visual_runs(paragraph, paragraph.range.clone());
-        for level_run in level_runs {
-            let rtl = levels.get(level_run.start).is_some_and(|level| level.is_rtl());
-            let cut = |(span, face): &(std::ops::Range<usize>, usize)| {
-                let (start, end) = (span.start.max(level_run.start), span.end.min(level_run.end));
-                (start < end).then_some((start..end, *face))
-            };
-            let mut pieces: Vec<(std::ops::Range<usize>, usize)> = spans.iter().filter_map(cut).collect();
-            if rtl {
-                pieces.reverse();
-            }
-            for (piece, face) in pieces {
-                let (metrics, k) = (*faces.get(face).ok_or_else(invalid)?, *scales.get(face).ok_or_else(invalid)?);
-                // Runs in the text's own font stay as sketch text sets them.
-                let set = match (face, rtl) {
-                    (0, false) => metrics.plain_run(line, piece, k, face, &mut laying),
-                    (0, true) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
-                    _ => metrics.shape_run(line, piece, rtl, Some(language), k, face, &mut laying),
-                };
-                set.ok_or_else(invalid)?;
-            }
+    crate::text::mixed_line(line, faces, found, scales, Some(language), true).map_err(|err| match err {
+        MixedLineError::Missing(missing) => {
+            let chars: String = missing.iter().map(|c| format!(" {c:?}")).collect();
+            let web = if on_the_web { format!(": {}", fallback::WEB_COVERS) } else { String::new() };
+            SketchError::Invalid(format!("the font {family} has no glyph for{chars}, and no other font here has one{web}"))
         }
-    }
-    Ok(laying.line())
-}
-
-/// Which font sets each stretch of `line`, in the line's order, or the characters no font has.
-fn font_spans(
-    line: &str,
-    faces: &[&TextMetrics],
-    found: &HashMap<char, usize>,
-) -> std::result::Result<Vec<(std::ops::Range<usize>, usize)>, Vec<char>> {
-    use unicode_bidi::BidiClass::{AL, BN, L, NSM, R};
-    let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
-    let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
-    let (mut spans, mut missing): (Vec<(std::ops::Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
-    for (at, ch) in line.char_indices() {
-        let current = spans.last().map(|(_, face)| *face);
-        let face = match unicode_bidi::bidi_class(ch) {
-            L | R | AL => own(ch),
-            // A mark never leaves its letter's font; a joiner is drawn by none, so one a shaper reads may lack it.
-            NSM => current.map_or_else(|| own(ch), |face| has(face, ch).then_some(face)),
-            BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
-            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
-        };
-        let Some(face) = face else {
-            missing.push(ch);
-            continue;
-        };
-        match spans.last_mut() {
-            Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
-            _ => spans.push((at..at + ch.len_utf8(), face)),
-        }
-    }
-    if missing.is_empty() { Ok(spans) } else { Err(missing) }
+        MixedLineError::Unshapable => SketchError::Invalid("a run of text the font can't shape".into()),
+    })
 }
 
 /// What `texts` fall back to, for a drawing's status ("Hebrew set in Liberation Sans", "Han set in
@@ -853,7 +943,7 @@ pub fn paper_fallback_notes<'t>(dirs: &[PathBuf], family: &str, language: &str, 
 
 /// Admits the face `index` of the file at `path`, the search's last step, so the window finds it done.
 pub(crate) fn warm(path: &Path, index: u32) {
-    if let Some(data) = face_at(path, index) {
+    if let Some(data) = face_at(path, index).map(regular) {
         let _ = admitted(&data);
     }
 }
@@ -875,13 +965,51 @@ fn run_records(laid: &LaidLine, run: &Run, line: &str) -> Result<(Vec<PlacedGlyp
         if glyphs.get(i + 1).is_some_and(|next| next.cluster == g.cluster) {
             continue;
         }
-        let end = starts.iter().find(|s| **s > g.cluster).copied().unwrap_or(run.text.end);
+        let end = starts.get(starts.partition_point(|&start| start <= g.cluster)).copied().unwrap_or(run.text.end);
         let (t0, t1) = (g.cluster.checked_sub(run.text.start).ok_or_else(invalid)?, end - run.text.start);
         clusters.push(Cluster { glyphs: index(first)?..index(i + 1)?, text: index(t0)?..index(t1)? });
         first = i + 1;
     }
     let placed = glyphs.iter().map(|g| PlacedGlyph { id: g.id.0, x: g.x, rise: g.rise, advance: g.advance }).collect();
     Ok((placed, text.to_string(), clusters))
+}
+
+/// Split a shaped run in paint order at whole clusters. Every piece shares the original baseline
+/// and glyph positions. Return byte ranges in the original run for the source spans.
+fn split_run(run: TextRun) -> Result<Vec<(Range<usize>, TextRun)>> {
+    if run.glyphs.len() <= MAX_RUN_GLYPHS && run.text.len() <= MAX_RUN_TEXT_BYTES {
+        return Ok(vec![(0..run.text.len(), run)]);
+    }
+
+    let invalid = || SketchError::Invalid("a run of text the paper can't hold".into());
+    let mut parts = Vec::new();
+    let mut remaining = run.clusters.as_slice();
+    while let Some(first) = remaining.first() {
+        let text_range = |last: &Cluster| first.text.start.min(last.text.start)..first.text.end.max(last.text.end);
+        let glyph_range = |last: &Cluster| first.glyphs.start..last.glyphs.end;
+        let count =
+            remaining.iter().take_while(|last| glyph_range(last).len() <= MAX_RUN_GLYPHS && text_range(last).len() <= MAX_RUN_TEXT_BYTES).count();
+        let (part, rest) = remaining.split_at(count);
+        let last = part.last().ok_or_else(|| SketchError::Invalid("a text cluster exceeds the paper run size".into()))?;
+        let glyph_range = glyph_range(last);
+        let text_range = text_range(last);
+        let glyphs = run.glyphs.get(glyph_range.start as usize..glyph_range.end as usize).ok_or_else(invalid)?.to_vec();
+        let bytes = text_range.start as usize..text_range.end as usize;
+        let text = run.text.get(bytes.clone()).ok_or_else(invalid)?.to_string();
+        let clusters = part
+            .iter()
+            .map(|c| Cluster {
+                glyphs: c.glyphs.start - glyph_range.start..c.glyphs.end - glyph_range.start,
+                text: c.text.start - text_range.start..c.text.end - text_range.start,
+            })
+            .collect();
+        parts.push((bytes, TextRun { glyphs, text, clusters, ..run }));
+        remaining = rest;
+    }
+    if parts.iter().map(|(bytes, _)| bytes.len()).sum::<usize>() != run.text.len() {
+        return Err(invalid());
+    }
+    Ok(parts)
 }
 
 /// The face a text in `family` is set in on paper, from the fonts of `dirs`, its record, and the
@@ -912,11 +1040,22 @@ fn installed_face(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> Opt
     }
     Some(match find_style_in(dirs, name, bold, italic) {
         Ok(Some((data, face_bold, _))) => {
+            // A bold face, or the weight asked of a variable one, is kept.
+            let data = if face_bold { data } else { regular(data) };
             admitted(&data).map(|font| (data, font, face_bold)).map_err(|e| format!("{name} can't be set on paper ({e})"))
         }
         Ok(None) => Err(format!("{name} isn't on this computer")),
         Err(e) => Err(format!("{name} can't be read ({e})")),
     })
+}
+
+/// `data` as paper sets it when nothing else chose its weight: a variable face at Regular. A face
+/// has one weight on paper, so its admitted record goes by its file alone.
+fn regular(mut data: FontData) -> FontData {
+    if data.weight.is_none() {
+        data.weight = variable_regular(&data);
+    }
+    data
 }
 
 /// Why text in `family` is set in the built-in font instead, from the fonts of `dirs`, for a

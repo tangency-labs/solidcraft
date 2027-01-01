@@ -7,11 +7,11 @@ use emath::GuiRounding as _;
 use epaint::{
     ClippedPrimitive, ClippedShape, Color32, ImageData, Pos2, Rect, StrokeKind,
     TessellationOptions, TextureId, Vec2,
-    emath::{self, TSTransform},
+    emath::TSTransform,
     mutex::RwLock,
     stats::PaintStats,
     tessellator,
-    text::{FontInsert, FontPriority, Fonts, FontsView, ViewportKey},
+    text::{FontInsert, FontPriority, Fonts, FontsView, TextOptions, ViewportKey},
     vec2,
 };
 
@@ -26,7 +26,6 @@ use crate::{
     animation_manager::AnimationManager,
     containers::{self, area::AreaState},
     data::output::PlatformOutput,
-    epaint,
     hit_test::WidgetHits,
     input_state::{InputState, MultiTouchInfo, PointerEvent, SurrenderFocusOn},
     interaction::InteractionSnapshot,
@@ -242,6 +241,7 @@ pub struct ViewportState {
     /// `None` for immediate viewports.
     pub viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
 
+    /// The input for this viewport, for the current pass.
     pub input: InputState,
 
     /// State that is collected during a pass and then cleared.
@@ -272,13 +272,20 @@ pub struct ViewportState {
     // ----------------------
     // The output of a pass:
     //
+    /// The shapes painted this pass, per layer.
     pub graphics: GraphicLayers,
-    // Most of the things in `PlatformOutput` are not actually viewport dependent.
+
+    /// The platform output of this pass.
+    ///
+    /// Most of the things in `PlatformOutput` are not actually viewport dependent.
     pub output: PlatformOutput,
+
+    /// Commands sent to this viewport this pass.
     pub commands: Vec<ViewportCommand>,
 
     // ----------------------
     // Cross-frame statistics:
+    /// How many frames in a row used more than one pass.
     pub num_multipass_in_row: usize,
 
     /// The last theme we sent to the native window via [`ViewportCommand::SetTheme`],
@@ -493,9 +500,14 @@ impl ContextImpl {
             let ratio = self.memory.options.zoom_factor / new_zoom_factor;
             self.memory.options.zoom_factor = new_zoom_factor;
 
-            let input = &viewport.input;
-            // This is a bit hacky, but is required to avoid jitter:
-            let mut rect = input.content_rect();
+            // This is a bit hacky, but is required to avoid jitter.
+            // Before the first pass the previous input is only a placeholder,
+            // so scale the rect the backend measured at the old zoom factor instead.
+            let first_pass = viewport.repaint.cumulative_pass_nr == 0;
+            let mut rect = match new_raw_input.screen_rect {
+                Some(screen_rect) if first_pass => screen_rect,
+                _ => viewport.input.content_rect(),
+            };
             rect.min = (ratio * rect.min.to_vec2()).to_pos2();
             rect.max = (ratio * rect.max.to_vec2()).to_pos2();
             new_raw_input.screen_rect = Some(rect);
@@ -576,12 +588,53 @@ impl ContextImpl {
         }
     }
 
-    /// Load fonts unless already loaded.
+    /// Apply queued font changes, and load fonts unless already loaded.
     fn update_fonts_mut(&mut self) {
         profiling::function_scope!();
-        let input = &self.viewport().input;
-        let max_texture_side = input.max_texture_side;
+        self.apply_font_changes();
+        let text_options = self.text_options();
+        let viewport_id = self.viewport_id();
+        let fonts = self.fonts_or_create();
+        {
+            profiling::scope!("Fonts::begin_pass");
+            fonts.begin_pass(text_options, ViewportKey::new(viewport_id.0.value()));
+        }
+    }
 
+    /// The [`Fonts`], created from the current font definitions if there are none yet.
+    ///
+    /// Before the first pass, that applies the queued font changes too.
+    fn fonts_or_create(&mut self) -> &mut Fonts {
+        if self.fonts.is_none() {
+            self.apply_font_changes();
+        }
+        let text_options = self.text_options();
+        self.fonts.get_or_insert_with(|| {
+            log::trace!("Creating new Fonts");
+            profiling::scope!("Fonts::new");
+            let mut fonts = Fonts::new(text_options, self.font_definitions.clone())
+                .with_font_providers(self.font_providers.clone())
+                .with_missing_glyph_policy(self.missing_glyph_policy);
+            fonts.set_glyph_rasterizers(self.glyph_rasterizers.clone());
+            fonts
+        })
+    }
+
+    /// The [`TextOptions`] for the [`Fonts`] of the current viewport.
+    fn text_options(&mut self) -> TextOptions {
+        let max_texture_side = self.viewport().input.max_texture_side;
+        let Visuals {
+            mut text_options, ..
+        } = self.memory.options.style().visuals;
+        text_options.max_texture_side = max_texture_side;
+        text_options
+    }
+
+    /// Apply the font changes queued by [`Context::set_fonts`], [`Context::add_font`], and
+    /// changes to the rasterizers or providers.
+    ///
+    /// The [`Fonts`] are dropped if anything changed, so that they are recreated.
+    fn apply_font_changes(&mut self) {
         if core::mem::take(&mut self.reload_fonts) {
             // The rasterizers or providers changed during the last pass.
             self.fonts = None;
@@ -616,31 +669,6 @@ impl ContextImpl {
             }
 
             log::trace!("Adding new fonts");
-        }
-
-        let Visuals {
-            mut text_options, ..
-        } = self.memory.options.style().visuals;
-        text_options.max_texture_side = max_texture_side;
-
-        let mut is_new = false;
-        let viewport_id = self.viewport_id();
-
-        let fonts = self.fonts.get_or_insert_with(|| {
-            log::trace!("Creating new Fonts");
-
-            is_new = true;
-            profiling::scope!("Fonts::new");
-            let mut fonts = Fonts::new(text_options, self.font_definitions.clone())
-                .with_font_providers(self.font_providers.clone())
-                .with_missing_glyph_policy(self.missing_glyph_policy);
-            fonts.set_glyph_rasterizers(self.glyph_rasterizers.clone());
-            fonts
-        });
-
-        {
-            profiling::scope!("Fonts::begin_pass");
-            fonts.begin_pass(text_options, ViewportKey::new(viewport_id.0.value()));
         }
     }
 
@@ -908,12 +936,48 @@ impl Context {
 
     /// Do read-only (shared access) transaction on Context
     fn read<R>(&self, reader: impl FnOnce(&ContextImpl) -> R) -> R {
-        reader(&self.0.read())
+        // SolidCraft: a read inside a read of this context on this thread goes ahead of a waiting
+        // writer. A plain read would wait on the writer, which waits on this thread
+        // (#21091).
+        let held = lock_nesting::Held::enter(self.lock_key(), false);
+        if held.nested_read {
+            reader(&self.0.read_recursive())
+        } else {
+            reader(&self.0.read())
+        }
     }
 
     /// Do read-write (exclusive access) transaction on Context
     fn write<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
+        // SolidCraft: tracked so a read inside this write is not taken for a nested read
+        // (#21091).
+        let _held = lock_nesting::Held::enter(self.lock_key(), true);
         writer(&mut self.0.write())
+    }
+
+    /// SolidCraft: what tells this context's lock apart from another context's
+    /// (#21091).
+    fn lock_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// SolidCraft: run `f` and report each time this thread locked a [`Context`] while it already
+    /// held a lock of that same context: a closure given to [`Self::data`], [`Self::memory`],
+    /// [`Self::input`], [`Self::style`] and the like that calls the context again (as
+    /// `ctx.data(|d| d.get_temp::<T>(Id::new(ctx.viewport_id())))` does).
+    ///
+    /// egui forbids that (see [`Self::run_ui`]). A write inside a lock, or a read inside a write,
+    /// deadlocks at once. A read inside a read deadlocked only when another thread asked to write
+    /// between the two reads (a worker's [`Self::request_repaint`]), so it froze the window
+    /// rarely; such reads now go ahead of the waiting writer, and this lets tests find them.
+    ///
+    /// Each report names the two locks and has a backtrace of the inner one. Only with the
+    /// `lock_nesting_report` feature, which tests enable.
+    #[cfg(any(test, feature = "lock_nesting_report"))]
+    pub fn record_nested_locks<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        let recording = lock_nesting::Recording::start();
+        let result = f();
+        (result, recording.finish())
     }
 
     /// Run the ui code for one frame.
@@ -1348,43 +1412,34 @@ impl Context {
 
     /// Read-only access to [`Fonts`].
     ///
-    /// Not valid until first call to [`Context::run_ui()`].
-    /// That's because since we don't know the proper `pixels_per_point` until then.
+    /// Before the first pass, this creates the fonts from the font definitions set so far,
+    /// with the `pixels_per_point` that egui knows so far.
     #[inline]
     pub fn fonts<R>(&self, reader: impl FnOnce(&FontsView<'_>) -> R) -> R {
         self.write(move |ctx| {
             let pixels_per_point = ctx.pixels_per_point();
             let viewport_id = ctx.viewport_id();
-            reader(
-                &ctx.fonts
-                    .as_mut()
-                    .expect("No fonts available until first call to Context::run()")
-                    .with_pixels_per_point_for_viewport(
-                        pixels_per_point,
-                        ViewportKey::new(viewport_id.0.value()),
-                    ),
-            )
+            reader(&ctx.fonts_or_create().with_pixels_per_point_for_viewport(
+                pixels_per_point,
+                ViewportKey::new(viewport_id.0.value()),
+            ))
         })
     }
 
     /// Read-write access to [`Fonts`].
     ///
-    /// Not valid until first call to [`Context::run_ui()`].
-    /// That's because since we don't know the proper `pixels_per_point` until then.
+    /// Before the first pass, this creates the fonts from the font definitions set so far,
+    /// with the `pixels_per_point` that egui knows so far.
     #[inline]
     pub fn fonts_mut<R>(&self, reader: impl FnOnce(&mut FontsView<'_>) -> R) -> R {
         self.write(move |ctx| {
             let pixels_per_point = ctx.pixels_per_point();
             let viewport_id = ctx.viewport_id();
             reader(
-                &mut ctx
-                    .fonts
-                    .as_mut()
-                    .expect("No fonts available until first call to Context::run()")
-                    .with_pixels_per_point_for_viewport(
-                        pixels_per_point,
-                        ViewportKey::new(viewport_id.0.value()),
-                    ),
+                &mut ctx.fonts_or_create().with_pixels_per_point_for_viewport(
+                    pixels_per_point,
+                    ViewportKey::new(viewport_id.0.value()),
+                ),
             )
         })
     }
@@ -2937,7 +2992,10 @@ impl Context {
         self.sync_window_theme();
 
         #[cfg(debug_assertions)]
-        self.debug_painting();
+        {
+            self.debug_painting();
+            crate::id::id_source::end_pass();
+        }
 
         let mut output = self.write(|ctx| ctx.end_pass());
 
@@ -3122,7 +3180,11 @@ impl Context {
         }
 
         let num_multipass_in_row = self.viewport(|vp| vp.num_multipass_in_row);
-        if 3 <= num_multipass_in_row {
+        let cutoff = self
+            .global_style()
+            .debug
+            .consecutive_multipass_warning_cutoff;
+        if cutoff.is_some_and(|cutoff| cutoff <= num_multipass_in_row) {
             // If you see this message, it means we've been paying the cost of multi-pass for multiple frames in a row.
             // This is likely a bug. `request_discard` should only be called in rare situations, when some layout changes.
 
@@ -3165,6 +3227,16 @@ impl ContextImpl {
         let textures_delta = self.tex_manager.0.write().take_delta();
 
         let mut platform_output: PlatformOutput = core::mem::take(&mut viewport.output);
+
+        // This has to come after `Memory::end_pass`, which sorts the layers into their paint
+        // order for this pass.
+        platform_output.embedded_views = crate::embedded_view::outputs(
+            &viewport.this_pass.embedded_views,
+            &self.memory,
+            &viewport.this_pass.widgets,
+            &viewport.graphics,
+            pixels_per_point,
+        );
 
         if self.memory.should_interrupt_ime()
             && let Some(ime) = &mut platform_output.ime
@@ -3381,7 +3453,7 @@ impl Context {
                 tessellator::Tessellator::new(
                     pixels_per_point,
                     tessellation_options,
-                    texture_atlas.size(),
+                    texture_atlas.resolution(),
                     texture_atlas.prepared_discs(),
                 )
                 .tessellate_shapes(shapes)
@@ -3956,7 +4028,7 @@ impl Context {
         CollapsingHeader::new("🔠 Font texture")
             .default_open(false)
             .show(ui, |ui| {
-                let font_image_size = self.fonts(|f| f.font_image_size());
+                let font_image_size = self.fonts(|f| f.font_image_resolution());
                 crate::introspection::font_texture_ui(ui, font_image_size);
             });
 
@@ -4010,11 +4082,11 @@ impl Context {
                     Grid::new("textures")
                         .striped(true)
                         .num_columns(4)
-                        .spacing(vec2(16.0, 2.0))
+                        .cell_margin([8, 2])
                         .min_row_height(max_preview_size.y)
                         .show(ui, |ui| {
                             for (&texture_id, meta) in textures {
-                                let [w, h] = meta.size;
+                                let [w, h] = meta.resolution;
                                 let point_size = vec2(w as f32, h as f32) / pixels_per_point;
 
                                 let mut size = point_size;
@@ -5029,11 +5101,170 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
     }
 }
 
+/// SolidCraft: the [`Context`] locks each thread holds, so a nested read can go ahead of a waiting
+/// writer and tests can find nested locks ([`Context::record_nested_locks`];
+/// #21091).
+mod lock_nesting {
+    use std::cell::RefCell;
+
+    std::thread_local! {
+        /// The contexts this thread holds a lock of, innermost last, and whether each is a write.
+        static HELD: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+        /// While a test records: a report of each lock taken inside a lock of the same context.
+        #[cfg(any(test, feature = "lock_nesting_report"))]
+        static RECORDED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// One lock this thread holds, from just before it is taken until just after it is released.
+    pub(super) struct Held {
+        /// A read inside a read of the same context.
+        pub(super) nested_read: bool,
+    }
+
+    impl Held {
+        pub(super) fn enter(key: usize, write: bool) -> Self {
+            let outer = HELD
+                .try_with(|held| {
+                    let mut held = held.borrow_mut();
+                    let outer = held.iter().rev().find(|(k, _)| *k == key).map(|&(_, w)| w);
+                    held.push((key, write));
+                    outer
+                })
+                .ok()
+                .flatten();
+            #[cfg(any(test, feature = "lock_nesting_report"))]
+            if let Some(outer_write) = outer {
+                record(outer_write, write);
+            }
+            Self {
+                nested_read: outer == Some(false) && !write,
+            }
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = HELD.try_with(|held| held.borrow_mut().pop());
+        }
+    }
+
+    #[cfg(any(test, feature = "lock_nesting_report"))]
+    fn record(outer_write: bool, write: bool) {
+        let kind = |write: bool| if write { "write" } else { "read" };
+        let _ = RECORDED.try_with(|recorded| {
+            if let Some(reports) = recorded.borrow_mut().as_mut() {
+                reports.push(format!(
+                    "a {} of the Context inside a {} of it:\n{}",
+                    kind(write),
+                    kind(outer_write),
+                    std::backtrace::Backtrace::force_capture()
+                ));
+            }
+        });
+    }
+
+    /// Records this thread's nested locks until finished (or dropped), then restores the
+    /// recording around it.
+    #[cfg(any(test, feature = "lock_nesting_report"))]
+    pub(super) struct Recording {
+        outer: Option<Option<Vec<String>>>,
+    }
+
+    #[cfg(any(test, feature = "lock_nesting_report"))]
+    impl Recording {
+        pub(super) fn start() -> Self {
+            Self {
+                outer: RECORDED
+                    .try_with(|recorded| recorded.replace(Some(Vec::new())))
+                    .ok(),
+            }
+        }
+
+        pub(super) fn finish(mut self) -> Vec<String> {
+            self.restore().unwrap_or_default()
+        }
+
+        fn restore(&mut self) -> Option<Vec<String>> {
+            let outer = self.outer.take()?;
+            RECORDED
+                .try_with(|recorded| recorded.replace(outer))
+                .ok()
+                .flatten()
+        }
+    }
+
+    #[cfg(any(test, feature = "lock_nesting_report"))]
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::{FontDefinitions, Panel};
 
     use super::Context;
+
+    /// SolidCraft (#21091): a read inside a read on one thread, with another
+    /// thread waiting to write between the two, used to wait on that writer while the writer
+    /// waited on the reader.
+    #[test]
+    fn a_nested_read_does_not_wait_on_a_waiting_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let ctx = Context::default();
+        let (queued, writer_queued) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let (wrote, written) = mpsc::channel();
+        let reader = ctx.clone();
+        std::thread::spawn(move || {
+            let viewport = reader.data(|_| {
+                // A worker asks for a repaint (a write) while this thread reads.
+                let worker = reader.clone();
+                std::thread::spawn(move || {
+                    worker.request_repaint();
+                    let _ = wrote.send(());
+                });
+                // The writer has claimed the lock and waits for this read to end: while a reader
+                // holds the lock, nothing else sets its exclusive bit.
+                let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                while !reader.0.is_locked_exclusive() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let is_queued = reader.0.is_locked_exclusive();
+                let _ = queued.send(is_queued);
+                is_queued.then(|| reader.viewport_id())
+            });
+            let _ = done.send(viewport);
+        });
+        assert_eq!(
+            writer_queued.recv_timeout(Duration::from_secs(150)).ok(),
+            Some(true),
+            "the writer queued behind the read before the nested read"
+        );
+        // Well under the 10 s after which a debug build's waiting writer gives up and frees it.
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(5)).ok(),
+            Some(Some(crate::ViewportId::ROOT)),
+            "the nested read waited on the writer that waited on it"
+        );
+        assert!(
+            written.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the writer completes once the reads end"
+        );
+        let ((), nested) = Context::record_nested_locks(|| {
+            ctx.data(|_| ctx.viewport_id());
+        });
+        assert_eq!(nested.len(), 1, "a nested read is reported");
+        let ((), nested) = Context::record_nested_locks(|| {
+            ctx.data(|_| ());
+            ctx.viewport_id();
+        });
+        assert!(nested.is_empty(), "consecutive locks are not nested");
+    }
 
     #[cfg(debug_assertions)]
     #[test]
@@ -5184,6 +5415,22 @@ mod test {
             ui.label("before");
             ui.ctx().set_font_providers(vec![]);
             ui.label("after");
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn test_fonts_before_first_pass() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        ctx.fonts(|fonts| assert_eq!(fonts.definitions(), &FontDefinitions::empty()));
+
+        // The fonts exist now, but nothing is laid out with them, so this applies right away.
+        ctx.set_fonts(FontDefinitions::default());
+        ctx.fonts(|fonts| assert_eq!(fonts.definitions(), &FontDefinitions::default()));
+
+        let output = ctx.run_ui(Default::default(), |ui| {
+            ui.label("text");
         });
         output.drop_without_applying_deltas();
     }
@@ -5508,5 +5755,42 @@ mod test {
             );
             output.drop_without_applying_deltas();
         }
+    }
+
+    fn content_rect_after_pass(ctx: &Context, screen_size: crate::Vec2) -> crate::Rect {
+        let input = crate::RawInput {
+            screen_rect: Some(crate::Rect::from_min_size(crate::Pos2::ZERO, screen_size)),
+            ..Default::default()
+        };
+        let mut content_rect = None;
+        let output = ctx.run_ui(input, |ui| content_rect = Some(ui.ctx().content_rect()));
+        output.drop_without_applying_deltas();
+        content_rect.expect("the ui closure runs")
+    }
+
+    #[test]
+    fn test_zoom_factor_set_before_the_first_pass() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        ctx.set_zoom_factor(0.5);
+
+        // The backend measured the window at the old zoom factor of 1.
+        let content_rect = content_rect_after_pass(&ctx, crate::vec2(400.0, 300.0));
+
+        assert_eq!(content_rect.size(), crate::vec2(800.0, 600.0));
+    }
+
+    #[test]
+    fn test_zoom_factor_changed_after_the_first_pass() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        content_rect_after_pass(&ctx, crate::vec2(400.0, 300.0));
+        ctx.set_zoom_factor(0.5);
+
+        // A later zoom change scales the previous pass's rect, whatever size the
+        // backend sends with it.
+        let content_rect = content_rect_after_pass(&ctx, crate::vec2(123.0, 45.0));
+
+        assert_eq!(content_rect.size(), crate::vec2(800.0, 600.0));
     }
 }

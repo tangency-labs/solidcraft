@@ -10,7 +10,7 @@
 //! [`Raw::history`] renumbers them into canonical order (docs/native-brep.md) with the
 //! [`Order`] the export gives each body.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
 
@@ -178,11 +178,24 @@ impl Raw {
 /// no picked edge is such, every taken-up edge that is. A chamfer running up past the end of the
 /// face beside it takes up that face's side edge and lies between its faces too: it is made from
 /// the picked edge alone. A corner patch between several blends matches none of them and stays
-/// without origin.
+/// without origin. A face a blend took away whole lies under the blend face holding one of its edges.
+/// Only for a Generated face that this leaves without origin, a face the blend took up with every
+/// edge of it (a concave chamfer at least as wide as the floor it runs along fills the floor up to
+/// the walls past its rims) also lies under it where it meets every face that one bordered.
 pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up: &[usize]) {
+    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
     let mut next_to: Vec<BTreeSet<FaceOrigin>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
+        let gone = e.origins.iter().filter_map(|o| match o {
+            EdgeOrigin::Edge { operand: 0, edge } => operand.get(*edge),
+            _ => None,
+        });
+        let gone: Vec<FaceOrigin> =
+            gone.flat_map(|p| p.faces.iter().map(|&face| FaceOrigin::Face { operand: 0, face })).filter(|o| !kept.contains(o)).collect();
         for f in &e.faces {
+            if let Some(set) = next_to.get_mut(*f) {
+                set.extend(gone.iter().copied());
+            }
             for g in &e.faces {
                 if let (Some(set), Some(p)) = (next_to.get_mut(*f), h.faces.get(*g))
                     && f != g
@@ -205,10 +218,19 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
             }
         }
     }
-    for (f, around) in h.faces.iter_mut().zip(&next_to) {
-        if f.change != Change::Generated || !f.origins.is_empty() {
-            continue;
+    // Each operand face no result face comes from, with the operand faces it bordered.
+    let mut bordered: BTreeMap<FaceOrigin, BTreeSet<FaceOrigin>> = BTreeMap::new();
+    for p in operand {
+        for &a in &p.faces {
+            let gone = FaceOrigin::Face { operand: 0, face: a };
+            if !kept.contains(&gone) {
+                bordered.entry(gone).or_default().extend(p.faces.iter().filter(|&&b| b != a).map(|&b| FaceOrigin::Face { operand: 0, face: b }));
+            }
         }
+    }
+    // The picked edges, else the taken-up edges, whose two faces both lie in `around` and no
+    // longer meet.
+    let from = |around: &BTreeSet<FaceOrigin>| {
         let under = |e: &&usize| {
             operand.get(**e).is_some_and(|p| {
                 let [a, b] = p.faces.as_slice() else { return false };
@@ -216,9 +238,22 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
                 around.contains(&a) && around.contains(&b) && !meeting.contains(&(a.min(b), a.max(b)))
             })
         };
-        let mut edges: Vec<usize> = picked.iter().filter(under).copied().collect();
+        let edges: Vec<usize> = picked.iter().filter(under).copied().collect();
+        if edges.is_empty() { taken_up.iter().filter(under).copied().collect() } else { edges }
+    };
+    for (f, next) in h.faces.iter_mut().zip(&next_to) {
+        if f.change != Change::Generated || !f.origins.is_empty() {
+            continue;
+        }
+        let mut edges = from(next);
+        // Only where that finds none: a face taken up whole lies under this face where this face
+        // meets every face it bordered.
         if edges.is_empty() {
-            edges = taken_up.iter().filter(under).copied().collect();
+            let mut around = next.clone();
+            around.extend(bordered.iter().filter(|(_, by)| !by.is_empty() && by.is_subset(next)).map(|(&gone, _)| gone));
+            if around.len() > next.len() {
+                edges = from(&around);
+            }
         }
         f.origins = edges.into_iter().map(|e| FaceOrigin::Edge { operand: 0, edge: e }).collect();
     }

@@ -3,5 +3,5 @@
 # repository root; `#` starts a comment.
 # Display meshes (the tessellator itself is in the shared core): which edges the shaded view
 # smooths over, and mesh bodies.
-crates/kernel/src/meshbody.rs
-crates/kernel/src/smooth_edges.rs
+crates/kernel-solidcore/src/meshbody.rs
+crates/kernel-solidcore/src/smooth_edges.rs

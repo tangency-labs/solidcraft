@@ -2,10 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use crate::{IoError, PatImportOptions, PatUnits, read_pat};
-use solidcore_ops::hatch::{self, Mark};
-use solidcore_record::hatch::{Family, Pattern};
-use solidcore_record::{Loop2, Region2, Vec2};
+use cad_values::{Loop2, Region2, Vec2};
+use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
+use solidcraft_kernel::hatch::Mark;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
 const UNIT: &str = "*UNIT,Original unit probe\n90,1,-2,0.5,4,2,-1,0\n\n";
@@ -15,7 +16,7 @@ fn read(text: &str) -> Vec<Pattern> {
     read_pat(text.as_bytes(), PatImportOptions::default()).unwrap()
 }
 
-fn family(text: &str, options: PatImportOptions) -> Family {
+fn family(text: &str, options: PatImportOptions) -> LineFamily {
     let mut patterns = read_pat(text.as_bytes(), options).unwrap();
     assert_eq!(patterns.len(), 1);
     let mut pattern = patterns.remove(0);
@@ -194,19 +195,22 @@ fn invalid_utf8_and_bare_carriage_returns_report_physical_lines() {
     line_error("*A,embedded\tcontrol\n0,0,0,0,1\n\n", 1);
 }
 
+/// The end of the input ends the last pattern, with or without a newline or a blank line (#43913).
 #[test]
-fn a_real_blank_line_after_the_final_family_is_required() {
-    for text in ["*A\n0,0,0,0,1\n\n", "*A\n0,0,0,0,1\n \t\n", "*A\n0,0,0,0,1\n \t", "*A\n0,0,0,0,1\n\n; after blank"] {
-        assert_eq!(read(text).len(), 1);
+fn the_last_family_may_end_the_input() {
+    for text in [
+        "*A\n0,0,0,0,1",
+        "*A\n0,0,0,0,1\n",
+        "*A\n0,0,0,0,1\n\n",
+        "*A\n0,0,0,0,1\n \t",
+        "*A\n0,0,0,0,1\n; only a comment\n",
+        "*A\n0,0,0,0,1 ; a comment at the end",
+    ] {
+        assert_eq!(read(text), read("*A\n0,0,0,0,1\n\n"), "{text:?}");
         assert_eq!(read(&text.replace('\n', "\r\n")).len(), 1);
     }
-    for text in ["*A\n0,0,0,0,1", "*A\n0,0,0,0,1\n", "*A\r\n0,0,0,0,1\r\n"] {
-        line_error(text, 3);
-    }
-    line_error("*A\n0,0,0,0,1\n; only a comment\n", 4);
-    line_error("*A\n0,0,0,0,1\n\n90,0,0,0,2\n", 5);
-    line_error("*A\n0,0,0,0,1\n\n*B\n0,0,0,0,2\n", 6);
-    assert_eq!(read("*A\n0,0,0,0,1\n; comment\n\n").len(), 1);
+    assert_eq!(read("*A\n0,0,0,0,1\n\n90,0,0,0,2\n")[0].families.len(), 2);
+    assert_eq!(read("*A\n0,0,0,0,1\n\n*B\n0,0,0,0,2\n").len(), 2);
 }
 
 #[test]
@@ -445,14 +449,14 @@ fn imported_diagonal_output(region: &Region2, options: PatImportOptions, spacing
     let direct = Pattern {
         name: "R45".into(),
         description: "Original 45 degree lines".into(),
-        families: vec![Family { angle: FRAC_PI_4, origin: Vec2::ZERO, delta_x: 0.0, delta_y: spacing, dashes: vec![] }],
+        families: vec![LineFamily { angle: FRAC_PI_4, origin: Vec2::ZERO, delta_x: 0.0, delta_y: spacing, dashes: vec![] }],
     };
     let imported = read_pat(DIAGONAL_PAT.as_bytes(), options).unwrap();
     assert_eq!(imported, vec![direct.clone()]);
     let patterns_before = imported.clone();
     let region_before = region.clone();
-    let marks = hatch::generate(&imported[0], region).unwrap();
-    assert_eq!(marks, hatch::generate(&direct, region).unwrap());
+    let marks = imported[0].marks(region).unwrap();
+    assert_eq!(marks, direct.marks(region).unwrap());
     assert_eq!(imported, patterns_before);
     assert_eq!(region, &region_before);
     marks
@@ -585,7 +589,7 @@ fn imported_decimal_spacing_reaches_generation_after_one_unit_conversion() {
             holes: vec![],
         };
         let saved_region = region.clone();
-        let marks = hatch::generate(&imported[0], &region).unwrap();
+        let marks = imported[0].marks(&region).unwrap();
         let expected: Vec<_> = (-last..=last)
             .map(|k| {
                 let y = (i128::from(k) * numerator) as f64 / denominator;

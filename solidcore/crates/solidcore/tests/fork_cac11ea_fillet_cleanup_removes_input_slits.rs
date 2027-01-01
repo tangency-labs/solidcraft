@@ -1,5 +1,5 @@
 //! WR-602 (the SolidCraft fork's tangency-labs/smlib@cac11ea): with the fork's keep
-//! (`Kernel::fixes.fillet_cleanup_keeps_target_faces`), `DoFilleting`'s
+//! (WR-459, the default since its flag was retired, #17169), `DoFilleting`'s
 //! `BooleanPostProcess` leaves every edge of the fillet's input, and every edge between two
 //! of its faces, alone. Where a round takes away the face on one side of a target edge,
 //! that edge is left with one face on both sides: a slit, kept as an input edge. The
@@ -30,12 +30,16 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det::{cos, sin};
 use solidcore::math::{Point3, Vec3};
+use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::primitive::api_primitives::create_cylinder;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::p1;
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p4::{delete_edge, DeleteEnv};
+use solidcore::topology::edgeuse::p1::{has_edge_face_gap, max_edge_face_gap};
 use solidcore::topology::face::p2::set_uv_domain;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{edge, vertex, EdgeId};
@@ -145,6 +149,44 @@ fn one_face_edges(b: &Brep) -> Vec<EdgeId> {
         .collect()
 }
 
+/// An edge's start and end points.
+fn ends(b: &Brep, e: EdgeId) -> (Point3, Point3) {
+    let (s, t) = edge::start_end_vertices(b, e).unwrap();
+    (
+        vertex::point(b, s.unwrap()).unwrap(),
+        vertex::point(b, t.unwrap()).unwrap(),
+    )
+}
+
+/// The body's `(faces, edges, vertices)`.
+fn counts(b: &Brep) -> (usize, usize, usize) {
+    (
+        p1::faces(b, None).unwrap().len(),
+        p1::edges(b, None).unwrap().len(),
+        p1::vertices(b, None).unwrap().len(),
+    )
+}
+
+/// The largest ratio of a loop edge use's edge/face gap (its distance to the face's surface)
+/// to its edge's tolerance, over the edge uses that have one (the loop edge uses).
+fn largest_gap_over_tolerance(k: &Kernel, b: &mut Brep) -> f64 {
+    let uses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
+    let mut largest: f64 = 0.0;
+    for eu in uses {
+        let Some(e) = b.edgeuse(eu).unwrap().edge else {
+            continue;
+        };
+        if !has_edge_face_gap(b, eu).unwrap() {
+            continue;
+        }
+        let gap = max_edge_face_gap(k, b, eu, true).unwrap().unwrap();
+        let tolerance = b.edge(e).unwrap().tolerance;
+        assert!(gap.gap_3d >= 0.0, "{eu:?}: gap {}", gap.gap_3d);
+        largest = largest.max(gap.gap_3d / tolerance);
+    }
+    largest
+}
+
 fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     let store = AttributeStore::default();
     let attrs = PropertyAttributes {
@@ -160,7 +202,6 @@ fn cleaned() -> ((usize, usize), (usize, usize), f64) {
     let mut k = Kernel::default();
     let mut b = joined(&mut k);
     let before = (one_face_edges(&b).len(), p1::edges(&b, None).unwrap().len());
-    k.fixes.fillet_cleanup_keeps_target_faces = true;
     let relations = CleanupRelations {
         kept_edges: p1::edges(&b, None).unwrap().into_iter().collect(),
         kept_faces: p1::faces(&b, None).unwrap().into_iter().collect(),
@@ -184,4 +225,115 @@ fn wr602_input_slit_removed_seam_kept() {
     assert_eq!(after.1, before.1 - 1, "no other edge goes");
     let want = core::f64::consts::PI * R * R * 11.0;
     assert!((v - want).abs() <= 1e-6 * want, "volume {v}, want {want}");
+}
+
+/// #26436: a wall closed only to within its tolerance (a profile whose ends are `gap` apart,
+/// as a round's ends are when it goes right round a closed edge), its seam the one edge with
+/// the wall on both sides. The seam test of `IsTopological` reads the surface as open, so the
+/// clean-up removes the seam, and the merged face's seam completion, which reads it as closed,
+/// puts a new one back. That one is the face's own seam, not an input slit: the clean-up must
+/// not take it out again, or it never ends.
+fn near_closed_wall(k: &mut Kernel, gap: f64) -> Brep {
+    // 12 points on a 40 x 24 ellipse, and the midpoint of the last and the first before them
+    // and (a `gap` off it) after them: clamped there, the profile runs on smoothly through
+    // its start, the end a `gap` short of it
+    let ring: Vec<Point3> = (0..12)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * core::f64::consts::TAU / 12.0;
+            Point3::new(20.0 * cos(t), 12.0 * sin(t), 0.0)
+        })
+        .collect();
+    let start = Point3::new(0.5 * (ring[0].x + ring[11].x), 0.0, 0.0);
+    let mut cps = vec![start];
+    cps.extend(ring);
+    cps.push(Point3::new(start.x, gap, 0.0));
+    let knots: Vec<f64> = (0..=11).map(f64::from).collect();
+    let mut mults = vec![1; 12];
+    mults[0] = 4;
+    mults[11] = 4;
+    let profile = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &cps,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap(),
+    );
+    create_linear_sweep(k, &[Some(&profile)], Vec3::new(0.0, 0.0, 1.0), 10.0, true).unwrap()
+}
+
+#[test]
+fn issue_26436_cleanup_keeps_the_seam_it_completes() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut k = Kernel::default();
+        let mut b = near_closed_wall(&mut k, 1e-7);
+        let before = (one_face_edges(&b).len(), volume(&k, &mut b));
+        b.set_editing_enabled(true);
+        let cleaned = boolean_post_process(&mut k, &mut b, &CleanupRelations::default(), true);
+        let after = cleaned
+            .map(|()| {
+                (
+                    is_manifold_solid(&b).unwrap(),
+                    one_face_edges(&b).len(),
+                    volume(&k, &mut b),
+                    counts(&b),
+                    largest_gap_over_tolerance(&k, &mut b),
+                    one_face_edges(&b)
+                        .into_iter()
+                        .map(|e| ends(&b, e))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .map_err(|e| e.to_string());
+        let _ = done.send((before, after));
+    });
+    // A clean-up that takes the completed seam out again never ends; it takes milliseconds,
+    // so 120 s only bounds the wait.
+    let (before, after) = finished
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the clean-up ends");
+    let (solid, seams, v, counts, gap, seam_ends) = after.expect("the clean-up succeeds");
+    assert_eq!(before.0, 1, "the wall has its seam");
+    assert!(solid, "a solid");
+    assert_eq!(seams, 1, "the wall keeps one seam");
+    // A profile swept and capped: the wall and its two caps; the seam and the two rims; the
+    // seam's two ends. The clean-up has nothing to merge, so the body is the sweep's.
+    assert_eq!(counts, (3, 3, 2), "(faces, edges, vertices)");
+    // Every edge lies on its faces' surfaces within its tolerance, the seam put back among
+    // them: no edge/face gap is larger than its edge's tolerance.
+    assert!(
+        gap <= 1.0,
+        "largest edge/face gap over its edge's tolerance {gap}"
+    );
+    // The seam runs where the profile starts and ends, up the sweep: from its start, the
+    // midpoint of the first and last ring points, (20 cos 15°, 0), at z 0 to the same point at
+    // z 10. Its end is 1e-7 off the start in y, so a seam vertex at either lies within 1e-7,
+    // plus the rounding of coordinates of size 20 (some 1e-14).
+    let x = 20.0 * cos(core::f64::consts::PI / 12.0);
+    let [(s, t)] = seam_ends[..] else {
+        panic!("one seam: {seam_ends:?}")
+    };
+    let (low, high) = if s.z < t.z { (s, t) } else { (t, s) };
+    for (end, want) in [
+        (low, Point3::new(x, 0.0, 0.0)),
+        (high, Point3::new(x, 0.0, 10.0)),
+    ] {
+        let off = end.distance(want);
+        assert!(
+            off <= 1e-7 + 1e-12,
+            "seam end {end:?}, {off:e} off {want:?}"
+        );
+    }
+    assert!(
+        (v - before.1).abs() <= 1e-6 * before.1,
+        "volume {v}, was {}",
+        before.1
+    );
 }

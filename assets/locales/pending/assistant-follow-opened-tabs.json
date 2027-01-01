@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.agent_follow_opened_tabs": "Follow tabs opened by the Assistant",
+    "ui.agent_follow_opened_tabs_note": "Switch to a design tab opened by the Assistant. Off: Assistant-opened tabs open in the background without stealing the active tab.",
+    "ui.agent_follow_opened_tabs_tip": "Follow tabs opened by the Assistant (click to open in background)"
+  },
+  "fr": {
+    "ui.agent_follow_opened_tabs": "Suivre les onglets ouverts par l’Assistant",
+    "ui.agent_follow_opened_tabs_note": "Basculer vers un onglet de conception ouvert par l’Assistant. Désactivé : les onglets ouverts par l’Assistant s’ouvrent en arrière-plan sans quitter l’onglet actif.",
+    "ui.agent_follow_opened_tabs_tip": "Suivre les onglets ouverts par l’Assistant (cliquer pour ouvrir en arrière-plan)"
+  },
+  "de": {
+    "ui.agent_follow_opened_tabs": "Vom Assistenten geöffneten Tabs folgen",
+    "ui.agent_follow_opened_tabs_note": "Zu einem vom Assistenten geöffneten Konstruktions-Tab wechseln. Aus: Vom Assistenten geöffnete Tabs öffnen im Hintergrund, ohne den aktiven Tab zu verlassen.",
+    "ui.agent_follow_opened_tabs_tip": "Vom Assistenten geöffneten Tabs folgen (klicken zum Öffnen im Hintergrund)"
+  },
+  "ko": {
+    "ui.agent_follow_opened_tabs": "어시스턴트가 연 탭 따라가기",
+    "ui.agent_follow_opened_tabs_note": "어시스턴트가 연 설계 탭으로 전환합니다. 끄면 활성 탭을 빼앗지 않고 백그라운드에서 엽니다.",
+    "ui.agent_follow_opened_tabs_tip": "어시스턴트가 연 탭 따라가기 (클릭하여 백그라운드에서 열기)"
+  },
+  "ar": {
+    "ui.agent_follow_opened_tabs": "متابعة علامات التبويب التي يفتحها المساعد",
+    "ui.agent_follow_opened_tabs_note": "التبديل إلى علامة تبويب التصميم التي يفتحها المساعد. عند الإيقاف: تُفتح في الخلفية دون مغادرة علامة التبويب النشطة.",
+    "ui.agent_follow_opened_tabs_tip": "متابعة علامات التبويب التي يفتحها المساعد (انقر للفتح في الخلفية)"
+  },
+  "he": {
+    "ui.agent_follow_opened_tabs": "מעקב אחר כרטיסיות שנפתחות על ידי העוזר",
+    "ui.agent_follow_opened_tabs_note": "מעבר לכרטיסיית התכנון שנפתחה על ידי העוזר. כבוי: הכרטיסיות נפתחות ברקע מבלי לגנוב מיקוד מהכרטיסייה הפעילה.",
+    "ui.agent_follow_opened_tabs_tip": "מעקב אחר כרטיסיות שנפתחות על ידי העוזר (לחץ לפתיחה ברקע)"
+  },
+  "ja": {
+    "ui.agent_follow_opened_tabs": "アシスタントが開いたタブを追従",
+    "ui.agent_follow_opened_tabs_note": "アシスタントが開いた設計タブへ切り替えます。オフ：アクティブなタブを奪わずにバックグラウンドで開きます。",
+    "ui.agent_follow_opened_tabs_tip": "アシスタントが開いたタブを追従（クリックでバックグラウンドで開く）"
+  },
+  "vi": {
+    "ui.agent_follow_opened_tabs": "Theo dõi các tab do Trợ lý mở",
+    "ui.agent_follow_opened_tabs_note": "Chuyển sang tab thiết kế do Trợ lý mở. Tắt: mở ở chế độ nền mà không chiếm tab đang hoạt động.",
+    "ui.agent_follow_opened_tabs_tip": "Theo dõi các tab do Trợ lý mở (nhấp để mở trong nền)"
+  },
+  "zh": {
+    "ui.agent_follow_opened_tabs": "跟随助手打开的标签页",
+    "ui.agent_follow_opened_tabs_note": "切换到助手打开的设计标签页。关闭：在后台打开，不抢占当前活动标签页。",
+    "ui.agent_follow_opened_tabs_tip": "跟随助手打开的标签页（点击切换为后台打开）"
+  }
+}

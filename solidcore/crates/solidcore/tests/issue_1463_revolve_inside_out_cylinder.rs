@@ -6,9 +6,10 @@
 //!   NURB's linear direction for an inside-out NURB, so the recognised cylinder's Z is
 //!   reversed and its STEP evaluation is mirrored in height. `Cone::is_nurb_surface_cylinder`
 //!   builds the frame as `is_nurb_surface_cone` does.
-//! - With `fixes.revolve_analytic_profile_faces`, the revolve made an inside-out
-//!   cylinder (or cone) for a profile line running against the axis. Fork commit
-//!   tangency-labs/smlib 9853e54, which that flag ports, builds them from the low end
+//! - With the analytic profile faces (WR-448, the only path since
+//!   tangency-labs/solidcraft#14425), the revolve made an inside-out cylinder (or cone)
+//!   for a profile line running against the axis. Fork commit tangency-labs/smlib
+//!   9853e54, which the analytic path ports, builds them from the low end
 //!   upwards, never inside out.
 //!
 //! tangency-labs/solidcore#2539: the cylinder a revolved line sweeps is exact: its net lies
@@ -27,6 +28,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::surface::cone::Cone;
@@ -141,7 +143,7 @@ fn revolve_cones(k: &mut Kernel, reverse: bool, angle: f64, scale: f64) -> Vec<C
         create_rotational_sweep(k, &refs, Vec3::ZERO, Vec3::Z, angle, angle < 360.0).unwrap();
     assert!(is_manifold_solid(&b).unwrap(), "{reverse} {angle} {scale}");
     // the integral of x over the profile: 10 (30^2 - 8^2) / 2 + 12 (30^2 - 18^2) / 2
-    let want = angle.to_radians() * 7636.0 * scale.powi(3);
+    let want = angle.to_radians() * 7636.0 * det::powi(scale, 3);
     let store = AttributeStore::default();
     let attrs = PropertyAttributes {
         store: &store,
@@ -175,7 +177,6 @@ fn issue_1463_revolved_cylinders_are_never_inside_out() {
     ] {
         let case = format!("reverse {reverse}, {angle} deg, scale {scale}");
         let mut k = Kernel::default();
-        k.fixes.revolve_analytic_profile_faces = true;
         let cones = revolve_cones(&mut k, reverse, angle, scale);
         assert_eq!(cones.len(), 3, "{case}");
         for c in &cones {
@@ -216,7 +217,6 @@ fn issue_1463_revolved_cylinders_are_never_inside_out() {
 #[test]
 fn issue_2539_a_revolved_line_sweeps_its_exact_cylinder() {
     let mut k = Kernel::default();
-    k.fixes.revolve_analytic_profile_faces = true;
     let corners = [
         Vec3::new(15.984703566454204, -14.5, -54.99999718598504),
         Vec3::new(15.984703566454204, -6.5, -54.99999718598504),

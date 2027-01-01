@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.inspect.free_occurrences": "Free Occurrences"
+  },
+  "ar": {
+    "cmd.inspect.free_occurrences": "المثيلات الحرة"
+  },
+  "he": {
+    "cmd.inspect.free_occurrences": "מופעים חופשיים"
+  },
+  "ja": {
+    "cmd.inspect.free_occurrences": "自由度が残るオカレンス"
+  },
+  "vi": {
+    "cmd.inspect.free_occurrences": "Các thể hiện tự do"
+  },
+  "zh": {
+    "cmd.inspect.free_occurrences": "自由实例"
+  }
+}

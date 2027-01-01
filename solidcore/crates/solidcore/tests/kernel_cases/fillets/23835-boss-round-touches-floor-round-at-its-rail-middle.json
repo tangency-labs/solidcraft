@@ -1,0 +1,448 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b10": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b13": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b9": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 8.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        45.0,
+        -45.0,
+        0.0
+       ],
+       "start": [
+        -45.0,
+        -45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        45.0,
+        45.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        -45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -45.0,
+        45.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -45.0,
+        -45.0,
+        0.0
+       ],
+       "start": [
+        -45.0,
+        45.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 8.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        20.0,
+        -12.0,
+        3.0
+       ],
+       "start": [
+        -20.0,
+        -12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.0,
+        12.0,
+        3.0
+       ],
+       "start": [
+        20.0,
+        -12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        12.0,
+        3.0
+       ],
+       "start": [
+        20.0,
+        12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        -12.0,
+        3.0
+       ],
+       "start": [
+        -20.0,
+        12.0,
+        3.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 6.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        -13.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 5.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b9",
+    "b10"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b13"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b14"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b14"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b15"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         20.0,
+         -12.0,
+         3.0
+        ],
+        [
+         20.0,
+         12.0,
+         3.0
+        ]
+       ],
+       "index": 17
+      },
+      {
+       "at": [
+        [
+         -20.0,
+         12.0,
+         3.0
+        ],
+        [
+         -20.0,
+         -12.0,
+         3.0
+        ]
+       ],
+       "index": 21
+      },
+      {
+       "at": [
+        [
+         20.0,
+         12.0,
+         3.0
+        ],
+        [
+         -20.0,
+         12.0,
+         3.0
+        ]
+       ],
+       "index": 23
+      },
+      {
+       "at": [
+        [
+         -20.0,
+         -12.0,
+         3.0
+        ],
+        [
+         20.0,
+         -12.0,
+         3.0
+        ]
+       ],
+       "index": 19
+      },
+      {
+       "at": [
+        [
+         -8.0,
+         0.0,
+         3.0
+        ],
+        [
+         -8.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 24
+      },
+      {
+       "at": [
+        [
+         -8.0,
+         0.0,
+         3.0
+        ],
+        [
+         -8.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 24
+      }
+     ],
+     "points": [
+      [
+       20.0,
+       0.0,
+       3.0
+      ],
+      [
+       -20.0,
+       0.0,
+       3.0
+      ],
+      [
+       0.0,
+       12.0,
+       3.0
+      ],
+      [
+       0.0,
+       -12.0,
+       3.0
+      ],
+      [
+       -18.0,
+       -1.1325746181116135e-15,
+       3.0
+      ],
+      [
+       -18.0,
+       -1.1325746181116135e-15,
+       3.0
+      ]
+     ],
+     "tolerance": 6.377519426771944
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0,
+     1.0,
+     1.0,
+     1.0,
+     1.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "23835-boss-round-touches-floor-round-at-its-rail-middle",
+ "expected": {
+  "body_count": 1,
+  "method": "By parts, r = 1. Plate 90 x 90 x 8 = 64800; pocket 40 x 24 x 5 removed: 60000; boss R5 standing 5 above the floor: + 125 pi = 392.699082. The floor loop's rounds: each a quarter-round strip of section A = r^2 (1 - pi/4) = 0.214602 along its whole wall (2 (40 + 24) = 128: 27.469035), the pocket's four upright corners sharp, so each pair of strips is mitred, their union: less the overlap of the two strips in each corner, the integral over the height of the square of the strip's width, int_0^r (r - sqrt(r^2 - t^2))^2 dt = r^3 (5/3 - pi/2) = 0.095870, four corners: - 0.383481. The boss's foot round: the section A turned about the boss's axis (Pappus), its first moment about the boss's wall r^3 (5/6 - pi/4), so 2 pi (5 A + r^3 (5/6 - pi/4)) = 7.043102. The wall's round reaches x = -19 on the floor and the boss's round reaches 6 from the boss's axis, -13 - 6 = -19: the two touch at the one point (-19, 0, 3) and share no volume. V = 60426.827737 (60426.82773651297 to rounding). The same body mirrored builds this volume on main (60426.827736512976).",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#23835"
+  ],
+  "volume_mm3": 60426.82773651297,
+  "what": "a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate with a R5 boss from a sketched circle 2 from the pocket's -x wall, the floor loop and the boss's foot rounded r 1: the two rounds touch at (-19, 0, 3), which is the middle of the floor rail of the -x wall's round and, the circle starting at angle 0, the middle of the boss round's floor rail too",
+  "tolerance": {
+   "rel": 1e-09
+  }
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "23835-boss-round-touches-floor-round-at-its-rail-middle.bodies.json.gz",
+ "result": [
+  {
+   "body": "Plate",
+   "made": "b16"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#23835"
+ ],
+ "ungraded": [],
+ "what": "a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate with a R5 boss from a sketched circle 2 from the pocket's -x wall, the floor loop and the boss's foot rounded r 1: the two rounds touch at (-19, 0, 3), which is the middle of the floor rail of the -x wall's round and, the circle starting at angle 0, the middle of the boss round's floor rail too",
+ "why_not": []
+}

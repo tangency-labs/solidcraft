@@ -23,8 +23,10 @@ Every other flat face is attached by its exact history name (a `lineage` certifi
 has one: the persistent name the kernel's face history gives it, which says what made the face
 and follows it through every later feature. That covers a Cut's walls and floor
 (`F5:side:l1`, `F5:top`), a chamfer face (`F7:blend(…)`), each copy a pattern or mirror makes
-(`F4:top@F6.2`: the seed's face and the copy's instance), a side wall a Join merged from two
-features (named after the first, answering to the other), the pieces a later feature split
+(`F4:top@F6.2`: the seed's face and the copy's number, which its place in the pattern keeps
+when a count changes), a side wall a Join merged from two
+features (named after the first, answering to the other; when an edit parts the two walls again,
+the sketch stays on the first's, and says so where it was placed on the other's), the pieces a later feature split
 a face into (all pieces of one name on one oriented plane are that face), the face Split Body
 cuts with a plane (`F4:section` on each part: a construction plane, a sketch line or a plane given
 outright, so a sketch on it follows the plane when a parameter moves it), and the faces of a
@@ -32,7 +34,12 @@ thickened surface: the face that was kept, the offset (`F3:inner(F2:side:l1)`) a
 the surface's edges (`F3:blend(…)`). A sketch on any of those follows the thickness. A lineage face's
 plane is its current exact plane, measured in a frame that depends on the plane alone: its
 origin where the definition origin projects onto it, its x axis the first of the definition's
-X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The construction certificates
+X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The definition frame is where a
+placement, a component frame or a transfer puts the body; a Move of the body in place leaves it,
+so a sketch on a moved body's face stays where it was drawn. 0.52 and 0.53 put the Moves into
+it: an attachment those releases saved (`moved_frame`) takes the frame with the Moves only when
+that is nearer the plane the design saved for it, since they also re-saved sketches drawn
+before (T-2073, T-3665). The construction certificates
 above still come first; a lineage certificate is used where none names the face alone. Copies
 carry their seed's construction certificate, so a sketch attached to the seed before it was
 patterned keeps resolving to the seed: of the faces carrying one certificate, the producing
@@ -45,7 +52,12 @@ keep the history of the body they go on and name their own faces by the part the
 (`F4:post:top`, `F5:rest:side:0`, `F6:arm:top`), so those take attachments too. A side an extrude grew to
 overlap a flush body before joining it (its neighbours lengthened past the sketch's corners) is
 still named by the sketch line it runs along, so a wall a Join merged from two extrudes' walls
-attaches by the first one's name and answers to the other's. A side drawn on several sketch
+attaches by the first one's name and answers to the other's. A
+sketch 0.30.1 saved on an extrude's end that its kernel had left apart from a flush neighbour
+keeps that end alone, closed by the line the two were drawn against, and warns when no such line
+closes it (#14525). That holds for a design opened straight from 0.30.1's format: one saved again
+in a format from 49 to 91 carries no `old_kernel_frame` mark, and its sketch takes the whole
+face without a warning. A side drawn on several sketch
 curves at once (two squares drawn edge to edge leave two coincident lines along the shared edge;
 several adjacent profiles extruded together leave one wall along collinear lines) is named by
 every curve it lies on, the first in the sketch's order its name and the others aliases: the set
@@ -55,18 +67,17 @@ sketch on every wall, not only on its tops and bottoms.
 Faces whose history is not exact (faces a feature rebuilt without reporting its history),
 ambiguous sources, and the pieces of a face split on purpose with Split Face (each piece is its
 own face) require an explicit fixed plane instead. The error says why, and the Create Sketch dialog then offers **Use fixed plane**,
-which places the sketch on that face's current plane without following later changes. A
+which places the sketch on that face's current plane without following later changes (the dialog
+says so beside the button, and nothing is made until it is clicked). A
 nearby or parallel face is never used to repair a new attachment automatically.
 
-The flat faces of a sheet metal body are the exception: they have no construction
-certificate, so a sketch on one attaches to its panel by name (`sheet:<body>:<panel>:<side>`)
-and finds it again after every rebuild, unfold and refold. The rims (the sheet's thickness
-along a panel's straight edge) attach the same way, by the edge they run along
-(`<panel>:rim.l3` for a base sketch line, `<flange>:rim.far`, `rim.side0`, `rim.side1`), and so
-do the flat ends of a bend (`<flange>:rim.bend0`, `rim.bend1`); a rim's plane faces out of the
-panel, its x along the edge and its y across the thickness. Extrude and Press Pull from a sheet
-face use the same attachment. If that panel no longer exists the
-sketch reports a lost attachment, as above. See the sheet metal guide.
+The faces of a sheet metal body attach the same way, by the names the engine gives them from
+what the sheet reports each face was made for (`F2:top`, `F3:far:F2:side:l1`, see
+`docs/design/sheet-metal-naming.md`), and find them again after every rebuild, unfold and
+refold: a sheet body's planar face supplies its own sketch frame, so a sketch drawn on the flat
+lands where it belongs after a refold. A `sheet:<body>:<panel>:<side>` name that designs saved
+before used finds no face: such a sketch reports a lost attachment, as above, and Redefine
+Sketch Plane attaches it again. See the sheet metal guide.
 
 ## Create and repair
 
@@ -95,6 +106,9 @@ keeps existing sketch geometry, IDs, and dimensions. When the selected source ch
 previous automatically projected boundary becomes ordinary geometry on the new plane;
 it is not replaced by a newly projected boundary. Rebinding to the same certified source
 retains its live boundary. Manually created projection links retain their own sources.
+
+The panel's **Offset** field moves the sketch that far along the chosen plane's or face's
+normal, as a length or an expression; empty puts it on the plane itself.
 
 Choose an explicit fixed plane to detach the sketch. This preserves its current local
 geometry and dimensions and converts only its automatically projected face boundary to

@@ -1,0 +1,95 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b12": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b12"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b14"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b15"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            },
+            {
+              "at": [],
+              "index": 3
+            },
+            {
+              "at": [],
+              "index": 0
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "turn": "mitre_first"
+      },
+      "outputs": [
+        "b18"
+      ]
+    }
+  ],
+  "case": "31367-fillet-closed-tangent-chain-pinching-at-a-three-edge-vertex",
+  "expected": {
+    "body_count": 1,
+    "method": "The seam is concave (the boss reaches x = 6.5, outside the x = 5 face whose outward normal is +x), so the round adds material, and at the pinch the faces are tangent, so its section r^2 (cot(alpha/2) - (pi - alpha)/2) goes to 0 there and the round closes to a point. The boss's side is a rational spline, so neither the operand's volume nor the round's has a closed form here, and the case asks no volume (as 31207-fillet-closed-tangent-chain-pinching-at-a-revolve-boss). blend_dropping rounds every picked edge or refuses, so one closed valid solid, written and read back valid, is the three edges rounded through the pinch, where the round failed. body_count 1",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#31367"
+    ],
+    "valid_after_reimport": true,
+    "what": "#31367: an R0.5 round with tangent chain on along the seam where a revolved boss is joined onto a body whose side is the plane x = 5 running tangentially into a half cylinder R5 about the y axis at z = 25 (the #31207 boss on a U-profile extrude of 20 mm). The boss's side is a rational spline revolve, about the line y = 0, z = 23, of an arc R40.5 ending at the boss's top. The chain is closed: boss | plane, boss | cylinder, boss | cylinder. At the top of the boss, (2.9396, 0, 29.0446), the two boss | cylinder edges meet at a vertex of three edges, the revolve's seam being the third. The faces are tangent there, so the round closes to a point (a pinch). It failed with Fillet Surface Computation Failure: the vertex was taken for a blend corner, not a pinch, and the trace ran past it."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "31367-fillet-closed-tangent-chain-pinching-at-a-three-edge-vertex.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b18"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#31367"
+  ],
+  "ungraded": [],
+  "what": "#31367: an R0.5 round with tangent chain on along the seam where a revolved boss is joined onto a body whose side is the plane x = 5 running tangentially into a half cylinder R5 about the y axis at z = 25 (the #31207 boss on a U-profile extrude of 20 mm). The boss's side is a rational spline revolve, about the line y = 0, z = 23, of an arc R40.5 ending at the boss's top. The chain is closed: boss | plane, boss | cylinder, boss | cylinder. At the top of the boss, (2.9396, 0, 29.0446), the two boss | cylinder edges meet at a vertex of three edges, the revolve's seam being the third. The faces are tangent there, so the round closes to a point (a pinch). It failed with Fillet Surface Computation Failure: the vertex was taken for a blend corner, not a pinch, and the trace ran past it.",
+  "why_not": []
+}

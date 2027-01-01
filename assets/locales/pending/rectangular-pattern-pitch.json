@@ -1,0 +1,70 @@
+{
+  "en": {
+    "ui.pattern_pitch": "Pitch",
+    "ui.pattern_pitch_2": "Pitch 2"
+  },
+  "ar": {
+    "ui.pattern_pitch": "خطوة التكرار",
+    "ui.pattern_pitch_2": "خطوة التكرار 2"
+  },
+  "cs": {
+    "ui.pattern_pitch": "Rozteč",
+    "ui.pattern_pitch_2": "Rozteč 2"
+  },
+  "de": {
+    "ui.pattern_pitch": "Rasterabstand",
+    "ui.pattern_pitch_2": "Rasterabstand 2"
+  },
+  "fi": {
+    "ui.pattern_pitch": "Jako",
+    "ui.pattern_pitch_2": "Jako 2"
+  },
+  "fr": {
+    "ui.pattern_pitch": "Pas",
+    "ui.pattern_pitch_2": "Pas 2"
+  },
+  "he": {
+    "ui.pattern_pitch": "פסיעה",
+    "ui.pattern_pitch_2": "פסיעה 2"
+  },
+  "ja": {
+    "ui.pattern_pitch": "ピッチ",
+    "ui.pattern_pitch_2": "ピッチ 2"
+  },
+  "ka": {
+    "ui.pattern_pitch": "ბიჯი",
+    "ui.pattern_pitch_2": "ბიჯი 2"
+  },
+  "ko": {
+    "ui.pattern_pitch": "피치",
+    "ui.pattern_pitch_2": "피치 2"
+  },
+  "da": {
+    "ui.pattern_pitch": "Deling",
+    "ui.pattern_pitch_2": "Deling 2"
+  },
+  "it": {
+    "ui.pattern_pitch": "Passo",
+    "ui.pattern_pitch_2": "Passo 2"
+  },
+  "pl": {
+    "ui.pattern_pitch": "Rozstaw",
+    "ui.pattern_pitch_2": "Rozstaw 2"
+  },
+  "uk": {
+    "ui.pattern_pitch": "Крок",
+    "ui.pattern_pitch_2": "Крок 2"
+  },
+  "ru": {
+    "ui.pattern_pitch": "Шаг",
+    "ui.pattern_pitch_2": "Шаг 2"
+  },
+  "vi": {
+    "ui.pattern_pitch": "Bước lặp",
+    "ui.pattern_pitch_2": "Bước lặp 2"
+  },
+  "zh": {
+    "ui.pattern_pitch": "节距",
+    "ui.pattern_pitch_2": "节距 2"
+  }
+}

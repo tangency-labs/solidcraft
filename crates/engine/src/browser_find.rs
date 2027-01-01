@@ -1,12 +1,17 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, and joints, as the browser lists them. The browser's
-//! search field and the `browser.find` command both use it, so they always agree.
+//! bodies, sketches, construction planes, axes and points, joints, named joint origins, canvases, features and groups,
+//! and the design's welds and their symbols,
+//! as the browser lists them. The browser's search field and the `browser.find` command both use
+//! it, so they always agree.
 
 use std::collections::HashMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
+use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::weld::WeldRecord;
 use solidcraft_doc::{Feature, FeatureKind};
+use solidcraft_io::vfs::name_key;
 
 use crate::occurrences::OccurrencePlacement;
 use crate::{Sel, Session};
@@ -22,7 +27,7 @@ const MAX_NAME_CHARS: usize = 4096;
 /// Placement paths are at most this deep (as in [`Session::occurrence_placement`]).
 const MAX_DEPTH: usize = 64;
 
-/// What a match is; ordered as the browser lists them ([`Kind::ALL`]).
+/// What a match is; ordered as the kind filter lists them ([`Kind::ALL`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -32,10 +37,28 @@ pub enum Kind {
     Sketch,
     Construction,
     Joint,
+    Canvas,
+    Feature,
+    Group,
+    /// A weld, in the Welds folder.
+    Weld,
+    /// A weld's symbol, in the Annotations folder's Weld Symbols.
+    WeldSymbol,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint];
+    pub const ALL: [Kind; 10] = [
+        Kind::Component,
+        Kind::Body,
+        Kind::Sketch,
+        Kind::Construction,
+        Kind::Joint,
+        Kind::Canvas,
+        Kind::Feature,
+        Kind::Group,
+        Kind::Weld,
+        Kind::WeldSymbol,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -44,6 +67,11 @@ impl Kind {
             Kind::Sketch => "sketch",
             Kind::Construction => "construction",
             Kind::Joint => "joint",
+            Kind::Canvas => "canvas",
+            Kind::Feature => "feature",
+            Kind::Group => "group",
+            Kind::Weld => "weld",
+            Kind::WeldSymbol => "weld_symbol",
         }
     }
 
@@ -57,12 +85,13 @@ impl Kind {
     }
 }
 
-/// A name pattern: the text anywhere in the name, ignoring case. With `*` (any run of
+/// A name pattern: the text anywhere in the name, ignoring case and whether an accent is part of
+/// its letter or a mark of its own (macOS often stores file names the second way). With `*` (any run of
 /// characters) or `?` (any one character) in it, it is matched against the whole name instead,
 /// so `*:1` is every name that ends in `:1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pattern {
-    /// Lower-cased, trimmed.
+    /// Trimmed, as [`name_key`] spells it.
     text: String,
     /// The wildcard form, with runs of `*` made one; `None` for plain text.
     glob: Option<Vec<char>>,
@@ -76,7 +105,7 @@ impl Pattern {
         if text.is_empty() || text.chars().count() > MAX_PATTERN_CHARS {
             return None;
         }
-        let text = text.to_lowercase();
+        let text = name_key(text);
         let glob = text.contains(['*', '?']).then(|| {
             let mut chars: Vec<char> = Vec::with_capacity(text.len());
             for c in text.chars() {
@@ -90,36 +119,64 @@ impl Pattern {
     }
 
     pub fn matches(&self, name: &str) -> bool {
-        let name: String = name.chars().take(MAX_NAME_CHARS).collect::<String>().to_lowercase();
+        let name = name_key(&name.chars().take(MAX_NAME_CHARS).collect::<String>());
         match &self.glob {
             None => name.contains(self.text.as_str()),
             Some(glob) => whole(glob, &name.chars().collect::<Vec<char>>()),
         }
     }
 
-    /// Where in `name` plain text first matches, in bytes of `name` and on whole characters, for the
-    /// browser to emphasise; `None` for no match, or for a wildcard pattern, which matches the whole
-    /// name. Each character is lower-cased on its own, as [`Pattern::matches`] lower-cases the name.
+    /// Where in `name` plain text first matches, in bytes of `name` and on whole characters (a
+    /// letter together with any mark that composes with it), for the browser to emphasise; `None`
+    /// for no match, or for a wildcard pattern, which matches the whole name. Each character is
+    /// lower-cased on its own.
     pub fn span(&self, name: &str) -> Option<std::ops::Range<usize>> {
         if self.glob.is_some() {
             return None;
         }
-        let chars: Vec<(usize, char)> = name.char_indices().take(MAX_NAME_CHARS).collect();
-        (0..chars.len()).find_map(|first| {
-            let mut lowered = String::new();
-            for (at, &(_, c)) in chars.iter().enumerate().skip(first) {
-                lowered.extend(c.to_lowercase());
-                if !self.text.starts_with(lowered.as_str()) {
+        let pieces = pieces(name);
+        (0..pieces.len()).find_map(|first| {
+            let mut spelt = String::new();
+            for piece in pieces.iter().skip(first) {
+                spelt.push_str(&piece.key);
+                if !self.text.starts_with(spelt.as_str()) {
                     return None;
                 }
-                if lowered.len() == self.text.len() {
-                    let end = chars.get(at + 1).map_or(name.len(), |&(byte, _)| byte);
-                    return Some(chars.get(first)?.0..end);
+                if spelt.len() == self.text.len() {
+                    return Some(pieces.get(first)?.start..piece.end);
                 }
             }
             None
         })
     }
+}
+
+/// A part of a name that [`name_key`] spells on its own: where it is, and that spelling.
+struct Piece {
+    start: usize,
+    end: usize,
+    key: String,
+}
+
+/// `name` cut into characters, keeping together those that compose into one.
+fn pieces(name: &str) -> Vec<Piece> {
+    // Far more than any letter takes: it keeps a name of nothing but marks quick.
+    const MAX_PIECE_BYTES: usize = 64;
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (start, c) in name.char_indices().take(MAX_NAME_CHARS) {
+        let end = start + c.len_utf8();
+        let lower: String = c.to_lowercase().collect();
+        let key = name_key(&lower);
+        if let Some(last) = pieces.last_mut().filter(|last| last.key.len() < MAX_PIECE_BYTES) {
+            let joined = name_key(&format!("{}{lower}", last.key));
+            if joined != format!("{}{key}", last.key) {
+                (last.end, last.key) = (end, joined);
+                continue;
+            }
+        }
+        pieces.push(Piece { start, end, key });
+    }
+    pieces
 }
 
 /// `*` and `?` against the whole of `name`. On a mismatch it goes back only to the last `*`, so
@@ -158,21 +215,58 @@ pub struct Found {
     /// The name it is listed under.
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
-    /// feature's id, a placement's occurrence id, a joint's id.
+    /// feature's id, a placement's occurrence id, a joint's id, `joint-origin:<name>` for a named
+    /// joint origin, a canvas's id, or a weld's id (a weld symbol's is its weld's).
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
-    /// What `select.set` takes for it (none for a joint).
+    /// The browser groups it is listed inside, outermost first (omitted when in none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
+    /// What `select.set` takes for it (named joint origins have an item; joints, canvases and welds do not).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
 }
 
+/// The groups `found` is listed inside, outermost first. `held` maps its component's grouped
+/// items, by folder and key, to the group each is in.
+fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &Found) -> Vec<ObjectId> {
+    let folder = match found.kind {
+        Kind::Body => "bodies",
+        Kind::Sketch => "sketches",
+        Kind::Construction => "construction",
+        Kind::Weld => "welds",
+        Kind::WeldSymbol => "weld_symbols",
+        Kind::Group => "",
+        _ => return Vec::new(),
+    };
+    let holder = if found.kind == Kind::Group {
+        // A group's key is its id as text.
+        found.key.parse().ok().and_then(|id| s.doc.browser_group(ObjectId::numbered(id))).and_then(|g| g.parent)
+    } else {
+        held.get(&(folder, found.key.as_str())).copied()
+    };
+    let mut ids: Vec<ObjectId> =
+        std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
+    ids.reverse();
+    ids
+}
+
+/// The name a weld is searched by, as its row in the Welds folder reads: its label or `W<number>`,
+/// then its type, or its weld-on part and its size, in this thread's language (the type's id where no catalog is installed).
+fn weld_name(w: &WeldRecord) -> String {
+    let id = format!("ui.weld.type.{}", w.settings.kind_id());
+    let kind = solidcraft_ui_text::tr_by_id(&id);
+    format!("{} {}", w.name(), w.settings.kind_name(if kind == id { w.settings.kind_id() } else { kind }))
+}
+
 /// What a search found.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct Search {
-    /// The matches in browser order (folders, then joints, then placements, each placement's
-    /// contents after it), at most 10000 (`MAX_LISTED`).
+    /// The matches in browser order (canvases, folders, then joints, then placements, each
+    /// placement's contents after it), at most 10000 (`MAX_LISTED`).
     pub found: Vec<Found>,
     /// Every match, listed or not.
     pub total: usize,
@@ -182,7 +276,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 5],
+    by_kind: [usize; 10],
 }
 
 impl Search {
@@ -206,9 +300,16 @@ pub fn find(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]) -> Search {
 
 pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind], listed: usize, placements: usize) -> Search {
     let mut walk = Walk { s, pattern, kinds, max_listed: listed, placements_left: placements, out: Search::default() };
+    for c in &s.doc.canvases {
+        walk.hit(Kind::Canvas, &c.name, || (c.id.to_string(), None), &[]);
+    }
     walk.folders(0, &[], None);
     for j in &s.doc.assembly.joints {
         walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);
+    }
+    for origin in &s.doc.assembly.origins {
+        let name = &origin.name;
+        walk.hit(Kind::Joint, name, || (format!("joint-origin:{name}"), Some(Sel::JointOrigin { name: name.clone() })), &[]);
     }
     walk.placements(&[], 0);
     walk.out
@@ -217,11 +318,12 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
 /// What a construction feature (a plane, axis or point: `FeatureKind::is_construction`) selects.
 /// The browser's Construction rows and the search both use it, so a found item selects as its row does.
 pub fn construction_sel(f: &Feature) -> Sel {
-    let name = f.name.clone();
+    // With its id: another feature can share its name (#28984).
+    let (name, feature) = (f.name.clone(), Some(f.id));
     match f.kind {
-        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name },
-        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name },
-        _ => Sel::Plane { name },
+        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name, feature },
+        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name, feature },
+        _ => Sel::Plane { name, feature },
     }
 }
 
@@ -243,9 +345,21 @@ impl Walk<'_> {
     /// Counts `name` for its kind if it matches, and lists it if its kind is asked for; `rest` gives
     /// its key and item.
     fn hit(&mut self, kind: Kind, name: &str, rest: impl FnOnce() -> (String, Option<Sel>), path: &[u64]) {
-        if !self.pattern.is_none_or(|p| p.matches(name)) {
-            return;
+        if self.pattern.is_none_or(|p| p.matches(name)) {
+            self.add(kind, name, rest, path);
         }
+    }
+
+    /// [`Walk::hit`] for a weld or its symbol: by its row's name, and one with a label by its number too.
+    fn weld(&mut self, kind: Kind, w: &WeldRecord) {
+        let name = weld_name(w);
+        if self.pattern.is_none_or(|p| p.matches(&name) || p.matches(&format!("W{}", w.number))) {
+            self.add(kind, &name, || (w.id.to_string(), None), &[]);
+        }
+    }
+
+    /// Counts a match for its kind, and lists it if its kind is asked for.
+    fn add(&mut self, kind: Kind, name: &str, rest: impl FnOnce() -> (String, Option<Sel>), path: &[u64]) {
         if let Some(n) = self.out.by_kind.get_mut(kind.index()) {
             *n += 1;
         }
@@ -255,14 +369,20 @@ impl Walk<'_> {
         self.out.total += 1;
         if self.out.found.len() < self.max_listed {
             let (key, item) = rest();
-            self.out.found.push(Found { kind, name: name.to_string(), key, path: path.to_vec(), item });
+            self.out.found.push(Found { kind, name: name.to_string(), key, path: path.to_vec(), groups: Vec::new(), item });
         }
     }
 
-    /// A component's Bodies, Sketches and Construction folders, in the design itself or in one
+    /// A component's Bodies, Sketches, Construction and Features folders, in the design itself or in one
     /// placement of it (whose bodies have their own names in the world).
     fn folders(&mut self, component: u64, path: &[u64], placed: Option<&OccurrencePlacement>) {
         let s = self.s;
+        let first = self.out.found.len();
+        // Welds belong to the design: its Welds folder comes first, its Weld Symbols after Features.
+        let welds: &[WeldRecord] = if placed.is_none() { &s.doc.welds } else { &[] };
+        for w in welds {
+            self.weld(Kind::Weld, w);
+        }
         // Bodies are walked whether they are asked for or not: every kind is counted (`Search::count`).
         let world: HashMap<&str, &str> = placed.map(|p| p.bodies.iter().map(|b| (b.source.as_str(), b.world.as_str())).collect()).unwrap_or_default();
         let state = s.model.state();
@@ -281,6 +401,36 @@ impl Walk<'_> {
             } else if f.kind.is_construction() {
                 self.hit(Kind::Construction, &f.name, || (f.id.to_string(), Some(construction_sel(f))), path);
             }
+        }
+        for f in s.doc.features.iter().take(before_marker).filter(|f| f.component == component) {
+            if !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction() {
+                self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
+            }
+        }
+        // The welds the view draws a symbol for: one deleted, or of a weld that has none, has no row.
+        for w in welds.iter().filter(|w| !w.symbol_deleted && (w.symbol.is_some() || w.settings.symbol().is_ok())) {
+            self.weld(Kind::WeldSymbol, w);
+        }
+        for g in s
+            .doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction" | "components"))
+        {
+            self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
+        }
+        if first == self.out.found.len() {
+            return;
+        }
+        // Which group holds each item, read once however many items are listed.
+        let mut held: HashMap<(&str, &str), ObjectId> = HashMap::new();
+        for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
+            for key in g.item_keys() {
+                held.entry((g.folder.as_str(), key)).or_insert(g.id);
+            }
+        }
+        for found in self.out.found.iter_mut().skip(first) {
+            found.groups = holding_groups(s, &held, found);
         }
     }
 

@@ -11,7 +11,9 @@ here = defines["here"]  # noqa: F821  (this folder; settings files have no __fil
 layout = json.load(open(os.path.join(here, "layout.json")))
 width, height = layout["window"]
 
-format = "UDZO"
+# ULMO is LZMA: about a third smaller than zlib (UDZO) for our binaries. hdiutil opens it on
+# macOS 10.15 and later, and SolidCraft needs 11.0 (LSMinimumSystemVersion).
+format = "ULMO"
 filesystem = "HFS+"
 # `dmgbuild -D` values arrive in `defines`.
 files = [defines["app"], defines["readme"]]  # noqa: F821

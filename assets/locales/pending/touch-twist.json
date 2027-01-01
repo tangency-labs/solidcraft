@@ -1,0 +1,82 @@
+{
+  "en": {
+    "prefs.touch_twist_snap": "Twist snap",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "Off",
+    "prefs.touch_twist_snap_tip": "The view follows your fingers, then snaps to the nearest step when you lift. Off and 3D views stay free.",
+    "prefs.touch_twist_turns": "Two-finger twist turns the view",
+    "prefs.touch_twist_turns_tip": "Turn with two fingers while touchscreen navigation or Pencil mode is on. Twist snap sets the step in flat views."
+  },
+  "ar": {
+    "prefs.touch_twist_snap": "محاذاة الالتواء",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "إيقاف",
+    "prefs.touch_twist_snap_tip": "يتبع العرض أصابعك، ثم يلتقط أقرب خطوة عند رفعها. يظل الدوران حرًا عند الإيقاف وفي العروض ثلاثية الأبعاد.",
+    "prefs.touch_twist_turns": "التواء إصبعين يدير العرض",
+    "prefs.touch_twist_turns_tip": "أدر بإصبعين عند تشغيل التنقل باللمس أو وضع القلم. تحدد محاذاة الالتواء خطوة الدوران في العروض المسطحة."
+  },
+  "de": {
+    "prefs.touch_twist_snap": "Drehungsraster",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "Aus",
+    "prefs.touch_twist_snap_tip": "Die Ansicht folgt Ihren Fingern und rastet beim Anheben im nächsten Schritt ein. Bei Aus und in 3D bleibt die Drehung frei.",
+    "prefs.touch_twist_turns": "Drehen mit zwei Fingern dreht die Ansicht",
+    "prefs.touch_twist_turns_tip": "Mit zwei Fingern drehen, wenn Touchscreen-Navigation oder Stiftmodus aktiv ist. Das Drehungsraster legt den Schritt in flachen Ansichten fest."
+  },
+  "he": {
+    "prefs.touch_twist_snap": "הצמדת סיבוב",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "כבוי",
+    "prefs.touch_twist_snap_tip": "התצוגה עוקבת אחר האצבעות ונצמדת לצעד הקרוב בעת הרמתן. בכבוי ובתלת־ממד הסיבוב נשאר חופשי.",
+    "prefs.touch_twist_turns": "סיבוב בשתי אצבעות מסובב את התצוגה",
+    "prefs.touch_twist_turns_tip": "סובבו בשתי אצבעות כאשר ניווט במגע או מצב עט פעיל. הצמדת סיבוב קובעת את הצעד בתצוגות שטוחות."
+  },
+  "ja": {
+    "prefs.touch_twist_snap": "ひねりのスナップ",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "オフ",
+    "prefs.touch_twist_snap_tip": "ビューは指の動きに追従し、指を離すと最も近い刻みにスナップします。オフと3Dビューでは自由に回転します。",
+    "prefs.touch_twist_turns": "2本指のひねりでビューを回転",
+    "prefs.touch_twist_turns_tip": "タッチスクリーン操作またはペンモードが有効なとき、2本指で回転します。ひねりのスナップで平面ビューの回転刻みを設定します。"
+  },
+  "ko": {
+    "prefs.touch_twist_snap": "비틀기 스냅",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "끄기",
+    "prefs.touch_twist_snap_tip": "뷰가 손가락을 따라 회전하고 손가락을 떼면 가장 가까운 간격에 스냅됩니다. 끄기와 3D 뷰에서는 자유롭게 회전합니다.",
+    "prefs.touch_twist_turns": "두 손가락 비틀기로 뷰 회전",
+    "prefs.touch_twist_turns_tip": "터치스크린 탐색 또는 펜 모드가 켜져 있을 때 두 손가락으로 회전합니다. 비틀기 스냅은 평면 뷰의 회전 간격을 설정합니다."
+  },
+  "vi": {
+    "prefs.touch_twist_snap": "Bước xoay hai ngón tay",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "Tắt",
+    "prefs.touch_twist_snap_tip": "Góc nhìn xoay theo ngón tay, rồi bắt vào bước gần nhất khi nhấc tay. Khi tắt và trong góc nhìn 3D, vẫn xoay tự do.",
+    "prefs.touch_twist_turns": "Xoay hai ngón tay để xoay góc nhìn",
+    "prefs.touch_twist_turns_tip": "Xoay bằng hai ngón tay khi bật điều hướng cảm ứng hoặc chế độ bút. Bước xoay hai ngón tay đặt góc xoay cho góc nhìn phẳng."
+  },
+  "zh": {
+    "prefs.touch_twist_snap": "扭转捕捉",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "关闭",
+    "prefs.touch_twist_snap_tip": "视图跟随手指旋转，抬起时捕捉到最近的步长。关闭时及3D视图中保持自由旋转。",
+    "prefs.touch_twist_turns": "双指扭转可旋转视图",
+    "prefs.touch_twist_turns_tip": "启用触摸屏导航或触控笔模式时，用双指旋转。扭转捕捉设置平面视图的旋转步长。"
+  }
+}

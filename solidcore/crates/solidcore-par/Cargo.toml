@@ -1,0 +1,18 @@
+[package]
+name = "solidcore-par"
+description = "Work shared out over threads: the one way solidcore and its applications start threads that a call waits for (std threads on the desktop, an installed worker pool in the browser, the calling thread where there are none)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "threads", "parallel"]
+categories = ["concurrency"]
+
+# Layers §3: at the bottom, beside solidcore-numerics. It has no dependencies and knows nothing of
+# the kernel, so any crate may name it, an application's included (the browser app installs its
+# worker pool here).
+[dependencies]
+
+[lints]
+workspace = true

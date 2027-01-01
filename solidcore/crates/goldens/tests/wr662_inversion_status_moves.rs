@@ -41,7 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goldens::case::repo_root;
-use goldens::{golden, registry, CaseContext, Output};
+use goldens::{golden_format1, registry, CaseContext, Output};
 use serde_json::Value;
 
 /// The goldens' default number of generated cases per unit (the seeds they were blessed with).
@@ -105,7 +105,7 @@ fn moved_rows_are_the_same_failures_told_apart() {
             let (old, new) = &moved[&case.name];
             let out = unit.run_rust(case).unwrap();
             assert_eq!(
-                &golden::encode(&case.name, &out),
+                &golden_format1::encode(&case.name, &out),
                 new,
                 "{} {}: the retired code does not give the new row",
                 unit.id(),
@@ -121,8 +121,9 @@ fn moved_rows_are_the_same_failures_told_apart() {
                         .map(move |(i, _)| (k.clone(), i))
                 })
                 .collect();
-            let back =
-                |at: &[(String, usize)]| &golden::encode(&case.name, &mapped(&out, at)) == old;
+            let back = |at: &[(String, usize)]| {
+                &golden_format1::encode(&case.name, &mapped(&out, at)) == old
+            };
             let at: Vec<(String, usize)> = if back(&told) {
                 told.clone()
             } else {

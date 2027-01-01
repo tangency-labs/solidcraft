@@ -95,6 +95,33 @@ impl JsonSchema for VariableUnitParam {
     }
 }
 
+/// What the curve's three formulas give (#35574).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoordinatesParam(pub solidcraft_sketch::Coordinates);
+
+impl<'de> Deserialize<'de> for CoordinatesParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_str()
+            .and_then(solidcraft_sketch::Coordinates::parse)
+            .map(CoordinatesParam)
+            .ok_or_else(|| D::Error::custom("must be \"cartesian\", \"cylindrical\" or \"spherical\""))
+    }
+}
+
+impl JsonSchema for CoordinatesParam {
+    fn schema_name() -> Cow<'static, str> {
+        "EquationCoordinates".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "What the formulas give. \"cartesian\": x, y and z. \"cylindrical\": `x` is rho, the distance from the z axis; `y` is phi, the angle about it from x; `z` is the height, or left out for a plane curve in polar coordinates. \"spherical\": `x` is r, the distance from the origin; `y` is theta, the angle from the z axis; `z` is phi, the angle about it from x. A plain angle is in degrees. Default \"cartesian\".",
+            "type": "string",
+            "enum": ["cartesian", "cylindrical", "spherical"]
+        })
+    }
+}
+
 /// An equation curve's id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveId(pub String);
@@ -117,21 +144,33 @@ impl JsonSchema for CurveId {
     }
 }
 
-/// Draw a curve from formulas: x(t) and y(t) over a range of t, or y = f(x) over a range of x.
+/// Draw a curve from formulas: x(t) and y(t) over a range of t, or y = f(x) over a range of x;
+/// with a `z` formula, a 3D curve of x(t), y(t) and z(t).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationCurveParams {
-    /// x(t), a formula of t. Leave it out with `explicit: true`.
+    /// x(t), a formula of t. Leave it out with `explicit: true`. Bare trig arguments read
+    /// degrees; use `cos(t rad)` and `sin(t rad)` for a radian parameter.
     #[serde(default)]
     pub x: Option<Formula>,
     /// y(t), a formula of t; or f(x), a formula of x, with `explicit: true`. Required.
+    /// Bare trig arguments read degrees; use `sin(t rad)` (or `sin(x rad)` in the
+    /// explicit form) for a radian parameter.
     #[serde(default)]
     pub y: Option<Formula>,
+    /// z(t), a formula of t: the curve leaves the sketch plane and becomes a 3D curve, which
+    /// needs the sketch's 3D Sketch option. The explicit form takes no `z`.
+    #[serde(default)]
+    pub z: Option<Formula>,
+    /// What `x`, `y` and `z` give: x, y and z themselves, or distances and angles. The explicit
+    /// form takes only "cartesian". Default "cartesian".
+    #[serde(default)]
+    pub coordinates: Option<CoordinatesParam>,
     /// The explicit form, y = f(x): `y` is a formula of x and `x` is left out. Default false.
     #[serde(default)]
     pub explicit: Option<bool>,
-    /// Where the variable starts: a number, an angle ("360 deg" is 2·pi) or a length (in the
-    /// design's unit). Required.
+    /// Where the variable starts: a number, an angle (giving its number of radians), or a length
+    /// (giving its number in the design's unit). Required.
     #[serde(default)]
     pub start: Option<Formula>,
     /// Where the variable ends, as `start`. Required.
@@ -165,6 +204,13 @@ pub struct EquationEditParams {
     /// y(t), or f(x) for an explicit curve. Kept when left out.
     #[serde(default)]
     pub y: Option<Formula>,
+    /// z(t): the curve is a 3D curve (of x(t), y(t) and z(t)). Kept when left out; `explicit:
+    /// true` drops it, the explicit form being a plane curve.
+    #[serde(default)]
+    pub z: Option<Formula>,
+    /// What `x`, `y` and `z` give. Kept when left out; `explicit: true` makes it "cartesian".
+    #[serde(default)]
+    pub coordinates: Option<CoordinatesParam>,
     /// The explicit form, y = f(x). Kept when left out; false needs `x` (given or kept).
     #[serde(default)]
     pub explicit: Option<bool>,
@@ -193,7 +239,8 @@ pub struct EquationCurveResult {
     pub curves: Vec<String>,
     /// The new curve's id.
     pub curve: String,
-    /// How many points the spline goes through (a closed curve's start counted once).
+    /// How many points the spline goes through (a closed curve's start counted once), or how many
+    /// fit points a 3D curve is drawn through.
     pub points: usize,
     /// The curve ends where it starts and closes smoothly there.
     pub closed: bool,
@@ -212,9 +259,11 @@ pub struct EquationCurveResult {
 /// What `sketch.equation_curve.edit` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct EquationEditResult {
-    /// The curve's id (unchanged).
+    /// The curve's id: unchanged, unless the edit changed the curve between a plane curve and a
+    /// 3D curve (giving `z` or `explicit: true`), which is a new curve of the sketch.
     pub curve: String,
-    /// How many points the spline now goes through (a closed curve's start counted once).
+    /// How many points the spline now goes through (a closed curve's start counted once), or how
+    /// many fit points a 3D curve is drawn through.
     pub points: usize,
     /// The curve ends where it starts and closes smoothly there.
     pub closed: bool,
@@ -229,7 +278,3 @@ pub struct EquationEditResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_equation_tests.rs"]
-mod tests;

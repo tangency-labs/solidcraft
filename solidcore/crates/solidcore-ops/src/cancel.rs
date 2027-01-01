@@ -36,6 +36,12 @@ pub fn within<R>(token: &CancelToken, f: impl FnOnce() -> R) -> R {
     scoped(Some(next), f)
 }
 
+/// Runs `f` with no token over the ops calls it makes on this thread, whatever it runs within: for
+/// what is made once and kept for all who ask later, which must not keep the first one's stop.
+pub fn without<R>(f: impl FnOnce() -> R) -> R {
+    scoped(None, f)
+}
+
 /// The token over this thread's ops calls, to hand to the threads its work starts.
 #[must_use]
 pub fn current() -> Option<CancelToken> {
@@ -86,6 +92,29 @@ mod tests {
             );
         });
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn work_without_a_token_is_not_stopped_by_the_one_around_it() {
+        let token = CancelToken::new();
+        token.cancel();
+        within(&token, || {
+            assert!(without(|| current().is_none() && !is_cancelled()));
+            assert!(is_cancelled(), "the token is back after it");
+        });
+    }
+
+    #[test]
+    fn mesh_reduction_uses_the_current_token() {
+        let token = CancelToken::new();
+        token.cancel();
+        within(&token, || {
+            assert!(matches!(
+                crate::reduce_mesh(&[], &[], None, 0),
+                Err(crate::Error::Cancelled)
+            ));
+        });
+        assert!(crate::reduce_mesh(&[], &[], None, 0).is_ok());
     }
 
     #[test]

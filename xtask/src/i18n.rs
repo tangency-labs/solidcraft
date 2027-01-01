@@ -26,6 +26,10 @@ const DIR: &str = "assets/locales";
 /// catalog and is checked implicitly; keep this in step with `COMPLETE` in `ui-egui::i18n`.
 const COMPLETE: &[&str] = &["ar", "he", "ja", "vi", "zh"];
 
+/// Languages that write their own punctuation with no space around it ("、", "（…）"), so a message
+/// that starts or ends with a space in English has no space to keep there.
+const SPACELESS: &[&str] = &["ja", "zh", "zh-TW"];
+
 /// What `run` found.
 #[derive(Default)]
 struct Report {
@@ -33,18 +37,33 @@ struct Report {
     missing: BTreeMap<String, Vec<String>>,
     /// Command label → the command ids that use it, for labels English does not carry.
     untranslated: BTreeMap<String, Vec<String>>,
+    /// Locale id → the messages that lost the one space English starts or ends with.
+    edges: BTreeMap<String, Vec<String>>,
 }
 
 impl Report {
     /// Gaps that must be repaired (complete catalogs only; partial catalogs are reported).
     fn problems(&self) -> usize {
-        self.missing.iter().filter(|(id, _)| COMPLETE.contains(&id.as_str())).map(|(_, m)| m.len()).sum::<usize>() + self.untranslated.len()
+        self.missing.iter().filter(|(id, _)| COMPLETE.contains(&id.as_str())).map(|(_, m)| m.len()).sum::<usize>()
+            + self.untranslated.len()
+            + self.edges.values().map(Vec::len).sum::<usize>()
     }
 
     /// Gaps in catalogs that are still allowed to be partial.
     fn reported_only(&self) -> usize {
         self.missing.iter().filter(|(id, _)| !COMPLETE.contains(&id.as_str())).map(|(_, m)| m.len()).sum()
     }
+}
+
+/// Whether a translation dropped the one space its English message starts or ends with.
+///
+/// The code joins such a message to other text: the list separator ", ", or the sentence " It asks
+/// for {requested}." that follows another. Without the space the texts run together ("a,b",
+/// "allowed.It asks"). Two spaces ("  Keys") are an indent, not a join, and are left alone.
+fn lost_edge_space(english: &str, text: &str) -> bool {
+    let lost_start = english.starts_with(' ') && !english.starts_with("  ") && !text.starts_with(char::is_whitespace);
+    let lost_end = english.ends_with(' ') && !english.ends_with("  ") && !text.ends_with(char::is_whitespace);
+    lost_start || lost_end
 }
 
 /// The registry flags. CI splits the check so the fast repository job never builds the app:
@@ -64,7 +83,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         println!("i18n: catalog coverage only; command labels are checked where solidcraft-cli is built (--cli)");
         return run_with_registry(root, args, || Ok(Vec::new()));
     }
-    run_with_registry(root, args, || registry(cli.as_deref()))
+    run_with_registry(root, args, || crate::features::registry(cli.as_deref()))
 }
 
 /// Resolve the command registry before reporting success or writing any catalog.
@@ -85,6 +104,18 @@ fn run_with_registry(root: &Path, args: &[&str], registry: impl FnOnce() -> Resu
         if !missing.is_empty() {
             report.missing.insert(id.clone(), missing);
         }
+        if !SPACELESS.contains(&id.as_str()) {
+            let lost: Vec<String> = messages
+                .iter()
+                .filter(
+                    |(key, text)| matches!((english.get(*key), text.as_str()), (Some(Value::String(en)), Some(text)) if lost_edge_space(en, text)),
+                )
+                .map(|(key, _)| key.clone())
+                .collect();
+            if !lost.is_empty() {
+                report.edges.insert(id.clone(), lost);
+            }
+        }
     }
 
     let known: Vec<&str> = english.values().filter_map(Value::as_str).collect();
@@ -104,10 +135,11 @@ fn run_with_registry(root: &Path, args: &[&str], registry: impl FnOnce() -> Resu
     if args.contains(&"--check") {
         if report.problems() > 0 {
             return Err(format!(
-                "{} message(s) missing from a complete catalog and {} command label(s) with no English entry \
-                 (see above); `cargo xtask i18n --add-missing` writes the labels into en.json",
+                "{} message(s) missing from a complete catalog, {} command label(s) with no English entry and {} message(s) that lost \
+                 the space English starts or ends with (see above); `cargo xtask i18n --add-missing` writes the labels into en.json",
                 report.missing.iter().filter(|(id, _)| COMPLETE.contains(&id.as_str())).map(|(_, m)| m.len()).sum::<usize>(),
-                report.untranslated.len()
+                report.untranslated.len(),
+                report.edges.values().map(Vec::len).sum::<usize>()
             ));
         }
         if report.reported_only() > 0 {
@@ -148,12 +180,33 @@ fn locales(root: &Path) -> Result<Vec<String>, String> {
 fn read(root: &Path, locale: &str) -> Result<Map<String, Value>, String> {
     let path = root.join(DIR).join(format!("{locale}.json"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // Messages still in assets/locales/pending/ count: they are folded on main.
+    // Messages still in assets/locales/pending/ count: they are folded on main. So do the shared
+    // crates' messages, which the app's build merges into the same catalog.
     let pending = crate::pending::locale_messages(root, locale)?;
+    let shared = crate::pending::shared_messages(root, locale)?;
     match serde_json::from_str(&text) {
         Ok(Value::Object(mut map)) => {
-            for (id, text) in pending {
-                map.entry(id).or_insert(Value::String(text));
+            // The app's build merges the three sources into one catalog, so an id may live in one
+            // of them only; a repeat would silently keep one text, so it is an error here.
+            let app = format!("{DIR}/{locale}.json");
+            let mut from: BTreeMap<String, String> = map.keys().map(|id| (id.clone(), app.clone())).collect();
+            let pending_name = format!("{}/*.json", crate::pending::LOCALES_PENDING);
+            let shared_name = format!("{}/{locale}.json", crate::pending::SHARED_LOCALES);
+            let mut problems = Vec::new();
+            let sources = pending
+                .into_iter()
+                .map(|(id, text)| (id, Value::String(text), &pending_name))
+                .chain(shared.into_iter().map(|(id, text)| (id, text, &shared_name)));
+            for (id, text, source) in sources {
+                if let Some(first) = from.get(&id) {
+                    problems.push(format!("i18n: `{id}` ({locale}) is in both {first} and {source} (one catalog holds each id)"));
+                } else {
+                    from.insert(id.clone(), source.clone());
+                    map.insert(id, text);
+                }
+            }
+            if !problems.is_empty() {
+                return Err(problems.join("\n"));
             }
             Ok(map)
         }
@@ -181,26 +234,6 @@ fn labels_needing_translation(known: &[&str], commands: Vec<Value>) -> BTreeMap<
         }
     }
     out
-}
-
-fn registry(cli: Option<&str>) -> Result<Vec<Value>, String> {
-    let mut command = match cli {
-        Some(path) => {
-            let mut c = std::process::Command::new(path);
-            c.arg("commands");
-            c
-        }
-        None => {
-            let mut c = crate::cargo();
-            c.args(["run", "-q", "--profile", "ci", "-p", "solidcraft-cli", "--", "commands"]);
-            c
-        }
-    };
-    let out = command.output().map_err(|e| format!("solidcraft-cli: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("solidcraft-cli commands failed:\n{}", String::from_utf8_lossy(&out.stderr)));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("commands JSON: {e}"))
 }
 
 /// Write one `cmd.<command id>` entry per still-untranslated label into the English catalog and
@@ -237,6 +270,12 @@ fn print_report(report: &Report, labels: bool) {
     for (locale, missing) in &report.missing {
         println!("i18n: {locale} is missing {} English message(s):", missing.len());
         for id in missing {
+            println!("      {id}");
+        }
+    }
+    for (locale, ids) in &report.edges {
+        println!("i18n: {locale} dropped the space English starts or ends with in {} message(s); restore it:", ids.len());
+        for id in ids {
             println!("      {id}");
         }
     }
@@ -291,6 +330,21 @@ mod tests {
     }
 
     #[test]
+    fn an_id_in_two_catalog_sources_is_rejected_naming_both() {
+        let root = catalog_root();
+        let shared = root.join(crate::pending::SHARED_LOCALES);
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("en.json"), "{\"cmd.known\":\"Other\",\"cmd.fresh\":\"Fresh\"}\n").unwrap();
+        let error = run_with_registry(&root, &["--check"], || Ok(Vec::new())).unwrap_err();
+        assert!(
+            error.contains("`cmd.known`") && error.contains("assets/locales/en.json") && error.contains("crates/ui-text/locales/en.json"),
+            "{error}"
+        );
+        assert!(!error.contains("cmd.fresh"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn known_labels_and_repeated_command_ids_stay_deduplicated() {
         let commands = vec![
             serde_json::json!({"id":"known","label":"Known"}),
@@ -321,8 +375,27 @@ mod tests {
         let report = Report {
             missing: BTreeMap::from([("zh".into(), vec!["a".into(), "b".into()])]),
             untranslated: BTreeMap::from([("Flange".into(), vec!["sheet.flange".into()])]),
+            edges: BTreeMap::from([("pl".into(), vec!["forms.selection.separator".into()])]),
         };
-        assert_eq!(report.problems(), 3);
+        assert_eq!(report.problems(), 4);
+    }
+
+    #[test]
+    fn a_translation_that_drops_the_space_english_joins_with_is_refused() {
+        let root = catalog_root();
+        let write = |locale: &str, text: &str| std::fs::write(root.join(DIR).join(format!("{locale}.json")), text).unwrap();
+        write("en", "{\"a.indent\":\"  Value\",\"a.more\":\" It asks for {n}.\",\"a.sep\":\", \"}\n");
+        write("es", "{\"a.indent\":\"Valor\",\"a.more\":\"Solicita {n}.\",\"a.sep\":\", \"}\n");
+        write("pl", "{\"a.indent\":\"Wartość\",\"a.more\":\" Żąda {n}.\",\"a.sep\":\",\"}\n");
+        write("ja", "{\"a.indent\":\"値\",\"a.more\":\"要求値は {n} です。\",\"a.sep\":\"、\"}\n");
+        let error = run_with_registry(&root, &["--check"], || Ok(Vec::new())).unwrap_err();
+        assert!(error.contains("2 message(s) that lost the space"), "{error}");
+        assert!(lost_edge_space(", ", ",") && lost_edge_space(" It asks.", "Solicita."));
+        assert!(!lost_edge_space("  Value", "Valor") && !lost_edge_space(", ", "، ") && !lost_edge_space(" a", "\na"));
+        write("es", "{\"a.indent\":\"Valor\",\"a.more\":\" Solicita {n}.\",\"a.sep\":\", \"}\n");
+        write("pl", "{\"a.indent\":\"Wartość\",\"a.more\":\" Żąda {n}.\",\"a.sep\":\", \"}\n");
+        run_with_registry(&root, &["--check"], || Ok(Vec::new())).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

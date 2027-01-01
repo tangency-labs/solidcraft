@@ -23,17 +23,21 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSolverType;
 use solidcore::blend::fillet_standard_solver::p1::{CircularCrossSectionFsg, FilletLaw};
 use solidcore::blend::law_corners::{
-    curve_between, find_law_corner_pieces, has_built_law_corners, sphere_zone, ArcApproximation,
-    LawCorner, LawCornerKind, LawCornerPieces,
+    arc_between, corners_left_to_wider_search, curve_between, find_law_corner_pieces,
+    has_built_law_corners, sphere_zone, with_traced_crossings_only, ArcApproximation, LawCorner,
+    LawCornerKind, LawCornerPieces,
 };
 use solidcore::curve::curve::Curve;
+use solidcore::curve::ellipse::Ellipse;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::geom_utility::p2::ContinuityType;
 use solidcore::geom::vector2d::Point2;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::p1::{
     BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
@@ -187,6 +191,166 @@ fn a_crossing_curve_runs_from_the_edge_s_start_to_its_end() {
     let off = Point3::new(1.0, 2.0, 3.0 + 1e-3);
     assert!(curve_between(&k, &line, a, off, 1e-6).unwrap().is_none());
     assert!(curve_between(&k, &line, a, off, 1e-2).unwrap().is_some());
+}
+
+/// A crossing from x = 0 to 10 that runs past the rail points at x = 2 and 7 is trimmed to them,
+/// either way round. With traced crossings only it is left out and counted; one that ends at the
+/// rail points is taken there too, and nothing is counted for it. The switch ends with the call.
+#[test]
+fn a_crossing_past_its_rail_points_is_trimmed_only_by_the_wider_search() {
+    let k = Kernel::default();
+    let at = |x| Point3::new(x, 0.0, 0.0);
+    let line = Curve::from(polyline(&[at(0.0), at(10.0)], &[0.0, 1.0]));
+    let ends = |from, to| {
+        let curve = curve_between(&k, &line, from, to, 1e-6).unwrap()?;
+        let ivl = curve.natural_interval();
+        let end = |t| curve.evaluate_point(&k, t).unwrap().x;
+        Some((end(ivl.min()), end(ivl.max())))
+    };
+    let trimmed = |from: f64, to: f64| {
+        let (a, b) = ends(at(from), at(to)).expect("trimmed");
+        assert!((a - from).abs() < 1e-6 && (b - to).abs() < 1e-6, "{a} {b}");
+    };
+    trimmed(2.0, 7.0);
+    trimmed(7.0, 2.0);
+    let before = corners_left_to_wider_search();
+    assert_eq!(with_traced_crossings_only(|| ends(at(2.0), at(7.0))), None);
+    assert_eq!(corners_left_to_wider_search(), before + 1);
+    assert!(with_traced_crossings_only(|| ends(at(0.0), at(10.0))).is_some());
+    assert_eq!(corners_left_to_wider_search(), before + 1);
+    trimmed(2.0, 7.0);
+}
+
+// ---- the arc of a closed crossing ----------------------------------------------------------
+
+/// The square of side 4 in z = 0, closed, from the origin counter-clockwise: one
+/// parameter unit a side.
+fn square() -> Curve {
+    let at = |x, y| Point3::new(x, y, 0.0);
+    Curve::from(polyline(
+        &[
+            at(0.0, 0.0),
+            at(4.0, 0.0),
+            at(4.0, 4.0),
+            at(0.0, 4.0),
+            at(0.0, 0.0),
+        ],
+        &[0.0, 1.0, 2.0, 3.0, 4.0],
+    ))
+}
+
+/// A corner ball at (x, y, 0).
+fn ball(x: f64, y: f64, radius: f64) -> LawCorner {
+    LawCorner {
+        kind: LawCornerKind::Peak,
+        centre: Point3::new(x, y, 0.0),
+        radius,
+    }
+}
+
+/// The arc of `curve` runs from `from` to `to`, every one of nine points of it `on` the
+/// side expected.
+fn assert_arc(
+    k: &Kernel,
+    curve: &Curve,
+    corner: &LawCorner,
+    from: Point3,
+    to: Point3,
+    on: impl Fn(Point3) -> bool,
+) {
+    let arc = arc_between(k, curve, from, to, corner, 1e-6)
+        .unwrap()
+        .expect("an arc");
+    let ivl = arc.natural_interval();
+    let at = |i: u32| {
+        arc.evaluate_point(k, ivl.min() + ivl.length() * f64::from(i) / 8.0)
+            .unwrap()
+    };
+    assert!(at(0).distance(from) < 1e-6, "{:?}", at(0));
+    assert!(at(8).distance(to) < 1e-6, "{:?}", at(8));
+    for i in 0..=8 {
+        assert!(on(at(i)), "{i}: {:?}", at(i));
+    }
+}
+
+/// The rail points (0, 2) and (2, 0) cut the square into the arc over its start, with
+/// x + y <= 2, and the rest, with x + y >= 2. The ball through both about (1, 1) has radius
+/// sqrt 2: the first arc's middle (0, 0) is on it, the other's (4, 4) is 2 sqrt 2 off.
+/// The ball about (3, 3) through (4, 2) and (2, 4) picks, by the same figures, the arc
+/// between them that does not pass the start.
+#[test]
+fn a_closed_crossing_gives_the_arc_by_the_corner_s_ball() {
+    let k = Kernel::default();
+    let at = |x, y| Point3::new(x, y, 0.0);
+    let corner = ball(1.0, 1.0, 2.0_f64.sqrt());
+    let near = |p: Point3| p.x + p.y <= 2.0 + 1e-6;
+    assert_arc(&k, &square(), &corner, at(0.0, 2.0), at(2.0, 0.0), near);
+    assert_arc(&k, &square(), &corner, at(2.0, 0.0), at(0.0, 2.0), near);
+    let corner = ball(3.0, 3.0, 2.0_f64.sqrt());
+    let near = |p: Point3| p.x + p.y >= 6.0 - 1e-6;
+    assert_arc(&k, &square(), &corner, at(4.0, 2.0), at(2.0, 4.0), near);
+    assert_arc(&k, &square(), &corner, at(2.0, 4.0), at(4.0, 2.0), near);
+}
+
+/// The circle of radius 10 about the origin, cut at 30 and -30 degrees, (sqrt 75, +-5).
+/// The ball about (10, 0) through both has radius r = sqrt((10 - sqrt 75)^2 + 25), about
+/// 5.18: the short arc's middle (10, 0) is r off its sphere, the long one's (-10, 0) is
+/// 20 - r. The short arc runs over the circle's start, where x >= sqrt 75 all along.
+#[test]
+fn a_closed_circle_s_arc_over_its_start_is_one_curve() {
+    let k = Kernel::default();
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+    let circle =
+        Curve::from(Ellipse::create_canonical_circle(&k, &frame, 10.0, None, None).unwrap());
+    let x = 75.0_f64.sqrt();
+    let corner = ball(10.0, 0.0, ((10.0 - x) * (10.0 - x) + 25.0).sqrt());
+    let (from, to) = (Point3::new(x, 5.0, 0.0), Point3::new(x, -5.0, 0.0));
+    let near = |p: Point3| p.x >= x - 1e-6;
+    assert_arc(&k, &circle, &corner, from, to, near);
+    assert_arc(&k, &circle, &corner, to, from, near);
+}
+
+/// A rail point at the curve's start: (0, 0) and (4, 4) cut the square into the arc by
+/// (4, 0), x >= y, and the arc by (0, 4), x <= y. About (4, 0) with radius 4 the sphere
+/// passes through both; (4, 0) is 4 off it and (0, 4) is 4 sqrt 2 - 4, about 1.66.
+#[test]
+fn a_closed_crossing_s_arc_may_end_at_its_start() {
+    let k = Kernel::default();
+    let (from, to) = (Point3::ZERO, Point3::new(4.0, 4.0, 0.0));
+    let corner = ball(4.0, 0.0, 4.0);
+    let near = |p: Point3| p.x <= p.y + 1e-6;
+    assert_arc(&k, &square(), &corner, from, to, near);
+    assert_arc(&k, &square(), &corner, to, from, near);
+}
+
+/// No arc: the ball about the square's center through (0, 2) and (2, 0) is as far from
+/// (0, 0) as from (4, 4), 2 sqrt 2 - 2; rail points at one place; a rail point 1e-3 off
+/// the curve, which a tolerance of 1e-2 takes; a curve that is not closed.
+#[test]
+fn a_closed_crossing_with_no_one_arc_gives_none() {
+    let k = Kernel::default();
+    let at = |x, y| Point3::new(x, y, 0.0);
+    let none = |curve: &Curve, from, to, corner: &LawCorner, tol| {
+        arc_between(&k, curve, from, to, corner, tol)
+            .unwrap()
+            .is_none()
+    };
+    let (one, two) = (at(0.0, 2.0), at(2.0, 0.0));
+    assert!(none(&square(), one, two, &ball(2.0, 2.0, 2.0), 1e-6));
+    let corner = ball(1.0, 1.0, 2.0_f64.sqrt());
+    assert!(none(&square(), two, two, &corner, 1e-6));
+    let off = at(2.0, -1e-3);
+    assert!(none(&square(), one, off, &corner, 1e-6));
+    assert!(!none(&square(), one, off, &corner, 1e-2));
+    let open = Curve::from(BSplineCurve::create_line_segment(3, one, two).unwrap());
+    assert!(none(&open, one, two, &corner, 1e-6));
 }
 
 // ---- each corner's kind, from the round's pieces ------------------------------------------
@@ -805,7 +969,7 @@ fn surface_normal_at(k: &Kernel, b: &Brep, f: FaceId, p: Point3) -> Vec3 {
 
 /// The angle between the lines along `a` and `b`.
 fn line_angle(a: Vec3, b: Vec3) -> f64 {
-    (a.dot(b).abs() / (a.length() * b.length())).min(1.0).acos()
+    det::acos((a.dot(b).abs() / (a.length() * b.length())).min(1.0))
 }
 
 /// jyviko's blend-definition rule (#2243, #2489): each face the blend made is a definition
@@ -1197,4 +1361,132 @@ fn law_peak() {
         assert!((removed - want).abs() <= 1e-4 * want, "{removed}");
         assert_eq!(faces, 8);
     }
+}
+
+// ---- the balls' union's volume --------------------------------------------------------------
+
+/// The volume held for a round whose law has a corner is its balls' union's: the peaks and the
+/// dip this file holds, and the laws `solidcore-ops` rounds a slot's and a step's edges with
+/// (#21179). A constant radius leaves (1 - pi/4) r^2 a unit. The values are held to six
+/// decimals, at most 7e-7 of the least of them, so the bound is 1e-6 relative.
+#[test]
+fn the_volumes_held_for_laws_with_a_corner_are_their_balls_union() {
+    let constant = (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 20.0;
+    for (length, corner, radii, held) in [
+        (20.0, 0.5, [2.0, 2.0, 2.0], constant),
+        (20.0, 0.5, [4.0, 2.0, 4.0], 39.542073),
+        (20.0, 0.5, [2.0, 2.5, 2.0], 21.799882),
+        (20.0, 0.5, [2.0, 3.0, 2.0], 27.093683),
+        (20.0, 0.5, [2.0, 3.2, 2.0], 29.389966),
+        (20.0, 0.5, [2.0, 4.0, 2.0], 39.541034),
+        // the slot's and the step's edges
+        (6.0, 0.5, [1.0, 2.0, 1.0], 2.900200),
+        (6.0, 0.5, [1.0, 0.5, 1.0], 0.744330),
+        (6.0, 0.3, [1.0, 2.0, 1.0], 2.883669),
+        (19.0, 0.5, [1.0, 2.0, 1.0], 9.479435),
+        (19.0, 0.5, [1.0, 0.5, 1.0], 2.376334),
+        (19.0, 0.3, [1.0, 2.0, 1.0], 9.472978),
+        (10.0, 0.5, [1.0, 2.0, 1.0], 4.942629),
+        (10.0, 0.5, [1.0, 0.5, 1.0], 1.247737),
+        (10.0, 0.3, [1.0, 2.0, 1.0], 4.931130),
+    ] {
+        let got = balls_union(length, corner, radii);
+        eprintln!("{radii:?} at {corner} of {length}: {got}, held {held}");
+        assert!(
+            (got - held).abs() <= 1e-6 * held,
+            "{radii:?} at {corner} of {length}: {got}, held {held}"
+        );
+    }
+}
+
+/// One linear piece of a law, r(s) = `a` + `m` s over `from` to `to` along the edge.
+struct LinearPiece {
+    from: f64,
+    to: f64,
+    a: f64,
+    m: f64,
+}
+
+/// The volume a round leaves along a right-angled edge of `length`, its law straight from
+/// `radii[0]` to `radii[1]` at the fraction `corner` and on to `radii[2]`, and going on past
+/// the edge's ends along its end pieces: the union of its balls. The ball at s lies r(s) from
+/// both faces. In the plane square to the edge at x, the ray at the angle t from the edge
+/// meets the union first at rho, so the plane's area is the integral of rho^2 / 2 over t. By
+/// Simpson's rule, t = pi/4 (1 - cos(pi u)) making the integrand smooth at the faces.
+fn balls_union(length: f64, corner: f64, radii: [f64; 3]) -> f64 {
+    use std::f64::consts::PI;
+    let turn = corner * length;
+    let (before, after) = (
+        (radii[1] - radii[0]) / turn,
+        (radii[2] - radii[1]) / (length - turn),
+    );
+    let pieces = [
+        LinearPiece {
+            from: f64::NEG_INFINITY,
+            to: turn,
+            a: radii[0],
+            m: before,
+        },
+        LinearPiece {
+            from: turn,
+            to: f64::INFINITY,
+            a: radii[1] - after * turn,
+            m: after,
+        },
+    ];
+    let area = |x: f64| {
+        simpson(
+            |u| {
+                let t = PI / 4.0 * (1.0 - det::cos(PI * u));
+                let rho = first_contact(&pieces, x, det::cos(t) + det::sin(t));
+                rho.map_or(0.0, |rho| rho * rho * PI * PI / 8.0 * det::sin(PI * u))
+            },
+            0.0,
+            1.0,
+            1024,
+        )
+    };
+    simpson(area, 0.0, turn, 1024) + simpson(area, turn, length, 1024)
+}
+
+/// Where the ray whose direction's components off the two faces sum to `q` meets the balls of
+/// `pieces` first in the plane at `x`; `None` where it misses them. The point at rho is in the
+/// ball at s where (x - s)^2 + rho^2 - 2 rho q r + r^2 <= 0, so a piece's whole line of balls
+/// is met where that quadratic in s has a double root, itself a quadratic in rho. Where the
+/// root is off the piece, the piece's end ball is met.
+fn first_contact(pieces: &[LinearPiece], x: f64, q: f64) -> Option<f64> {
+    let mut first: Option<f64> = None;
+    let mut meet = |rho: f64| first = Some(first.map_or(rho, |f| f.min(rho)));
+    for &LinearPiece { from, to, a, m } in pieces {
+        let (lead, along) = (1.0 + m * m, x - a * m);
+        let qa = lead - m * m * q * q;
+        let qb = -2.0 * q * (lead * a + along * m);
+        let qc = lead * (x * x + a * a) - along * along;
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc >= 0.0 && qa > 0.0 {
+            let rho = (-qb - disc.sqrt()) / (2.0 * qa);
+            let s = (along + rho * m * q) / lead;
+            if (from..=to).contains(&s) && a + m * s > 0.0 && rho > 0.0 {
+                meet(rho);
+            }
+        }
+        for s in [from, to].into_iter().filter(|s| s.is_finite()) {
+            let r = a + m * s;
+            let disc = r * r * q * q - (x - s) * (x - s) - r * r;
+            if r > 0.0 && disc >= 0.0 {
+                meet(r * q - disc.sqrt());
+            }
+        }
+    }
+    first
+}
+
+/// Simpson's rule for `f` over `[a, b]` in `n` (even) steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: u32) -> f64 {
+    let h = (b - a) / f64::from(n);
+    let mut sum = f(a) + f(b);
+    for i in 1..n {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+    }
+    sum * h / 3.0
 }

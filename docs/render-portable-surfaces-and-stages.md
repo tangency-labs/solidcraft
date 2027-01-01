@@ -26,7 +26,7 @@ Send the following to `render.library.surface.bind` after inspecting `render.sce
 
 The temporary ordinal/name pair is checked once, its semantic identity is captured, and the opaque target and planar precision bounds are validated before one atomic setup change/undo. `replace: true` explicitly replaces a prior binding; an identical application is a no-op. The full setup is returned.
 
-`render.library.surface.unbind` takes setup `name` and the exact saved `target`. It can remove an obsolete association without current geometry or a device. Saved opaque maps work with native CPU raytracing and GPU path tracing. Switching to raster refuses instead of dropping the maps. Temporary optical overrides and unsaved external HDR capture cannot silently supersede saved maps; save the HDR first or explicitly remove the temporary inputs.
+`render.library.surface.unbind` takes setup `name` and the exact saved `target`. It can remove an obsolete association without current geometry or a device. The reply says `removed: true` when the body had a binding and `removed: false` when it had none, as `render.optics.unbind` does. A call with no `set` patch then leaves the setup unchanged with no undo step; a `set` patch is saved whether or not a binding was removed. Saved opaque maps work with native CPU raytracing and GPU path tracing. Switching to raster refuses instead of dropping the maps. Temporary optical overrides and unsaved external HDR capture cannot silently supersede saved maps; save the HDR first or explicitly remove the temporary inputs.
 
 The existing Render library adds Save maps to this setup and saved-binding inspection/removal. The older temporary-map action stays separate. No alternate UI shell, new artwork or runtime Python dependency is introduced.
 
@@ -69,8 +69,9 @@ existing digest reuses its first recorded provenance; later imports do not repla
 that author, source or license metadata. The design stores at most
 32 unique images and 64 MiB total encoded storage; each image is at most 16 MiB
 and 1024×1024. Complete decode and metadata validation happen before publishing
-any resource. Native containers reuse verified `blobs/` entries; portable JSON
-uses bounded canonical base64. Save, delete the source file, and reopen offline:
+any resource. Native containers reuse verified `blobs/` entries; a plain JSON
+design can't hold the images (saving one as `.json` is refused), and an older one's
+bounded canonical base64 still opens. Save, delete the source file, and reopen offline:
 no filesystem path is retained or reopened. Failed import/open leaves the prior
 design intact. Older applications refuse the newer format instead of discarding
 its resources.

@@ -36,6 +36,8 @@ mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
 pub mod looks;
+#[doc(hidden)]
+pub mod master_derivative;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
 pub mod photographic;
@@ -51,31 +53,86 @@ pub mod textures;
 pub mod volume;
 
 pub use caustics::CausticOptions;
-pub use cpu_budget::{CpuBudget, CpuBudgetLimits, MAX_CPU_BODIES, MAX_CPU_SAMPLES_PER_PIXEL, MAX_CPU_TRIANGLES, MAX_CPU_WORK, NATIVE_CPU_POOL_BYTES};
+pub use cpu_budget::CpuBudget;
+pub use cpu_budget::CpuBudgetLimits;
+pub use cpu_budget::CpuWorkEstimate;
+pub use cpu_budget::MAX_CPU_BODIES;
+pub use cpu_budget::MAX_CPU_SAMPLES_PER_PIXEL;
+pub use cpu_budget::MAX_CPU_TRIANGLES;
+pub use cpu_budget::MAX_CPU_WORK;
+pub use cpu_budget::NATIVE_CPU_POOL_BYTES;
 pub use cpu_path::CpuPathOptions;
 pub use cpu_sky::CpuSky;
-pub use denoise_diagnostics::{DenoiseDiagnostics, DenoiseGuideClass, resolve_denoise_class};
+pub use denoise_diagnostics::DenoiseDiagnostics;
+pub use denoise_diagnostics::DenoiseGuideClass;
+pub use denoise_diagnostics::resolve_denoise_class;
+pub use host::CaptureLease;
+pub use host::CaptureProfile;
+pub use host::CpuHost;
+pub use host::DenoiseMaskInfo;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) use host::FRAME_METADATA_BYTES;
+pub use host::HostKind;
+pub use host::ImageHost;
+pub use host::JobEnvironmentInfo;
+pub use host::JobHandle;
+pub use host::JobStatus;
+pub use host::LinearAlphaConvention;
+pub use host::LinearColourEncoding;
+pub use host::LinearMasterInfo;
+pub use host::PreparedSubmission;
+pub use host::PreviewInfo;
+pub use host::RenderFrame;
+pub use host::RenderPreview;
 pub(crate) use host::Reservation;
-pub use host::{
-    CaptureLease, CaptureProfile, CpuHost, DenoiseMaskInfo, HostKind, ImageHost, JobEnvironmentInfo, JobHandle, JobStatus, LinearAlphaConvention,
-    LinearColourEncoding, LinearMasterInfo, PreparedSubmission, PreviewInfo, RenderFrame, RenderPreview, RetainedMetadata,
-};
-pub use host_memory::{HostMemoryAdmission, HostMemorySource, NativeMemoryPolicy};
-pub use image::{
-    Admission, BodyRole, ImageTask, MAX_PICTURE_PIXEL_TESTS, MAX_TILES, OrthoFrame, PicturePoll, PictureRequest, PictureTask, PixelWindow,
-    Projection, Supersample, TaskPoll, admit, admit_geometry, admit_geometry_with_limits, admit_picture,
-};
+pub use host::RetainedMetadata;
+pub use host_memory::HostMemoryAdmission;
+pub use host_memory::HostMemorySource;
+pub use host_memory::NativeMemoryPolicy;
+pub use image::Admission;
+pub use image::BodyRole;
+pub use image::ImageTask;
+pub use image::MAX_PICTURE_PIXEL_TESTS;
+pub use image::MAX_TILES;
+pub use image::OrthoFrame;
+pub use image::PicturePoll;
+pub use image::PictureRequest;
+pub use image::PictureTask;
+pub use image::PixelWindow;
+pub use image::Projection;
+pub use image::Supersample;
+pub use image::TaskPoll;
+pub use image::admit;
+pub use image::admit_geometry;
+pub use image::admit_geometry_with_limits;
+pub use image::admit_picture;
 pub use lens::ThinLens;
-pub use lighting::{AreaLight, AreaLights, DirectionalLights, MAX_AREA_LIGHTS, MAX_DIRECTIONAL_LIGHTS, StudioLighting, Sun, ToneMap};
+pub use lighting::AreaLight;
+pub use lighting::AreaLights;
+pub use lighting::DirectionalLights;
+pub use lighting::MAX_AREA_LIGHTS;
+pub use lighting::MAX_DIRECTIONAL_LIGHTS;
+pub use lighting::StudioLighting;
+pub use lighting::Sun;
+pub use lighting::ToneMap;
 pub use png::PngTask;
 pub use presentation::OutputOptions;
-pub use punctual::{MAX_PUNCTUAL_LIGHTS, MIN_GPU_SPOT_COSINE_GAP, PunctualDiagnostics, PunctualLightOptions, PunctualLights, SpotConeOptions};
-pub use quality::{
-    DenoiseSettings, MAX_CPU_THREADS, MAX_OUTPUT_DIMENSION, MAX_OUTPUT_PIXELS, MAX_TRACE_DIMENSION, MAX_TRACE_PIXELS, MAX_UI_SAMPLES,
-    resolve_supersampling, single_supersample, supersampled_dimensions,
-};
+pub use punctual::MAX_PUNCTUAL_LIGHTS;
+pub use punctual::MIN_GPU_SPOT_COSINE_GAP;
+pub use punctual::PunctualDiagnostics;
+pub use punctual::PunctualLightOptions;
+pub use punctual::PunctualLights;
+pub use punctual::SpotConeOptions;
+pub use quality::DenoiseSettings;
+pub use quality::MAX_CPU_THREADS;
+pub use quality::MAX_OUTPUT_DIMENSION;
+pub use quality::MAX_OUTPUT_PIXELS;
+pub use quality::MAX_TRACE_DIMENSION;
+pub use quality::MAX_TRACE_PIXELS;
+pub use quality::MAX_UI_SAMPLES;
+pub use quality::resolve_supersampling;
+pub use quality::single_supersample;
+pub use quality::supersampled_dimensions;
 
 /// Native path-tracing ceilings, further restricted by the actual device.
 /// Kept in the device-independent layer so saved intent and UI agree with execution.
@@ -146,6 +203,21 @@ pub struct JobOptions {
     /// Trace at this multiple of both output dimensions, then resolve in linear light.
     #[serde(skip_serializing_if = "single_supersample")]
     pub supersampling: u32,
+    /// Interactive viewport mode, set by the live canvas on its private session and never
+    /// part of a request, a saved setup or the wire format. An executor that supports it
+    /// may publish provisional passes as raw RGBA8 ([`ImageWork::take_raw_preview`]) at
+    /// a time-based cadence instead of a hashed PNG after every pass. The final image of
+    /// the job keeps its PNG and digest, and so does every job without this flag.
+    #[serde(skip)]
+    pub live_preview: bool,
+    /// Runtime-only, like [`Self::live_preview`]: the client of this job reads nothing but its
+    /// final image (the headless CLI waits for completion and exports). An executor that
+    /// honours it ([`ImageExecutor::preview_samples`] answers `None`) publishes no provisional
+    /// pass at all: no readback, tone map, PNG encoding or digest per sample, and no preview
+    /// slots prepaid. Samples, seed and random streams are untouched, so the final PNG, its
+    /// digest and the raw master are bit-for-bit those of the same job with previews.
+    #[serde(skip)]
+    pub no_previews: bool,
 }
 
 /// Bounds of [`JobOptions::clamp_indirect`]. Both ends are normal `f32` values, so the shader
@@ -178,6 +250,8 @@ impl Default for JobOptions {
             denoise_settings: DenoiseSettings::default(),
             denoise_diagnostics: false,
             supersampling: 1,
+            live_preview: false,
+            no_previews: false,
         }
     }
 }
@@ -289,6 +363,17 @@ pub struct ImageWorkPreview {
     pub samples_per_pixel: u32,
 }
 
+/// Provisional straight-alpha sRGB RGBA8 pixels of a complete pass, for the live viewport only
+/// (see [`JobOptions::live_preview`]). The host publishes it without PNG encoding or hashing.
+pub struct ImageWorkRawPreview {
+    /// `width * height * 4` bytes at the requested output dimensions, row-major from the top.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Same meaning as [`ImageWorkPreview::samples_per_pixel`]. A live job may skip passes.
+    pub samples_per_pixel: u32,
+}
+
 /// One bounded quantum of image work. Implementations check cancellation between quanta.
 pub trait ImageWork: Send {
     /// Bounded guide counts on the internal trace grid.
@@ -308,6 +393,11 @@ pub trait ImageWork: Send {
 
     /// Called after each step. The host hashes and publishes this separately from final output.
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
+        None
+    }
+    /// Raw alternative to [`Self::take_preview`], only for a job whose options set
+    /// [`JobOptions::live_preview`]. The host refuses it for every other job.
+    fn take_raw_preview(&mut self) -> Option<ImageWorkRawPreview> {
         None
     }
     fn sampling_report(&self) -> Option<adaptive::SamplingReport> {
@@ -348,6 +438,17 @@ pub trait ImageExecutor: Send + Sync {
     /// Pure metadata: complete passes this request can publish (including adaptive pilots).
     /// The host prepays at most two immutable PNG snapshots in addition to executor work.
     fn preview_samples(&self, _options: JobOptions) -> Option<u32> {
+        None
+    }
+    /// Optional sparse provisional schedule for registered executors.
+    /// Nonzero ordinals must be increasing and below preview_samples();
+    /// zero is trailing padding. None preserves strict successive passes.
+    fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
+        None
+    }
+    /// Optional upper bound for registered checkpoints whose raster may be
+    /// smaller than the final image. The final output admission is unchanged.
+    fn preview_max_pixels(&self) -> Option<u64> {
         None
     }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {
@@ -1440,7 +1541,7 @@ impl RaytraceOptions {
         }
         if let Some(lights) = &self.area_lights {
             for light in lights {
-                use solidcore_record::Vec3;
+                use cad_values::Vec3;
                 let vec = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
                 let c = vec(light.center_mm);
                 let u = vec(light.edge_u_mm);

@@ -1,19 +1,30 @@
 //! Curves fitted to points: through points (edit points), closed, rebuilt to a degree and span
-//! count, and a body's edge as a free curve. The curve is the record's ([`Curve`]); the knots,
-//! the fits, the edge's trimmed curve and the bound are the kernel's ([`interp`]: global
-//! interpolation, The NURBS Book's §9.2.1; [`periodic_uniform`]; [`approx_knots`]: least
-//! squares at given parameters, §9.4.1; [`create_trimmed_nurbs_curve`]; [`certified_distance`]
-//! and [`interpolation_bound`]). Ops checks the inputs and converts; every fit comes with the
-//! kernel's certified bound of how far it is from what it fits. A fit made elsewhere, as cubic
-//! pieces through its points, gets the same bounds ([`fit_spline_bounds`]).
+//! count or to a degree and a tolerance, and a body's edge as a free curve. The curve is the
+//! record's ([`Curve`]); the knots, the fits, the edge's trimmed curve and the bound are the
+//! kernel's ([`interp`]: global interpolation, The NURBS Book's §9.2.1; [`periodic_uniform`];
+//! [`approx_knots`]: least squares at given parameters, §9.4.1;
+//! [`refit_within_on_unit`]: least squares with the fewest spans a halving search finds within a
+//! tolerance;
+//! [`create_trimmed_nurbs_curve`]; [`certified_distance`] and [`interpolation_bound`]). Ops
+//! checks the inputs and converts; every fit comes with the kernel's certified bound of how far
+//! it is from what it fits. A fit made elsewhere, as cubic pieces through its points, gets the
+//! same bounds ([`fit_spline_bounds`]).
 
 use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_record, EdgeCurve};
+use solidcore::error::nurbs::NurbsFailure;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
-use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
+use solidcore::nurbs::crv_deviation::{
+    certified_distance, interpolation_bound, onto_unit_interval,
+};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
+use solidcore::nurbs::crv_fit::p3::{approx_closed_conditions, interp_high_derivs};
+use solidcore::nurbs::crv_fit::within::{
+    closed_curvature_continuous, own_end_directions, refit_to_count, refit_within_on_unit,
+    WithinFit,
+};
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
 use solidcore::topology::edge::create_trimmed_nurbs_curve;
@@ -23,9 +34,28 @@ use solidcore_record::brep::{check_curve, Budget, Curve, Invalid, Natural, MAX_S
 use crate::body::Body;
 use crate::curve_knots::{nurb_of, record_of};
 use crate::order::{self, Order};
-use crate::session::{run, with_body, Answer};
+use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
+
+/// Test a centre-relative point against a circle's radius and plane within `tol`.
+/// `axes` is an orthonormal frame with the circle's normal last.
+#[must_use]
+pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) -> bool {
+    solidcore::eval::sphere::point_on_circle(q, axes, radius, tol)
+}
+
+/// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
+#[must_use]
+pub fn refine_circle(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    single: [f64; 2],
+    trim: [f64; 2],
+    fit: Option<([f64; 3], f64, [f64; 3])>,
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    solidcore::eval::sphere::refine_circle(knots, homogeneous, single, trim, fit)
+}
 
 /// The clamped B-spline of `degree` through `points` in order, on `[0, 1]`, each point at its
 /// share of the polygon's length (chord-length parameters) and the knots their averages (The
@@ -52,6 +82,32 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
     run("curve_fit::ep_curve", |_| {
         let params = param_values(&data, ParamMethod::ChordLength)?;
         let fit = interp(&data, degree, ParamMethod::ChordLength)?;
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// As [`ep_curve`], the points taken at evenly spaced parameters instead of by their chord
+/// lengths: for points sampled evenly along a smooth parameter of their own (a curve's image
+/// under a smooth map), which a fit on that spacing follows with far fewer points where the
+/// image turns sharply.
+///
+/// # Errors
+/// As [`ep_curve`].
+pub fn ep_curve_uniform(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree >= points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_uniform", |_| {
+        let params = param_values(&data, ParamMethod::Uniform)?;
+        let fit = interp(&data, degree, ParamMethod::Uniform)?;
         let bound = interpolation_bound(&fit, &params, &data)?;
         Ok(record_of(&fit).map(|c| (c, bound)))
     })?
@@ -99,6 +155,108 @@ pub fn ep_curve_with_ends(
         let fit = match interp_end_directions(&data, degree, start, end, ParamMethod::ChordLength) {
             Ok(fit) => fit,
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// As [`ep_curve_with_ends`], taking each given vector as the exact end first derivative with
+/// respect to the chord-length parameter on `[0, 1]` — both its direction and its length are
+/// preserved ([`interp_high_derivs`]). With neither given it is [`ep_curve`].
+///
+/// # Errors
+/// As [`ep_curve`]; [`Error::Argument`] also for a derivative with a non-finite coordinate,
+/// a degree below 2 when a derivative is given, a degree above `(points.len() - 1)` plus the
+/// number of given end derivatives, or a resulting control polygon past the record's bounds.
+pub fn ep_curve_with_end_derivatives(
+    points: &[[f64; 3]],
+    degree: usize,
+    start: Option<[f64; 3]>,
+    end: Option<[f64; 3]>,
+) -> Result<(Curve, f64)> {
+    if start.is_none() && end.is_none() {
+        return ep_curve(points, degree);
+    }
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    let given = usize::from(start.is_some()) + usize::from(end.is_some());
+    if !(2..=MAX_DEGREE).contains(&degree) || degree > (points.len() - 1) + given {
+        return Err(Error::Argument);
+    }
+    let deriv_vec = |d: Option<[f64; 3]>| -> Result<Vec<Vec3>> {
+        match d {
+            Some([x, y, z]) if [x, y, z].iter().all(|c| c.is_finite()) => {
+                Ok(vec![Vec3::new(x, y, z)])
+            }
+            Some(_) => Err(Error::Argument),
+            None => Ok(Vec::new()),
+        }
+    };
+    let (ds, de) = (deriv_vec(start)?, deriv_vec(end)?);
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_with_end_derivatives", |_| {
+        let params = param_values(&data, ParamMethod::ChordLength)?;
+        let fit = match interp_high_derivs(&data, degree, &ds, &de, ParamMethod::ChordLength) {
+            Ok(fit) => fit,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input)) => {
+                return Ok(Err(Error::Argument));
+            }
+            Err(e) => return Err(e),
+        };
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// The clamped closed B-spline of `degree` through `points` in cyclic order (closing from the
+/// last point back to the first), on `[0, 1]` with chord-length parameters, joining smoothly
+/// with continuity `degree - 1` across the seam ([`approx_closed_conditions`] for `degree >= 2`,
+/// [`interp`] for `degree == 1`), and the kernel's certified bound of how far the curve misses a
+/// point at its parameter ([`interpolation_bound`]).
+///
+/// Unlike [`closed_cv_curve`], which builds an unclamped periodic control-polygon spline, this
+/// returns a clamped closed spline on `[0, 1]` so clamped-only operations such as [`rebuild`]
+/// and [`refit_within_on_unit`] accept it directly.
+///
+/// # Errors
+/// [`Error::Argument`] for fewer than three points, more than `CURVE_MAX_POINTS - 1` points
+/// (or a fitted polygon past the record's cap), a coordinate that is not finite or past the
+/// coordinate bound, any equal adjacent pair (including last back to first), or a degree of 0,
+/// above `points.len()`, or past the kernel's most; the kernel's status otherwise.
+pub fn closed_ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 3 || points.len() >= CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) || points.first() == points.last() {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree > points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let mut data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    if let Some(&first) = data.first() {
+        data.push(first);
+    }
+    run("curve_fit::closed_ep_curve", |_| {
+        let params = param_values(&data, ParamMethod::ChordLength)?;
+        let fit_res = if degree == 1 {
+            interp(&data, 1, ParamMethod::ChordLength)
+        } else {
+            approx_closed_conditions(&data, degree, None, degree - 1, ParamMethod::ChordLength)
+        };
+        let fit = match fit_res {
+            Ok(fit) => fit,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input)) => {
+                return Ok(Err(Error::Argument));
+            }
             Err(e) => return Err(e),
         };
         let bound = interpolation_bound(&fit, &params, &data)?;
@@ -267,16 +425,216 @@ pub fn rebuild(curve: &Curve, degree: usize, spans: usize) -> Result<(Curve, f64
     })?
 }
 
-/// What [`fit_spline_bounds`] certifies, in the points' units.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FitSplineBounds {
-    /// How far, at most, a point given with a fit point is from the curve there
-    /// ([`interpolation_bound`]); 0 without such points.
-    pub deviation: f64,
-    /// How far, at most, the curve is from the polygon through its fit points, each span
-    /// against its chord at the same share of the span ([`certified_distance`]).
-    pub bulge: f64,
+/// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
+/// common domain: the kernel's certified bound ([`certified_distance`]), every rounding
+/// counted, so no point `a(t)` is farther than it from `b(t)`. For a caller that fits a curve
+/// of its own and must know it lies within a tolerance of what it fits (laid on the fit's
+/// parameters). It is the bound [`rebuild`] and [`rebuild_within`] already report; asking it
+/// adds no proof to them.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid spline; the kernel's status otherwise
+/// (curves on different domains, a rational spline it does not certify yet).
+pub fn curve_distance(a: &Curve, b: &Curve) -> Result<f64> {
+    let (na, nb) = (nurb_of(a)?, nurb_of(b)?);
+    run("curve_fit::curve_distance", |_| {
+        Ok(Ok(certified_distance(&na, &nb)?))
+    })?
 }
+
+/// `curve` refitted as a clamped spline of `degree` on `[0, 1]` within `tolerance` of it at
+/// every parameter (mapped onto `[0, 1]`), through its two ends, the start leaving along
+/// `start` and the end reached along `end` where they are given, and the kernel's certified
+/// bound of how far it is from `curve` ([`refit_within_on_unit`]: least squares on simple knots,
+/// the span with the largest bound halved until every span is within the tolerance, at most 4096
+/// control points, as many as [`rebuild`] takes).
+///
+/// The fit is made on the curve's own domain, so the bound is against the curve as it is
+/// given, every span of it; the rebuilt curve is then mapped onto `[0, 1]`. An end that is
+/// given a direction leaves along it to within the kernel's numeric zero for angles
+/// (`EFF_ZERO_RAD`, a ten-thousandth of a degree): two curves rebuilt with one direction at
+/// a point they share meet there within twice that.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline (a rational spline and a
+/// closed periodic one are refused, as by [`rebuild`]), a degree of 0 or past the record's most
+/// ([`MAX_SPLINE_DEGREE`]), a direction given on a degree below 2, a direction with a
+/// coordinate that is not finite, of no length, or against the curve's own tangent at that
+/// end, or a tolerance not finite or not positive; [`Error::PastTolerance`] with the bound
+/// reached when 4096 control points (or the floating-point room of the parameter) do not
+/// reach the tolerance, or the tolerance is below what the rounding of the curve's own
+/// coordinates allows any bound to be; [`Error::Unsupported`] when they reach it but an end
+/// does not leave along its direction (a direction square to the curve's own there, or an end
+/// leg only a few roundings of its coordinates long, as on a small curve far from the
+/// origin), or when the rebuilt curve has knots that `[0, 1]` cannot keep apart; the
+/// kernel's status otherwise.
+pub fn rebuild_within(
+    curve: &Curve,
+    degree: usize,
+    tolerance: f64,
+    start: Option<[f64; 3]>,
+    end: Option<[f64; 3]>,
+) -> Result<(Curve, f64)> {
+    let nurb = nurb_of(curve)?;
+    if !matches!(curve, Curve::Spline { .. })
+        || degree == 0
+        || degree > MAX_SPLINE_DEGREE
+        || !tolerance.is_finite()
+        || tolerance <= 0.0
+    {
+        return Err(Error::Argument);
+    }
+    if (start.is_some() || end.is_some()) && degree < 2 {
+        return Err(Error::Argument);
+    }
+    let direction = |d: Option<[f64; 3]>| -> Result<Option<Vec3>> {
+        match d {
+            Some([x, y, z]) if [x, y, z].iter().all(|c| c.is_finite()) => {
+                Ok(Some(Vec3::new(x, y, z)))
+            }
+            Some(_) => Err(Error::Argument),
+            None => Ok(None),
+        }
+    };
+    let (start, end) = (direction(start)?, direction(end)?);
+    run("curve_fit::rebuild_within", |_| {
+        // The fit is made on the curve's own domain, so its bound is against the curve as it
+        // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
+        // lose the span between them, and the bound would be against another curve.
+        rebuilt(
+            refit_within_on_unit(&nurb, degree, tolerance, start, end, 4096),
+            Some(tolerance),
+            "an end the fit cannot bring to leave along its direction",
+        )
+    })?
+}
+
+/// A refit search's answer as [`rebuild_within`] and [`rebuild_spline`] give it: refused with
+/// its bound when past `tolerance`, refused (`unheld`) when within it but an end does not leave
+/// along its direction (the search stopped at its limit before the end's reach was positive,
+/// or the end's leg is too short against the rounding of its coordinates to lie along the
+/// direction), else the fit mapped onto `[0, 1]` as every curve of this module, refused when
+/// two of its knots round together there (a span of it lost), with the bound of the mapped
+/// curve, the rounding of its knots included ([`onto_unit_interval`]), which is held to the
+/// tolerance too.
+fn rebuilt(
+    searched: solidcore::Result<WithinFit>,
+    tolerance: Option<f64>,
+    unheld: &'static str,
+) -> solidcore::Result<Result<(Curve, f64)>> {
+    let fit = match searched {
+        Ok(fit) => fit,
+        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+        Err(e) => return Err(e),
+    };
+    let past = |bound: f64| tolerance.is_some_and(|t| bound > t);
+    if past(fit.bound) {
+        return Ok(Err(Error::PastTolerance { bound: fit.bound }));
+    }
+    if !fit.ends_held() {
+        return Ok(Err(Error::Unsupported(unheld)));
+    }
+    let Some((unit, bound)) = onto_unit_interval(&fit.curve, fit.bound)? else {
+        return Ok(Err(Error::Unsupported(
+            "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
+        )));
+    };
+    if past(bound) {
+        return Ok(Err(Error::PastTolerance { bound }));
+    }
+    Ok(record_of(&unit).map(|c| (c, bound)))
+}
+
+/// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with the
+/// fewest control points the halving search needs to keep it within `tolerance` of `curve` at
+/// every parameter, at most `most`;
+/// or, with no tolerance, with `most` control points; and the kernel's certified bound of how
+/// far it is from `curve`. The kernel's halving search makes both ([`refit_within_on_unit`],
+/// [`refit_to_count`]): least squares on simple knots through `curve`'s two ends, the span with
+/// the largest bound halved, so a smaller count's knots are the first a larger one takes. From
+/// degree 2 each end leaves (or is reached) along `curve`'s own tangent there, where it has
+/// one: a rebuilt curve joined tangent to another stays tangent, and a closed curve (its ends
+/// one point, its end tangents one direction) closes tangent. As [`rebuild_within`], the fit is
+/// made on `curve`'s own domain and then mapped onto `[0, 1]`.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline, a degree of 0 or past
+/// the record's most ([`MAX_SPLINE_DEGREE`]), a tolerance not finite or not positive, or `most`
+/// below the first fit's control points or past 4096; [`Error::Unsupported`] for a rational
+/// spline (its refit has no certified bound yet), a closed curve curvature-continuous at its
+/// seam (the rebuild holds the seam's tangent, not its curvature: refused rather than
+/// lowered), an end the fit cannot bring to leave along its tangent, a count the search
+/// cannot reach, or knots that `[0, 1]` cannot keep apart; [`Error::PastTolerance`] with the
+/// bound the search reaches with `most` control points when that is past the tolerance (the
+/// search's ladder of knots, not every placement of `most` points); the kernel's status
+/// otherwise.
+pub fn rebuild_spline(
+    curve: &Curve,
+    degree: usize,
+    tolerance: Option<f64>,
+    most: usize,
+) -> Result<(Curve, f64)> {
+    if matches!(curve, Curve::RationalSpline { .. }) {
+        return Err(Error::Unsupported(
+            "a rational spline, whose refit has no certified bound yet",
+        ));
+    }
+    let nurb = nurb_of(curve)?;
+    if !matches!(curve, Curve::Spline { .. })
+        || degree == 0
+        || degree > MAX_SPLINE_DEGREE
+        || most > 4096
+        || tolerance.is_some_and(|t| !t.is_finite() || t <= 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    run("curve_fit::rebuild_spline", |_| {
+        let (Some(&lo), Some(&hi)) = (nurb.knots().first(), nurb.knots().last()) else {
+            return Ok(Err(Error::Argument));
+        };
+        // Each end's position and first two derivatives, for the seam test (the kernel
+        // evaluates no derivative past its MAX_DERIVATIVE, 4, so not up to a degree past it).
+        let order = nurb.degree().min(2);
+        let (at_lo, at_hi) = (
+            nurb.derivs(lo, Side::Right, order)?,
+            nurb.derivs(hi, Side::Left, order)?,
+        );
+        if closed_curvature_continuous(&at_lo, &at_hi) {
+            return Ok(Err(Error::Unsupported(
+                "a closed curve curvature-continuous at its seam; the rebuild would keep it only tangent-continuous there",
+            )));
+        }
+        // The curve's own direction at each end, from degree 2: the limiting direction where
+        // control points repeat at the end (`own_end_directions`).
+        let (start, end) = if degree < 2 {
+            (None, None)
+        } else {
+            own_end_directions(&nurb)
+        };
+        let searched = match tolerance {
+            Some(t) => refit_within_on_unit(&nurb, degree, t, start, end, most),
+            None => refit_to_count(&nurb, degree, most, start, end),
+        };
+        // a count the search stops short of (its spans have no floating-point room for more
+        // samples) is refused, not given as fewer points
+        if tolerance.is_none()
+            && searched
+                .as_ref()
+                .is_ok_and(|fit| fit.curve.cpts().len() != most)
+        {
+            return Ok(Err(Error::Unsupported(
+                "a count of control points the search cannot reach: its spans have no floating-point room for more",
+            )));
+        }
+        rebuilt(
+            searched,
+            tolerance,
+            "an end the fit cannot bring to leave along the curve's own tangent",
+        )
+    })?
+}
+
+pub use solidcore_record::curve_query::FitSplineBounds;
 
 impl Answer for FitSplineBounds {}
 
@@ -396,7 +754,7 @@ pub fn edge_as_curve(
         return Err(Error::Argument);
     }
     let e = order::edge(order, edge)?;
-    let trimmed = with_body("curve_fit::edge_as_curve", body, |k, b| {
+    let trimmed = read_body("curve_fit::edge_as_curve", body, |k, b| {
         let Some(curve) = create_trimmed_nurbs_curve(k, b, e)? else {
             return Ok(Err(Error::Unsupported(
                 "an edge whose curve has no B-spline form",
@@ -991,5 +1349,162 @@ mod tests {
                 "{edge} {degree} {spans} {tol}"
             );
         }
+    }
+
+    #[test]
+    fn ep_curve_with_end_derivatives_preserves_direction_and_length() {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [4.0, 1.0, 0.0],
+            [6.0, 4.0, 0.0],
+            [3.0, 7.0, 0.0],
+            [0.0, 5.0, 0.0],
+        ];
+        let ds = [2.0, 0.0, 0.0];
+        let de = [0.0, -7.0, 0.0];
+        let (c, bound) = ep_curve_with_end_derivatives(&pts, 3, Some(ds), Some(de)).unwrap();
+        assert!(bound < 1e-11, "bound {bound}");
+        let k = nurb_of(&c).unwrap();
+        let d0 = k.derivs(0.0, Side::Right, 1).unwrap();
+        let d1 = k.derivs(1.0, Side::Left, 1).unwrap();
+        assert!(near([d0[0].x, d0[0].y, d0[0].z], pts[0], 1e-12));
+        assert!(near([d1[0].x, d1[0].y, d1[0].z], pts[4], 1e-12));
+        assert!(near([d0[1].x, d0[1].y, d0[1].z], ds, 1e-11), "{:?}", d0[1]);
+        assert!(near([d1[1].x, d1[1].y, d1[1].z], de, 1e-11), "{:?}", d1[1]);
+
+        // Scaling the end derivative length changes the exact end derivative proportionally.
+        let ds_long = [8.0, 0.0, 0.0];
+        let (c_long, bound_long) =
+            ep_curve_with_end_derivatives(&pts, 3, Some(ds_long), Some(de)).unwrap();
+        assert!(bound_long < 1e-11, "bound_long {bound_long}");
+        let k_long = nurb_of(&c_long).unwrap();
+        let d0_long = k_long.derivs(0.0, Side::Right, 1).unwrap()[1];
+        assert!(
+            near([d0_long.x, d0_long.y, d0_long.z], ds_long, 1e-11),
+            "{d0_long:?}"
+        );
+        assert!(!near(at(&c, 0.1), at(&c_long, 0.1), 1e-3));
+
+        // Start-only, end-only, and neither (matching `ep_curve`).
+        let (c_start, b_s) = ep_curve_with_end_derivatives(&pts, 3, Some(ds), None).unwrap();
+        assert!(b_s < 1e-11);
+        let d_s = nurb_of(&c_start)
+            .unwrap()
+            .derivs(0.0, Side::Right, 1)
+            .unwrap()[1];
+        assert!(near([d_s.x, d_s.y, d_s.z], ds, 1e-11));
+
+        let (c_end, b_e) = ep_curve_with_end_derivatives(&pts, 3, None, Some(de)).unwrap();
+        assert!(b_e < 1e-11);
+        let d_e = nurb_of(&c_end).unwrap().derivs(1.0, Side::Left, 1).unwrap()[1];
+        assert!(near([d_e.x, d_e.y, d_e.z], de, 1e-11));
+
+        assert_eq!(
+            ep_curve_with_end_derivatives(&pts, 3, None, None).unwrap(),
+            ep_curve(&pts, 3).unwrap()
+        );
+
+        // Two-point cubic Hermite curve: exact analytical cubic on [0, 1].
+        let seg = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        let (hermite, hb) =
+            ep_curve_with_end_derivatives(&seg, 3, Some([0.0, 6.0, 0.0]), Some([0.0, -6.0, 0.0]))
+                .unwrap();
+        assert!(hb < 1e-12);
+        // At t = 0.5: x = 10*(3*0.25 - 2*0.125) = 5, y = 6*(0.5*0.25) - (-6)*(0.25*0.5) = 1.5
+        assert!(near(at(&hermite, 0.5), [5.0, 1.5, 0.0], 1e-12));
+
+        // Invalid inputs refused with Error::Argument.
+        assert_eq!(
+            ep_curve_with_end_derivatives(&pts, 1, Some(ds), None),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ep_curve_with_end_derivatives(&seg, 3, Some(ds), None),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ep_curve_with_end_derivatives(&pts, 3, Some([f64::NAN, 0.0, 0.0]), None),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ep_curve_with_end_derivatives(&pts[..1], 3, Some(ds), Some(de)),
+            Err(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn closed_ep_curve_interpolates_points_with_c_p_minus_1_join() {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [4.0, 1.0, 0.0],
+            [6.0, 4.0, 0.0],
+            [3.0, 7.0, 0.0],
+            [0.0, 5.0, 0.0],
+        ];
+        let (c, bound) = closed_ep_curve(&pts, 3).unwrap();
+        assert!(bound < 1e-11, "bound {bound}");
+        let k = nurb_of(&c).unwrap();
+        let (a, b) = (
+            k.derivs(0.0, Side::Right, 2).unwrap(),
+            k.derivs(1.0, Side::Left, 2).unwrap(),
+        );
+        for (order, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert!(
+                near([x.x, x.y, x.z], [y.x, y.y, y.z], 1e-10),
+                "deriv {order}: {x:?} vs {y:?}"
+            );
+        }
+        // Check interpolation at chord-length parameters.
+        let mut closed_v: Vec<Vec3> = pts.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        closed_v.push(closed_v[0]);
+        let params = param_values(&closed_v, ParamMethod::ChordLength).unwrap();
+        for (&t, &want) in params
+            .iter()
+            .zip(pts.iter().chain(std::iter::once(&pts[0])))
+        {
+            assert!(near(at(&c, t), want, bound + 1e-12), "at {t}: {want:?}");
+        }
+        // Clamped closed spline works directly with `rebuild`.
+        let (_, rbound) = rebuild(&c, 3, 16).unwrap();
+        assert!(rbound < 1e-2, "rebuild bound {rbound}");
+
+        // Degrees 1..=5 on 3D hexagon and degree 3 on 3-point triangle.
+        let hexagon = [
+            [10.0, 0.0, 0.0],
+            [5.0, 8.0, 1.0],
+            [-5.0, 8.0, 0.0],
+            [-10.0, 0.0, -1.0],
+            [-5.0, -8.0, 0.0],
+            [5.0, -8.0, 2.0],
+        ];
+        for p in 1..=5 {
+            let (hc, hb) = closed_ep_curve(&hexagon, p).unwrap();
+            assert!(hb < 1e-9, "degree {p}: bound {hb}");
+            let hk = nurb_of(&hc).unwrap();
+            let (ha, hb_d) = (
+                hk.derivs(0.0, Side::Right, p - 1).unwrap(),
+                hk.derivs(1.0, Side::Left, p - 1).unwrap(),
+            );
+            for (order, (x, y)) in ha.iter().zip(&hb_d).enumerate() {
+                for (u, v) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
+                    assert!(
+                        (u - v).abs() <= 1e-8 * (1.0 + u.abs()),
+                        "degree {p}, deriv {order}: {x:?} vs {y:?}"
+                    );
+                }
+            }
+        }
+        let tri = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 8.0, 0.0]];
+        let (_, tb) = closed_ep_curve(&tri, 3).unwrap();
+        assert!(tb < 1e-11, "triangle cubic bound {tb}");
+
+        // Invalid inputs refused with Error::Argument.
+        assert_eq!(closed_ep_curve(&tri[..2], 2), Err(Error::Argument));
+        assert_eq!(closed_ep_curve(&tri, 0), Err(Error::Argument));
+        assert_eq!(closed_ep_curve(&tri, 4), Err(Error::Argument));
+        let repeated_close = [tri[0], tri[1], tri[2], tri[0]];
+        assert_eq!(closed_ep_curve(&repeated_close, 3), Err(Error::Argument));
+        let dup_adj = [tri[0], tri[0], tri[1], tri[2]];
+        assert_eq!(closed_ep_curve(&dup_adj, 3), Err(Error::Argument));
     }
 }

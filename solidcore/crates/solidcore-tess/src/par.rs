@@ -1,4 +1,5 @@
-//! Ordered parallel map over independent items (desktop only; the browser build runs serially).
+//! Ordered parallel map over independent items (on the desktop a Rayon pool; the browser build
+//! its worker pool through `solidcore_par`, or the calling thread without one).
 //! Each item runs under [`guard`], so a panic in one item is that item's error and never reaches
 //! the pool.
 
@@ -7,6 +8,7 @@ use crate::{Result, TessError};
 /// The stack of a thread that plans faces: the kernel's evaluator and its projections recurse,
 /// and the kernel asks for 8 MiB, a native main thread's stack, where Rust starts other threads
 /// with 2 MiB.
+#[cfg(not(target_arch = "wasm32"))]
 const STACK: usize = 8 << 20;
 
 thread_local! {
@@ -21,27 +23,49 @@ pub fn guarded() -> bool {
     GUARDED.with(std::cell::Cell::get) > 0
 }
 
+struct Depth;
+impl Drop for Depth {
+    #[inline(never)]
+    fn drop(&mut self) {
+        GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
+    }
+}
+
+#[inline(never)]
+fn guard_enter() -> Depth {
+    GUARDED.with(|g| g.set(g.get() + 1));
+    Depth
+}
+
+#[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+#[cold]
+#[inline(never)]
+fn guard_panic(what: &str, p: &(dyn std::any::Any + Send)) -> TessError {
+    let msg = p
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    TessError::Internal(format!("{what}: {msg}"))
+}
+
 /// `f`, with a panic in it caught and returned as [`TessError::Internal`] naming `what`.
 pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Depth;
-    impl Drop for Depth {
-        fn drop(&mut self) {
-            GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
-        }
+    let depth = guard_enter();
+    #[cfg(any(target_arch = "wasm32", panic = "abort"))]
+    {
+        let _ = what;
+        let r = f();
+        drop(depth);
+        r
     }
-    GUARDED.with(|g| g.set(g.get() + 1));
-    let depth = Depth;
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    drop(depth);
-    match r {
-        Ok(r) => r,
-        Err(p) => {
-            let msg = p
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            Err(TessError::Internal(format!("{what}: {msg}")))
+    #[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+    {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        drop(depth);
+        match r {
+            Ok(r) => r,
+            Err(p) => Err(guard_panic(what, &*p)),
         }
     }
 }
@@ -72,8 +96,16 @@ pub(crate) fn map<T: Sync, R: Send>(
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Vec<Result<R>> {
     let one = |item: &T| guard(what, || f(item));
+    // The browser build: over its worker pool where it has one (solidcore_par), else here.
     #[cfg(target_arch = "wasm32")]
-    let _ = parallel;
+    if parallel && items.len() > 1 && solidcore_par::threads() > 1 {
+        return solidcore_par::map(what, items, usize::MAX, &one)
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| Err(TessError::Internal(format!("{what}: a worker failed"))))
+            })
+            .collect();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
@@ -92,9 +124,56 @@ pub(crate) fn map<T: Sync, R: Send>(
     items.iter().map(one).collect()
 }
 
+/// Items from which [`runs`] shares one job's work out: a surface evaluation takes a good part of
+/// a microsecond, so this many keep a thread busy for milliseconds, and waking the pool costs
+/// tens of microseconds.
+pub(crate) const SHARED: usize = 4096;
+
+/// Items a thread takes at a time in [`runs`].
+const RUN: usize = 1024;
+
+/// `f` over the items `0..n` in runs of neighbours, the results in item order: on the pool where
+/// there are at least [`SHARED`] of them, else as one run on the calling thread. For the many
+/// small, independent questions of one big job (a face with a hundred thousand triangles), which
+/// would otherwise keep one thread busy while the others have nothing left to do. A run that
+/// panics on a worker is worked out again here, so the panic is the caller's own, as it would be
+/// without the pool.
+pub(crate) fn runs<R: Send>(
+    what: &'static str,
+    n: usize,
+    f: impl Fn(std::ops::Range<usize>) -> R + Sync,
+) -> Vec<R> {
+    if n < SHARED {
+        return vec![f(0..n)];
+    }
+    let mut parts = Vec::new();
+    let mut from = 0usize;
+    while from < n {
+        let to = from.saturating_add(RUN).min(n);
+        parts.push(from..to);
+        from = to;
+    }
+    let done = map(what, &parts, true, |part| Ok(f(part.clone())));
+    parts
+        .iter()
+        .zip(done)
+        .map(|(part, r)| r.unwrap_or_else(|_| f(part.clone())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runs cover every item once and come back in order, below the shared count, at it and
+    /// past a whole number of runs.
+    #[test]
+    fn runs_cover_every_item_once_in_order() {
+        for n in [0, 1, SHARED - 1, SHARED, SHARED + 1, 5 * RUN + 7] {
+            let seen: Vec<usize> = runs("test", n, Iterator::collect::<Vec<_>>).concat();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>(), "{n} items");
+        }
+    }
 
     #[test]
     fn keeps_order_and_errors() {

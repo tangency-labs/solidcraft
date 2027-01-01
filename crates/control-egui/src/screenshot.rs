@@ -57,9 +57,22 @@ impl Shots {
     /// (another macOS Space) presents no frame: that is said at once rather than after the
     /// deadline (#1677).
     pub fn request(&mut self, ctx: &egui::Context, path: Option<String>, reply: Sender<Value>, turn: Option<Arc<AtomicBool>>, now: f64) {
+        let _ = self.request_token(ctx, path, reply, turn, now);
+    }
+
+    /// Like [`Shots::request`], returning the issued token when the request was queued (or `None`
+    /// if the window was hidden and answered immediately).
+    pub fn request_token(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<String>,
+        reply: Sender<Value>,
+        turn: Option<Arc<AtomicBool>>,
+        now: f64,
+    ) -> Option<u64> {
         if hidden(ctx) {
             let _ = reply.send(json!({"ok": false, "hidden": true, "error": self.no_frame}));
-            return;
+            return None;
         }
         self.token += 1;
         let token = self.token;
@@ -68,6 +81,41 @@ impl Shots {
         }
         self.queued.push((token, now + 150.0, 0));
         self.pending.push((token, path, reply, now + 8000.0));
+        Some(token)
+    }
+
+    /// Refuse any in-flight screenshot for which `predicate(token)` returns a reply (for example
+    /// when a confined caller's active design changed before capture or collection, #26031).
+    pub fn refuse_matching(&mut self, mut predicate: impl FnMut(u64) -> Option<Value>) {
+        let turns = &mut self.turns;
+        let queued = &mut self.queued;
+        self.pending.retain(|(token, _, reply, _)| {
+            if let Some(response) = predicate(*token) {
+                turns.remove(token);
+                queued.retain(|(waiting, ..)| waiting != token);
+                let _ = reply.send(response);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Refuse any in-flight screenshot belonging to `turn` (for example when its tab moves to the
+    /// background, so the screenshot never captures another tab).
+    pub fn refuse_turn(&mut self, turn: &Arc<AtomicBool>, response: Value) {
+        let turns = &mut self.turns;
+        let queued = &mut self.queued;
+        self.pending.retain(|(token, _, reply, _)| {
+            if turns.get(token).is_some_and(|t| Arc::ptr_eq(t, turn)) {
+                turns.remove(token);
+                queued.retain(|(waiting, ..)| waiting != token);
+                let _ = reply.send(response.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Each frame: ask egui for the frames that are due, three frames after their request at the
@@ -93,10 +141,10 @@ impl Shots {
         }
     }
 
-    /// Each frame: answer the requests whose frame came, saving it with `save` (the reply), and
+    /// Each frame: answer the requests whose frame came, saving it with `save` (given the request's token; the reply), and
     /// those whose turn ended or that wait in vain. `others`: the app waits for frames of its own;
     /// then every frame that came this frame is handed back, for the app to take its own from.
-    pub fn collect(&mut self, ctx: &egui::Context, now: f64, others: bool, save: impl Fn(&ColorImage, Option<&str>) -> Value) -> Vec<Shot> {
+    pub fn collect(&mut self, ctx: &egui::Context, now: f64, others: bool, save: impl Fn(u64, &ColorImage, Option<&str>) -> Value) -> Vec<Shot> {
         // A screenshot requested in one tab must never return or save a frame of another.
         let turns = &mut self.turns;
         let queued = &mut self.queued;
@@ -120,7 +168,7 @@ impl Shots {
             if let Some(i) = self.pending.iter().position(|(t, ..)| t == token) {
                 let (_, path, reply, _) = self.pending.remove(i);
                 self.turns.remove(token);
-                let _ = reply.send(save(image, path.as_deref()));
+                let _ = reply.send(save(*token, image, path.as_deref()));
             }
         }
         // Hidden while waiting: no frame is coming.
@@ -140,9 +188,9 @@ impl Shots {
 
 /// `image` in the format `path`'s extension names (a PNG for `.png`).
 pub fn encode(image: &ColorImage, path: &str) -> Result<Vec<u8>, String> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let mut buf = Vec::with_capacity(w * h * 4);
-    for c in &image.pixels {
+    for c in image.pixels() {
         buf.extend_from_slice(&c.to_array());
     }
     let img = image::RgbaImage::from_raw(w as u32, h as u32, buf).ok_or("bad image")?;
@@ -177,7 +225,7 @@ mod tests {
         shots.queued.clear();
         let _ = shots.tx.send((1, pixel_image()));
         let _ = shots.tx.send((2, pixel_image()));
-        let save = |image: &ColorImage, path: Option<&str>| json!({"ok": true, "result": {"path": path, "width": image.size[0]}});
+        let save = |_: u64, image: &ColorImage, path: Option<&str>| json!({"ok": true, "result": {"path": path, "width": image.resolution()[0]}});
         let back = shots.collect(&ctx, 1.0, true, save);
         assert_eq!(back.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(answer.try_recv().ok(), Some(json!({"ok": true, "result": {"path": "a.png", "width": 4}})));
@@ -200,7 +248,7 @@ mod tests {
         let turn = Arc::new(AtomicBool::new(true));
         shots.request(&ctx, None, reply, Some(Arc::clone(&turn)), 0.0);
         turn.store(false, std::sync::atomic::Ordering::Relaxed);
-        shots.collect(&ctx, 1.0, false, |_, _| Value::Null);
+        shots.collect(&ctx, 1.0, false, |_, _, _| Value::Null);
         assert_eq!(answer.try_recv().ok(), Some(cancelled_chat_response()));
         assert!(shots.queued.is_empty() && shots.pending.is_empty());
     }
@@ -258,11 +306,11 @@ mod tests {
 
         frame(&ctx, false, |ctx| shots.request(ctx, None, reply.clone(), None, 0.0));
         frame(&ctx, false, |ctx| {
-            shots.collect(ctx, 1.0, false, |_, _| Value::Null);
+            shots.collect(ctx, 1.0, false, |_, _, _| Value::Null);
         });
         assert!(answer.try_recv().is_err(), "shown: still waiting");
         frame(&ctx, true, |ctx| {
-            shots.collect(ctx, 2.0, false, |_, _| Value::Null);
+            shots.collect(ctx, 2.0, false, |_, _, _| Value::Null);
         });
         assert_eq!(answer.try_recv().ok(), Some(json!({"ok": false, "error": NO_FRAME})));
         assert!(shots.pending.is_empty());
@@ -274,8 +322,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut shots = Shots::new(NO_FRAME);
         let _ = shots.tx.send((5, pixel_image()));
-        assert!(shots.collect(&ctx, 0.0, false, |_, _| Value::Null).is_empty());
-        assert!(shots.collect(&ctx, 1.0, true, |_, _| Value::Null).is_empty(), "the frame was dropped");
+        assert!(shots.collect(&ctx, 0.0, false, |_, _, _| Value::Null).is_empty());
+        assert!(shots.collect(&ctx, 1.0, true, |_, _, _| Value::Null).is_empty(), "the frame was dropped");
     }
 
     /// The saved bytes are the format the path names.

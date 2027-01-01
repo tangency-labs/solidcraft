@@ -505,4 +505,85 @@ mod tests {
         assert_ne!(original.ints, changed.ints);
         assert_eq!(original.values, changed.values);
     }
+
+    /// #20179: the fast-drop point test asks the face, not the cache build, whether to
+    /// test. On every `native_face` case whose face has loop uses, the record reports point
+    /// testing on, and every recorded point test (both probe slots) is the face's own
+    /// classification at the effective tolerance (the input's, or the face's zone
+    /// tolerance): inside or on (102 to 104) keeps the point, with the classifier's object.
+    /// Each expectation is derived here from the face; none is a recorded row.
+    #[test]
+    fn point_tests_on_faces_with_loops_are_the_face_classification() {
+        // the seven rows #20179 moved: each must be judged (a setup failure must not hide
+        // one) and have a probe the face culls
+        const MOVED: [&str; 7] = [
+            "native_face_bspline_editing_does_not_implant_trims",
+            "native_face_bspline_get_tree_after_editing_implants_trims",
+            "native_face_bspline_get_tree_editing_rebuilds_standalone",
+            "native_face_holed_plane_editing_keeps_standalone_flags",
+            "native_face_holed_plane_get_tree_after_editing_implants_trims",
+            "native_face_holed_plane_get_tree_editing_rebuilds_standalone",
+            "native_face_holed_plane_get_tree_unbuilt_editing",
+        ];
+        use solidcore::surface::surface_cache::face_context::FaceQueries;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fx: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("fixtures/surface.trim_srf_cache/native_faces.json")).unwrap(),
+        ).unwrap();
+        let mut culled_in: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let (mut faces, mut culled) = (0usize, 0usize);
+        for case in fx["cases"].as_array().unwrap() {
+            // every step fails the test by the case's name: a case that cannot run is not
+            // a case that passed
+            let name = case["name"].as_str().expect("a case name");
+            let spec = case["inputs"]
+                .get("native_face")
+                .unwrap_or_else(|| panic!("{name}: no native_face inputs"));
+            let raw = crate::fixtures::expand_inputs(&root, spec.clone())
+                .unwrap_or_else(|e| panic!("{name}: inputs: {e:?}"));
+            let input = parse(&raw).unwrap_or_else(|e| panic!("{name}: parse: {e:?}"));
+            let mut k = Kernel::default();
+            let built = crate::own_builder::read_as(&mut k, &input.path, false, false, false, &crate::own_builder::Conventions::TOPOLOGY_FIXTURE)
+                .unwrap_or_else(|e| panic!("{name}: read: {e:?}"));
+            let crate::own_builder::Built::Brep(b) = built else {
+                panic!("{name}: the read built no B-rep");
+            };
+            let mut brep = *b;
+            let mut occ = input.occurrence; let mut sel = None;
+            for (face, rec) in brep.faces().iter() {
+                let Some(sf) = rec.surface.as_ref() else { continue };
+                if sf.type_code() != i64::from(input.surface_type) { continue; }
+                if face_p4::upward_loopuses(&brep, face, false, None).unwrap().len() != input.loops as usize { continue; }
+                if occ == 0 { sel = Some(face); break; } occ -= 1;
+            }
+            let face = sel.unwrap_or_else(|| panic!("{name}: no face matches the selector"));
+            let flat = rust_record(&input, &mut brep, face)
+                .unwrap_or_else(|e| panic!("{name}: the record failed: {e:?}"));
+            if input.modified || !face_p4::has_loopuses(&brep, face).unwrap() {
+                continue;
+            }
+            faces += 1;
+            let mine = culled_in.entry(name.to_string()).or_insert(0);
+            assert_eq!(flat[13], 1.0, "{name}: point testing is on");
+            let handle_of = |e| Ok(e);
+            let q = PreparedFaceQueries::new(&brep, face, &handle_of).unwrap();
+            for (pi, p) in flat[HEADER..].chunks(PROBE).enumerate() {
+                let uv = Point2::new(p[2], p[3]);
+                let tol = if input.test_tol { p[4] } else { q.face_zone_tol_3d(EntityRef::Face(face)).unwrap() };
+                let (class, obj) = q.face_point_classify(&k, EntityRef::Face(face), uv, tol).unwrap();
+                let mut want = vec![SUCCESS, flag(matches!(class, 102..=104))];
+                object(&mut want, obj);
+                for off in [5usize, 13] {
+                    assert_eq!(&p[off..off + 4], &want[..], "{name} probe {pi} off {off}");
+                    if p[off + 1] == 0.0 { culled += 1; *mine += 1; }
+                }
+            }
+        }
+        for name in MOVED {
+            let n = culled_in.get(name).unwrap_or_else(|| panic!("{name}: not judged (setup failed or skipped)"));
+            assert!(*n > 0, "{name}: no probe is culled");
+        }
+        assert!(faces >= MOVED.len(), "{faces} faces with loop uses");
+        assert!(culled > 0, "no probe is culled");
+    }
 }

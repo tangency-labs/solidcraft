@@ -9,17 +9,18 @@
 //! camera takes (`navigation::device_camera`), so calibration, reassigned axes, invert, speed and
 //! the zoom direction all show. Pan and zoom are held so the boat never leaves its box.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::OnceLock;
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2};
-use solidcore_record::Vec3;
 use solidcraft_viewport::Camera;
 
 use crate::space_mouse::DeviceMotion;
 use solidcraft_theme::Tokens;
 
-const DATA: &[u8] = include_bytes!("../../../assets/models/test_boat.bin");
+const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/models/test_boat.bin"));
 
 /// The model: triangles in millimetres about its centre. Each vertex has its own normal (smooth
 /// where the surface is, split at creases); each triangle has the face normal and centre that the
@@ -90,9 +91,22 @@ pub(crate) fn model() -> Option<&'static Model> {
 
 /// Vertical field of view of the boat's camera.
 const FOV: f64 = 0.6;
-/// How near and far the boat's camera may be: nearest still shows the whole boat in the box.
-const NEAREST: f64 = 3.0;
+/// How far the boat's camera may be, in radii of the boat, in a box where that shows it whole.
 const FARTHEST: f64 = 12.0;
+
+/// The sine of half the angle the shorter side of a box spans, `aspect` wide for its height. A side
+/// of the view is a plane through the eye, so a sphere of radius `r` at `d` straight ahead is inside
+/// it where `d` times this sine is at least `r`, and moved by `m` in any direction where it is at
+/// least `r + m`.
+fn shorter_side(aspect: f64) -> f64 {
+    let shorter = if aspect.is_finite() { aspect.clamp(0.2, 1.0) } else { 1.0 };
+    ((FOV / 2.0).det_tan() * shorter).det_atan().det_sin()
+}
+
+/// How near the boat's camera may be: the whole boat still shows, however it is turned.
+fn nearest(radius: f64, aspect: f64) -> f64 {
+    radius / shorter_side(aspect)
+}
 
 /// The boat's view: a camera on the boat and when it was last drawn, so a page opened again starts
 /// afresh.
@@ -110,15 +124,24 @@ impl Boat {
 
 /// `motion` for `seconds` on the boat's camera in a box `aspect` wide for its height of `height`
 /// points, with pan and zoom held so a sphere of `radius` stays inside it.
-pub(crate) fn step(cam: &mut Camera, motion: crate::space_mouse::Motion, seconds: f64, height: f64, radius: f64, aspect: f64, free_orbit: bool) {
-    crate::navigation::device_camera(cam, motion, seconds, height, true, free_orbit, None, None);
+pub(crate) fn step(
+    cam: &mut Camera,
+    motion: crate::space_mouse::Motion,
+    seconds: f64,
+    height: f64,
+    radius: f64,
+    aspect: f64,
+    free_orbit: bool,
+    horizon_lock: bool,
+) {
+    crate::navigation::device_camera(cam, motion, seconds, height, true, free_orbit, horizon_lock, None, None);
     cam.fov = FOV;
     // Zoom within limits: the nearest still shows the whole boat in the shorter side of the box.
-    let shorter = aspect.min(1.0);
-    cam.distance = cam.distance.clamp(radius * NEAREST / shorter.max(0.2), radius * FARTHEST);
-    // Pan so the boat's centre stays where the whole boat is still inside: within the box less its radius.
-    let half = cam.distance * (FOV / 2.0).tan();
-    let room = (half * aspect.min(1.0) - radius).max(0.0);
+    let nearest = nearest(radius, aspect);
+    cam.distance = cam.distance.clamp(nearest, (radius * FARTHEST).max(nearest));
+    // Pan so the boat's centre stays where the whole boat is still inside. The view may turn after a
+    // pan, so the room is the same in every direction, towards the eye as well.
+    let room = (cam.distance * shorter_side(aspect) - radius).max(0.0);
     let off = cam.target.len();
     if off > room && off > 0.0 {
         cam.target = cam.target * (room / off);
@@ -163,7 +186,14 @@ pub(crate) fn project(model: &Model, cam: &Camera, rect: Rect) -> Frame {
 }
 
 /// Draws the boat in a box of `size` and moves it by this frame's motion. `boat` is the page's state.
-pub(crate) fn show(ui: &mut egui::Ui, boat: &mut Option<Boat>, motion: Option<DeviceMotion>, free_orbit: bool, size: egui::Vec2) -> Option<Rect> {
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    boat: &mut Option<Boat>,
+    motion: Option<DeviceMotion>,
+    free_orbit: bool,
+    horizon_lock: bool,
+    size: egui::Vec2,
+) -> Option<Rect> {
     let model = model()?;
     let t = Tokens::get();
     let now = ui.input(|i| i.time);
@@ -173,7 +203,7 @@ pub(crate) fn show(ui: &mut egui::Ui, boat: &mut Option<Boat>, motion: Option<De
     state.seen = now;
     if let Some(motion) = motion {
         let aspect = f64::from(rect.width()) / f64::from(rect.height().max(1.0));
-        step(&mut state.cam, motion.motion, motion.seconds, f64::from(rect.height()), model.radius, aspect, free_orbit);
+        step(&mut state.cam, motion.motion, motion.seconds, f64::from(rect.height()), model.radius, aspect, free_orbit, horizon_lock);
     }
     let painter = ui.painter_at(rect);
     painter.rect(rect, t.radius_sm, t.dialog_body, egui::Stroke::new(1.0, t.dialog_rule), egui::StrokeKind::Inside);

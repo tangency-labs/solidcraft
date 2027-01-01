@@ -40,8 +40,12 @@ solid edge does not become a sheet metal edge just by selecting Flange.
 
 #### Tips and common mistakes
 
-- **Do** use one edge flange feature for adjoining walls whose shared corners
-  should close together. Flanges made as separate features keep their own ends.
+- **Do** expect adjoining walls to meet at a shared corner in a rip: each is
+  cut back square, with the rule's gap between them, whether one feature or
+  separate features made them. Pick **Overlap** in the corner's card to have one
+  wall cover the other instead. To
+  keep a flange off a corner, set its **Start Set-back** or **End Set-back**
+  (`start_setback`/`end_setback`) under Advanced.
 - **Do** inspect warnings and the flat pattern; a relief that cannot fit may be
   left out with a warning.
 - **Don't** confuse height with sheet thickness. The rule owns thickness.

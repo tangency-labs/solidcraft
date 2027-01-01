@@ -19,6 +19,7 @@
 use solidcore::blend::fillet_section::section::{GnSectionFsg, GN_THUMBWEIGHT_EQUAL_AREA};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::math::Point2;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, KnotType};
 use solidcore::nurbs::b_spline_surface::{
@@ -270,7 +271,7 @@ fn the_circle_between_planes_is_the_ball_s() {
             let d = pb.evaluate_definition(&k, s, t, 1, 1).unwrap();
             let p = d[0][0];
             assert!((p.x - L * s).abs() < 1e-12, "{p:?}");
-            let r = ((p.y - R).powi(2) + (p.z - R).powi(2)).sqrt();
+            let r = (det::powi(p.y - R, 2) + det::powi(p.z - R, 2)).sqrt();
             assert!((r - R).abs() < 1e-12, "{s} {t}: {r}");
             assert!((d[1][0] - Vec3::new(L, 0.0, 0.0)).length() < 1e-12);
         }
@@ -299,19 +300,68 @@ fn a_row_of_points_solves_its_station_once() {
         (c.evaluations, c.solves, c.newton_steps, c.most_newton_steps),
         (12, 3, 9, 3)
     );
-    // a hit gives what a fresh solve gives: a copy (a new serial) solves afresh
-    let copy = pb.copy(&k);
-    let mut i = 0;
-    for s in [0.0, 0.37, 1.0] {
-        for t in [0.0, 0.25, 0.6, 1.0] {
-            let d = copy.evaluate_definition(&k, s, t, 2, 2).unwrap();
-            for (a, b) in d.iter().flatten().zip(first[i].iter().flatten()) {
-                assert_eq!(a, b);
+    // a copy (a new serial) has the same content: it takes the stations kept by content and solves
+    // none; without the content memos it solves its three afresh. Both give the same bits
+    let mut without = kernel();
+    without.memoize_curve_caches = false;
+    for (k, solves) in [(&k, 0), (&without, 3)] {
+        k.blend_counts.set(BlendCounts::default());
+        let copy = pb.copy(k);
+        let mut i = 0;
+        for s in [0.0, 0.37, 1.0] {
+            for t in [0.0, 0.25, 0.6, 1.0] {
+                let d = copy.evaluate_definition(k, s, t, 2, 2).unwrap();
+                let bits = |d: &[Vec<Vec3>]| -> Vec<[u64; 3]> {
+                    let of = |v: &Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+                    d.iter().flatten().map(of).collect()
+                };
+                assert_eq!(bits(&d), bits(&first[i]));
+                i += 1;
             }
-            i += 1;
         }
+        assert_eq!(k.blend_counts.get().solves, solves);
     }
-    assert_eq!(k.blend_counts.get().solves, 6);
+}
+
+/// Kernels on four threads that share their memos take each other's stations, and every one gives
+/// what a kernel without the memos gives, bit for bit. The blends differ in one thing at a time
+/// (the law, the support, the order), so a station taken for another blend's would show.
+#[test]
+fn kernels_that_share_stations_give_what_one_that_keeps_none_gives() {
+    let mut without = kernel();
+    without.memoize_curve_caches = false;
+    let blends = [
+        blend(&without, true, 1, 0.0, true),
+        blend(&without, true, 1, 0.0, false),
+        blend(&without, false, 1, 0.0, true),
+        blend(&without, true, 2, GN_THUMBWEIGHT_EQUAL_AREA, false),
+    ];
+    let ss: Vec<f64> = (0..=40).map(|i| f64::from(i) / 40.0).collect();
+    let want: Vec<Vec<u64>> = blends
+        .iter()
+        .flat_map(|pb| ss.iter().map(|&s| row_bits(&without, pb, s)))
+        .collect();
+    let memos = kernel().shared_memos();
+    let solved = |start: usize| {
+        let mut k = kernel();
+        k.share_memos(&memos);
+        let copies: Vec<_> = blends.iter().map(|pb| pb.copy(&k)).collect();
+        let n = want.len();
+        // (each thread begins elsewhere)
+        for at in (0..n).map(|i| (i + start) % n) {
+            let got = row_bits(&k, &copies[at / ss.len()], ss[at % ss.len()]);
+            assert_eq!(got, want[at], "at {at}");
+        }
+        k.blend_counts.get().solves
+    };
+    std::thread::scope(|scope| {
+        for start in [0, 41, 82, 123] {
+            let solved = &solved;
+            scope.spawn(move || solved(start));
+        }
+    });
+    // all are kept by now
+    assert_eq!(solved(0), 0);
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -812,6 +862,8 @@ fn a_plane_label_needs_the_plane_s_parametrisation() {
         }
         r.definition.supports[0] = SupportRecord::Nurbs {
             kind: SupportKindRecord::Plane,
+            revolution: None,
+            plane: None,
             form: NurbsSurfaceRecord {
                 u_degree: 2,
                 v_degree: 1,
@@ -991,8 +1043,9 @@ fn a_revolved_label_needs_the_form_s_parametrisation() {
             checked += 1;
         }
     }
-    // (the partial torus is a surface of revolution, no support label)
-    assert_eq!(checked, 8);
+    // (every curved face: the partial torus's revolved side is a torus too, its profile's
+    // analytic face since WR-448, and the round's)
+    assert_eq!(checked, 9);
 
     // a quarter cylinder of radius 2 about z from height 0 to 5, its quarter circle the
     // rational quadratic arc with end weights 1 and c^2 (c = 1 the circle's own
@@ -1139,8 +1192,9 @@ fn a_support_builds_from_its_own_label() {
             faces += 1;
         }
     }
-    // (the partial torus is a surface of revolution, no support label)
-    assert_eq!(faces, 7);
+    // (one curved analytic face per body: the partial torus's revolved side is a torus too,
+    // its profile's analytic face since WR-448, and its label builds it like the others')
+    assert_eq!(faces, 8);
 
     // a label off its form is still refused: the #2554 cone's radius changed by 1e-9,
     // which is far above the rounding of the recognition the old check compared against
@@ -1172,7 +1226,7 @@ fn turned_about_its_axis(label: AnalyticSupport, angle: f64) -> AnalyticSupport 
         | AnalyticSupport::Sphere { placement, .. }
         | AnalyticSupport::Torus { placement, .. } => placement,
     };
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (det::cos(angle), det::sin(angle));
     *p = Axis2Placement::new(
         p.origin(),
         p.x_axis() * c + p.y_axis() * s,
@@ -1242,7 +1296,7 @@ fn a_support_s_turned_frame_is_refused() {
 
         // a sphere's axis is unconstrained by its implicit equation too
         if let AnalyticSupport::Sphere { placement, radius } = label {
-            let (c, si) = (1e-6_f64.cos(), 1e-6_f64.sin());
+            let (c, si) = (det::cos(1e-6_f64), det::sin(1e-6_f64));
             let tilted = AnalyticSupport::Sphere {
                 placement: Axis2Placement::new(
                     placement.origin(),

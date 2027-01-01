@@ -1,0 +1,105 @@
+{
+ "case": "21936-chamfer-slot-edge-runs-on-into-slot-end-wall-0-4",
+ "area": "fillets",
+ "sources": [
+  "tangency-labs/solidcraft#21936",
+  "tangency-labs/solidcraft#18823"
+ ],
+ "what": "a 0.4 mm chamfer of only the slot edge of the #18823 test part (tangent_chain false), whose edge runs on smoothly into the wall's edge with the groove's round: past the slot's corner its contact line on the wall would run into the part behind the slot's end wall, so it is refused naming the distance at which that line reaches the corner",
+ "calls": [
+  {
+   "inputs": [
+    "b18"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b20"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b20"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b21"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "code": {
+    "call": "blend",
+    "kind": 6,
+    "operation": "blend::fillet_executive::session::finish"
+   },
+   "continued": true,
+   "error": "the blend is larger than its faces allow at the edge at (2.258, -9.311, 5.689); the largest distance that fits is 0.20762097711776734",
+   "inputs": [
+    "b21"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         1.9364755781971623,
+         -8.62135680834962,
+         6.378643191650378
+        ],
+        [
+         2.579351122989406,
+         -10.0,
+         5.0
+        ]
+       ],
+       "index": 29
+      }
+     ],
+     "points": [
+      [
+       2.2579133505932845,
+       -9.31067840417481,
+       5.689321595825189
+      ]
+     ],
+     "tolerance": 1.601781059358212
+    },
+    "kind": "chamfer",
+    "sizes": [
+     0.4
+    ],
+    "turn": "mitre"
+   },
+   "refused_as": "too large"
+  }
+ ],
+ "bodies": {
+  "b18": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "records": "21936-chamfer-slot-edge-runs-on-into-slot-end-wall-0-4.bodies.json.gz",
+ "result": [],
+ "expected": {
+  "method": "The #18823 test part: a 20 mm block (x -10..10) whose YZ profile (-10,0),(10,0),(10,15),(0,15),(-10,5) gives a 45 deg slope z = y + 15 for y < 0; a groove revolved about the sketch line from (y,z) (-18.8388,-0.3033) to (2.3744,20.9099), a cylinder of radius r = 2.99997 (the distance of the rectangle's far side) whose axis lies 2.49998 above the slope, so it cuts 0.5 deep and its edges on the slope lie at x = +-1.6583; those edges rounded R1 (the round's centre at x = +-1.93643, 1 under the slope: it touches the slope at |x| = 1.93643 and the cylinder at |x| = 1.45232); a slot cut up from z = 2 through the parallelogram (x,y) (3.2133,-11.3595), (5.0236,-11.3595), (3.1218,-7.2811), (1.3115,-7.2811). The chamfered edge E is the slot's inner wall (the vertical plane through (1.3115,-7.2811) and (3.2133,-11.3595), x = 1.3115 - 0.46632 (y + 7.2811)) meeting the slope: a line from (2.57935,-10,5) to V = (1.93643,-8.62136,6.37864), where the slope ends on the round's contact line. At V it runs on tangentially into the wall's edge with the round (both lie in the wall's plane, and the round is tangent to the slope there), then the wall's edge with the groove's cylinder, to the slot's corner C, where the wall meets the slot's end wall y = -7.2811 in a concave vertical edge. C is the lower crossing of the line x = 1.3115, y = -7.2811 with the cylinder: z = 7.438697. In the wall's plane C lies 0.2076210 from E's line (point-to-line distance, both in that plane). An equal chamfer of E alone, run on past V, keeps its section; its contact line on the wall is E's line moved d into the wall. The wall's top edge past V (round, then cylinder) falls below E's line by less than d all the way to C once d > 0.2076210: the contact line then reaches the vertical edge at C, where the wall meets the slot's end wall, which stands over it (the edge is concave): past C the chamfer would cut into the part behind the end wall, with no face to end on. So no such chamfer of 0.4 exists, and the refusal names the distance at which its contact line passes through C: 0.2076210 (bnoa measured the same corner, 0.20762).",
+  "outcome": "refused",
+  "refusal": "too large",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#21936",
+   "tangency-labs/solidcraft#18823"
+  ],
+  "what": "a 0.4 mm chamfer of only the slot edge of the #18823 test part (tangent_chain false), whose edge runs on smoothly into the wall's edge with the groove's round: past the slot's corner its contact line on the wall would run into the part behind the slot's end wall, so it is refused naming the distance at which that line reaches the corner"
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "why_not": [],
+ "ungraded": []
+}

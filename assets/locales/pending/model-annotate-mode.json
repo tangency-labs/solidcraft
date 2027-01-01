@@ -1,0 +1,50 @@
+{
+  "en": {
+    "FINISH ANNOTATE": "FINISH ANNOTATE",
+    "cmd.annotation.begin": "Annotate",
+    "cmd.annotation.cancel": "Cancel Annotate",
+    "cmd.annotation.finish": "Finish Annotate",
+    "help.annotation.cancel": "Leaves Annotate mode without keeping what changed in it: the design goes back to how it was when the mode began. Undo brings the work back.",
+    "help.annotation.finish": "Leaves Annotate mode, keeping everything done in it as one undo step."
+  },
+  "ar": {
+    "FINISH ANNOTATE": "إنهاء التعليقات التوضيحية",
+    "cmd.annotation.begin": "إضافة تعليقات توضيحية",
+    "cmd.annotation.cancel": "إلغاء التعليقات التوضيحية",
+    "cmd.annotation.finish": "إنهاء التعليقات التوضيحية",
+    "help.annotation.cancel": "يغادر وضع التعليقات التوضيحية دون الاحتفاظ بما تغيّر فيه: يعود التصميم كما كان عند بدء الوضع. يعيد التراجع العمل.",
+    "help.annotation.finish": "يغادر وضع التعليقات التوضيحية ويحتفظ بكل ما أُنجز فيه كخطوة تراجع واحدة."
+  },
+  "he": {
+    "FINISH ANNOTATE": "סיום הוספת הערות",
+    "cmd.annotation.begin": "הוספת הערות",
+    "cmd.annotation.cancel": "ביטול הוספת הערות",
+    "cmd.annotation.finish": "סיום הוספת הערות",
+    "help.annotation.cancel": "יוצא ממצב הוספת הערות בלי לשמור את מה שהשתנה בו: התכנון חוזר למצבו כשהמצב התחיל. ביטול פעולה מחזיר את העבודה.",
+    "help.annotation.finish": "יוצא ממצב הוספת הערות ושומר את כל מה שנעשה בו כצעד ביטול אחד."
+  },
+  "ja": {
+    "FINISH ANNOTATE": "注記を終了",
+    "cmd.annotation.begin": "注記",
+    "cmd.annotation.cancel": "注記をキャンセル",
+    "cmd.annotation.finish": "注記を終了",
+    "help.annotation.cancel": "注記モードを終了し、その中の変更を保持しません。デザインはモード開始時の状態に戻ります。元に戻すで作業を復元できます。",
+    "help.annotation.finish": "注記モードを終了し、その中で行ったすべてを1回の元に戻す操作として保持します。"
+  },
+  "vi": {
+    "FINISH ANNOTATE": "HOÀN TẤT CHÚ THÍCH",
+    "cmd.annotation.begin": "Chú thích",
+    "cmd.annotation.cancel": "Hủy chú thích",
+    "cmd.annotation.finish": "Hoàn tất chú thích",
+    "help.annotation.cancel": "Thoát chế độ chú thích mà không giữ những gì đã thay đổi: thiết kế trở lại như lúc bắt đầu chế độ. Hoàn tác sẽ mang công việc trở lại.",
+    "help.annotation.finish": "Thoát chế độ chú thích, giữ mọi thứ đã làm trong đó thành một bước hoàn tác."
+  },
+  "zh": {
+    "FINISH ANNOTATE": "完成标注",
+    "cmd.annotation.begin": "标注",
+    "cmd.annotation.cancel": "取消标注",
+    "cmd.annotation.finish": "完成标注",
+    "help.annotation.cancel": "退出标注模式且不保留其中的更改：设计回到进入该模式时的状态。撤销可恢复这些工作。",
+    "help.annotation.finish": "退出标注模式，并将其中完成的所有操作保留为一个撤销步骤。"
+  }
+}

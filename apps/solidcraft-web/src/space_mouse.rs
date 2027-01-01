@@ -7,7 +7,7 @@
 //! navigation takes them with 3DxWare's object-mode mapping, as the Linux app does without a
 //! profile.
 
-use solidcraft_ui_egui::space_mouse::{Axes, Calibration, FULL_SCALE, calibrated};
+use solidcraft_ui_egui::space_mouse::{Axes, Calibration, FULL_SCALE, Settle, moving_as_navigated};
 
 /// Logitech's vendor id, which older 3Dconnexion devices carry, and those devices' product ids
 /// (usb.ids). Logitech's own gamepads and wheels carry the same vendor id.
@@ -72,20 +72,23 @@ pub fn choose<T>(found: impl IntoIterator<Item = (Source, T)>) -> Option<T> {
 }
 
 /// Whether the cap is moving as the next frame will see it: through the device's calibration
-/// (as of the last frame) when it has one. The idle page wakes for a short-range device's push,
-/// and not for a device resting off zero; the wheel filter goes by the same.
-pub fn moving(axes: Axes, calibration: Option<Calibration>) -> bool {
-    calibrated(axes, calibration).moving()
+/// (as of the last frame) when it has one, through navigation's settle as the last frame left it,
+/// with the dead zone navigation reads it with (`moving_as_navigated`: only the calibration's own,
+/// for a calibrated device). The idle page wakes for a short-range device's push and for a gentle
+/// push past a calibrated dead zone, and not for a device resting off zero or a lean navigation has
+/// settled (#32226); the wheel filter goes by the same.
+pub fn moving(axes: Axes, calibration: Option<Calibration>, settle: Settle) -> bool {
+    moving_as_navigated(axes, calibration, settle, None)
 }
 
-/// The calibration as of the last frame, and the device it was for.
-pub type Cached = (Option<String>, Option<Calibration>);
+/// The calibration and navigation's settle as of the last frame, and the device they were for.
+pub type Cached = (Option<String>, Option<Calibration>, Settle);
 
 /// Whether the cap of `device` is moving, judged with the calibration kept from the last frame:
 /// `None` when that was for another device, so another's calibration never judges this one. The
 /// waker then lets a frame look, which brings the cache up to date.
 pub fn moving_as_cached(device: &Option<String>, axes: Axes, cached: &Cached) -> Option<bool> {
-    (*device == cached.0).then(|| moving(axes, cached.1))
+    (*device == cached.0).then(|| moving(axes, cached.1, cached.2))
 }
 
 /// Whether the idle page's timer redraws: when the cap is moving as the last frame's calibration
@@ -180,8 +183,9 @@ mod browser {
 
         pub fn logic(&self, app: &mut SolveApp, ctx: &egui::Context) {
             app.space_mouse.device.clone_from(&self.device);
-            *self.cached.borrow_mut() = (self.device.clone(), calibration(app));
             navigate_frame(app, ctx, DriverMapping::object_mode(), self.axes, self.seconds);
+            // After the frame: its settle is what the next frame starts from.
+            *self.cached.borrow_mut() = (self.device.clone(), calibration(app), app.space_mouse.settle);
         }
     }
 
@@ -216,6 +220,7 @@ mod browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_ui_egui::space_mouse::calibrated;
 
     #[test]
     fn recognises_3d_mice_in_each_browsers_ids() {
@@ -248,30 +253,46 @@ mod tests {
         // A short-range device: 15 of its 50 is under the raw dead zone, but 105 of 350 calibrated.
         let short = Calibration { dead_zone_share: 0.0, kind: Default::default(), axes: std::array::from_fn(|r| axis(r, 0, 50)) };
         let push = Axes { translation: [15, 0, 0], rotation: [0; 3] };
-        assert!(!push.moving() && moving(push, Some(short)));
+        assert!(!push.moving() && moving(push, Some(short), Settle::default()));
         // A device resting at 100 on every axis: past the raw dead zone, but at rest calibrated.
         let offset = Calibration { dead_zone_share: 0.0, kind: Default::default(), axes: std::array::from_fn(|r| axis(r, 100, 350)) };
         let resting = Axes { translation: [100; 3], rotation: [100; 3] };
-        assert!(resting.moving() && !moving(resting, Some(offset)));
+        assert!(resting.moving() && !moving(resting, Some(offset), Settle::default()));
         // Without a calibration, as read.
-        assert!(!moving(push, None) && moving(resting, None));
+        assert!(!moving(push, None, Settle::default()) && moving(resting, None, Settle::default()));
+        // A gentle push just past a calibrated dead zone moves the view, so it wakes the page too:
+        // the calibration took the dead zone off, and no second one is taken (#32226).
+        let full = Calibration { dead_zone_share: 0.0, kind: Default::default(), axes: std::array::from_fn(|r| axis(r, 0, 350)) };
+        let gentle = Axes { translation: [3, 0, 0], rotation: [0; 3] };
+        assert!(!gentle.moving() && moving(gentle, Some(full), Settle::default()));
+        // A lean on a return-to-centre cap that navigation has settled doesn't keep the page awake;
+        // a new push does (#32226).
+        let cap = Calibration { kind: solidcraft_ui_egui::space_mouse::Kind::ReturnToCenter, ..full };
+        let lean = Axes { translation: [14, 0, 0], rotation: [0; 3] };
+        let mut settle = Settle::default();
+        for _ in 0..30 {
+            settle.filter(calibrated(lean, Some(cap)).into(), 0.02);
+        }
+        assert!(moving(lean, Some(cap), Settle::default()), "a fresh lean");
+        assert!(!moving(lean, Some(cap), settle), "a settled lean");
+        assert!(moving(Axes { translation: [40, 0, 0], rotation: [0; 3] }, Some(cap), settle), "a new push");
         // Kept from the last frame: only for the device it was for.
         let (a, b) = (Some("web 256f:c63a".to_string()), Some("web 1234:5678".to_string()));
-        assert_eq!(moving_as_cached(&b, push, &(b.clone(), Some(short))), Some(true));
-        assert_eq!(moving_as_cached(&b, push, &(a.clone(), Some(offset))), None, "A's calibration doesn't judge B");
-        assert_eq!(moving_as_cached(&b, push, &(None, None)), None);
-        assert_eq!(moving_as_cached(&a, resting, &(a.clone(), None)), Some(true), "A was read without a calibration");
+        assert_eq!(moving_as_cached(&b, push, &(b.clone(), Some(short), Settle::default())), Some(true));
+        assert_eq!(moving_as_cached(&b, push, &(a.clone(), Some(offset), Settle::default())), None, "A's calibration doesn't judge B");
+        assert_eq!(moving_as_cached(&b, push, &(None, None, Settle::default())), None);
+        assert_eq!(moving_as_cached(&a, resting, &(a.clone(), None, Settle::default())), Some(true), "A was read without a calibration");
     }
 
     #[test]
     fn the_idle_page_wakes_once_for_a_device_change_and_stays_quiet_without_one() {
         let (a, b) = (Some("web 256f:c63a".to_string()), Some("web 1234:5678".to_string()));
         let still = Axes::default();
-        let last_frame_read_a: Cached = (a.clone(), None);
+        let last_frame_read_a: Cached = (a.clone(), None, Settle::default());
         assert!(!wakes(Some((a.clone(), still)), &last_frame_read_a), "A, at rest");
         assert!(wakes(Some((b.clone(), still)), &last_frame_read_a), "A to B: a frame looks at B");
         assert!(wakes(None, &last_frame_read_a), "A to none: a frame shows it's gone");
-        assert!(!wakes(None, &(None, None)), "none to none: quiet");
+        assert!(!wakes(None, &(None, None, Settle::default())), "none to none: quiet");
     }
 
     #[test]

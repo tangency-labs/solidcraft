@@ -1,0 +1,75 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "draft",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "angle": 0.3490658503988659,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 3
+            }
+          ],
+          "points": [
+            [
+              0.0,
+              11.0,
+              18.0
+            ]
+          ],
+          "tolerance": 2e-05
+        },
+        "neutral_normal": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "neutral_origin": [
+          0.0,
+          0.0,
+          36.0
+        ],
+        "pull": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  ],
+  "case": "3639-draft-split-cylinder-past-the-lower-rim",
+  "expected": {
+    "body_count": 1,
+    "faces": 5,
+    "source": "analytic",
+    "volume_mm3": 45053.297035
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "3639-draft-split-cylinder-past-the-lower-rim.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b2"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcore#3639"
+  ],
+  "what": "A radius 20.5 mm, height 36 mm cylinder with two cylindrical wall faces is clipped flat at y = 11 mm. Draft the flat 20 degrees about its top chord. At the lower rim the tilted plane misses the cylinder, but the edit keeps both wall faces and produces one closed solid. The reference volume integrates the circular section clipped by y <= 11 + (36 - z) tan(20 degrees)."
+}

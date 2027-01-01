@@ -22,7 +22,7 @@ const LOGO: &str = "drawing.title_block.logo";
 const LOGO_CONTRACT: TypedContract<LogoParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new(ADD, "Add Image", crate::checked!("drawing.image.add", add))
+    CommandSpec::new(ADD, "Add Image", crate::checked!("drawing.image.add", add)).begins_edit()
         .icon("new")
         .in_drawing()
         .doc_only()
@@ -63,7 +63,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id.map_err(|e| bad(ADD, e.to_string()))?;
     let new_file = new_file.map_err(|e| bad(ADD, e.to_string()))?;
     let image = read_file(ADD, &request.file, new_file)?;
-    let reply = AddResult { image: ids::encode(id), format: image.format.clone(), pixels: image.pixels, param_warnings: Vec::new() };
+    let reply = AddResult { image: ids::encode(id), format: image.format.clone(), pixels: image.shown_pixels(), param_warnings: Vec::new() };
     let rect_mm = request.rect_mm;
     s.edit_drawing(ADD, |d| {
         let shown = d.keep_file(image);

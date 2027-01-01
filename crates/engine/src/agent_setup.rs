@@ -22,13 +22,21 @@ pub struct Env {
     pub local_appdata: Option<PathBuf>,
     pub xdg_config: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub atomcode_home: Option<PathBuf>,
 }
 
 impl Env {
     pub fn from_process() -> Env {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("HOME").or_else(|| var("USERPROFILE"));
-        Env { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA"), xdg_config: var("XDG_CONFIG_HOME"), codex_home: var("CODEX_HOME") }
+        Env {
+            home,
+            appdata: var("APPDATA"),
+            local_appdata: var("LOCALAPPDATA"),
+            xdg_config: var("XDG_CONFIG_HOME"),
+            codex_home: var("CODEX_HOME"),
+            atomcode_home: var("ATOMCODE_HOME"),
+        }
     }
 
     /// `$XDG_CONFIG_HOME`, else `~/.config`.
@@ -58,12 +66,17 @@ enum Shape {
     OpenCode,
     /// Codex: `[mcp_servers.name]` with `command` and `args`, in `config.toml`.
     Codex,
+    /// Muse Code: `"mcpServers"` with `"type": "stdio"`; a new file also needs `"schema_version": 1`.
+    Muse,
+    /// AtomCode's `mcp.json`: as `McpServers`. An older file may name the list `"servers"`, and
+    /// AtomCode refuses a file that has both, so that list is used when it is there.
+    AtomCode,
 }
 
 impl Shape {
     fn list_key(self) -> &'static str {
         match self {
-            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot => "mcpServers",
+            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse | Shape::AtomCode => "mcpServers",
             Shape::VsCode => "servers",
             Shape::Zed => "context_servers",
             Shape::OpenCode => "mcp",
@@ -73,8 +86,8 @@ impl Shape {
 
     fn entry(self, exe: &str, args: &[&str]) -> Value {
         match self {
-            Shape::McpServers | Shape::Zed | Shape::Codex => json!({"command": exe, "args": args}),
-            Shape::ClaudeCode | Shape::VsCode => json!({"type": "stdio", "command": exe, "args": args}),
+            Shape::McpServers | Shape::Zed | Shape::Codex | Shape::AtomCode => json!({"command": exe, "args": args}),
+            Shape::ClaudeCode | Shape::VsCode | Shape::Muse => json!({"type": "stdio", "command": exe, "args": args}),
             Shape::Copilot => json!({"type": "local", "command": exe, "args": args, "tools": ["*"]}),
             Shape::OpenCode => {
                 let mut cmd = vec![exe];
@@ -92,9 +105,40 @@ struct Target {
 }
 
 /// The names `--client` takes.
-pub const CLIENTS: &[&str] = &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode"];
+pub const CLIENTS: &[&str] = &[
+    "opencode",
+    "claude-desktop",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini",
+    "copilot",
+    "windsurf",
+    "zed",
+    "vscode",
+    "muse",
+    "atomcode",
+    "antigravity",
+];
 
-/// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`.
+/// The command that starts the Flatpak's CLI from outside its sandbox, where `/app` does not exist.
+const FLATPAK: &str = "flatpak";
+
+/// What [`FLATPAK`] needs before the CLI's own arguments.
+const FLATPAK_RUN: [&str; 3] = ["run", "--command=solidcraft-cli", solidcraft_io::APP_ID];
+
+/// What the command `exe` needs before the CLI's own arguments.
+fn lead(exe: &str) -> &'static [&'static str] {
+    if exe == FLATPAK { &FLATPAK_RUN } else { &[] }
+}
+
+/// The arguments for the command `exe` that make it run the CLI with `args`.
+fn full_args<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
+    lead(exe).iter().chain(args).copied().collect()
+}
+
+/// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`, each with the
+/// CLI's own arguments ([`full_args`] adds what the command needs before them).
 fn servers(live: bool) -> Vec<(&'static str, Vec<&'static str>)> {
     let mut v = vec![("solidcraft", vec!["mcp"])];
     if live {
@@ -110,6 +154,43 @@ pub fn current_exe() -> Result<String, String> {
     Ok(plain_path(&exe.canonicalize().unwrap_or(exe)))
 }
 
+/// The first line AppRun puts under `#!/bin/sh` in the `solidcraft-cli` wrapper it writes
+/// (packaging/linux/AppRun).
+const APPIMAGE_WRAPPER_MARKER: &str = "# solidcraft-cli wrapper written by the SolidCraft AppImage";
+
+/// What to tell the user when [`lasting_cli`] finds nothing to register.
+pub const NO_LASTING_CLI: &str = "no lasting solidcraft-cli: this AppImage has not written its launcher in ~/.local/bin (desktop \
+integration is off, or another file is there), so no assistant was changed; see docs/mcp.md";
+
+/// The command to write into a client's configuration for the CLI at `cli`. An AppImage runs from
+/// a mount (`$APPDIR`) that goes away with the window, so a CLI inside it is replaced by the
+/// wrapper AppRun keeps in `~/.local/bin`, which starts the AppImage file itself (#26432). `None`:
+/// there is no such wrapper, so there is no path worth registering. A Flatpak's `/app` exists only
+/// inside its sandbox, so the assistants on the computer get [`FLATPAK`] instead (#6953).
+pub fn lasting_cli(cli: &str) -> Option<String> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if in_flatpak(cli, var("FLATPAK_ID").is_some()) {
+        return Some(FLATPAK.to_owned());
+    }
+    let bin = var("XDG_BIN_HOME").or_else(|| var("HOME").map(|h| h.join(".local/bin")));
+    lasting_in(cli, var("APPDIR").as_deref(), bin.as_deref())
+}
+
+/// Whether the CLI at `cli` is the one inside a Flatpak's sandbox.
+fn in_flatpak(cli: &str, sandboxed: bool) -> bool {
+    sandboxed && Path::new(cli).starts_with("/app")
+}
+
+fn lasting_in(cli: &str, appdir: Option<&Path>, bin: Option<&Path>) -> Option<String> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if !appdir.is_some_and(|d| real(Path::new(cli)).starts_with(real(d))) {
+        return Some(cli.to_owned());
+    }
+    let wrapper = bin?.join("solidcraft-cli");
+    let ours = std::fs::read_to_string(&wrapper).is_ok_and(|t| t.lines().any(|l| l == APPIMAGE_WRAPPER_MARKER));
+    ours.then(|| plain_path(&wrapper))
+}
+
 /// A path as text, without the `\\?\` prefix of a canonicalized Windows path.
 pub fn plain_path(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
@@ -119,8 +200,11 @@ pub fn plain_path(p: &Path) -> String {
     }
 }
 
-/// Claude Desktop's configuration folders: the regular one, and the Microsoft Store (MSIX)
-/// package's redirected copy on Windows.
+/// Claude Desktop's configuration folders: the regular one, and on Windows the Microsoft Store
+/// (MSIX) package's. That one has been in two places: the package's redirected copy of the regular
+/// folder, and `%LOCALAPPDATA%\Claude-Data\claude_<package-id>`, the folder a current package reads
+/// and its Edit config button opens (#20877). Every one that exists gets the entries, so whichever
+/// the installed version reads has them.
 fn claude_desktop_dirs(env: &Env) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(a) = &env.appdata {
@@ -146,6 +230,13 @@ fn claude_desktop_dirs(env: &Env) -> Vec<PathBuf> {
             .collect();
         pk.sort();
         dirs.extend(pk);
+    }
+    if let Some(l) = &env.local_appdata
+        && let Ok(rd) = std::fs::read_dir(l.join("Claude-Data"))
+    {
+        let mut data: Vec<PathBuf> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("claude_")).map(|e| e.path()).collect();
+        data.sort();
+        dirs.extend(data);
     }
     dirs
 }
@@ -213,6 +304,21 @@ fn detect(env: &Env, only: Option<&str>) -> Vec<Target> {
     if want("vscode") {
         add(&mut v, "vscode", vscode_dir(env), "mcp.json", Shape::VsCode);
     }
+    if want("muse") {
+        // Muse Code reads `$XDG_CONFIG_HOME/muse/settings.json`, else `~/.config/muse/settings.json`,
+        // on every system: https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/
+        add(&mut v, "muse", env.config_home().map(|c| c.join("muse")), "settings.json", Shape::Muse);
+    }
+    if want("atomcode") {
+        add(&mut v, "atomcode", env.atomcode_home.clone().or_else(|| env.in_home(".atomcode")), "mcp.json", Shape::AtomCode);
+    }
+    if want("antigravity") {
+        // Current Antigravity keeps global settings in `~/.gemini/config/mcp_config.json`;
+        // older installs used `~/.gemini/antigravity/mcp_config.json` (often symlinked to the
+        // new file after migration). Prefer `.gemini/config` so migrated installs get one target.
+        let dir = env.in_home(".gemini/config").filter(|d| d.is_dir()).or_else(|| env.in_home(".gemini/antigravity"));
+        add(&mut v, "antigravity", dir, "mcp_config.json", Shape::McpServers);
+    }
     v
 }
 
@@ -226,17 +332,20 @@ enum Verdict {
     Add,
     /// The entry is what setup would write.
     Same,
-    /// The entry is ours with an older path to the CLI: update it.
+    /// The entry is ours with an older command for the CLI: update it.
     Stale,
     /// Something the user wrote or changed: leave it.
     Custom,
 }
 
-/// Whether `command` runs a SolidCraft CLI (under this name or the pre-rename one).
+/// Whether `command` runs a SolidCraft CLI (under this name or the pre-rename one), or is the
+/// SolidCraft app's own executable. Older `mcp setup` runs under a package's launcher wrote the
+/// app's executable (`solidcraft.exe`), which opens the window instead of serving MCP (#29089):
+/// such an entry is ours and stale, so a later setup corrects it.
 fn is_solidcraft_cli(command: &str) -> bool {
     let name = command.rsplit(['/', '\\']).next().unwrap_or(command).to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "solidcraft-cli"
+    stem == "solidcraft-cli" || stem == "solidcraft"
 }
 
 /// The command and arguments of an entry, whether it spells them as `command` + `args` or as
@@ -256,24 +365,29 @@ fn command_and_args(entry: &Value) -> Option<(String, Vec<String>)> {
 fn judge(existing: Option<&Value>, exe: &str, args: &[&str]) -> Verdict {
     let Some(existing) = existing else { return Verdict::Add };
     let Some((cmd, got)) = command_and_args(existing) else { return Verdict::Custom };
-    if got != args {
-        return Verdict::Custom;
-    }
-    if cmd == exe {
+    if cmd == exe && got == full_args(exe, args) {
         Verdict::Same
-    } else if is_solidcraft_cli(&cmd) {
+    } else if (is_solidcraft_cli(&cmd) || cmd == FLATPAK) && got == full_args(&cmd, args) {
         Verdict::Stale
     } else {
         Verdict::Custom
     }
 }
 
-/// `existing` with its command replaced by `exe`, every other field kept.
-fn with_command(existing: &Value, exe: &str) -> Value {
+/// `existing` with its command replaced by `exe` running the CLI with `args`, every other field kept.
+fn with_command(existing: &Value, exe: &str, args: &[&str]) -> Value {
     let mut v = existing.clone();
+    let args = full_args(exe, args);
     match v.get_mut("command") {
-        Some(Value::Array(a)) if !a.is_empty() => a[0] = json!(exe),
-        Some(c) => *c = json!(exe),
+        Some(Value::Array(a)) => {
+            a.clear();
+            a.push(json!(exe));
+            a.extend(args.into_iter().map(Value::from));
+        }
+        Some(c) => {
+            *c = json!(exe);
+            v["args"] = json!(args);
+        }
         None => {}
     }
     v
@@ -466,11 +580,12 @@ enum Mode {
 /// Set the entries in the JSON text, in the object under the top-level `list_key`.
 fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode) -> Result<Vec<(&'static str, Change)>, String> {
     let mut out = Vec::new();
-    let key = shape.list_key();
     if text.trim().is_empty() {
-        *text = "{}\n".into();
+        // Muse Code refuses to start with a settings file that has no `schema_version`.
+        *text = if shape == Shape::Muse { "{\n  \"schema_version\": 1\n}\n".into() } else { "{}\n".into() };
     }
     let root = root_object(text)?;
+    let key = if shape == Shape::AtomCode && root.members.iter().any(|m| m.key == "servers") { "servers" } else { shape.list_key() };
     // The list object: found, or created holding nothing yet.
     let list_open = match root.members.iter().find(|m| m.key == key) {
         Some(m) if text.as_bytes().get(m.val.0) == Some(&b'{') => m.val.0,
@@ -483,7 +598,7 @@ fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode)
         }
     };
     for (name, args) in servers(live) {
-        let new = shape.entry(exe, &args);
+        let new = shape.entry(exe, &full_args(exe, &args));
         let obj = scan_object(text.as_bytes(), list_open, 0)?;
         let existing = obj.members.iter().find(|m| m.key == name);
         let parsed = existing.and_then(|m| serde_json::from_str::<Value>(text.get(m.val.0..m.val.1).unwrap_or_default()).ok());
@@ -504,7 +619,7 @@ fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode)
                 Change::Added
             }
             (Verdict::Stale, Some(m)) => {
-                let updated = with_command(parsed.as_ref().unwrap_or(&new), exe);
+                let updated = with_command(parsed.as_ref().unwrap_or(&new), exe, &args);
                 let indent = line_indent(text, m.val.0);
                 text.replace_range(m.val.0..m.val.1, &pretty_at(&updated, &indent));
                 Change::Updated
@@ -531,6 +646,7 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
         return Err("`mcp_servers` is not a table".into());
     }
     for (name, args) in servers(live) {
+        let toml_args = || value(full_args(exe, &args).into_iter().collect::<Array>());
         let existing = doc
             .get("mcp_servers")
             .and_then(|t| t.get(name))
@@ -554,11 +670,7 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
             Verdict::Add => {
                 let mut t = Table::new();
                 t["command"] = value(exe);
-                let mut a = Array::new();
-                for x in &args {
-                    a.push(*x);
-                }
-                t["args"] = value(a);
+                t["args"] = toml_args();
                 let servers = doc.entry("mcp_servers").or_insert_with(|| {
                     let mut t = Table::new();
                     t.set_implicit(true);
@@ -572,6 +684,9 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
             Verdict::Stale => {
                 if let Some(entry) = doc.get_mut("mcp_servers").and_then(|t| t.get_mut(name)) {
                     entry["command"] = value(exe);
+                    if let Some(a) = entry.get_mut("args").and_then(Item::as_array_mut) {
+                        set_lead(a, lead(exe), args.len());
+                    }
                 }
                 Change::Updated
             }
@@ -585,6 +700,23 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
         text.push('\n');
     }
     Ok(out)
+}
+
+/// Put `lead` before the last `own` values of `args`, in place of what is there. Those values keep
+/// the comments and line breaks around them.
+fn set_lead(args: &mut toml_edit::Array, lead: &[&str], own: usize) {
+    while args.len() > own {
+        args.remove(0);
+    }
+    for (i, a) in lead.iter().enumerate() {
+        args.insert(i, *a);
+    }
+    // One line reads `["run", "mcp"]`: a space between two values, none before the first.
+    for (i, v) in args.iter_mut().enumerate() {
+        if v.decor().prefix().and_then(|p| p.as_str()).is_none_or(|p| p.trim_matches(' ').is_empty()) {
+            v.decor_mut().set_prefix(if i == 0 { "" } else { " " });
+        }
+    }
 }
 
 /// The `command` and `args` of a TOML table, as JSON for `judge`.
@@ -694,6 +826,72 @@ pub fn setup(args: &[String], env: &Env, exe: &str) -> Result<(Vec<String>, bool
     Ok((lines, ok))
 }
 
+/// Where an assistant stands with SolidCraft's server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    /// The `solidcraft` entry is there, for this CLI.
+    Connected,
+    /// No `solidcraft` entry yet.
+    NotConnected,
+    /// The entry points at an older path to the CLI.
+    Outdated,
+    /// The user's own `solidcraft` entry: left alone.
+    Custom,
+    /// The file cannot be read or parsed: left alone.
+    Unreadable(String),
+}
+
+impl State {
+    /// Whether Connect has something to do.
+    pub fn connectable(&self) -> bool {
+        matches!(self, State::NotConnected | State::Outdated)
+    }
+}
+
+/// One assistant found on this machine (one configuration file of it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assistant {
+    /// The `--client` name.
+    pub client: &'static str,
+    pub file: PathBuf,
+    pub state: State,
+}
+
+/// Every assistant found now, with its state for the CLI at `exe`. Nothing is written. The same
+/// detection the start-up registration ([`quiet`]) and `mcp setup` use, run again on each call,
+/// so an assistant installed after SolidCraft is found.
+pub fn assistants(env: &Env, exe: &str) -> Vec<Assistant> {
+    detect(env, None)
+        .into_iter()
+        .map(|t| {
+            let state = match configure_file(&t, exe, false, true, Mode::Add) {
+                Ok((_, changes)) => match changes.iter().find(|(n, _)| *n == "solidcraft").map(|(_, c)| c) {
+                    Some(Change::Added) => State::NotConnected,
+                    Some(Change::Updated) => State::Outdated,
+                    Some(Change::Unchanged) => State::Connected,
+                    _ => State::Custom,
+                },
+                Err(e) => State::Unreadable(e),
+            };
+            Assistant { client: t.client, file: t.file, state }
+        })
+        .collect()
+}
+
+/// Add (or refresh) the `solidcraft` entry in one assistant's file, as [`assistants`] found it.
+pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<(), String> {
+    let t = detect(env, Some(client)).into_iter().find(|t| t.file == file).ok_or_else(|| format!("{client}: not found on this machine"))?;
+    configure_file(&t, exe, false, false, Mode::Add).map(|_| ())
+}
+
+/// The server entry to paste into an assistant [`assistants`] does not know, in the
+/// `mcpServers` form most of them read.
+pub fn snippet(exe: &str) -> String {
+    let args = json!(full_args(exe, &["mcp"]));
+    let exe = json!(exe);
+    format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{\n      \"command\": {exe},\n      \"args\": {args}\n    }}\n  }}\n}}\n")
+}
+
 /// What a quiet run did: the clients that got a new entry, and the ones that took one out.
 #[derive(Debug, Default, PartialEq)]
 pub struct Quiet {
@@ -776,6 +974,15 @@ mod tests {
         // Another program under that name: theirs.
         let other = r#"{"mcpServers": {"solidcraft": {"command": "node", "args": ["mcp"]}}}"#;
         assert_eq!(edit(other, Shape::McpServers).1, [("solidcraft", Change::Custom)]);
+        // The app's own executable, as `mcp setup` under a package's launcher wrote it (#29089):
+        // ours and stale, so it is corrected to the CLI.
+        for app in [r"C:\\Pkg\\solidcraft.exe", "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft"] {
+            let wrong = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{app}", "args": ["mcp"]}}}}}}"#);
+            let (t, c) = edit(&wrong, Shape::McpServers);
+            assert_eq!(c, [("solidcraft", Change::Updated)], "{app}");
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["mcpServers"]["solidcraft"]["command"], EXE, "{app}");
+        }
         // Already right: the text is untouched.
         let same = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{EXE}", "args": ["mcp"]}}}}}}"#);
         let (t, c) = edit(&same, Shape::McpServers);
@@ -793,6 +1000,88 @@ mod tests {
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!(v["mcp"]["solidcraft"]["command"], json!([EXE, "mcp"]));
         assert_eq!(v["mcp"]["solidcraft"]["enabled"], false);
+    }
+
+    #[test]
+    fn a_cli_inside_the_appimage_mount_is_registered_as_the_wrapper() {
+        let root = config_dir("appimage-cli");
+        let (appdir, bin) = (root.join(".mount_solidc"), root.join("bin"));
+        std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let inside = plain_path(&appdir.join("usr/bin/solidcraft-cli"));
+        // The file exists, as in a real mount: a missing one cannot be canonicalized.
+        std::fs::write(&inside, "").unwrap();
+        let lasting = |cli: &str| lasting_in(cli, Some(&appdir), Some(&bin));
+        assert_eq!(lasting(&inside), None, "no wrapper: nothing to register");
+        let wrapper = bin.join("solidcraft-cli");
+        std::fs::write(&wrapper, "#!/bin/sh\necho mine\n").unwrap();
+        assert_eq!(lasting(&inside), None, "a file the user put there is not ours");
+        std::fs::write(&wrapper, format!("#!/bin/sh\n{APPIMAGE_WRAPPER_MARKER}\n")).unwrap();
+        assert_eq!(lasting(&inside), Some(plain_path(&wrapper)));
+        assert_eq!(lasting(EXE), Some(EXE.to_owned()), "a CLI outside the mount stays");
+        assert_eq!(lasting_in(&inside, None, Some(&bin)), Some(inside.clone()), "not an AppImage");
+        assert!(include_str!("../../../packaging/linux/AppRun").contains(&format!("CLI_MARKER=\"{APPIMAGE_WRAPPER_MARKER}\"")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #6953: `/app/bin/solidcraft-cli` exists only inside the Flatpak's sandbox, so an assistant on
+    /// the computer could not start it. Every file form gets the command docs/mcp.md gives, an
+    /// entry with the sandbox's path is corrected, and turning it off takes the entry out.
+    #[test]
+    fn a_flatpak_is_registered_with_the_command_that_starts_it_from_outside() {
+        const INSIDE: &str = "/app/bin/solidcraft-cli";
+        assert!(in_flatpak(INSIDE, true));
+        assert!(!in_flatpak(INSIDE, false) && !in_flatpak(EXE, true) && !in_flatpak("/apple/solidcraft-cli", true));
+        let run = ["run", "--command=solidcraft-cli", "io.tangencylabs.solidcraft", "mcp"];
+
+        let mut t = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{INSIDE}", "args": ["mcp"], "env": {{"A": "1"}}}}}}}}"#);
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": "flatpak", "args": run, "env": {"A": "1"}}));
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Unchanged)]);
+        // Another install takes it over, as it does any other install's, and back; one with arguments
+        // of the user's own stays.
+        assert_eq!(edit_json(&mut t, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": EXE, "args": ["mcp"], "env": {"A": "1"}}));
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        for exe in [EXE, FLATPAK] {
+            let mut t = t.clone();
+            assert_eq!(edit_json(&mut t, Shape::McpServers, exe, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+        let mut mine = t.replace("\"mcp\"", "\"mcp\", \"--headless\"");
+        assert_eq!(edit_json(&mut mine, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Custom)]);
+
+        let mut t = format!(r#"{{"mcp": {{"solidcraft": {{"type": "local", "command": ["{INSIDE}", "mcp"], "enabled": false}}}}}}"#);
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        let whole = ["flatpak", "run", "--command=solidcraft-cli", "io.tangencylabs.solidcraft", "mcp"];
+        assert_eq!(v["mcp"]["solidcraft"], json!({"type": "local", "command": whole, "enabled": false}));
+
+        let mut fresh = String::new();
+        assert_eq!(edit_toml(&mut fresh, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Added)]);
+        let mut old = format!("[mcp_servers.solidcraft]\ncommand = \"{INSIDE}\"\nargs = [\"mcp\"]\n");
+        assert_eq!(edit_toml(&mut old, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        for t in [&mut fresh, &mut old] {
+            let doc: toml_edit::DocumentMut = t.parse().unwrap();
+            assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
+            assert_eq!(edit_toml(t, FLATPAK, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+
+        // Comments and line breaks in the arguments stay, there and back.
+        for args in ["[\"mcp\"] # keep", "[\n  # keep\n  \"mcp\", # this too\n]"] {
+            let src = format!("[mcp_servers.solidcraft]\ncommand = \"{EXE}\"\nargs = {args}\n");
+            let mut t = src.clone();
+            assert_eq!(edit_toml(&mut t, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            let doc: toml_edit::DocumentMut = t.parse().unwrap();
+            assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
+            assert_eq!(t.matches('#').count(), src.matches('#').count(), "{t}");
+            assert_eq!(edit_toml(&mut t, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            assert_eq!(t, src);
+        }
+
+        let v: Value = serde_json::from_str(&snippet(FLATPAK)).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": "flatpak", "args": run}}}));
     }
 
     #[test]
@@ -944,7 +1233,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
         std::fs::create_dir_all(h.join(".cursor")).unwrap();
         std::fs::create_dir_all(h.join(".gemini")).unwrap();
-        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
         let q = quiet(&env, EXE, false);
         assert_eq!(q.added, ["cursor", "gemini"]);
         let t = std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap();
@@ -959,5 +1249,128 @@ mod tests {
         assert_eq!(quiet(&env, EXE, true).removed, ["cursor", "gemini"]);
         assert!(!std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap().contains("solidcraft"));
         let _ = std::fs::remove_dir_all(&h);
+    }
+    #[test]
+    fn an_assistant_installed_after_the_first_run_is_found_and_connected() {
+        let h = std::env::temp_dir().join(format!("solidcraft-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&h);
+        std::fs::create_dir_all(h.join(".cursor")).unwrap();
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        // The start-up registration sets up what is there.
+        assert_eq!(quiet(&env, EXE, false).added, ["cursor"]);
+        // Muse Code is installed afterwards: the next look finds it, not yet set up.
+        std::fs::create_dir_all(h.join("xdg/muse")).unwrap();
+        let found = assistants(&env, EXE);
+        let states: Vec<(&str, State)> = found.iter().map(|a| (a.client, a.state.clone())).collect();
+        assert_eq!(states, [("cursor", State::Connected), ("muse", State::NotConnected)]);
+        let muse = &found[1];
+        assert_eq!(muse.file, h.join("xdg/muse/settings.json"));
+        assert!(muse.state.connectable() && !found[0].state.connectable());
+        assert!(!muse.file.exists(), "looking writes nothing");
+        connect(&env, EXE, "muse", &muse.file).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&muse.file).unwrap()).unwrap();
+        assert_eq!(v["schema_version"], 1, "Muse Code will not start without it");
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"type": "stdio", "command": EXE, "args": ["mcp"]}));
+        assert_eq!(assistants(&env, EXE)[1].state, State::Connected);
+        // An old path shows as outdated, and connecting refreshes it.
+        let cursor = h.join(".cursor/mcp.json");
+        std::fs::write(&cursor, std::fs::read_to_string(&cursor).unwrap().replace(EXE, "/gone/solidcraft-cli")).unwrap();
+        assert_eq!(assistants(&env, EXE)[0].state, State::Outdated);
+        connect(&env, EXE, "cursor", &cursor).unwrap();
+        assert_eq!(assistants(&env, EXE)[0].state, State::Connected);
+        // A file that does not parse is reported, not changed.
+        std::fs::write(&cursor, "{ nope").unwrap();
+        assert!(matches!(assistants(&env, EXE)[0].state, State::Unreadable(_)));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn an_existing_muse_settings_file_keeps_its_contents() {
+        let src = "{\n  \"schema_version\": 1,\n  \"model\": \"x\"\n}\n";
+        let (t, c) = edit(src, Shape::Muse);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!((v["schema_version"].clone(), v["model"].clone()), (json!(1), json!("x")));
+    }
+
+    #[test]
+    fn atomcode_is_found_in_its_home_folder() {
+        let h = config_dir("atomcode");
+        std::fs::create_dir_all(h.join(".atomcode")).unwrap();
+        std::fs::create_dir_all(h.join("moved")).unwrap();
+        let mut env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        for file in [".atomcode/mcp.json", "moved/mcp.json"] {
+            assert_eq!(quiet(&env, EXE, false).added, ["atomcode"], "{file}");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(h.join(file)).unwrap()).unwrap();
+            assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // ATOMCODE_HOME takes the place of ~/.atomcode.
+            env.atomcode_home = Some(h.join("moved"));
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn an_atomcode_file_never_gets_a_second_server_list() {
+        for list in ["servers", "mcpServers"] {
+            let src = format!("{{\n  // mine\n  \"{list}\": {{\n    \"other\": {{\"command\": \"o\"}}\n  }}\n}}\n");
+            let (mut t, c) = edit(&src, Shape::AtomCode);
+            assert_eq!(c, [("solidcraft", Change::Added)], "{list}");
+            let v: Value = serde_json::from_str(&t.replace("// mine", "")).unwrap();
+            assert_eq!(v, json!({list: {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // Removing gives back the file as it was.
+            assert_eq!(edit_json(&mut t, Shape::AtomCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+            assert_eq!(t, src);
+        }
+    }
+
+    #[test]
+    fn antigravity_is_found_in_its_config_folder() {
+        let h = config_dir("antigravity");
+        std::fs::create_dir_all(h.join(".gemini")).unwrap();
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        // Gemini CLI's folder alone does not detect Antigravity.
+        assert!(detect(&env, Some("antigravity")).is_empty());
+
+        // Legacy `~/.gemini/antigravity` alone is detected, written, and removed cleanly.
+        let legacy = h.join(".gemini/antigravity");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let legacy_file = legacy.join("mcp_config.json");
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {}}));
+
+        // When both `~/.gemini/config` and `~/.gemini/antigravity` exist, only `~/.gemini/config` is targeted.
+        let current = h.join(".gemini/config");
+        std::fs::create_dir_all(&current).unwrap();
+        let current_file = current.join("mcp_config.json");
+        let existing = json!({"mcpServers": {"other": {"command": "o"}}});
+        std::fs::write(&current_file, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+
+        let targets = detect(&env, Some("antigravity"));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].file, current_file);
+
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        // A second run changes nothing and names nobody.
+        assert_eq!(quiet(&env, EXE, false), Quiet::default());
+        // Removal removes `solidcraft` while keeping `"other"`.
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, existing);
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn the_snippet_for_other_assistants_is_an_mcp_servers_entry() {
+        let v: Value = serde_json::from_str(&snippet(EXE)).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
     }
 }

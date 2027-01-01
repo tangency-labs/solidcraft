@@ -25,7 +25,7 @@
 //!    that moves by more than ten times the integration accuracy (relative) is
 //!    reported as `drift (upstream writer): ...` with the values, not as a failure:
 //!    upstream's writer prints doubles in fixed format (`%.16f`) and its own round
-//!    trip moves them alike (bit for bit on the corpus; `plan/findings/corpus.parity--ascii-round-trip-volume-drift-is-upstreams-own-2026-10-23.md`, and the
+//!    trip moves them alike (bit for bit on the corpus; finding `corpus.parity--ascii-round-trip-volume-drift-is-upstreams-own-2026-10-23`, and the
 //!    `corpus.parity` difftest compares the C++ and Rust round trips). The model's
 //!    `roundtrip` is `pass`, that drift, or the first B-rep's failure
 //!    (`unported(<symbol>)` for a writer not ported yet).
@@ -528,7 +528,7 @@ fn round_trip(
         surface_key: &|_: FaceId| ObjectKey(0),
     };
     let mut all = Vec::new();
-    let mut data = BrepData::from_brep(b, &env, &mut all).map_err(describe)?;
+    let mut data = BrepData::from_brep(k, b, &env, &mut all).map_err(describe)?;
     let bytes = data
         .write_to_file_with_nurbs(k, FileType::Ascii)
         .map_err(describe)?;

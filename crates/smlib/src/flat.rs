@@ -111,6 +111,15 @@ pub const VERTEX_TOLERANCE: i32 = 165;
 /// The definitions counted in `FACE_DEFINITION_REAL_COUNT`, packed in face order: a ball patch's
 /// sphere's centre x, y, z and radius.
 pub const FACE_DEFINITION_REALS: i32 = 166;
+/// This crate's plane Y axis (not in smlib.h), carried between import, core/convert and export.
+pub const FACE_PLANE_Y_AXIS: i32 = 167;
+/// The Y axes of circle and ellipse edges (not in smlib.h), one per edge of that kind or none at
+/// all. An axis and a reference direction give Y only to rounding, and a body's circles moved by
+/// it each time the body was read.
+pub const EDGE_CIRCLE_Y_AXIS: i32 = 168;
+pub const EDGE_ELLIPSE_Y_AXIS: i32 = 169;
+pub const WIRE_EDGE_CIRCLE_Y_AXIS: i32 = 170;
+pub const WIRE_EDGE_ELLIPSE_Y_AXIS: i32 = 171;
 /// The largest EDGE_TOLERANCE or VERTEX_TOLERANCE import takes (smlib.h: "at most 1").
 pub const MAX_TOLERANCE: f64 = 1.0;
 /// `SMLIB_FLAT_MAX_LEN`: no array is longer.

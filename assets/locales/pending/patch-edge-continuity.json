@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.patch_edge_continuity": "Continuity by edge"
+  },
+  "ar": {
+    "ui.patch_edge_continuity": "الاستمرارية لكل حافة"
+  },
+  "ca": {
+    "ui.patch_edge_continuity": "Continuïtat per aresta"
+  },
+  "cs": {
+    "ui.patch_edge_continuity": "Spojitost podle hrany"
+  },
+  "de": {
+    "ui.patch_edge_continuity": "Stetigkeit je Kante"
+  },
+  "es": {
+    "ui.patch_edge_continuity": "Continuidad por arista"
+  },
+  "fi": {
+    "ui.patch_edge_continuity": "Jatkuvuus särmittäin"
+  },
+  "fr": {
+    "ui.patch_edge_continuity": "Continuité par arête"
+  },
+  "he": {
+    "ui.patch_edge_continuity": "רציפות לפי קצה"
+  },
+  "it": {
+    "ui.patch_edge_continuity": "Continuità per spigolo"
+  },
+  "ja": {
+    "ui.patch_edge_continuity": "エッジごとの連続性"
+  },
+  "ka": {
+    "ui.patch_edge_continuity": "უწყვეტობა წიბოს მიხედვით"
+  },
+  "ko": {
+    "ui.patch_edge_continuity": "모서리별 연속성"
+  },
+  "lv": {
+    "ui.patch_edge_continuity": "Nepārtrauktība pa šķautnēm"
+  },
+  "pl": {
+    "ui.patch_edge_continuity": "Ciągłość dla każdej krawędzi"
+  },
+  "ru": {
+    "ui.patch_edge_continuity": "Непрерывность по рёбрам"
+  },
+  "sr": {
+    "ui.patch_edge_continuity": "Непрекидност по ивици"
+  },
+  "tr": {
+    "ui.patch_edge_continuity": "Kenara göre süreklilik"
+  },
+  "uk": {
+    "ui.patch_edge_continuity": "Неперервність за ребрами"
+  },
+  "vi": {
+    "ui.patch_edge_continuity": "Tính liên tục theo cạnh"
+  },
+  "zh": {
+    "ui.patch_edge_continuity": "按边设置连续性"
+  }
+}

@@ -25,6 +25,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
@@ -238,15 +239,14 @@ fn issue_398_closed_shell() {
     ));
 }
 
-/// The open-top shell with `shell_edges_on_analytics_exact` (WR-545) on as well, as the
-/// SolidCraft rig runs shell/1525: `make_edges_on_analytics_exact` intersects the result's
+/// The open-top shell, as the SolidCraft rig runs shell/1525, checked on the exact edges the
+/// shell now always ends with (WR-545): `make_edges_on_analytics_exact` intersects the result's
 /// face-owned surfaces through its face services (the fork reaches each face through
 /// `SmSurface::GetFace`); without them it failed with `Unported(topology.face_p2)`. The
 /// fork (tangency-labs/smlib 68fb9162) gives 51 faces, V = 13701.7343.
 #[test]
 fn issue_398_open_top_shell_with_edges_on_analytics_exact() {
     let (mut k, b) = part_with(true);
-    k.fixes.shell_edges_on_analytics_exact = true;
     let mut got = shell_of(&mut k, b, true).unwrap();
     assert!(brep_is_manifold_solid(&got).unwrap());
     let v = volume(&k, &mut got).unwrap();
@@ -341,7 +341,6 @@ fn issue_398_open_top_shell_floor_meets_the_corner_cones_in_exact_circles() {
     let mut k = Kernel::default();
     k.fixes.fillet_chamfer_cone_on_arc = true;
     let b = part(&mut k);
-    k.fixes.shell_edges_on_analytics_exact = true;
     let mut got = shell_of(&mut k, b, true).unwrap();
     assert!(brep_is_manifold_solid(&got).unwrap());
     let floor = planar_faces_at(&k, &got, 2, 2.0);
@@ -373,7 +372,7 @@ fn issue_398_open_top_shell_floor_meets_the_corner_cones_in_exact_circles() {
         circles += 1;
         for i in 0..=32 {
             let p = at(i);
-            let off = (p.x - ax).hypot(p.y - ay) - radius;
+            let off = det::hypot(p.x - ax, p.y - ay) - radius;
             assert!(
                 (p.z - 2.0).abs() <= 1e-11 && off.abs() <= 1e-11,
                 "edge {e:?} at {p:?}: z - 2 = {:e}, r off {off:e}",
@@ -383,7 +382,7 @@ fn issue_398_open_top_shell_floor_meets_the_corner_cones_in_exact_circles() {
     }
     assert_eq!(circles, 4, "one circle at each corner");
     let d = 3.0 + 2.0 * SQRT_2;
-    let floor_area = (50.0 - 2.0 * d).powi(2) - (4.0 - PI) * (10.0 - d).powi(2);
+    let floor_area = det::powi(50.0 - 2.0 * d, 2) - (4.0 - PI) * det::powi(10.0 - d, 2);
     let area = face_area(&k, &mut got, floor[0], 1e-12).unwrap();
     assert!(
         (area - floor_area).abs() <= 1e-10 * floor_area,

@@ -1,0 +1,41 @@
+{
+  "id": "drill",
+  "name": "Peck drill",
+  "version": "1.0.0",
+  "capabilities": ["commands@0.2", "ui@0.1"],
+  "runtime": {
+    "module": "plugin.wasm",
+    "commands": [],
+    "entries": ["set-peck", "set-coolant", "set-depth", "set-feed", "preview", "post"],
+    "ui": {
+      "ui_version": 2,
+      "panels": [{
+        "id": "main",
+        "title": "Peck drill",
+        "zones": ["right"],
+        "layout": {
+          "root": 0,
+          "nodes": [{"widget": {"controls": {"root":
+            {"control": "column", "id": "drill", "children": [
+              {"control": "label", "id": "title", "text": "Peck drilling", "role": "heading"},
+              {"control": "label", "id": "count", "text": {"bind": "/count"}},
+              {"control": "label", "id": "status", "text": {"bind": "/status"}, "role": "note"},
+              {"control": "line", "id": "mode", "children": [
+                {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set-peck"},
+                {"control": "checkbox", "id": "coolant", "label": {"bind": "/coolant-label"}, "on_change": "set-coolant"}
+              ]},
+              {"control": "slider", "id": "depth", "label": "Peck depth", "min": 0.5, "max": 10, "step": 0.5,
+               "value": {"bind": "/depth"}, "on_change": "set-depth"},
+              {"control": "slider", "id": "feed", "label": {"bind": "/feed-label"}, "value": 3, "on_change": "set-feed"},
+              {"control": "label", "id": "hint", "text": "Retracts fully after each peck.", "role": "hint"},
+              {"control": "line", "id": "actions", "children": [
+                {"control": "button", "id": "preview", "label": "Preview", "tone": "normal", "enabled": {"bind": "/ready"}, "on_press": "preview"},
+                {"control": "button", "id": "post", "label": "Post", "tone": "primary", "enabled": true, "on_press": "post"}
+              ]}
+            ]}
+          }}}]
+        }
+      }]
+    }
+  }
+}

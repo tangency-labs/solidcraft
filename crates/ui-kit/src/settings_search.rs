@@ -47,6 +47,8 @@ struct NavStore {
 pub struct Reveal {
     pub page: usize,
     pub label: String,
+    /// When the outline ends, in milliseconds on egui's input clock (`InputState::time`). NaN
+    /// until the row is first drawn, which starts the outline's time.
     pub until: f64,
     /// What the outlined row's name starts with: `{prefix}:revealed`.
     pub prefix: String,
@@ -546,16 +548,27 @@ pub fn hidden_response(ui: &mut Ui) -> Response {
     child.allocate_response(Vec2::ZERO, Sense::hover())
 }
 
-pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+#[inline(never)]
+pub(crate) fn begin_hidden(ui: &mut Ui, salt: &str) -> Ui {
     with(ui, |state| state.hiding = state.hiding.saturating_add(1));
-    let mut child = ui.new_child(
+    ui.new_child(
         UiBuilder::new()
             .invisible()
             .id_salt(("prefs-search-hidden", salt))
             .max_rect(Rect::from_min_size(egui::pos2(0.0, -10_000.0), vec2(480.0, 800.0))),
-    );
-    let result = add(&mut child);
+    )
+}
+
+#[inline(never)]
+pub(crate) fn end_hidden(ui: &mut Ui) {
     with(ui, |state| state.hiding = state.hiding.saturating_sub(1));
+}
+
+#[inline]
+pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = begin_hidden(ui, salt);
+    let result = add(&mut child);
+    end_hidden(ui);
     result
 }
 
@@ -586,7 +599,15 @@ fn text_matches(query: &str, text: &str) -> bool {
     setting_score(query, text) > 0
         || setting_score(&solidcraft_ui_text::bidi::visual(query), text) > 0
         || english_hit(query, text)
-        || keywords(text).iter().any(|word| setting_score(query, word) > 0)
+        || keywords(text).iter().any(|word| keyword_matches(query, word))
+}
+
+fn keyword_matches(query: &str, keyword: &str) -> bool {
+    // Keep "Box" searches for placed features from matching the end of "spinbox".
+    if keyword == "spinbox" {
+        return query.chars().count() >= 2 && keyword.starts_with(&fold(query));
+    }
+    setting_score(query, keyword) > 0
 }
 
 /// Prefix, the start of a word, or a run of at least three characters. Scattered letters are not
@@ -650,11 +671,41 @@ fn keywords(text: &str) -> &'static [&'static str] {
         return sketch;
     }
     match fold(text).as_str() {
+        "file size limits" => &["largest file to open"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
-        "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
+        "show arrow buttons in value fields" => &[
+            "use arrow buttons and up/down keys",
+            "pfeiltasten",
+            "step values with arrows and wheel",
+            "step values with the arrow keys and the wheel",
+            "spinbox",
+            "spinner",
+            "arrow keys",
+            "stepper",
+            "increment",
+            "decrement",
+            "number field",
+            "numeric input",
+            "arrows",
+            "pfeile",
+            "inkrement",
+            "zahlenfeld",
+        ],
+        "change values with the mouse wheel" => &["mausrad", "wheel stepping"],
         "show values beside their handles" => &["show values beside their handles in the view"],
         "files from unknown programs" => &["for files from unknown programs"],
-        "hide the origin folder in new designs" => &["hide origin by default"],
+        "origin visibility" => &["hide origin by default", "hide the origin folder in new designs"],
         "update changed links when a tab comes back" => &["update changed linked designs when a tab comes back"],
         "double-click a component to activate it" => &["double-click a component to activate it, or to edit a linked one in place"],
         "insert design lists open designs first" => &["insert design lists the designs open in other tabs first"],
@@ -685,7 +736,14 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "anti-aliasing" | "antialiasing" => &["antialiasing", "msaa"],
         "curved surfaces" => &["display quality"],
         "perspective" => &["perspective view"],
-        "quick measurement" => &["quick measurement in the view's corner"],
+        "quick measurement" => &[
+            "quick measurement in the view's corner",
+            "quickmeasure",
+            "measure on selection",
+            "edge length",
+            "selection measurements",
+            "automatic measurement",
+        ],
         "analysis" => &["show viewport analysis status"],
         "section" => &["show viewport section status"],
         "live details" => &["live viewport details"],
@@ -771,7 +829,7 @@ fn english_hit(query: &str, shown: &str) -> bool {
             lines.iter().any(|english| {
                 setting_score(query, english) > 0
                     || keywords(english).iter().any(|word| {
-                        setting_score(query, word) > 0
+                        keyword_matches(query, word)
                             // The old label of a renamed setting, as the language wrote it.
                             || translated.get(&word.to_lowercase()).is_some_and(|legacy| legacy.iter().any(|text| setting_score(query, text) > 0))
                     })
@@ -874,21 +932,44 @@ pub fn set_reveal(ctx: &Context, reveal: Option<Reveal>) {
     });
 }
 
+/// The reveal the context holds: the window's copy, with the outline's time once its row drew.
+pub fn current_reveal(ctx: &Context) -> Option<Reveal> {
+    ctx.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID)))
+}
+
 pub fn reveal_for(page: usize, label: &str, prefix: &str) -> Reveal {
-    Reveal { page, label: label.to_string(), until: now_ms() + REVEAL_MS, prefix: prefix.to_string() }
+    Reveal { page, label: label.to_string(), until: f64::NAN, prefix: prefix.to_string() }
 }
 
 impl Reveal {
-    /// Whether the outline's time is up, on the same clock that set [`Reveal::until`].
-    pub fn expired(&self) -> bool {
-        now_ms() > self.until
+    /// Start the outline's time at `now_ms` on egui's input clock, if it hasn't started.
+    pub fn start(&mut self, now_ms: f64) {
+        if self.until.is_nan() {
+            self.until = now_ms + REVEAL_MS;
+        }
+    }
+
+    /// Whether the outline's time is up at `now_ms` on egui's input clock. One whose time has not
+    /// started (NaN) is not.
+    pub fn expired(&self, now_ms: f64) -> bool {
+        now_ms > self.until
     }
 }
 
 /// Scroll the opened setting into view and outline it until [`Reveal::until`].
 pub fn follow(ui: &Ui, label: &str, rect: Rect) {
-    let Some(reveal) = ui.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID))) else { return };
-    if reveal.expired() || fold(label) != fold(&reveal.label) {
+    let Some(mut reveal) = ui.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID))) else { return };
+    if fold(label) != fold(&reveal.label) {
+        return;
+    }
+    // egui's clock, not the wall's: a slow frame (a loaded machine, a test's harness) still shows
+    // the outline for its frames, and the outline's time starts when the row first draws.
+    let now = ui.input(|i| i.time) * 1000.0;
+    if reveal.until.is_nan() {
+        reveal.start(now);
+        ui.data_mut(|data| data.insert_temp(Id::unique(REVEAL_ID), reveal.clone()));
+    }
+    if reveal.expired(now) {
         return;
     }
     let page = with(ui, |state| state.page_index);
@@ -901,12 +982,6 @@ pub fn follow(ui: &Ui, label: &str, rect: Rect) {
     solidcraft_ui_registry::publish_handle(&format!("{}:revealed", reveal.prefix), rect.center());
 }
 
-/// Wall clock in milliseconds, for how long a reveal stays outlined.
-fn now_ms() -> f64 {
-    use web_time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,13 +990,34 @@ mod tests {
     const PAGE_LAYOUT: usize = 2;
     const PAGE_GRAPHICS: usize = 3;
 
+    #[test]
+    fn file_size_limits_keep_the_old_names_and_distinguish_the_import_field() {
+        let import = "File size limits: STEP and import";
+        let design = "File size limits: Design";
+        for query in ["size", "limit", "file", "largest file to open"] {
+            assert!(matches_text(query, &[import]) && matches_text(query, &[design]), "{query}");
+        }
+        for query in ["STEP", "import", "import limit", "memory limit", "largest file to open: step", "FCStd"] {
+            assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
+        }
+        assert!(matches_text("largest file to open: design", &[design]));
+    }
+
+    #[test]
+    fn spinbox_alias_matches_prefixes_but_not_box() {
+        let labels = &["Show arrow buttons in value fields"];
+        assert!(matches_text("Spinb", labels));
+        assert!(matches_text("Spinbox", labels));
+        assert!(!matches_text("Box", labels));
+    }
+
     /// A renamed setting is still found by its old label in the user's language, not only in English.
     #[test]
     fn search_finds_a_renamed_setting_by_its_old_localized_label() {
         // The kit's own test catalog holds the setting's current and former labels.
         crate::test_support::install_catalog();
         let _language = solidcraft_ui_text::scope("de");
-        let label = solidcraft_ui_text::tr("prefs.sketch.state_icons");
+        let label = solidcraft_ui_text::tr_by_id("prefs.sketch.state_icons");
         assert!(matches_text("Skizzensymbole", &[label]), "{label} is the former Skizzensymbole in der Farbe ihres Zustands");
         assert!(!matches_text("Qqqq", &[label]));
     }
@@ -988,6 +1084,34 @@ mod tests {
                 };
                 assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), Some(response.rect.center()));
             });
+            // Past its time on egui's frame clock, the row draws on with no outline and no handle.
+            set_reveal(
+                &ctx,
+                Some(Reveal { page: PAGE_LAYOUT, label: "Quality".into(), until: ctx.input(|i| i.time) * 1000.0 - 1.0, prefix: "prefs".into() }),
+            );
+            solidcraft_ui_registry::clear_handles();
+            crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
+                let _search = begin(ui, "", "prefs");
+                begin_page(ui, PAGE_LAYOUT, "Layout");
+                let card = Card {
+                    label: "Quality",
+                    sub: None,
+                    selected: false,
+                    enabled: false,
+                    options: None,
+                    check: false,
+                    aspect: 1.0,
+                    figure: &|_, _| {},
+                };
+                let response = match kind {
+                    0 => crate::picture_card(ui, &card, 100.0),
+                    1 => crate::toggle_tile(ui, &card, 100.0),
+                    2 => crate::preset_card(ui, "Quality", "", false, false, &|_, _, _| {}, 100.0),
+                    _ => crate::settings_chip(ui, "Quality", Default::default()),
+                };
+                assert!(!response.clicked());
+            });
+            assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), None, "the outline's time is up");
         }
     }
 

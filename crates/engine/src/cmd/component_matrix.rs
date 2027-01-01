@@ -3,6 +3,7 @@
 //! orthonormalised; a scale, shear or mirror is refused with the reason (a mirror is
 //! `solid.mirror`'s, not a placement's).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
 
@@ -70,6 +71,30 @@ pub fn with_exprs(v: &Value, mut eval: impl FnMut(&str) -> std::result::Result<f
     Ok((Value::Array(out), kept))
 }
 
+/// Raw trimmed text for any string entries in `matrix`'s translation column (preserving both
+/// parameter expressions and unit-qualified literals for `CapturePosition`).
+pub fn translation_exprs(v: &Value) -> [Option<String>; 3] {
+    let mut exprs: [Option<String>; 3] = Default::default();
+    let Some(a) = v.as_array() else {
+        return exprs;
+    };
+    let rows = a.iter().all(Value::is_array);
+    if rows {
+        for (i, slot) in exprs.iter_mut().enumerate() {
+            if let Some(s) = a.get(i).and_then(Value::as_array).and_then(|r| r.get(3)).and_then(Value::as_str) {
+                *slot = Some(s.trim().to_string());
+            }
+        }
+    } else {
+        for (i, slot) in exprs.iter_mut().enumerate() {
+            if let Some(s) = a.get(i * 4 + 3).and_then(Value::as_str) {
+                *slot = Some(s.trim().to_string());
+            }
+        }
+    }
+    exprs
+}
+
 /// Read `matrix` as a rigid transform. It is row-major: 12 numbers (three rows of rotation
 /// and translation, `[r00, r01, r02, tx, r10, …, tz]`) or 16 (a fourth row `0, 0, 0, 1`), flat
 /// or as rows.
@@ -78,10 +103,31 @@ pub fn rigid(v: &Value, tolerance: f64, cmd: &str) -> Result<Mat> {
     if numbers.iter().any(|x| !x.is_finite()) {
         return Err(bad(cmd, "matrix must contain finite numbers"));
     }
+    rigid_numbers(&numbers, tolerance, cmd)
+}
+
+/// [`rigid`] on the matrix's finite numbers, row by row. A 4×4 whose fourth row is not
+/// `0, 0, 0, 1` is refused; when it is a placement written column-major (as `component.list`'s
+/// `transform` is: the translation in the fourth row), the refusal says so instead of calling it
+/// projective. It is still refused: a rotation alone reads the same both ways, so the layout
+/// can't be told from the numbers.
+fn rigid_numbers(numbers: &[f64], tolerance: f64, cmd: &str) -> Result<Mat> {
     let at = |row: usize, col: usize| numbers.get(row * 4 + col).copied().unwrap_or(0.0);
     if numbers.len() == 16 {
         let last = [at(3, 0), at(3, 1), at(3, 2), at(3, 3) - 1.0];
         if last.iter().any(|x| x.abs() > tolerance) {
+            // The transpose's fourth row is this fourth column: checked first, so the call
+            // below never comes back here.
+            let column = [at(0, 3), at(1, 3), at(2, 3), at(3, 3) - 1.0];
+            let transposed: Vec<f64> = (0..16).map(|i| at(i % 4, i / 4)).collect();
+            if column.iter().all(|x| x.abs() <= tolerance) && rigid_numbers(&transposed, tolerance, cmd).is_ok() {
+                return Err(bad(
+                    cmd,
+                    "matrix is column-major (its translation is in the fourth row), as component.list's transform is: a matrix here is \
+                     row-major, its translation in the last entry of each of the first three rows; transpose it, or pass \
+                     occurrence.properties' placement matrix, which is row-major",
+                ));
+            }
             return Err(bad(cmd, "matrix is not affine: its fourth row must be 0, 0, 0, 1 (a projective transform is not a placement)"));
         }
     }
@@ -167,12 +213,12 @@ fn inverse_transpose(r: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 
 /// Axis and angle of an already validated rotation (column-major). Near a half turn the
 /// largest diagonal gives the axis without dividing by sin(angle), which is then nearly zero.
-pub fn axis_angle(m: &Mat) -> (solidcore_record::Vec3, f64) {
-    use solidcore_record::Vec3;
+pub fn axis_angle(m: &Mat) -> (solidcraft_kernel::api::record::Vec3, f64) {
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::api::record::Vec3;
     let skew = Vec3::new(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]);
     let cosine = ((m[0][0] + m[1][1] + m[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
-    let angle = (skew.len() * 0.5).atan2(cosine);
+    let angle = (skew.len() * 0.5).det_atan2(cosine);
     if cosine > -0.999999 {
         return (if skew.len() > 0.0 { skew / skew.len() } else { Vec3::Z }, angle);
     }

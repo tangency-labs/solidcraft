@@ -26,7 +26,8 @@ enum Reads<'a> {
     Typed(Kind),
     /// A model parameter's (a dimension's) own unit.
     Unit(&'a str),
-    /// A primitive's placement coordinate: millimetres whatever the design's units.
+    /// A primitive's placement coordinate, or a sketch pattern's length: millimetres whatever the
+    /// design's units. (A pattern's spacing is in its dimension's parameter too, which is in mm.)
     Millimetres,
     /// A value of no fixed kind: the parameter takes its value's unit.
     Inferred,
@@ -47,9 +48,14 @@ struct Found {
 }
 
 impl Found {
-    /// If `text` is a definition, note it and leave the name in its place.
+    /// If `text` is a definition, note it and leave the name in its place: `(name) / 2` for one
+    /// kept halved, a diameter kept as a radius (#34233), and `(name) / (40 mm)` for a size kept as
+    /// a factor, whose parameter is a length.
     fn take(&mut self, text: &mut String, reads: Reads) {
-        let Some((name, rhs)) = expr::definition(text) else { return };
+        let Some((name, rhs)) = defined(text) else { return };
+        let halved = expr::halved_definition(text).is_some();
+        let over = expr::sized_definition(text).map(|(_, _, over)| over);
+        let reads = if over.is_some() { Reads::Typed(Kind::Length) } else { reads };
         if rhs.is_empty() {
             self.problem.get_or_insert_with(|| format!("`{name} =` needs a value after the `=`"));
             return;
@@ -59,8 +65,7 @@ impl Found {
                 let units = expr::length_unit_or_mm(&self.units);
                 (with_unit(rhs, units), Some(units.to_string()))
             }
-            Reads::Typed(Kind::Angle) => (rhs.to_string(), Some("deg".to_string())),
-            Reads::Typed(Kind::Unitless) => (rhs.to_string(), Some(String::new())),
+            Reads::Typed(kind) => (rhs.to_string(), Some(kind.default_unit().to_string())),
             Reads::Unit(u) => (rhs.to_string(), Some(u.to_string())),
             Reads::Millimetres => (rhs.to_string(), Some("mm".to_string())),
             Reads::Inferred => (rhs.to_string(), None),
@@ -75,18 +80,27 @@ impl Found {
             }
             None => self.defs.push(Pending { name: name.clone(), expression, unit }),
         }
-        *text = name;
+        *text = match over {
+            Some(over) => format!("({name}) / ({over} mm)"),
+            None if halved => format!("({name}) / 2"),
+            None => name,
+        };
     }
 
     /// [`Found::take`] for an expression field.
     fn take_expr(&mut self, e: &mut expr::Expr, reads: Reads) {
-        if expr::definition(e.as_str()).is_none() {
+        if defined(e.as_str()).is_none() {
             return;
         }
         let mut text = e.as_str().to_string();
         self.take(&mut text, reads);
         *e = text.into();
     }
+}
+
+/// The name and expression of the definition `text` is, also of one kept halved or as a factor.
+fn defined(text: &str) -> Option<(&str, &str)> {
+    expr::definition(text).or_else(|| expr::halved_definition(text)).or_else(|| expr::sized_definition(text).map(|(name, rhs, _)| (name, rhs)))
 }
 
 /// A bare number in the design's length unit, as a typed length reads it.
@@ -111,8 +125,8 @@ impl Document {
     pub fn define_inline(&mut self) -> Result<Vec<Defined>> {
         // Where a definition is refused: a parameter's expression defines nothing else (the
         // parameters command renames the parameter instead), nor does a configuration row.
-        if let Some(p) = self.params.iter().find(|p| !p.model && expr::definition(&p.expr).is_some()) {
-            let other = expr::definition(&p.expr).map(|(n, _)| n).unwrap_or_default();
+        let defines = |t: &str| defined(t).map(|(n, _)| n.to_string());
+        if let Some((p, other)) = self.params.iter().filter(|p| !p.model).find_map(|p| defines(&p.expr).map(|n| (p, n))) {
             return Err(DocError::Invalid(format!(
                 "the expression of `{}` cannot define another parameter `{other}`: add `{other}` as a parameter of its own",
                 p.name
@@ -122,7 +136,7 @@ impl Document {
         let numeric: Vec<bool> =
             self.configs.columns.iter().map(|c| matches!(c, crate::config::Column::Param(n) if self.text_param(n).is_none())).collect();
         let mut cells = self.configs.rows.iter().flat_map(|r| r.cells.iter().zip(&numeric).filter(|(_, n)| **n).map(|(c, _)| c));
-        if let Some(other) = cells.find_map(|c| expr::definition(c).map(|(n, _)| n)) {
+        if let Some(other) = cells.find_map(|c| defines(c)) {
             return Err(DocError::Invalid(format!("a configuration cell cannot define the parameter `{other}`: add it in Parameters first")));
         }
         let mut next = self.clone();
@@ -133,7 +147,7 @@ impl Document {
         }
         for f in &mut next.features {
             f.kind.walk_exprs_mut(&mut |(_, e, kind, role)| {
-                let reads = if role == ExprRole::Placement { Reads::Millimetres } else { Reads::Typed(kind) };
+                let reads = if role == ExprRole::Placement && kind == Kind::Length { Reads::Millimetres } else { Reads::Typed(kind) };
                 found.take_expr(e, reads);
             });
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
@@ -142,21 +156,30 @@ impl Document {
                         found.take(e, Reads::Typed(Kind::Unitless));
                     }
                     for (key, e) in &mut p.expressions {
-                        let kind = match key.as_str() {
-                            "count" | "count2" => Kind::Unitless,
-                            "angle" => Kind::Angle,
-                            _ => Kind::Length,
+                        let reads = match key.as_str() {
+                            "count" | "count2" => Reads::Typed(Kind::Unitless),
+                            "angle" => Reads::Typed(Kind::Angle),
+                            _ => Reads::Millimetres,
                         };
-                        found.take(e, Reads::Typed(kind));
+                        found.take(e, reads);
                     }
+                    for e in p.kind.row_expressions_mut() {
+                        found.take(e, Reads::Millimetres);
+                    }
+                }
+                for e in sketch.groups.iter_mut().flat_map(|g| g.patterns.iter_mut()).flat_map(|gp| gp.expressions_mut()) {
+                    found.take(e, Reads::Millimetres);
                 }
                 for link in &mut sketch.links {
                     if let solidcraft_sketch::LinkSource::Text { exprs, .. } = &mut link.source {
-                        for e in [&mut exprs.x, &mut exprs.y, &mut exprs.height].into_iter().flatten() {
+                        for e in [&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing, &mut exprs.width].into_iter().flatten() {
                             found.take(e, Reads::Typed(Kind::Length));
                         }
                         if let Some(e) = exprs.angle.as_mut() {
                             found.take(e, Reads::Typed(Kind::Angle));
+                        }
+                        if let Some(e) = exprs.line_spacing.as_mut() {
+                            found.take(e, Reads::Typed(Kind::Unitless));
                         }
                     }
                 }
@@ -177,8 +200,8 @@ impl Document {
                 found.take(e, Reads::Typed(k));
             }
         }
-        for c in &mut next.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
+        for plane in next.canvases.iter_mut().map(|c| &mut c.plane).chain(next.assembly.mirrors.iter_mut().map(|m| &mut m.plane)) {
+            plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
         }
         if let Some(problem) = found.problem {
             return Err(DocError::Invalid(problem));
@@ -187,9 +210,7 @@ impl Document {
             return Ok(Vec::new());
         }
         for d in &found.defs {
-            if let Some(problem) = Self::param_name_problem(&d.name) {
-                return Err(DocError::Invalid(problem));
-            }
+            self.user_parameter_namespace(&d.name)?;
             if self.name_taken(&d.name) && !self.defines_again(d) {
                 return Err(DocError::Invalid(format!(
                     "there is already a parameter `{}`: type `{}` to use it, or change it in Parameters",

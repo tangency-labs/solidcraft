@@ -1,22 +1,24 @@
 //! Bounded tagged binary values: integer and f64 bits stay exact, no base64/text numbers.
 use super::{MAX_BYTES, MAX_ITEMS, MAX_VALUES, Map, Number, Result, Serialize, Value, invalid};
-fn bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+pub(super) fn bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let head = input.get(..n).ok_or_else(|| invalid("truncated value"))?;
     *input = input.get(n..).ok_or_else(|| invalid("truncated value"))?;
     Ok(head)
 }
-fn length(input: &mut &[u8]) -> Result<usize> {
+pub(super) fn length(input: &mut &[u8]) -> Result<usize> {
     let raw: [u8; 4] = bytes(input, 4)?.try_into().map_err(invalid)?;
     usize::try_from(u32::from_le_bytes(raw)).map_err(invalid)
 }
-fn string(input: &mut &[u8]) -> Result<String> {
+/// The string at the start of `input`, where it is.
+pub(super) fn text_at<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
     let n = length(input)?;
     if n > 1 << 20 {
         return Err(invalid("string budget"));
     }
-    Ok(std::str::from_utf8(bytes(input, n)?)
-        .map_err(invalid)?
-        .to_owned())
+    std::str::from_utf8(bytes(input, n)?).map_err(invalid)
+}
+fn string(input: &mut &[u8]) -> Result<String> {
+    Ok(text_at(input)?.to_owned())
 }
 pub(super) fn read(input: &mut &[u8], depth: usize, budget: &mut usize) -> Result<Value> {
     if depth > 48 || *budget == 0 {
@@ -225,6 +227,9 @@ impl Writer<'_> {
         self.fits()
     }
     fn text(&mut self, s: &str) -> Written {
+        if s.len() > 1 << 20 {
+            return Err(refuse("string budget"));
+        }
         self.length(s.len())?;
         self.out.extend_from_slice(s.as_bytes());
         self.fits()
@@ -332,6 +337,9 @@ pub(super) struct Object<'w, 'a> {
 
 impl Object<'_, '_> {
     fn key(&mut self, key: String) -> Written {
+        if self.entries.len() >= MAX_ITEMS {
+            return Err(refuse("object budget"));
+        }
         self.w.text(&key)?;
         self.key = Some(key);
         Ok(())

@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.form.prototype.freeze": "Freeze Form Points",
+    "forms.freeze.freeze": "Freeze",
+    "forms.freeze.help": "Frozen points keep their place while you shape the rest: drags, soft selection and tools leave them where they are, and a tool that would have to move one is refused. Placing the whole Form moves them with it.",
+    "forms.freeze.unfreeze": "Unfreeze",
+    "forms.freeze.unfreeze_all": "Unfreeze all",
+    "forms.selection.frozen": "{count} frozen"
+  },
+  "de": {
+    "cmd.form.prototype.freeze": "Formpunkte einfrieren",
+    "forms.freeze.freeze": "Einfrieren",
+    "forms.freeze.help": "Eingefrorene Punkte bleiben an ihrem Platz, während Sie den Rest formen: Ziehen, weiche Auswahl und Werkzeuge lassen sie, wo sie sind, und ein Werkzeug, das einen davon bewegen müsste, wird abgelehnt. Wird die ganze Form platziert, bewegen sie sich mit.",
+    "forms.freeze.unfreeze": "Auftauen",
+    "forms.freeze.unfreeze_all": "Alle auftauen",
+    "forms.selection.frozen": "{count} eingefroren"
+  },
+  "ar": {
+    "cmd.form.prototype.freeze": "تجميد نقاط الشكل الحر",
+    "forms.freeze.freeze": "تجميد",
+    "forms.freeze.help": "تبقى النقاط المجمّدة في مكانها بينما تشكّل الباقي: السحب والتحديد الناعم والأدوات لا تحرّكها، وتُرفض الأداة التي يلزمها تحريك إحداها. عند وضع الشكل الحر كله في مكان آخر تتحرك معه.",
+    "forms.freeze.unfreeze": "إلغاء التجميد",
+    "forms.freeze.unfreeze_all": "إلغاء تجميد الكل",
+    "forms.selection.frozen": "المجمّدة: {count}"
+  },
+  "he": {
+    "cmd.form.prototype.freeze": "הקפאת נקודות של צורה חופשית",
+    "forms.freeze.freeze": "הקפאה",
+    "forms.freeze.help": "נקודות מוקפאות נשארות במקומן בזמן שמעצבים את השאר: גרירה, בחירה רכה וכלים משאירים אותן במקום, וכלי שהיה צריך להזיז אחת מהן נדחה. הצבת הצורה החופשית כולה מזיזה גם אותן.",
+    "forms.freeze.unfreeze": "ביטול הקפאה",
+    "forms.freeze.unfreeze_all": "ביטול הקפאה של הכול",
+    "forms.selection.frozen": "{count} מוקפאות"
+  },
+  "ja": {
+    "cmd.form.prototype.freeze": "フォームの点を固定",
+    "forms.freeze.freeze": "固定",
+    "forms.freeze.help": "固定した点は、ほかの部分を整形している間もその位置に留まります。ドラッグ、ソフト選択、ツールでは動かず、固定点を動かす必要があるツールは実行されません。フォーム全体を配置すると一緒に動きます。",
+    "forms.freeze.unfreeze": "固定解除",
+    "forms.freeze.unfreeze_all": "すべて固定解除",
+    "forms.selection.frozen": "固定{count}点"
+  },
+  "zh": {
+    "cmd.form.prototype.freeze": "冻结造型点",
+    "forms.freeze.freeze": "冻结",
+    "forms.freeze.help": "冻结的点在你塑造其余部分时保持原位：拖动、软选择和工具都不会移动它们，需要移动冻结点的工具会被拒绝。放置整个造型时它们随之移动。",
+    "forms.freeze.unfreeze": "解冻",
+    "forms.freeze.unfreeze_all": "全部解冻",
+    "forms.selection.frozen": "{count}个已冻结"
+  },
+  "ko": {
+    "cmd.form.prototype.freeze": "자유형 형상 점 고정",
+    "forms.freeze.freeze": "고정",
+    "forms.freeze.help": "고정한 점은 나머지를 다듬는 동안 제자리에 있습니다. 드래그, 소프트 선택, 도구가 이 점을 움직이지 않으며, 고정한 점을 움직여야 하는 도구는 거부됩니다. 자유형 형상 전체를 배치하면 함께 움직입니다.",
+    "forms.freeze.unfreeze": "고정 해제",
+    "forms.freeze.unfreeze_all": "모두 고정 해제",
+    "forms.selection.frozen": "고정 {count}개"
+  },
+  "vi": {
+    "cmd.form.prototype.freeze": "Cố định điểm của hình",
+    "forms.freeze.freeze": "Cố định",
+    "forms.freeze.help": "Điểm đã cố định giữ nguyên vị trí trong khi bạn tạo hình phần còn lại: kéo, chọn mềm và công cụ không di chuyển chúng, và công cụ cần di chuyển một điểm như vậy sẽ bị từ chối. Đặt lại toàn bộ hình sẽ di chuyển chúng theo.",
+    "forms.freeze.unfreeze": "Bỏ cố định",
+    "forms.freeze.unfreeze_all": "Bỏ cố định tất cả",
+    "forms.selection.frozen": "{count} đã cố định"
+  }
+}

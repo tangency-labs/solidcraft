@@ -1,0 +1,510 @@
+[
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            "$V",
+            25,
+            25.4
+          ]
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            25.4,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.split_face): invalid parameters for `solid.split_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          {
+            "point": [
+              "$V",
+              25,
+              25.4
+            ]
+          }
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            25.4,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.split_face): invalid parameters for `solid.split_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            25,
+            25,
+            25.4
+          ]
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin",
+    "note": "reads the centroid along the axis of the first strip face (model.faces): half the plane's position",
+    "read": {
+      "path": "faces.0.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            25,
+            25,
+            25.4
+          ]
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.x",
+    "note": "reads the centroid along the axis of the first strip face (model.faces): half the plane's position",
+    "read": {
+      "path": "faces.0.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            25,
+            25,
+            25.4
+          ]
+        ],
+        "plane": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.y",
+    "note": "reads the centroid along the axis of the first strip face (model.faces): half the plane's position",
+    "read": {
+      "path": "faces.0.centroid.1",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            25.4,
+            50.8,
+            12.7
+          ]
+        ],
+        "plane": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.z",
+    "note": "reads the centroid z of the lower strip of the +y face (model.faces index 1): half the plane's position",
+    "read": {
+      "path": "faces.1.centroid.2",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "faces": [
+          [
+            25,
+            25,
+            25.4
+          ]
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>[]",
+    "note": "reads the centroid along the axis of the first strip face (model.faces): half the plane's position",
+    "read": {
+      "path": "faces.0.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_face",
+      "params": {
+        "body": "A",
+        "faces": [
+          [
+            10,
+            25,
+            25.4
+          ]
+        ],
+        "tool": {
+          "body": "T",
+          "point": [
+            12.7,
+            25,
+            "$V"
+          ]
+        }
+      }
+    },
+    "field": ".tool<ToolFace>.point",
+    "note": "a pick on the tool body's x = 12.7 mm face; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 45.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.split_face): invalid parameters for `solid.split_face`: `tool.point` must be [x, y, z] on the tool face"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            12.7,
+            -10,
+            -10
+          ],
+          "height": "45 mm",
+          "length": "1 in",
+          "width": "80 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

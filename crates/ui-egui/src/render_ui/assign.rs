@@ -125,13 +125,15 @@ pub(crate) fn tile(app: &mut SolveApp, look: Value, drag: bool) -> Result<(), St
     if drag {
         let identity = std::sync::Arc::as_ptr(&app.session.doc) as usize;
         app.render_workspace.view.assign.drag = Some((look, app.session.revision, identity));
+        // A Ctrl-drop paints a part; the drag ends if the design changes, so one walk serves it.
+        crate::browser::prepare_body_paths(app);
         app.render_workspace.view.assign.painting = false;
         app.render_workspace.view.assign.sampling = false;
         Ok(())
-    } else if app.session.selection.is_empty() {
+    } else if !app.session.has_selection() {
         arm(app, look)
     } else {
-        apply(app, &look, targets(app, &app.session.selection)?)
+        apply(app, &look, targets(app, &app.session.selected_items().map_err(|e| e.to_string())?)?)
     }
 }
 
@@ -178,7 +180,7 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
             super::enter(app, true)?;
         }
         if id == "appearance.paint" {
-            let look = app.render_workspace.view.assign.look.clone().ok_or_else(|| app.tr("render.choose_look").to_string())?;
+            let look = app.render_workspace.view.assign.look.clone().ok_or_else(|| tr!(app, "render.choose_look").to_string())?;
             arm(app, look)
         } else if id == "appearance.pick_up" {
             app.run(id, json!({}))?;
@@ -228,7 +230,7 @@ pub(crate) fn candidate(app: &SolveApp, hits: &[Hit], mods: Modifiers) -> Option
             let sel = if mods.shift {
                 Sel::Face { body: body.clone(), index: *index, point: *point }
             } else if mods.ctrl || mods.command {
-                crate::viewport::component_selection(app, body)
+                crate::selection_mode::part_of(app, body)
             } else {
                 return crate::viewport::candidate(app, std::slice::from_ref(hit));
             };
@@ -345,9 +347,9 @@ pub(crate) fn banner(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     let text = if s.sampling {
-        app.tr("render.pick_up_prompt").to_string()
+        tr!(app, "render.pick_up_prompt").to_string()
     } else {
-        solidcraft_ui_text::format("render.painting_with", &[("name", s.look.as_ref().and_then(|l| l["name"].as_str()).unwrap_or(""))])
+        tr!("render.painting_with", name = s.look.as_ref().and_then(|l| l["name"].as_str()).unwrap_or(""))
     };
     ui_kit::text(ui, &text, ui_kit::Text::Inline);
     if ui_kit::button(ui, app.tr_label("Done"), ui_kit::Button::Normal).clicked() {
@@ -374,10 +376,12 @@ pub(crate) fn preview_scene(scene: &mut ProductScene, preview: Option<&Preview>)
     };
     let color = crate::dialogs_appearance::parse_color(&preview.look["color"]).ok_or("invalid preview look")?;
     let look = Look {
+        origin: None,
         name: preview.look["name"].as_str().unwrap_or("").into(),
         color,
         opacity: preview.look["opacity"].as_f64().unwrap_or(1.0),
         pbr: preview.look.get("pbr").filter(|p| !p.is_null()).map(|p| serde_json::from_value(p.clone())).transpose().map_err(|e| e.to_string())?,
+        emissive: preview.look.get("emissive").and_then(crate::dialogs_appearance::parse_emissive),
     };
     let surface = look.opaque_surface().map_err(|e| e.to_string())?;
     for mesh in &mut scene.meshes {
@@ -408,8 +412,8 @@ pub(crate) fn menu(app: &SolveApp, body: &str) -> crate::ui_kit::Item {
         .or_else(|| app.session.selection.iter().find(|s| matches!(s,Sel::Face {body:name,..} if name == body)));
     let sel = selected_face.cloned().unwrap_or(Sel::Body { name: body.into() });
     let targets = targets(app, std::slice::from_ref(&sel)).unwrap_or_else(|_| json!({"bodies":[body]}));
-    let mut menu = Item::action("appearance.assign", app.tr("cmd.appearance_assign"), "");
-    menu.children.push(Item::heading(app.tr("render.recent_looks")));
+    let mut menu = Item::action("appearance.assign", tr!(app, "cmd.appearance_assign"), "");
+    menu.children.push(Item::heading(tr!(app, "render.recent_looks")));
     for look in &app.render_workspace.view.assign.recent {
         let mut params = look.clone();
         if let Some(object) = params.as_object_mut() {
@@ -420,17 +424,17 @@ pub(crate) fn menu(app: &SolveApp, body: &str) -> crate::ui_kit::Item {
         menu.children.push(cmd(app, "appearance.assign", look["name"].as_str().unwrap_or("")).with(params));
     }
     menu.children.push(Item::sep());
-    menu.children.push(cmd(app, "appearance.library", app.tr("render.browse_looks")));
-    menu.children.push(cmd(app, "appearance.assign", app.tr("cmd.appearance_assign")));
-    menu.children.push(cmd(app, "appearance.chain", app.tr("cmd.appearance_chain")));
-    menu.children.push(cmd(app, "appearance.replace", app.tr("render.replace_all")));
-    menu.children.push(cmd(app, "appearance.pick_up", app.tr("cmd.appearance_pick_up")));
+    menu.children.push(cmd(app, "appearance.library", tr!(app, "render.browse_looks")));
+    menu.children.push(cmd(app, "appearance.assign", tr!(app, "cmd.appearance_assign")));
+    menu.children.push(cmd(app, "appearance.chain", tr!(app, "cmd.appearance_chain")));
+    menu.children.push(cmd(app, "appearance.replace", tr!(app, "render.replace_all")));
+    menu.children.push(cmd(app, "appearance.pick_up", tr!(app, "cmd.appearance_pick_up")));
     if let Ok(target) = chain_target(app, &sel) {
-        menu.children.push(cmd(app, "appearance.copy", app.tr("cmd.appearance_copy")).with(json!({"target":target})));
+        menu.children.push(cmd(app, "appearance.copy", tr!(app, "cmd.appearance_copy")).with(json!({"target":target})));
     }
     menu.children
-        .push(cmd(app, "appearance.paste", app.tr("cmd.appearance_paste")).with(targets.clone()).on(app.session.appearance_clipboard.is_some()));
-    menu.children.push(cmd(app, "appearance.assign", app.tr("render.remove_override")).with(targets));
+        .push(cmd(app, "appearance.paste", tr!(app, "cmd.appearance_paste")).with(targets.clone()).on(app.session.appearance_clipboard.is_some()));
+    menu.children.push(cmd(app, "appearance.assign", tr!(app, "render.remove_override")).with(targets));
     menu
 }
 
@@ -449,27 +453,32 @@ pub(crate) fn context(app: &mut SolveApp, candidate: &(Hit, Sel)) {
 pub(crate) fn assigned(app: &mut SolveApp, result: &Value) {
     if let Some(look) = result.get("appearance").filter(|look| !look.is_null()) {
         remember(app, look.clone());
-        app.set_status(solidcraft_ui_text::format("render.look_applied", &[("name", look["name"].as_str().unwrap_or(""))]), false);
+        app.set_status(tr!("render.look_applied", name = look["name"].as_str().unwrap_or("")), false);
         app.status_undo = true;
     }
 }
 
+/// The most favourites the Render library keeps, of every kind.
+const MAX_FAVORITES: usize = 256;
 fn favorite_key(look: &Value) -> (String, String) {
     ("appearances".into(), super::library::appearance_id(look))
 }
 fn is_favorite(app: &SolveApp, look: &Value) -> bool {
     app.preferences.render_library_favorites.contains(&favorite_key(look))
 }
-pub(crate) fn favorite_applied(app: &mut SolveApp, reply: &Value) {
+/// Keep or take away the star of `reply`'s look (`look`, `favorite`). Refused when the list is full.
+pub(crate) fn keep_favorite(prefs: &mut crate::prefs::Prefs, reply: &Value) -> Result<(), String> {
     let key = favorite_key(&reply["look"]);
-    if reply["favorite"] == true {
-        if app.preferences.render_library_favorites.len() < 256 {
-            app.preferences.render_library_favorites.insert(key);
-        }
+    let favorites = &mut prefs.render_library_favorites;
+    if reply["favorite"] != true {
+        favorites.remove(&key);
+    } else if favorites.len() < MAX_FAVORITES || favorites.contains(&key) {
+        favorites.insert(key);
     } else {
-        app.preferences.render_library_favorites.remove(&key);
+        let locale = solidcraft_ui_text::Locale::for_language(&prefs.language);
+        return Err(tr!(locale, "render.library_favorites_full", limit = &MAX_FAVORITES.to_string()));
     }
-    super::library::invalidate(app);
+    Ok(())
 }
 
 fn selection_name(app: &SolveApp, sel: &Sel) -> String {
@@ -486,10 +495,7 @@ pub(crate) fn hover_tooltip(app: &mut SolveApp, response: &egui::Response, candi
     let Some((_, sel)) = candidate else { return };
     let Ok(target) = chain_target(app, sel) else { return };
     let Ok(reply) = app.session.execute("appearance.pick_up", &json!({"target":target})) else { return };
-    let tip = solidcraft_ui_text::format(
-        "render.hover_look",
-        &[("object", &selection_name(app, sel)), ("look", reply["look"]["name"].as_str().unwrap_or(""))],
-    );
+    let tip = tr!("render.hover_look", object = &selection_name(app, sel), look = reply["look"]["name"].as_str().unwrap_or(""));
     ui_kit::Container::tooltip(response, &tip);
 }
 
@@ -507,7 +513,7 @@ pub(crate) fn selection_bar(app: &mut SolveApp, ui: &mut egui::Ui, free: egui::R
     for x in [bounds.min.x, bounds.max.x] {
         for y in [bounds.min.y, bounds.max.y] {
             for z in [bounds.min.z, bounds.max.z] {
-                if let Some(p) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)).filter(|p| p.is_finite()) {
+                if let Some(p) = proj.to_screen(cad_values::Vec3::new(x, y, z)).filter(|p| p.is_finite()) {
                     screen.extend_with(p);
                 }
             }
@@ -518,7 +524,7 @@ pub(crate) fn selection_bar(app: &mut SolveApp, ui: &mut egui::Ui, free: egui::R
     }
     let Ok(reply) = app.session.execute("appearance.pick_up", &json!({"target":target})) else { return };
     let favorite = is_favorite(app, &reply["look"]);
-    let labels = [app.tr("cmd.appearance_chain"), app.tr("render.replace_all"), app.tr("cmd.appearance_favorite"), app.tr("ui.hide")];
+    let labels = [tr!(app, "cmd.appearance_chain"), tr!(app, "render.replace_all"), tr!(app, "cmd.appearance_favorite"), tr!(app, "ui.hide")];
     let actions = ["chain", "reorder", "star", "suppress"]
         .iter()
         .zip(&labels)
@@ -526,7 +532,7 @@ pub(crate) fn selection_bar(app: &mut SolveApp, ui: &mut egui::Ui, free: egui::R
         .map(|(index, (icon, label))| ui_kit::StageAction {
             icon: Some(icon),
             label,
-            enabled: index != 2 || favorite || app.preferences.render_library_favorites.len() < 256,
+            enabled: index != 2 || favorite || app.preferences.render_library_favorites.len() < MAX_FAVORITES,
             primary: index == 2 && favorite,
             reason: None,
         })
@@ -574,13 +580,13 @@ pub(crate) fn replacement_dialog(app: &mut SolveApp, ctx: &egui::Context) {
     let entries = app.session.execute("appearance.library", &json!({})).ok().and_then(|v| v["appearances"].as_array().cloned()).unwrap_or_default();
     let entries: Vec<_> = entries.into_iter().filter(|entry| entry["available"] != false).collect();
     let mut selected = app.render_workspace.view.assign.replacement_index;
-    let title = app.tr("render.replace_all").to_string();
+    let title = tr!(app, "render.replace_all").to_string();
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("render_replace_look"), "reorder", &title)
         .actions(&title, app.tr_label("Cancel"), None)
         .show(ctx, !entries.is_empty(), |ui| {
             ui_kit::text(ui, from["name"].as_str().unwrap_or(""), ui_kit::Text::Inline);
             let names: Vec<_> = entries.iter().map(|entry| entry["name"].as_str().unwrap_or("")).collect();
-            ui_kit::choice_row(ui, app.tr("render.replace_with"), "render_replace_with", &mut selected, &names);
+            ui_kit::choice_row(ui, tr!(app, "render.replace_with"), "render_replace_with", &mut selected, &names);
         });
     app.render_workspace.view.assign.replacement_index = selected;
     if action == ui_kit::Action::Ok {

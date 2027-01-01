@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SaveMeshParams, SaveMeshResult};
 use crate::Session;
@@ -25,7 +26,21 @@ fn with_box(level: ParamCheck) -> Session {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SaveMeshParams>(),
-        &["ascii", "bodies", "format", "lay_on_print_faces", "objects", "path", "quality", "single_instance", "slicer"],
+        &[
+            "ascii",
+            "bodies",
+            "chord",
+            "curved_faces",
+            "flat_faces",
+            "format",
+            "lay_on_print_faces",
+            "objects",
+            "path",
+            "quality",
+            "side_by_side",
+            "single_instance",
+            "slicer",
+        ],
     );
     // `path` is the key the handler refuses when it is left out: required in the schema, optional in the type.
     let schema = input_schema_for::<SaveMeshParams>();
@@ -239,6 +254,9 @@ fn replies_match_the_output_schema() {
         assert_eq!(keys(&r), ["bytes", "format", "path", "print_faces"].map(String::from).into(), "{p}: {r}");
         assert_eq!(r["print_faces"], json!(["Block"]), "{p}");
     }
+    let r = s.execute("file.save_mesh", &json!({"path": at("t.stl"), "side_by_side": true})).unwrap();
+    matches(&r);
+    assert_eq!(keys(&r), ["bytes", "format", "path", "print_faces", "side_by_side"].map(String::from).into(), "{r}");
     s.execute("body.print_face", &json!({"body": "Block"})).unwrap();
 
     // A misspelt key runs in warn and says so; the reply still matches. Strict refuses it.
@@ -292,10 +310,12 @@ fn replies_with_a_slicer_match_the_output_schema() {
 fn the_reply_type_serializes_as_before() {
     use super::{SaveMeshResult, SlicerDelivery};
     let reply = |delivery| SaveMeshResult {
+        skipped: Vec::new(),
         path: "a.stl".into(),
         bytes: 5,
         format: "StlBinary".into(),
         print_faces: Vec::new(),
+        side_by_side: None,
         warnings: Vec::new(),
         delivery,
         param_warnings: Vec::new(),
@@ -316,4 +336,29 @@ fn the_reply_type_serializes_as_before() {
         assert_eq!(keys(&r), ["bytes", "format", "path", key].map(String::from).into(), "{r}");
         matches(&r);
     }
+}
+
+/// `one_window_setting` goes beside `slicer` (#22558), and the reply with both matches its schema.
+#[test]
+fn the_one_window_setting_goes_beside_the_slicer() {
+    use super::{SaveMeshResult, SlicerDelivery};
+    let reply = SaveMeshResult {
+        skipped: Vec::new(),
+        path: "a.stl".into(),
+        bytes: 5,
+        format: "StlBinary".into(),
+        print_faces: Vec::new(),
+        side_by_side: None,
+        warnings: Vec::new(),
+        delivery: SlicerDelivery {
+            slicer: Some("OrcaSlicer".into()),
+            one_window_setting: Some("Allow only one OrcaSlicer instance".into()),
+            ..Default::default()
+        },
+        param_warnings: Vec::new(),
+    };
+    let r = serde_json::to_value(reply).unwrap();
+    assert_eq!(r["one_window_setting"], "Allow only one OrcaSlicer instance");
+    assert_eq!(keys(&r), ["bytes", "format", "one_window_setting", "path", "slicer"].map(String::from).into(), "{r}");
+    matches(&r);
 }

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::Session;

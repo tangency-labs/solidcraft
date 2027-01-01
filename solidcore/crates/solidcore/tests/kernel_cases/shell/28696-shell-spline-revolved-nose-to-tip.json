@@ -1,0 +1,211 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                180.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "nurbs": {
+              "degree": 5,
+              "knots": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "points": [
+                [
+                  180.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  150.0,
+                  10.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  90.0,
+                  26.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  30.0,
+                  24.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  10.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": []
+        },
+        "thickness": -2.0
+      }
+    }
+  ],
+  "case": "28696-shell-spline-revolved-nose-to-tip",
+  "expected": {
+    "bbox": {
+      "max": [
+        180,
+        18.75390396,
+        18.75390396
+      ],
+      "min": [
+        0,
+        -18.75390396,
+        -18.75390396
+      ]
+    },
+    "body_count": 1,
+    "faces": 2,
+    "method": "the wall is the body less the cavity, each pi times the integral of r^2 dx along its generator (r the radius, x along the axis): the body's along the Bézier (0,0), (0,10), (30,24), (90,26), (150,10), (180,0) (x, r), 114905.08514808 (a polynomial integrand), the cavity's along the Bézier's inward offset c + 2 n (derivative c' + 2 n', n' from c' and c'' in closed form) from the nose's offset (2, 0) to where it meets the axis, x = 173.4940676, by adaptive quadrature to 1e-13: 86743.80830794. V = 28161.27684014. The cavity is the offset revolved (the offset of a surface of revolution is its generator's offset revolved). Faces: the outer wall and the inner wall, two shells; the wall reaches r = 18.7539 at most",
+    "shells": 2,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#28696"
+    ],
+    "volume_mm3": 28161.276840144725,
+    "what": "a spindle revolved from one degree-5 Bézier that leaves the axis square to it (a smooth nose) and comes back to it at a sharp tip, one face with a pole at each end, shelled closed 2 mm inside: the offset generator, which meets the axis at the nose's offset and again short of the tip, was not cut at the second crossing, and the shell was refused (status 1001)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 2,
+      "faces": 2,
+      "vertices": 4
+    }
+  },
+  "records": "28696-shell-spline-revolved-nose-to-tip.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b6"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 28184.56658578246,
+      "body_count": 1,
+      "edges": 2,
+      "faces": 2,
+      "vertices": 4,
+      "volume_mm3": 28161.277022582377
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#28696"
+  ],
+  "traced_ops": [
+    "revolve",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a spindle revolved from one degree-5 Bézier that leaves the axis square to it (a smooth nose) and comes back to it at a sharp tip, one face with a pole at each end, shelled closed 2 mm inside: the offset generator, which meets the axis at the nose's offset and again short of the tip, was not cut at the second crossing, and the shell was refused (status 1001)",
+  "why_not": []
+}

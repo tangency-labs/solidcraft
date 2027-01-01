@@ -1,6 +1,7 @@
 //! The Join/New Body test agrees with what the Join makes: one body, or a body in pieces.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{Addition, addition};
 use crate::Session;
@@ -173,4 +174,78 @@ fn hidden_bodies_are_out_of_scope() {
     assert_eq!(addition(&s, &[("solid.box".into(), on_hidden)], false), Some(Addition::Apart));
     run(&mut s, "browser.visibility", json!({"items": ["Other"], "visible": false}));
     assert_eq!(crate::shown_scope(&s), Some(Vec::new()), "nothing shown");
+}
+
+/// A Join To Object that keeps the body it runs to apart still gets a verdict: its New Body run
+/// leaves that Join-only choice out rather than being refused.
+#[test]
+fn a_join_to_object_with_its_body_apart_gets_a_verdict() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 0, 0], "body_name": "Box"}));
+    sketch(&mut s, 0.0, "Base", &[], &[([0.0, 0.0], [10.0, 10.0])]);
+    let cmds = vec![(
+        "solid.extrude".to_string(),
+        json!({"sketch": "Base", "profiles": [{"point": [5, 5]}], "to": [40, 10, 20], "operation": "join", "to_body_apart": true}),
+    )];
+    assert_eq!(addition(&s, &cmds, false), Some(Addition::Apart));
+}
+
+/// #35111: a cut worked out ahead names the bodies it leaves a closed cavity in, those the feature's
+/// own warning names: both plates a slot is sealed in, one where it runs out of the other's side,
+/// and none where it is open at both. A refused cut names none.
+#[test]
+fn a_cut_worked_out_ahead_names_the_bodies_it_is_sealed_in() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    // Two circles, one in each plate, 3 mm up; the second also at the right plate's end.
+    sketch(&mut s, 3.0, "Pockets", &[([15.0, 10.0], 3.0), ([55.0, 10.0], 3.0), ([69.0, 10.0], 3.0)], &[]);
+    let cut = |points: &[[f64; 2]], distance: f64| {
+        let profiles: Vec<Value> = points.iter().map(|p| json!({"point": p})).collect();
+        vec![(
+            "solid.extrude".to_string(),
+            json!({"sketch": "Pockets", "profiles": profiles, "distance": distance, "operation": "cut", "all_bodies_touched": true}),
+        )]
+    };
+    let (left, right, end) = ([15.0, 10.0], [55.0, 10.0], [69.0, 10.0]);
+    for (points, distance, want) in
+        [(&[left, right][..], 4.0, &["Left", "Right"][..]), (&[left, end], 4.0, &["Left"]), (&[left, right], 8.0, &[]), (&[end], 4.0, &[])]
+    {
+        let cmds = cut(points, distance);
+        let (_, sealed) = s.ahead().evaluate_cut(&cmds).unwrap();
+        assert_eq!(sealed, want, "{points:?} {distance}");
+        let mut made = s.scratch();
+        run(&mut made, &cmds[0].0, cmds[0].1.clone());
+        let id = made.doc.features.last().unwrap().id;
+        let warning = made.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        for name in ["Left", "Right"] {
+            assert_eq!(warning.contains(&format!("closed cavity inside `{name}`")), want.contains(&name), "{warning}");
+        }
+    }
+    assert!(s.ahead().evaluate_cut(&cut(&[left], 0.0)).is_err(), "a cut of no depth is refused");
+}
+
+/// #35111: an Extrude of faces in several planes makes a cut for each plane and its reply names the
+/// last, but every one of them counts. Each plate has a boss, and the cut starts 5 mm under the
+/// boss's top: sealed in the plate 20 mm thick, open at the bottom of the one 7 mm thick, whichever
+/// is cut first.
+#[test]
+fn a_cut_from_faces_in_two_planes_names_the_body_either_of_them_is_sealed_in() {
+    let mut s = Session::default();
+    for (name, x, below, boss) in [("Left", 0, -10, 2), ("Right", 40, 0, 3)] {
+        let top = 10 - if name == "Right" { 3 } else { 0 };
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": top - below, "corner": [x, 0, below], "body_name": name}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": boss, "base": [x + 15, 10, top], "operation": "join"}));
+    }
+    let (left, right) = ([15, 10, 12], [55, 10, 10]);
+    for faces in [[left, right], [right, left]] {
+        let params = json!({"faces": faces, "start_offset": -5, "distance": -6, "operation": "cut"});
+        let made = s.doc.features.len();
+        let mut after = s.scratch();
+        run(&mut after, "solid.extrude", params.clone());
+        assert!(after.doc.features.len() >= made + 2, "a cut for each plane");
+        let (_, sealed) = s.ahead().evaluate_cut(&[("solid.extrude".to_string(), params)]).unwrap();
+        assert_eq!(sealed, ["Left"], "{faces:?}");
+    }
 }

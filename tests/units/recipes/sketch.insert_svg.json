@@ -1,0 +1,52 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.insert_svg",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "text": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><path d=\"M0 0 L10 0 L10 10 L0 10 Z\"/></svg>"
+      }
+    },
+    "field": ".at",
+    "note": "a bare number moves the drawing by v mm; unit text in `at` is accepted but gives offset 0 (reading flat), so the unit runs are not usable",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.insert_svg): invalid parameters for `sketch.insert_svg`: `at` must be a point [x, y] of numbers (each below 1e9 in size)"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

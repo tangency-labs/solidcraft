@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/corner-chamfer-past-a-foot-round-then-offset-0.70.0.sc | SolidCraft contributors | an arm with a boss, its foot rounded, its inner corner chamfered and a wall moved, saved by the SolidCraft 0.70.0 release; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

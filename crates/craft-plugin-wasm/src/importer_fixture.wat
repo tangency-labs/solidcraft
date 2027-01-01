@@ -3,6 +3,8 @@
 ;; A file starting with S copies part.bin beside it instead, T traps and L loops forever. U returns
 ;; unsupported("the model has no solids") and I invalid-input("file", the same text), as an
 ;; importer built against craft:plugin 0.1 had to.
+;; W works past a small fuel budget before it copies the file; G, M, D and R are the large-import
+;; cases described where they run.
 (component
   (type $ty-__PACKAGE__/types@__VERSION__ (;0;)
     (instance
@@ -50,8 +52,10 @@
     (type (;3;) (func (param i32 i32 i32 i32 i64 i32 i32) (result i32)))
     (import "__PACKAGE__/source@__VERSION__" "read" (func $read (;0;) (type 0) (param i32 i32 i64 i32 i32)))
     (import "__PACKAGE__/design@__VERSION__" "write" (func $write (;1;) (type 1) (param i32 i32 i32)))
-    (memory (;0;) 1)
+    (memory (;0;) 2)
     (global $heap (;0;) (mut i32) i32.const 8192)
+    (global $n (mut i32) i32.const 0)
+    (global $offset (mut i64) i64.const 0)
     (export "memory" (memory 0))
     (export "cabi_realloc" (func $realloc))
     (export "__PACKAGE__/importer@__VERSION__#import-file" (func $import))
@@ -80,6 +84,115 @@
       if ;; label = @1
         i32.const 16
         return
+      end
+      ;; W works through twenty million loop turns (about 100 million fuel), then copies the file.
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 87
+      i32.eq
+      if ;; label = @1
+        i32.const 20000000
+        global.set $n
+        loop $work
+          global.get $n
+          i32.const 1
+          i32.sub
+          global.set $n
+          global.get $n
+          br_if $work
+        end
+      end
+      ;; G grows its memory by 64 MiB, then copies the file. M grows past the 4 GiB a 32-bit
+      ;; memory can hold.
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 71
+      i32.eq
+      if ;; label = @1
+        i32.const 1024
+        memory.grow
+        drop
+      end
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 77
+      i32.eq
+      if ;; label = @1
+        i32.const 65535
+        memory.grow
+        drop
+      end
+      ;; D writes the first 64 KiB of the file 4096 times before the copy: a design just over 256 MiB.
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 68
+      i32.eq
+      if ;; label = @1
+        i32.const 4096
+        global.set $n
+        loop $again
+          i32.const 20
+          i32.load
+          i32.const 24
+          i32.load
+          i32.const 48
+          call $write
+          i32.const 48
+          i32.load8_u
+          if ;; label = @2
+            i32.const 48
+            return
+          end
+          global.get $n
+          i32.const 1
+          i32.sub
+          global.set $n
+          global.get $n
+          br_if $again
+        end
+      end
+      ;; R reads the whole file, 64 KiB at a time into the same buffer, then copies its first byte.
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 82
+      i32.eq
+      if ;; label = @1
+        loop $more
+          i32.const 8192
+          global.set $heap
+          i32.const 0
+          i32.const 0
+          global.get $offset
+          i32.const 65536
+          i32.const 16
+          call $read
+          i32.const 16
+          i32.load8_u
+          if ;; label = @2
+            i32.const 16
+            return
+          end
+          global.get $offset
+          i32.const 24
+          i32.load
+          i64.extend_i32_u
+          i64.add
+          global.set $offset
+          i32.const 24
+          i32.load
+          br_if $more
+        end
+        i32.const 0
+        i32.const 0
+        i64.const 0
+        i32.const 1
+        i32.const 16
+        call $read
       end
       i32.const 20
       i32.load

@@ -32,7 +32,9 @@ pub struct CompareParams {
     #[serde(default, deserialize_with = "spacing")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<f64>,
-    /// The most samples per body: 10 000 to 50 million (default 8 million).
+    /// About the most samples per body: 10 000 to 50 million (default 2 million, 8 million for a
+    /// mesh body). On a B-rep it counts the samples that stand for an area; those of the faces'
+    /// edges come on top.
     #[serde(default, deserialize_with = "max_points")]
     #[schemars(schema_with = "max_points_schema")]
     pub max_points: Option<f64>,
@@ -42,6 +44,24 @@ pub struct CompareParams {
     pub max_regions: Option<f64>,
     #[serde(default)]
     pub color: Option<CompareColor>,
+    /// Measure each region's volume, centre and box exactly, on the cuts a − b and b − a (default
+    /// true). false skips the cuts: the regions and deviations, found from the surfaces, are given
+    /// and the regions' volumes are not measured. Each cut is stopped after 30 s or at its work
+    /// budget, for bodies whose surfaces lie almost on each other.
+    #[serde(default, deserialize_with = "measure_regions")]
+    pub measure_regions: Option<bool>,
+}
+
+/// The handler's message for a `measure_regions` that is not a boolean.
+pub(crate) const MEASURE_REGIONS_MESSAGE: &str = "`measure_regions` must be true or false";
+
+/// `measure_regions`, with the handler's message for anything but a boolean; `null` is none.
+fn measure_regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(MEASURE_REGIONS_MESSAGE))),
+    }
 }
 
 /// A body name, with the handler's message for anything else; `null` is none.
@@ -157,8 +177,10 @@ pub struct Comparison {
     pub only_in_b: SideTotal,
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
-    /// What makes the comparison less certain: a body whose surface doesn't enclose what it
-    /// measures, a cut that couldn't be made, a body that encloses no volume.
+    /// What makes the comparison less certain: a body with faces that couldn't be read (the
+    /// comparison reads its surface without them), points that couldn't be measured or whose side the
+    /// kernel couldn't tell, a cut that couldn't be made or was stopped (after 30 s or at its work
+    /// budget), a body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,
@@ -203,7 +225,8 @@ pub struct Deviation {
     pub at: [f64; 3],
     /// The area further than the tolerance (mm²).
     pub area_beyond_mm2: f64,
-    /// The area sampled (mm²).
+    /// The area sampled (mm²): the sum of what the samples stand for, an estimate of the surface's
+    /// area (`area_mm2` of `a` and `b` is the measured one).
     pub area_mm2: f64,
     /// How many samples.
     pub points: usize,
@@ -226,14 +249,16 @@ pub struct Region {
     /// The body that has the material.
     pub material_of: String,
     /// Its volume (mm³), measured exactly on the pieces of the cut on its side (a − b or b − a)
-    /// that lie there; `null` when it isn't measured, never an estimate.
+    /// that lie there, or estimated by sampling (`measured_by: "sampled"`) if that cut failed,
+    /// ran past its work budget, or timed out; `null` when it isn't measured.
     pub volume_mm3: Option<f64>,
-    /// `boolean` when the volume, centre and box were measured on the cut, else `not measured`.
+    /// `boolean` when measured on the cut, `sampled` when estimated along lines through the
+    /// region after a cut failure/limit, else `not measured`.
     pub measured_by: MeasuredBy,
-    /// Why it isn't measured (the cut couldn't be made, a body encloses no volume, no piece fell
-    /// here); `null` when it is.
+    /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
+    /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
     pub not_measured: Option<String>,
-    /// Its surface on both bodies (mm²).
+    /// Its surface on both bodies (mm²), estimated from the samples in it.
     pub area_mm2: f64,
     pub area_a_mm2: f64,
     pub area_b_mm2: f64,
@@ -241,7 +266,7 @@ pub struct Region {
     pub max_deviation_mm: f64,
     /// Where that is.
     pub at: [f64; 3],
-    /// Its centre of volume, measured with the volume; `null` when it isn't measured.
+    /// Its centre of volume, measured or sampled with the volume; `null` when it isn't measured.
     pub center: Option<[f64; 3]>,
     /// The measured pieces' box, or the box the region was found in when it isn't measured.
     pub bbox: Bounds,
@@ -249,7 +274,8 @@ pub struct Region {
     pub faces_a: Vec<u32>,
     /// The faces of `b` it lies on.
     pub faces_b: Vec<u32>,
-    /// The lines through it the surfaces were sampled along.
+    /// The lines through it its volume was sampled along (none, `lines: 0`, where the exact cut
+    /// measured it on two B-reps).
     pub resolution: Resolution,
 }
 
@@ -259,6 +285,10 @@ pub enum MeasuredBy {
     /// Exactly, on the pieces of the cut that lie there.
     #[serde(rename = "boolean")]
     Boolean,
+    /// Estimated from line sampling through the region's box (when the exact cut failed, ran past
+    /// its work budget, or timed out).
+    #[serde(rename = "sampled")]
+    Sampled,
     /// Not at all: see `not_measured`.
     #[serde(rename = "not measured")]
     NotMeasured,
@@ -271,7 +301,7 @@ pub struct Bounds {
     pub max: [f64; 3],
 }
 
-/// The lines through a region the surfaces were sampled along.
+/// The lines through a region its volume was sampled along.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Resolution {
     /// The axis they run along: `X`, `Y` or `Z`.
@@ -279,7 +309,8 @@ pub struct Resolution {
     /// Their spacing across the other two axes (mm).
     pub line_spacing_mm: [f64; 2],
     pub lines: usize,
-    /// Lines that crossed a gap in a surface and were left out.
+    /// Lines that crossed a gap in a surface, or that a body's faces could not be crossed along,
+    /// and were left out.
     pub skipped_lines: usize,
 }
 
@@ -296,12 +327,8 @@ pub struct SideTotal {
 pub struct Sampling {
     /// The sample spacing used (mm).
     pub spacing_mm: f64,
-    /// How closely the meshes follow the surfaces (mm): a quarter of the tolerance.
-    pub chord_mm: f64,
-    pub triangles_a: usize,
-    pub triangles_b: usize,
+    /// How many points of each surface were read: of a B-rep's exact faces, or of a mesh body's
+    /// own triangles.
+    pub points_a: usize,
+    pub points_b: usize,
 }
-
-#[cfg(test)]
-#[path = "compare_tests.rs"]
-mod tests;

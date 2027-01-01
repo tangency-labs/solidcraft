@@ -1,0 +1,27 @@
+{
+  "es": {
+    "pattern.spacing_along_path": "A lo largo de la ruta",
+    "pattern.spacing_measured": "Medido",
+    "pattern.spacing_straight": "Línea recta",
+    "scan_align.direction_tip": "La dirección del escaneo que pasa a ser el eje X del marco de destino, tras proyectarla sobre el plano principal. Elige un eje o un borde recto, o 2 puntos (del primero al segundo).",
+    "scan_align.flip_direction_tip": "Invierte la dirección, cuando el escaneo quedaría mirando hacia atrás a lo largo de X.",
+    "scan_align.flip_normal_tip": "Invierte la normal del plano principal, cuando el escaneo quedaría boca abajo.",
+    "scan_align.mesh_occurrences_tip": "Las piezas escaneadas que se moverán: haz clic en una o más piezas de malla en la vista o en el Navegador. Se mueven juntas, como una sola pieza rígida.",
+    "scan_align.origin_tip": "El punto del escaneo que cae sobre el origen del marco de destino. Elige un punto, o varios para usar su posición media; los puntos repartidos de forma uniforme alrededor de un agujero o un anillo dan su centro. Antes se proyecta sobre el plano principal.",
+    "scan_align.primary_plane_tip": "La referencia plana del escaneo, que cae sobre el plano XY del marco de destino; su normal pasa a ser Z. Elige un plano o una cara plana, o al menos 3 puntos que no estén en una misma línea (con más puntos se ajusta un plano que pase por ellos).",
+    "scan_align.target_frame_tip": "Adónde va el escaneo: el marco sobre el que se mueven el plano principal, la dirección y el origen. Origen mundial es el plano XY del diseño en el origen; XZ, YZ o un plano de construcción colocan el plano principal sobre ese plano.",
+    "scan_align.target_tip": "Qué alinear: una nube de puntos del diseño o piezas de malla que elijas.",
+    "ui.edit_offset_curve": "Editar curva desfasada",
+    "ui.extend_each_other": "Una a otra",
+    "ui.offset_curve_done": "Curva desfasada: mayor desviación respecto al desfase real {deviation} mm",
+    "ui.offset_curve_done_clipped": "Curva desfasada: mayor desviación respecto al desfase real {deviation} mm; cortada en el borde de la cara donde saldría de ella",
+    "ui.offset_curve_from": "Borde o curva",
+    "ui.offset_curve_from_tip": "El borde de la cara, o una curva de otro boceto situada sobre la cara, de la que la curva mantiene la distancia",
+    "ui.offset_curve_other_sketch": "Elige una curva de otro boceto: una curva del boceto en edición no se puede desfasar sobre sí mismo",
+    "ui.offset_curve_pick_face": "Elige la cara sobre la que está la curva",
+    "ui.offset_curve_pick_from": "Elige un borde de la cara o una curva de otro boceto situada sobre ella",
+    "ui.offset_curve_tolerance_hint": "0,01 mm (predeterminado)",
+    "ui.weld.notice.concavity_past_standard": "La cara cóncava lleva la garganta a {throat} mm, por debajo de la garganta de {size} mm que dan sus catetos. Una garganta corta a lo largo de toda la soldadura es una imperfección larga, no permitida por {source}.",
+    "ui.weld.notice.hole_under_toe": "Hay un agujero bajo el pie del cordón en {part}; el cordón se construye sobre él."
+  }
+}

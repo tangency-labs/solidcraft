@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="780" height="420" viewBox="0 0 780 420">
+  <title>edges-at-one-place</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <polygon points="30,270 470,270 470,110 750,110 750,310 30,310" fill="#f0f0f0" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10"/>
+    <path d="M30 160 C260 185 400 226 470 240 C550 256 600 270 650 270 L30 270 Z" fill="#dce9f5" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="470" y1="110" x2="470" y2="270" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="470" cy="270" r="4" fill="#555555"/>
+    <circle cx="470" cy="240" r="4" fill="#555555"/>
+    <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A knife along the pocket corner&apos;s arc: two insert edges at one place</tspan></text>
+    <text transform="matrix(1 0 0 1 30 72)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Section across the bin&apos;s floor arc at its rounded pocket corner; the insert&apos;s height is drawn enlarged</tspan></text>
+    <text transform="matrix(1 0 0 1 60 250)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">insert</tspan></text>
+    <text transform="matrix(1 0 0 1 660 150)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">bin</tspan></text>
+    <text transform="matrix(1 0 0 1 330 132)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">corner wall</tspan></text>
+    <line x1="412" y1="128" x2="466" y2="140" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 250 178)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">E45: the insert&apos;s top | top</tspan></text>
+    <line x1="420" y1="184" x2="464" y2="236" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 484 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#555555"><tspan x="0" y="0">1.66e-5 from E42, 2e-5 allowed</tspan></text>
+    <text transform="matrix(1 0 0 1 372 336)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">E43: the bin&apos;s floor | wall</tspan></text>
+    <text transform="matrix(1 0 0 1 372 356)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">E42: the insert&apos;s bottom | bottom</tspan></text>
+    <line x1="470" y1="276" x2="470" y2="318" fill="none" stroke="#555555" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 30 390)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Before: E43 was mated with E42 only. The wall read as inside the insert, the flood crossed E45, and the copy left a slit at E45.</tspan></text>
+    <text transform="matrix(1 0 0 1 30 408)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Now: E45 stops the flood, the sector at E42 classifies no face, and E43 is mated with E45 before the insert&apos;s faces are copied.</tspan></text>
+  </g>
+</svg>

@@ -3,11 +3,11 @@
 //! in words an agent can act on: which plugin, which grant and how to approve it, or which host
 //! import a `read` entry was refused. A refusal is an error, never a prompt.
 use super::*;
-use crate::schema::plugin::{PluginTool, PluginToolKind};
+use crate::schema::plugin::{PluginTool, PluginToolKind, RunParams};
 
 /// How a person approves a grant a plugin lacks.
 pub const APPROVE: &str = "approve it in Preferences › Plugins by installing the plugin again and allowing it, \
-or headlessly with plugin.install and its approve object (kept for later sessions; plugin.grants lists what is approved)";
+or headlessly with plugin.install and its approve object (a local solidcraft-cli run keeps and reads approvals only with --keep-plugin-approvals; plugin.grants lists what is approved)";
 
 /// Every installed, enabled plugin's entries as tools, sorted by name, or only the tool `name`.
 /// Reads each manifest, and for the one tool `name` asks for its component (for the approval
@@ -22,7 +22,7 @@ pub fn tools(session: &mut Session, name: Option<&str>) -> Vec<PluginTool> {
         let Ok(manifest) = with_installed(session, &folder, || import::read_manifest(&folder)) else { continue };
         let Some(runtime) = manifest.runtime.as_ref() else { continue };
         // A command entry runs through `<plugin>.<entry>`, which needs the package's hash.
-        let approval = if runtime.is_importer() || name.is_none() {
+        let approval = if runtime.is_importer() || runtime.is_exporter() || name.is_none() {
             None
         } else {
             let Ok(package) = with_installed(session, &folder, || read_package(&folder)) else { continue };
@@ -32,8 +32,9 @@ pub fn tools(session: &mut Session, name: Option<&str>) -> Vec<PluginTool> {
         session.plugin_state.register_discovered(id.clone(), folder.clone());
         for entry in &runtime.entries {
             let (kind, input_schema) = match entry.kind {
-                EntryKind::Command => (PluginToolKind::Command, craft_plugin::strict_input_schema(&entry.input_schema)),
-                EntryKind::Importer => (PluginToolKind::Importer, importer_schema(entry)),
+                EntryKind::Command => (PluginToolKind::Command, tool_input(entry)),
+                EntryKind::Exporter => (PluginToolKind::Exporter, format_schema(entry)),
+                EntryKind::Importer => (PluginToolKind::Importer, format_schema(entry)),
             };
             found.push(PluginTool {
                 name: format!("{}.{}", manifest.id, entry.name),
@@ -71,16 +72,24 @@ pub(super) fn describe(session: &Session, id: &str) -> Result<Option<Value>> {
     let Some(entry) = runtime.entries.iter().find(|e| e.name == name) else { return Ok(None) };
     Ok(Some(match entry.kind {
         EntryKind::Command => {
-            let inputs = craft_plugin::strict_input_schema(&entry.input_schema);
+            let inputs = tool_input(entry);
+            let input = entry_input_schema(inputs.clone());
             json!({"id":id,"label":name,"kind":"command","plugin":plugin,
-                "params":"approval: the package hash (plugin.tools {name} or plugin.inspect), params: the entry's declared inputs; as a tool, the inputs alone",
-                "input":{"type":"object","required":["approval","params"],"additionalProperties":false,"properties":{
-                    "approval":{"type":"string"},"params":inputs.clone()}},
+                "params":"approval: the package hash (plugin.tools {name} or plugin.inspect), params: the entry's declared inputs, ui_event?: explicit panel action, expected_design?: token this edit was computed against; as a tool, the inputs alone",
+                "input":input,
                 "tool":{"name":id,"input":inputs},
                 "output":{},"effect":entry.effect,"slots":entry.slots})
         }
+        EntryKind::Exporter => {
+            let tool = format_schema(entry);
+            json!({"id":id,"label":name,"kind":"exporter","plugin":plugin,"extensions":entry.extensions,
+                "params":format!("an exporter: write the open design with file.export {{path, format: \"{id}\", options}}, or call the tool {id} {{path, options}}"),
+                "input":tool.clone(),
+                "tool":{"name":id,"input":tool},
+                "output":{},"effect":entry.effect,"slots":entry.slots})
+        }
         EntryKind::Importer => {
-            let tool = importer_schema(entry);
+            let tool = format_schema(entry);
             json!({"id":id,"label":name,"kind":"importer","plugin":plugin,"extensions":entry.extensions,
                 "params":format!("an importer, not a command: open a file with file.import {{path, format: \"{id}\", options}} or doc.open {{path}}, or call the tool {id} {{path, options}}"),
                 "input":tool.clone(),
@@ -90,29 +99,76 @@ pub(super) fn describe(session: &Session, id: &str) -> Result<Option<Value>> {
     }))
 }
 
-/// An importer tool's arguments: the file, and the options the importer declares.
-fn importer_schema(entry: &Entry) -> Value {
+/// Keep the named-call envelope and its typed event definitions in step with plugin.run.
+fn entry_input_schema(inputs: Value) -> Value {
+    let mut schema = crate::schema::input_schema_for::<RunParams>().to_value();
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.retain(|name, _| matches!(name.as_str(), "approval" | "params" | "ui_event" | "expected_design"));
+        properties.insert("params".into(), inputs);
+    }
+    if let Some(object) = schema.as_object_mut() {
+        object.insert("required".into(), json!(["approval", "params"]));
+    }
+    schema
+}
+
+/// Hook defaults are resolved by the engine, so the transport accepts omitted keys. All other
+/// constraints remain; the original required list is checked after the single hook call.
+fn tool_input(entry: &Entry) -> Value {
+    let mut schema = craft_plugin::strict_input_schema(&entry.input_schema);
+    if entry.dialog_hook
+        && let Some(object) = schema.as_object_mut()
+    {
+        object.remove("required");
+    }
+    schema
+}
+
+/// A format tool's arguments: the file, and the options the slot declares.
+fn format_schema(entry: &Entry) -> Value {
     let extensions: Vec<String> = entry.extensions.iter().map(|e| format!(".{e}")).collect();
-    json!({
+    let action = if entry.kind == EntryKind::Exporter { "write" } else { "open" };
+    let destination = if entry.output == ExportOutput::Files {
+        "The destination folder, or a .zip file to keep the archive".to_string()
+    } else {
+        format!("The file to {action} ({})", extensions.join(", "))
+    };
+    let mut schema = json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": format!("The file to open ({})", extensions.join(", "))},
-            "options": craft_plugin::strict_input_schema(&entry.input_schema),
+            "path": {"type": "string", "description": destination},
+            "options": tool_input(entry),
         },
         "required": ["path"],
         "additionalProperties": false,
-    })
+    });
+    if entry.kind == EntryKind::Exporter
+        && entry.output == ExportOutput::Files
+        && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "overwrite".into(),
+            json!({"type": "boolean", "description": "Replace files the folder already holds under the names this export writes. Without it such an export is refused and the folder is left as it was. Other files in the folder are kept."}),
+        );
+    }
+    schema
 }
 
 /// The refusal of a call that needs a grant `plugin` does not have.
 pub fn missing_grant(plugin: &str, grant: &str) -> EngineError {
-    EngineError::Other(format!("plugin `{plugin}` does not have the grant `{grant}`: {APPROVE}"))
+    refused(format!("plugin `{plugin}` does not have the grant `{grant}`: {APPROVE}"))
 }
 
 /// The refusal of something a `read` entry may not do: a host import (`write-file`) or an edit
 /// command, named in `what` ("import `write-file`", "command `solid.extrude`").
 fn read_only(plugin: &str, entry: &str, kind: &str, name: &str) -> EngineError {
-    EngineError::Other(format!("plugin `{plugin}` entry `{entry}` is a read entry and was refused the {kind} `{name}`: it may not change anything"))
+    refused(format!("plugin `{plugin}` entry `{entry}` is a read entry and was refused the {kind} `{name}`: it may not change anything"))
+}
+
+/// An explained refusal stays a refusal ([`EngineError::Refused`], shown as `reason` alone): a
+/// plugin that ran this one by name gets `permission_denied`, which ends its run too (#25682).
+fn refused(reason: String) -> EngineError {
+    EngineError::Refused { cmd: "plugin.run".into(), reason }
 }
 
 /// A failed `<plugin>.<entry>` call's error in words an agent can act on ([`explain`]), with the
@@ -124,7 +180,7 @@ pub fn explain_named(session: &Session, manifest: &Manifest, entry: &str, error:
         EngineError::PluginFailed(failure) => {
             // Keep the catalog's plugin, file and budget details beside the tool's structured refusal.
             match explain(failure.error.clone(), manifest, &grants, entry) {
-                EngineError::Other(explanation) => EngineError::Other(format!("{} {explanation}", failure.text())),
+                EngineError::Refused { cmd, reason } => EngineError::Refused { cmd, reason: format!("{} {reason}", failure.text()) },
                 _ => EngineError::PluginFailed(failure),
             }
         }
@@ -140,8 +196,8 @@ pub fn explain_importer(session: &Session, importer: &import::Importer, error: E
     }
 }
 
-/// A run's failure in words an agent can act on: a grant the plugin lacks (named, with how to
-/// approve it) or what a read entry was refused (named). Anything else is left as it was.
+/// Explain a missing grant, an approved folder outside the session's scope or a refusal
+/// for a read entry. Leave other errors unchanged.
 fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) -> EngineError {
     let id = &manifest.id;
     let Some(runtime) = manifest.runtime.as_ref() else { return error.into() };
@@ -153,14 +209,25 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
             if let Some(command) = permission.strip_prefix("edit command ").and_then(|p| p.strip_suffix(" from read entry")) {
                 return read_only(id, entry, "edit command", command);
             }
-            // `files.read:<name>` or `files.write:<name>`, with nothing after: no such grant.
+            // The host filters approved folders through the caller's file scope before a run.
+            // A bare `files.read:<name>` or `files.write:<name>` can mean either check failed.
             for (access, write) in [("files.read:", false), ("files.write:", true)] {
                 if let Some(name) = permission.strip_prefix(access)
                     && !name.contains(':')
                     && runtime.permissions.files.iter().any(|f| f.name == name && if write { f.write } else { f.read })
-                    && !grants.folders.iter().any(|g| g.name == name && if write { g.write } else { g.read })
                 {
-                    return missing_grant(id, &format!("{access}{name}"));
+                    let Some(grant) = grants.folders.iter().find(|g| g.name == name && if write { g.write } else { g.read }) else {
+                        return missing_grant(id, permission);
+                    };
+                    if let Some(scope) = solidcraft_io::vfs::current_scope()
+                        && scope.check(&grant.folder.to_string_lossy()).is_err()
+                    {
+                        return refused(format!(
+                            "plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder: \
+                             the plugin needs no new approval, {}",
+                            scope.how_to_allow()
+                        ));
+                    }
                 }
             }
             if let Some(group) = permission.split('`').nth(1).filter(|_| permission.contains(" permission"))
@@ -175,7 +242,11 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
             error.into()
         }
         HostError::LimitExceeded { limit } if limit.starts_with("memory exceeds") => missing_grant(id, "memory_mib"),
-        HostError::OverCeiling { limit, .. } if limit == "memory_mib" => missing_grant(id, "memory_mib"),
+        HostError::OverCeiling { limit, requested, .. }
+            if limit == "memory_mib" || (limit == "fuel" && *requested <= craft_plugin::MAX_APPROVED_FUEL) =>
+        {
+            missing_grant(id, limit)
+        }
         _ => error.into(),
     }
 }
@@ -186,6 +257,12 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
 pub fn structured_error(text: &str) -> Option<Value> {
     if text.len() > 8192 {
         return None;
+    }
+    if let Some((_, rest)) = text.split_once("interactive_required: opening ")
+        && let Some((entry, _)) = rest.split_once(" requires the app form;")
+        && entry.split('.').all(valid_id)
+    {
+        return Some(json!({"kind":"interactive_required","entry":entry,"action":"call_entry_with_params"}));
     }
     let start = text.find("plugin `")?;
     let rest = &text[start + "plugin `".len()..];

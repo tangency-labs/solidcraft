@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_panel.reading": "Value",
+    "ui.drawing_panel.reading_projected": "Projected",
+    "ui.drawing_panel.reading_true": "True model"
+  },
+  "es": {
+    "ui.drawing_panel.reading": "Valor",
+    "ui.drawing_panel.reading_projected": "Proyectado",
+    "ui.drawing_panel.reading_true": "Real del modelo"
+  },
+  "eu": {
+    "ui.drawing_panel.reading": "Balioa",
+    "ui.drawing_panel.reading_projected": "Proiektatua",
+    "ui.drawing_panel.reading_true": "Modeloaren benetakoa"
+  },
+  "ar": {
+    "ui.drawing_panel.reading": "القيمة",
+    "ui.drawing_panel.reading_projected": "مُسقَطة",
+    "ui.drawing_panel.reading_true": "النموذج الحقيقي"
+  },
+  "he": {
+    "ui.drawing_panel.reading": "ערך",
+    "ui.drawing_panel.reading_projected": "מוטל",
+    "ui.drawing_panel.reading_true": "אמת של המודל"
+  },
+  "ja": {
+    "ui.drawing_panel.reading": "値",
+    "ui.drawing_panel.reading_projected": "投影",
+    "ui.drawing_panel.reading_true": "モデルの実寸"
+  },
+  "vi": {
+    "ui.drawing_panel.reading": "Giá trị",
+    "ui.drawing_panel.reading_projected": "Hình chiếu",
+    "ui.drawing_panel.reading_true": "Thực của mô hình"
+  },
+  "zh": {
+    "ui.drawing_panel.reading": "数值",
+    "ui.drawing_panel.reading_projected": "投影",
+    "ui.drawing_panel.reading_true": "模型真实值"
+  }
+}

@@ -5,15 +5,18 @@
 //!   `<name>.bad-<time>` and the app starts with defaults, instead of a newer or damaged file
 //!   being dropped silently or stopping the start.
 //! - **Launches that die before the window is up**: a marker file counts them; after two in a
-//!   row the next launch starts in safe mode by itself.
+//!   row the next launch starts in safe mode by itself. A launch still starting is not one of
+//!   them (`begin_launch`).
 //! - **Safe mode** (`--safe-mode` or `SOLIDCRAFT_SAFE_MODE=1`): default settings (the saved ones
 //!   are left untouched), no recovery offer, the software renderer and CPU meshing.
 //! - **Safe graphics mode** (`SafeGraphics`): after a launch that failed to come up or lost its
-//!   graphics device, or when Preferences asks for it, the next launch draws the plain way v0.1.0
-//!   did on the same card: wgpu's own backend choice, no anti-aliasing, no optional effects.
-//! - **A renderer that cannot start**: on Windows, try the remaining graphics APIs in order,
-//!   then the software renderer (`SOLIDCRAFT_RENDERER=cpu`). An explicit `WGPU_BACKEND` fails
-//!   cleanly without switching. Exhausted retries show a message box with the error.
+//!   graphics device, or when Preferences asks for it, the next launch runs on the software
+//!   renderer (wgpu's fallback adapter), with no anti-aliasing and no optional effects.
+//! - **A renderer that cannot start**: the launch starts once more on the software renderer
+//!   (`SOLIDCRAFT_RENDERER=cpu`). An explicit `WGPU_BACKEND` fails cleanly without switching.
+//!   When that fails too, a message box shows the error.
+//! - Otherwise the window's graphics are eframe's and wgpu's own: wgpu picks the backend and the
+//!   adapter, unless Preferences › Graphics or `WGPU_BACKEND` names the API.
 
 use std::path::{Path, PathBuf};
 
@@ -112,6 +115,86 @@ pub fn begin(dir: &Path) -> u32 {
     before
 }
 
+/// Locked by a launch from its start until its graphics are proved or it ends; the system lets go
+/// of it when the process dies.
+const LAUNCH_LOCK: &str = "starting.lock";
+/// How long another launch that still runs counts as starting. After it that launch is taken for
+/// one that hangs, and starting again is how to get the software renderer.
+const STILL_STARTING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a launch that finds the lock held waits before it reads the other launch's time and
+/// marker, which that one writes right after it takes the lock.
+const LOCK_SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What a launch finds of the launches before it ([`begin_launch`]).
+#[derive(Debug, Default)]
+pub struct Launch {
+    /// How many launches in a row before this one died before their window was up.
+    pub failed_starts: u32,
+    /// Another launch is still starting (#44712): the start marker and the records in
+    /// `graphics.json` are that launch's, so this one leaves them alone.
+    pub beside: bool,
+    lock: Option<std::fs::File>,
+}
+
+/// A launch begins, as [`begin`], unless another one is still starting beside it: that one has not
+/// failed, so it is not counted, and this launch leaves no marker. `again`: this launch follows one
+/// that crashed, which may not be quite gone yet.
+pub fn begin_launch(dir: &Path, again: bool) -> Launch {
+    begin_launch_after(dir, again, || std::thread::sleep(LOCK_SETTLES))
+}
+
+/// [`begin_launch`], which waits with `settle` for the launch that holds the lock.
+fn begin_launch_after(dir: &Path, again: bool, settle: impl FnOnce()) -> Launch {
+    let path = dir.join(LAUNCH_LOCK);
+    let _ = std::fs::create_dir_all(dir);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok();
+    let lock = match file.as_ref().map(std::fs::File::try_lock) {
+        Some(Ok(())) => file,
+        Some(Err(std::fs::TryLockError::WouldBlock)) if !again && held_by_a_start(&path, settle) => {
+            let marker = std::fs::read_to_string(dir.join(MARKER)).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+            // The launch still starting counted itself.
+            return Launch { failed_starts: marker.saturating_sub(1).min(1000), beside: true, lock: None };
+        }
+        // No lock to be had here: every launch is counted.
+        _ => None,
+    };
+    if let Some(lock) = &lock {
+        let _ = lock.set_modified(std::time::SystemTime::now());
+    }
+    Launch { failed_starts: begin(dir), beside: false, lock }
+}
+
+/// Whether the launch holding the lock at `path` is still starting ([`STILL_STARTING`]), once it has
+/// written its time and its marker.
+fn held_by_a_start(path: &Path, settle: impl FnOnce()) -> bool {
+    settle();
+    began_within(path, STILL_STARTING)
+}
+
+/// Whether the launch holding the lock at `path` began less than `limit` ago. A time ahead of the
+/// clock (set back since) says nothing, so it is no.
+fn began_within(path: &Path, limit: std::time::Duration) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age < limit))
+}
+
+/// The lock of this process's launch, held until [`launch_over`].
+static LAUNCH: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+impl Launch {
+    /// Keep the lock for the process, until [`launch_over`].
+    pub fn hold(&mut self) {
+        *LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lock.take();
+    }
+}
+
+/// How this launch went is known, or it ends (before it starts the next one): it is no longer one
+/// that is still starting.
+pub fn launch_over() {
+    if let Some(lock) = LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let _ = lock.unlock();
+    }
+}
+
 /// The window is up: this launch did not fail to start.
 pub fn started(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(MARKER));
@@ -188,7 +271,7 @@ fn backend_trial(graphics: &GraphicsSettings) -> Option<(BackendAttempt, bool)> 
 pub(super) fn backend_reverted_note(requested: &str, previous: &str) -> String {
     let requested = solidcraft_ui_egui::prefs::graphics_backend_label(requested);
     let previous = solidcraft_ui_egui::prefs::graphics_backend_label(previous);
-    solidcraft_ui_text::format("prefs.graphics_api_start_reverted", &[("requested", &requested), ("previous", &previous)])
+    solidcraft_ui_egui::tr!("prefs.graphics_api_start_reverted", requested = &requested, previous = &previous)
 }
 
 /// Prepare a UI-selected API before any adapter is opened. Safe mode, an explicit environment
@@ -197,6 +280,17 @@ pub(super) fn backend_reverted_note(requested: &str, previous: &str) -> String {
 /// started marker reaches disk; any I/O error must make the caller avoid the requested API.
 pub fn prepare_backend_start(path: &Path, allow_trial: bool) -> Result<BackendLaunch, String> {
     prepare_backend_launch(read_backend_settings(path)?, allow_trial, |graphics| write_backend_settings(path, graphics))
+}
+
+/// The backend for a launch beside one that is still starting. A choice not confirmed yet is the
+/// other launch's to try, so this one takes the API before it; the settings stay as they are.
+pub fn backend_beside(path: &Path) -> Result<BackendLaunch, String> {
+    let mut graphics = read_backend_settings(path)?;
+    if let Some(trial) = graphics.get_mut(BACKEND_TRIAL).and_then(serde_json::Value::as_object_mut) {
+        trial.insert("started".into(), serde_json::Value::Bool(true));
+    }
+    let launch = prepare_backend_launch(graphics, true, |_| Ok(()))?;
+    Ok(BackendLaunch { backend: launch.backend, ..Default::default() })
 }
 
 /// Separate the state transition from persistence so a refused marker write is testable
@@ -282,7 +376,7 @@ pub fn rollback_backend_start(path: &Path, attempt: &BackendAttempt) -> Result<(
 /// `graphics.json`'s record of how full-graphics launches went (safe graphics mode).
 pub const SAFE_GRAPHICS: &str = "safe_graphics";
 /// Full-graphics launches in a row that failed, after which safe graphics mode stays on until
-/// the user asks for full graphics again.
+/// the user asks for full graphics again, or the app or a graphics driver changes (#24655).
 pub const FAILED_FULL_LAUNCHES_FOR_STICKY: u32 = 2;
 /// How long a full-graphics launch runs after "app up" without losing its device before the
 /// failures before it are forgotten.
@@ -305,9 +399,12 @@ pub struct SafeGraphics {
     pub next: bool,
     /// The last launch ran in safe graphics mode: its failure is not a full-graphics one.
     pub last_safe: bool,
-    /// The graphics API the last full-graphics launch started (`vulkan`, `dx12`, `gl`, `metal`),
-    /// when it started one alone: the safe launch after its failure avoids it ([`safe_backends`]).
+    /// The graphics API an earlier full-graphics launch noted (`vulkan`, `dx12`, `gl`, `metal`).
+    /// Kept so the record reads and writes as before; nothing chooses by it any more.
     pub backend: Option<String>,
+    /// The app build and graphics drivers the failures were counted on ([`Self::for_build`]).
+    /// `None` in a record written by 0.52.0 or older, which kept them for good.
+    pub build: Option<String>,
 }
 
 /// Why a launch is in safe graphics mode.
@@ -332,7 +429,8 @@ impl SafeGraphics {
             .and_then(serde_json::Value::as_str)
             .filter(|b| matches!(*b, "vulkan" | "dx12" | "gl" | "metal"))
             .map(str::to_string);
-        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend }
+        let build = record.get("build").and_then(serde_json::Value::as_str).map(|b| b.chars().take(1024).collect());
+        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend, build }
     }
 
     /// Put the record in `graphics`, leaving every other setting as it was.
@@ -346,8 +444,29 @@ impl SafeGraphics {
                 "next": self.next,
                 "last_safe": self.last_safe,
                 "backend": self.backend,
+                "build": self.build,
             }),
         );
+    }
+
+    /// The launch's app build and graphics drivers (`build`: version, commit and
+    /// `gpu_probe::drivers_fingerprint`). Failures counted on another build or other drivers, or
+    /// in a record from before builds were kept, say nothing about this one: they are forgotten,
+    /// so an update tries the graphics driver again instead of staying on the software renderer
+    /// for good (#24655: Intel GPUs that failed under Vulkan on 0.49 to 0.51 stayed on WARP on
+    /// 0.52, which starts them on Direct3D 12). The start-up test (`gpu_probe`) still guards that
+    /// first full-graphics launch. Returns the failures forgotten and whether they had stuck.
+    pub fn for_build(&mut self, build: &str) -> Option<(u32, bool)> {
+        if self.build.as_deref() == Some(build) {
+            return None;
+        }
+        let forgotten = (self.failures > 0 || self.sticky || self.trial).then_some((self.failures, self.sticky));
+        self.build = Some(build.to_string());
+        self.failures = 0;
+        self.sticky = false;
+        self.trial = false;
+        self.last_safe = false;
+        forgotten
     }
 
     /// A launch begins. `previous_failed`: the last launch did not reach "app up" (the start
@@ -357,6 +476,8 @@ impl SafeGraphics {
     ///
     /// Returns why this launch is in safe graphics mode, or `None` for full graphics; the
     /// record is updated for the launch (save it before any graphics device is created).
+    ///
+    /// A launch beside one that is still starting asks [`Self::beside`] instead.
     pub fn begin(&mut self, previous_failed: bool, tracked: bool, forced: bool) -> Option<SafeGraphicsReason> {
         let failed = tracked && (self.trial || previous_failed);
         if failed && !self.last_safe {
@@ -381,6 +502,20 @@ impl SafeGraphics {
         reason
     }
 
+    /// Why a launch beside one that is still starting is in safe graphics mode, or `None` for full
+    /// graphics. The record is the other launch's and stays as it is: when a failure put that launch
+    /// in safe graphics mode, the same failure puts this one there, unless its outcome does not count (`tracked`, as in
+    /// [`Self::begin`]).
+    pub fn beside(&self, previous_failed: bool, tracked: bool, forced: bool) -> Option<SafeGraphicsReason> {
+        if self.sticky {
+            Some(SafeGraphicsReason::Sticky)
+        } else if tracked && (previous_failed || (self.last_safe && self.failures > 0)) {
+            Some(SafeGraphicsReason::Failed)
+        } else {
+            forced.then_some(SafeGraphicsReason::Asked)
+        }
+    }
+
     /// A full-graphics launch ran [`FULL_GRAPHICS_PROOF`] after "app up" without losing its
     /// device: the failures before it are forgotten.
     pub fn proved(&mut self) {
@@ -401,24 +536,29 @@ impl SafeGraphics {
     }
 }
 
-/// The record's name for `backends` when they are one API alone (what a full launch starts).
-pub fn backend_name(backends: eframe::wgpu::Backends) -> Option<&'static str> {
-    use eframe::wgpu::Backends;
-    [(Backends::VULKAN, "vulkan"), (Backends::DX12, "dx12"), (Backends::GL, "gl"), (Backends::METAL, "metal")]
-        .into_iter()
-        .find(|(b, _)| *b == backends)
-        .map(|(_, name)| name)
+/// Why this launch is in safe graphics mode, for the log a problem report attaches (#24655: the
+/// reports showed the software renderer picked with nothing in the log to say why).
+/// `failures`: the record's full-graphics failures on this build; `failed_starts`: launches in a
+/// row that stopped before the window opened; `after_driver_loss`: the last one lost its device.
+pub fn safe_graphics_why(reason: SafeGraphicsReason, failures: u32, failed_starts: u32, after_driver_loss: bool) -> String {
+    match reason {
+        SafeGraphicsReason::Asked => "safe graphics mode was asked for (Preferences › Graphics or --safe-mode)".into(),
+        SafeGraphicsReason::Sticky => format!(
+            "safe graphics mode stays on: {failures} full-graphics launches of this build failed (Try full graphics, an update or a new graphics driver tries the driver again)"
+        ),
+        SafeGraphicsReason::Failed if after_driver_loss => "safe graphics mode for this launch: the last one lost its graphics device".into(),
+        SafeGraphicsReason::Failed if failed_starts > 0 => {
+            format!("safe graphics mode for this launch: the last {failed_starts} launch(es) stopped before the window opened")
+        }
+        SafeGraphicsReason::Failed => {
+            "safe graphics mode for this launch: the last full-graphics launch ended within a minute without closing normally".into()
+        }
+    }
 }
 
-/// The backends a safe graphics launch starts: wgpu's own (`default`), less the API the failed
-/// full launch used (`failed`, `None` when it was asked for rather than after a failure), so a
-/// driver that crashed is not loaded again. After a Vulkan failure on Windows that leaves D3D12,
-/// then OpenGL (then the software renderer, D3D12's WARP, if the window still can't open);
-/// after a D3D12 failure, Vulkan, then OpenGL. Never empty: an API that is all there is stays.
-pub fn safe_backends(default: eframe::wgpu::Backends, failed: Option<&str>) -> eframe::wgpu::Backends {
-    let avoid = failed.map(eframe::wgpu::Backends::from_comma_list).unwrap_or(eframe::wgpu::Backends::empty());
-    let rest = default - avoid;
-    if rest.is_empty() { default } else { rest }
+/// `graphics.json`'s safe graphics record at `path`, only read.
+pub fn read_safe_graphics(path: &Path) -> Result<SafeGraphics, String> {
+    read_backend_settings(path).map(|graphics| SafeGraphics::read(&graphics))
 }
 
 /// Read, change and save `graphics.json`'s safe graphics record at `path`. Unreadable settings
@@ -455,11 +595,20 @@ pub struct AdapterChoice {
     pub compatible: bool,
 }
 
+impl AdapterChoice {
+    pub fn of(adapter: &eframe::wgpu::Adapter, surface: Option<&eframe::wgpu::Surface<'_>>) -> Self {
+        let info = adapter.get_info();
+        Self { name: info.name, compatible: surface.is_none_or(|s| adapter.is_surface_supported(s)) }
+    }
+}
+
 /// Choose an adapter by name. The environment override follows wgpu's case-insensitive
 /// substring convention among surface-compatible adapters. A saved preference prefers an
 /// exact (then case-insensitive) name among compatible adapters, and if the named card is
 /// only listed as incompatible with the surface still picks it (#8341: otherwise the
-/// preference is kept in the dialog while wgpu silently uses another GPU).
+/// preference is kept in the dialog while wgpu silently uses another GPU). Only then does it
+/// take the same card under another graphics API's name (`same_graphics_card`: a card chosen
+/// under OpenGL is still found under Direct3D 12, and the other way round).
 /// No match leaves selection to the normal wgpu request.
 pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, preference: Option<&str>) -> Option<usize> {
     // wgpu's environment helper panics on a missing name; an override must remain recoverable.
@@ -478,69 +627,107 @@ pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, pre
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), true))
         .or_else(|| find(&|a| a.name == name, false))
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), false))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), true))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), false))
 }
 
-/// Leave Automatic on wgpu's normal request path; named choices may defer to it too.
+/// Automatic leaves the adapter to wgpu's own request (no selector). The software renderer
+/// (`cpu`) picks wgpu's fallback adapter ([`pick_cpu_adapter`]); an adapter named in
+/// Preferences › Graphics (`preference`) or by `WGPU_ADAPTER_NAME` (`environment`) is taken when
+/// it is there, else the one wgpu's high-performance request would pick ([`best_adapter`]). The
+/// selector always names an adapter.
 pub fn configure_adapter(setup: &mut eframe::egui_wgpu::WgpuSetupCreateNew, cpu: bool, environment: Option<String>, preference: Option<String>) {
     if cpu {
-        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| pick_cpu_adapter(adapters, surface).map(Some)));
+        setup.native_adapter_selector = Some(std::sync::Arc::new(pick_cpu_adapter));
     } else if environment.as_deref().is_some_and(|s| !s.is_empty()) || preference.as_deref().is_some_and(|s| !s.is_empty()) {
         setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
-            let choices: Vec<_> = adapters
-                .iter()
-                .map(|a| AdapterChoice { name: a.get_info().name, compatible: surface.is_none_or(|s| a.is_surface_supported(s)) })
-                .collect();
-            Ok(choose_adapter(&choices, environment.as_deref(), preference.as_deref()).and_then(|i| adapters.get(i)).cloned())
+            let choices: Vec<_> = adapters.iter().map(|a| AdapterChoice::of(a, surface)).collect();
+            let types: Vec<_> = adapters.iter().map(|a| a.get_info().device_type).collect();
+            choose_adapter(&choices, environment.as_deref(), preference.as_deref())
+                .or_else(|| best_adapter(&choices, &types))
+                .and_then(|i| adapters.get(i))
+                .cloned()
+                .ok_or_else(|| "no graphics adapter can draw the window".to_string())
         }));
     }
 }
 
-/// `WGPU_BACKEND`: when set, wgpu picks the backends from it and the order below is not used.
-pub const WGPU_BACKEND_ENV: &str = "WGPU_BACKEND";
+/// The adapter wgpu's high-performance request picks among `choices` (`types`, their device
+/// types): a discrete GPU, else integrated, else virtual, else a software one, the first of each
+/// kind that can draw to the window.
+pub fn best_adapter(choices: &[AdapterChoice], types: &[eframe::wgpu::DeviceType]) -> Option<usize> {
+    use eframe::wgpu::DeviceType;
+    let rank = |t: DeviceType| match t {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        DeviceType::VirtualGpu => 2,
+        DeviceType::Cpu => 3,
+        DeviceType::Other => 4,
+    };
+    choices.iter().zip(types).enumerate().filter(|(_, (c, _))| c.compatible).min_by_key(|(i, (_, t))| (rank(**t), *i)).map(|(i, _)| i)
+}
 
-/// The graphics backends to start with, or `None` to leave it to wgpu (`WGPU_BACKEND`, or all
-/// the backends it was built with).
-///
-/// On Windows, Vulkan comes first, then D3D12, then OpenGL, and only the first one with a
-/// hardware adapter is started at all (never several APIs together). Vulkan is the open API the
-/// other systems use too; under D3D12, AMD's Ryzen integrated graphics lost the device or froze
-/// the machine while opening a design (#1789: 0.11.0, on Vulkan, worked; 0.12.0, on D3D12 first,
-/// did not). Where Vulkan has no card (older Intel graphics, virtual machines, Remote Desktop)
-/// D3D12 is next, and a Vulkan device that fails to start falls back to D3D12 ([`fallback_backend`]).
-/// `has_hardware(backends)` says whether those backends have an adapter that isn't software
-/// (it is only asked about the backends being tried, one at a time).
-///
-/// - `WGPU_BACKEND` set (`env_set`): `None`, whatever it says wins.
-/// - The software renderer (`cpu`, safe mode): D3D12 alone on Windows (WARP); `None` elsewhere.
-/// - `preference` (`graphics.json`'s `backend`: `dx12`, `vulkan`, `gl` or a comma list; `auto`
-///   or empty for the order above): those backends, on any system.
-/// - Elsewhere than Windows: `None`.
-/// - No hardware adapter at all: D3D12 (WARP, Windows' software renderer).
-pub fn choose_backends(
-    windows: bool,
-    env_set: bool,
-    cpu: bool,
-    preference: Option<&str>,
-    mut has_hardware: impl FnMut(eframe::wgpu::Backends) -> bool,
-) -> Option<eframe::wgpu::Backends> {
-    use eframe::wgpu::Backends;
+/// The backends a Preferences › Graphics choice names (`dx12`, `vulkan`, `gl` or a comma list);
+/// `None` for Automatic (`auto` or empty), the software renderer's `cpu`, or a name wgpu doesn't
+/// know.
+pub fn chosen_backends(preference: Option<&str>) -> Option<eframe::wgpu::Backends> {
+    let preference = preference.map(str::trim).filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"))?;
+    if cpu_renderer_env(Some(preference)) {
+        return None;
+    }
+    let chosen = eframe::wgpu::Backends::from_comma_list(preference);
+    if chosen.is_empty() {
+        log::warn!("graphics: unknown backend preference `{preference}`; using wgpu's own choice");
+        return None;
+    }
+    Some(chosen)
+}
+
+/// The window instance's backends in place of eframe's own (`None`: eframe's, which is
+/// `WGPU_BACKEND` when set, else every backend wgpu was built with):
+/// - `WGPU_BACKEND` set (`env_set`): `None`, it wins.
+/// - The software renderer (`cpu`): D3D12 alone on Windows, whose fallback adapter is WARP, so no
+///   other graphics driver loads beside it; `None` elsewhere (lavapipe, llvmpipe).
+/// - A Preferences › Graphics choice (`preference`): those backends ([`chosen_backends`]).
+/// - Automatic: D3D12 alone on Windows, as Firefox's WebGPU (also wgpu) runs there, so neither
+///   the Vulkan nor the OpenGL driver is loaded unless the user picks it: an Intel Vulkan driver
+///   crashed the process while wgpu started it (#22110, T-2962), before any window. `None`
+///   elsewhere (macOS and Linux keep eframe's own set).
+pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Option<&str>) -> Option<eframe::wgpu::Backends> {
     if env_set {
         return None;
     }
     if cpu {
-        return windows.then_some(Backends::DX12);
+        return windows.then_some(eframe::wgpu::Backends::DX12);
     }
-    if let Some(p) = preference.map(str::trim).filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto")) {
-        let chosen = Backends::from_comma_list(p);
-        if !chosen.is_empty() {
-            return Some(chosen);
-        }
-        log::warn!("graphics: unknown backend preference `{p}`; using the default order");
+    chosen_backends(preference).or_else(|| windows.then_some(eframe::wgpu::Backends::DX12))
+}
+
+/// `WGPU_BACKEND`: when set, wgpu picks the backends from it, over a Preferences choice.
+pub const WGPU_BACKEND_ENV: &str = "WGPU_BACKEND";
+
+/// Set on the launch that replaces one the app closed itself (a lost device, a hung GPU) when
+/// that one couldn't keep every design's unsaved changes for recovery: each such design and why
+/// (`recovery_ui::close`). The notice then says so, instead of "kept for recovery" (#3321).
+pub const UNKEPT_ENV: &str = "SOLIDCRAFT_UNKEPT_CHANGES";
+
+/// The longest list of designs [`UNKEPT_ENV`] passes on and a notice shows, in characters.
+const UNKEPT_CHARS: usize = 1000;
+
+/// `designs` ("name: why" each) as [`UNKEPT_ENV`] carries them: on one line, at most
+/// [`UNKEPT_CHARS`] long; None when every design's unsaved changes were kept.
+pub fn unkept(designs: &[String]) -> Option<String> {
+    let line = designs.iter().map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty()).collect::<Vec<_>>().join("; ");
+    (!line.is_empty()).then(|| line.chars().take(UNKEPT_CHARS).collect())
+}
+
+/// What a restart's notice says about unsaved changes: kept for recovery (`kept`), or which
+/// designs' changes weren't ([`UNKEPT_ENV`], as read at start).
+pub fn unsaved_clause(unkept: Option<&str>, kept: &str) -> String {
+    match unkept.map(|u| self::unkept(&[u.to_string()])) {
+        Some(Some(designs)) => format!("some unsaved changes couldn't be kept for recovery ({designs})"),
+        _ => kept.to_string(),
     }
-    if !windows {
-        return None;
-    }
-    Some(WINDOWS_ORDER.into_iter().find(|b| has_hardware(*b)).unwrap_or(Backends::DX12))
 }
 
 /// Internal, process-local retry choice; never written to the graphics preference.
@@ -548,84 +735,17 @@ pub const RETRY_BACKEND_ENV: &str = "SOLIDCRAFT_STARTUP_BACKEND";
 /// Why this launch is using a fallback, carried to the new process for status and Preferences.
 pub const FALLBACK_NOTE_ENV: &str = "SOLIDCRAFT_GRAPHICS_FALLBACK";
 
-/// A handled startup failure tries each remaining Windows API once (after Vulkan, D3D12), then
-/// software rendering (WARP, which is D3D12's).
-/// An explicit environment choice is final, including when software rendering was requested.
-pub fn fallback_backend(windows: bool, explicit: bool, cpu: bool, failed: eframe::wgpu::Backends) -> Option<&'static str> {
-    if explicit || cpu {
-        return None;
-    }
-    if windows {
-        let last = WINDOWS_ORDER.iter().rposition(|backend| failed.intersects(*backend));
-        if let Some(next) = last.and_then(|i| WINDOWS_ORDER.get(i + 1)) {
-            return Some(if *next == eframe::wgpu::Backends::DX12 {
-                "dx12"
-            } else if *next == eframe::wgpu::Backends::VULKAN {
-                "vulkan"
-            } else {
-                "gl"
-            });
-        }
-    }
-    Some("cpu")
-}
-
-/// Keep driver diagnostics on one bounded line, including across the finite retry chain.
-pub fn fallback_note(previous: &str, failed: eframe::wgpu::Backends, next: &str, error: &str) -> String {
+/// Keep driver diagnostics on one bounded line: the window could not open (`error`), so the
+/// launch starts once more on the software renderer.
+pub fn fallback_note(previous: &str, error: &str) -> String {
     let previous: String = previous.chars().take(2048).collect();
     let error: String = error.chars().take(1024).collect();
-    let line = format!("{previous} Graphics fallback: {failed:?} failed ({error}); trying {next}.");
+    let line = format!("{previous} Graphics fallback: the window could not open ({error}); trying the software renderer.");
     line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(4096).collect()
 }
 
 /// The device feature for a 32-bit float depth buffer with a stencil (reversed depth, #1434).
 pub const FLOAT_DEPTH_STENCIL: eframe::wgpu::Features = eframe::wgpu::Features::DEPTH32FLOAT_STENCIL8;
-
-/// Timestamp queries: the GPU time of the view's passes in the frame-rate readout's details. Asked
-/// for only where the adapter has them; without them the readout leaves that row out.
-pub const TIMESTAMP_QUERY: eframe::wgpu::Features = eframe::wgpu::Features::TIMESTAMP_QUERY;
-
-/// Whether every adapter `options` could start offers a float depth buffer with a stencil. eframe
-/// makes the window's depth buffer from the depth bits before it picks the adapter, so the window
-/// asks for a float one only when whichever it picks has it.
-pub fn float_depth_everywhere(options: &eframe::egui_wgpu::WgpuConfiguration) -> bool {
-    let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_setup else { return false };
-    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
-    desc.backends = setup.instance_descriptor.backends;
-    let instance = eframe::wgpu::Instance::new(desc);
-    let adapters = pollster::block_on(instance.enumerate_adapters(setup.instance_descriptor.backends));
-    let all = !adapters.is_empty() && adapters.iter().all(|a| a.features().contains(FLOAT_DEPTH_STENCIL));
-    log::info!("graphics: float depth with stencil on every adapter: {all}");
-    all
-}
-
-/// The order backends are tried in on Windows.
-pub const WINDOWS_ORDER: [eframe::wgpu::Backends; 3] = [eframe::wgpu::Backends::VULKAN, eframe::wgpu::Backends::DX12, eframe::wgpu::Backends::GL];
-
-/// Whether `backends` (started on their own, nothing else) have a hardware adapter.
-pub fn has_hardware_adapter(backends: eframe::wgpu::Backends) -> bool {
-    let mut desc = eframe::wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends;
-    desc.flags = eframe::wgpu::InstanceFlags::from_build_config().with_env();
-    desc.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
-    let instance = eframe::wgpu::Instance::new(desc);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    let found: Vec<String> = adapters.iter().map(|a| format!("{} ({:?})", a.get_info().name, a.get_info().device_type)).collect();
-    log::info!("graphics: {backends:?} adapters: {found:?}");
-    adapters.iter().any(|a| a.get_info().device_type != eframe::wgpu::DeviceType::Cpu)
-}
-
-/// The environment variable that switches wgpu's indirect-call validation on or off.
-pub const INDIRECT_VALIDATION_ENV: &str = "WGPU_VALIDATION_INDIRECT_CALL";
-
-/// The instance flags for the window. wgpu's indirect-call validation compiles a compute shader
-/// when the device is created, and on Intel Macs (macOS 12 with Intel Iris graphics, #3024,
-/// #3080, #4605) the Metal compiler refuses it: the device is lost and the window never opens.
-/// So on an Intel Mac the validation is left off, unless the user turned it on or off with
-/// `WGPU_VALIDATION_INDIRECT_CALL` themselves.
-pub fn window_instance_flags(flags: eframe::wgpu::InstanceFlags, intel_mac: bool, env: Option<&str>) -> eframe::wgpu::InstanceFlags {
-    if intel_mac && env.map(str::trim).is_none_or(str::is_empty) { flags - eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL } else { flags }
-}
 
 /// The environment variable that makes the macOS compatibility shim report an older OS
 /// version to wgpu's Metal backend. On OCLP-patched machines the Metal compiler accepts
@@ -697,15 +817,15 @@ pub fn relaunch_with_version_compat() -> Result<bool, String> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Windows with OpenGL: the window keeps the system title bar (#2063). The window without OS
-/// decorations keeps its caption style while having no frame, and some OpenGL drivers (older
-/// Intel HD/UHD) then show the picture a caption's height lower than the window, so it no longer
-/// lines up with the pointer. Direct3D 12 and Vulkan draw it in place and keep the application bar
-/// as the title bar. `backends` are the ones wgpu starts: OpenGL alone is decided before the
-/// window opens.
-pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends) -> bool {
-    use eframe::wgpu::Backends;
-    windows && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
+/// Windows with OpenGL, decided once the window is open: the adapter wgpu picked draws with
+/// `backend`. The OpenGL surface lives inside a borderless child `HWND` (`native_frame`), so the
+/// application bar stays the title bar. When that child could not be made (`child_surface_hosted`
+/// is false), the window switches to the system title bar (#22530, #2063): without OS decorations
+/// it keeps its caption style while having no frame, and some OpenGL drivers (older Intel HD/UHD)
+/// then show the picture a caption's height lower than the window, so it no longer lines up with
+/// the pointer.
+pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend, child_surface_hosted: bool) -> bool {
+    windows && !child_surface_hosted && backend == eframe::wgpu::Backend::Gl
 }
 
 /// The `--max-file-size` value (#4086): a size such as `2GB` or `1500MB`, at most 16 GB. It raises
@@ -730,8 +850,123 @@ pub fn no_window_message(error: &str, settings: Option<&Path>) -> String {
     )
 }
 
+/// This is the 32-bit Windows program. Direct3D 12 refuses every pipeline there on current Windows,
+/// also on the software renderer: wgpu lays out their settings wrongly in 32-bit programs
+/// (gfx-rs/wgpu#11520, #37249). Remove what depends on this when the wgpu we use has the fix.
+pub const PROGRAM_32_BIT: bool = cfg!(all(target_os = "windows", target_arch = "x86"));
+
+/// The message when the 32-bit SolidCraft can't open its window on 64-bit Windows, which can run
+/// the 64-bit download. `windows` is `PROCESSOR_ARCHITEW6432`, which Windows sets only for a 32-bit
+/// program on a 64-bit system, to that system's processor. `None` on a 32-bit PC.
+pub fn needs_64_bit_message(error: &str, program_32_bit: bool, windows: Option<&str>) -> Option<String> {
+    let installer = match windows.filter(|_| program_32_bit)?.trim().to_ascii_uppercase().as_str() {
+        "AMD64" => "solidcraft-windows-x64.msi",
+        "ARM64" => "solidcraft-windows-arm64.msi",
+        _ => return None,
+    };
+    Some(format!(
+        "This is the 32-bit SolidCraft, and it can't open its window on this PC.\n\n\
+         Your Windows is 64-bit, so install the 64-bit SolidCraft instead:\n\
+         https://github.com/tangency-labs/solidcraft/releases/latest/download/{installer}\n\n\
+         {error}"
+    ))
+}
+
+/// `solidcraft --open-url LINK`, as the system starts SolidCraft for a `solidcraft://` link
+/// (Windows' `--open-url "%1"`, the Linux handler entry's `--open-url %u`). `None`: no
+/// `--open-url`, an ordinary launch. `Some(link)`: the argument right after the first
+/// `--open-url` (`None` when there is none, or it isn't text). Every other argument is ignored,
+/// so a link holding quotes or spaces, which a shell or the Windows command line may split into
+/// more arguments, can never add an option (`--control`, `--theme-file`) or a file.
+pub fn open_url_argument(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Option<String>> {
+    let mut args = args.into_iter();
+    args.by_ref().find(|a| a == "--open-url")?;
+    Some(args.next().and_then(|link| link.into_string().ok()))
+}
+
+/// The path a `file:` URL names. Only `file:///path` and `file://localhost/path`; `None` for
+/// anything else (another host, a bad escape, a NUL), which is dropped rather than taken as a
+/// path. On unix the escapes decode to bytes, so a name that isn't UTF-8 comes through as it is.
+pub fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut it = path.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex = [it.next()?, it.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    if bytes.contains(&0) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = String::from_utf8(bytes).ok()?;
+        // Windows: `file:///C:/designs/part.sc` names `C:/designs/part.sc`.
+        let drive = path.as_bytes().get(1..3).is_some_and(|d| d.first().is_some_and(u8::is_ascii_alphabetic) && d.get(1) == Some(&b':'));
+        Some(PathBuf::from(if cfg!(windows) && drive { path.get(1..).unwrap_or(&path) } else { path.as_str() }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_urls_name_local_paths() {
+        use super::file_url_path;
+        use std::path::Path;
+        assert_eq!(file_url_path("file:///home/me/My%20part.sc").as_deref(), Some(Path::new("/home/me/My part.sc")));
+        assert_eq!(file_url_path("file://localhost/tmp/a.step").as_deref(), Some(Path::new("/tmp/a.step")));
+        assert_eq!(file_url_path("file:///tmp/%C3%A9.sc").as_deref(), Some(Path::new("/tmp/é.sc")));
+        assert_eq!(file_url_path("file://server/share/a.sc"), None);
+        assert_eq!(file_url_path("file:///tmp/a%2"), None);
+        assert_eq!(file_url_path("file:///tmp/a%00.sc"), None);
+        assert_eq!(file_url_path("file:///tmp/a.sc?x"), None);
+        assert_eq!(file_url_path("https://example.com/a.sc"), None);
+        #[cfg(unix)]
+        {
+            // Latin-1 `é`: not UTF-8, still the file's name.
+            use std::os::unix::ffi::OsStrExt;
+            let path = file_url_path("file:///tmp/caf%E9.sc").unwrap();
+            assert_eq!(path.as_os_str().as_bytes(), b"/tmp/caf\xe9.sc");
+        }
+        #[cfg(windows)]
+        assert_eq!(file_url_path("file:///C:/designs/a.sc").as_deref(), Some(Path::new("C:/designs/a.sc")));
+    }
+
+    #[test]
+    fn an_open_url_launch_takes_the_link_and_nothing_else() {
+        use super::open_url_argument;
+        let args = |list: &[&str]| list.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        // A link holding a quote, spaces and an option arrives as one argument and stays one.
+        let crafted = r#"solidcraft://workshop/plugin/maker/gears" --control 1234 --theme-file /tmp/x.json "#;
+        assert_eq!(open_url_argument(args(&["--open-url", crafted])), Some(Some(crafted.to_string())));
+        // Split into more arguments (the Windows command line ends `"%1"` at the quote): only the
+        // first is the link, and the rest is never read as options or files.
+        let split =
+            args(&["--open-url", "solidcraft://workshop/plugin/maker/gears", "--control", "1234", "--theme-file", "/tmp/x.json", "/etc/passwd"]);
+        assert_eq!(open_url_argument(split), Some(Some("solidcraft://workshop/plugin/maker/gears".to_string())));
+        // Options before it are ignored too, and a second `--open-url` is only text.
+        let before = args(&["--control", "1234", "--open-url", "solidcraft://workshop/model/a/b", "--open-url", "solidcraft://workshop/model/c/d"]);
+        assert_eq!(open_url_argument(before), Some(Some("solidcraft://workshop/model/a/b".to_string())));
+        assert_eq!(open_url_argument(args(&["--open-url"])), Some(None));
+        // Not an open-url launch: the ordinary parser reads the arguments.
+        assert_eq!(open_url_argument(args(&["--control", "1234", "part.sc"])), None);
+        // The crafted text is refused by the link parser, so nothing is looked up.
+        assert!(solidcraft_ui_egui::workshop::link::parse(crafted).is_none());
+    }
+
     use super::*;
 
     fn cards() -> Vec<AdapterChoice> {
@@ -758,6 +993,17 @@ mod tests {
         assert_eq!(choose_adapter(&cards, Some(""), Some("Discrete small")), Some(1));
         assert_eq!(choose_adapter(&cards, None, Some("discrete small")), Some(1), "preference matches without regard to case");
         assert_eq!(choose_adapter(&cards, None, Some("Discrete")), None, "a preference is the full name, not a substring");
+        // One card, two names: OpenGL adds the driver's suffix, Direct3D 12 and Vulkan don't.
+        let card = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let dx12 = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080")];
+        let gl = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "chosen under OpenGL, found under Direct3D 12");
+        assert_eq!(choose_adapter(&gl, None, Some("NVIDIA GeForce RTX 3080")), Some(1), "chosen under Direct3D 12, found under OpenGL");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3090/PCIe/SSE2")), None, "another card is still missing");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce/PCIe/SSE2")), None, "a part of the name is not the card");
+        assert_eq!(choose_adapter(&dx12, None, Some("/PCIe/SSE2")), None);
+        let both = [card("NVIDIA GeForce RTX 3080"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&both, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "the exact name comes first");
     }
 
     #[test]
@@ -793,7 +1039,7 @@ mod tests {
         }
         let mut setup = WgpuSetupCreateNew::without_display_handle();
         configure_adapter(&mut setup, false, Some("missing".into()), Some("removed".into()));
-        assert!(setup.native_adapter_selector.unwrap()(&[], None).unwrap().is_none(), "missing names must use the normal request too");
+        assert!(setup.native_adapter_selector.unwrap()(&[], None).is_err(), "no adapter at all is an error, not a silent none");
     }
 
     /// One launch: `begin` on the record, then the launch's outcome. Returns why it was safe.
@@ -871,6 +1117,67 @@ mod tests {
         assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed), "a fresh first failure is not sticky");
     }
 
+    /// #24655: Intel iGPUs whose full-graphics launches failed twice (under Vulkan, 0.49 to
+    /// 0.51) stayed on the software renderer (WARP) on 0.52, which starts them on Direct3D 12,
+    /// although the Intel adapter was listed. Failures belong to the build and drivers they
+    /// happened on: a new build or driver tries the hardware adapter again, which then wins over
+    /// WARP; the same build and drivers stay safe until Try full graphics.
+    #[test]
+    fn sticky_safe_graphics_from_another_build_or_driver_tries_the_hardware_adapter_again() {
+        use eframe::wgpu::DeviceType;
+        let old = "0.51.2 23e6bdd8|drivers-a";
+        let new = "0.53.0 00000000|drivers-a";
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.for_build(old), None, "a fresh record has nothing to forget");
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert_eq!(record.for_build(old), None, "the same build and drivers keep it");
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+
+        // The update: the failures are forgotten and the launch is full graphics.
+        assert_eq!(record.for_build(new), Some((2, true)));
+        assert_eq!(launch(&mut record, false, "proved"), None);
+        assert_eq!(record.for_build(new), None);
+        assert_eq!(launch(&mut record, false, "closed"), None, "and stays full graphics");
+
+        // A new graphics driver on the same build does the same.
+        let mut stuck = SafeGraphics { failures: 2, sticky: true, last_safe: true, build: Some(new.into()), ..SafeGraphics::default() };
+        assert_eq!(stuck.for_build("0.53.0 00000000|drivers-b"), Some((2, true)));
+        assert_eq!(stuck.begin(false, true, false), None);
+
+        // A record written before builds were kept (0.52.0 and older) is from another build.
+        let mut legacy = SafeGraphics { failures: 2, sticky: true, last_safe: true, ..SafeGraphics::default() };
+        assert_eq!(legacy.for_build(new), Some((2, true)));
+        assert_eq!(legacy.begin(false, true, false), None);
+        let dir = scratch("safe-graphics-build");
+        let path = dir.join("graphics.json");
+        std::fs::write(&path, r#"{"safe_graphics":{"failures":2,"trial":false,"sticky":true,"next":false,"last_safe":true,"backend":null}}"#)
+            .unwrap();
+        assert_eq!(update_safe_graphics(&path, |r| r.for_build(new).and(r.begin(false, true, false))).unwrap(), None);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved["safe_graphics"]["sticky"].as_bool(), saved["safe_graphics"]["build"].as_str()), (Some(false), Some(new)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Still failing on the new build: one safe launch, one more try, then it sticks again.
+        let mut record = SafeGraphics::default();
+        record.for_build(new);
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert!(safe_graphics_why(SafeGraphicsReason::Sticky, 2, 0, false).contains("2 full-graphics launches of this build failed"));
+
+        // Full graphics on the adapters these reports list: the Intel adapter, never WARP.
+        let choice = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let listed = [choice("Microsoft Basic Render Driver"), choice("Intel(R) UHD Graphics 630")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::Cpu, DeviceType::IntegratedGpu]), Some(1));
+        let listed = [choice("Intel(R) UHD Graphics 620"), choice("Microsoft Basic Render Driver")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::IntegratedGpu, DeviceType::Cpu]), Some(0));
+        assert_eq!(choose_adapter(&listed, None, Some("Intel(R) UHD Graphics 620")), Some(0), "a saved Intel choice is kept");
+    }
+
     /// Asked for in Preferences: the next launch only. `--safe-mode` is safe graphics too.
     #[test]
     fn safe_graphics_asked_for_applies_to_one_launch_and_the_record_survives_graphics_json() {
@@ -892,35 +1199,6 @@ mod tests {
         assert!(update_safe_graphics(&path, |r| r.begin(true, true, false)).is_err(), "unreadable settings are left alone");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The safe launch after a full launch that failed on Vulkan starts without Vulkan (D3D12
-    /// first on Windows, so the crashed driver isn't loaded again), and after a D3D12 failure
-    /// without D3D12; one asked for keeps wgpu's own order.
-    #[test]
-    fn safe_graphics_after_a_vulkan_failure_starts_on_d3d12() {
-        use eframe::wgpu::Backends;
-        let default = Backends::PRIMARY | Backends::GL;
-        let mut record = SafeGraphics::default();
-        assert_eq!(record.begin(false, true, false), None);
-        record.backend = backend_name(Backends::VULKAN).map(str::to_string);
-        let reason = record.begin(false, true, false);
-        assert_eq!(reason, Some(SafeGraphicsReason::Failed));
-        assert_eq!(record.backend.as_deref(), Some("vulkan"), "begin keeps the failed launch's API");
-        let safe = safe_backends(default, record.backend.as_deref());
-        assert!(!safe.contains(Backends::VULKAN));
-        assert!(safe.contains(Backends::DX12) && safe.contains(Backends::GL), "D3D12, then OpenGL");
-        let safe = safe_backends(default, Some("dx12"));
-        assert!(!safe.contains(Backends::DX12) && safe.contains(Backends::VULKAN) && safe.contains(Backends::GL));
-        assert_eq!(safe_backends(default, None), default, "asked for: wgpu's own order");
-        assert_eq!(safe_backends(Backends::VULKAN, Some("vulkan")), Backends::VULKAN, "never empty");
-        assert_eq!(backend_name(Backends::VULKAN | Backends::GL), None, "several APIs name none");
-        // The record survives graphics.json; junk reads as nothing.
-        let mut graphics = GraphicsSettings::new();
-        record.write(&mut graphics);
-        assert_eq!(SafeGraphics::read(&graphics).backend.as_deref(), Some("vulkan"));
-        graphics.insert(SAFE_GRAPHICS.into(), serde_json::json!({"backend": "glide"}));
-        assert_eq!(SafeGraphics::read(&graphics).backend, None);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1014,6 +1292,7 @@ mod tests {
             "--theme-file",
             "a theme.json",
             "--sample",
+            "--read-only",
             "--max-file-size",
             "2GB",
             "other-original.sc",
@@ -1033,19 +1312,35 @@ mod tests {
         }
     }
 
+    /// A launch for a `solidcraft://` link ignores every other argument, as split from a crafted
+    /// link; restarting its graphics must not then apply them.
+    #[test]
+    fn graphics_restart_of_a_link_launch_keeps_no_options() {
+        let crafted = ["--open-url", "solidcraft://workshop/model/a", "--theme-file", "theme.json", "--control", "7878", "--max-file-size=3GB"];
+        assert!(open_url_argument(crafted.iter().map(std::ffi::OsString::from)).is_some(), "a link launch");
+        assert!(crate::graphics_restart_args(crafted.into_iter().map(str::to_string)).is_empty());
+        let after = ["--theme-file", "theme.json", "--open-url", "solidcraft://workshop/model/a"];
+        assert!(crate::graphics_restart_args(after.into_iter().map(str::to_string)).is_empty(), "options before the link too");
+        assert_eq!(
+            crate::graphics_restart_args(["--theme-file", "theme.json"].map(str::to_string)),
+            ["--theme-file", "theme.json"],
+            "an ordinary launch keeps them"
+        );
+    }
+
     #[test]
     fn startup_graphics_api_is_authoritative_over_stale_ui_preferences() {
         use serde_json::json;
         for choice in ["auto", "vulkan", "dx12", "metal", "gl", "dx12,vulkan"] {
             for safe in [false, true] {
-                let mut app = crate::SolveApp::new(crate::Session::default(), crate::Services::default());
+                let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
                 let stored = json!({"preferences":{"graphics_backend":"gl"}}).to_string();
                 let saved = json!({"backend":choice});
                 crate::restore_preferences(&mut app, Some(&stored), Some(&saved), safe);
                 assert_eq!(app.preferences.graphics_backend, choice);
             }
         }
-        let mut app = crate::SolveApp::new(crate::Session::default(), crate::Services::default());
+        let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
         app.preferences.graphics_backend = "vulkan".into();
         crate::restore_graphics_preferences(&mut app, None);
         assert_eq!(app.preferences.graphics_backend, "auto");
@@ -1221,19 +1516,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn intel_macs_start_without_indirect_call_validation() {
-        use eframe::wgpu::InstanceFlags as F;
-        let on = F::VALIDATION | F::VALIDATION_INDIRECT_CALL;
-        assert_eq!(window_instance_flags(on, true, None), F::VALIDATION);
-        assert_eq!(window_instance_flags(on, true, Some("  ")), F::VALIDATION);
-        // The user's own choice stands, on or off.
-        assert_eq!(window_instance_flags(on, true, Some("1")), on);
-        assert_eq!(window_instance_flags(F::VALIDATION, true, Some("0")), F::VALIDATION);
-        // Every other machine keeps what it had.
-        assert_eq!(window_instance_flags(on, false, None), on);
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn oclp_relaunch_needs_the_signal_and_no_compat_variable() {
@@ -1288,6 +1570,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #4164: two windows saving at once leave `app.ron` holding one whole save, never a short
+    /// save with a longer one's tail behind it, and no temporary files. A window starting
+    /// meanwhile reads one whole save too, reading the way a window does (`settings_file::read`).
+    #[test]
+    fn settings_saved_at_once_from_two_windows_stay_whole() {
+        let keys = ["solidcraft.prefs"];
+        let d = scratch("concurrent");
+        let path = d.join("app.ron");
+        let save = |size: usize| {
+            std::collections::HashMap::from([
+                ("solidcraft.prefs".to_string(), format!("{{\"grid\":{size}}}")),
+                ("window".to_string(), "x".repeat(size)),
+            ])
+        };
+        let (long, short) = (save(200_000), save(10));
+        let whole = |text: &str| ron::from_str::<std::collections::HashMap<String, String>>(text).is_ok_and(|kv| kv == long || kv == short);
+        crate::settings_file::save(&path, &short);
+        let saving = std::sync::atomic::AtomicBool::new(true);
+        let damaged = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut damaged = 0;
+                while saving.load(std::sync::atomic::Ordering::Relaxed) {
+                    damaged += usize::from(!crate::settings_file::read(&path).is_ok_and(|t| whole(&t)));
+                }
+                damaged
+            });
+            let writers: Vec<_> = [&long, &short, &long, &short]
+                .into_iter()
+                .map(|kv| {
+                    s.spawn(|| {
+                        for _ in 0..40 {
+                            crate::settings_file::save(&path, kv);
+                        }
+                    })
+                })
+                .collect();
+            writers.into_iter().for_each(|w| w.join().unwrap());
+            saving.store(false, std::sync::atomic::Ordering::Relaxed);
+            reader.join().unwrap()
+        });
+        assert_eq!(damaged, 0, "every read while saving found one whole save");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(whole(&text), "one whole save: {} bytes", text.len());
+        assert!(check_settings(&d, &keys).is_empty(), "the file reads");
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["app.ron"], "no temporary files are left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_settings_save_the_system_refuses_leaves_no_temporary_file() {
+        let d = scratch("refused-save");
+        let path = d.join("app.ron");
+        // A folder with something in it can't be replaced by a file, so every rename fails.
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let saved = crate::settings_file::save(&path, &std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
+        assert!(!saved, "the save says it failed");
+        assert!(path.join("inside").is_dir(), "what was there stays");
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["app.ron"], "no temporary files are left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn launches_that_never_got_a_window_are_counted_until_one_does() {
         let d = scratch("marker");
@@ -1299,6 +1644,106 @@ mod tests {
         // A damaged marker counts as none.
         std::fs::write(d.join(MARKER), "zz").unwrap();
         assert_eq!(begin(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #44712: a second start while the first still loads took the first for a failed launch.
+    #[test]
+    fn a_launch_beside_one_still_starting_does_not_count_it_as_failed() {
+        let d = scratch("beside");
+        let marker = || std::fs::read_to_string(d.join(MARKER)).ok();
+        let first = begin_launch(&d, false);
+        assert!(!first.beside && first.failed_starts == 0);
+        for _ in 0..3 {
+            let next = begin_launch(&d, false);
+            assert!(next.beside && next.failed_starts == 0, "{next:?}");
+        }
+        assert_eq!(marker().as_deref(), Some("1"), "the marker stays the first launch's");
+        // The first launch dies: it failed, and the next one says so.
+        drop(first);
+        let after = begin_launch(&d, false);
+        assert!(!after.beside && after.failed_starts == 1, "{after:?}");
+        // Beside that one, the launch that did die still counts.
+        let next = begin_launch(&d, false);
+        assert!(next.beside && next.failed_starts == 1, "{next:?}");
+        // One started again after a crash judges the launch before it, gone or not.
+        let again = begin_launch(&d, true);
+        assert!(!again.beside && again.failed_starts == 2, "{again:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A start that comes between the first one's lock and its marker reads neither too early: the
+    /// launch that did fail before both of them still counts.
+    #[test]
+    fn a_launch_beside_one_that_just_took_the_lock_waits_for_its_marker() {
+        let d = scratch("just-locked");
+        assert_eq!(begin(&d), 0, "this one dies");
+        let lock = std::fs::File::create(d.join(LAUNCH_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        lock.set_modified(std::time::SystemTime::now() - STILL_STARTING).unwrap();
+        let next = begin_launch_after(&d, false, || {
+            lock.set_modified(std::time::SystemTime::now()).unwrap();
+            assert_eq!(begin(&d), 1);
+        });
+        assert!(next.beside && next.failed_starts == 1, "{next:?}");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A launch that hangs keeps its lock: starting again must still lead to the software renderer.
+    #[test]
+    fn a_launch_that_starts_for_too_long_counts_as_failed() {
+        let d = scratch("hangs");
+        let first = begin_launch(&d, false);
+        let lock = first.lock.as_ref().unwrap();
+        lock.set_modified(std::time::SystemTime::now() - STILL_STARTING).unwrap();
+        let next = begin_launch(&d, false);
+        assert!(!next.beside && next.failed_starts == 1, "{next:?}");
+        drop(first);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn safe_graphics_beside_a_launch_still_starting_is_full_unless_there_is_a_reason() {
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.begin(false, true, false), None);
+        assert_eq!(record.beside(false, true, false), None, "the trial under way is no failure");
+        assert_eq!(record.beside(true, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, true, true), Some(SafeGraphicsReason::Asked));
+        record.sticky = true;
+        assert_eq!(record.beside(false, true, false), Some(SafeGraphicsReason::Sticky));
+    }
+
+    /// A launch that died after its window was up leaves no marker, only its trial, which the next
+    /// launch takes. A start beside that one must not go back to the driver that failed.
+    #[test]
+    fn safe_graphics_beside_a_launch_put_there_by_a_failure_is_safe_too() {
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.begin(false, true, false), None);
+        assert_eq!(record.begin(false, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(true, false, false), None, "a launch driven by a tool is not judged, as in `begin`");
+        // Safe graphics only asked for, with no failure behind it, is for that one launch.
+        let mut asked = SafeGraphics { next: true, ..Default::default() };
+        assert_eq!(asked.begin(false, true, false), Some(SafeGraphicsReason::Asked));
+        assert_eq!(asked.beside(false, true, false), None);
+    }
+
+    #[test]
+    fn a_launch_beside_one_trying_a_graphics_api_takes_the_one_before_and_changes_nothing() {
+        let d = scratch("backend-beside");
+        let path = d.join("graphics.json");
+        std::fs::write(&path, pending_backend("dx12").to_string()).unwrap();
+        for _ in 0..2 {
+            let before = std::fs::read(&path).unwrap();
+            let launch = backend_beside(&path).unwrap();
+            assert_eq!(launch, BackendLaunch { backend: Some("dx12".into()), ..Default::default() });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // Then with the first launch's attempt under way.
+            let _ = prepare_backend_start(&path, true).unwrap();
+        }
+        std::fs::write(&path, r#"{"backend":"gl"}"#).unwrap();
+        assert_eq!(backend_beside(&path).unwrap().backend.as_deref(), Some("gl"), "a settled choice is used");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1319,118 +1764,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #22530: the standard startup starts every backend, and the adapter it then picks on an
+    /// older Intel GPU is OpenGL; without a hosted child surface (its creation failed)
+    /// that window gets the system title bar too, while a hosted child surface keeps ours.
     #[test]
-    fn windows_starts_vulkan_first_and_d3d12_only_when_vulkan_has_no_gpu() {
-        use eframe::wgpu::Backends;
-        let probe = |with: &'static [Backends]| {
-            move |b: Backends| {
-                assert!(b == Backends::DX12 || b == Backends::VULKAN || b == Backends::GL, "one backend at a time: {b:?}");
-                with.contains(&b)
-            }
-        };
-        // Vulkan works: D3D12 and OpenGL are never even asked about (one API's drivers loaded).
-        let mut asked = Vec::new();
-        let chosen = choose_backends(true, false, false, None, |b| {
-            asked.push(b);
-            b == Backends::VULKAN
-        });
-        assert_eq!(chosen, Some(Backends::VULKAN));
-        assert_eq!(asked, [Backends::VULKAN]);
-        // Everything works: still Vulkan alone.
-        assert_eq!(choose_backends(true, false, false, None, probe(&[Backends::DX12, Backends::VULKAN, Backends::GL])), Some(Backends::VULKAN));
-        // No Vulkan hardware adapter (older Intel, VMs, Remote Desktop): D3D12, else OpenGL, else
-        // D3D12's software adapter (WARP).
-        assert_eq!(choose_backends(true, false, false, None, probe(&[Backends::DX12, Backends::GL])), Some(Backends::DX12));
-        assert_eq!(choose_backends(true, false, false, None, probe(&[Backends::GL])), Some(Backends::GL));
-        assert_eq!(choose_backends(true, false, false, None, probe(&[])), Some(Backends::DX12));
-        // `auto` and blanks are the default order; a chosen API always wins.
-        assert_eq!(choose_backends(true, false, false, Some(" auto "), probe(&[Backends::VULKAN, Backends::DX12])), Some(Backends::VULKAN));
-        assert_eq!(choose_backends(true, false, false, Some(""), probe(&[Backends::GL])), Some(Backends::GL));
-        assert_eq!(choose_backends(true, false, false, Some("dx12"), probe(&[Backends::VULKAN, Backends::DX12])), Some(Backends::DX12));
-    }
-
-    #[test]
-    fn failed_windows_backends_fall_back_in_order_and_stop_after_software() {
-        use eframe::wgpu::Backends as B;
-        assert_eq!(fallback_backend(true, false, false, B::VULKAN), Some("dx12"), "a Vulkan device that fails: D3D12");
-        assert_eq!(fallback_backend(true, false, false, B::DX12), Some("gl"));
-        assert_eq!(fallback_backend(true, false, false, B::GL), Some("cpu"));
-        assert_eq!(fallback_backend(true, false, true, B::VULKAN), None);
-        assert_eq!(fallback_backend(true, false, false, B::DX12 | B::VULKAN), Some("gl"));
-        assert_eq!(fallback_backend(false, false, false, B::VULKAN), Some("cpu"));
-        let note = fallback_note("", B::DX12, "vulkan", "egui_pipeline\n0x80070057");
-        assert!(note.contains("egui_pipeline 0x80070057") && note.contains("vulkan") && !note.contains('\n'));
-        let long = fallback_note(&"x".repeat(5000), B::VULKAN, "gl", &"y".repeat(5000));
-        assert!(long.chars().count() <= 4096 && long.ends_with("trying gl."));
-    }
-
-    #[test]
-    fn explicit_backend_failure_never_switches_api_or_retries_software() {
-        use eframe::wgpu::Backends as B;
-        for windows in [false, true] {
-            for cpu in [false, true] {
-                for backend in [B::DX12, B::VULKAN, B::GL, B::all()] {
-                    assert_eq!(fallback_backend(windows, true, cpu, backend), None);
-                    let mut probed = false;
-                    assert_eq!(
-                        choose_backends(windows, true, cpu, Some("vulkan"), |_| {
-                            probed = true;
-                            false
-                        }),
-                        None
-                    );
-                    assert!(!probed);
-                }
-            }
+    fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar_only_without_child_host() {
+        use eframe::wgpu::Backend;
+        assert!(system_title_bar_for_adapter(true, Backend::Gl, false));
+        assert!(!system_title_bar_for_adapter(true, Backend::Gl, true), "hosted child surface avoids the caption offset");
+        for b in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
+            assert!(!system_title_bar_for_adapter(true, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(true, b, true), "{b:?}");
         }
-    }
-
-    #[test]
-    fn only_opengl_on_windows_gets_the_system_title_bar() {
-        use eframe::wgpu::Backends;
-        assert!(system_title_bar(true, Backends::GL));
-        for b in [Backends::DX12, Backends::VULKAN, Backends::DX12 | Backends::GL, Backends::VULKAN | Backends::GL, Backends::all()] {
-            assert!(!system_title_bar(true, b), "{b:?}");
-        }
-        for b in [Backends::GL, Backends::VULKAN, Backends::METAL] {
-            assert!(!system_title_bar(false, b), "{b:?}");
-        }
-    }
-
-    #[test]
-    fn wgpu_backend_the_preference_and_the_software_renderer_override_the_order() {
-        use eframe::wgpu::Backends;
-        let never = |b: Backends| -> bool { panic!("no probing expected, asked about {b:?}") };
-        // WGPU_BACKEND: wgpu reads it itself, nothing is probed.
-        assert_eq!(choose_backends(true, true, false, Some("gl"), never), None);
-        assert_eq!(choose_backends(true, true, true, None, never), None);
-        // The software renderer (safe mode, the retry): WARP through D3D12 alone, never Vulkan.
-        assert_eq!(choose_backends(true, false, true, Some("vulkan"), never), Some(Backends::DX12));
-        assert_eq!(choose_backends(false, false, true, None, never), None);
-        // The preference, on any system, without probing.
-        assert_eq!(choose_backends(true, false, false, Some("vulkan"), never), Some(Backends::VULKAN));
-        assert_eq!(choose_backends(true, false, false, Some("GL"), never), Some(Backends::GL));
-        assert_eq!(choose_backends(true, false, false, Some("dx12,vulkan"), never), Some(Backends::DX12 | Backends::VULKAN));
-        assert_eq!(choose_backends(false, false, false, Some("vulkan"), never), Some(Backends::VULKAN));
-        // An unknown preference is the default order.
-        assert_eq!(choose_backends(true, false, false, Some("glide"), |b| b == Backends::DX12), Some(Backends::DX12));
-        // Elsewhere: wgpu's own choice.
-        assert_eq!(choose_backends(false, false, false, None, never), None);
-        assert_eq!(choose_backends(false, false, false, Some("auto"), never), None);
-    }
-
-    #[test]
-    fn probing_a_backend_alone_never_panics() {
-        // Whatever this machine has (often nothing): an answer, not a crash. On Windows the probe
-        // goes the way the app's does, stopping at the first backend with a GPU: a machine with
-        // D3D12 never loads its OpenGL driver into the test process, and AMD's (`atio6axx.dll`)
-        // aborted the process as it exited (#1156).
-        if cfg!(target_os = "windows") {
-            let _ = choose_backends(true, false, false, None, has_hardware_adapter);
-        } else {
-            for b in WINDOWS_ORDER {
-                let _ = has_hardware_adapter(b);
-            }
+        for b in [Backend::Gl, Backend::Vulkan, Backend::Metal] {
+            assert!(!system_title_bar_for_adapter(false, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(false, b, true), "{b:?}");
         }
     }
 
@@ -1441,10 +1789,132 @@ mod tests {
     }
 
     #[test]
+    fn only_the_32_bit_app_on_64_bit_windows_is_told_to_install_the_64_bit_one() {
+        let x64 = needs_64_bit_message("why", true, Some("AMD64")).unwrap();
+        assert!(x64.contains("/solidcraft-windows-x64.msi") && x64.contains("why"), "{x64}");
+        assert!(needs_64_bit_message("why", true, Some("ARM64")).unwrap().contains("/solidcraft-windows-arm64.msi"));
+        assert_eq!(needs_64_bit_message("why", true, None), None, "a 32-bit PC can't run it");
+        assert_eq!(needs_64_bit_message("why", false, Some("AMD64")), None, "already the 64-bit app");
+    }
+
+    #[test]
+    fn logic_only_ticks_and_extra_ui_passes_do_not_finish_startup() {
+        use eframe::App as _;
+
+        let d = scratch("logic-only");
+        assert_eq!(begin(&d), 0);
+        let path = d.join("graphics.json");
+        std::fs::write(&path, pending_backend("auto").to_string()).unwrap();
+        let attempt = prepare_backend_start(&path, true).unwrap().attempt.unwrap();
+        let ctx = egui::Context::default();
+        let solve = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
+        let mut app = crate::App {
+            prefs_writer: crate::PrefsWriter::read(solve.prefs()),
+            solve,
+            setup: Default::default(),
+            gpu_job: None,
+            recovery: Default::default(),
+            window_frames: 0,
+            starting: Some(d.clone()),
+            backend_attempt: Some((path.clone(), attempt)),
+            safe_graphics_record: None,
+            full_graphics_up: None,
+            frames: 0,
+            up: false,
+            take_focus_unwanted: true,
+            come_forward: crate::come_forward::ComeForward::default(),
+            native_window: None,
+            settings_input: false,
+            gpu: None,
+            unkept: Vec::new(),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            space_mouse: Some(crate::space_mouse::SpaceMouse::inactive()),
+            #[cfg(target_os = "macos")]
+            native_menu: None,
+            nav_bridge: crate::nav_bridge::NavBridge::inactive(),
+            openaxis: crate::openaxis::OpenAxis::inactive(),
+            pointers: crate::winit_pointers::WinitPointers::default(),
+            dialog_folder: crate::DialogFolder::default(),
+            ctx: ctx.clone(),
+            #[cfg(target_os = "windows")]
+            window_move: crate::native_frame::WindowMove::default(),
+            clear_stored_background: false,
+            #[cfg(target_os = "windows")]
+            wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: None,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: false,
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput::default();
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+            assert_eq!(app.frames, 0, "a logic-only update has not drawn a frame");
+            assert_eq!(app.window_frames, 0, "logic alone cannot show or focus the starting window");
+            assert!(app.starting.is_some());
+            assert!(app.backend_attempt.is_some());
+            assert!(backend_settings(&path).get(BACKEND_TRIAL).is_some());
+            assert!(d.join(MARKER).exists(), "a launch without a drawn window still counts as failed");
+        }
+
+        // A staged startup can remain busy across control updates and painted starting pages.
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setup_ready = ready.clone();
+        app.setup = solidcraft_ui_egui::starting::Starting::default().until("", move |_, _| setup_ready.load(std::sync::atomic::Ordering::SeqCst));
+        ctx.run_ui(input.clone(), |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(app.window_frames, 1);
+        assert_eq!(app.frames, 0, "a starting page is not an app frame");
+        assert!(app.backend_attempt.is_some());
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+        assert!(app.setup.done(), "control updates can finish background setup");
+        assert_eq!(app.frames, 0, "finishing setup does not present an app frame");
+        assert!(d.join(MARKER).exists());
+
+        // Layout may discard its first pass: two UI calls still make only one drawn frame.
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+        let mut passes = 0;
+        ctx.run_ui(input.clone(), |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+            passes += 1;
+            ui.ctx().request_discard("exercise another layout pass during startup");
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(passes, 2);
+        assert_eq!(app.frames, 1);
+        assert!(d.join(MARKER).exists(), "the first frame must be presented before startup completes");
+        assert!(app.backend_attempt.is_some());
+        assert!(backend_settings(&path).get(BACKEND_TRIAL).is_some());
+
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+            assert_eq!(app.frames, 1);
+            assert!(d.join(MARKER).exists());
+        }
+        ctx.run_ui(input, |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(app.frames, 2);
+        assert!(app.starting.is_none());
+        assert!(app.backend_attempt.is_none());
+        assert!(backend_settings(&path).get(BACKEND_TRIAL).is_none());
+        assert!(!d.join(MARKER).exists(), "the second drawn frame completes startup");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_software_adapter_is_preferred_and_its_absence_is_an_error_not_a_panic() {
         assert!(pick_cpu_adapter(&[], None).unwrap_err().contains("none"));
-        // The adapters the software renderer chooses among: it starts D3D12 alone on Windows
-        // (WARP), not every backend, so the test doesn't load the OpenGL driver either (#1156).
+        // The software renderer starts D3D12 alone on Windows (WARP), not every backend, so the
+        // test doesn't load the OpenGL driver either (#1156).
         let options = crate::wgpu_options(true, None);
         let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_setup else { panic!("the software renderer makes its own device") };
         let backends = setup.instance_descriptor.backends;
@@ -1462,5 +1932,52 @@ mod tests {
         if adapters.iter().any(|a| a.get_info().device_type == eframe::wgpu::DeviceType::Cpu) {
             assert_eq!(picked.get_info().device_type, eframe::wgpu::DeviceType::Cpu);
         }
+    }
+
+    /// Automatic is D3D12 alone on Windows and eframe's own backends elsewhere; a Preferences
+    /// choice names them, `WGPU_BACKEND` wins over it, and the software renderer starts D3D12
+    /// alone on Windows.
+    #[test]
+    fn automatic_is_d3d12_alone_on_windows_and_a_choice_or_the_software_renderer_names_the_rest() {
+        use eframe::wgpu::Backends;
+        for windows in [true, false] {
+            for automatic in [None, Some(""), Some("auto"), Some(" Auto "), Some("nonsense")] {
+                let expected = windows.then_some(Backends::DX12);
+                assert_eq!(window_backends(windows, false, false, automatic), expected, "{automatic:?} on Windows {windows}");
+            }
+            assert_eq!(window_backends(windows, false, false, Some("vulkan")), Some(Backends::VULKAN));
+            assert_eq!(window_backends(windows, false, false, Some(" DX12 ")), Some(Backends::DX12));
+            assert_eq!(window_backends(windows, false, false, Some("vulkan,gl")), Some(Backends::VULKAN | Backends::GL));
+            assert_eq!(window_backends(windows, true, false, Some("vulkan")), None, "WGPU_BACKEND wins");
+            assert_eq!(window_backends(windows, true, true, None), None, "WGPU_BACKEND wins over the software renderer too");
+            assert_eq!(window_backends(windows, false, false, Some("cpu")), windows.then_some(Backends::DX12), "the software renderer is not an API");
+        }
+        assert_eq!(window_backends(true, false, true, Some("vulkan")), Some(Backends::DX12), "WARP");
+        assert_eq!(window_backends(false, false, true, None), None, "lavapipe, llvmpipe: wgpu's own set");
+    }
+
+    /// A named adapter that isn't there falls back to the one wgpu's high-performance request
+    /// would pick, never to nothing.
+    #[test]
+    fn a_missing_named_adapter_falls_back_to_wgpus_pick() {
+        use eframe::wgpu::DeviceType;
+        let choice = |name: &str, compatible| AdapterChoice { name: name.into(), compatible };
+        let choices = [choice("WARP", true), choice("Intel UHD", true), choice("RTX", false), choice("Radeon", true)];
+        let types = [DeviceType::Cpu, DeviceType::IntegratedGpu, DeviceType::DiscreteGpu, DeviceType::DiscreteGpu];
+        assert_eq!(choose_adapter(&choices, None, Some("Missing GPU")), None);
+        assert_eq!(best_adapter(&choices, &types), Some(3), "the discrete GPU that can draw the window");
+        assert_eq!(best_adapter(&choices[..2], &types[..2]), Some(1));
+        assert_eq!(best_adapter(&choices[..1], &types[..1]), Some(0));
+        assert_eq!(best_adapter(&[choice("RTX", false)], &[DeviceType::DiscreteGpu]), None);
+        assert_eq!(best_adapter(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_fallback_note_stays_on_one_bounded_line() {
+        let note = fallback_note("", "Could not create\nthe renderer");
+        assert!(note.contains("trying the software renderer"), "{note}");
+        assert!(!note.contains('\n'));
+        let long = fallback_note(&"x".repeat(10_000), &"y".repeat(10_000));
+        assert!(long.chars().count() <= 4096);
     }
 }

@@ -53,9 +53,21 @@ enum ParamKind {
 pub struct Reader<'a> {
     ex: &'a Exchange,
     units: Units,
-    curves: HashMap<u64, Arc<Curve>>,
-    curves_2d: HashMap<(u64, [u64; 2]), Arc<Curve>>,
-    surfaces: HashMap<u64, Arc<Surface>>,
+    /// Each with how many levels of definitions are nested in it: one read before is given again
+    /// only where they fit [`MAX_GEOM_DEPTH`] together with the depth it is asked at.
+    curves: HashMap<u64, (Arc<Curve>, usize)>,
+    curves_2d: HashMap<(u64, [u64; 2]), (Arc<Curve>, usize)>,
+    surfaces: HashMap<u64, (Arc<Surface>, usize)>,
+    /// The deepest level the curve or surface being read has come to so far.
+    deepest: usize,
+    /// Why each curve and each surface that was asked for did not read, so that it is not gone
+    /// through again for every use of it. Not one read as a part of another: that one may only
+    /// have been nested too deep there.
+    failed_curves: HashMap<u64, String>,
+    failed_surfaces: HashMap<u64, String>,
+    /// How many control points of splines it has gone through.
+    #[cfg(test)]
+    pub(crate) controls: usize,
 }
 
 fn entity(ex: &Exchange, id: u64) -> R<&Entity> {
@@ -87,6 +99,21 @@ fn boolean(p: Option<&Param>, what: &str) -> R<bool> {
 fn unit(v: P3, what: &str) -> R<P3> {
     let m = norm(v);
     if m > 1e-12 && m.is_finite() { Ok(scale(v, 1.0 / m)) } else { Err(format!("{what}: zero direction")) }
+}
+
+/// The unit axes `[X, Y, Z]` of a CARTESIAN_TRANSFORMATION_OPERATOR_3D from its `axis1`, `axis2`
+/// and `axis3`, as ISO 10303-42 `base_axis` derives them: `Z` from `axis3` (default +Z), `X` from
+/// `axis1` made orthogonal to `Z` (default +X, or +Y when `Z` is along X: `first_proj_axis`), `Y`
+/// from `axis2` (default +Y) made orthogonal to `Z` and then to `X` (`second_proj_axis`), so the
+/// frame is a mirror when that `Y` is opposite `Z` x `X`. Where nothing is left of `axis2` (or of
+/// +Y) the standard derives no `Y`, and it stays `Z` x `X`, as this reader has always taken it.
+pub fn operator_axes(axis1: Option<P3>, axis2: Option<P3>, axis3: Option<P3>, what: &str) -> R<[P3; 3]> {
+    let z = unit(axis3.unwrap_or([0.0, 0.0, 1.0]), what)?;
+    let a = axis1.unwrap_or(if z == [1.0, 0.0, 0.0] || z == [-1.0, 0.0, 0.0] { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] });
+    let x = unit(sub(a, scale(z, dot(a, z))), what)?;
+    let b = axis2.unwrap_or([0.0, 1.0, 0.0]);
+    let y = unit(sub(sub(b, scale(z, dot(b, z))), scale(x, dot(b, x))), what).unwrap_or_else(|_| cross(z, x));
+    Ok([x, y, z])
 }
 
 fn any_perpendicular(z: P3) -> P3 {
@@ -133,14 +160,23 @@ fn knot_spec(p: Option<&Param>) -> KnotSpec {
 
 /// Distinct knots and multiplicities, checked against `n_ctrl` points of `degree` before
 /// anything is expanded (a file can claim multiplicities that would need gigabytes).
-fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>)> {
-    let m: Vec<usize> = mults
-        .and_then(Param::as_list)
-        .ok_or("B-spline without knot multiplicities")?
+fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>, std::ops::Range<usize>)> {
+    let listed = mults.and_then(Param::as_list).ok_or("B-spline without knot multiplicities")?;
+    let values = values.and_then(Param::as_list).ok_or("B-spline without knots")?;
+    // Each multiplicity is at least one, so no valid list is longer than this: refused before
+    // either list is converted (#32001).
+    let most = n_ctrl + degree + 1;
+    if listed.len() > most || values.len() > most {
+        return Err("too many knots for the control points".into());
+    }
+    let m: Vec<usize> = listed
         .iter()
-        .map(|x| x.as_i64().filter(|v| *v >= 1 && *v as usize <= degree + 1).map(|v| v as usize).ok_or_else(|| "bad knot multiplicity".to_string()))
+        .map(|x| {
+            // Checked before narrowing: on wasm32 `as usize` would wrap a huge count to a small one.
+            x.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1 && *v <= most).ok_or_else(|| "bad knot multiplicity".to_string())
+        })
         .collect::<R<_>>()?;
-    let raw: Vec<f64> = values.and_then(Param::as_list).ok_or("B-spline without knots")?.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
+    let raw: Vec<f64> = values.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
     if m.len() != raw.len() || raw.windows(2).any(|w| w.first() > w.get(1)) {
         return Err("knots must not decrease, one multiplicity each".into());
     }
@@ -148,21 +184,40 @@ fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: u
     let (mut k, mut mm): (Vec<f64>, Vec<usize>) = (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
     for (x, n) in raw.into_iter().zip(m) {
         match (k.last(), mm.last_mut()) {
-            (Some(last), Some(lm)) if *last == x => *lm += n,
+            (Some(last), Some(lm)) if *last == x => {
+                *lm = lm.checked_add(n).ok_or("knot multiplicity overflow")?;
+            }
             _ => {
                 k.push(x);
                 mm.push(n);
             }
         }
     }
-    let m = mm;
-    if k.len() < 2 || m.iter().any(|v| *v > degree + 1) {
-        return Err("bad knot vector".into());
+    let mut m = mm;
+    if k.len() < 2 || m.iter().skip(1).take(m.len().saturating_sub(2)).any(|v| *v > degree + 1) {
+        return Err("bad knot multiplicity: fewer than two knots or interior exceeds degree + 1".into());
     }
     if m.iter().try_fold(0usize, |a, v| a.checked_add(*v)) != Some(n_ctrl + degree + 1) {
         return Err("knot multiplicities do not match the control points".into());
     }
-    Ok((k, m))
+    let start = m.first().copied().unwrap_or(0).saturating_sub(degree + 1);
+    let end = m.last().copied().unwrap_or(0).saturating_sub(degree + 1);
+    let stop = n_ctrl.checked_sub(end).ok_or("too few active control points")?;
+    if stop <= start || stop - start <= degree {
+        return Err("too few active control points".into());
+    }
+    // Cox-de Boor: N_i,p has support [U_i,U_(i+p+1)]. Excess copies of
+    // the first/last knot give exactly zero-width support to the corresponding
+    // leading/trailing controls. Delete those basis functions and knot copies
+    // together; every remaining basis function (including rational weights) is
+    // identical, with the same parameter domain. No fitting or tolerance.
+    if let Some(first) = m.first_mut() {
+        *first -= start;
+    }
+    if let Some(last) = m.last_mut() {
+        *last -= end;
+    }
+    Ok((k, m, start..stop))
 }
 
 /// Knots of a B-spline given by its type alone (BEZIER_, UNIFORM_, QUASI_UNIFORM_CURVE).
@@ -255,7 +310,18 @@ fn bspline_params(e: &Entity, base: &str, with_knots: &str) -> R<(Vec<Param>, Op
 
 impl<'a> Reader<'a> {
     pub fn new(ex: &'a Exchange, units: Units) -> Self {
-        Reader { ex, units, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
+        Reader {
+            ex,
+            units,
+            curves: HashMap::new(),
+            curves_2d: HashMap::new(),
+            surfaces: HashMap::new(),
+            deepest: 0,
+            failed_curves: HashMap::new(),
+            failed_surfaces: HashMap::new(),
+            #[cfg(test)]
+            controls: 0,
+        }
     }
 
     pub fn units(&self) -> Units {
@@ -363,33 +429,19 @@ impl<'a> Reader<'a> {
     }
 
     /// CARTESIAN_TRANSFORMATION_OPERATOR_3D, its axes made orthonormal as STEP derives them:
-    /// `Z` from `axis3` (default +Z), `X` from `axis1` made orthogonal to `Z`, `Y` = `Z` × `X`,
-    /// or its opposite (a mirror) when `axis2` points that way.
+    /// `Z` from `axis3` (default +Z), `X` from `axis1` made orthogonal to `Z`, `Y` from `axis2`
+    /// (default +Y) made orthogonal to `Z` and `X`, so the frame may be a mirror.
     pub fn transform(&self, id: u64) -> R<Transform> {
         let e = entity(self.ex, id)?;
         if e.name() != "CARTESIAN_TRANSFORMATION_OPERATOR_3D" {
             return Err(format!("not supported yet: transformation {}", e.name()));
         }
-        // (name, description, axis1, axis2, local_origin, scale, axis3): the entity inherits a name
-        // from representation_item and a name and description from the functionally defined
-        // transformation.
-        let p = e.params();
+        // (axis1, axis2, local_origin, scale, axis3), after the name and the description when written.
+        let p = solidcore_record::step::product::operator_attributes(e);
         let axis = |i: usize| p.get(i).and_then(Param::as_ref_id).map(|d| self.direction(d)).transpose();
-        let z = axis(6)?.unwrap_or([0.0, 0.0, 1.0]);
-        let x = match axis(2)? {
-            Some(a) => sub(a, scale(z, dot(a, z))),
-            None => {
-                let a = if z == [0.0, 0.0, 1.0] { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
-                sub(a, scale(z, dot(a, z)))
-            }
-        };
-        let x = unit(x, &format!("#{id} axes"))?;
-        let mut y = cross(z, x);
-        if axis(3)?.is_some_and(|a| dot(a, y) < 0.0) {
-            y = scale(y, -1.0);
-        }
-        let origin = self.point(reference(p.get(4), "transformation origin")?)?;
-        let k = match p.get(5) {
+        let [x, y, z] = operator_axes(axis(0)?, axis(1)?, axis(4)?, &format!("#{id} axes"))?;
+        let origin = self.point(reference(p.get(2), "transformation origin")?)?;
+        let k = match p.get(3) {
             Some(v) if v.as_f64().is_some() => num(Some(v), "transformation scale")?,
             _ => 1.0,
         };
@@ -422,28 +474,65 @@ impl<'a> Reader<'a> {
 
     /// A 3D curve entity.
     pub fn curve(&mut self, id: u64) -> R<Arc<Curve>> {
-        self.curve_in(id, 0)
+        if let Some(why) = self.failed_curves.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.curve_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_curves.insert(id, why.clone());
+        }
+        read
+    }
+
+    /// Whether [`Reader::curve`] was asked for `id` and could not read it.
+    pub(crate) fn curve_failed(&self, id: u64) -> bool {
+        self.failed_curves.contains_key(&id)
     }
 
     fn curve_in(&mut self, id: u64, depth: usize) -> R<Arc<Curve>> {
-        if let Some(c) = self.curves.get(&id) {
-            return Ok(c.clone());
+        if let Some((c, levels)) = self.curves.get(&id) {
+            let (c, level) = (c.clone(), depth.saturating_add(*levels));
+            self.reach(level, "curve", id)?;
+            return Ok(c);
         }
         let l = self.units.len;
-        let c = Arc::new(self.read_curve(id, [l, l, l], 3, depth)?);
-        self.curves.insert(id, c.clone());
+        let (c, levels) = self.levels_of(depth, |r| r.read_curve(id, [l, l, l], 3, depth))?;
+        let c = Arc::new(c);
+        self.curves.insert(id, (c.clone(), levels));
         Ok(c)
+    }
+
+    /// A definition of `what` #`id` is at `level`, or has one nested in it there: refused past the
+    /// limit.
+    fn reach(&mut self, level: usize, what: &str, id: u64) -> R<()> {
+        if level > MAX_GEOM_DEPTH {
+            return Err(format!("{what} #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
+        }
+        self.deepest = self.deepest.max(level);
+        Ok(())
+    }
+
+    /// What `read` makes at `depth`, with how many levels are nested in it.
+    fn levels_of<T>(&mut self, depth: usize, read: impl FnOnce(&mut Self) -> R<T>) -> R<(T, usize)> {
+        let outer = std::mem::replace(&mut self.deepest, depth);
+        let made = read(self);
+        let reached = self.deepest;
+        self.deepest = outer.max(reached);
+        Ok((made?, reached.saturating_sub(depth)))
     }
 
     /// A 2D curve in a surface's parameter space, scaled by the surface's parameter units.
     fn curve_2d(&mut self, id: u64, kinds: (ParamKind, ParamKind), depth: usize) -> R<Arc<Curve>> {
         let s = [self.factor(kinds.0), self.factor(kinds.1), 1.0];
         let key = (id, [s[0].to_bits(), s[1].to_bits()]);
-        if let Some(c) = self.curves_2d.get(&key) {
-            return Ok(c.clone());
+        if let Some((c, levels)) = self.curves_2d.get(&key) {
+            let (c, level) = (c.clone(), depth.saturating_add(*levels));
+            self.reach(level, "curve", id)?;
+            return Ok(c);
         }
-        let c = Arc::new(self.read_curve(id, s, 2, depth)?);
-        self.curves_2d.insert(key, c.clone());
+        let (c, levels) = self.levels_of(depth, |r| r.read_curve(id, s, 2, depth))?;
+        let c = Arc::new(c);
+        self.curves_2d.insert(key, (c.clone(), levels));
         Ok(c)
     }
 
@@ -466,15 +555,15 @@ impl<'a> Reader<'a> {
     /// Every curve is read here, the basis of a 2D trimmed curve too, so the depth check here
     /// ends every chain of curve references, a cycle included.
     fn read_curve(&mut self, id: u64, s: [f64; 3], dim: usize, depth: usize) -> R<Curve> {
-        if depth > MAX_GEOM_DEPTH {
-            return Err(format!("curve #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
-        }
+        self.reach(depth, "curve", id)?;
         let e = entity(self.ex, id)?;
         if e.is_complex() {
             return self.bspline_curve(e, s, dim);
         }
         let p = e.params();
-        let positive = |x: f64, what: &str| if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) };
+        let positive = |x: f64, what: &str| {
+            if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) }
+        };
         match e.name() {
             "LINE" => {
                 let origin = self.point_scaled(reference(p.get(1), "line point")?, s, dim)?;
@@ -607,7 +696,9 @@ impl<'a> Reader<'a> {
             return Err(format!("pcurve representation is {}", rep.name()));
         }
         let items = rep.params().get(1).and_then(Param::as_list).ok_or("pcurve representation without items")?;
-        let [item] = items else { return Err("pcurve representation must hold one curve".into()) };
+        let [item] = items else {
+            return Err("pcurve representation must hold one curve".into());
+        };
         let kinds = Self::param_kinds(&surface);
         let curve = self.curve_2d(reference(Some(item), "pcurve curve")?, kinds, depth)?;
         Ok(Associated::Pcurve(Pcurve { surface, curve }))
@@ -644,22 +735,27 @@ impl<'a> Reader<'a> {
         if ids.len() > MAX_CTRL {
             return Err("B-spline with too many control points".into());
         }
-        let points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
-        let (knots, multiplicities, knot_spec) = match &with_knots {
+        #[cfg(test)]
+        {
+            self.controls += ids.len();
+        }
+        let mut points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
+        let (knots, multiplicities, knot_spec, active) = match &with_knots {
             Some(k) => {
-                let (kv, m) = knots(k.first(), k.get(1), points.len(), degree)?;
-                (kv, m, knot_spec(k.get(2)))
+                let (kv, m, active) = knots(k.first(), k.get(1), points.len(), degree)?;
+                (kv, m, knot_spec(k.get(2)), active)
             }
             None => {
                 let spec = spec_of_type(e);
                 let (kv, m) = implied_knots(spec, points.len(), degree)?;
-                (kv, m, spec)
+                (kv, m, spec, 0..points.len())
             }
         };
         let weights = match e.record("RATIONAL_B_SPLINE_CURVE") {
-            Some(r) => Some(weights(r.first(), points.len())?),
+            Some(r) => Some(weights(r.first(), points.len())?.get(active.clone()).ok_or("active weights out of range")?.to_vec()),
             None => None,
         };
+        points = points.get(active).ok_or("active controls out of range")?.to_vec();
         Ok(Curve::BSpline(Box::new(BSplineCurve {
             degree,
             points,
@@ -675,29 +771,39 @@ impl<'a> Reader<'a> {
 
     /// A surface entity.
     pub fn surface(&mut self, id: u64) -> R<Arc<Surface>> {
-        self.surface_in(id, 0)
+        if let Some(why) = self.failed_surfaces.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.surface_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_surfaces.insert(id, why.clone());
+        }
+        read
     }
 
     fn surface_in(&mut self, id: u64, depth: usize) -> R<Arc<Surface>> {
-        if let Some(s) = self.surfaces.get(&id) {
-            return Ok(s.clone());
+        if let Some((s, levels)) = self.surfaces.get(&id) {
+            let (s, level) = (s.clone(), depth.saturating_add(*levels));
+            self.reach(level, "surface", id)?;
+            return Ok(s);
         }
-        let s = Arc::new(self.read_surface(id, depth)?);
-        self.surfaces.insert(id, s.clone());
+        let (s, levels) = self.levels_of(depth, |r| r.read_surface(id, depth))?;
+        let s = Arc::new(s);
+        self.surfaces.insert(id, (s.clone(), levels));
         Ok(s)
     }
 
     fn read_surface(&mut self, id: u64, depth: usize) -> R<Surface> {
-        if depth > MAX_GEOM_DEPTH {
-            return Err(format!("surface #{id}: definitions nested more than {MAX_GEOM_DEPTH} deep, or referring to themselves"));
-        }
+        self.reach(depth, "surface", id)?;
         let e = entity(self.ex, id)?;
         if e.is_complex() {
             return self.bspline_surface(e);
         }
         let p = e.params();
         let position = |r: &Self| r.placement(reference(p.get(1), "surface placement")?);
-        let positive = |x: f64, what: &str| if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) };
+        let positive = |x: f64, what: &str| {
+            if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) }
+        };
         match e.name() {
             "PLANE" => Ok(Surface::Plane { position: position(self)? }),
             "CYLINDRICAL_SURFACE" => {
@@ -706,8 +812,12 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let radius = self.length(p.get(2), "radius")?;
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
-                if radius < 0.0 || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < std::f64::consts::FRAC_PI_2 - 1e-12) {
-                    return Err("cone with a negative radius or a semi angle outside (0, 90°)".into());
+                // ISO 10303-42 rules only the cone's radius (>= 0), not its semi-angle: at a
+                // zero semi-angle the cone formula is the cylinder formula's, so the cone is
+                // read as written and the topology layer reads one within a rounding
+                // of a cylinder as that cylinder (#33823).
+                if radius < 0.0 || semi_angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-12 {
+                    return Err("cone with a negative radius or a semi angle outside (-90°, 90°)".into());
                 }
                 Ok(Surface::Cone { position: position(self)?, radius, semi_angle })
             }
@@ -762,6 +872,11 @@ impl<'a> Reader<'a> {
                     basis,
                 })
             }
+            "SURFACE_REPLICA" => {
+                let parent = self.surface_in(reference(p.get(1), "surface replica parent")?, depth + 1)?;
+                let transform = self.transform(reference(p.get(2), "surface replica transformation")?)?;
+                replicate_surface(&parent, &transform)
+            }
             n => Err(format!("not supported yet: surface {n}")),
         }
     }
@@ -780,16 +895,24 @@ impl<'a> Reader<'a> {
             }
             points.push(r.iter().map(|c| self.point(reference(Some(c), "control point")?)).collect::<R<_>>()?);
         }
+        #[cfg(test)]
+        {
+            self.controls += total;
+        }
         let nu = points.len();
         let nv = points.first().map(Vec::len).unwrap_or(0);
         if nu == 0 || nv == 0 || points.iter().any(|r| r.len() != nv) {
             return Err("ragged B-spline control net".into());
         }
-        let ((u_knots, u_multiplicities), (v_knots, v_multiplicities), knot_spec) = match &with_knots {
+        let ((u_knots, u_multiplicities, u_active), (v_knots, v_multiplicities, v_active), knot_spec) = match &with_knots {
             Some(k) => (knots(k.first(), k.get(2), nu, u_degree)?, knots(k.get(1), k.get(3), nv, v_degree)?, knot_spec(k.get(4))),
             None => {
                 let spec = spec_of_type(e);
-                (implied_knots(spec, nu, u_degree)?, implied_knots(spec, nv, v_degree)?, spec)
+                {
+                    let (uk, um) = implied_knots(spec, nu, u_degree)?;
+                    let (vk, vm) = implied_knots(spec, nv, v_degree)?;
+                    ((uk, um, 0..nu), (vk, vm, 0..nv), spec)
+                }
             }
         };
         let weights = match e.record("RATIONAL_B_SPLINE_SURFACE") {
@@ -798,10 +921,19 @@ impl<'a> Reader<'a> {
                 if w.len() != nu {
                     return Err("weights do not match the control net".into());
                 }
-                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<_>>()?)
+                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<Vec<_>>>()?)
             }
             None => None,
         };
+        fn active_net<T: Clone>(net: &[Vec<T>], u: std::ops::Range<usize>, v: std::ops::Range<usize>) -> R<Vec<Vec<T>>> {
+            net.get(u)
+                .ok_or("active rows out of range")?
+                .iter()
+                .map(|row| row.get(v.clone()).map(<[_]>::to_vec).ok_or_else(|| "active columns out of range".into()))
+                .collect()
+        }
+        points = active_net(&points, u_active.clone(), v_active.clone())?;
+        let weights = weights.map(|w| active_net(&w, u_active, v_active)).transpose()?;
         Ok(Surface::BSpline(Box::new(BSplineSurface {
             u_degree,
             v_degree,
@@ -818,4 +950,62 @@ impl<'a> Reader<'a> {
             knot_spec,
         })))
     }
+}
+
+/// A SURFACE_REPLICA's surface: the parent moved by `t`, as the same kind of surface with the
+/// parent's parameters. A mirror would turn the surface over, and a scale would stretch the
+/// length parameters of a plane, a cylinder or a cone (the pcurves on it would no longer fit),
+/// so those are not supported; a sphere's or a torus's parameters are angles and a B-spline
+/// surface's are its own, so they take a scale. A swept surface's profile is moved as a
+/// CURVE_REPLICA's is, keeping its parameter, so it takes a scale too.
+fn replicate_surface(parent: &Surface, t: &Transform) -> R<Surface> {
+    if !t.is_proper() {
+        return Err("not supported yet: a SURFACE_REPLICA that mirrors".into());
+    }
+    let place = |p: &Placement| Placement { origin: t.point(p.origin), axis: t.direction(p.axis), ref_direction: t.direction(p.ref_direction) };
+    let k = t.scale;
+    let rigid = |what: &str| {
+        if k == 1.0 { Ok(()) } else { Err(format!("not supported yet: a SURFACE_REPLICA that scales a {what}")) }
+    };
+    Ok(match parent {
+        Surface::Plane { position } => {
+            rigid("plane")?;
+            Surface::Plane { position: place(position) }
+        }
+        Surface::Cylinder { position, radius } => {
+            rigid("cylinder")?;
+            Surface::Cylinder { position: place(position), radius: *radius }
+        }
+        Surface::Cone { position, radius, semi_angle } => {
+            rigid("cone")?;
+            Surface::Cone { position: place(position), radius: *radius, semi_angle: *semi_angle }
+        }
+        Surface::Sphere { position, radius } => Surface::Sphere { position: place(position), radius: radius * k },
+        Surface::Torus { position, major_radius, minor_radius } => {
+            Surface::Torus { position: place(position), major_radius: major_radius * k, minor_radius: minor_radius * k }
+        }
+        Surface::DegenerateTorus { position, major_radius, minor_radius, select_outer } => Surface::DegenerateTorus {
+            position: place(position),
+            major_radius: major_radius * k,
+            minor_radius: minor_radius * k,
+            select_outer: *select_outer,
+        },
+        Surface::BSpline(b) => {
+            let mut moved = (**b).clone();
+            moved.points = b.points.iter().map(|row| row.iter().map(|p| t.point(*p)).collect()).collect();
+            Surface::BSpline(Box::new(moved))
+        }
+        Surface::Revolution { profile, axis } => Surface::Revolution {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            axis: Axis1 { origin: t.point(axis.origin), direction: t.direction(axis.direction) },
+        },
+        Surface::Extrusion { profile, direction, magnitude } => Surface::Extrusion {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            direction: t.direction(*direction),
+            magnitude: magnitude * k,
+        },
+        Surface::Offset { .. } | Surface::RectangularTrimmed { .. } => {
+            return Err("not supported yet: a SURFACE_REPLICA of an offset or trimmed surface".into());
+        }
+    })
 }
