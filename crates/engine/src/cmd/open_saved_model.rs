@@ -484,9 +484,10 @@ enum InPlace {
 
 /// How the faces of `a` compare in area with those of `b` in their places. A face's place is its
 /// rim: every point looked at on the edges of either lies on an edge of the other. Where several
-/// faces have one rim, as the two parts of a ball do, the one in the same place in the order is
-/// taken, then one on the same surface, then the nearest in area; each is taken once. A plane,
-/// cylinder, cone, sphere or torus with none in its place is passed over, as it cannot fold.
+/// faces have one rim, as the two parts of a ball do, one of its area is taken first, then the one in
+/// the same place in the order, then one on the same surface, then the nearest in area; each is taken
+/// once. A plane, cylinder, cone, sphere or torus with none in its place is passed over, as it cannot
+/// fold.
 fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, within: f64) -> InPlace {
     let (edges_a, edges_b) = (face_edges(a), face_edges(b));
     let (on_a, on_b) = (Target::faces(a, &edges_a), Target::faces(b, &edges_b));
@@ -518,10 +519,10 @@ fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, with
                 let rank = |m: usize| {
                     let same = a.face_exact(i).zip(b.face_exact(m)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, within));
                     let off = b.face_area(m).ok().flatten().map_or(f64::INFINITY, |other| (other - area).abs());
-                    (m != i, !same, off)
+                    (area_apart((a, i, Some(rim)), (b, m), within).is_some(), m != i, !same, off)
                 };
                 let (x, y) = (rank(*m), rank(*n));
-                (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2))
+                (x.0, x.1, x.2).cmp(&(y.0, y.1, y.2)).then(x.3.total_cmp(&y.3))
             });
         let Some(m) = one else {
             if analytic(a, i) {
@@ -5518,6 +5519,33 @@ mod tests {
         let other = balls(14.0);
         assert!(matches!(super::areas_in_place(&good.body, &good.body, 1e-6), super::InPlace::Same));
         assert!(matches!(super::areas_in_place(&good.body, &other.body, 1e-6), super::InPlace::Alone(_)));
+    }
+
+    /// What two balls of radius 15 and 20, 18 apart, have in common, scaled 1.05 times along Y: two
+    /// splines of different areas with one rim. The same body with the two in the other order has each
+    /// in its place and is not said to differ.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_faces_with_one_rim_in_the_other_order_are_the_same() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.sphere", json!({"center": [0, 0, 0], "radius": 15, "body_name": "P"})),
+            ("solid.sphere", json!({"center": [0, 0, 18], "radius": 20, "operation": "intersect", "targets": ["P"]})),
+            ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let saved = &s.model.state().body("P").unwrap().clone();
+        assert!(saved.body.face_count() == 2 && !super::analytic(&saved.body, 0) && !super::analytic(&saved.body, 1));
+        let [x, y] = [0, 1].map(|i| saved.body.face_area(i).unwrap().unwrap());
+        assert!((x - y).abs() > 100.0, "{x} {y}");
+        let mut record = saved.body.record().clone();
+        record.faces.swap(0, 1);
+        let mut rebuilt = saved.clone();
+        rebuilt.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        assert!((rebuilt.body.face_area(0).unwrap().unwrap() - y).abs() < 1e-6 * y, "the faces in the other order");
+        assert_eq!(difference(saved, Some(&rebuilt)), None);
+        assert_eq!(difference(&rebuilt, Some(saved)), None);
     }
 
     /// #37070 where the faces come back in another order too, so their normals tell the cavity
