@@ -4126,7 +4126,8 @@ fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
         if cos_theta.partial_cmp(&-1.0) != Some(core::cmp::Ordering::Greater) {
             return false;
         }
-        let half = ((1.0 + cos_theta) / 2.0).max(0.0).sqrt();
+        // (from the ends' sum, 2 rho cos(theta / 2) long: 1 + cos(theta) cancels near a half turn)
+        let half = (r0 + r2).length() / (2.0 * rho);
         if ((p1 - centre).length() * half - rho).abs() > eps {
             return false;
         }
