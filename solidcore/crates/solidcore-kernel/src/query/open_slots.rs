@@ -912,6 +912,9 @@ struct NearCorners {
     rims: Vec<(usize, usize, Vec<NearCorner>)>,
 }
 
+/// A free vertex with its point and its own tolerance.
+type FreeVertex = (VertexId, Point3, f64);
+
 /// The free vertices narrowly beyond each rim that may lie on the rim's surface continued. A rim
 /// whose surface the kernel has no answer for is left out.
 fn corners_near(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<NearCorners> {
@@ -924,12 +927,12 @@ fn corners_near(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Near
         surfaces: Vec::new(),
         rims: Vec::new(),
     };
-    let mut near: Vec<(usize, &Rim, Vec<(VertexId, Point3, f64)>)> = Vec::new();
+    let mut near: Vec<(usize, &Rim, Vec<FreeVertex>)> = Vec::new();
     let mut points: BTreeMap<FaceId, Vec<Point3>> = BTreeMap::new();
     for (i, e) in rims.list.iter().enumerate() {
         k.check_cancelled(OP)?;
         let within = e.within();
-        let corners: Vec<(VertexId, Point3, f64)> = corners
+        let corners: Vec<FreeVertex> = corners
             .iter()
             .take_while(|c| c.1.x <= within.max.x)
             .filter(|c| within.contains_point(c.1, 0.0))
