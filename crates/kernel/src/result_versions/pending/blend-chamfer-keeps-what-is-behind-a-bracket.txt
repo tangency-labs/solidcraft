@@ -1,1 +1,1 @@
-blend: a chamfer asked to keep edges that ends on a step's foot stops at what stands against the step's side, as one by two distances does, instead of leaving a gap behind it, and is refused where that can't be built (#46291)
+blend: a chamfer asked to keep edges that ends on a step's foot keeps what lies behind a bracket or a pin against the step's side, instead of leaving a gap there (#46291)

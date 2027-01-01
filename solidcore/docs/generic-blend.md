@@ -1603,25 +1603,19 @@ A lone convex chamfer wider than a face beside its edge whose far edge is concav
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
 edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Where the
-far edge ends in another inside corner (a pad on a plate, a step that ends partway along it), the
-chamfer takes nothing past the flat faces its edge ends on, so what stands there stays whole. A
-round is not built at such a foot. Rolled past (the default of saved designs and of chamfers
-SolidCraft makes), it is built as below. Tests: `blend_room.rs`
-`a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`,
-`a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`.
+far edge ends in another inside corner (a pad on a plate, a step that ends partway along it), this is
+built where the chamfered edge ends on a flat face at each end. A round is not built at such a foot.
+Rolled past (the default of saved designs and of chamfers SolidCraft makes), it is built as below.
 
-That cut takes the step's side whole, so it is not tried where anything but the foot stands against
-the side: the side has a second inside corner, or a face runs on from it smoothly and out of its
-plane, as the round at the joint of an arm does. It would leave a gap behind what stood there. The
-chamfer is then made by two distances, the one asked for on the wider face and the side's whole width
-down it (`blend::run_out::chamfer_sides_to_far_edge`). Both are measured square to the edge, each in
-its own flat face, so at any angle between the two the chamfer's face is the same one. It asks for
-the same far edge as above, straight and parallel to the chamfered one. It stops at what stands
-there and keeps what lies behind it, straight in from the side. Where that is refused too (a block
-on the foot, an arm at the plate's end, askew to the side or with a rounded joint), the chamfer goes
-on as one rolled past: it is refused, or cuts past the edge and counts as such. Tests: `blend_room.rs`
-`a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`,
-`a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side`.
+Such a chamfer ends with its edge: it takes nothing past a flat face that the edge ends on
+(`RunOut::knows_its_ends`). A lower part of the step past that face keeps its foot, and what stands at
+a pad's end stays whole. An end that is not flat, as on a round plate, ends with the part. What stands
+against the swallowed face keeps what lies behind it, as what stands on the wider one does
+(`RunOut::bands`). Tests: `blend_room.rs`
+`a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`,
+`blend_chamfer_keeps_foot.rs` `a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`,
+`a_chamfer_keeping_a_step_s_foot_ends_with_its_edge_beside_a_lower_part`,
+`a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
