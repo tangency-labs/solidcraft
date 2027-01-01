@@ -1597,7 +1597,7 @@ mod tests {
     fn first_moments_that_are_rounding_noise_show_as_zero() {
         let mut h = Harness::new();
         h.app.run("solid.cylinder", json!({"diameter": 16, "height": 30, "body_name": "Pin"})).unwrap();
-        let v = h.app.run("inspect.measure", json!({"bodies": ["Pin"]})).unwrap();
+        let v = h.app.run("component.properties", json!({"component": 0})).unwrap();
         let z = v["total"]["first_moment_g_mm"][2].as_f64().unwrap();
         h.app.menu.props = Some(("Pin".into(), v));
         h.frames(2);
