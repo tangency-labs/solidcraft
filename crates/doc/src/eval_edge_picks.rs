@@ -158,10 +158,11 @@ impl<'a> PickBody<'a> {
         *self.bounds.get_or_init(|| self.b.body.exact_bounds().ok())
     }
 
-    /// The way edge `edge` runs and the body's box, to know the edge by later.
+    /// The way edge `edge` runs and the body's box, to know the edge by later. Its shape is kept only
+    /// for blends, whose lost edges are drawn.
     fn held(&self, edge: usize) -> EdgeRef {
         let dir = self.b.body.edge_line(edge).map_or(Vec3::ZERO, |line| line.direction);
-        self.bounds().map_or(EdgeRef::NONE, |now| EdgeRef { dir, min: now.min, max: now.max })
+        self.bounds().map_or(EdgeRef::NONE, |now| EdgeRef { dir, min: now.min, max: now.max, shape: Vec::new() })
     }
 
     /// Whether the edge `hit`, found by its name `name`, is by its place too the edge picked at `p`, which

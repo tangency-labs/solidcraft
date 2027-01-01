@@ -5002,6 +5002,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                     detail: None,
                     tone: None,
                     missing: 0,
+                    locates: false,
                     lit: None,
                     turn: None,
                     flip: false,

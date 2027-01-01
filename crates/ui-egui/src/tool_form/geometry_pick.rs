@@ -130,6 +130,21 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 if row.clicked() {
                     out.removed = Some(index);
                 }
+                if list.locates && index < list.missing {
+                    // The row up to its remove button, which is as wide as the row is high.
+                    let label = row.rect.with_max_x((row.rect.right() - kit::row_height()).max(row.rect.left()));
+                    // It covers the row, which then no longer sees the pointer: the row's hover and the
+                    // tooltip with the whole label are its own.
+                    let show =
+                        ui.interact(label, ui.scope_id().with((&key, "locate")), egui::Sense::click()).backing_on_hover_text((list.label)(index));
+                    if show.hovered() {
+                        out.hovered = Some(index);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if show.clicked() {
+                        out.located = Some(index);
+                    }
+                }
             }
         });
     }

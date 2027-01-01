@@ -4452,6 +4452,142 @@ mod tests {
         }
     }
 
+    /// The view marks where a failed fillet's missing edges were, both while the fillet is selected
+    /// and while its editor is open. A 20 x 20 x 10 lug on a block is deleted, so two of the
+    /// fillet's four edges go: the lug's upright corner, picked at (-50, -10, 5) and running along Z,
+    /// and its far top edge, picked at (-70, 0, 10) and running along Y. In a component placed
+    /// 200 mm along X the marks are 200 mm along X too.
+    #[test]
+    fn a_failed_fillets_missing_edges_are_marked_where_they_were() {
+        for moved in [false, true] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            let run = |h: &mut Harness, command: &str, p: Value| {
+                h.app.run(command, p).unwrap_or_else(|e| panic!("moved {moved}: {command}: {e}"));
+            };
+            if moved {
+                run(&mut h, "component.create", json!({"name":"Holder","grounded":false}));
+            }
+            run(&mut h, "sketch.create", json!({"plane":"XY","name":"BaseSketch"}));
+            run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-50,-30],"p1":[50,30]}));
+            run(&mut h, "sketch.finish", json!({}));
+            run(&mut h, "solid.extrude", json!({"sketch":"BaseSketch","distance":20,"operation":"new"}));
+            run(&mut h, "sketch.create", json!({"plane":"XY","name":"LugSketch"}));
+            run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-70,-10],"p1":[-50,10]}));
+            run(&mut h, "sketch.finish", json!({}));
+            run(&mut h, "solid.extrude", json!({"sketch":"LugSketch","distance":10,"operation":"join"}));
+            let edges = json!([[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20]]);
+            run(&mut h, "solid.fillet", json!({"name":"Round","radius":1,"edges":edges}));
+            let round = h.app.session.doc.find_feature("Round").unwrap().id;
+            if moved {
+                run(&mut h, "occurrence.move", json!({"occurrence":"Holder:1","translate":[200,0,0],"capture":true}));
+            }
+            let select = |h: &mut Harness| run(h, "select.set", json!({"items":[Sel::Feature { id: round }]}));
+            select(&mut h);
+            h.frames(2);
+            assert_eq!(crate::lost_edges::shown(&h.app), [], "moved {moved}: the fillet still has its edges");
+
+            run(&mut h, "sketch.edit", json!({"sketch":"LugSketch"}));
+            run(&mut h, "sketch.delete", json!({"entities":["l1","l2","l3","l4"]}));
+            run(&mut h, "sketch.finish", json!({}));
+            assert!(h.app.session.model.result(round).is_some_and(|r| r.error.is_some()));
+            run(&mut h, "select.clear", json!({}));
+            h.frames(2);
+            assert_eq!(crate::lost_edges::shown(&h.app), [], "moved {moved}: nothing is selected");
+
+            let along = if moved { 200.0 } else { 0.0 };
+            let corner = Vec3::new(along - 50.0, -10.0, 5.0);
+            let far = Vec3::new(along - 70.0, 0.0, 10.0);
+            let check = |h: &Harness, lit: [bool; 2], when: &str| {
+                let marks = crate::lost_edges::shown(&h.app);
+                assert_eq!(marks.len(), 2, "moved {moved}, {when}: {marks:?}");
+                // The whole of each: the lug is 10 high and 20 wide, and its corner runs from the floor to its top.
+                let whole = [[corner + Vec3::Z * -5.0, corner + Vec3::Z * 5.0], [far + Vec3::Y * -10.0, far + Vec3::Y * 10.0]];
+                for (mark, [from, to]) in marks.iter().zip(whole) {
+                    let [a, b] = mark.shape[..] else { panic!("moved {moved}, {when}: {mark:?}") };
+                    let off = (a.dist(from) + b.dist(to)).min(a.dist(to) + b.dist(from));
+                    assert!(off < 1e-9, "moved {moved}, {when}: {mark:?}");
+                    let proj = crate::viewport::projection(&h.app, h.app.viewport.layout.clone().unwrap().viewport);
+                    let ends = [a, b].map(|p| proj.to_screen(p).unwrap());
+                    assert_eq!(crate::lost_edges::lines(&proj, mark), [ends.to_vec()], "moved {moved}, {when}");
+                }
+                for (mark, at, dir, lit) in [(&marks[0], corner, Vec3::Z, lit[0]), (&marks[1], far, Vec3::Y, lit[1])] {
+                    assert!(mark.at.dist(at) < 1e-9, "moved {moved}, {when}: {mark:?}");
+                    assert!(mark.dir.dist(dir).min(mark.dir.dist(dir * -1.0)) < 1e-9, "moved {moved}, {when}: {mark:?}");
+                    assert_eq!(mark.lit, lit, "moved {moved}, {when}: {mark:?}");
+                }
+            };
+            select(&mut h);
+            h.frames(2);
+            check(&h, [false, false], "selected");
+
+            h.app.edit_feature(round);
+            h.frames(4);
+            check(&h, [false, false], "edited");
+            // The row under the pointer makes its mark stand out.
+            let row = scenario::rect_of("dialog:list:Edges:1").unwrap();
+            let on_row = [row.left() + 20.0, row.center().y];
+            h.step(&json!({"move":on_row})).unwrap();
+            h.frames(2);
+            check(&h, [false, true], "row 1 under the pointer");
+            // A click on the row brings the place near the middle of the view, clear of the panels,
+            // and keeps the row.
+            h.step(&json!({"click":on_row})).unwrap();
+            h.frames(4);
+            let layout = h.app.viewport.layout.clone().unwrap();
+            let seen = crate::viewport::projection(&h.app, layout.viewport).to_screen(far).unwrap();
+            let off = seen.distance(layout.viewport.center());
+            assert!(layout.drawable.contains(seen), "moved {moved}: at {seen:?}, under a panel: {layout:?}");
+            assert!(off < layout.viewport.height() * 0.25, "moved {moved}: at {seen:?}, {off} from the middle: {layout:?}");
+            // The edge was picked on a 120 x 60 x 20 part, 135.6 mm corner to corner. A tenth of that
+            // to each side of the 20 mm edge is a box whose corners are 30.4 mm from its middle: that is
+            // in view, and less than the block that is left, whose corners are 59.2 mm from its middle.
+            let half = h.app.cam.half_height();
+            assert!((23.4..59.2).contains(&half), "moved {moved}: {half}");
+            assert_eq!(h.app.dialog.as_ref().unwrap().missing_edges.len(), 2, "moved {moved}: the click removes nothing");
+            // A row removed takes its mark with it.
+            h.step(&json!({"click":{"handle":"dialog:list:Edges:0:remove"}})).unwrap();
+            h.frames(2);
+            let marks = crate::lost_edges::shown(&h.app);
+            assert!(marks.len() == 1 && marks[0].at.dist(far) < 1e-9, "moved {moved}: {marks:?}");
+        }
+    }
+
+    /// A missing edge's dashed line reaches 30 points to each side of its mark at any depth: in a
+    /// perspective view 150 mm from the target, for edges square to the view at the target, 75 mm
+    /// nearer and 300 mm farther. An edge with no saved direction has no line. One whose shape was saved
+    /// is drawn whole, and where it passes behind the eye each piece runs off its side of the screen.
+    #[test]
+    fn a_missing_edges_dashed_line_keeps_its_length_in_perspective() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let cam = solidcraft_viewport::Camera { fov: 45f64.to_radians(), distance: 150.0, target: Vec3::ZERO, ..Default::default() };
+        let (right, _, _) = cam.basis();
+        let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+        for x in [-400.0, 400.0] {
+            bounds.add(Vec3::new(x, x, x));
+        }
+        let proj = crate::viewport::Proj { cam, vp: cam.view_proj_bounds(1.4, &bounds), rect, bounds: None };
+        for toward_eye in [0.0, 75.0, -300.0] {
+            let edge = crate::lost_edges::LostEdge { at: cam.back() * toward_eye, dir: right, shape: Vec::new(), lit: false };
+            let at = proj.to_screen(edge.at).unwrap();
+            let ends = crate::lost_edges::ends(&proj, &edge);
+            assert_eq!(ends.len(), 2, "{toward_eye}");
+            for end in ends {
+                assert!((end.distance(at) - 30.0).abs() < 0.01, "{toward_eye}: {}", end.distance(at));
+            }
+            assert_eq!(crate::lost_edges::lines(&proj, &edge).len(), 2, "{toward_eye}");
+            assert!(crate::lost_edges::lines(&proj, &crate::lost_edges::LostEdge { dir: Vec3::ZERO, ..edge }).is_empty());
+        }
+        // Out from the target's right to 850 mm behind the eye, and back to the target's left.
+        let shape = vec![right * 20.0, cam.back() * 1000.0, right * -20.0];
+        let edge = crate::lost_edges::LostEdge { at: shape[0], dir: Vec3::ZERO, shape: shape.clone(), lit: false };
+        let lines = crate::lost_edges::lines(&proj, &edge);
+        let [out, back] = &lines[..] else { panic!("{lines:?}") };
+        assert_eq!((out.len(), back.len()), (2, 2), "{lines:?}");
+        assert_eq!((Some(out[0]), Some(back[1])), (proj.to_screen(shape[0]), proj.to_screen(shape[2])));
+        assert!(out[1].x > rect.right() && back[0].x < rect.left(), "{lines:?}");
+    }
+
     /// #37850: an object of a pattern or a Mirror that an upstream edit removed. Four 5 x 5 x 40
     /// posts (1000 mm³ each) along X, patterned 3 along Y or mirrored. With a count of 3 the fourth
     /// is gone: it is listed apart, first, OK asks before dropping it, and its row's remove button
