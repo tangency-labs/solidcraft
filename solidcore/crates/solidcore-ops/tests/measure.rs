@@ -3799,10 +3799,10 @@ fn farthest_from_point_of_primitives_is_the_closed_form() {
 /// point is square to the axis from the place named on it.
 #[test]
 fn farthest_from_axis_of_primitives_is_the_closed_form() {
-    all_fixes();
-    let (up, across) = ([0.0, 0.0, 2.0], [-0.5, 0.0, 0.0]);
     type Case = ([f64; 3], [f64; 3], f64);
     type Make = fn() -> Body;
+    all_fixes();
+    let (up, across) = ([0.0, 0.0, 2.0], [-0.5, 0.0, 0.0]);
     let bodies: [(&str, Make, Vec<Case>); 4] = [
         (
             "cylinder",

@@ -2209,9 +2209,12 @@ impl Body {
             Err(solidcore::SolidError::Unsupported { .. }) => Ok(None),
             found => found.map(Some),
         })?;
-        Ok(found.map(|f| MembersClosest {
+        let Some(f) = found else { return Ok(None) };
+        let (level, _) = solidcore::nurbs::certificate::axis_foot(start, along, f.point)
+            .ok_or(Error::Argument)?;
+        Ok(Some(MembersClosest {
             distance: f.distance,
-            from: array(start + along * (f.point - start).dot(along)),
+            from: array(level),
             to: array(f.point),
             unproved: 0.0,
         }))
