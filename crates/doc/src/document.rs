@@ -1295,11 +1295,13 @@ impl PartingMethod {
 }
 
 /// What the line of a turned copy goes with ([`FeatureKind::Move`]'s `turn_seen_from`): the closest
-/// component around both the copied body and the edge its turn was picked on, 0 for the root. When
-/// that moves, both have moved, and the copy turns about the same line of its body (#45276).
+/// component around both the copied body and the edge its turn was picked on. When that moves, both
+/// have moved, and the copy turns about the same line of its body (#45276).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnSeenFrom {
-    pub component: u64,
+    /// None for the component the copied body is in, whichever that is by now; 0 for the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<u64>,
     /// That component's frame as the copied body saw it when it was copied.
     pub frame: crate::Mat,
 }

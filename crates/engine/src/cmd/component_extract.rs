@@ -1492,6 +1492,16 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 local_path(&mut face.path, &sc.own);
                 local_path(&mut face.author_path, &sc.own);
             }
+            // What a copy's turn goes with is in the new design, or the component that is its root now.
+            FeatureKind::Move { turn_seen_from: turned @ Some(_), .. } => {
+                let named = turned.and_then(|seen| seen.component);
+                if named.is_some_and(|component| !goes(&component)) {
+                    *turned = source.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(source, &s.model.state_before(f.id), old, comp));
+                }
+                if let Some(component) = turned.as_mut().and_then(|seen| seen.component.as_mut()) {
+                    *component = to_root(*component);
+                }
+            }
             _ => {}
         }
         attached_planes(&mut f.kind).into_iter().for_each(rebase);

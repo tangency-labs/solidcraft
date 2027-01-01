@@ -48673,16 +48673,13 @@ fn move_turn_line(
     };
     let found = cs.and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
     let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
-    let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
+    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
+    let bodies_frame = source.map(|b| body_world(doc, b));
     let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
-    let (found, into_bodies) = match seen {
-        // The edge is no longer in the component both were in: it is not the one picked.
-        Some(seen) => match seen_line(doc, seen, &on) {
-            Some(into) => (found, Some(crate::mat_mul(&into, &found_frame))),
-            None => (found.and(Err(DocError::Invalid("it is no longer in the component it was picked in".into()))), None),
-        },
-        None => (found, into_bodies),
-    };
+    // With the edge no longer in the component both were in, a copy goes as a move does.
+    let own = || source.map_or(0, |b| doc.model_body_component(b));
+    let seen_by_body = seen.and_then(|seen| seen_line(doc, seen, seen.component.unwrap_or_else(own), &on));
+    let into_bodies = seen_by_body.map(|into| crate::mat_mul(&into, &found_frame)).or(into_bodies);
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
         Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
         None => (o, d),
@@ -48728,11 +48725,25 @@ fn designed_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
 }
 
 /// What takes a turn's line from the world into the frame of the body it was copied from, as that
-/// body saw it (`seen`). `on` is the placement the line's edge is on. `None` when that is no longer
-/// inside the component `seen` names.
-fn seen_line(doc: &Document, seen: &crate::document::TurnSeenFrom, on: &[u64]) -> Option<Mat> {
-    let around = designed_frame(doc, placement_around(doc, on, seen.component)?)?;
+/// body saw it (`seen`) from `component`. `on` is the placement the line's edge is on. `None` when
+/// that is no longer inside the component.
+fn seen_line(doc: &Document, seen: &crate::document::TurnSeenFrom, component: u64, on: &[u64]) -> Option<Mat> {
+    let around = designed_frame(doc, placement_around(doc, on, component)?)?;
     Some(crate::mat_mul(&seen.frame, &crate::mat_inverse(&around)?))
+}
+
+/// What the turn of the copy `f` goes with, told by the component `within` instead: one around the
+/// component it names now, or inside that and around the edge. The line stays where it is in the
+/// copied body. `st` is the model before `f`. `None` for a turn that goes with the body's own
+/// component, and when the edge is not in both components.
+pub fn turn_seen_within(doc: &Document, st: &ModelState, f: &Feature, within: u64) -> Option<crate::document::TurnSeenFrom> {
+    let FeatureKind::Move { rotate_about: Some(about), turn_seen_from: Some(seen), .. } = &f.kind else { return None };
+    let component = seen.component?;
+    let cs = construction_state(doc, st, f.component).ok()?;
+    let on = placement_of_axis(doc, st, &cs, about, f.component);
+    let into_body = seen_line(doc, seen, component, &on)?;
+    let around = designed_frame(doc, placement_around(doc, &on, within)?)?;
+    Some(crate::document::TurnSeenFrom { component: Some(within), frame: crate::mat_mul(&into_body, &around) })
 }
 
 /// What the turn of a copy made now goes with ([`crate::document::TurnSeenFrom`]).
@@ -48762,10 +48773,10 @@ pub fn turn_seen_from(
     let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
     let found = (crate::apply_point(&found_frame, found.0), crate::apply_vector(&found_frame, found.1));
     let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n))?;
-    let component = doc.model_body_component(source);
+    let own = doc.model_body_component(source);
     let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())));
     // The placements the body can have been copied from, and the one the copy is made in.
-    let stands = |(c, _, m): &(u64, Vec<u64>, Mat)| *c == component && same(&shown.placed_body_frame(source, m), copied_at);
+    let stands = |(c, _, m): &(u64, Vec<u64>, Mat)| *c == own && same(&shown.placed_body_frame(source, m), copied_at);
     let mut holders: Vec<Vec<u64>> = shown.placements().into_iter().filter(stands).map(|(_, path, _)| path).collect();
     if comp != 0 {
         holders.push(edited.to_vec());
@@ -48779,6 +48790,8 @@ pub fn turn_seen_from(
         let off = |p: Vec3| kernel::distance_to_line(b.0.into(), b.1.into(), p.into());
         off(a.0).max(off(a.0 + a.1 * 100.0)) <= 1e-5
     };
+    // The body's own component is not named: the body can be put in another one.
+    let named = |component: u64| (component != own).then_some(component);
     for n in (1..=on.len()).rev() {
         let Some(around) = on.get(..n) else { continue };
         let (Some(component), Some(here)) = (component_at(doc, around), designed_frame(doc, around)) else { continue };
@@ -48787,11 +48800,11 @@ pub fn turn_seen_from(
             if let (Some(a), Some(b)) = (as_seen_in(&picked, line), as_seen_in(&here, found))
                 && one_line(a, b)
             {
-                return Some(crate::document::TurnSeenFrom { component, frame: crate::mat_mul(&into_body, &picked) });
+                return Some(crate::document::TurnSeenFrom { component: named(component), frame: crate::mat_mul(&into_body, &picked) });
             }
         }
     }
-    Some(crate::document::TurnSeenFrom { component: 0, frame: into_body })
+    Some(crate::document::TurnSeenFrom { component: named(0), frame: into_body })
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as

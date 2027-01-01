@@ -1772,7 +1772,7 @@ fn a_copy_turned_about_an_edge_is_pasted_with_its_assembly() {
     copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
     let seen = |s: &Session| -> Vec<u64> {
         let of = |f: &solidcraft_doc::Feature| match &f.kind {
-            FeatureKind::Move { turn_seen_from: Some(seen), .. } => Some(seen.component),
+            FeatureKind::Move { turn_seen_from: Some(seen), .. } => seen.component,
             _ => None,
         };
         s.doc.features.iter().filter_map(of).collect()
@@ -1792,4 +1792,93 @@ fn a_copy_turned_about_an_edge_is_pasted_with_its_assembly() {
             |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().is_ok_and(|b| (b.min.x - x[0]).abs() < 1e-6 && (b.min.y - x[1]).abs() < 1e-6);
         assert!(world.bodies.iter().any(there), "no copy at {x:?}");
     }
+}
+
+/// `Assembly` with the block in `Part` and a post in `Stake`, `Part` active. Gives the assembly's
+/// component.
+fn block_and_post_in_an_assembly(s: &mut Session) -> u64 {
+    let assembly = run(s, "component.create", json!({"name": "Assembly", "grounded": false}))["component"].as_u64().unwrap();
+    run(s, "component.create", json!({"name": "Stake", "grounded": false, "parent": "Assembly"}));
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    run(s, "solid.box", post);
+    run(s, "component.create", json!({"name": "Part", "grounded": false, "parent": "Assembly"}));
+    run(s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+    assembly
+}
+
+fn edit(s: &mut Session, name: &str, set: Value) {
+    let id = s.doc.find_feature(name).unwrap().id;
+    run(s, "timeline.edit", json!({"feature": id, "set": set}));
+}
+
+/// The block and its copy put in another component: the copy still turns about the same edge.
+#[test]
+fn a_copy_turned_about_an_edge_keeps_it_when_its_features_move_to_another_component() {
+    let moved = |s: &mut Session, to: &str| {
+        let copy = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Move { .. })).unwrap().id;
+        let block = s.doc.find_feature("Block box").unwrap().id;
+        run(s, "component.move_features", json!({"features": [block, copy], "component": to}));
+    };
+    // About the block's own edge x = 10, from the root and from a part. The component then goes 30 mm
+    // along Y with both, and the block gets 4 mm long: x 4 to 8.
+    for from in ["root", "Part"] {
+        let mut s = Session::default();
+        if from == "Part" {
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        }
+        run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+        let copy = copy_about_edge(&mut s, "Block", "Block", [10, 0], "180 deg");
+        let other = run(&mut s, "component.create", json!({"name": "Other", "grounded": false, "parent": 0}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        moved(&mut s, "Other");
+        assert_copy_at(&s, &copy, [[10.0, 20.0], [-6.0, 0.0], [0.0, 4.0]], from);
+        shift(&mut s, other, [0, 30, 0]);
+        assert_copy_at(&s, &copy, [[10.0, 20.0], [24.0, 30.0], [0.0, 4.0]], &format!("{from}, the component moved"));
+        edit(&mut s, "Block box", json!({"length": 4}));
+        assert_copy_at(&s, &copy, [[4.0, 8.0], [24.0, 30.0], [0.0, 4.0]], &format!("{from}, then the block shorter"));
+    }
+
+    // About the post of the same assembly, to a part 20 mm along Y in it: nothing changes in the
+    // world, and the post 5 mm along X takes the copy to x 110 - (0 to 10).
+    let mut s = Session::default();
+    block_and_post_in_an_assembly(&mut s);
+    let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+    let other = run(&mut s, "component.create", json!({"name": "Other", "grounded": false, "parent": "Assembly"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    shift(&mut s, other, [0, 20, 0]);
+    moved(&mut s, "Other");
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]], "moved to a part that stands elsewhere");
+    edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
+    assert_copy_at(&s, &copy, [[100.0, 110.0], [-6.0, 0.0], [0.0, 4.0]], "then the post moved");
+}
+
+/// A component with such a copy in it, extracted to a design of its own: the copy turns about the
+/// same edge there.
+#[test]
+fn a_copy_turned_about_an_edge_keeps_it_in_an_extracted_component() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-extract-turned-copy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // About the block's own edge x = 10 of a part 20 mm along Y, and about the post of an assembly
+    // that stands there. The new design has each where the component has it.
+    for (name, edge, made, edited) in [("Part", 10, [10.0, 20.0], [4.0, 8.0]), ("Assembly", 50, [90.0, 100.0], [100.0, 110.0])] {
+        let mut s = Session::default();
+        block_and_post_in_an_assembly(&mut s);
+        let placed = s.doc.occurrences.iter().find(|o| s.doc.components.iter().any(|c| c.id == o.component && c.name == name)).unwrap().id;
+        shift(&mut s, placed, [0, 20, 0]);
+        let of = if name == "Part" { "Block" } else { "Post" };
+        let copy = copy_about_edge(&mut s, "Block", of, [edge, 20], "180 deg");
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let path = dir.join(format!("{name}.solidcraft"));
+        run(&mut s, "component.extract", json!({"component": name, "path": path}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert_copy_at(&s, &copy, [made, [-6.0, 0.0], [0.0, 4.0]], name);
+        if name == "Part" {
+            edit(&mut s, "Block box", json!({"length": 4}));
+        } else {
+            edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
+        }
+        assert_copy_at(&s, &copy, [edited, [-6.0, 0.0], [0.0, 4.0]], &format!("{name}, edited in its own design"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
