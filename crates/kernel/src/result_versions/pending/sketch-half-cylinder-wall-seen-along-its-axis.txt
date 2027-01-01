@@ -1,0 +1,1 @@
+sketch: a half-cylinder wall projected along its axis is its half arc, not a full circle (#43421)
