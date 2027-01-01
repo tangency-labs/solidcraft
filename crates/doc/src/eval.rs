@@ -1896,13 +1896,22 @@ fn refusal_names_fit() -> bool {
     EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
 }
 
-/// Runs a search for the largest chamfer that fits, counted for the tests.
+/// Runs `f`, chamfers tried to name a size, at the design's own rigor, also in the certified run
+/// of a feature whose fast run failed: there a size can build that the fast run refuses as too
+/// large, and that refusal is final ([`proofs_cannot_change`]), so the size would be refused when
+/// it is asked for (#42547).
+fn as_the_design_builds<R>(f: impl FnOnce() -> R) -> R {
+    if kernel::rigor::certified_for_fast() { kernel::with_rigor(kernel::rigor::Rigor::Fast, f) } else { f() }
+}
+
+/// Runs a search for the largest chamfer that fits ([`as_the_design_builds`]), counted for the
+/// tests.
 fn chamfer_fit_search(
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> std::result::Result<kernel::FitSearch, kernel::KernelError> {
     #[cfg(test)]
     CHAMFER_FIT_SEARCHES.with(|c| c.set(c.get().saturating_add(1)));
-    search()
+    as_the_design_builds(search)
 }
 
 /// A blend's refusal as too large (`why`) with the largest `size` (radius, distance) that fits,
@@ -1946,6 +1955,7 @@ fn with_largest_fit(
             kernel::without_fit_note(&e.to_string())
         )),
         Ok(kernel::FitSearch { found: None, smallest_refused: None, .. }) => kernel::KernelError::TooLarge(kernel::without_fit_note(&why)),
+        Err(e) if kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() => e,
         Err(e) => {
             log::debug!("the largest {size} that fits: {e}");
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
@@ -8104,12 +8114,28 @@ fn chain_fingerprint(
     } else {
         fp
     };
+    // An Unstitch without picked faces orders its pieces by the pieces themselves, not by how the
+    // kernel stored the faces (#42831), which no result number covers: a saved one rebuilds once.
+    let fp = if !rolled_back && !f.suppressed && orders_unstitched_pieces(f) { fp ^ unstitch_order_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
 
 fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
     !f.suppressed && f.kind.is_sheet() && before.surface_sheets.iter().any(|sk| sk.altered_by.is_some())
+}
+
+/// Whether `f` is an Unstitch without picked faces: the only one whose pieces are put in order.
+fn orders_unstitched_pieces(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// The salt an Unstitch without picked faces adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this).
+fn unstitch_order_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "unstitch-piece-order-42831".hash(&mut h);
+    h.finish()
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -12064,6 +12090,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
         has_captured_anchor = true;
     }
+    // So is a face picked as the mirror plane of a surface's edge (#40202).
+    for anchor in f.kind.mirror_planes().into_iter().filter_map(crate::face_anchor::plane_face_anchor) {
+        hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
+        has_captured_anchor = true;
+    }
     // A sketch, profile or path of another component is moved through both placements, unless the
     // feature captured its component's frame at creation time (in which case only the sketch's
     // component motion relative to their common ancestor affects the local profile).
@@ -12660,11 +12691,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
         }
-        FeatureKind::FingerJoint { bodies, .. } => {
-            frame = bodies.first().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+        FeatureKind::FingerJoint { bodies, body_features, features_first, .. } => {
+            let first_body = || bodies.first().map(|n| n.0.as_str());
+            let first_feat = || st.and_then(|st| body_features.iter().find_map(|id| st.feature_body_names(id.0).into_iter().next()));
+            let first = if *features_first { first_feat().or_else(first_body) } else { first_body().or_else(first_feat) };
+            frame = first.and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
             for body in bodies {
                 reads.placed_body(st, body);
                 reads.body(doc, st, body);
+            }
+            if let Some(st) = st {
+                for id in body_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                        reads.body(doc, Some(st), name);
+                    }
+                }
             }
         }
         // A pattern of picked faces moves its copies into the frame of the body the faces are on
@@ -15546,7 +15588,7 @@ impl Model {
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
-                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some() || at != feature_rigor(doc, f));
                             let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
@@ -17516,6 +17558,35 @@ mod largest_fit_tests {
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; it builds at ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
+    /// Cancellation belongs to the evaluation, not to a size the refusal may describe.
+    #[test]
+    fn a_cancelled_fitting_search_keeps_its_error_in_the_refusal() {
+        struct Cancelled;
+        impl kernel::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let stopped = kernel::KernelError::Failed("the search for the largest size that fits cancelled".into());
+        let refused = kernel::watch::watching(Arc::new(Cancelled), || with_largest_fit(WHY.into(), "distance", || Err(stopped.clone())));
+        assert_eq!(refused, stopped);
+    }
+
+    /// #42547: the two top chamfers of a 4 mm wide rib meet at 2 mm;
+    /// the next larger size crosses them. Keep this already correct note word for
+    /// word while confirming through the command route, and build its named size.
+    #[test]
+    fn a_plain_ribs_confirmed_chamfer_size_keeps_its_refusal_words() {
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 4.0, 20.0)).unwrap();
+        let edges = [Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 4.0, 20.0)];
+        let why = "the chamfer is larger than the faces beside its edges allow; the largest distance that fits is 2 mm";
+        let refused = with_largest_fit(why.into(), "distance", || kernel::chamfer_max_why(&body, &edges, 3.0, Some(2.0)));
+        assert_eq!(refused, kernel::KernelError::TooLarge(why.into()));
+        let named = kernel::named_fit(&refused.to_string()).unwrap();
+        kernel::chamfer_carrying_face(&body, &edges, named).unwrap();
     }
 
     /// A chamfer that the kernel which holds the body refuses as too large, naming 2.5 as the largest
@@ -41023,8 +41094,7 @@ mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub(crate) use surface::blended_loft_wall_turned;
-pub use surface::boundary_notice;
-pub use surface::keep_ruled_chain_side;
+pub use surface::{boundary_notice, keep_ruled_chain_side, plane_in_component};
 pub use surface::{patch_picks_kept, surface_edge_picks};
 pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
 pub(crate) use sweep_faces::{PathOn, Turn};
@@ -42950,6 +43020,13 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
+                    }
                     _ => return Err(e.into()),
                 }
             }
@@ -42961,7 +43038,7 @@ fn chamfer_with(
                 if refusal_names_fit() && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
             {
                 if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
-                    && kernel::chamfer_angle_builds(b, edges, fits, a, first)
+                    && as_the_design_builds(|| kernel::chamfer_angle_builds(b, edges, fits, a, first))
                 {
                     return Err(kernel::KernelError::TooLarge(why).into());
                 }
@@ -42985,6 +43062,13 @@ fn chamfer_with(
                         show_mm(at),
                         kernel::without_fit_note(&e.to_string())
                     ),
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
+                    }
                     _ => why,
                 };
                 return Err(kernel::KernelError::TooLarge(why).into());
@@ -43011,6 +43095,13 @@ fn chamfer_with(
                         return Err(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
+                    }
+                    Err(stopped)
+                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                            || kernel::watch::cancelled()
+                            || crate::progress::cancelled() =>
+                    {
+                        return Err(stopped.into());
                     }
                     _ => return Err(e.into()),
                 }
@@ -43122,14 +43213,42 @@ fn eval_finger_joint(
     f: &Feature,
     st: &mut ModelState,
     bodies: &[crate::BodyName],
+    body_features: &[FeatureId],
+    features_first: bool,
     count: usize,
     clearance: &crate::Expr,
     inverted: bool,
     edge_offset: Option<&crate::Expr>,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    let mut resolved = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+    if features_first && !body_features.is_empty() {
+        let mut ordered = Vec::with_capacity(resolved.len());
+        for id in body_features {
+            if doc.feature(id.0).is_some_and(|src| !src.suppressed) {
+                for name in st.feature_body_names(id.0) {
+                    let bn = crate::BodyName(name.to_string());
+                    if resolved.contains(&bn) && !ordered.contains(&bn) {
+                        ordered.push(bn);
+                    }
+                }
+            }
+        }
+        for bn in resolved {
+            if !ordered.contains(&bn) {
+                ordered.push(bn);
+            }
+        }
+        resolved = ordered;
+    }
+    let bodies = &resolved;
     if bodies.len() < 2 || bodies.len() > crate::MAX_FINGER_JOINT_BODIES {
-        return Err(DocError::Invalid(format!("a finger joint needs 2 to {} different bodies", crate::MAX_FINGER_JOINT_BODIES)));
+        let base = format!("a finger joint needs 2 to {} different bodies", crate::MAX_FINGER_JOINT_BODIES);
+        let msg = match warning.as_deref() {
+            Some(w) if !body_features.is_empty() && bodies.len() < 2 => format!("{base}: {w}"),
+            _ => base,
+        };
+        return Err(DocError::Invalid(msg));
     }
     let mut seen = std::collections::BTreeSet::new();
     for name in bodies {
@@ -43161,6 +43280,7 @@ fn eval_finger_joint(
     let feature_world = doc.component_transform(f.component);
     let inverse = crate::mat_inverse(&feature_world).ok_or_else(|| DocError::Invalid("the active component has an invalid placement".into()))?;
     let mut applied = 0usize;
+    let mut pair_error = false;
     let anchor = bodies.first().ok_or_else(|| DocError::Invalid("a finger joint needs at least two bodies".into()))?;
     for second in bodies.iter().skip(1) {
         let pair = [anchor.clone(), second.clone()];
@@ -43188,10 +43308,13 @@ fn eval_finger_joint(
                 applied += 1;
             }
             Ok(None) => {}
-            Err(error) => append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}")),
+            Err(error) => {
+                pair_error = true;
+                append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}"));
+            }
         }
     }
-    if applied == 0 && warning.is_none() {
+    if applied == 0 && !pair_error {
         append_warning(warning, "finger joint found no intersecting body pairs".into());
     }
     Ok(())
@@ -43854,23 +43977,26 @@ fn eval_feature_on_any(
             let scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-            let made = eval_feature_kind(
-                doc,
-                vals,
-                f,
-                &mut again_st,
-                &mut again_warning,
-                import_report,
-                repair,
-                heal,
-                prepared_meshes,
-                prepared_import,
-                previous_import,
-                history,
-                sources,
-                Some(&scope),
-                &sides,
-            );
+            let attempt = || {
+                eval_feature_kind(
+                    doc,
+                    vals,
+                    f,
+                    &mut again_st,
+                    &mut again_warning,
+                    import_report,
+                    repair,
+                    heal,
+                    prepared_meshes,
+                    prepared_import,
+                    previous_import,
+                    history,
+                    sources,
+                    Some(&scope),
+                    &sides,
+                )
+            };
+            let made = kernel::held_kernel::instead(attempt, Result::is_ok);
             made.ok().map(|()| (again_st, again_warning))
         };
         // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
@@ -43916,23 +44042,26 @@ fn eval_feature_on_any(
         (*st, *warning) = (st0, warning0);
         kernel::failure::clear();
         let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
-        result = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &nearest,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &nearest,
+            )
+        };
+        result = kernel::held_kernel::instead(attempt, Result::is_ok);
         left_short = short;
     }
     if result.is_ok() {
@@ -43949,23 +44078,26 @@ fn eval_feature_on_any(
         let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
         let slivers = LeftOutSlivers::scope();
         let (mut again_st, mut again_warning) = (st0, warning0);
-        let made = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            &mut again_st,
-            &mut again_warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &sides,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                &mut again_st,
+                &mut again_warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &sides,
+            )
+        };
+        let made = kernel::held_kernel::instead(attempt, |made| made.is_ok() && slivers.any());
         if made.is_ok() && slivers.any() {
             *st = again_st;
             *warning = again_warning;
@@ -44004,24 +44136,27 @@ fn eval_feature_on_any(
                 let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
                 let (mut again_st, mut again_warning) = (st0.clone(), warning0);
                 let off_the_edge = RibStepsScope::new(true);
-                let made = eval_feature_kind(
-                    doc,
-                    vals,
-                    f,
-                    &mut again_st,
-                    &mut again_warning,
-                    import_report,
-                    repair,
-                    heal,
-                    prepared_meshes,
-                    prepared_import,
-                    previous_import,
-                    history,
-                    sources,
-                    overflow_scope.as_ref(),
-                    &sides,
-                )
-                .and_then(|()| checked(&again_st));
+                let attempt = || {
+                    eval_feature_kind(
+                        doc,
+                        vals,
+                        f,
+                        &mut again_st,
+                        &mut again_warning,
+                        import_report,
+                        repair,
+                        heal,
+                        prepared_meshes,
+                        prepared_import,
+                        previous_import,
+                        history,
+                        sources,
+                        overflow_scope.as_ref(),
+                        &sides,
+                    )
+                    .and_then(|()| checked(&again_st))
+                };
+                let made = kernel::held_kernel::instead(attempt, Result::is_ok);
                 drop(off_the_edge);
                 match made {
                     Ok(()) => {
@@ -44929,8 +45064,21 @@ fn eval_feature_kind(
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
             let short = std::cell::Cell::new(None);
-            let unthreaded =
-                hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, &report.exits, removed_nothing, None, None, Some(&short))?;
+            let unthreaded = hole_threads(
+                doc,
+                vals,
+                st,
+                f,
+                f.id,
+                spots.iter().map(|spot| spot.at),
+                dir,
+                &reaches,
+                &report.exits,
+                removed_nothing,
+                None,
+                None,
+                Some(&short),
+            )?;
             warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the
@@ -46799,8 +46947,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
-            eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
+        FeatureKind::FingerJoint { bodies, body_features, features_first, count, clearance, inverted, edge_offset } => {
+            eval_finger_joint(doc, vals, f, st, bodies, body_features, *features_first, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
         FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;

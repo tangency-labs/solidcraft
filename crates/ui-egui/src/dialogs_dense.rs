@@ -4058,6 +4058,61 @@ mod tests {
     }
 
     #[test]
+    fn feature_body_selection_finger_joint_dialog() {
+        let mut h = Harness::new();
+        let box_a = h.app.run("solid.box", json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let box_b = h
+            .app
+            .run("solid.box", json!({"corner":[48.5,-48.5,0],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.session.selection.clear();
+        h.app.start("solid.finger_joint");
+        let mut dialog = h.app.dialog.take().unwrap();
+        assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+
+        // Mixed body + feature pick.
+        dialog.inputs[0].items = vec![Sel::Body { name: "A".into() }, Sel::Feature { id: box_b }];
+        let cmds = apply_commands(&h.app, &dialog).unwrap();
+        assert_eq!(cmds[0].0, "solid.finger_joint");
+        assert_eq!(cmds[0].1["bodies"], json!(["A"]));
+        assert_eq!(cmds[0].1["body_features"], json!([box_b]));
+
+        // Feature-only picks omit `bodies`.
+        dialog.inputs[0].items = vec![Sel::Feature { id: box_a }, Sel::Feature { id: box_b }];
+        let cmds = apply_commands(&h.app, &dialog).unwrap();
+        assert!(cmds[0].1.get("bodies").is_none());
+        assert_eq!(cmds[0].1["body_features"], json!([box_a, box_b]));
+
+        // Apply and verify Edit Feature restores both mixed picks.
+        let id = h.app.run("solid.finger_joint", json!({"bodies":["A"],"body_features":[box_b],"count":3})).unwrap()["feature"].as_u64().unwrap();
+        let edit = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(edit.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        assert_eq!(edit.inputs[0].items, vec![Sel::Body { name: "A".into() }, Sel::Feature { id: box_b }]);
+
+        // Feature picked first before explicit bodies sets features_first and restores feature first.
+        let mut h2 = Harness::new();
+        let feat_a = h2.app.run("solid.box", json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h2.app.run("solid.box", json!({"corner":[20,-48.5,0],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"})).unwrap();
+        h2.app.run("solid.box", json!({"corner":[60,-48.5,0],"length":3,"width":100,"height":50,"body_name":"C","operation":"new"})).unwrap();
+        h2.app.session.selection.clear();
+        h2.app.start("solid.finger_joint");
+        let mut d2 = h2.app.dialog.take().unwrap();
+        let picked_order = vec![Sel::Feature { id: feat_a }, Sel::Body { name: "B".into() }, Sel::Body { name: "C".into() }];
+        d2.inputs[0].items = picked_order.clone();
+        let cmds2 = apply_commands(&h2.app, &d2).unwrap();
+        assert_eq!(cmds2[0].1["features_first"], json!(true));
+        let fj_id = h2.app.run(&cmds2[0].0, cmds2[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+        let edit2 = crate::dialogs::for_feature(&h2.app, fj_id, None).unwrap();
+        assert_eq!(edit2.inputs[0].items, picked_order);
+    }
+
+    #[test]
     fn feature_body_selection_sketch_project_intersect_dialog() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();

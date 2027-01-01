@@ -83,7 +83,9 @@ fn sketch_source(s: &Session, p: &Value, cmd: &str, flip: bool) -> Result<HoleSe
     if let Some(id) = ids.iter().find(|id| !ss.sketch.points.iter().any(|q| &q.id == *id)) {
         return Err(bad(cmd, format!("no point `{id}` in the sketch")));
     }
-    Ok(HoleSeriesSource::SketchPoints { points: SketchPoints { sketch: SketchId(sketch), ids, flip, single: false, legacy_face_roles: false } })
+    Ok(HoleSeriesSource::SketchPoints {
+        points: SketchPoints { sketch: SketchId(sketch), ids, flip, single: false, onto_face: false, legacy_face_roles: false },
+    })
 }
 
 /// The picked walls of round holes: a point, or `{point, body?}`.
