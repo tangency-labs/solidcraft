@@ -118,6 +118,26 @@ fn a_line_off_the_web_is_snapped_onto_its_middle_or_refused_when_no_web_is_under
     assert!(close(d, 2.2), "{d}");
 }
 
+/// B26-2: on a web 40 wide and 60 high a weld of 2.4 drawn 12 off its middle lies whole on it, clear of its
+/// middle, and stays there; 1 off the middle is under the weld, and the line goes onto it. Under both the
+/// metal is 60 deep and 40 wide; a tube's 2 mm wall under them is wider than it is deep.
+#[test]
+fn a_line_drawn_aside_on_a_wide_web_stays_there_b26_2() {
+    let (s, w) = (skin(), block([-20.0, -15.0, -60.0], [20.0, 15.0, 0.0]));
+    let tube = cut(&w, &block([-18.0, -16.0, -58.0], [18.0, 16.0, -2.0]));
+    for (off, x) in [(12.0, 12.0), (1.0, 0.0)] {
+        let got = site_on(&s, &w, off).unwrap();
+        assert!(near(got.start, [x, -10.0, 0.0]) && near(got.path_end(), [x, 10.0, 0.0]), "{off}: {got:?}");
+        assert_eq!(got.notices.len(), usize::from(x != off), "{off}: {:?}", got.notices);
+        let under = |web: &Body| {
+            let start = [off, -10.0, T];
+            metal_under(&s, face_at(&s, start), web, start, &[SeamPiece::Line { to: [off, 10.0, T] }], W).unwrap().unwrap()
+        };
+        let ([deep, across], [wall, flat]) = (under(&w), under(&tube));
+        assert!(close(deep, 60.0) && close(across, 40.0) && close(wall, 2.0) && close(flat, 40.0), "{deep} {across} {wall} {flat}");
+    }
+}
+
 /// A web of two blocks overlapping from y = -11 to -9: the line across the start (y = -10) may
 /// pass where the blocks' walls meet. Its crossings are counted once each and the stretches
 /// classified, so the web's middle is still found.

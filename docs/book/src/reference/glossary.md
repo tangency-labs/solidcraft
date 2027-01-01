@@ -452,7 +452,8 @@ How opaque a body or component is drawn in the modelling view, in percent of wha
 says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
 own opacity is part of how the body looks everywhere.
 
-- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **In SolidCraft:** **Opacity** in the menus of bodies and components, **Toggle See-Through**; `browser.opacity`,
+  `browser.see_through`.
 - **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
 - **Elsewhere:** opacity.
 - **For translators:** in the menus the word is only *Opacity*.
@@ -559,7 +560,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -722,6 +724,18 @@ exports ignore it.
 - **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
   **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
 
+### inset faces
+
+A Form edit that puts a border of four-sided faces inside the selected cage faces, so that a
+smaller area stays in the middle.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "inset_faces"`, `faces`, and `distance` or
+  `fraction`; Edit Form › Topology tools › Inset faces.
+- **Don't use:** offset, shell, or Inset Surface (that one makes a smaller surface body).
+- **Elsewhere:** inset, face inset.
+- **For translators:** the border lies inside the outline of the faces. This is not an offset: nothing
+  is raised, lowered or cut out.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -751,6 +765,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
 
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -766,6 +795,17 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Don't use:** position, balloon number, find number; index.
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
+
+### kept measurement
+
+A measurement saved with the design by what it measures, not by its number, and measured again
+each time it is read. It is lost when a face, an edge or a body it measures is deleted.
+
+- **In SolidCraft:** `measurement.add`, `measurement.list`, `measurement.edit`,
+  `measurement.delete`; the `measurements` design-file key.
+- **Don't use:** dimension (that drives a sketch or stands on a drawing).
+- **Elsewhere:** saved measurement, persistent measurement.
+- **For translators:** "kept" in the sense of remembered, not of held to a value.
 
 ### key parameter
 
@@ -993,6 +1033,37 @@ library can't be changed.
 - **Elsewhere:** material library, material database, appearance library.
 - **For translators:** a collection of materials; not a code library or a book library.
 
+### Merge Edge
+
+A Form edit that makes two open rims of a cage one: the points pair one to one along the rims,
+and each pair becomes one point.
+
+A rim is a whole opening or a stretch of one. Both rims are on the edited Form, or the second is
+on another Form, which then joins the edited one.
+
+- **In SolidCraft:** `form.prototype.merge_edge` with `first`, `second`, `other` and `keep`;
+  **Merge Edge** in the Forms panel's topology section; the reply's `merge_edge` reports `merged`,
+  `gap`, `flipped`, `second` and `copies`.
+- **Don't use:** zip, join edges, sew (for this command).
+- **Elsewhere:** merge edges, weld edges.
+- **For translators:** not Weld, which joins two Forms at whole openings; not Bridge, which builds
+  new faces between two rims; not Collapse, which merges two points.
+
+### mirror plane (of an edge)
+
+Plane that contains an edge of a surface and that the surface leaves at a right angle, so that the
+surface's mirror image in the plane carries on from the edge smoothly.
+
+A curved edge lies in one plane, which is found from it. A straight edge lies in many, so its plane
+is picked.
+
+- **In SolidCraft:** the **Mirror Plane** choice beside the continuity levels of Patch, Boundary
+  Surface and Match Surface, and the input its plane is picked in; `mirror` with `plane` in
+  `surface.patch`, `surface.boundary` and `surface.match`.
+- **Don't use:** symmetry continuity, normal to plane.
+- **Elsewhere:** symmetry plane, normal to a plane.
+- **For translators:** the same words as the plane a Mirror copies bodies in; here nothing is copied.
+
 ### modeling track
 
 The part of the 2D Timeline that lists a design's features in timeline order, with a row for each
@@ -1007,9 +1078,12 @@ component.
 
 A short text pinned to a point of the model, drawn in the view as a callout that always faces
 the screen. It is for the people working on the design (a reminder, a review comment) and is saved
-with it; it is not printed on a drawing.
+with it; it is not printed on a drawing. A model note can be marked as part of the requirements: it
+is then an instruction for whoever makes or checks the part, a requirement note. Every other model
+note is a personal note.
 
-- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+- **In SolidCraft:** Inspect › Add Note, with its Part of the requirements switch, and Add Note
+  Here in the view's right-click menu;
   `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
 - **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
   drawing note (see note).
@@ -1313,6 +1387,20 @@ design's parameters.
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
 
+### cable branch
+
+A cable route that starts at an anchor of another route, its trunk, as a wire that leaves a harness.
+
+It takes that anchor as its own first one, so the two stay joined as the design moves. The *split*
+is the place where they part. Each route's length is its own cable only; the conductor length
+runs from the start of the harness, along every trunk before the branch, to the branch's end.
+
+- **In SolidCraft:** `from` of `route.create` and `route.edit`; `branch` in the reply of
+  `route.check`; `conductor_length_mm` in `route.list`.
+- **Don't use:** child route (for a branch), fork.
+- **Elsewhere:** breakout, branch, harness leg.
+- **For translators:** not a branch of a design's version history.
+
 ### reference edge
 
 A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base
@@ -1418,7 +1506,7 @@ One section plane hides its normal's side, and the view keeps what every plane k
 to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
 fixed in the world or follow a reference on a specific part or occurrence.
 
-- **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
+- **In SolidCraft:** `inspect.section` (`plane`, `box`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
   and Turn Off Section View; the Analysis folder's Section 1, Section 2 rows.
 - **Don't use:** cutting plane, clip plane, section view (for the plane).
@@ -1459,7 +1547,8 @@ A named set of input and interface preferences that can be switched, exported an
 one.
 
 A settings profile holds the Interface, Navigation and Sketch preferences, the interface
-language, keyboard shortcuts, the toolbar and the S box favourites. Settings that belong to one
+language, keyboard shortcuts, the toolbar, the S box favourites and the personal weld presets.
+Settings that belong to one
 computer (the 3D mouse, graphics, units) stay out. It is an app setting, not part of a design.
 
 - **In SolidCraft:** `settings.profile.list`, `settings.profile.save`, `settings.profile.apply`,
@@ -1561,12 +1650,25 @@ The place near the cursor that a drawing tool puts the next point on: a sketch p
 of two curves, the midpoint of a line, or the nearest place on a curve.
 
 The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
-point stays on it while the cursor moves.
+point stays on it while the cursor moves. Hold Snap does the same to the one taken,
+until its key comes up or you click.
 
-- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`, `sketch.snap.hold`.
 - **Don't use:** magnet, osnap.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
+
+### spin edge
+
+A Form edit that turns the edge between two four-sided cage faces to the next pair of their corners.
+The faces run another way afterwards, and no point moves.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "spin_edge"` and `edges`; Edit Form ›
+  Topology tools › Spin edge.
+- **Don't use:** rotate for this: Rotate moves points about an axis.
+- **Elsewhere:** rotate edge, edge spin, turn edge.
+- **For translators:** the edge changes the corners it joins. The part does not rotate, and no point
+  changes place.
 
 ### standard part
 
@@ -1581,8 +1683,9 @@ a standard size.
 
 ### standard steel size
 
-A named steel section from a published standard, such as the channel `RSC 203x89` or the hollow
-section `SHS 100x100x5`, that a frame member can be made of without typing its dimensions.
+A named steel section from a published standard, such as the channel `RSC 203x89`, the beam
+`IPE 200` or the hollow section `SHS 100x100x5`, that a frame member can be made of without typing
+its dimensions.
 
 Its frame profile carries the standard's dimensions; a taper flange channel's flanges slope by its
 flange slope.
@@ -1793,6 +1896,14 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld-on part
+
+A stud, weld nut, weld screw, earthing part or pin that is placed on a flat face together with its weld.
+
+- **In SolidCraft:** `weld.part.place`, `weld.part.edit` and `weld.part.library`; the design-file key `weld_parts`.
+- **Don't use:** fastener, which is a part put in without a weld; stud for the whole group.
+- **For translators:** the part, not the weld. The panel's title names the tool that places it.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.
@@ -1874,9 +1985,9 @@ Normal line type as "normal vector".
 
 ## Weld graphic
 
-A saved record of a weld's manufacturing settings and optional manual symbol.
-It is separate from timeline features and bodies; creating it does not add a
-solid bead or change mass properties.
+A saved weld: its settings, its picks and its symbol. It is separate from timeline features and bodies.
+Where its picks place it, its bead is built and drawn; the bead is not a body and does not change mass
+properties until it is converted to one. See [Welds](../guide/welds.md).
 
 ## Mounting plate
 

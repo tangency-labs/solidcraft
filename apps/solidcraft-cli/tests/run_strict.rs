@@ -194,10 +194,10 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
-/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
-/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
-/// read and on a reused import alike. The reader takes this block as it is, and the check fails
-/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+/// SMLib's check of the imported parts ends after the read, so the reader itself has no warning
+/// for a part that check fails. The command waits for it and says so, and the strict gate stops,
+/// on a first read and on a reused import alike. The reader takes this block as it is, and the
+/// check fails the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
 #[test]
 fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     let dir = Scratch::new();
@@ -215,18 +215,24 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
         Err(_) => 0,
     };
 
-    // The reader has no warning for the block: its reply alone lets the import through.
+    // The reader has no warning for the block: its reply alone, given without waiting for the
+    // check, lets the import through.
     let mut session = solidcraft_engine::Session::default();
     session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
 
-    // By default the command goes on with the part, and keeps the import for the next run.
+    // By default the command says so once, goes on with the part, and keeps the import for the
+    // next run, which says the same.
     let kept = dir.0.join("kept-imports");
-    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
-    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
-    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+    for mode in ["eval", "run", "inspect"] {
+        let control = cli().arg(mode).arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert_eq!(stderr.matches(needs_repair).count(), 1, "{mode}: {stderr}");
+        assert_eq!(kept_imports(&kept), 1, "{mode}: the import is kept for the reused case");
+    }
 
     for mode in ["run", "eval", "inspect"] {
         for with_script in [false, true] {
@@ -316,6 +322,47 @@ fn missing_sketch_font_warns_and_can_stop_an_export() {
     assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
 }
 
+/// #44693: a plate grows, and the arms of a later sketch, fixed to its edge's ends, are too short to
+/// follow. The hole cut from that sketch stays in the old place and no feature fails, so `run` and
+/// `eval` name the sketch on stderr, from the script and from the saved design, and still exit 0.
+#[test]
+fn a_sketch_left_in_its_old_place_is_named_by_run_and_eval() {
+    let dir = Scratch::new();
+    let script = |length: &str| {
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "L", "expression": "15 mm"}},
+            {"command": "solid.box", "params": {"length": "L", "width": 20, "height": 5, "body_name": "Plate"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "name": "Arms", "project_edges": false}},
+            {"command": "sketch.project", "params": {"refs": [{"edge": [7.5, 0, 0]}], "construction": true}},
+            {"command": "sketch.line", "params": {"points": [[0, 0], [7.5, 6.6], [15, 0]], "ids": ["m", "n"], "construction": true}},
+            {"command": "sketch.dimension", "params": {"entities": ["m"], "value": "10 mm"}},
+            {"command": "sketch.dimension", "params": {"entities": ["n"], "value": "10 mm"}},
+            {"command": "sketch.circle.center", "params": {"center": [7.5, 6.6], "radius": 1, "id": "h"}},
+            {"command": "sketch.constraint.coincident", "params": {"a": "h", "b": "m.end"}},
+            {"command": "sketch.finish"},
+            {"command": "solid.extrude", "params": {"sketch": "Arms", "distance": 5, "operation": "cut", "name": "Hole"}},
+            {"command": "parameters.change", "params": {"name": "L", "expression": length}}
+        ]})
+    };
+    for (length, stays) in [("30 mm", true), ("16 mm", false)] {
+        std::fs::write(dir.0.join("arms.json"), script(length).to_string()).unwrap();
+        for args in [
+            &["run", "arms.json", "--quiet", "--save", "arms.sc"][..],
+            &["run", "arms.json", "--results"],
+            &["run", "arms.sc", "--quiet", "--out", "arms.stl"],
+            &["eval", "arms.sc", "--quiet"],
+            &["eval", "arms.json", "--quiet"],
+        ] {
+            let output = cli().current_dir(&dir.0).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("Arms: warning: the sketch constraints conflict (").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("warning:").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+        }
+        assert!(dir.0.join("arms.stl").metadata().unwrap().len() > 0, "the file is still written");
+    }
+}
+
 #[test]
 fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
     let dir = Scratch::new();
@@ -347,6 +394,104 @@ fn a_failing_feature_fails_the_run_and_writes_nothing() {
         assert!(output.stdout.is_empty(), "{extra:?}");
         assert!(!step.exists() && !saved.exists(), "{extra:?}");
     }
+}
+
+/// #45529: `file.save` and `file.export` steps write as they run, so a run that then fails names
+/// their files, the `--in` design it saved over among them, and says only `--out` and `--save`
+/// were left out. A run whose script wrote nothing names none.
+#[test]
+fn a_failed_run_names_the_files_its_script_already_wrote() {
+    const NAMED: &str = "Files the script's own steps had already written, as the steps reported them:";
+    let dir = Scratch::new();
+    let script = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join(name), json!({"commands": commands}).to_string()).unwrap();
+    };
+    let build = [
+        json!({"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}}),
+        json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10}}),
+        json!({"command": "solid.fillet", "params": {"edges": [[20, 20, 5]], "radius": "r"}}),
+    ];
+    let break_it = json!({"command": "parameters.change", "params": {"name": "r", "expression": "500 mm"}});
+    let save = |path: &str| json!({"command": "file.save", "params": {"path": path}});
+    let no_sketch = json!({"command": "solid.extrude", "params": {"sketch": "Nope"}});
+    script("build.json", json!(build));
+    script("over.json", json!([break_it, {"command": "file.save"}]));
+    script("copy.json", json!([{"command": "file.export", "params": {"path": "good.step"}}, break_it, save("copy.sc")]));
+    script("unsaved.json", json!([break_it]));
+    script("step.json", json!([save("early.sc"), no_sketch]));
+    script("alone.json", json!([build[0], build[1], build[2], save("alone.sc"), break_it]));
+
+    let run = |args: &[&str]| {
+        let output = cli().current_dir(&dir.0).arg("run").args(args).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"))
+    };
+    // Each file is given in full: its name, with the folder checked here.
+    let named = |stderr: &str| -> Vec<String> {
+        let files = stderr.split_once(NAMED).map(|(_, files)| files).unwrap_or_default();
+        let files = files.lines().map(str::trim).filter(|line| !line.is_empty()).map(std::path::Path::new);
+        files
+            .map(|file| {
+                assert!(file.is_absolute() && file.exists(), "{stderr}");
+                file.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect()
+    };
+    let design = dir.0.join("design.sc");
+    for extra in [&[][..], &["--results"][..]] {
+        let (code, stderr) = run(&["build.json", "--save", "design.sc", "--quiet"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let good = std::fs::read(&design).unwrap();
+        let failing = |script: &str| {
+            let (code, stderr) = run(&[&[script, "--in", "design.sc", "--out", "part.step"][..], extra].concat());
+            assert_eq!(code, Some(1), "{script} {extra:?}: {stderr}");
+            assert!(!dir.0.join("part.step").exists(), "{script} {extra:?}");
+            stderr
+        };
+
+        let stderr = failing("unsaved.json");
+        assert!(stderr.contains("nothing was written for --out or --save") && !stderr.contains(NAMED), "{stderr}");
+        let stderr = failing("copy.json");
+        assert!(stderr.contains("Fillet1") && stderr.contains("nothing was written for --out or --save"), "{stderr}");
+        assert_eq!(named(&stderr), ["good.step", "copy.sc"], "{stderr}");
+        let stderr = failing("step.json");
+        assert!(stderr.contains("no sketch `Nope`"), "{stderr}");
+        assert_eq!(named(&stderr), ["early.sc"], "{stderr}");
+        assert_eq!(std::fs::read(&design).unwrap(), good, "no step saved over the design yet");
+
+        // With no path the save replaces the design given as `--in`.
+        let stderr = failing("over.json");
+        assert_eq!(named(&stderr), ["design.sc"], "{stderr}");
+        assert_ne!(std::fs::read(&design).unwrap(), good);
+
+        // A script on its own, which without `--results` runs as it loads.
+        let (code, stderr) = run(&[&["alone.json"][..], extra].concat());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert_eq!(named(&stderr), ["alone.sc"], "{stderr}");
+    }
+
+    // A script as `--in` wrote its file before the positional one is found unreadable, and a
+    // report that can't be written doesn't hide what the steps wrote.
+    std::fs::write(dir.0.join("cut-off.json"), "{").unwrap();
+    script("first.json", json!([build[1], save("first.sc")]));
+    std::fs::create_dir(dir.0.join("report.json")).unwrap();
+    for (args, file) in [
+        (&["cut-off.json", "--in", "first.json"][..], "first.sc"),
+        (&["cut-off.json", "--in", "first.json", "--timings"], "first.sc"),
+        (&["step.json", "--in", "design.sc", "--results", "--json-out", "report.json"], "early.sc"),
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(named(&stderr), [file], "{args:?}: {stderr}");
+    }
+
+    // A part file goes beside its design, which is not in the folder the run started in.
+    std::fs::create_dir(dir.0.join("models")).unwrap();
+    let lid = json!({"command": "component.create", "params": {"name": "Lid"}});
+    let save_part = json!({"command": "component.save_part", "params": {"component": "Lid"}});
+    script("part.json", json!([lid, build[1], save("models/box.sc"), save_part, no_sketch]));
+    let (code, stderr) = run(&["part.json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(named(&stderr), ["box.sc", "Lid.scprt"], "{stderr}");
 }
 
 #[test]
@@ -486,6 +631,73 @@ fn eval_reports_a_failing_feature_and_fails_like_run() {
     let output = cli().arg("run").arg(&script).arg("--quiet").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Box1: invalid input"));
+}
+
+/// A feature that computes with a warning passes `eval`, unless `--fail-on-warnings` asks for a
+/// design without any (#34669): then each one is named on stderr, beside a feature that fails.
+#[test]
+fn eval_can_list_timeline_warnings_and_fail_on_them() {
+    let dir = Scratch::new();
+    let plate = json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "body_name": "Plate"}});
+    let apart = |x: i32| json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "join", "targets": ["Plate"]}});
+    let save = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join("script.json"), json!({"commands": commands}).to_string()).unwrap();
+        let out = cli().current_dir(&dir.0).args(["run", "script.json", "--quiet", "--allow-errors", "--save", name]).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let eval = |mode: &str, file: &str, extra: &[&str]| {
+        let out = cli().current_dir(&dir.0).args([mode, file]).args(extra).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    save("clean.sc", json!([plate]));
+    let (status, _, stderr) = eval("eval", "clean.sc", &["--fail-on-warnings"]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+
+    save("warned.sc", json!([plate, apart(40), apart(60)]));
+    let (status, plain, stderr) = eval("eval", "warned.sc", &[]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""), "a warning alone passes, as before");
+    let report: Value = serde_json::from_str(&plain).unwrap();
+    for (mode, extra) in [("eval", &["--fail-on-warnings"][..]), ("inspect", &["--fail-on-warnings", "--allow-errors"])] {
+        let (status, stdout, stderr) = eval(mode, "warned.sc", extra);
+        assert_eq!(status, Some(1), "{mode}: {stderr}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["body_count"], report["body_count"], "{mode} still reports");
+        assert!(stderr.contains("2 timeline feature(s) have a warning"), "{mode}: {stderr}");
+        for row in &report["timeline"].as_array().unwrap()[1..] {
+            let line = format!("  {}: {}", row["name"].as_str().unwrap(), row["warning"].as_str().unwrap());
+            assert_eq!(stderr.matches(&line).count(), 1, "{mode}: {stderr}");
+        }
+    }
+
+    // Neither a failing feature nor a warning hides the other.
+    let rounded = json!([
+        plate,
+        apart(40),
+        {"command": "parameters.add", "params": {"name": "r", "expression": "1 mm"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]);
+    save("both.sc", rounded);
+    let (status, _, stderr) = eval("eval", "both.sc", &["--fail-on-warnings", "--quiet"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("have a warning"), "{stderr}");
+
+    // Nor does a missing font: the warnings of the other features are listed beside it.
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let label = [
+        json!({"command": "parameters.add", "params": {"name": "rev", "expression": "R0", "unit": "text"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Label"}}),
+        json!({"command": "sketch.text", "params": {"text_expression": "rev", "at": [0, 0], "height": 10, "font": "Label.ttf"}}),
+        json!({"command": "sketch.finish", "params": {}}),
+    ];
+    save("fonts.sc", json!([&[plate, apart(40)][..], &label].concat()));
+    std::fs::remove_file(font).unwrap();
+    let (status, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--fail-on-warnings", "--quiet", "--param", "rev=R1"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("Box2: the joined piece doesn't touch") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+    let (_, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--quiet", "--param", "rev=R1"]);
+    assert!(!stderr.contains("Box2") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
 }
 
 #[test]
