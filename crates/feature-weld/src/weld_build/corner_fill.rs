@@ -1349,10 +1349,11 @@ pub(super) fn by_itself(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Bui
     corner_fill(s, parts, &clicks(s, parts, |_| true))
 }
 
-/// Tells in `notices`, those of the weld `s`, that it has no end of its own to taper or round, where nothing but corners is picked that no
-/// third bend closes: the weld is the one with square ends (AlexanderMech, 30 Dec 2026).
+/// Tells in `notices`, those of the weld `s`, that it has no end of its own to taper or round, where nothing but corners is picked and one of
+/// them no third bend closes: the weld is the one with square ends (AlexanderMech, 30 Dec 2026).
 pub(super) fn no_ends_told(s: &WeldSettings, parts: &[(&str, &Body)], notices: &mut Vec<WeldNotice>) {
-    if named(s, parts).is_some_and(|on| on.rest.is_empty() && on.corners.iter().all(|corner| !corner.closed)) {
+    // (the ends first: the corners are read off every bend of the part)
+    if seam::shaped(s) && named(s, parts).is_some_and(|on| on.rest.is_empty() && on.corners.iter().any(|corner| !corner.closed)) {
         seam::no_end_told(s, notices);
     }
 }

@@ -4553,6 +4553,43 @@ fn shaped_ends_leave_a_corner_clicked_alone_as_it_is_w219() {
     }
 }
 
+/// W219: a corner that stays open and one that a third bend closes, picked in one weld: it is the weld with square ends too, and told, for the
+/// open one. The closed one alone has no end either, nor a seam over it that could have one: nothing to tell.
+#[test]
+fn an_open_corner_beside_a_closed_one_tells_it_has_no_end_w219() {
+    let unite = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    // one body of both: a tray of sheet 4 with bends 9 outside whose walls' ends stay apart, and 100 beside it a box of sheet 1 bent along all three
+    let open = [
+        block([9.0, 9.0, 0.0], [49.0, 49.0, 4.0]),
+        bend_to_a_corner(false, [9.0; 3], [1.0, 1.0], [5.0, 9.0], TAU / 4.0, [0.0, 0.0], 0.0),
+        bend_to_a_corner(true, [9.0; 3], [1.0, 1.0], [5.0, 9.0], TAU / 4.0, [0.0, 0.0], 0.0),
+        block([4.14, 0.0, 9.0], [49.0, 4.0, 40.0]),
+        block([0.0, 4.14, 9.0], [4.0, 49.0, 40.0]),
+    ];
+    let open = open.into_iter().reduce(|a, b| unite(&a, &b)).unwrap();
+    let closed = bent_three_ways(6.0, &block([-1.0; 3], [7.0; 3]));
+    let closed = solidcraft_kernel::transform(&closed, [100.0, 0.0, 0.0].into(), [0.0; 3].into(), [0.0, 0.0, 1.0].into(), 0.0).unwrap();
+    let both = unite(&open, &closed);
+    let (h, k) = (9.0 - 7.0 * std::f64::consts::FRAC_1_SQRT_2, 6.0 - 5.5 * std::f64::consts::FRAC_1_SQRT_2);
+    let (at_open, at_closed) = ([[9.0, h, h], [h, 9.0, h]], [[107.0, k, k], [100.0 + k, 7.0, k]]);
+    for (what, picks, tells) in [("both", [at_open, at_closed].concat(), 1), ("the closed one", at_closed.to_vec(), 0)] {
+        let weld = |ends_as: &str| {
+            let on = picks.iter().map(|&p| face("tray", both.nearest_face(p.into()).unwrap().1, p)).collect();
+            let s = saved("edge", &[], vec![("line", on)], |s| (s.face, s.ends) = ("flat".into(), ends_as.into()));
+            let got = build_weld(&s, &[("tray", &both)]).unwrap_or_else(|e| panic!("{what}, {ends_as}: {e}"));
+            let told = got.notices.iter().filter(|n| n.text().is_some_and(|t| t.contains("no end there to taper"))).count();
+            (got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>(), told)
+        };
+        let (square, told) = weld("square");
+        assert_eq!(told, 0, "{what}: no end asked for");
+        for ends_as in ["tapered", "rounded"] {
+            let (volume, told) = weld(ends_as);
+            assert!((volume - square).abs() < 1e-6 * square, "{what}, {ends_as}: {volume}, {square} with square ends");
+            assert_eq!(told, tells, "{what}, {ends_as}");
+        }
+    }
+}
+
 /// W112, G1: From/To on the weld of a corner and its seam runs down the seam and on round the bends: 31 and a quarter of an ellipse of 9.80
 /// out and 9 down, 14.77, 45.77 in all. Its two ends' first 10 mm: at the rim 10 x 8.560 = 85.60 mm3 of the flat face, at the foot
 /// more: the corner has 616.64 - 31 x 8.56 = 351.3 over its 14.77. What is cut off both ends and what is left between them are the whole weld, 616.64, but for two cuts.

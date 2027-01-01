@@ -191,7 +191,7 @@ fn in_lengths(s: &WeldSettings) -> bool {
 }
 
 /// Whether `s` asks for shaped ends.
-fn shaped(s: &WeldSettings) -> bool {
+pub(super) fn shaped(s: &WeldSettings) -> bool {
     end_shapes(s).map(edge_end_of) != [EdgeEnd::Square; 2]
 }
 
