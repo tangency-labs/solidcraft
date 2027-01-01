@@ -133,9 +133,8 @@ pub fn pattern_pieces(doc: &Document, before: &ModelState, after: &ModelState, i
     let names = named.iter().map(|b| b.name.clone()).collect();
     let source = sources.first().map(|b| b.name.clone())?;
     let others = after.bodies.iter().filter(|b| b.feature != id).filter_map(|b| numbered_after(&b.name, &source)).max().unwrap_or_default();
-    let of_copies = || {
-        features.iter().filter_map(|g| doc.feature(g.0)).any(|g| matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }))
-    };
+    let of_copies =
+        || features.iter().filter_map(|g| doc.feature(g.0)).any(|g| matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }));
     let faces = if pieces.is_none() || of_copies() { named.iter().map(|b| exact_faces(b)).collect() } else { None };
     Some(PatternPieces { copies, made, pieces, names, source, others, faces })
 }

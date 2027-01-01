@@ -1040,6 +1040,7 @@ fn touching_pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_a_coun
     }
     // The Move is still on the piece at (200, 30).
     let m = run(&mut s, "inspect.measure", json!({}));
-    let raised: Vec<_> = m["bodies"].as_array().unwrap().iter().filter(|b| b["bbox"]["min"][2].as_f64().unwrap() > 4.0).map(|b| b["name"].clone()).collect();
+    let raised: Vec<_> =
+        m["bodies"].as_array().unwrap().iter().filter(|b| b["bbox"]["min"][2].as_f64().unwrap() > 4.0).map(|b| b["name"].clone()).collect();
     assert_eq!(raised, ["Body1 (4)"]);
 }
