@@ -751,14 +751,14 @@ fn paint_pivot_axes(app: &SolveApp, painter: &egui::Painter, proj: &Proj, frame:
             arrow(&painter, c, end, ink);
         }
     }
-    if c.distance(z) >= 8.0 {
+    if solidcraft_kernel::form_maths::pixel_distance(c.into(), z.into()) >= 8.0 {
         arrow_wide(&painter, c, z, t.axis_z, 3.0);
         painter.circle(c, 3.5, t.panel, Stroke::new(1.5, t.text));
     } else {
         // Seen end on, a dot points towards the viewer and a cross away.
         let stroke = Stroke::new(2.0, t.axis_z);
         painter.circle(c, 6.0, t.panel, stroke);
-        if apply_vector(frame, Vec3::Z).dot(proj.ray(c).1) < 0.0 {
+        if cad_geom::affine::distance_along([0.; 3], proj.ray(c).1.into(), apply_vector(frame, Vec3::Z).into()) < 0.0 {
             painter.circle_filled(c, 2.0, t.axis_z);
         } else {
             for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
@@ -5745,9 +5745,10 @@ mod tests {
         let preview = |at: Vec3| {
             let [x, y, z, _] = cad_geom::affine::IDENTITY;
             let frame = [y, z, x, [at.x, at.y, at.z, 1.0]];
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
                 paint_pivot_axes(&h.app, ui.painter(), &proj, &frame);
             });
+            out.textures_delta.clear();
             out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::LineSegment { points, stroke } if stroke.color == Tokens::get().axis_z && stroke.width == 3.0 => Some(*points),
                 _ => None,

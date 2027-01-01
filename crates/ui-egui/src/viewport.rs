@@ -11464,6 +11464,11 @@ pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add:
         app.start("solid.press_pull");
         return;
     }
+    let move_marker = app
+        .dialog
+        .as_ref()
+        .filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+        .and_then(|_| crate::snap_wake::move_marker_source(app, &sel));
     let sel = crate::dialogs_move::from_shown(app, sel);
     let taken = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| &i.items[..]).unwrap_or_default();
     let sel = crate::cut_face::as_picked(&app.session, taken, sel);
@@ -11503,7 +11508,7 @@ pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add:
         }
     }
     if crate::dialogs_move::coordinates::pick_active(&d) {
-        from_face = crate::dialogs_assembly::face_point_source(app, true, &sel);
+        from_face = move_marker;
     }
     let target = d.active;
     crate::dialogs::keep_picked_point(&mut d, hit, &sel);

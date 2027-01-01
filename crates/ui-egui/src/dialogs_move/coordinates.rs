@@ -3,7 +3,6 @@
 //! A change of reference re-expresses the current preview, never the geometry.
 use super::*;
 use crate::selection::{AXES, OCCURRENCES, PLANES};
-use crate::selection_mode::For;
 use cad_geom::affine::{self, IDENTITY};
 use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
 
@@ -76,8 +75,8 @@ pub(crate) fn hover_pivot(app: &SolveApp, d: &Dialog) -> Option<Mat> {
     app.viewport.mouse?;
     let hit = app.viewport.hover.as_ref()?;
     let (_, sel) = crate::viewport::hover_candidate(app, std::slice::from_ref(hit))?;
-    let pick = from_shown(app, sel);
-    let mut frame = resolve_frame(app, d, &pick, For::Hover)?;
+    let pick = from_shown(app, sel.clone());
+    let mut frame = resolve_frame(app, d, &pick, Some(&sel))?;
     // Match triad: earlier steps are already in the source frame. The current
     // motion places the pivot, while Pivot axes keep the source directions.
     frame[3] = affine::then(&frame, &motion(app, d).ok()?).ok()?[3];
@@ -87,10 +86,10 @@ pub(crate) fn hover_pivot(app: &SolveApp, d: &Dialog) -> Option<Mat> {
 /// Resolve the same occurrence the user picked. A bare vertex has no direction.
 /// A straight edge supplies its tangent even when used at one of its ends.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
-    resolve_frame(app, d, pick, For::Click)
+    resolve_frame(app, d, pick, None)
 }
 
-fn resolve_frame(app: &SolveApp, d: &Dialog, pick: &Sel, asked: For) -> Option<Mat> {
+fn resolve_frame(app: &SolveApp, d: &Dialog, pick: &Sel, hovered: Option<&Sel>) -> Option<Mat> {
     let s = &app.session;
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
@@ -171,15 +170,15 @@ fn resolve_frame(app: &SolveApp, d: &Dialog, pick: &Sel, asked: For) -> Option<M
         Sel::Vertex { point, .. } => {
             // The point already includes earlier steps. A face marker can
             // also supply a direction, which is still in the design frame.
-            let normal = match asked {
-                For::Hover => Some(crate::dialogs_assembly::face_point_source(app, true, pick)?.1.normal?),
-                For::Click => d.inputs.iter().skip(1).flat_map(|i| &i.from_face).find(|(sel, ..)| sel == pick).and_then(|(_, _, from)| from.normal),
+            let normal = match hovered {
+                Some(sel) => Some(crate::snap_wake::move_marker_source(app, sel)?.1.normal?),
+                None => d.inputs.iter().skip(1).flat_map(|i| &i.from_face).find(|(sel, ..)| sel == pick).and_then(|(_, _, from)| from.normal),
             };
             let z = normal.map_or(Vec3::Z, |n| carried.map_or(n, |c| apply_vector(&c, n)));
             return joints::frame_of(*point, z, Some(Vec3::X));
         }
         // A bare point keeps its marker without suggesting a direction.
-        _ if asked == For::Hover => return None,
+        _ if hovered.is_some() => return None,
         _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
     };
     if let Some(c) = carried {

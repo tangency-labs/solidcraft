@@ -7024,3 +7024,45 @@ fn pivot_hover_uses_the_local_normal_on_a_sphere() {
     assert!(apply_vector(&preview, Vec3::Z).dist(Vec3::new(0.6, 0.8, 0.)) < 1e-6);
     assert_eq!(coordinates::picked_frame(&h.app, &d, &face), Some(preview));
 }
+
+#[test]
+fn pivot_hover_matches_the_clicked_axis_midpoint_after_earlier_travel() {
+    use crate::viewport::{self, Hit};
+    use coordinates::*;
+    use solidcraft_engine::snap::{SnapKind, placement_points_from};
+
+    let mut h = crate::scenario::Harness::new();
+    let app = &mut h.app;
+    app.run("solid.cylinder", json!({"radius":6,"axis":[0,1,0],"height":20,"body_name":"Pin"})).unwrap();
+    let mut face = crate::dialogs::face_sel(&app.session, Vec3::new(4.8, 2., 3.6)).unwrap();
+    let (mid, _) = placement_points_from(&app.session, &face).into_iter().find(|(p, _)| p.kind == SnapKind::AxisMiddle).unwrap();
+    app.start("solid.move");
+    let mut d = app.dialog.take().unwrap();
+    d.inputs[0].items = vec![body("Pin")];
+    d.extra.insert("chain".into(), json!(rigid(Vec3::X * 100., Vec3::ZERO, Vec3::Z, 0.)));
+    set(app, &mut d, WORLD, ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "107.3 mm".into();
+    set(app, &mut d, WORLD, CUSTOM);
+    app.dialog = Some(d);
+    app.viewport.mouse = Some(egui::pos2(300., 200.));
+    if let Sel::Face { point, .. } = &mut face {
+        *point = apply_point(&chained(app).unwrap().1, *point);
+    }
+    app.viewport.woken.item = Some(face);
+    app.viewport.woken.points = vec![mid];
+    let (point, marker) = crate::snap_wake::shown(app).into_iter().next().unwrap();
+    assert!(point.x > 100.);
+    let hit = Hit::Vertex { body: marker.body.clone(), point };
+    app.viewport.hover = Some(hit.clone());
+    let preview = hover_pivot(app, app.dialog.as_ref().unwrap()).unwrap();
+    assert!(apply_point(&preview, Vec3::ZERO).dist(point) < 1e-8);
+    assert!(apply_vector(&preview, Vec3::Z).y.abs() > 1. - 1e-8);
+    let (_, sel) = viewport::candidate(app, std::slice::from_ref(&hit)).unwrap();
+    viewport::dialog_pick(app, &hit, sel);
+    let mut d = app.dialog.take().unwrap();
+    set(app, &mut d, WORLD, CUSTOM);
+    d.extra.insert("move_handles".into(), json!(1));
+    let accepted = coordinates::triad(app, &d).unwrap();
+    assert!(accepted.center.dist(point) < 1e-8);
+    assert!(accepted.frame[2].dist(apply_vector(&preview, Vec3::Z)) < 1e-8);
+}
