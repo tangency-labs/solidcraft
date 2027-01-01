@@ -400,7 +400,7 @@ mod tests {
     fn step_sent(s: &mut Session, dir: &std::path::Path) -> (Value, solidcraft_geom::Aabb3, cad_values::Vec3) {
         let mut request = design_send(Some(Copy { dir: dir.to_path_buf(), overwrite: false }));
         (request.design, request.format, request.bodies) = (false, Format::STEP, vec!["Block".into()]);
-        let out = write_in_folder(s, &request).unwrap();
+        let out = write_in_folder(s, &request, None).unwrap();
         let mut read = Session::default();
         read.execute("file.insert_step", &json!({"path": out["path"], "up": "z", "link": false})).unwrap();
         let state = read.model.state();
@@ -470,7 +470,7 @@ mod tests {
         let open = dir.join(format!("{}.sc", slicer_files::copy_stem(&s.doc.name, &[])));
         std::fs::write(&open, b"the saved design").unwrap();
         s.path = Some(open.to_string_lossy().into_owned());
-        let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true }))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true })), None).unwrap();
         assert_eq!(std::fs::read(&open).unwrap(), b"the saved design", "the open file is untouched");
         assert!(out["path"].as_str().unwrap().ends_with("-v1.sc") && out["version"] == 1, "{out}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -486,14 +486,14 @@ mod tests {
         let copy = |overwrite| Some(Copy { dir: dir.clone(), overwrite });
         let file = |out: &Value| std::path::Path::new(out["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
         // The design's name, then one body's.
-        let out = write_in_folder(&mut s, &design_send(copy(true))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(copy(true)), None).unwrap();
         assert_eq!(file(&out), "_Aux.sc", "{out}");
         let mut mesh = design_send(copy(true));
         (mesh.design, mesh.format, mesh.bodies) = (false, Format::STL_BINARY, vec!["nul".into()]);
-        let out = write_in_folder(&mut s, &mesh).unwrap();
+        let out = write_in_folder(&mut s, &mesh, None).unwrap();
         assert_eq!(file(&out), "_nul.stl", "{out}");
         // A numbered copy is no device and keeps the name it always had.
-        let out = write_in_folder(&mut s, &design_send(copy(false))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(copy(false)), None).unwrap();
         assert_eq!(file(&out), "Aux-v1.sc", "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -504,8 +504,8 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
         let mut request = design_send(None);
         request.name = Some("Chosen private design");
-        let a = write_in_folder(&mut s, &request).unwrap();
-        let b = write_in_folder(&mut s, &request).unwrap();
+        let a = write_in_folder(&mut s, &request, None).unwrap();
+        let b = write_in_folder(&mut s, &request, None).unwrap();
         assert_ne!(a["path"], b["path"], "{a} {b}");
         assert_eq!(b["version"].as_u64(), a["version"].as_u64().map(|v| v + 1));
         assert!(std::path::Path::new(a["path"].as_str().unwrap()).exists() && std::path::Path::new(b["path"].as_str().unwrap()).exists());
@@ -514,9 +514,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-send-sc-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let copy = || Some(Copy { dir: dir.clone(), overwrite: false });
-        let c = write_in_folder(&mut s, &design_send(copy())).unwrap();
+        let c = write_in_folder(&mut s, &design_send(copy()), None).unwrap();
         let first = std::fs::read(c["path"].as_str().unwrap()).unwrap();
-        let d = write_in_folder(&mut s, &design_send(copy())).unwrap();
+        let d = write_in_folder(&mut s, &design_send(copy()), None).unwrap();
         assert_eq!((c["version"].as_u64(), d["version"].as_u64()), (Some(1), Some(2)), "{c} {d}");
         assert!(c["path"].as_str().unwrap().ends_with("-v1.sc") && d["path"].as_str().unwrap().ends_with("-v2.sc"));
         assert_eq!(std::fs::read(c["path"].as_str().unwrap()).unwrap(), first, "the first copy is untouched");

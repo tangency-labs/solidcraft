@@ -535,30 +535,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         || matches!(id, "render.export" | "render.start" | "document.close")
         || matches!(id, "weld.library.set" | "weld.library.delete" | "weld.library.import")
         || crate::library_places::writes(id);
-    // The question says which program a send to a slicer would start.
-    // An app is named by its `target`: the user added it, and the question says which one starts.
-    let with_slicer = |question: String| {
-        let program = if id.ends_with("send_to_app") {
-            params.get("target")
-        } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
-            params.get("slicer")
-        } else {
-            None
-        };
-        match program.and_then(Value::as_str) {
-            // An app: the command it would start, as its template says, so the user can see what runs.
-            Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
-                Some(command) => format!(
-                    "{question}, send to {} (starts: {})",
-                    program.chars().take(200).collect::<String>(),
-                    command.chars().take(400).collect::<String>()
-                ),
-                None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
-            },
-            Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
-            None => question,
-        }
-    };
+    let with_slicer = |question: String| with_program(id, params, question);
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
@@ -579,7 +556,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     // name whole. Two files in one deep folder differ only at the end of their names, so a name cut
     // short would not say which of them is meant, and one that can't be shown whole is refused.
     if reads_preset(id, params) {
-        return unshown_preset_file(id, params).map_or_else(|| Verdict::Ask(with_slicer(preset_question(id, params))), Verdict::Refuse);
+        return unshown_preset_file(id, params).map_or_else(|| Verdict::Ask(preset_question(id, params)), Verdict::Refuse);
     }
     if id == "inspect.parameter_variants"
         && let Some(export) = params.get("export").filter(|v| !v.is_null())
@@ -594,6 +571,31 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         return Verdict::Ask(with_slicer(id.to_string()));
     }
     Verdict::Run { change: !reads_only(id) }
+}
+
+/// `question` about the command `id`, saying which program a send to a slicer or an app would start.
+/// An app is named by its `target`: the user added it, and the question says which one starts.
+fn with_program(id: &str, params: &Value, question: String) -> String {
+    let program = if id.ends_with("send_to_app") {
+        params.get("target")
+    } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
+        params.get("slicer")
+    } else {
+        None
+    };
+    match program.and_then(Value::as_str) {
+        // An app: the command it would start, as its template says, so the user can see what runs.
+        Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
+            Some(command) => format!(
+                "{question}, send to {} (starts: {})",
+                program.chars().take(200).collect::<String>(),
+                command.chars().take(400).collect::<String>()
+            ),
+            None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+        },
+        Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+        None => question,
+    }
 }
 
 /// The parameter that says where the command `id`, given a preset ([`reads_preset`]), writes: the file,
@@ -631,7 +633,8 @@ pub fn unshown_preset(method: &str, params: &Value) -> Option<String> {
 /// who is asked: the file it writes (or the folder a sent one is kept in; without `copy_to` it goes to
 /// the slicer folder, which needs no naming) and the one it reads the print settings from. A question with a
 /// name that can't be shown as it is does not reach the user ([`unshown_preset`]); it has its control
-/// characters replaced, and of a longer one the end, which tells files apart.
+/// characters replaced, and of a longer one the end, which tells files apart. The slicer a send starts
+/// is named after them, whoever asks: the gate, or the user's approval of each change (#36103 review).
 fn preset_question(id: &str, params: &Value) -> String {
     let shown = |key: &str| {
         let name = params.get(key).and_then(Value::as_str).unwrap_or("?");
@@ -640,10 +643,12 @@ fn preset_question(id: &str, params: &Value) -> String {
         (before > 0).then_some('\u{2026}').into_iter().chain(end).collect::<String>()
     };
     let written = written_key(id);
-    if id == "file.send_to_slicer" && params.get(written).is_none_or(Value::is_null) {
-        return tr!("ui.agent_chat_preset_send_question", command = id, preset = &shown("preset"));
-    }
-    tr!("ui.agent_chat_preset_question", command = id, path = &shown(written), preset = &shown("preset"))
+    let question = if id == "file.send_to_slicer" && params.get(written).is_none_or(Value::is_null) {
+        tr!("ui.agent_chat_preset_send_question", command = id, preset = &shown("preset"))
+    } else {
+        tr!("ui.agent_chat_preset_question", command = id, path = &shown(written), preset = &shown("preset"))
+    };
+    with_program(id, params, question)
 }
 
 /// The longest path a question shows whole, in characters: several times what Windows takes without
@@ -2125,6 +2130,29 @@ mod tests {
             (json!({"slicer": "orca", "preset": "mine.3mf", "copy_to": unshown}), "`copy_to`"),
         ] {
             assert!(matches!(exec(id, params), Verdict::Refuse(why) if why.contains(named)), "{named}");
+        }
+    }
+
+    /// #36103 review: a user who approves each change by hand was asked about a send's files without
+    /// the slicer it starts, for a send alone and for one among the steps of a batch.
+    #[test]
+    fn a_send_approved_by_hand_names_the_slicer_it_starts() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        for (command, params, files) in [
+            ("file.send_to_slicer", json!({"slicer": "orca", "preset": "mine.3mf", "copy_to": "prints"}), "write prints"),
+            ("file.send_to_slicer", json!({"slicer": "orca", "preset": "mine.3mf"}), "write a file"),
+            ("file.save_mesh", json!({"slicer": "orca", "preset": "mine.3mf", "path": "out.3mf"}), "write out.3mf"),
+        ] {
+            let send = json!({"command": command, "params": params});
+            let said = describe("engine.execute", &send);
+            assert!(said.starts_with(&format!("{command}: {files}")) && said.contains("mine.3mf"), "{said}");
+            assert!(said.ends_with(", send to orca"), "{said}");
+            assert!(matches!(request("engine.execute", &send, 0), Verdict::Ask(asked) if asked == said), "{said}");
+            let batch = json!({"commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}, send]});
+            assert_eq!(describe("engine.batch", &batch), format!("batch: solid.box; {said}"));
+            let by_hand = by_hand("batch: edit.undo".into(), "engine.batch", &batch, Reach::OwnFiles, false);
+            assert_eq!(by_hand, format!("batch: edit.undo; and the changes solid.box, {said}"));
         }
     }
 
