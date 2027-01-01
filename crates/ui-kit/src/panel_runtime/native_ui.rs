@@ -43,6 +43,7 @@ pub fn paint(
             let presentation = runtime.instance_presentation(active)?;
             let layout = runtime.layout();
             let spec = layout.registry().get(&layout.layout().instance(active)?.kind)?;
+            let (min, max) = tab_bounds(runtime.layout().layout(), runtime.layout().registry(), section)?;
             let environment = runtime.environment();
             let tabs = section.tabs.iter().filter(|id| availability.get(*id) == Some(&Availability::Available));
             if section.tabs.len() > 1 || section.collapsed || !presentation.actions.is_empty() {
@@ -98,10 +99,12 @@ pub fn paint(
                             action = Some(WindowAction::Content(active.clone(), entry.id.clone()));
                         }
                     }
+                    if !section.collapsed {
+                        content.native_header_end(ui, outer.size);
+                    }
                 });
             }
             let body = ui.available_rect_before_wrap();
-            let (min, max) = tab_bounds(runtime.layout().layout(), runtime.layout().registry(), section)?;
             if !outer.size.within(min, max) || !body.is_positive() {
                 return runtime.mount_native(host, &ResolvedLayout::default(), &mut EmptyPanelHost, services);
             }

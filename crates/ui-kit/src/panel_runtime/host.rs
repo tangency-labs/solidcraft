@@ -224,6 +224,10 @@ pub enum ContentSlot {
 /// owner for this paint without storing that borrow in a retained controller.
 /// The host supplies the same bounded slot and focus services as ordinary content.
 pub trait FramePanelContent {
+    /// Window-only controls at the end of the native action row.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_header_end(&mut self, _ui: &mut egui::Ui, _outer: Size) {}
+
     fn header_action_context_menu(&mut self, _instance: &InstanceId, _at: egui::Pos2) {}
 
     /// A header action was clicked: a button that opens a menu anchors it at `button`.
