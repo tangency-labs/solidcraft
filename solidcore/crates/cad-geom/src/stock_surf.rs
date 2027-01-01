@@ -18,9 +18,17 @@ const ON_LINE: f64 = 1e-4;
 /// The most a leg may turn round a cylinder (radians of its section's angle).
 const REACH: f64 = 2.0;
 
-/// The sine of the angle between two surfaces under which they only touch, for the line in which they cross.
+/// The sine of the angle between two surfaces under which they only touch, for the line in which they
+/// cross. The line's direction is off by as much as the two normals are, divided by this sine. A place
+/// held on a face within 1e-6 of its radius (2.4e-7 measured, a tube on edges rounded with 2 to 12 mm)
+/// turns its normal by 1e-6 at most, so the line is known to 4e-5 here, half of what
+/// [`along_crossing`] is there to correct (8e-5), and the better the steeper they cross. (Under 3
+/// degrees there is no corner for a bead either.)
 const CROSS_SINE: f64 = 0.05;
-/// How far (rad) the end tangent of a curve fitted to the line in which two surfaces cross leans off it at most.
+/// How far (rad) the end tangent of a curve fitted to the line in which two surfaces cross leans off it
+/// at most. At the end of a leg of 10 mm that is 0.01 mm, which is as far as two ends may lie apart and
+/// still be taken for one: a fit that is off by more could not have been meant for this line. The most
+/// seen is 8e-5, on an edge rounded with 3 mm.
 const FIT_LEAN: f64 = 1e-3;
 
 /// The surface of a stock face.
@@ -546,6 +554,23 @@ mod tests {
             );
         }
         assert!(along_crossing(&tube, &level, at, Vec3::new(0.01, 1.0, 0.0)).is_none());
+        // just within each limit and just past it: how far the curve leans, and how flat the two cross
+        for (lean, given) in [(0.95 * FIT_LEAN, true), (1.05 * FIT_LEAN, false)] {
+            let tan = Vec3::new(lean, 1.0, 0.0);
+            assert_eq!(
+                along_crossing(&tube, &level, at, tan).is_some(),
+                given,
+                "{lean}"
+            );
+        }
+        for (sine, given) in [(1.02 * CROSS_SINE, true), (0.98 * CROSS_SINE, false)] {
+            let flat = Surf::Plane {
+                point: at,
+                normal: Vec3::new((1.0 - sine * sine).sqrt(), 0.0, sine),
+            };
+            let along = along_crossing(&tube, &flat, at, Vec3::new(0.0, 1.0, 0.0));
+            assert_eq!(along.is_some(), given, "{sine}");
+        }
         let beside = Surf::Plane {
             point: Vec3::new(30.0, 0.0, 0.0),
             normal: Vec3::new(-1.0, 0.0, 0.0),

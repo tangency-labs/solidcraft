@@ -11,7 +11,7 @@ use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, map_on_threads, profiles};
 
 use super::curved::keeps;
-use super::{TOUCH, arr, boxes_beyond, to_segment};
+use super::{TOUCH, boxes_beyond};
 
 /// A flat face of a bead: the way out of it, the ends and the middle of each of its edges, and its straight edges.
 struct Flat {
@@ -22,7 +22,6 @@ struct Flat {
 }
 
 fn flats(body: &Body, tol: f64) -> Vec<Flat> {
-    let off = |p: Vec3, line: &[Vec3; 2]| to_segment(arr(p), line.map(arr));
     let top = body.topology();
     let read = |face: usize| -> Option<Flat> {
         let Some(FaceSurface::Plane { normal, .. }) = face_surface(body, face) else { return None };
@@ -33,7 +32,7 @@ fn flats(body: &Body, tol: f64) -> Vec<Flat> {
             let [from, quarter, middle, last, to] = [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| curve.point(a + (b - a) * t));
             let line = [from?, to?];
             points.extend([line[0], middle?, line[1]]);
-            if [quarter?, middle?, last?].iter().all(|p| off(*p, &line) <= tol) {
+            if [quarter?, middle?, last?].iter().all(|p| p.dist_to_segment(line[0], line[1]) <= tol) {
                 straight.push(line);
             }
         }
@@ -47,7 +46,7 @@ fn flats(body: &Body, tol: f64) -> Vec<Flat> {
 /// toe, the one beside it on the flat in one, and the end they share has as many corners as strips on the one side only.
 fn same(a: &Flat, b: &Flat, tol: f64) -> bool {
     let on = |p: &Vec3, other: &Flat| {
-        other.points.iter().any(|q| (*p - *q).len() <= tol) || other.straight.iter().any(|line| to_segment(arr(*p), line.map(arr)) <= tol)
+        other.points.iter().any(|q| p.dist(*q) <= tol) || other.straight.iter().any(|[a, b]| p.dist_to_segment(*a, *b) <= tol)
     };
     lean(a.out, b.out) < 0.0 && a.points.iter().all(|p| on(p, b)) && b.points.iter().all(|q| on(q, a))
 }
