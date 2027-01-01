@@ -4819,6 +4819,9 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
             .collect(),
         _ => Vec::new(),
     };
+    // Stability draws every support as a point. Only the snap under the pointer
+    // needs a glyph there, even when several supports share one input.
+    let origin_inputs: &[SelInput] = if matches!(k, Asm::Stability(_)) { &[] } else { &d.inputs };
     let hover = match k {
         Asm::Joint(f) => Some(&mut f.hover),
         Asm::JointOrigin { hover, .. } => Some(hover),
@@ -4829,8 +4832,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     };
     let Some(hover) = hover else { return };
     // The picked origins: Component 1 in the accent colour, Component 2 in orange.
-    let picked: Vec<(SnapPt, Color32)> = d
-        .inputs
+    let picked: Vec<(SnapPt, Color32)> = origin_inputs
         .iter()
         .enumerate()
         .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)

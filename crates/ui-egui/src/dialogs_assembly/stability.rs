@@ -493,6 +493,38 @@ mod tests {
     }
 
     #[test]
+    fn stability_draws_one_dot_per_support_without_a_joint_origin_on_the_first() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":24,"width":12,"height":6,"corner":[0,0,0]})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.start("assembly.stability");
+        let mut dialog = app.dialog.take().unwrap();
+        let corners = [(0.0, 0.0), (24.0, 0.0), (24.0, 12.0), (0.0, 12.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        for point in corners {
+            dialog.pick(&app.session, Sel::Vertex { body: "Body1".into(), point });
+        }
+        let Kind::Assembly(Asm::Stability(f)) = &mut dialog.kind else { panic!("expected the support check") };
+        rows(&app, &mut Host(""), f, &mut dialog.inputs);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 720.0));
+        let proj = Proj { cam: app.cam, vp: app.cam.view_proj(1.0, 100.0), rect, bounds: None };
+        // Exercise the shared assembly overlay with no hover, before Check adds the polygon.
+        let out = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            crate::dialogs_assembly::overlay(&app, ui.painter(), &proj, &mut dialog);
+        });
+        let dots: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some(c.center),
+                egui::Shape::Noop => None,
+                _ => panic!("a picked support should only have a dot"),
+            })
+            .collect();
+        assert_eq!(dots, corners.map(|p| proj.to_screen(p).unwrap()));
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn stability_picks_payload_edits_and_close_are_read_only() {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length":24,"width":12,"height":6,"corner":[0,0,0]})).unwrap();
