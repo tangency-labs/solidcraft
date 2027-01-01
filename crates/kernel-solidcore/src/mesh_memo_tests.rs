@@ -808,12 +808,13 @@ fn end_opening_finds_the_cone_a_threads_end_runs_out_into() {
 /// r = 5 on the faces z = 0 and z = 12.
 #[test]
 fn every_piece_of_a_countersunk_wall_leads_to_the_face_at_the_end_asked_about() {
+    use solidcraft_geom::PlaneGeom as _;
     use solidcraft_kernel_api::picks::FacePicks as _;
     let whole = block_with_void(&[[0.0, -1.0], [6.0, -1.0], [2.5, 2.5], [2.5, 9.5], [6.0, 13.0], [0.0, 13.0]]);
     let round: Vec<usize> = (0..whole.face_count()).filter(|&f| whole.planar_face(f).is_none()).collect();
     // A plane through the axis, off the faces' seams. Read back from its record alone, the body no
     // longer knows the lines as the user's own: they are seams, as in an imported file.
-    let through_axis = crate::Plane::from_normal(Vec3::ZERO, Vec3::new(0.6, 0.8, 0.0)).unwrap();
+    let through_axis = solidcore_record::Plane::from_normal(Vec3::ZERO, Vec3::new(0.6, 0.8, 0.0)).unwrap();
     let split = crate::split_faces(&whole, &round, &crate::SplitTool::Plane(through_axis)).unwrap();
     let pieces = Body::from_record(split.record().clone()).unwrap();
     for (what, body, least) in [("whole", &whole, 1), ("in pieces", &pieces, 2)] {
