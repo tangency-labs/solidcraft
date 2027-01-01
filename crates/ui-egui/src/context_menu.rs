@@ -638,12 +638,17 @@ fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::Pla
     }
 }
 
-/// Build `Show/Hide` and `Isolate` items for a viewport face or edge selection.
+/// Build `Show/Hide`, `Isolate` and, in a placement, `Disable` and `Select All Instances` items
+/// for a viewport face or edge selection.
 fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     // One table of placements for both.
     let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
     let mut out = hide_and_isolate_items(app, &selected_viewport_bodies(app), &mut placements);
-    out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
+    let placed = viewport_selected_paths(app, &mut placements);
+    out.extend(enable_item(app, &placed));
+    if !placed.is_empty() {
+        out.push(cmd(app, "select.components", "Select All Instances"));
+    }
     out
 }
 
@@ -1883,7 +1888,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")));
         // The bodies of everything selected, as Show/Hide and Opacity take them.
         let touched = touched_bodies(app);
-        v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
+        v.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": touched })));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
         if let [Sel::Face { body, point, .. }] = sel
             && one_flat
@@ -1916,6 +1921,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
+        v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
+        v.push(cmd(app, "select.region", "Select Region"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -1959,8 +1966,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             }
         }
         // Enable/Disable beside Isolate, as on a face or an edge.
-        if let Some(enable) = enable_item(app, &viewport_selected_paths(app, &mut placements)) {
-            let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+        let placed = viewport_selected_paths(app, &mut placements);
+        let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+        if !placed.is_empty() {
+            items.insert(at, cmd(app, "select.components", "Select All Instances"));
+        }
+        if let Some(enable) = enable_item(app, &placed) {
             items.insert(at, enable);
         }
         v.extend(items);
@@ -1969,6 +1980,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
+        v.push(submenus::select(vec![cmd(app, "select.components", "Select All Instances")]));
         if let [path] = occ_paths.as_slice()
             && let Ok(placement) = app.session.occurrence_placement(path)
         {
@@ -2135,7 +2147,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         Item::sep(),
         act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })),
         act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")).with(json!({ "bodies": names })),
-        act("ui.properties", "Properties", "measure").with(json!({ "bodies": names })),
+        act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })),
         act("ui.sendToSlicer", "Send to Slicer", "export").with(json!({ "bodies": names })).on(crate::dialogs_save_mesh::available(app)),
@@ -2740,6 +2752,11 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             .map_or_else(|| entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len()), |i| i + 1);
         entries.insert(at, enable);
     }
+    // Every placement of the same part, or of each selected one's, before Zoom to Selection.
+    let instances = cmd(app, "select.components", "Select All Instances");
+    let instances = if selected_paths.len() > 1 { instances } else { instances.with(json!({"component": placement.component})) };
+    let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
+    entries.insert(at, submenus::select(vec![instances]));
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
         && app.session.doc.occurrences.iter().filter(|o| o.component == placement.component).count() > 1
@@ -3001,7 +3018,7 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
     }
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
-    own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
+    own.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "component": id })));
     if id != 0 {
         own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
     } else {
@@ -3065,7 +3082,9 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
             v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
         }
     } else {
-        v.extend(show_bodies_in(app, &[first]));
+        // On a row among several picked components, every placement of each, as Show/Hide reaches them.
+        let paths = if several { picked.iter().flat_map(|c| doc.component_placement_paths(*c).unwrap_or_default()).collect() } else { vec![first] };
+        v.extend(show_bodies_in(app, &paths));
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
@@ -3350,8 +3369,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             if crate::dim_view::unnamed_driven(app, &dims[0]) {
                 v.push(act("ui.nameDimension", tr!("ui.name_dimension"), "rename").with(json!({ "constraint": dims[0] })));
             }
-            // A circle's or an arc's radius or diameter switches to the other one (#7499).
-            let round = |c: usize| matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+            // A circle's, an arc's or a round's radius or diameter switches to the other one (#7499).
+            let round = |c: usize| ss.sketch.curves.get(c).is_some_and(|c| c.kind.is_round());
             // So does a distance from a construction line, centreline or axis (#20660).
             let reference = |l: usize| {
                 ss.sketch.curves.get(l).is_some_and(|c| {
@@ -4856,8 +4875,7 @@ fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<s
     // The trial reads the design's links from its folder.
     copy.path = session.path.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("extract-trial".into())
+    solidcraft_engine::kernel::kernel_thread("extract-trial")
         .spawn(move || {
             let _ = tx.send(copy.extract_trial_refusal(id));
         })
@@ -5253,6 +5271,7 @@ mod tests {
             "ui.setHome",
             "ui.navigatorStyle",
             "ui.navigatorPosition",
+            "ui.navigatorSize",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",
@@ -5557,6 +5576,31 @@ mod tests {
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+    }
+
+    /// #18097: the Select submenu of a face has Tangent Faces and Region beside Select Boundary, and
+    /// the menu has no row for them outside it. Tangent Faces on one wall of a block with a rounded
+    /// upright edge selects that wall, the round and the next wall.
+    #[test]
+    fn the_face_menu_selects_tangent_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[6,0,5]}]})).unwrap();
+        let menu = shown(&h.app, &Target::Viewport);
+        assert!(!menu.iter().any(|i| i.id.starts_with("select.")), "only in the submenu");
+        let select = menu.iter().find(|i| i.id == "ui.menu.select").expect("a face offers Select");
+        let rows: Vec<_> = select.children.iter().map(|i| (i.id.as_str(), i.label.to_string(), i.enabled)).collect();
+        let at = rows.iter().position(|row| row.0 == "select.boundary").expect("Select Boundary");
+        let row = |id: &'static str, label: &str| (id, label.to_string(), true);
+        assert_eq!(
+            rows[at..at + 3],
+            [row("select.boundary", "Select Boundary"), row("select.tangent_faces", "Select Tangent Faces"), row("select.region", "Select Region")]
+        );
+        let item = select.children.iter().find(|i| i.id == "select.tangent_faces").expect("Select Tangent Faces");
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
+        assert_eq!((faces, h.app.session.selection.len()), (3, 3));
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the
@@ -7150,6 +7194,54 @@ mod tests {
         assert!(!h.app.session.body_visible("BoxC"));
     }
 
+    /// Every menu of a placement, in the Browser and in the view, selects all of its part's (#30151).
+    #[test]
+    fn a_placements_menus_select_every_instance_of_its_part() {
+        let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
+        let part = h.app.session.occurrence_placement(&[occ_a]).unwrap().component;
+        let copy = h.app.run("occurrence.copy", json!({"component": part, "translate": [0, 90, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let placed = |ids: &[u64]| ids.iter().map(|id| Sel::Occurrence { path: vec![*id] }).collect::<Vec<_>>();
+        let row = |h: &Harness, target: &Target| {
+            // One submenu away, never in the first list.
+            let select: Vec<Item> = shown(&h.app, target).into_iter().filter(|i| i.id == "ui.menu.select").collect();
+            assert_eq!(select.len(), 1);
+            assert!(!shown(&h.app, target).iter().any(|i| i.id == "select.components"));
+            let row = select[0].children.iter().find(|i| i.id == "select.components").expect("Select offers Select All Instances").clone();
+            assert_eq!(row.label, "Select All Instances");
+            assert!(row.enabled);
+            row
+        };
+
+        // The Browser row alone, whatever else is selected.
+        h.app.session.selection = placed(&[occ_c]);
+        let browser = row(&h, &Target::Occurrence { path: vec![occ_a] });
+        run_item(&mut h.app, &browser, Pos2::ZERO);
+        assert_eq!(h.app.session.selection, placed(&[occ_a, copy]));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Instances selected: 2"));
+
+        // Several selected rows: the parts of all of them.
+        h.app.session.selection = placed(&[copy, occ_b]);
+        let several = row(&h, &Target::Occurrence { path: vec![occ_b] });
+        run_item(&mut h.app, &several, Pos2::ZERO);
+        assert_eq!(h.app.session.selection, placed(&[occ_a, occ_b, copy]));
+
+        // In the view: a body of a placement, one of its faces, and the placement itself.
+        let body = h.app.session.occurrence_bodies(&[occ_a], true).unwrap()[0].clone();
+        let face = Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+        for picked in [Sel::Body { name: body }, face, Sel::Occurrence { path: vec![copy] }] {
+            h.app.session.selection = vec![picked.clone()];
+            let view = row(&h, &Target::Viewport);
+            run_item(&mut h.app, &view, Pos2::ZERO);
+            assert_eq!(h.app.session.selection, placed(&[occ_a, copy]), "{picked:?}");
+        }
+
+        // A component picked in the Browser before is let go of: Delete takes the instances only.
+        h.app.tree.picked_components = vec![h.app.session.occurrence_placement(&[occ_c]).unwrap().component];
+        h.app.run("select.components", json!({"component": part})).unwrap();
+        let delete = crate::delete::selection_params(&h.app);
+        assert_eq!((delete["items"].as_array().map(Vec::len), &delete["occurrences"]), (Some(2), &json!([])), "{delete}");
+    }
+
     #[test]
     fn occurrence_selection_isolates_multiple_occurrences_from_viewport_and_browser() {
         let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
@@ -7830,6 +7922,21 @@ mod workspace_menu_tests {
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Radius { .. }));
         h.app.start("sketch.toggle_diameter");
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+
+        // So does a curvature-continuous round, by its curve and by its dimension.
+        let corner = h.app.run("sketch.line", json!({"points": [[100, 0], [140, 0], [140, 40]]})).unwrap()["curves"].clone();
+        let fillet = json!({"a": corner[0], "b": corner[1], "radius": 5, "type": "curvature"});
+        let round = h.app.run("sketch.fillet", fillet).unwrap();
+        let pr = round["param"].as_str().unwrap().to_owned();
+        assert!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Radius { .. }));
+        let by_curve = Sel::SketchCurve { id: round["curves"][0].as_str().unwrap().to_owned(), sketch: None };
+        let by_dimension = Sel::SketchConstraint { id: dim_for(&h, &pr).id };
+        for (selected, diameter) in [(by_curve, true), (by_dimension, false)] {
+            h.app.session.selection = vec![selected];
+            let offered = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.toggle_diameter").expect("a round offers it too");
+            run_item(&mut h.app, &offered, egui::pos2(0.0, 0.0));
+            assert_eq!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Diameter { .. }), diameter);
+        }
 
         // 1 radial dimension on arc: shortcut and menu toggle Radius <-> Diameter.
         let pa = h.app.run("sketch.dimension", json!({"entities": [a.clone()]})).unwrap()["param"].as_str().unwrap().to_owned();

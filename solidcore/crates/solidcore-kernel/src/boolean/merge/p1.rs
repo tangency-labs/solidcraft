@@ -60,6 +60,9 @@
 //! Not upstream (WR-599, the fork's tangency-labs/smlib@16bf1cb): after each face merge
 //! `boolean_post_process` runs `HasSeamProblem` on the merged face and `SplitAtSeam` when a
 //! seam is crossed or missing.
+//! Not upstream (solidcore#3780): those seams are stored as the iso curves they are (an
+//! arc as an arc, any other as a B-spline) once the cleanup is done (`topology::brep::seam_turn::store_exact_iso_edges`), so the result
+//! has a B-rep record; upstream leaves them as curves on the surface.
 //! Not upstream (#40674): where that `HasSeamProblem` finds an edge nearly missing the merged
 //! face's seam, the edges of the face that gave up its surface are tested again once the
 //! merged face is on both their sides, and one of them stays as the face's seam only where its
@@ -306,6 +309,26 @@ pub fn faces_coincide(
     // The larger face tolerance, and the two faces together: where the surfaces must agree.
     let (tol, region) =
         crate::query::face::p1::surface_comparison_extent(k, brep, face, other, other_face)?;
+    // Two quadrics of one kind part where the sector cannot see: decided from their
+    // definitions. A curved analytic face (cone/cylinder, sphere or torus) against a plane
+    // parts where its boundary is proved past their intersection band, unless the planar face
+    // is itself a shallow interior chord cut into the plane within that band (e.g. a slightly
+    // leaning round pocket wall meeting a flat side, #42794 / #37440): a curved patch staying
+    // within the band (#2412's sphere cap, #17118 / #21931 / #33617 grazing slivers) keeps the
+    // sector's answer, while a full fillet cylinder meeting an exterior tangent planar strip
+    // (#15669) or a leaning wall cutting past the band is proved apart. Two planes and any
+    // kind with no definition to compare keep the sector's answer.
+    if let Some(same) = a.same_analytic_surface(b, tol, &region) {
+        return Ok(
+            same || crate::query::face::p1::faces_share_one_wall(k, brep, face, other, other_face)?
+        );
+    }
+    if a.is_other_analytic_kind(b)
+        && (analytic_face_parts_from_plane(k, brep, face, a, other, other_face, b)?
+            || analytic_face_parts_from_plane(k, other, other_face, b, brep, face, a)?)
+    {
+        return Ok(false);
+    }
     // A flat side a hair inside a bore stays by its wall along a strip only.
     let along = crate::boolean::wall_strips::plane_lies_along_wall(
         k,
@@ -316,17 +339,160 @@ pub fn faces_coincide(
     if along == Some(false) {
         return Ok(k.contact_readings().coincides_in_part());
     }
-    // Two quadrics of one kind part where the sector cannot see: decided from their
-    // definitions. The sector decides the rest: two planes (their gap is what its step-off
-    // measures), two different kinds (tangent, they can stay within the tolerance over a
-    // patch, #2412's sphere cap on a box face), and any kind with no definition to compare
-    // (offset, B-spline, extrusion, revolution), where the sampled check is not exact enough
-    // to overrule it (offset against offset reads the faces of the golden case
-    // `round_merge_deleted_surface_user_problemShell15_face8_inset` as apart and moves it).
-    // Two walls that lean apart by a hair are one where both faces reach (#36787), as the
-    // intersector paired them.
-    Ok(a.same_analytic_surface(b, tol, &region).unwrap_or(true)
-        || crate::query::face::p1::faces_share_one_wall(k, brep, face, other, other_face)?)
+    Ok(true)
+}
+
+/// Whether `curved_face` (on an analytic surface of another kind than `plane_surf`) is proved
+/// to leave `plane_surf`'s intersection band at one of its vertices or edge midpoints, AND
+/// `plane_face` is not a shallow interior chord cut into `plane_surf` by `curved_surf` within
+/// that band.
+///
+/// Each vertex lies within its tolerance `τ_v` of the curved face's surface and each edge
+/// midpoint within `τ_e`, so by the triangle inequality a signed distance to the plane exceeding
+/// `τ_plane + τ_curved + τ_entity` (plus floating-point rounding) proves the curved surface
+/// leaves the band `τ_plane + τ_curved` there.
+///
+/// When `curved_face` does leave `plane_surf`, a grazing cylinder/cone/sphere that leans into
+/// the plane by at most `band` slices a narrow chord strip out of `plane_surf` whose points all
+/// lie inside `curved_surf` within `band` (e.g. a slightly leaning round pocket end meeting a
+/// flat side wall); keeping those two faces coincident avoids a pinched grazing-cusp edge and
+/// leftover 0.002–0.012 mm flat slivers (#42794 / #37440). Conversely, when `plane_face` either
+/// leaves `curved_surf`'s band (a leaning wall across a deeper through-cut, or a wide flat wall
+/// beside a bore, #41541) or lies on the exterior/tangent side of `curved_surf` (`sd >= 0` up to
+/// rounding, as a narrow flat strip beside a tangent fillet, #15669), the two faces are apart.
+fn analytic_face_parts_from_plane(
+    k: &Kernel,
+    curved_brep: &Brep,
+    curved_face: FaceId,
+    curved_surf: &crate::surface::surface::Surface,
+    plane_brep: &Brep,
+    plane_face: FaceId,
+    plane_surf: &crate::surface::surface::Surface,
+) -> Result<bool> {
+    use crate::nurbs::math::gamma;
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::Plane(plane) = plane_surf.kind() else {
+        return Ok(false);
+    };
+    if !matches!(
+        curved_surf.kind(),
+        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+    ) {
+        return Ok(false);
+    }
+    let plane_origin = plane.position().origin();
+    let normal = plane.evaluate_normal();
+    let band = crate::topology::face::p2::tolerance(plane_brep, plane_face)?
+        + crate::topology::face::p2::tolerance(curved_brep, curved_face)?;
+    let exceeds = |point: Vec3, entity_tol: f64| {
+        let dist = (point - plane_origin).dot(normal).abs();
+        let scale = point.length().max(plane_origin.length());
+        dist > band + entity_tol + gamma(8) * scale
+    };
+    let mut curved_leaves = false;
+    for v in crate::topology::face::p4::vertices(curved_brep, curved_face, None, false, None)? {
+        let point = vertex::point(curved_brep, v)?;
+        let v_tol = curved_brep.vertex(v)?.tolerance;
+        if exceeds(point, v_tol) {
+            curved_leaves = true;
+            break;
+        }
+    }
+    if !curved_leaves {
+        for e in crate::topology::face::p4::edges(curved_brep, curved_face, None, false, None)? {
+            let edge = curved_brep.edge(e)?;
+            if let Some(curve) = edge.curve.as_ref() {
+                let mid = curve.evaluate_point(k, edge.interval.evaluate(0.5))?;
+                if exceeds(mid, edge.tolerance) {
+                    curved_leaves = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !curved_leaves {
+        return Ok(false);
+    }
+    Ok(!plane_is_shallow_interior_chord(
+        k,
+        plane_brep,
+        plane_face,
+        curved_surf,
+        band,
+    )?)
+}
+
+/// Whether `plane_face` lies wholly on the interior side of `curved_surf` within `band`
+/// (a shallow grazing chord cut into `plane_surf` where `curved_surf` intrudes by at most
+/// `band`). Uses [`crate::surface::implicit::Implicit::signed_distance`] (`< 0` inside a
+/// cone/cylinder, sphere or torus; `> 0` outside).
+fn plane_is_shallow_interior_chord(
+    k: &Kernel,
+    plane_brep: &Brep,
+    plane_face: FaceId,
+    curved_surf: &crate::surface::surface::Surface,
+    band: f64,
+) -> Result<bool> {
+    use crate::nurbs::math::gamma;
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let Some(implicit) = AnalyticSupport::of(curved_surf).map(|a| a.implicit()) else {
+        return Ok(false);
+    };
+    let ref_scale = match implicit {
+        Implicit::Cone { origin, radius, .. } => origin.length() + radius.abs(),
+        Implicit::Sphere { centre, radius } => centre.length() + radius.abs(),
+        Implicit::Torus {
+            centre,
+            major,
+            minor,
+            ..
+        } => centre.length() + major.abs() + minor.abs(),
+        Implicit::Plane { .. } => return Ok(false),
+    };
+    let mut state = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    let inspect = |point: Vec3, (min_sd, max_sd, max_round): &mut (f64, f64, f64)| -> bool {
+        let sd = implicit.signed_distance(point);
+        if !sd.is_finite() {
+            return false;
+        }
+        let scale = point.length().max(ref_scale);
+        let round = gamma(16) * scale;
+        if sd.abs() > band + round {
+            return false;
+        }
+        *min_sd = min_sd.min(sd);
+        *max_sd = max_sd.max(sd);
+        *max_round = max_round.max(round);
+        true
+    };
+    for v in crate::topology::face::p4::vertices(plane_brep, plane_face, None, false, None)? {
+        if !inspect(vertex::point(plane_brep, v)?, &mut state) {
+            return Ok(false);
+        }
+    }
+    for e in crate::topology::face::p4::edges(plane_brep, plane_face, None, false, None)? {
+        let edge = plane_brep.edge(e)?;
+        if let Some(curve) = edge.curve.as_ref() {
+            let mid = curve.evaluate_point(k, edge.interval.evaluate(0.5))?;
+            if !inspect(mid, &mut state) {
+                return Ok(false);
+            }
+        }
+    }
+    if state.0 >= -state.2 && state.1 <= state.2 {
+        let mut scratch = plane_brep.clone_sharing_surface_caches();
+        if let Some(inner) = ignored(crate::topology::face::p2::calculate_an_internal_point(
+            k,
+            &mut scratch,
+            plane_face,
+        ))? {
+            if !inspect(inner, &mut state) {
+                return Ok(false);
+            }
+        }
+    }
+    let (min_sd, max_sd, max_round) = state;
+    Ok(min_sd < -max_round && max_sd <= max_round.max(-0.5 * min_sd))
 }
 
 /// Classify an other-operand face use into a primary region. A single primary
@@ -1612,7 +1778,10 @@ pub fn boolean_post_process_with_notifications(
             }
         }
     }
-    Ok(())
+    // Not upstream (solidcore#3780): a seam put in above is a curve on its surface, which seam
+    // insertion needs and the B-rep record cannot carry. Every merge is done: it is stored as
+    // the iso curve it is.
+    crate::topology::brep::seam_turn::store_exact_iso_edges(k, brep, notifications)
 }
 
 /// Not upstream (#40674): `v`, the one vertex of a closed circular edge and of nothing else,
@@ -3281,5 +3450,244 @@ mod tests {
                 .count();
             assert_eq!(solids, 2, "seam={seam}: expected two solid pieces");
         }
+    }
+
+    /// #15669: a curved analytic face (quarter-cylinder, cone or sphere) whose boundary is
+    /// proved past a tangent plane's intersection band is rejected by `faces_coincide` in both
+    /// operand orders, even when the planar face is a `1e-4` narrow strip whose own edges stay
+    /// within tolerance of the cylinder (`plane_lies_along_wall == Some(true)`).
+    #[test]
+    fn faces_coincide_rejects_analytic_curved_face_parting_from_plane() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{
+            create_box, create_partial_cone, create_partial_cylinder, create_sphere,
+        };
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let mut k = Kernel::default();
+        // A 1e-4 wide planar strip on y = 0 (x in [2.0, 2.0001], z in [0, 10]), as in #3012.
+        let strip_box = create_box(&mut k, Point3::new(2.0, 0.0, 0.0), 1e-4, 4.0, 10.0).unwrap();
+        let plane_f = *strip_box
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    strip_box.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(p))
+                        if p.evaluate_normal().y.abs() > 0.99
+                            && p.position().origin().y.abs() < 1e-9
+                )
+            })
+            .unwrap();
+
+        // Full R2 quarter-cylinder tangent to y = 0 at (2.0001, 0), reaching y = 2.0.
+        let cyl = create_partial_cylinder(
+            &mut k,
+            Point3::new(2.0001, 2.0, 0.0),
+            2.0,
+            10.0,
+            180.0,
+            270.0,
+        )
+        .unwrap();
+        let cyl_f = *cyl
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        assert!(!faces_coincide(&k, &strip_box, plane_f, &cyl, cyl_f).unwrap());
+        assert!(!faces_coincide(&k, &cyl, cyl_f, &strip_box, plane_f).unwrap());
+
+        // Tapered cone tangent to y = 0 at its base, parting to y = 2.0.
+        let cone = create_partial_cone(
+            &mut k,
+            Point3::new(2.0001, 2.0, 0.0),
+            2.0,
+            1.0,
+            10.0,
+            180.0,
+            270.0,
+        )
+        .unwrap();
+        let cone_f = *cone
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    cone.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        assert!(!faces_coincide(&k, &strip_box, plane_f, &cone, cone_f).unwrap());
+        assert!(!faces_coincide(&k, &cone, cone_f, &strip_box, plane_f).unwrap());
+
+        // Full sphere tangent to y = 0, parting to y = 4.0.
+        let sphere = create_sphere(&mut k, Point3::new(2.0, 2.0, 5.0), 2.0).unwrap();
+        let sphere_f = *sphere
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    sphere.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        assert!(!faces_coincide(&k, &strip_box, plane_f, &sphere, sphere_f).unwrap());
+        assert!(!faces_coincide(&k, &sphere, sphere_f, &strip_box, plane_f).unwrap());
+    }
+
+    /// #2412 / #17118 / #21931 protection: a tangent cylinder sliver or shallow sphere cap
+    /// whose boundary stays wholly within the plane's intersection band keeps `faces_coincide`
+    /// returning `true` in both operand orders.
+    #[test]
+    fn faces_coincide_keeps_shallow_sphere_cap_and_tangent_patch_within_plane_band() {
+        use crate::boolean::api_brep::boolean;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{
+            create_box, create_partial_cylinder, create_sphere,
+        };
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 4.0, 4.0, 10.0).unwrap();
+        let y0_plane = *block
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    block.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(p))
+                        if p.evaluate_normal().y.abs() > 0.99
+                            && p.position().origin().y.abs() < 1e-9
+                )
+            })
+            .unwrap();
+
+        // A 0.003 deg (~1.05e-4 mm wide) cylinder patch tangent to y = 0; max gap ~2.7e-9 << 1e-5.
+        let patch = create_partial_cylinder(
+            &mut k,
+            Point3::new(2.0, 2.0, 0.0),
+            2.0,
+            10.0,
+            269.997,
+            270.0,
+        )
+        .unwrap();
+        let patch_f = *patch
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    patch.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        assert!(faces_coincide(&k, &block, y0_plane, &patch, patch_f).unwrap());
+        assert!(faces_coincide(&k, &patch, patch_f, &block, y0_plane).unwrap());
+
+        // A shallow R20 sphere cap spanning z in [0, 2.5e-5], within 1.25e-5 of z = 1.25e-5
+        // and within 2.5e-5 (< band + entity_tol = 3e-5) of z = 0 (#2412).
+        let slab = create_box(&mut k, Point3::new(-2.0, -2.0, 0.0), 4.0, 4.0, 2.0).unwrap();
+        let z0_plane = *slab
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    slab.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(p))
+                        if p.evaluate_normal().z.abs() > 0.99
+                            && p.position().origin().z.abs() < 1e-9
+                )
+            })
+            .unwrap();
+        let sphere = create_sphere(&mut k, Point3::new(0.0, 0.0, -20.0 + 2.5e-5), 20.0).unwrap();
+        let slab_cut = create_box(&mut k, Point3::new(-2.0, -2.0, 0.0), 4.0, 4.0, 2.0).unwrap();
+        let cap = boolean(&mut k, sphere, slab_cut, BooleanOperation::Intersection)
+            .unwrap()
+            .result;
+        let cap_f = *cap
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    cap.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        assert!(faces_coincide(&k, &slab, z0_plane, &cap, cap_f).unwrap());
+        assert!(faces_coincide(&k, &cap, cap_f, &slab, z0_plane).unwrap());
+    }
+
+    /// #42794 / #37440: a leaning cylinder intruding into a flat pocket wall by `4e-6` (`<= band`)
+    /// cuts a narrow chord strip that lies wholly inside the cylinder within `band`, so
+    /// `faces_coincide` keeps the pair coincident in both operand orders; when the same leaning
+    /// cylinder runs `12 mm` deep (`4.8e-5 > band`), the planar face leaves the cylinder's band
+    /// and `faces_coincide` rejects the pair.
+    #[test]
+    fn faces_coincide_keeps_shallow_interior_chord_and_parts_deep_cut() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::{Point3, Vec3};
+        use crate::primitive::api_primitives::{create_box, create_cylinder_on};
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let mut k = Kernel::default();
+        let lean = 4e-6_f64;
+        let axis_raw = Vec3::new(lean, 0.0, 1.0);
+        let axis = axis_raw * (1.0 / axis_raw.length());
+        let x_raw = Vec3::new(1.0, 0.0, -lean);
+        let x_dir = x_raw * (1.0 / x_raw.length());
+        let y_dir = axis.cross(x_dir);
+        let mut frame = Axis2Placement::IDENTITY;
+        frame
+            .set_canonical(Point3::new(15.0, 16.0, 10.0), x_dir, y_dir)
+            .unwrap();
+        let cyl = create_cylinder_on(&mut k, &frame, 1.0, 13.0).unwrap();
+        let cyl_f = *cyl
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+
+        let x16_face = |b: &Brep| {
+            *b.face_list()
+                .iter()
+                .find(|&&f| {
+                    matches!(
+                        b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                        Some(SurfaceKind::Plane(p))
+                            if p.evaluate_normal().x.abs() > 0.99
+                                && (p.position().origin().x - 16.0).abs() < 1e-9
+                    )
+                })
+                .unwrap()
+        };
+
+        // Shallow strip on x = 16, y in [15.999, 16.0], z in [10.5, 11.0]:
+        // signed distance to the cylinder stays in [-4e-6, -1.5e-6] (strictly inside, within band 2e-5).
+        let shallow = create_box(&mut k, Point3::new(16.0, 15.999, 10.5), 1.0, 0.001, 0.5).unwrap();
+        let shallow_f = x16_face(&shallow);
+        assert!(faces_coincide(&k, &shallow, shallow_f, &cyl, cyl_f).unwrap());
+        assert!(faces_coincide(&k, &cyl, cyl_f, &shallow, shallow_f).unwrap());
+
+        // Deep 12 mm strip on x = 16, y in [15.9902, 16.0], z in [10, 22]:
+        // at z = 22 the strip sits 4.8e-5 inside the cylinder (> band 2e-5), so the faces part.
+        let deep = create_box(&mut k, Point3::new(16.0, 15.9902, 10.0), 1.0, 0.0098, 12.0).unwrap();
+        let deep_f = x16_face(&deep);
+        assert!(!faces_coincide(&k, &deep, deep_f, &cyl, cyl_f).unwrap());
+        assert!(!faces_coincide(&k, &cyl, cyl_f, &deep, deep_f).unwrap());
     }
 }

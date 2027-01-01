@@ -17,7 +17,7 @@
 
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +57,10 @@ impl SketchOpenView {
 thread_local! {
     /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
     static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
+    /// The line new curves are mirrored about, as `sketch.mirror` names it, with the design
+    /// ([`solidcraft_engine::Session::uid`]) and the sketch it is in; `None` while Mirror while
+    /// drawing is off.
+    static MIRROR: RefCell<Option<(u64, u64, String)>> = const { RefCell::new(None) };
 }
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
@@ -238,6 +242,92 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     }
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
+    }
+    start.join(&mut app.session.undo);
+}
+
+/// Is `id` still a line of the sketch being edited, or one of its axes (`x`, `y`)?
+fn is_straight(app: &SolveApp, id: &str) -> bool {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return false };
+    match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)) {
+        Some(curve) => matches!(curve.kind, solidcraft_engine::sketch::CurveKind::Line { .. }),
+        None => matches!(id, "x" | "y"),
+    }
+}
+
+/// The line new curves are mirrored about in the sketch being edited (#15341), while Mirror while
+/// drawing is on.
+pub fn drawing_mirror(app: &SolveApp) -> Option<String> {
+    let (design, sketch, line) = MIRROR.with(|c| c.borrow().clone())?;
+    (app.session.uid == design && app.session.active_sketch == Some(sketch) && is_straight(app, &line)).then_some(line)
+}
+
+/// Mirror while drawing ends when its sketch is left, its line is deleted or another design comes to
+/// the front, and stays off when they come back. Asked after each command and in each frame.
+pub fn end_left_mirror(app: &SolveApp) {
+    if MIRROR.with(|c| c.borrow().is_some()) && drawing_mirror(app).is_none() {
+        MIRROR.with(|c| c.replace(None));
+    }
+}
+
+/// Does a command given `sketch` (none: the sketch being edited) draw in the sketch being edited?
+fn draws_here(app: &SolveApp, sketch: Option<&Value>) -> bool {
+    let Some(active) = app.session.active_sketch else { return false };
+    match sketch {
+        None | Some(Value::Null) => true,
+        Some(Value::String(name)) => *name == active.to_string() || app.session.doc.feature(active).is_some_and(|f| f.name == *name),
+        Some(id) => id.as_u64() == Some(active),
+    }
+}
+
+/// Switch Mirror while drawing on, about the one line or sketch axis selected, or off.
+pub fn toggle_drawing_mirror(app: &mut SolveApp) {
+    if drawing_mirror(app).is_some() {
+        MIRROR.with(|c| c.replace(None));
+        app.set_status(tr!(app, "sketch.mirror_drawing_off"), false);
+        return;
+    }
+    let lines: Vec<String> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchCurve { id, .. } if is_straight(app, id) => Some(id.clone()),
+            Sel::Axis { name, feature: None } => crate::tools::sketch_axis_of(app, name).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    let (Some(sketch), [line]) = (app.session.active_sketch, lines.as_slice()) else {
+        app.set_status(tr!(app, "sketch.mirror_drawing_needs_line"), false);
+        return;
+    };
+    MIRROR.with(|c| c.replace(Some((app.session.uid, sketch, line.clone()))));
+    app.set_status(tr!(app, "sketch.mirror_drawing_on"), false);
+}
+
+/// Curves and points a drawing command just made are mirrored about the chosen line, in the
+/// drawing's own undo step. Text and geometry that follows a source, such as a projected edge,
+/// are left out, and so is what a script draws in another sketch, which it names as `sketch`.
+pub fn apply_mirror(app: &mut SolveApp, id: &str, sketch: Option<&Value>, result: &Value) {
+    if id == "sketch.text" || !solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE") {
+        return;
+    }
+    let Some(line) = drawing_mirror(app).filter(|_| draws_here(app, sketch)) else { return };
+    let made = |key: &str| result["created"][key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let entities: Vec<String> = {
+        let st = crate::open_meshing::session_world(&app.session);
+        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+        let own = |id: &String| ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| c.link.is_none());
+        let curves: Vec<String> = made("curves").into_iter().filter(own).collect();
+        if id == "sketch.point" { made("points") } else { curves }
+    };
+    if entities.is_empty() {
+        return;
+    }
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+    if let Err(error) = app.session.execute("sketch.mirror", &json!({"entities": entities, "line": line, "join": true})) {
+        app.set_status(tr!(app, "sketch.mirror_drawing_failed", error = &error.to_string()), true);
     }
     start.join(&mut app.session.undo);
 }
@@ -487,14 +577,17 @@ fn section_alias(name: &str, title: &str) {
 /// Count the sketch's independent input coordinates and radii before constraints. The solver
 /// stores remaining DOF but no total: fixed/projected inputs are constants, not free variables.
 /// Arc endpoints already supply their radii through coordinates, as in the solver's layout.
-fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch) -> usize {
-    let coordinates = sketch.points.iter().filter(|p| !p.fixed && p.link.is_none()).count().saturating_mul(2);
+/// `left_out`: construction geometry that isn't counted ([`crate::sketch_freedom::left_out`]).
+fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch, left_out: &solidcraft_engine::sketch::ConstructionParts) -> usize {
+    let coordinates = sketch.points.iter().enumerate().filter(|(i, p)| !p.fixed && p.link.is_none() && !left_out.point(*i)).count().saturating_mul(2);
     let radii = sketch
         .curves
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(i, c)| {
             !c.fixed
                 && c.link.is_none()
+                && !left_out.curve(*i)
                 && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
         })
         .count();
@@ -544,6 +637,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
     let solved = sketch.report.shown_ok();
+    let remaining = crate::sketch_freedom::shown(app, &world, active).unwrap_or_else(|| sketch.report.shown_dof());
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
@@ -554,7 +648,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     Some(crate::panel_runtime::PanelPresentation {
         title,
         icon: "sketch".into(),
-        status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
+        status: Some(constraint_status(remaining, solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),
         menu_heading: None,
@@ -599,6 +693,12 @@ fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> 
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct NameDraft {
+    source: String,
+    text: String,
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -632,9 +732,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let Some(ss) = st.sketch(active) else { return };
         (
             ss.sketch.view.clone(),
-            ss.report.shown_dof(),
+            crate::sketch_freedom::shown(app, &st, active).unwrap_or_else(|| ss.report.shown_dof()),
             ss.report.shown_ok(),
-            unconstrained_total(&ss.sketch),
+            unconstrained_total(&ss.sketch, &crate::sketch_freedom::left_out(app, &ss.sketch)),
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
@@ -680,6 +780,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
+    // Leave construction geometry out of the degrees of freedom (#28954): kept for the next sketch.
+    let without_construction = crate::sketch_freedom::without_construction(app);
+    let mut without_construction_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -715,8 +818,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The middle for new dimension values (#26661), beside it: saved, unlike it.
     let dim_centred = app.preferences.dimension_values_centred;
     let mut dim_centred_clicked = false;
+    // The Dimension tool's readable names for driven dimensions (#37434): a mode of that tool, so
+    // it is here and not in Preferences; kept for the next time the tool runs.
+    let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+    let (driven_names, driven_prefix) = (app.preferences.driven_dimension_auto_names, app.preferences.driven_dimension_name_prefix);
+    let (mut driven_names_clicked, mut driven_prefix_clicked) = (false, false);
+    let mut naming_rows = None;
+    let mirroring = drawing_mirror(app).is_some();
+    let mut mirror_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    // In a 3D sketch nobody chose a plane for, there is only the curves' own sketch to follow.
+    let no_plane = opts.three_d && opts.no_plane_chosen;
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
     // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
@@ -749,13 +862,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
-    // A construction line tool that takes a length has a line type of its own, which the Line
+    // A construction line tool that can draw a segment has a line type of its own, which the Line
     // Type icons show and set while it runs, in place of the drawing line type it does not use
     // (#15066).
     // With the Construction/Normal switch (`construction_line_classic`) they leave the tool alone.
     let tool_line_type = app.tool.as_ref().filter(|t| !has_curves && !t.classic).and_then(|t| {
         let mode = solidcraft_engine::cmd::construction_line_mode(t.cmd)?;
-        crate::sketch_construction::takes_length(mode).then(|| crate::sketch_construction::shown_line_type(t))
+        crate::sketch_construction::has_line_type(mode).then(|| crate::sketch_construction::shown_line_type(t))
     });
     let row_types: [bool; 4] = match tool_line_type {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
@@ -763,6 +876,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let mut plane_hovered = false;
     let mut plane_clicked = false;
+    let mut rename_to: Option<(u64, String)> = None;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -792,7 +906,35 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
             select_redundant = button.clicked();
         }
-        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+        if let Some(id) = app.session.active_sketch
+            && let Some(feature) = app.session.doc.feature(id)
+        {
+            let draft_id = egui::Id::unique(("sketch_palette_name", id));
+            let mut draft = ui.ctx().data(|d| d.get_temp::<NameDraft>(draft_id)).unwrap_or_default();
+            if draft.source != feature.name {
+                draft.source = feature.name.clone();
+                draft.text = feature.name.clone();
+            }
+            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (enter, response) =
+                crate::ui_kit::row(ui, app.tr_label("Name"), |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.text, "", 0.0));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            crate::scenario::publish_target("sketch_palette:name", response.rect.intersect(ui.clip_rect()));
+            if !enter && escaped && (response.has_focus() || response.lost_focus()) {
+                draft.text = draft.source.clone();
+            } else if enter || response.lost_focus() {
+                let next = draft.text.trim().to_string();
+                if next.is_empty() {
+                    draft.text = draft.source.clone();
+                } else if next != feature.name {
+                    rename_to = Some((id, next));
+                }
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
+        }
+        // A 3D sketch nobody chose a plane for only rests on XY: that plane isn't named here.
+        if !no_plane
+            && let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
         {
             let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
@@ -921,17 +1063,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
                 let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
                 let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves);
+                let mut selected = usize::from(along_curves || no_plane);
                 crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
                     crate::ui_kit::row(ui, "ui.direction", |ui| {
                         let segments = crate::ui_kit::Segments {
                             targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                            // (only then: a list here keeps a narrow panel from showing the choice as a dropdown)
+                            enabled: if no_plane { &[false, true] } else { &[] },
                             small: true,
                             // Each label as wide as its text, so neither is cut short.
                             proportional: true,
                             ..Default::default()
                         };
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                        // A click where there is no choice leaves the one kept for other sketches.
+                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) && !no_plane {
                             chosen_surface_along = Some(selected == 1);
                         }
                     });
@@ -945,6 +1090,33 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 );
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
+        }
+        if dimension_tool {
+            let top = ui.next_widget_position().y;
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                driven_names_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "driven_dimension_auto_names",
+                    tr!("ui.palette_driven_auto_names"),
+                    driven_names,
+                    tr!("ui.palette_driven_auto_names_tip"),
+                );
+                if driven_names {
+                    driven_prefix_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "driven_dimension_name_prefix",
+                        tr!("ui.palette_driven_name_prefix"),
+                        driven_prefix,
+                        tr!("ui.palette_driven_name_prefix_tip"),
+                    );
+                }
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            // A click on them leaves a value being typed open, as the orientation row does; only
+            // their visible part, as the palette scrolls.
+            let rows = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+            naming_rows = Some(rows.intersect(ui.clip_rect()));
             ui.add_space(t.space_6);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
@@ -1016,6 +1188,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
+            mirror_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "mirror_while_drawing",
+                tr!("ui.palette_mirror_drawing"),
+                mirroring,
+                tr!("ui.palette_mirror_drawing_tip"),
+            );
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -1024,6 +1203,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 tr!("ui.palette_picks_inside_sketch"),
                 picks_inside,
                 tr!("ui.palette_picks_inside_sketch_tip"),
+            );
+            without_construction_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dof_without_construction",
+                tr!("ui.palette_dof_without_construction"),
+                without_construction,
+                tr!("ui.palette_dof_without_construction_tip"),
             );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
@@ -1063,7 +1249,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
             dim_controls.filter(|r| r.is_positive()),
-            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            [auto_row, naming_rows, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
@@ -1213,8 +1399,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
+    if mirror_clicked {
+        toggle_drawing_mirror(app);
+        crate::sketch_dims::restore_box_focus(app, &ctx);
+    }
     if picks_inside_clicked {
         crate::prefs::remember_send_choice(app, |p| p.sketch_picks_inside_only = !picks_inside);
+    }
+    if without_construction_clicked {
+        app.preferences.sketch_dof_without_construction = !without_construction;
     }
     if listed_clicked {
         crate::prefs::remember_send_choice(app, |p| p.shortcut_starts_listed_tool = !listed);
@@ -1236,6 +1429,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if dim_centred_clicked {
         app.preferences.dimension_values_centred = !dim_centred;
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if driven_names_clicked || driven_prefix_clicked {
+        app.preferences.driven_dimension_auto_names ^= driven_names_clicked;
+        app.preferences.driven_dimension_name_prefix ^= driven_prefix_clicked;
         crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {
@@ -1278,6 +1476,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::viewport::refresh_layout(app, &ctx);
         }
         crate::dialogs::look_at_sketch_again(app);
+    }
+    if let Some((id, name)) = rename_to
+        && let Err(error) = app.run("timeline.rename", json!({"feature": id, "name": name}))
+    {
+        app.set_status(error, true);
+        let draft_id = egui::Id::unique(("sketch_palette_name", id));
+        ctx.data_mut(|d| d.remove_temp::<NameDraft>(draft_id));
     }
     if finish_tool {
         crate::toolbar::finish_tool(app);
@@ -1532,7 +1737,7 @@ mod tests {
         h.settle();
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        assert_eq!(unconstrained_total(&sketch.sketch), 3);
+        assert_eq!(unconstrained_total(&sketch.sketch, &Default::default()), 3);
         assert_eq!(sketch.report.dof, 3);
         assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(0.0));
         assert_eq!(constrained_fraction(2, 14, true), 1.0 - 2.0 / 14.0);
@@ -1684,6 +1889,88 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
             set_mode(&mut h.app, 0);
         }
+    }
+
+    /// #15341: with Mirror while drawing on, what is drawn appears on the other side of the
+    /// selected line too, in the drawing's own undo step. It is off by default, needs a line, and
+    /// ends with that line.
+    #[test]
+    fn mirror_while_drawing_repeats_each_new_curve_across_the_selected_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(sketch).unwrap().curves.len();
+        h.app.run("sketch.line", json!({"points":[[0,-20],[0,40]],"ids":["ax"],"construction":true,"infer":false})).unwrap();
+        toggle_drawing_mirror(&mut h.app);
+        assert_eq!(drawing_mirror(&h.app), None, "no line is selected");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.session.selection.clear();
+        assert_eq!(drawing_mirror(&h.app).as_deref(), Some("ax"));
+        h.fill_undo_history();
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 3);
+        h.app.run("sketch.line", json!({"points":[[20,0],[20,10]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 5);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(curves(&h), 3, "one undo takes the line and its copy away");
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.line", json!({"points":[[5,20],[20,20]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 4, "switched off");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.delete", json!({"entities":["ax"]})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "it ends with its line");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "and stays off when the line comes back");
+    }
+
+    /// #15341: Mirror while drawing is off in every sketch until someone turns it on: finishing the
+    /// sketch ends it, and another design's sketch of the same number never has it.
+    #[test]
+    fn mirror_while_drawing_ends_with_its_sketch_and_stays_in_its_design() {
+        let mut h = crate::scenario::Harness::new();
+        let start = |h: &mut crate::scenario::Harness| {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.session.active_sketch.unwrap()
+        };
+        let turn_on = |h: &mut crate::scenario::Harness| {
+            h.app.session.selection = vec![Sel::Axis { name: "Y".into(), feature: None }];
+            toggle_drawing_mirror(&mut h.app);
+            h.app.session.selection.clear();
+            assert_eq!(drawing_mirror(&h.app).as_deref(), Some("y"));
+        };
+        let line = json!({"points":[[5,0],[20,0]],"infer":false});
+        // Not the axis, which the sketch keeps as a construction line once it is mirrored about.
+        let curves =
+            |h: &crate::scenario::Harness, sketch| h.app.session.doc.sketch(sketch).unwrap().curves.iter().filter(|c| !c.construction).count();
+        let first = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "off when the sketch is edited again");
+        h.app.run("sketch.line", line.clone()).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        // What a script draws in another sketch leaves this one as it is.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let second = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":first})).unwrap();
+        assert_eq!((curves(&h, first), curves(&h, second)), (2, 0));
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":second})).unwrap();
+        assert_eq!(curves(&h, second), 2, "named, the sketch being edited is mirrored as before");
+        // Another design, with a sketch of the same number.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        turn_on(&mut h);
+        crate::documents::new_tab(&mut h.app);
+        assert_eq!(start(&mut h), first, "sketch numbers start again in each design");
+        assert_eq!(drawing_mirror(&h.app), None, "it stays in its own design");
+        h.app.run("sketch.line", line).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.active_sketch, Some(first));
+        assert_eq!(drawing_mirror(&h.app), None, "and has ended there too");
     }
 
     #[test]
@@ -2527,5 +2814,29 @@ mod tests {
         let expected_x = t.space_12 - t.space_4;
         assert!(header.left() - options.left() >= expected_x - 0.5, "body left inset matches footer/dialog padding");
         assert!(header.top() - options.top() >= t.space_6 - 0.5, "body top inset gives breathing room below header");
+    }
+
+    #[test]
+    fn sketch_palette_renames_active_2d_and_3d_sketch() {
+        for (cmd, renamed) in [("sketch.create", "Profile"), ("sketch.create3d", "Path3D")] {
+            let mut h = crate::scenario::Harness::new();
+            let params = if cmd == "sketch.create" { json!({"plane": "XY"}) } else { json!({}) };
+            let sid = h.app.run(cmd, params).unwrap()["sketch"].as_u64().unwrap();
+            h.settle();
+            let field = crate::scenario::rect_of("sketch_palette:name").expect("Name field in Sketch Palette").center();
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": renamed})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "{cmd} renamed from Sketch Palette");
+            // Escape reverts an in-progress edit without renaming the sketch.
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "Reverted"})).unwrap();
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "Escape keeps the previous name");
+        }
     }
 }

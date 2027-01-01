@@ -1,0 +1,1 @@
+make: a crowned patch keeps no crease that Stitch refuses where its edges break (#37173)

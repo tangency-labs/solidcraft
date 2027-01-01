@@ -51,10 +51,10 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Kept, but failing:** an error with `failing` and no `failed` means every step went through and is kept, but a feature now fails (a parameter change made a wall too thick, for example). Do not send the batch again: fix the feature (`timeline.edit`) or undo. A dry run (`dry_run: true`, `rolled_back: true`) kept nothing: do not undo, change the steps instead. A dry run with `rolled_back: false` left its steps in the design.
 - **Risky steps:** put a risky step in a batch of its own, so a failure does not roll back the work around it. This covers booleans between curved faces that touch, and anything you have not done before.
 - **Reply size:** in large designs, pass `"verbose": false` to `batch` (`call_command` already replies compactly and rejects `verbose`).
-- **Sketch ids are predictable,** so later steps in the same batch can use them:
-  - Each sketch counts each kind from 1 (`l1`, `c1`, `a1`, `p1`).
+- **Sketch ids** start at 1 for each kind in each sketch (`l1`, `c1`, `a1`, `p1`).
   - Count what the earlier steps of that sketch created. For example, `rectangle.center` makes `l1`-`l6` and `p1`-`p5`.
-  - Do not split a batch just to read ids back.
+  - If either coordinate names a parameter, the point can take the next `p` id. For example, draw `sketch.arc.three_point` from `p1` to `p2` with parameter `W` set to `40 mm`. With `through:["W/2","35"]`, the arc uses `p3` for the through point and the next `sketch.point` creates `p4`. With `through:[20,35]`, the next `sketch.point` creates `p3`.
+  - Use known ids in the same batch. If unsure, end the batch at the step that creates the points and read `created.points` before using them. In a compact reply (`call_command`, or a batch with `verbose: false`), `created.points` can become `created.point_count`; read the ids from `sketch.inspect` instead.
 - **Positions that must follow a parameter** come from:
   - sketch dimensions to `"origin"` with expression values (`"w/2 - wall - 6"`)
   - expression fields such as `solid.cylinder base:["w/2-6","d/2-6","wall"]`
@@ -98,7 +98,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 **3D printing.** A body is exported as it lies in the model, so a part modelled standing up reaches the slicer standing up. For each body to print:
 1. Mark the flat face it prints on: `body.print_face {"body":"Body1","point":[x,y,z]}`, a point on that face.
 2. Check the marks: `body.print_faces` returns `all_set: true` when every body has one, and `lost` for a mark whose face a change removed.
-3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it.
+3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it. For several bodies in one file add `"side_by_side":true`: each is laid on its print face and they stand in rows, 5 mm apart; without it every laid body lies over the origin, one on another.
 
 Each body is then written lying on its print face at Z = 0, also after later design changes. The export's `print_faces` lists the bodies it laid, and its `warnings` name each body that was written as it lies.
 

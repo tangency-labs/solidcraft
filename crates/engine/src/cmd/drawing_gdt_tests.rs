@@ -486,6 +486,70 @@ fn a_bosss_rim_and_a_blind_holes_rim_are_their_axes() {
     }
 }
 
+/// A frame on the sheet writes its tolerance with the drawing's decimal mark, as the dimensions beside it do,
+/// and the open sheet draws it again when the mark or the units change. A drawing that prints as it was saved
+/// keeps the point. The record keeps the number it was given.
+#[test]
+fn a_frames_tolerance_has_the_drawings_decimal_mark() {
+    // The mark changes the general tolerances in a title block too, which draw the sheet again by themselves.
+    // Without a block the frame is all that changes.
+    for title_block in [true, false] {
+        a_frame_follows_the_decimal_mark(title_block);
+    }
+}
+
+fn a_frame_follows_the_decimal_mark(title_block: bool) {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+    let (mut s, view, top, _) = fixture();
+    if !title_block {
+        s.edit_drawing("test", |d| {
+            let sheet = std::sync::Arc::make_mut(&mut d.sheets[0]);
+            sheet.title_block = None;
+            sheet.title_block_overrides.clear();
+            Ok(())
+        })
+        .unwrap();
+    }
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame);
+    let frame_of =
+        |scene: &Scene| -> Vec<Item> { scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn").items.clone() };
+    // On the sheet as built, and on the open sheet once nothing on it waits.
+    let drawn = |s: &mut Session| -> Vec<Item> {
+        let d = s.drawing("test").unwrap().clone();
+        let sheet = d.sheets[0].id;
+        let mut open = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || open.waiting_for_fonts {
+            open = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        let open = frame_of(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+        assert_eq!(
+            open,
+            frame_of(&crate::drawing_scene::build(s, &d, sheet).unwrap().scene),
+            "title block {title_block}: the open sheet is the built one"
+        );
+        open
+    };
+    let point = drawn(&mut s);
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert_eq!(drawn(&mut s), point, "a point, as before");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = drawn(&mut s);
+    // A comma is the point with a tail: one stroke more.
+    assert_eq!(comma.len(), point.len() + 1);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(drawn(&mut s), point, "a drawing that prints as it was saved");
+    assert_eq!(s.drawing("test").unwrap().feature_frames[0].zone.value_mm, 0.05);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_ne!(drawn(&mut s), point, "0.002 in");
+}
+
 /// A frame on a hole's axis whose hole is cut open stays, needing attention, and its leader goes:
 /// it points at nothing it controls. Its rim is still there, whole.
 #[test]
@@ -509,7 +573,8 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
         let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
         let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
         let f = d.feature_frame(id).unwrap();
-        let layout = crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d)).unwrap();
+        let layout =
+            crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d), d.decimal_marker()).unwrap();
         assert!(group.items.len() >= layout.items.len(), "the frame's box is drawn whole");
         let leader = &group.items[layout.items.len()..];
         let arrow = leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. }));
@@ -2846,6 +2911,126 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
+/// The list must not allocate system IDs, change a frame or consume a redo step.
+fn datum_systems(s: &mut Session, params: Value) -> Value {
+    let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
+    let reply = run(s, "annotation.datum_system.list", params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before);
+    reply
+}
+
+#[test]
+fn datum_systems_read_saved_frames_without_evaluating_a_stale_model() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40., 20., 0.]);
+    let frame = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let saved = datum_systems(&mut s, json!({}));
+    assert_eq!(saved["systems"][0]["frames"], json!([frame]));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale());
+    let evaluations = s.evaluation_count();
+    assert_eq!(datum_systems(&mut s, json!({})), saved);
+    assert!(s.model.is_stale(), "listing saved frames must leave the live drag alone");
+    assert_eq!(s.evaluation_count(), evaluations);
+}
+
+#[test]
+fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier() {
+    let mut s = model_fixture();
+    let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let top = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, front, [40., 20., 0.]);
+    let b = datum_on(&mut s, top, [0., 20., 15.]);
+    let hole = json!({"face": [46, 20, 15]});
+    tolerance_on(&mut s, front, hole.clone(), "cylindricity", 0.02, &[]);
+    assert_eq!(datum_systems(&mut s, json!({})), json!({"systems": [], "unresolved": []}));
+
+    let first = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["A", "B"]);
+    let second = tolerance_on(&mut s, top, hole.clone(), "surface_profile", 0.2, &["A", "B"]);
+    let reverse = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["B", "A"]);
+    let modified = tolerance_on(&mut s, front, hole, "surface_profile", 0.1, &["A", "B"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": modified, "set": {"datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}}));
+
+    let primary = json!({"letters": "A", "material": "none", "status": "resolved", "datum": a});
+    let secondary = json!({"letters": "B", "material": "none", "status": "resolved", "datum": b});
+    let least = json!({"letters": "B", "material": "least", "status": "resolved", "datum": b});
+    let expected = json!({"systems": [
+        {"component": 0, "datums": [primary, secondary], "frames": [first, second]},
+        {"component": 0, "datums": [primary, least], "frames": [modified]},
+        {"component": 0, "datums": [secondary, primary], "frames": [reverse]}
+    ], "unresolved": []});
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+
+    // Keep today's rename behaviour. The four consumers still ask for B, including the
+    // reverse order's first reference. Undo restores the original feature and sharing.
+    run(&mut s, "annotation.datum.edit", json!({"datum": b, "set": {"letters": "D"}}));
+    let lost = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(lost["systems"], json!([]));
+    let rows = lost["unresolved"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, id) in rows.iter().zip([first, reverse, modified, second]) {
+        assert_eq!(row["frame"], id);
+        let i = usize::from(id != reverse);
+        assert_eq!(row["datums"][1 - i], primary);
+        assert_eq!(row["datums"][i]["letters"], "B");
+        assert_eq!(row["datums"][i]["status"], "missing");
+        assert!(row["datums"][i].get("datum").is_none());
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), lost);
+}
+
+#[test]
+fn datum_systems_never_borrow_a_letter_or_guess_between_duplicate_datums() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [20., 10., 0.]);
+    let side = json!({"face": [40, 10, 5]});
+    let inner = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let other = datum_on(&mut s, root, [20., 10., 0.]);
+    let outer = tolerance_on(&mut s, root, side, "perpendicularity", 0.1, &["A"]);
+    let both = datum_systems(&mut s, json!({}));
+    assert_eq!(both["systems"].as_array().unwrap().len(), 2);
+    assert_eq!(both["systems"][0]["datums"][0]["datum"], other);
+    assert_eq!(both["systems"][0]["frames"], json!([outer]));
+    assert_eq!(both["systems"][1]["datums"][0]["datum"], a);
+    assert_eq!(both["systems"][1]["frames"], json!([inner]));
+
+    run(&mut s, "annotation.datum.delete", json!({"datum": other}));
+    let missing = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(missing["systems"], json!([]));
+    assert_eq!(missing["unresolved"][0]["frame"], outer);
+    assert_eq!(missing["unresolved"][0]["datums"][0]["status"], "missing");
+    run(&mut s, "edit.undo", json!({}));
+    // Simulate a saved design with a repeated letter, which the editor refuses to create.
+    datum_on(&mut s, root, [0., 10., 5.]);
+    s.doc_mut().annotations.plane_mut(root).unwrap().datums[1].letters = "A".into();
+    let repeated = datum_systems(&mut s, json!({}));
+    assert_eq!(repeated["systems"], json!([both["systems"][1]]));
+    assert_eq!(
+        repeated["unresolved"],
+        json!([{"component": 0, "frame": outer, "datums": [
+            {"letters": "A", "material": "none", "status": "ambiguous"}
+        ]}])
+    );
+    assert_eq!(datum_systems(&mut s, json!({"component": part})), json!({"systems": [both["systems"][1]], "unresolved": []}));
+    assert!(s.execute("annotation.datum_system.list", &json!({"component": -1})).is_err());
+}
+
 /// `command` with `params`, which leaves the design and its undo steps as they were.
 fn read_only(s: &mut Session, command: &str, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
@@ -3815,6 +4000,110 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": "nope", "tolerance": null})).contains("no dimension"));
 }
 
+/// Datum A on the plate's bottom, and on the plate's height a symmetry of 0.1 to A, which ISO
+/// takes and ASME refuses: the frame's id.
+fn symmetry_on_the_height(s: &mut Session) -> u64 {
+    let plane = run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    run(
+        s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}], "type": "vertical", "text_at": [-20, 15]}),
+    );
+    let height = run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].clone();
+    let frame = json!({"plane": plane, "controls": {"dimension": height}, "at": [-40, 20], "characteristic": "symmetry", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
+}
+
+#[test]
+fn a_components_standard_goes_back_to_automatic_and_says_what_it_would_refuse_first() {
+    let mut s = model_fixture();
+    let frame = symmetry_on_the_height(&mut s);
+    let file = |s: &Session| serde_json::to_string(&*s.doc).unwrap();
+    let automatic = file(&s);
+    let steps = s.undo.len();
+
+    // Asked first: ASME would refuse the symmetry. Nothing is changed and no undo step is made.
+    let asked = run(&mut s, "annotation.standard", json!({"standard": "asme", "dry_run": true}));
+    assert_eq!(
+        asked,
+        json!({"component": 0, "standard": "asme", "editions": ["ASME Y14.5-2018"], "source": "chosen", "changed": true, "needs_attention": [frame], "dry_run": true})
+    );
+    assert_eq!((file(&s), s.undo.len()), (automatic.clone(), steps));
+
+    // Chosen, and taken away again: the design is what it was before the choice.
+    let chosen = run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    assert_eq!((chosen["source"].as_str(), chosen["needs_attention"].clone()), (Some("chosen"), json!([frame])), "{chosen}");
+    assert_ne!(file(&s), automatic);
+    let back = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!(
+        back,
+        json!({"component": 0, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": "units", "changed": true, "needs_attention": []})
+    );
+    assert_eq!((file(&s), s.undo.len()), (automatic.clone(), steps + 2));
+    let again = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!((again["changed"].as_bool(), s.undo.len()), (Some(false), steps + 2), "{again}");
+    // One undo brings the choice back, the next takes it away.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.annotations.standards.contains_key(&0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(file(&s), automatic);
+
+    for standard in [json!("jis"), json!(null), json!(5)] {
+        assert!(!refused(&mut s, "annotation.standard", json!({"standard": standard})).is_empty());
+    }
+    assert!(refused(&mut s, "annotation.standard", json!({"standard": "jis"})).contains("automatic"));
+    assert_eq!(file(&s), automatic);
+    // A drawing names one of the two, and has no automatic.
+    let (mut drawing, ..) = fixture();
+    assert!(refused(&mut drawing, "drawing.gdt.standard", json!({"standard": "automatic"})).contains("`iso` or `asme`"));
+}
+
+#[test]
+fn a_change_of_units_names_the_frames_an_automatic_standard_then_refuses() {
+    let mut s = model_fixture();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let frame = symmetry_on_the_height(&mut s);
+    let standards = |s: &mut Session, params: Value| run(s, "annotation.list", params)["standards"].clone();
+    let iso = |component: u64, source: &str| json!({"component": component, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": source});
+    let asme = json!({"component": 0, "standard": "asme", "editions": ["ASME Y14.5-2018"], "source": "units"});
+    assert_eq!(standards(&mut s, json!({})), json!([iso(0, "units")]), "the plate has no annotations and has chosen none");
+    run(&mut s, "annotation.standard", json!({"component": plate, "standard": "iso"}));
+    assert_eq!(standards(&mut s, json!({})), json!([iso(0, "units"), iso(plate, "chosen")]));
+
+    // Millimetres to centimetres keeps the rules. To inches, the root's go to ASME, which refuses
+    // the symmetry; the plate has chosen ISO and keeps it. The list and the check say the same.
+    let before = serde_json::to_string(&*s.doc).unwrap();
+    assert!(run(&mut s, "document.units", json!({"units": "cm"})).get("needs_attention").is_none());
+    run(&mut s, "edit.undo", json!({}));
+    let inches = run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(inches["needs_attention"], json!([frame]), "{inches}");
+    assert_eq!(standards(&mut s, json!({})), json!([asme, iso(plate, "chosen")]));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["standards"], json!([asme, iso(plate, "chosen")]), "{checked}");
+    assert_eq!((checked["findings"][0]["kind"].as_str(), checked["findings"][0]["object"]["id"].as_u64()), (Some("invalid_frame"), Some(frame)));
+    // One component's, or one plane's, is that component's only.
+    let plane = s.doc.annotations.planes[0].id;
+    assert_eq!(standards(&mut s, json!({"component": plate})), json!([iso(plate, "chosen")]));
+    assert_eq!(standards(&mut s, json!({"plane": plane})), json!([asme]));
+    assert_eq!(run(&mut s, "annotation.check", json!({"component": plate}))["standards"], json!([iso(plate, "chosen")]));
+    // One undo puts the units, the rules and the frame back.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+
+    // With ISO chosen for the root too, the units change nothing for its annotations.
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    let inches = run(&mut s, "document.units", json!({"units": "in"}));
+    assert!(inches.get("needs_attention").is_none(), "{inches}");
+    assert_eq!(standards(&mut s, json!({"component": 0})), json!([iso(0, "chosen")]));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    // Taking the choice away in the inch design names the symmetry again.
+    let automatic = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!((automatic["standard"].as_str(), automatic["needs_attention"].clone()), (Some("asme"), json!([frame])), "{automatic}");
+}
+
 /// #39134's plate, 80 x 50 x 12 from the sketch `Plate` on XY with a ⌀20 bore at (40, 25). In the
 /// sketch the bottom is 80 ±0.1, the bore ⌀20 H7 and 40 exact from the left side, and the right side
 /// 50 with no tolerance. The session and the ids of those four.
@@ -4655,6 +4944,29 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// #36559: notes that are part of the requirements are not written either yet, and the reply counts
+/// them apart from the personal ones.
+#[test]
+fn step_export_with_pmi_counts_requirement_notes_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-requirement-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    let left_out = |s: &mut Session| {
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+        reply["pmi"]["not_written"].clone()
+    };
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10], "requirement": true}));
+    assert_eq!(left_out(&mut s), json!(["1 requirement note: requirement notes are not written to STEP"]));
+    run(&mut s, "note.add", json!({"text": "Ask about the finish", "anchor": [0, 0, 10]}));
+    run(&mut s, "note.add", json!({"text": "Break sharp edges", "anchor": [0, 5, 10], "requirement": true}));
+    let both = left_out(&mut s);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(both, json!(["2 requirement notes: requirement notes are not written to STEP", "1 note: notes are not written to STEP"]));
+}
+
 /// The distance between the edges of `body` at `ends`, on `plane`, with a position frame on it: the
 /// frame has no size a STEP file can hold yet, the dimension is written.
 fn frame_on_a_width(s: &mut Session, plane: &Value, body: &str, ends: [[i32; 3]; 2], datums: Value) {
@@ -5013,7 +5325,7 @@ fn pmi_of(text: &str, file: &str) -> (Session, Value) {
 
 /// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
 /// same letter on its component, and so is the datum. The feature #9214 of the second A names no
-/// face, as a plain or a complex instance and tied to its datum either way round, or is a datum
+/// face, tied to its datum either way round, is a group with no members, or is a datum
 /// target or a plain shape aspect; the sample's own A comes in. Without the fix F2 and F4 named that one.
 #[test]
 fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
@@ -5024,12 +5336,13 @@ fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
     let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
     let other_way = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9216,#9214);";
     let no_face = "datum A: #9214 names no face, edge or vertex";
+    let no_members = "datum A: #9214 is a group with no members";
     let a_target = "datum target A1 (#9214): datum targets are not brought in yet";
     let not_a_feature = "datum A: #9214, a SHAPE_ASPECT, is not read as its feature";
     for (feature, tie, why) in [
         (plain, tied, no_face),
         (plain, other_way, no_face),
-        (complex, tied, no_face),
+        (complex, tied, no_members),
         (target, tied, a_target),
         (target, other_way, a_target),
         (aspect, tied, not_a_feature),
@@ -6095,7 +6408,8 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
 
-/// A cylindrical wall on two placements of the same block. The ordinary reply stays empty.
+/// A cylindrical wall on two placements of the same block. The ordinary reply only names the part's
+/// standard.
 #[test]
 fn annotation_check_coverage_on_two_bores_is_opt_in() {
     let mut s = Session::default();
@@ -6110,7 +6424,8 @@ fn annotation_check_coverage_on_two_bores_is_opt_in() {
     let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[200,0,0]}))["occurrence"].as_u64().unwrap();
     let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
     let ordinary = run(&mut s, "annotation.check", json!({}));
-    assert_eq!(ordinary, json!({"findings":[],"counts":[]}));
+    let standard = json!({"component": part, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": "units"});
+    assert_eq!(ordinary, json!({"standards":[standard],"findings":[],"counts":[]}));
     assert_eq!(run(&mut s, "annotation.check", json!({"coverage":false})), ordinary);
     let mut result = run(&mut s, "annotation.check", json!({"coverage":true}));
     let report = result.as_object_mut().unwrap().remove("coverage").unwrap();

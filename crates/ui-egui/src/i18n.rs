@@ -4,6 +4,8 @@
 
 use solidcraft_ui_text::{Catalog, Locale};
 
+mod mesh_messages;
+
 /// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
 /// reads every catalog but English from its table (`build.rs`, `numbered_tables`), embedded
 /// deflated and inflated when it is first read, so outside tests the JSON is left out of the
@@ -839,6 +841,9 @@ impl LocaleNames for Locale {
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
+        if let Some((feature, maker)) = solidcraft_engine::doc::maker_failed_parts(text) {
+            return tr!(self, "diagnostic.pick_maker_failed", feature = &self.given_name(feature), maker = &self.given_name(maker));
+        }
         if let Some(picks) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(text) {
             let named: Vec<String> = picks.steps.iter().map(|step| format!("`{}`", self.given_name(step))).collect();
             let named = named.join(", ");
@@ -954,6 +959,9 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some(message) = shared_edge_note(self, text) {
+            return message;
+        }
+        if let Some(message) = mesh_messages::translate(self, text) {
             return message;
         }
         for id in [
@@ -1072,6 +1080,7 @@ pub fn tr_engine_error(error: &str) -> String {
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
+        .or_else(|| mesh_messages::translate(locale, text))
     {
         return message;
     }
@@ -2082,6 +2091,21 @@ mod tests {
                 let translated = locale.diagnostic(&message);
                 assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
             }
+        }
+    }
+
+    /// A pick on a face of a feature that failed is said in each language with both names as given.
+    #[test]
+    fn a_pick_on_a_failed_feature_keeps_both_names() {
+        install();
+        let message = solidcraft_engine::doc::maker_failed_message("Fillet {2}", "Rim `, which failed; fix ` {5}");
+        assert_eq!(solidcraft_engine::doc::maker_failed_parts(&message), Some(("Fillet {2}", "Rim `, which failed; fix ` {5}")));
+        assert_eq!(solidcraft_engine::doc::reselect_parts(&message), None);
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "eu", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            assert_ne!(translated, message, "{language}");
+            assert!(translated.contains("Fillet {2}") && translated.contains("{5}"), "{language}: {translated}");
         }
     }
 

@@ -229,6 +229,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
 const FILE_PATH_COMMANDS: &[&str] = &[
+    "file.list",
     "assembly.bom",
     "assembly.propagate",
     "inspect.where_used",
@@ -262,12 +263,14 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "inspect.section.curves"
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
         )
@@ -1422,15 +1425,18 @@ mod tests {
             "select.all",
             "select.boundary",
             "select.clear",
+            "select.components",
             "select.edge_loop",
             "select.filter",
             "select.invert",
             "select.mode",
             "select.parallel_edges",
+            "select.region",
             "select.same_look",
             "select.same_surface",
             "select.set",
             "select.sharp_edges",
+            "select.tangent_faces",
             "tab.view.activate",
             "tab.view.beside",
             "tab.view.close",
@@ -1719,6 +1725,14 @@ mod tests {
         assert_eq!(asking_keys("engine.batch", &batch, 0), ["file.save", "file.export"]);
         assert_eq!(asking_keys("engine.batch", &json!({"commands": [{"command": "solid.box"}]}), 0), ["batch"]);
         assert_eq!(asking_keys("engine.execute", &json!({"command": "File.Save"}), 0), ["file.save"]);
+    }
+
+    #[test]
+    fn file_list_is_read_only_and_asks_for_path_in_app_only_mode() {
+        solidcraft_engine_app::install();
+        assert!(reads_only("file.list") && is_file_verb("file.list"));
+        assert!(matches!(command("file.list", &json!({"path": "/tmp/lib"}), 0), Verdict::Ask(_)));
+        assert_eq!(command_as("file.list", &json!({"path": "/tmp/lib"}), 0, Reach::OwnFiles), Verdict::Run { change: false });
     }
 
     #[test]
