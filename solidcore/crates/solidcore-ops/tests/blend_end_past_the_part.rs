@@ -390,3 +390,51 @@ fn a_chamfer_on_a_leaning_flat_keeps_the_shaft_instead_of_overcutting() {
         );
     }
 }
+
+/// solidcraft#40576: on a shaft cut by a slanted plane, the ball that touches the end face and the
+/// shaft, each `d` from the rim, has the radius `d tan((90° + lean) / 2)` at the rim's lowest
+/// point, where both sections are straight. Past `d = R / tan((90° + lean) / 2)` it is larger than
+/// the shaft, and no chamfer holds `d` all round. That is said before the rim is traced: the trace
+/// crept towards the ball of the shaft's own radius and took up to a hundred times the work of a
+/// chamfer that fits, only to fail too. The chamfer then comes with one offset, as it did, so it
+/// takes off less than a chamfer held all round would, and something.
+#[test]
+fn a_chamfer_too_large_for_a_slanted_end_is_not_traced() {
+    use solidcore_ops::fuel;
+    all_fixes();
+    let radius = 10.0;
+    for lean in [38.5_f64, 45.0, 55.0] {
+        let shaft = {
+            let rod = make_cylinder([0.0; 3], radius, 80.0).unwrap();
+            let above = make_cylinder([0.0; 3], 200.0, 200.0).unwrap();
+            let tilt = rotation([0.0; 3], [0.0, 1.0, 0.0], lean.to_radians()).unwrap();
+            above
+                .transform(&then(&tilt, &translation([0.0, 0.0, 40.0]).unwrap()).unwrap())
+                .unwrap();
+            boolean(rod, above, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let fits = radius / (0.5 * (90.0 + lean).to_radians()).tan();
+        let chamfered = |d: f64| {
+            let part = shaft.copy().unwrap();
+            let rim = edge_at(&part, [0.0, radius, 40.0]);
+            let (made, work) =
+                fuel::counting(|| blend(&part, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled));
+            made.unwrap_or_else(|e| panic!("lean {lean} d={d}: {e:?}"));
+            assert!(
+                part.check(CheckLevel::All).unwrap().is_valid(),
+                "lean {lean} d={d}"
+            );
+            (volume(&shaft) - volume(&part), work)
+        };
+        let (held, all_round) = chamfered(0.9 * fits);
+        for over in [1.05, 1.2, 1.5] {
+            let (off, work) = chamfered(over * fits);
+            assert!(off > 0.0, "lean {lean}, {over} of the largest: nothing cut");
+            assert!(
+                work <= 2 * all_round,
+                "lean {lean}, {over} of the largest: {work} units of work, {all_round} where it fits"
+            );
+        }
+        assert!(held > 0.0);
+    }
+}
