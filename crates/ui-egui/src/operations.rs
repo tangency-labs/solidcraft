@@ -120,6 +120,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// The Overhang Analysis card's cavity check.
+    Cavities,
     /// A Motion Study step solving beside the window.
     MotionStudy,
     /// Check Drawing checking beside the window.
@@ -256,6 +258,15 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: m.job.progress.is_cancelled(),
             cancel: Some(Cancel::Thickness),
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // The cavity check of the shown bodies, one step a body.
+    if let Some((key, job)) = app.cavity_check.as_ref().and_then(crate::cavity_job::Checking::running) {
+        rows.push(Row {
+            steps: Some(job.steps()),
+            completed: true,
+            cancel: Some(Cancel::Cavities),
+            ..Row::new(key, command_name("inspect.cavity_openings"))
         });
     }
     // A Motion Study step solving: the step of how many, once it has taken long enough to show.
@@ -560,6 +571,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::Cavities => {
+            if !crate::cavity_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

@@ -77,6 +77,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.cavity_openings",
+            reason: "reads the cavities of the finished bodies and their ways out",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.section.curves",
             reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
         })

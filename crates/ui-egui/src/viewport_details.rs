@@ -96,6 +96,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 field("direction", "ui.details_build_direction", build_direction(direction)),
                 field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
             ];
+            crate::cavity_job::describe(app, &mut details);
         }
         StatusSetting::Zebra { stripes, pattern, light } => {
             details.caption = Some(match pattern {
@@ -541,6 +542,23 @@ fn axis_value(value: &DetailValue) -> Option<[f64; 3]> {
     if let DetailValue::Axis { value, .. } = value { Some(*value) } else { None }
 }
 
+/// Bring `points` into view.
+fn fit_points(app: &mut SolveApp, points: &[Vec3]) {
+    let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    for point in points {
+        bounds.add(*point);
+    }
+    if bounds.is_empty() {
+        return;
+    }
+    let mut camera = app.cam;
+    camera.fit(&solidcraft_engine::render::view_bounds(&bounds));
+    let params = json!({"camera":{"target":camera.target,"yaw":camera.yaw,"pitch":camera.pitch,"distance":camera.distance,"fov":camera.fov,"roll":camera.roll}});
+    if let Err(error) = app.run("view.apply", params) {
+        app.set_status(error, true);
+    }
+}
+
 pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, event: DetailEvent) {
     let Some(effect) = app.session.status_items().into_iter().find(|effect| crate::viewport_status::identity(effect) == owner) else { return };
     match event {
@@ -565,6 +583,15 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
                 app.set_status(error, true);
             }
         }
+        // The card's cavity check: what it looks at is no part of the analysis' own command.
+        DetailEvent::Change(id, DetailValue::Check(on)) if id == "cavities" && effect.command == "inspect.overhang" => {
+            crate::cavity_job::set(app, on.then_some(solidcraft_engine::DEFAULT_MIN_OPENING));
+        }
+        DetailEvent::Change(id, DetailValue::Length { value, .. }) if id == "min_opening" && effect.command == "inspect.overhang" => {
+            if value > 0.0 && value < solidcraft_engine::MAX_MIN_OPENING {
+                crate::cavity_job::set(app, Some(value));
+            }
+        }
         DetailEvent::Change(id, value) => {
             if let Some(params) = edit_params(app, &effect, &id, &value)
                 && let Err(error) = app.run(&effect.command, params)
@@ -575,18 +602,12 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
         DetailEvent::Target(id) if effect.command == "inspect.continuity" => {
             let Some((body, edge)) = serde_json::from_str::<(String, usize)>(&id).ok() else { return };
             let Some(points) = app.session.continuity_target_points(&body, edge) else { return };
-            let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
-            for point in points {
-                bounds.add(*point);
-            }
-            if bounds.is_empty() {
-                return;
-            }
-            let mut camera = app.cam;
-            camera.fit(&solidcraft_engine::render::view_bounds(&bounds));
-            let params = json!({"camera":{"target":camera.target,"yaw":camera.yaw,"pitch":camera.pitch,"distance":camera.distance,"fov":camera.fov,"roll":camera.roll}});
-            if let Err(error) = app.run("view.apply", params) {
-                app.set_status(error, true);
+            let points = points.to_vec();
+            fit_points(app, &points);
+        }
+        DetailEvent::Target(id) if effect.command == "inspect.overhang" => {
+            if let Some(points) = crate::cavity_job::target(app, &id) {
+                fit_points(app, &points);
             }
         }
         DetailEvent::Action(id) if id == "copy" && effect.command == "inspect.continuity" => {

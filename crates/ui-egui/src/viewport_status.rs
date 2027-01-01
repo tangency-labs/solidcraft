@@ -413,7 +413,9 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
             // A list of findings or values can be long and scrolls in part of the view. Settings and a
             // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
             // the room below the pill, less the card's lower margin and a gap.
-            let listed = !description.findings.is_empty() || !description.readout.is_empty();
+            // So does a card with a cavity check: its list stands below both and is mostly short.
+            let cavities = description.settings.iter().any(|setting| setting.id == "cavities");
+            let listed = (!description.findings.is_empty() && !cavities) || !description.readout.is_empty();
             let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
             // (in a very low window some of the card shows, over the navigation bar if it must)
             let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };

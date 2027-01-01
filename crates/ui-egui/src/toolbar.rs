@@ -4302,7 +4302,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
-                } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
+                } else if crate::cavity_job::cancel(app)
+                    || (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
                     || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
                 {
                     app.last_escape = None;

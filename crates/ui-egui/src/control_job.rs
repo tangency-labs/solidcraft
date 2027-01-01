@@ -220,6 +220,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.interference",
     "inspect.socket_reach",
     "inspect.terminals",
+    // Measures the space in and round every body: seconds each.
+    "inspect.cavity_openings",
     // Rebuilds the design once per value, 200 at most.
     "inspect.parameter_sweep",
     "inspect.parameter_variants",
@@ -525,6 +527,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
             | "model.faces"
             | "model.select"
             | "inspect.measure"
+            | "inspect.cavity_openings"
             | "inspect.check_body"
             | "inspect.machinability"
             | "inspect.undercuts"

@@ -15061,6 +15061,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut legends = Vec::new();
     if !card {
         paint_thickness_balls(app, &painter, &proj, &t);
+        crate::cavity_job::paint(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
         if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
             crate::ui_kit::present::viewport_overlay::note(&window_painter, overlay_rect, &node);

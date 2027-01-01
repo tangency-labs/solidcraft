@@ -47,6 +47,7 @@ mod brush_3d;
 mod cage_edit;
 pub mod canvas;
 mod card_resize;
+pub(crate) mod cavity_job;
 pub mod cli_link;
 #[cfg(test)]
 mod colour_tokens_tests;
@@ -1164,6 +1165,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// The cavity check of the Overhang Analysis card, while it is on ([`cavity_job`]).
+    pub(crate) cavity_check: Option<cavity_job::Checking>,
     /// The kept measurements as the Measure window lists them ([`kept_measurements`]).
     kept_measurements: kept_measurements::Kept,
     /// The drawing views being drawn on workers (see [`drawing_jobs`]).
@@ -1822,6 +1825,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            cavity_check: None,
             kept_measurements: Default::default(),
             drawing_jobs: Vec::new(),
             drawing_check: None,
@@ -6945,6 +6949,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        cavity_job::tick(self, ctx);
         kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
         step_pmi_preview::tick(self, ctx);
