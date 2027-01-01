@@ -3936,16 +3936,44 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
     });
 }
 
+#[test]
+fn later_states_share_feature_body_names_until_a_rename() {
+    let mut doc = boxes("Shared body names", 3, 10.0);
+    for (f, name) in doc.features.iter_mut().zip(["Left", "Middle", "Right"]) {
+        f.body_names = vec![name.into()];
+    }
+    let first = doc.features[0].id;
+    let second = doc.features[1].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let original = model.state();
+    assert!(Arc::ptr_eq(&model.results[0].state.feature_bodies[&first], &original.feature_bodies[&first]));
+
+    doc.features[0].body_names = vec!["Plate".into()];
+    assert!(model.rename_body(&doc, "Left", "Plate"));
+    let renamed = model.state();
+    assert_eq!(original.feature_body_names(first), ["Left"]);
+    assert_eq!(renamed.feature_body_names(first), ["Plate"]);
+    assert!(Arc::ptr_eq(&original.feature_bodies[&second], &renamed.feature_bodies[&second]));
+
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    for (actual, expected) in model.results.iter().zip(&fresh.results) {
+        assert_eq!(actual.state.feature_bodies, expected.state.feature_bodies);
+        assert!(actual.state.bodies.iter().map(|b| &b.name).eq(expected.state.bodies.iter().map(|b| &b.name)));
+    }
+}
+
 /// Synthetic states isolate cache storage from geometry: every feature made a body of its own and
 /// changed one more, a later state changes and then removes an earlier entry.
 fn model_with_feature_bodies() -> (Document, Model) {
     let (doc, mut model) = model_with_named_face_points();
     let first = doc.features[0].id;
-    let mut bodies = BTreeMap::new();
+    let mut bodies: BTreeMap<u64, Arc<[String]>> = BTreeMap::new();
     for (i, result) in model.results.iter_mut().enumerate() {
-        bodies.insert(result.id, vec![format!("Body{i}"), "Plate".to_string()]);
+        bodies.insert(result.id, Arc::from([format!("Body{i}"), "Plate".to_string()]));
         if i == 6 {
-            bodies.insert(first, vec!["Plate".to_string()]);
+            bodies.insert(first, Arc::from(["Plate".to_string()]));
         }
         if i == 9 {
             bodies.remove(&first);
