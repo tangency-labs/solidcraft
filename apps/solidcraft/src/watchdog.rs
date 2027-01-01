@@ -20,8 +20,9 @@
 //! id and when it ran ([`Run`]): process ids repeat (in Flatpak every start may get the same one).
 //!
 //! A second crash within [`WINDOW_SECS`] starts again on the software renderer, unless the crash
-//! is known not to be in the graphics. A third starts normally, offering the unsaved designs and
-//! showing the crash report, instead of restoring them by itself. After that the watchdog stops
+//! is known not to be in the graphics. On Linux, a crash of that software launch retries with Mesa
+//! OpenGL. A third starts normally, offering the unsaved designs and showing the crash report,
+//! instead of restoring them by itself. After that the watchdog stops
 //! ([`MAX_CRASHES`]).
 //!
 //! Each start a watchdog makes carries a one-use token file ([`CHILD_ENV`]): the child claims it
@@ -67,6 +68,9 @@ pub struct Restart {
     pub restore: bool,
     /// This start runs on the software renderer.
     pub software: bool,
+    /// The previous software-renderer launch crashed in graphics: on Linux, try Mesa OpenGL.
+    #[serde(default)]
+    pub software_failed: bool,
     /// The last crash was in the graphics (`Some(true)`), known not to be (`Some(false)`), or unknown.
     pub graphics: Option<bool>,
 }
@@ -324,7 +328,22 @@ fn after_crash(run: Run, before: Option<&Restart>, crashes: Option<&Path>) -> Op
         Next::Offer { software } => (false, software),
         Next::Stop => return None,
     };
-    Some(Restart { crashed, restore, software, graphics })
+    let software_failed = before.is_some_and(|r| r.software) && graphics != Some(false);
+    Some(Restart { crashed, restore, software, software_failed, graphics })
+}
+
+#[cfg(target_os = "linux")]
+fn mesa_egl_manifest() -> Option<PathBuf> {
+    ["/etc/glvnd/egl_vendor.d/50_mesa.json", "/usr/local/share/glvnd/egl_vendor.d/50_mesa.json", "/usr/share/glvnd/egl_vendor.d/50_mesa.json"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+/// Start the next process with Mesa's software OpenGL driver after Vulkan's software driver crashed.
+#[cfg(target_os = "linux")]
+fn software_opengl(command: &mut std::process::Command, mesa: &Path) {
+    command.env(crate::startup::WGPU_BACKEND_ENV, "gl").env("LIBGL_ALWAYS_SOFTWARE", "1").env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
 }
 
 /// The command for one start of the app, `restart` describing a crash restart.
@@ -336,6 +355,13 @@ fn command(exe: &Path, args: &[OsString], token: &Token, restart: Option<&Restar
         command.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
         if restart.software {
             command.env(crate::startup::RENDERER_ENV, "cpu");
+        }
+        #[cfg(target_os = "linux")]
+        if restart.software_failed
+            && std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none()
+            && let Some(mesa) = mesa_egl_manifest()
+        {
+            software_opengl(&mut command, &mesa);
         }
     }
     command
@@ -1084,6 +1110,35 @@ mod tests {
         assert_eq!(next(&[now], now, None, true), Next::Restore { software: true });
     }
 
+    /// #45876: Vulkan's software renderer can fail to present to an NVIDIA X11 display. After that
+    /// crash, the next software retry starts with Mesa's OpenGL driver instead of crashing again.
+    #[test]
+    fn a_crashed_software_renderer_retries_with_mesa_opengl() {
+        let now = now_secs();
+        let run = Run { pid: 1, from: now, to: now };
+        let first = after_crash(run, None, None).unwrap();
+        assert!(!first.software_failed);
+        let second = after_crash(run, Some(&first), None).unwrap();
+        assert!(second.software);
+        assert!(!second.software_failed, "the first software retry keeps Vulkan");
+        let third = after_crash(run, Some(&second), None).unwrap();
+        assert!(third.software && third.software_failed);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = std::process::Command::new("solidcraft");
+            software_opengl(&mut command, Path::new("/mesa/50_mesa.json"));
+            let env: std::collections::HashMap<_, _> =
+                command.get_envs().map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsStr::to_os_string))).collect();
+            assert_eq!(env.get(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)).and_then(Option::as_deref), Some(std::ffi::OsStr::new("gl")));
+            assert_eq!(env.get(std::ffi::OsStr::new("LIBGL_ALWAYS_SOFTWARE")).and_then(Option::as_deref), Some(std::ffi::OsStr::new("1")));
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("__EGL_VENDOR_LIBRARY_FILENAMES")).and_then(Option::as_deref),
+                Some(std::ffi::OsStr::new("/mesa/50_mesa.json"))
+            );
+        }
+    }
+
     #[test]
     fn only_launches_that_open_the_app_are_watched() {
         let a = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
@@ -1100,7 +1155,8 @@ mod tests {
     #[test]
     fn a_token_is_claimed_once() {
         let run = Run { pid: 7, from: 1, to: 2 };
-        let token = Token::create(Some(&Restart { crashed: vec![run], restore: true, software: false, graphics: None })).unwrap();
+        let token =
+            Token::create(Some(&Restart { crashed: vec![run], restore: true, software: false, graphics: None, ..Default::default() })).unwrap();
         let claimed = (claim_from(token.0.clone()), claim_from(token.0.clone()));
         assert_eq!(claimed.0.flatten().map(|r| r.crashed), Some(vec![run]));
         assert_eq!(claimed.1, None, "a later start that inherited the variable is not supervised");
@@ -1141,7 +1197,7 @@ mod tests {
     #[test]
     fn the_note_says_what_was_lost() {
         let run = Run { pid: 1, from: 1, to: 2 };
-        let restart = Restart { crashed: vec![run], restore: true, software: false, graphics: Some(true) };
+        let restart = Restart { crashed: vec![run], restore: true, software: false, graphics: Some(true), ..Default::default() };
         let nothing = solidcraft_engine::crash::DeadSession { complete: true, ..Default::default() };
         assert_eq!(note(&restart, Some(0), Some(&nothing)), "SolidCraft restarted after a graphics driver crash; nothing was lost.");
         // A copy behind (another tab's still being written), or no record: not "nothing".
