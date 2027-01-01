@@ -7,15 +7,7 @@ use serde_json::json;
 
 use crate::SolveApp;
 
-use crate::test_support::each_shape as each;
-
-/// The sample with Fillet1 failing (the plate made narrower than its fillets).
-fn failing_sample() -> SolveApp {
-    let mut s = solidcraft_engine_app::session();
-    s.run_script(&solidcraft_engine::sample::script()).unwrap();
-    s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
-    SolveApp::new(s, crate::Services::default())
-}
+use crate::test_support::{each_shape as each, failing_sample};
 
 /// Each feature's name and whether it failed.
 fn features(app: &SolveApp) -> Vec<(String, bool)> {
@@ -345,7 +337,7 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
-    h.app.run("parameters.change", json!({"name": "width", "expression": "5 mm"})).unwrap();
+    crate::test_support::run_all(&mut h.app, crate::test_support::failing_fillet());
     h.settle();
     let fillet = h.app.session.doc.find_feature("Fillet1").unwrap().id;
     let tip = crate::timeline::feature_tip(&h.app, fillet).unwrap();
@@ -358,7 +350,9 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     let hover = |h: &mut crate::scenario::Harness, handle: &str| {
         h.step(&json!({"move": {"handle": handle}})).unwrap();
         h.frames(60);
-        painted_as(h, &error).unwrap_or_else(|| panic!("{handle}: `{error}` not painted"))
+        let painted = painted_as(h, &error).unwrap_or_else(|| panic!("{handle}: `{error}` not painted"));
+        assert!(painted.2 > 1, "{handle}: `{error}` is long enough to wrap");
+        painted
     };
     h.app.tree.expanded.insert("c0/features".into());
     for (place, handle) in [("bottom History", "timeline:Fillet1"), ("browser row", "row:Fillet1")] {

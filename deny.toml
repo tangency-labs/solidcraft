@@ -34,6 +34,14 @@ ignore = [
   { id = "RUSTSEC-2026-0724", reason = "only in zbus 4.4.0, which keyring and secret-service need; denial of service only, from a program on the user's session bus" },
   { id = "RUSTSEC-2026-0740", reason = "only in zbus 4.4.0, which keyring and secret-service need; denial of service only, from a program on the user's session bus" },
   { id = "RUSTSEC-2026-0741", reason = "only in zvariant 4.2.0, under the zbus 4.4.0 that keyring and secret-service need; denial of service only" },
+  # A D-Bus service made with zbus can hang when one of its methods adds, removes or looks up the
+  # service's objects. None here does. keyring and secret-service (zbus 4.4.0) and our own portal calls
+  # (zbus 5.19.2) offer no service. accesskit_unix (zbus 5.19.2) answers screen readers on Linux: it adds
+  # and removes its objects from a loop of its own, never in a method, and on its own thread, where the
+  # window only leaves messages and never waits. So the fix can wait the usual 14 days: take zbus 5.19.3
+  # (published 2026-12-31) or newer on 2027-01-14 at the earliest. zbus 4 gets no fix: this line then
+  # stays for 4.4.0 alone and goes with the three above.
+  { id = "RUSTSEC-2026-0752", reason = "zbus 4.4.0 only as a client (keyring, secret-service); zbus 5.19.2 as a client and in accesskit_unix, whose methods never add, remove or look up an object" },
 ]
 
 [bans]

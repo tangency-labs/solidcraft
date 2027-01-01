@@ -69,11 +69,14 @@ fn bounds(shapes: &[Shape]) -> Rect {
 /// clamped to 0..=1; invalid opacity or a nonpositive/non-finite scale paints nothing.
 /// Text stays legible at `pixels_per_mm`, with its baseline rotated by the local mapping.
 pub fn paint(drawing: &weld::Drawing, map: impl Fn([f64; 2]) -> Pos2, pixels_per_mm: f32, ink: Color32, opacity: f32, painter: &Painter) -> Rect {
-    paint_in(drawing, map, pixels_per_mm, ink, opacity, &FontFamily::Proportional, painter)
+    let Some((shapes, bounds)) = laid(drawing, map, pixels_per_mm, ink, opacity, &FontFamily::Proportional, painter) else { return Rect::NOTHING };
+    painter.extend(shapes);
+    bounds
 }
 
-/// As [`paint`], its lettering in `family` (a 3D symbol's look, W79).
-pub fn paint_in(
+/// What [`paint`] paints, its lettering in `family` (a 3D symbol's look, W79), not painted yet, and
+/// its screen ink bounds: a 3D symbol is moved clear of the others first (W532).
+pub fn laid(
     drawing: &weld::Drawing,
     map: impl Fn([f64; 2]) -> Pos2,
     pixels_per_mm: f32,
@@ -81,14 +84,13 @@ pub fn paint_in(
     opacity: f32,
     family: &FontFamily,
     painter: &Painter,
-) -> Rect {
-    let Some(shapes) = placed(drawing, map, pixels_per_mm, ink, opacity, family, painter) else { return Rect::NOTHING };
+) -> Option<(Vec<Shape>, Rect)> {
+    let shapes = placed(drawing, map, pixels_per_mm, ink, opacity, family, painter)?;
     let bounds = bounds(&shapes);
-    painter.extend(shapes);
-    bounds
+    Some((shapes, bounds))
 }
 
-/// A glow under [`paint_in`]'s ink (a selected 3D symbol, W17): the drawing's lines `wider` screen
+/// A glow under [`laid`]'s ink (a selected 3D symbol, W17): the drawing's lines `wider` screen
 /// points wider in `ink`, its lettering left out.
 pub fn paint_glow(
     drawing: &weld::Drawing,
@@ -250,7 +252,8 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
                     shapes.push(Shape::line(points, stroke));
                 }
             }
-            // Weld::draw currently emits only a convex triangular field flag, without holes.
+            // Weld::draw currently emits only the triangular field flag and the half round of a melt-through, both convex,
+            // without holes.
             Item::Fill { region } => shapes.push(Shape::convex_polygon(points(&region.outer.segs), color, Stroke::NONE)),
             Item::Text(_) | Item::Picture(_) => {}
         }
