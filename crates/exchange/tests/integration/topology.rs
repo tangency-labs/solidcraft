@@ -2,12 +2,10 @@
 
 use cad_geom::det::DetMath;
 
-mod common;
-
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
-use common::*;
+use super::common::*;
 use solidcraft_exchange::{Body, Bounds, ControlPoint, Curve, Edge, Knots, MeshVertex, Mm, Options, Point, Radians, Surface, Tolerance, open};
 
 /// How far welding may move a point of the 30 mm plate (10⁻⁶ of its size, with margin).
@@ -200,7 +198,7 @@ impl Patch<'_> {
 /// triangles do (out of the material).
 #[test]
 fn free_form_faces_are_nurbs_patches_their_mesh_lies_on() {
-    let bytes = include_bytes!("fixtures/spline-extrude.json");
+    let bytes = include_bytes!("../fixtures/spline-extrude.json");
     let s = open(bytes).unwrap().snapshot(&Options::default().with_tolerance(Tolerance::Absolute(0.01))).unwrap();
     let b = &s.bodies[0];
     let mut patches = 0;

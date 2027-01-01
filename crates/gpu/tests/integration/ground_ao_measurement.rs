@@ -1,7 +1,6 @@
 //! Manual timestamp measurement: model-only AO versus the virtual-ground receiver.
 //! Run explicitly with --ignored, WGPU_BACKEND and SOLIDCRAFT_GPU=hardware|software.
 //! SOLIDCRAFT_BENCH_OUTPUT_DIR is the folder for JSON evidence. Not a CI speed threshold.
-#![cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_geom::MeshGeom;

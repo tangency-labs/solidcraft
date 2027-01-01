@@ -1,10 +1,9 @@
 //! A chain of cuts on one body: each step's body holds the geometry the step left alone once with
 //! the body before it, not in a copy of its own (#28872), and the value it holds is unchanged.
 // A body another kernel holds makes its record when it is read, so it has nothing to share yet.
-#![cfg(not(feature = "backend-loopback"))]
 
 // The adapter's own tests and examples, written against the router's name for it.
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve2, Loop, OrientedEdge, Shared};

@@ -3,13 +3,11 @@
 
 use cad_geom::det::DetMath;
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use super::common::*;
 use cad_values::Vec3;
-use common::*;
 use solidcraft_doc::{Document, FeatureKind, Model, Operation, UserMaterial, dir_expr, point_expr};
 use solidcraft_exchange::{
     BodyName, Elasticity, Error, FaceName, Grams, MaterialAxes, Mm, Mm2, Mm3, Options, Override, ParameterValue, Point, Property, Quantity, Radians,
@@ -526,7 +524,7 @@ fn snapshots_are_checked_when_read() {
     let doc = holed_doc();
     let s = snap(&doc);
     s.validate().unwrap();
-    let blob = open(include_bytes!("fixtures/spline-extrude.json")).unwrap().snapshot(&Options::default()).unwrap();
+    let blob = open(include_bytes!("../fixtures/spline-extrude.json")).unwrap().snapshot(&Options::default()).unwrap();
     blob.validate().unwrap();
     let text = to_json(&s).unwrap();
     let broken = |path: &[&str], value: serde_json::Value| {

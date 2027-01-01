@@ -1,10 +1,8 @@
 //! The snapshot contract: the feature timeline, and edits (suppress, partition, face split).
 
-mod common;
-
 use std::f64::consts::PI;
 
-use common::*;
+use super::common::*;
 use solidcraft_exchange::{
     AppliedEdit, BodyName, Curve, Direction, Edit, Error, FeatureId, FeatureKind, Mm, Operation, Options, Plane, Point, Surface, open, to_json,
 };
@@ -51,7 +49,7 @@ fn features_list_their_kinds_dimensions_and_faces() {
 /// of its curves as the rebuild finds it, not every profile of the sketch. Its body is 2 mm of it.
 #[test]
 fn an_extrude_lists_the_profile_its_rebuild_finds() {
-    let s = open(include_bytes!("fixtures/spline-sliver.json")).unwrap().snapshot(&Options::default().with_mass(true)).unwrap();
+    let s = open(include_bytes!("../fixtures/spline-sliver.json")).unwrap().snapshot(&Options::default().with_mass(true)).unwrap();
     let extrude = s.features.iter().find(|f| f.name == "E").unwrap();
     let FeatureKind::Extrude { sketch: Some(sketch), distance: Some(Mm(distance)), .. } = &extrude.kind else { panic!("{:?}", extrude.kind) };
     assert_eq!(sketch.profiles.len(), 1, "{:?}", sketch.profiles.iter().map(|p| (p.index, p.area)).collect::<Vec<_>>());

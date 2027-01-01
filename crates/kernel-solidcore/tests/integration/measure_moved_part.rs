@@ -2,7 +2,7 @@
 //! test of this file, as the profiler counts the whole process.
 
 // The adapter's own tests and examples, written against the router's name for it.
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
 use solidcraft_kernel::{box_solid, measure_mass, transform_matrix};

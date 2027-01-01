@@ -713,7 +713,7 @@ fn manipulation_rejects_invalid_wire_data_and_fallbacks() {
 
 #[test]
 fn manipulation_inventory_matches_the_wire_kinds() {
-    let inventory = include_str!("../canvas-kinds.txt");
+    let inventory = include_str!("../../canvas-kinds.txt");
     let names = inventory.lines().filter(|line| !line.starts_with('#')).collect::<Vec<_>>();
     let schema = schemars::schema_for!(CanvasKind);
     let mut variants = schema.get("enum").unwrap().as_array().unwrap().iter().map(|kind| kind.as_str().unwrap()).collect::<Vec<_>>();

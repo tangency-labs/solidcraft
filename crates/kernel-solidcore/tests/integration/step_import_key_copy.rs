@@ -3,7 +3,7 @@
 //! under the same keys. `step_import_peak_memory` (ignored) measures how far a read raises this
 //! process's peak memory past the text itself.
 
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

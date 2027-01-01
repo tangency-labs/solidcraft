@@ -2,7 +2,7 @@
 //! app's default for new designs: the body built must be the one the certified run builds.
 
 // The adapter's own tests and examples, written against the router's name for it.
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use cad_geom::vec_geom::Vec3Geom;
 use solidcore_record::Vec3;
@@ -12,7 +12,7 @@ use solidcraft_kernel::{Body, MeshTolerance, measure, offset_faces, step_import,
 /// NIST CTC-01 (the NIST MBE PMI Validation and Conformance Testing Project, public domain):
 /// a plate of 139 faces whose tolerance is 0.0254.
 fn ctc_01() -> Body {
-    let text = include_str!("fixtures/nist_ctc_01_asme1_rd.stp");
+    let text = include_str!("../fixtures/nist_ctc_01_asme1_rd.stp");
     let read = step_import(text).unwrap();
     let body = &read.bodies.first().expect("one body").body;
     Body::from_record(body.record().clone()).unwrap()
