@@ -636,6 +636,10 @@ pub struct Assembly<'t> {
     pub(crate) edges_turned: usize,
     /// Spline surfaces whose first and last control lines met within the tolerance, closed.
     pub(crate) splines_closed: usize,
+    /// Sphere faces bounded by a vertex on them and the rims of their holes: completed as the
+    /// outside of those ([`Assembly::complete_outsides`]), and given a seam ([`Assembly::add_seams`]).
+    stated_outsides: usize,
+    stated_seams: usize,
     seam_repair_beyond_tolerance: f64,
     /// Control points of spline curves and surfaces whose polygon turned back on itself within
     /// the tolerance, moved to take the turn out ([`crate::topology::unfolded_curve`],
@@ -707,6 +711,8 @@ impl<'t> Assembly<'t> {
             completed_either_way: Vec::new(),
             edges_turned: 0,
             splines_closed: 0,
+            stated_outsides: 0,
+            stated_seams: 0,
             seam_repair_beyond_tolerance: 0.0,
             points_unfolded: 0,
             poles_made_exact: 0,
@@ -1879,7 +1885,8 @@ impl<'t> Assembly<'t> {
         self.complete_slits()?;
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
-        let outsides = self.complete_outsides(&shells)?;
+        // Those the file bounds by a point on them too are told from it, and need no word.
+        let outsides = self.complete_outsides(&shells)?.saturating_sub(self.stated_outsides);
         reading.completed.clone_from(&self.completed_either_way);
         reading.inside_out.clear();
         if outsides > 0 {
@@ -1905,7 +1912,7 @@ impl<'t> Assembly<'t> {
         // with the faces that have none. Its seam is moved, not added, so it is not noted.
         let moved = self.open_bent_seams()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
-        let seams = seams.saturating_sub(moved);
+        let seams = seams.saturating_sub(moved.saturating_add(self.stated_seams));
         if split_bands > 0 {
             notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
         }
@@ -3309,7 +3316,14 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
+                Some(e) => match e.pole_if_certified(uv, reach) {
+                    Ok(p) => p.iter().any(|p| *p),
+                    // A use's end past the knot range by more than the certificate covers is
+                    // not shown to be at a pole: the loop is held to the stricter test below,
+                    // without one, instead of losing its face (#43650).
+                    Err(why) if why.contains("OffRangeBeyondReach") => false,
+                    Err(why) => return Err(why),
+                },
                 None => false,
             })
         };
