@@ -439,6 +439,97 @@ fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
     Ok(most)
 }
 
+/// For a prismatic hole (`fills == true`), the common unit direction along which all of `walls`
+/// run, oriented outward from the planar support face (`dir.dot(up) > 0`).
+///
+/// Returns `None` when the walls have no single common extrusion direction (such as a conical
+/// countersink, whose mouth is carried straight up along `up` by `#40756`), or when that
+/// direction runs nearly parallel to the support face.
+fn hole_wall_direction(k: &Kernel, b: &Brep, walls: &[FaceId], up: Vec3) -> Result<Option<Vec3>> {
+    use crate::blend::carried_face::{plane_normal, wall_support};
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::surface::surface::SurfaceKind;
+
+    let mut axis: Option<Vec3> = None;
+    let mut normals: Vec<Vec3> = Vec::new();
+    for &wall in walls {
+        let Some(surface) = face::p2::surface(b, wall)? else {
+            return Ok(None);
+        };
+        if let SurfaceKind::SurfOfExtrusion(ext) = surface.kind() {
+            let Ok(dir) = ext.extrusion_vector().unitize() else {
+                return Ok(None);
+            };
+            if axis.is_some_and(|a| a.cross(dir).length() > 1e-4) {
+                return Ok(None);
+            }
+            axis = Some(dir);
+            continue;
+        }
+        match wall_support(k, b, wall)? {
+            Some(AnalyticSupport::Cylinder { placement, .. }) => {
+                let Ok(dir) = placement.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                if axis.is_some_and(|a| a.cross(dir).length() > 1e-4) {
+                    return Ok(None);
+                }
+                axis = Some(dir);
+            }
+            Some(AnalyticSupport::Plane { placement, .. }) => {
+                let Ok(n) = placement.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                normals.push(n);
+            }
+            Some(
+                AnalyticSupport::Cone { .. }
+                | AnalyticSupport::Sphere { .. }
+                | AnalyticSupport::Torus { .. },
+            ) => {
+                return Ok(None);
+            }
+            None => {
+                // Only accept planar NURBS/B-spline walls proven planar by their control net;
+                // never guess a prismatic direction from sampled normals.
+                let Some(n) = plane_normal(k, b, wall, b.tolerance())? else {
+                    return Ok(None);
+                };
+                normals.push(n);
+            }
+        }
+    }
+    let dir = if let Some(dir) = axis {
+        dir
+    } else {
+        let mut best: Option<(f64, Vec3)> = None;
+        for (i, &a) in normals.iter().enumerate() {
+            for &b in normals.iter().skip(i + 1) {
+                let cross = a.cross(b);
+                let len = cross.length();
+                if len > 1e-6 && best.is_none_or(|(best_len, _)| len > best_len) {
+                    best = Some((len, cross));
+                }
+            }
+        }
+        let Some((_, cross)) = best else {
+            return Ok(None);
+        };
+        let Ok(dir) = cross.unitize() else {
+            return Ok(None);
+        };
+        dir
+    };
+    if normals.iter().any(|n| n.dot(dir).abs() > 1e-4) {
+        return Ok(None);
+    }
+    let signed = if dir.dot(up) < 0.0 { -dir } else { dir };
+    if signed.dot(up) <= 1e-3 {
+        return Ok(None);
+    }
+    Ok(Some(signed))
+}
+
 /// `kf_Feature`: a feature on a face a round rolls on: its footprint (an inner loop of the
 /// face) and its walls.
 #[allow(clippy::struct_excessive_bools)] // independent facts of the one feature
@@ -476,9 +567,10 @@ struct Feature {
     /// the lean off the walls' own continuation) rather than refused, until leaning walls are
     /// continued along their own lean.
     upright_by_angle: bool,
-    /// A hole a concave round fills over: a point of the plane it opens in, and that plane's
-    /// normal out of the body. For a tube and its bore's mouth, the plane the tube stands on.
-    opens: Option<(Point3, Vec3)>,
+    /// A hole a concave round fills over: a point of the plane it opens in, that plane's
+    /// normal out of the body, and the unit direction along which its walls continue out of that
+    /// plane. For a tube and its bore's mouth, the plane the tube stands on (with its normal).
+    opens: Option<(Point3, Vec3, Vec3)>,
     /// The mouth of a hole in a boss's top, which goes on up through a round over the boss.
     mouth: bool,
 }
@@ -508,15 +600,20 @@ impl Feature {
         if !self.continued && in_material(p)? == Some(true) {
             return Ok(true);
         }
-        let Some((at, up)) = self.opens else {
+        let Some((at, up, axis)) = self.opens else {
             return Ok(false);
         };
-        let under = p + up * ((at - p).dot(up) - UNDER_MOUTH * target.tolerance());
+        let cos_a = axis.dot(up);
+        let under = if cos_a > 1e-3 {
+            p + axis * (((at - p).dot(up) - UNDER_MOUTH * target.tolerance()) / cos_a)
+        } else {
+            p + up * ((at - p).dot(up) - UNDER_MOUTH * target.tolerance())
+        };
         if in_material(under)? == Some(false) {
             return Ok(true);
         }
         // a hole that ends inside the boss it opens in: the ground under it is solid
-        Ok(self.mouth && over_loop(k, &self.rim_curves, up, p)?)
+        Ok(self.mouth && over_loop(k, &self.rim_curves, axis, p)?)
     }
 }
 
@@ -1171,7 +1268,7 @@ struct Site {
     /// Judged against the rounds that add material ([`Feature::fills`]).
     fills: bool,
     /// For the mouth of a tube's bore, a point of the plane the tube stands on and its normal.
-    stands_on: Option<(Point3, Vec3)>,
+    stands_on: Option<(Point3, Vec3, Vec3)>,
 }
 
 /// Not the fork's: a boss or a hole in the width of a concave round that keeps a tube, which the
@@ -1979,7 +2076,7 @@ impl FilletSession<'_> {
                         .flatten();
                     if let Some(p) = plane {
                         let up = rising(k, self.objects.target, &rim, support, p.z)?;
-                        opens = Some((p.origin, up));
+                        opens = Some((p.origin, up, up));
                     }
                     let (faces, mouths) =
                         tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
@@ -2019,7 +2116,7 @@ impl FilletSession<'_> {
                             tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
                         if !mouths.is_empty() {
                             let up = rising(k, self.objects.target, &rim, support, p.z)?;
-                            opens = Some((p.origin, up));
+                            opens = Some((p.origin, up, up));
                         }
                         for (top, mouth) in mouths {
                             sites.push(Site {
@@ -2089,7 +2186,7 @@ impl FilletSession<'_> {
             let up = rising(k, self.objects.target, &rim, support, normal)?;
             let mut depth = 0.0;
             // the way its walls are continued: a boss's down into the body, a cut's up
-            let onward = if fills { up } else { -up };
+            let mut onward = if fills { up } else { -up };
             for &corner in &corners {
                 depth = smos_max(depth, (corner - at).dot(onward));
             }
@@ -2104,8 +2201,25 @@ impl FilletSession<'_> {
                 // (a bore that leans to its mouth: which way it goes on from there is not told)
                 continue;
             }
-            // (a hole under a concave round goes straight up from its mouth however its own
-            // walls below lean)
+            // A prismatic hole in a leaning wall under a concave blend continues along its own
+            // walls rather than square to the wall (tangency-labs/solidcraft#45474). Conical
+            // mouths (e.g. countersinks, #40756) have no single prismatic axis and stay along `up`.
+            if fills && stands_on.is_none() && !leans_within(most, depth, tol) {
+                if let Some(dir) = hole_wall_direction(k, self.objects.target, &walls, up)? {
+                    let cos_a = dir.dot(up);
+                    let sweep_depth = depth / cos_a;
+                    let mut most_dir: f64 = 0.0;
+                    for &wall in &walls {
+                        most_dir = most_dir.max(lean(k, self.objects.target, wall, dir)?);
+                    }
+                    if leans_within(most_dir, sweep_depth, tol) {
+                        onward = dir;
+                        depth = sweep_depth;
+                        most = most_dir;
+                    }
+                }
+            }
+            // (a hole under a concave round continues from its mouth along `onward`)
             let is_upright = fills || leans_within(most, depth, tol);
             // leaning walls: the footprint is swept all the same, to find whether the band
             // takes the ground under it; the walls themselves are judged after
@@ -2143,7 +2257,7 @@ impl FilletSession<'_> {
                 creases: Vec::new(),
                 tilted_walls: leaning,
                 upright_by_angle: most <= ang_tol,
-                opens: fills.then_some(stands_on.unwrap_or((at, up))),
+                opens: fills.then_some(stands_on.unwrap_or((at, up, onward))),
                 mouth: stands_on.is_some(),
             });
         }
@@ -2425,6 +2539,8 @@ impl FilletSession<'_> {
                 continue;
             };
             let (new_faces, _) = merge_on_face(k, sheet, sheet_face, tol, curves, None)?;
+            // not the fork's: a piece is the round's as the whole face was (`Blended::made`)
+            self.copy_divided_blend_face_mark(sheet, sheet_face, &new_faces)?;
             let mut all = vec![sheet_face];
             all.extend(new_faces);
             for piece in all {
@@ -2601,13 +2717,34 @@ impl FilletSession<'_> {
 
         // the sheet and the bosses' continued walls sewn in, and the body oriented
         let kept_faces = crate::topology::brep::p1::faces(sheet, None)?;
-        crate::blend::feature_executive::copy_faces_carrying(
+        // not the fork's: what made each face, read before the copy. The marks are the session's,
+        // and the copy carries the two bodies' own attributes alone
+        let kinds = kept_faces
+            .iter()
+            .map(|&f| {
+                sheet.notify_serial().map_or(Ok(None), |serial| {
+                    let key =
+                        crate::topology::brep::p3::topology_ref(serial, EntityRef::Face(f)).key;
+                    self.blend_face_kind(k, key)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (copied, _) = crate::blend::feature_executive::copy_faces_carrying(
             k,
             sheet,
             &kept_faces,
             self.objects.target,
             false,
         )?;
+        // the copies come in the faces' order; with one left out the body is not closed, and the
+        // sewing below refuses it
+        if copied.len() == kept_faces.len() {
+            for (&face, kind) in copied.iter().zip(kinds) {
+                if let Some(kind) = kind {
+                    self.mark_target_blend_face(k, face, kind)?;
+                }
+            }
+        }
         let target_tol = tol;
         let stitched = crate::topology::brep::p4::stitch_faces(
             k,
