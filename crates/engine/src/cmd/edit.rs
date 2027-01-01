@@ -83,6 +83,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_apply", "Dialog Apply", crate::checked!("ui.dialog_apply", dialog_apply))
+        .icon("finish")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_APPLY_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogApplyResult>)
+        .params("Runs Apply in the feature dialog open in the app, which stays open for the next feature; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -556,6 +563,16 @@ fn toggle_visibility(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other("ui.toggle_visibility acts on the app's selection; use browser.visibility in a headless session".into()))
 }
 
+const DIALOG_APPLY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogApplyParams> = crate::schema::TypedContract::new();
+
+/// Dialog Apply (#24180) runs Apply in the app's open dialog, as [`dialog_ok`] runs OK: the app does so in
+/// `SolveApp::start` and it never reaches this.
+fn dialog_apply(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_apply runs Apply in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
 const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogOkParams> = crate::schema::TypedContract::new();
 
 /// Dialog OK (#17416) confirms the app's open dialog, which only the app has: it does so in
@@ -981,7 +998,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && s.doc.marker.is_none();
+    let defer = s.defers_change_refresh() && s.doc.marker.is_none();
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
@@ -3796,6 +3813,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
     super::split_picks::after_edit(s, &f, &mut nf);
+    if matches!(nf.kind, FeatureKind::BoundaryFill { .. }) {
+        s.flush_deferred_edits_checked()?;
+        let kept = solidcraft_doc::fill_cells(&s.placed_document(), &s.model.state_before(id), &nf, Some(&f));
+        if let FeatureKind::BoundaryFill { cell_sides, .. } = &mut nf.kind {
+            *cell_sides = kept;
+        }
+    }
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
@@ -4022,6 +4046,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    refuse_later_face_plane(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -4072,10 +4097,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
-        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
+        super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
     }
+    super::features::unbuilt_copies_take_plastic_rules(s, &f);
     if let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &f.body_names, cmd);
     }
     reply(
         cmd,
@@ -4090,6 +4116,40 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Refuses an edit of `old` into `new` that puts a feature on a plane on a body's face that comes
+/// after it in the timeline: it would be built where the plane was saved and stay there, not follow
+/// the plane. That is `old` itself, or, where `old` is a plane that now stands on a face, what uses
+/// it and comes before it. What a saved design has on such a plane already is not refused, so the
+/// rest of that feature can be edited.
+fn refuse_later_face_plane(doc: &Document, old: &Feature, new: &FeatureKind, cmd: &str) -> Result<()> {
+    let had = old.kind.referenced_features();
+    let picked = new.referenced_features().into_iter().filter(|used| !had.contains(used)).collect();
+    if let Some(plane) = doc.later_face_plane(picked, old.id) {
+        return Err(bad(cmd, format!("{plane} comes after {0} in the timeline and is on a face: move {0} after it first", old.name)));
+    }
+    if !matches!(new, FeatureKind::ConstructionPlane { .. }) {
+        return Ok(());
+    }
+    let mut edited = doc.clone();
+    if let Some(plane) = edited.feature_mut(old.id) {
+        plane.kind = new.clone();
+    }
+    for user in doc.features.iter().take_while(|f| f.id != old.id) {
+        let mut used = user.kind.referenced_features();
+        used.retain(|plane| doc.later_face_plane(vec![*plane], user.id).is_none());
+        if let Some(plane) = edited.later_face_plane(used, user.id) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{0} uses {1}, and {plane}, which would be on a face, comes after {0} in the timeline: move {0} after it first",
+                    user.name, old.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
@@ -7998,6 +8058,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    refuse_later_face_plane(&s.doc, &old, &new.kind, cmd)?;
     // A session can keep an edit that fails: how many bodies it makes isn't known then.
     let failed = trial.model.result(made).is_some_and(|r| r.error.is_some());
     let built = (!failed).then(|| made_bodies_of(&trial, made).len());
@@ -8391,6 +8452,21 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         std::collections::HashMap::new()
     };
     let names_given = params.get("body_name").is_some() || params.get("body_names").is_some();
+    // A ruled joint plate keeps what its command can't be told (design 6.6): edited with the same
+    // set, company set and bolt, it keeps the snapshot it stores, so a later edition of a built-in
+    // set doesn't change it, and under Warn only a bolt's hole set through `timeline.edit` (Enforce
+    // takes the bolt's own). A rivet's or plug weld's hole, which has no bolt, is the command's.
+    if let (
+        FeatureKind::FrameJointPlate { rules: Some(was), hole_diameter: was_hole, .. },
+        FeatureKind::FrameJointPlate { rules: Some(now), hole_diameter, .. },
+    ) = (&old.kind, &mut new.kind)
+        && (was.snapshot.set, &was.snapshot.company, &was.bolt) == (now.snapshot.set, &now.snapshot.company, &now.bolt)
+    {
+        now.snapshot = was.snapshot.clone();
+        if !was.bolt.is_empty() && now.mode == solidcraft_doc::joint_rules::Mode::Warn {
+            hole_diameter.clone_from(was_hole);
+        }
+    }
     let by_profile = if !names_given {
         names_by_profile(s, &model_before, &old, &new, built)
     } else if made_bodies_of(s, id).is_empty() {
@@ -8517,6 +8593,11 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
+    }
+    if matches!(old.kind, FeatureKind::BoundaryFill { .. })
+        && let Some(cells) = super::features_more::picked_fill_cells(s, &trial.doc, &model_before, id, Some(&old))
+    {
+        super::features_more::keep_fill_cells(trial.doc_mut().feature_mut(id), cells);
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
@@ -8687,6 +8768,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
+        doc.plastic.assigned = s.doc.plastic.assigned.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
         doc.body_masses = s.doc.body_masses.clone();
     } else {
@@ -8747,8 +8829,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
+    super::features::unbuilt_copies_take_plastic_rules(s, &old);
     if !rolled_back && let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &old.body_names, cmd);
     }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.
