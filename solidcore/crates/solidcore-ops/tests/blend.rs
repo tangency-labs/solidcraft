@@ -44458,6 +44458,39 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
     );
 }
 
+/// A hole right through a rib 4 thick, both of whose feet are rounded in one call: each round covers
+/// one of its mouths, so it is no island in either side of the rib, and the rounds filled it from side
+/// to side. Refused, naming the hole; the application then makes the rounds one after the other, which
+/// keeps the hole, and its own tests check that.
+#[test]
+fn rounds_that_would_fill_a_hole_through_a_rib_between_them_are_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rib = boolean(
+        make_box([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]).unwrap(),
+        make_box([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let hole = make_box([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]).unwrap();
+    let b = boolean(rib, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let feet = [edge_at(&b, [3.0, 10.0, 0.0]), edge_at(&b, [3.0, 14.0, 0.0])];
+    let before = b.volume(1e-10).unwrap();
+    match blend(&b, Blend::Round, &feet, &[4.0], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost { kind, at }) => {
+            assert_eq!(kind, blend::BandFeatureKind::Hole);
+            assert!(
+                (at[0] - 10.0).abs() < 1e-6 && (at[2] - 1.5).abs() < 1e-6,
+                "{at:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
 /// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
 /// and 5 thick along x 0, its foot the edge x = z = 0.
 fn floor_and_wall() -> Body {
@@ -57822,6 +57855,98 @@ impl solidcore_ops::CarryOnOps for RimRecipeOps {
         _: bool,
     ) -> solidcore_ops::Result<bool> {
         Err(Error::Argument)
+    }
+}
+
+/// A wall that leans over its floor and ends in a thin wedge, too low for the round at its foot: the ball
+/// touches the floor and rolls on the wall's top edge, whatever the wedge. The two parts of
+/// tangency-labs/solidcraft#41855, as drawn, turned about the foot and mirrored. By hand
+/// ([`round_onto_a_low_wall_adds`]) the first adds 124.367369 (196.811 with the wall carried on past its
+/// top and cut off there), the second 158.898242 at every wedge angle.
+#[test]
+fn a_ball_rolls_on_the_top_edge_of_a_wall_that_ends_in_a_thin_wedge() {
+    all_fixes();
+    let mut parts = vec![(
+        vec![
+            [-5.846606, -11.60535],
+            [8.14239, -11.60535],
+            [8.14239, 0.0],
+            [0.0, 0.0],
+            [1.530756, 2.881161],
+            [-5.846606, -7.295929],
+        ],
+        (1.530756, 2.881161, 3.86845),
+        24.845149,
+        124.367_369_204,
+    )];
+    for wedge in [5.0_f64, 8.0, 10.7, 17.0, 20.0, 35.0] {
+        let slope = det::atan2(3.5, 2.0) - wedge.to_radians();
+        parts.push((
+            vec![
+                [-10.0, -30.0],
+                [12.0, -30.0],
+                [12.0, 0.0],
+                [0.0, 0.0],
+                [2.0, 3.5],
+                [-10.0, 3.5 - 12.0 * det::tan(slope)],
+            ],
+            (2.0, 3.5, 5.0),
+            20.0,
+            158.898_242_407,
+        ));
+    }
+    let (sin, cos) = (
+        det::sin(33.0_f64.to_radians()),
+        det::cos(33.0_f64.to_radians()),
+    );
+    // each keeps the foot on the y axis
+    let placed = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]],
+        [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ];
+    for (outline, (x, h, r), length, want) in &parts {
+        let by_hand = round_onto_a_low_wall_adds(*x, *h, *r, *length);
+        assert!((by_hand - want).abs() < 1e-6, "{by_hand}, {want}");
+        let profile: Vec<Curve> = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(a, b)| Curve::Line {
+                start: [a[0], 0.0, a[1]],
+                end: [b[0], 0.0, b[1]],
+            })
+            .collect();
+        for [i, j, l] in placed {
+            let b = extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                *length,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            b.transform(&[
+                [i[0], i[1], i[2], 0.0],
+                [j[0], j[1], j[2], 0.0],
+                [l[0], l[1], l[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let foot = edge_at(&b, [0.0, 10.0, 0.0]);
+            let short =
+                solidcore_ops::past_sharp_ends_ordered(&b, &b.own_order(), foot, *r).unwrap();
+            let [short] = short.as_slice() else {
+                panic!("{outline:?}: {short:?}");
+            };
+            let round = short.round.unwrap();
+            assert!((round.volume() - want).abs() < 1e-6, "{round:?}");
+            let made = solidcore_ops::roll_on_end(&RimRecipeOps, &b, &round)
+                .unwrap_or_else(|e| panic!("{outline:?}: {e:?}"))
+                .unwrap_or_else(|| panic!("{outline:?}: not the round"));
+            let added = volume(&made.body) - volume(&b);
+            assert!((added - want).abs() < 1e-5, "{outline:?}: {added}, {want}");
+        }
     }
 }
 

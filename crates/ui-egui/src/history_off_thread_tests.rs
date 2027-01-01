@@ -4939,6 +4939,56 @@ fn cross_document_restore_checkpoint_preserves_design_file_path() {
     assert!(bodies.iter().any(|name| name == "BodyA") && !bodies.iter().any(|name| name == "BodyB"), "{bodies:?}");
 }
 
+/// A waiting timer costs no frame: the window looks again when the earliest one is due.
+#[test]
+fn a_waiting_panel_timer_lets_the_window_rest() {
+    use std::time::Duration;
+    let timer = |entry: &str, due_ms| solidcraft_engine::plugin::PanelTimer {
+        plugin: "sample".into(),
+        entry: entry.into(),
+        approval: "approved".into(),
+        due_ms,
+        interval_ms: None,
+        running: false,
+        lost: 0,
+    };
+    let mut state = solidcraft_engine::Session::default().plugin_state;
+    state.timer_now_ms = 1000;
+    assert_eq!(crate::plugin_events::next_tick(false, &state), None);
+    state.timers = vec![timer("later", 91_000), timer("first", 61_000)];
+    assert_eq!(crate::plugin_events::next_tick(false, &state), Some(Duration::from_secs(60)));
+    assert_eq!(crate::plugin_events::next_tick(true, &state), Some(Duration::from_millis(50)), "a job under way is looked at soon");
+    state.timer_now_ms = 70_000;
+    assert_eq!(
+        crate::plugin_events::next_tick(false, &state),
+        Some(Duration::from_millis(50)),
+        "one already due never asks for frames without a pause"
+    );
+}
+
+#[test]
+fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    app.session.plugin_state.timers.push(solidcraft_engine::plugin::PanelTimer {
+        plugin: "closed".into(),
+        entry: "refresh".into(),
+        approval: "approved".into(),
+        due_ms: 250,
+        interval_ms: Some(250),
+        running: false,
+        lost: 0,
+    });
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("a closed panel cannot dispatch a timer");
+    });
+    assert!(app.session.plugin_state.timers.is_empty());
+    assert_eq!(app.session.plugin_state.timer_now_ms, 1000);
+}
+
 /// A 40 x 30 x 20 block and a pin beside it, the block's feature copied.
 fn copied_block() -> (Harness, u64) {
     let mut h = Harness::new();

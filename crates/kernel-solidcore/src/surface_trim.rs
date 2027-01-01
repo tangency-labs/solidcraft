@@ -649,19 +649,17 @@ pub(crate) struct StraightWall {
 }
 
 /// The solid `wall` describes, run on by `travel` and `thickness` across. With `draft`, a pull and an
-/// angle, its two long sides lean about the plane through the middle of the wall's line, square to
-/// the pull ([`DirectedWall::draft_section`]), as [`crate::draft_faces`] leans them; sides that meet
-/// before the travel ends close the wall in an edge there.
+/// angle, its two long sides lean about the plane square to the pull through the middle of the wall's
+/// line, or through the point it has its thickness at ([`DirectedWall::draft_plane`]), as
+/// [`crate::draft_faces`] leans them; sides that meet before the travel ends close the wall in an
+/// edge there.
 ///
 /// # Errors
 /// A pull without a direction, a draft the kernel cannot lean the sides by, or one that closes the
 /// wall on the segment it starts from.
 pub(crate) fn straight_wall(wall: &DirectedWall, travel: f64, thickness: f64, draft: Option<(Vec3, f64)>) -> Result<StraightWall> {
     let neutral = |(pull, angle): (Vec3, f64)| {
-        let (neutral, pull) = wall
-            .draft_section()
-            .draft_plane(&wall.plane, Some(pull))
-            .ok_or_else(|| KernelError::Invalid("the draft needs a pull direction".into()))?;
+        let (neutral, pull) = wall.draft_plane(pull).ok_or_else(|| KernelError::Invalid("the draft needs a pull direction".into()))?;
         Ok::<_, KernelError>((neutral, pull, angle))
     };
     let draft = draft.map(neutral).transpose()?;

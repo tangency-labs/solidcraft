@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinEnds, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, RibThicknessAt, ThinEnds, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -591,6 +591,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 fillet: String,
                 draft: String,
                 pull: String,
+                /// The drafted wall has its thickness on the face it stands on, not at the sketch.
+                at_support: bool,
                 flip: bool,
                 /// In plane, Normal, Axis or edge, Vector.
                 direction: usize,
@@ -1986,6 +1988,7 @@ impl Dialog {
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
+                    at_support: false,
                     flip: false,
                     direction: 0,
                     vector: ["0".into(), "0".into(), "-1".into()],
@@ -4192,7 +4195,10 @@ impl Dialog {
         {
             corners
         } else if chain {
-            fillet_edges(s, &sel, true)
+            let edges = fillet_edges(s, &sel, true);
+            // An edited feature lists its saved edges without their chains: one picked again goes.
+            let listed = |x: &Sel| self.inputs.get(self.active).is_some_and(|inp| inp.items.iter().any(|y| selection::same_item(x, y)));
+            if single.iter().all(listed) && !edges.iter().all(listed) { single.clone() } else { edges }
         } else {
             single.clone()
         };
@@ -9891,8 +9897,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::ui_kit::text(ui, tr("Also deletes"), crate::ui_kit::Text::Report("also_deletes", false));
                 }
                 let failing = (!fail.is_empty()).then(|| ("will_fail", format!("{}: {}", tr!("Will fail"), fail.join(", "))));
-                let lost =
-                    (!canvases.is_empty()).then(|| ("lost_canvases", tr!("delete.canvases_lose_sketch", names = &canvases.join(", ")).to_string()));
+                let lost = (!canvases.is_empty()).then(|| ("lost_canvases", crate::delete::lost_canvases(canvases)));
                 for (id, line) in failing.into_iter().chain(lost) {
                     crate::ui_kit::text(ui, &line, crate::ui_kit::Text::Report(id, true));
                 }
@@ -14329,6 +14334,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             new_body,
             draft,
             pull,
+            at_support,
             web,
             thickness,
             depth,
@@ -14402,6 +14408,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
+            }
+            if !draft.trim().is_empty() && *at_support {
+                p["thickness_at"] = json!("support");
             }
             p["operation"] = json!(if *new_body { "new" } else { "join" });
             (if *web { "solid.web" } else { "solid.rib" }, p)
@@ -16310,6 +16319,42 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     (d <= tolerance).then(|| Sel::Face { body: body.name.clone(), index, point })
 }
 
+/// The component of the sketch being edited, else the active one.
+fn link_component(s: &Session) -> u64 {
+    s.active_sketch.and_then(|id| s.doc.feature(id)).map_or(s.active_component, |f| f.component)
+}
+
+/// The bodies of the part whose sketch is being edited, each by its own name, which the sketch's
+/// links keep (`Bar`), and by the name the view gives it at the placement the part is edited through
+/// (`Bar (Part:2)`). Empty at the part's first placement, where the two names are the same.
+fn link_body_names(s: &Session) -> Vec<(String, String)> {
+    let component = link_component(s);
+    let path = s.feature_path(component);
+    if component != s.active_component || path == s.doc.first_path(component) {
+        return Vec::new();
+    }
+    let st = s.model.state();
+    let names = solidcraft_engine::doc::WorldNames::new(&s.doc, &st);
+    let own = st.bodies.iter().filter(|b| s.doc.model_body_component(b) == component);
+    own.map(|b| (b.name.clone(), names.name(&b.name, component, &path))).collect()
+}
+
+/// What a link of the sketch being edited was picked on, found again by `find` ([`face_sel_on`] or
+/// [`edge_sel_on`]). The link keeps its point `at` in the frame of the sketch's component, so it is
+/// looked up where the view shows that component, on the body as the view names it there (#45515).
+pub(crate) fn link_sel(s: &Session, body: &str, at: Vec3, find: fn(&Session, Option<&str>, Vec3) -> Option<Sel>) -> Option<Sel> {
+    let at = solidcraft_engine::doc::apply_point(&feature_frame(s, link_component(s)), at);
+    let names = link_body_names(s);
+    let shown = names.iter().find(|(own, _)| own == body).map_or(body, |(_, shown)| shown.as_str());
+    find(s, (!shown.is_empty()).then_some(shown), at)
+}
+
+/// The name a link of the sketch being edited keeps for the body the view calls `shown`: the reverse
+/// of [`link_sel`], so OK without a change sends the name the link holds.
+pub(crate) fn link_body(s: &Session, shown: &str) -> String {
+    link_body_names(s).into_iter().find(|(_, name)| name == shown).map_or_else(|| shown.to_string(), |(own, _)| own)
+}
+
 /// Resolve a stored name on the current input body before placing its pick in the viewport.
 /// Keep the resolved index: a face point can lie on a boundary shared with another face.
 pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool) -> Option<Sel> {
@@ -17556,12 +17601,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
             }
             // The saved edges are the picks alone; whether their chains were rounded with them is
-            // kept as saved (#15939).
+            // kept as saved (#15939), and Tangent Chain shows it (#35655).
             if let FeatureKind::Fillet { tangent_chain, .. } | FeatureKind::Chamfer { tangent_chain, .. } = &f.kind {
                 d.extra.insert("tangent_chain".into(), json!(tangent_chain));
+                d.chain_applied = *tangent_chain;
             }
             if let Kind::Fillet { chain, ctype, distance2, angle, flip, .. } = &mut d.kind {
-                *chain = false;
+                *chain = d.chain_applied;
                 // An unequal chamfer: two distances, or a distance and an angle.
                 if let FeatureKind::Chamfer { distance2: d2, angle: a, flip: f, .. } = &f.kind {
                     if let Some(v) = d2 {
@@ -17758,7 +17804,6 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert(KEPT_START.into(), json!({"start": pt3(shown), "picks": kept_start_picks(&d.picked_edges)}));
                 }
             }
-            d.chain_applied = false;
             d
         }
         FeatureKind::Shell { faces, direction, tangent_chain, body, .. } => {
@@ -19392,6 +19437,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             new_body,
             draft,
             pull,
+            thickness_at,
             sketch,
             curves,
             thickness,
@@ -19439,6 +19485,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
+                at_support: *thickness_at == RibThicknessAt::Support,
                 flip: *flip,
                 direction,
                 vector,

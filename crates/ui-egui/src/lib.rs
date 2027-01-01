@@ -5019,8 +5019,10 @@ impl SolveApp {
             let _ = self.run_heavy(id, json!({}));
             return;
         }
-        // Auto Constrain solves the sketch many times over: off the window thread when slow.
-        if deferred::auto_constrains(id) {
+        // Check Mesh repairs a copy of the mesh, seconds on a large scan: off the window thread too.
+        // The run here then finds the report kept. Auto Constrain solves the sketch many times
+        // over: off the window thread when slow.
+        if id == "mesh.check" || deferred::auto_constrains(id) {
             if self.run_heavy(id, json!({})).is_err() {
                 self.restore_command_tab();
             }
@@ -7023,6 +7025,7 @@ impl SolveApp {
             self.fitted = true;
         }
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if self.cam.up != self.ui.up_axis {
             self.set_up_axis(self.ui.up_axis);
         }
@@ -7118,6 +7121,7 @@ impl SolveApp {
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if fresh_input {
             self.escape_owner = None;
             self.esc_handled = false;

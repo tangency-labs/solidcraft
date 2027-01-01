@@ -2371,7 +2371,7 @@ fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
     let undo = &mut app.session.undo;
     let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
     if let Some(from) = from {
-        undo.truncate(from + keep);
+        crate::undo_merge::fold_into(undo, from + keep);
     }
 }
 

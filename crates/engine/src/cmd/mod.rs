@@ -416,7 +416,7 @@ pub(crate) mod measure_sel;
 pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
-mod mesh;
+pub(crate) mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;

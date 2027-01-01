@@ -173,8 +173,8 @@ mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
-    Lids, OverHoles, PastTurn, StepCause, StepFailure,
+    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, roll_on_end, Carried, CarryOnBool,
+    CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
@@ -183,6 +183,7 @@ pub use resize::{
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
+pub use solidcore::blend::carried_face::EndRound;
 pub use solidcore::blend::fit_search::{
     candidate_under, fit_step, largest_that_fits, largest_that_fits_near, largest_that_serves,
     FitRefusal, FitSearch, FIT_CANDIDATES,
@@ -14858,6 +14859,64 @@ pub fn carried_without_ledge(
         .collect();
     kept.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(kept.into_iter().map(|(_, c)| c).collect())
+}
+
+/// A flat face of an edge that ends, in a straight sharp edge, before a round's ball touches it
+/// anywhere (the kernel's [`solidcore::blend::carried_face::PastEnd`], its face by index).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortFace {
+    /// The face's index.
+    pub face: usize,
+    /// How high the ledge is, at the least, that the round leaves along that end when it is built with
+    /// the face carried on.
+    pub ledge: f64,
+    /// Whether the ball needs the ends of both faces: [`carried_without_ledge`] then tells which one a
+    /// round can be carried on past.
+    pub both: bool,
+    /// The round whose ball rolls on that end and touches the other face, where that is certainly the
+    /// one asked for ([`roll_on_end`] joins it).
+    pub round: Option<EndRound>,
+}
+
+/// The flat faces of `body`'s edge at index `edge` in `order` that a round of `radius` leaves altogether
+/// (the kernel's [`solidcore::blend::carried_face::past_sharp_ends`]): its rail lies nowhere on them, so
+/// a round built with one carried on ([`carry_on`]) stands over that face's end by a ledge and is not the
+/// one asked for. A ledge no higher than [`EXTRUDE_TOLERANCE`](crate::prism::EXTRUDE_TOLERANCE), as far
+/// apart as two points of a profile are still one, is none, and its face is left out.
+///
+/// # Errors
+/// As [`carried_faces_ordered`].
+pub fn past_sharp_ends_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+) -> Result<Vec<ShortFace>> {
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("past_sharp_ends", &copy, |k, b| {
+        let Some(&e) = mapped.edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        let mut out = Vec::new();
+        for past in solidcore::blend::carried_face::past_sharp_ends(k, b, e, radius)? {
+            if past.ledge <= crate::prism::EXTRUDE_TOLERANCE {
+                continue;
+            }
+            let Some(face) = mapped.faces.iter().position(|&g| g == past.face) else {
+                return Ok(Err(Error::Exception));
+            };
+            out.push(ShortFace {
+                face,
+                ledge: past.ledge,
+                both: past.both,
+                round: past.round,
+            });
+        }
+        Ok(Ok(out))
+    })?
 }
 
 fn carried_faces_impl(
