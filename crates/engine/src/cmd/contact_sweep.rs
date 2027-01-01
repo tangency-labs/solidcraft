@@ -1975,6 +1975,11 @@ impl ContactGeometry {
                 .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
                 .map(|k| (k.2, k.3))
         }) {
+            // What took more than `most` is open to a short search, remembered or not: the work counted does
+            // not depend on the positions asked before.
+            if cost > most {
+                return Ok(None);
+            }
             if cost > budget.saturating_sub(*work) {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));

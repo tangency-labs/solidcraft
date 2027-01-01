@@ -418,6 +418,26 @@ fn a_paddle_in_its_cover_is_intersected_once_at_each_position() {
     }
 }
 
+/// A clear pair is searched in full where the volumes a position may ask for have run out. Back at that
+/// place with volumes left, it counts the short search alone, as if it had never been there.
+#[test]
+fn a_clear_pair_back_where_it_was_searched_in_full_counts_the_short_search() {
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+    let mut asked = |g: &ContactGeometry, degrees: f64, mut left: usize| {
+        drive(&mut s, json!(degrees));
+        let mut work = 0;
+        let depth = g.depth_unless_clear(0, &s.doc, &g.frames(&s).unwrap(), &mut work, usize::MAX, &mut left).unwrap();
+        (depth.map(|d| (d.lower.to_bits(), d.upper.to_bits())), work)
+    };
+    let alone = uncached(&g, |fresh| asked(fresh, 0.5, 1));
+    assert_eq!(alone, (None, super::QUICK_DEPTH_WORK));
+    let (_, in_full) = asked(&g, 0.5, 0);
+    assert!(in_full > super::QUICK_DEPTH_WORK, "{in_full}");
+    assert_eq!(asked(&g, 8.0, 1).0, None);
+    assert_eq!(asked(&g, 0.5, 1), alone);
+}
+
 /// The hits of `g` in `s` with every pair searched in full, and what that costs.
 fn hits_searched_in_full(g: &ContactGeometry, s: &Session) -> (Vec<Hit>, bool) {
     let frames = g.frames(s).unwrap();
@@ -503,7 +523,7 @@ fn a_pair_whose_intersection_fails_is_searched_in_full() {
         let (mut work, mut full_work) = (0, 0);
         let short = hit_bits(g.hits(&s, &mut work, usize::MAX, true)).unwrap();
         let full = uncached(&g, |fresh| {
-            g.depth(0, &fresh.frames(&s).unwrap(), &mut full_work, usize::MAX, None).unwrap();
+            fresh.depth(0, &fresh.frames(&s).unwrap(), &mut full_work, usize::MAX, None).unwrap();
             hits_searched_in_full(fresh, &s)
         });
         assert_eq!(short, full, "{degrees}");
