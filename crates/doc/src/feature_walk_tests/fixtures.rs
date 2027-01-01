@@ -14,7 +14,7 @@ fn geo_plane(chain: &str) -> Value {
 }
 
 fn along(chain: &str) -> Value {
-    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t")})
+    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t"), "distance": format!("{chain}.further")})
 }
 
 pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
@@ -245,6 +245,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
                 "orientation": {"direction": [0, 1, 0]}, "twist": "sweep.twist", "scale": "sweep.scale"}),
         ),
+        (
+            "sweep_square_to_faces",
+            json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
+                "orientation": {"faces": {"body": "B", "faces": [o, o], "angle": "sweep.angle"}}, "twist": "sweep.twist"}),
+        ),
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
@@ -256,7 +261,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "construction_plane_square_to_line",
             json!({"type": "construction_plane", "plane": {"type": "square_to_line",
-                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}}}),
+                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}, "distance": "square.distance"}}),
         ),
         ("split", json!({"type": "split", "body": "B", "plane": plane("split")})),
         ("split_line", json!({"type": "split", "body": "B", "plane": plane("split_line")})),
@@ -537,7 +542,16 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
+        "extrude"
+        | "extrude_thin"
+        | "revolve"
+        | "sweep"
+        | "sweep_options"
+        | "sweep_square_to_faces"
+        | "pipe"
+        | "coil"
+        | "cell_grid"
+        | "solid_sweep" => {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),

@@ -2,6 +2,8 @@
 //! [`solidcore::sweep::loft_rails`] and [`solidcore::sweep::section_blend`] behind ops. Ops
 //! converts and checks shapes and maps the kernel's refusals; it computes no geometry.
 
+use std::collections::BTreeMap;
+
 use solidcore::geom::geom_utility::p2::segment_segment_closest_point;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::surface::surface::Surface;
@@ -17,9 +19,10 @@ use solidcore::sweep::section_blend::{
 };
 use solidcore::sweep::stations::RailFit as KernelRailFit;
 use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::{Brep, FaceId};
 use solidcore::Vec3;
 
-use super::{making, parse, Curve, LoftEnd};
+use super::{making, parse, Curve, LoftEnd, Out, Traced};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
@@ -111,9 +114,9 @@ impl RailLoft {
     }
 }
 
-/// Where two rails' guided wire parameters pass each other in a span of a scale loft, as
-/// fractions of the span, asked before its stations are made. Unless the rails themselves are at
-/// one point there, the loft has no scale at that height ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
+/// Where two rails' guided wire parameters pass each other in a span of a loft, as fractions of
+/// the span, asked before its stations are made. Unless the rails themselves are at one point
+/// there, the loft has no size at that height, scaled or stretched ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
 /// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
 /// `curves` curves; `closed` says whether each section closes.
 ///
@@ -197,15 +200,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })
@@ -273,15 +268,7 @@ pub fn loft_rails_space(
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })
@@ -389,6 +376,117 @@ pub fn loft_side_planes(
         .collect()
 }
 
+/// Whether a two-rail loft loses a kept sizing direction over its whole height, before its
+/// stations are placed. The kernel's [`solidcore::sweep::loft_rails::loft_kept_direction_lost`]
+/// decides from the paired section curves and guided wire parameters (`ends[r]` on the first
+/// and last sections). A true result selects the turned construction, with no kept planes.
+///
+/// # Errors
+/// The kernel's invalid-input and cancellation errors.
+pub fn loft_kept_direction_lost(
+    sections: &[Vec<super::LoftCurve>],
+    ends: [[f64; 2]; 2],
+    closed: bool,
+    planes: &[SidePlane],
+) -> Result<bool> {
+    use solidcore::sweep::loft_rails::side_planes::SidePlane as KernelPlane;
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let planes: Vec<_> = planes
+        .iter()
+        .map(|p| KernelPlane {
+            origin: v(p.origin),
+            normal: v(p.normal),
+        })
+        .collect();
+    crate::session::run("loft_kept_direction_lost", |k| {
+        k.check_cancelled("sweep::loft_rails")?;
+        Ok(solidcore::sweep::loft_rails::loft_kept_direction_lost(
+            k, sections, ends, closed, &planes,
+        )
+        .map_err(refused))
+    })?
+}
+
+/// The kernel's exact guide contact events, with the same shorter-way wire interpolation
+/// as [`loft_kept_direction_lost`].
+///
+/// # Errors
+/// The kernel's invalid-input error for a count or guided parameter outside the section.
+pub fn guide_contact_stations(ends: &[[f64; 2]], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    solidcore::sweep::loft_rails::guide_contact_stations(ends, curves, closed).map_err(refused)
+}
+
+/// The even stations and the contact events as one rising list, and the contacts' places in it
+/// ([`solidcore::sweep::loft_rails::stations_with_contacts`]).
+#[must_use]
+pub fn stations_with_contacts(even: &[f64], contacts: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    solidcore::sweep::loft_rails::stations_with_contacts(even, contacts)
+}
+
+/// Skin placed rail stations on separate contact intervals, joining their common row curves.
+/// `contacts` contains interior row indices; the kernel gives each side its own tangent.
+/// `how` supplies the caps, end conditions and spacing, and `leaves` supplies the ordinary
+/// end derivatives where `how.ends` is free. No rail certificate is implied by this skin.
+///
+/// With the body, which columns of `rows` each of its record faces (in order) runs along: the
+/// places in a row of the curves it was swept from, ascending, none for a cap. It is the
+/// kernel's own account of the skin, so it holds on every piece, also one between two contacts
+/// that reaches neither end. `None` where the kernel has no account.
+///
+/// # Errors
+/// Invalid contact rows or curves, the kernel's skin and stitch errors, or a body that does
+/// not close when capped.
+pub fn skin_rail_stations(
+    rows: &[Vec<super::LoftCurve>],
+    contacts: &[usize],
+    how: &RailLoft,
+    leaves: [super::LoftLeave; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    let ends = if how.ends == [LoftEnd::Free; 2] {
+        super::leave_ends(leaves)
+    } else {
+        rail_ends(how.ends)?
+    };
+    let opts = RailLoftOptions {
+        cap: how.cap,
+        ends,
+        homogeneous_spacing: how.homogeneous_spacing,
+        ..RailLoftOptions::new(1e-4)
+    };
+    let made = crate::session::run(
+        "skin_rail_stations",
+        |k| -> solidcore::Result<Out<(Brep, Traced)>> {
+            let made = solidcore::sweep::loft_rails::skin_rail_stations(k, rows, contacts, &opts);
+            let made = match made {
+                Ok(made) => made,
+                Err(e) => return Ok(Err(refused(e))),
+            };
+            let skin = made.skin;
+            // a cap runs along no column
+            let caps = skin.start_faces.iter().chain(&skin.end_faces);
+            let columns = made.columns.map(|mut faces| {
+                faces.extend(caps.map(|f| (*f, Vec::new())));
+                faces
+            });
+            let expect = if how.cap {
+                Expect::SOLID
+            } else {
+                Expect::FACES
+            };
+            Ok(finish_closed(k, skin.brep, expect)?.map(|b| (b, columns)))
+        },
+    )?;
+    let (brep, columns) = made?;
+    let body = Body::new(brep);
+    let Some(columns) = columns else {
+        return Ok((body, None));
+    };
+    let (_, order) = body.to_record()?;
+    let mut columns: BTreeMap<FaceId, Vec<usize>> = columns.into_iter().collect();
+    let faces = order.faces.iter().map(|f| columns.remove(f)).collect();
+    Ok((body, faces))
+}
+
 /// A loft station's curves moved so that the points one or two guide rails guide land on them,
 /// as the kernel's railed loft moves its own stations
 /// ([`solidcore::sweep::loft_rails::move_rail_station`]): `pairs` holds each guided point with
@@ -467,6 +565,33 @@ pub fn loft_stations_fold_back(
 ) -> Result<LoftFold> {
     let normal = Vec3::new(normal[0], normal[1], normal[2]);
     solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
+}
+
+/// How far apart the volumes are that two placings of a span's stations sweep (`rows` and
+/// `others`, each its sections and stations in order), as a share of the second
+/// ([`solidcore::sweep::loft_rails::stations_apart`]); `None` where a row is not a polygon of
+/// single lines.
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_apart(
+    rows: &[Vec<super::LoftCurve>],
+    others: &[Vec<super::LoftCurve>],
+) -> Result<Option<f64>> {
+    solidcore::sweep::loft_rails::stations_apart(rows, others).map_err(refused)
+}
+
+/// The most two neighbouring stations turn about `normal` and change size by
+/// ([`solidcore::sweep::loft_rails::stations_step`]): each station given by the points its two
+/// rails guide, each with its rail's point. `None` where a station has no size.
+#[must_use]
+pub fn loft_stations_step(stations: &[[([f64; 3], [f64; 3]); 2]], normal: [f64; 3]) -> Option<f64> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let stations: Vec<_> = stations
+        .iter()
+        .map(|s| s.map(|(p, q)| (v(p), v(q))))
+        .collect();
+    solidcore::sweep::loft_rails::stations_step(&stations, v(normal))
 }
 
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
@@ -890,7 +1015,7 @@ fn closed_surface(
 
 /// The edges a chain names, by its body's record order or the body's own list.
 fn chain_edges(
-    b: &solidcore::topology::Brep,
+    b: &Brep,
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Vec<solidcore::topology::EdgeId>> {
@@ -918,7 +1043,7 @@ const fn end_order(c: Continuity) -> EndOrder {
 fn sheet_of(
     k: &mut solidcore::kernel::Kernel,
     surface: &Surface,
-) -> solidcore::Result<Result<solidcore::topology::Brep>> {
+) -> solidcore::Result<Result<Brep>> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     if let Err(e) =
         solidcore::blend::fillet_executive::api::create_face_from_surface(k, &mut b, surface)

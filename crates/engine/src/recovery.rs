@@ -369,6 +369,12 @@ fn base_is_dirty(s: &Session) -> bool {
 /// stored instead of deflated again; the bytes are the same either way.
 fn encode(doc: &Document, draft: Option<Draft>, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = draft.map(Draft::encode).transpose()?;
+    let mut doc = std::borrow::Cow::Borrowed(doc);
+    if let Some((kernel, kept)) = solidcraft_doc::kernel_stamp::of_a_copy(&doc) {
+        let copy = doc.to_mut();
+        (copy.kernel, copy.kept_on_solidcore) = (kernel, kept);
+    }
+    let doc = &*doc;
     Ok(match previous {
         Some(previous) => solidcraft_io::write_recovery_container_reusing(doc, draft.as_deref(), previous)?,
         None => solidcraft_io::write_recovery_container(doc, draft.as_deref())?,
@@ -393,6 +399,8 @@ pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) ->
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
     expected.take_visibility();
+    // It also settles which kernel the design runs on, which is no part of what was saved.
+    expected.runs_on = session.doc.runs_on.clone();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }
@@ -414,7 +422,13 @@ pub(crate) fn restore_validating(doc: Document, draft: Option<&[u8]>, path: Opti
     restore_draft(Session::opened_at_validating(doc, None, path, validation), draft)
 }
 
-pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
+/// The design of `session`, just opened, with the Form that was being edited, on the design's kernel.
+pub(crate) fn restore_draft(session: Session, draft: Option<&[u8]>) -> Result<Session> {
+    let runs_on = session.doc.runs_on.clone();
+    runs_on.run(|| restore_draft_there(session, draft))
+}
+
+fn restore_draft_there(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
     let base_dirty = if let Some(bytes) = draft {
         let (form, dirty) = Draft::restore(&session, bytes)?;
         session.active_component = form.authoring_component;
@@ -1405,6 +1419,8 @@ mod tests {
         wrong.name = "Different base".into();
         assert!(attach_draft(&mut staged, &wrong, &draft).is_err());
         assert!(attach_draft(&mut staged, &document, b"invalid draft").is_err());
+        // Opened on a kernel of its own, it is the same design still.
+        staged.opened_on(solidcraft_doc::kernel_stamp::RunsOn::only(solidcraft_kernel::held_kernel::WorkKernel::solidcore()));
         assert!(staged.forms_prototype.is_none());
         assert!(Arc::ptr_eq(&state, &staged.model.state()));
         assert!(!staged.is_dirty());

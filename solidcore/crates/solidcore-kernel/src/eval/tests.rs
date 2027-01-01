@@ -3200,3 +3200,175 @@ fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
         Some(false)
     );
 }
+
+/// A meridian arc measured from a start of its own is the same arc measured from the sphere's
+/// equator: every point stays where it was, and the angle is the latitude (or runs on past the
+/// pole), whichever way the circle runs. A circle beside the poles, off the centre or of another
+/// radius is no meridian.
+#[test]
+fn a_meridian_is_measured_from_the_equator() {
+    let on = tilted();
+    let sphere = Surface::Sphere {
+        frame: on.clone(),
+        radius: 6.0,
+    };
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let (o, x, y) = (v(on.origin), v(on.x_axis), v(on.y_axis));
+    let z = x.cross(y);
+    let arr = |a: Vec3| [a.x, a.y, a.z];
+    let circle = |centre: Vec3, a: Vec3, b: Vec3, radius: f64| Curve::Circle {
+        frame: Frame {
+            origin: arr(centre),
+            x_axis: arr(a),
+            y_axis: arr(b),
+        },
+        radius,
+    };
+    let out = x * det::cos(0.7) + y * det::sin(0.7);
+    for start in [-1.2, 0.3, 1.27, 2.9] {
+        let (s, c) = det::sin_cos(start);
+        let (at, along) = (out * c + z * s, z * c - out * s);
+        for way in [1.0, -1.0] {
+            let own = circle(o, at, along * way, 6.0);
+            let range = [0.0, 1.9];
+            let (label, [t0, t1]) = form::on_meridian(&own, range, &sphere, 1e-6).unwrap();
+            assert!((t1 - t0 - 1.9).abs() < 1e-14);
+            let (own, label) = (
+                CurveEval::new(&own).unwrap(),
+                CurveEval::new(&label).unwrap(),
+            );
+            for k in 0..=8 {
+                let t = 1.9 * f64::from(k) / 8.0;
+                let p = label.point(t0 + t).unwrap();
+                assert!(p.dist(own.point(t).unwrap()) < 1e-13 * 6.0);
+                assert!(((p - o).dot(z) - 6.0 * det::sin(t0 + t)).abs() < 1e-13 * 6.0);
+            }
+        }
+    }
+    let lean = (z + out * 1e-6).normalized().unwrap();
+    for off in [
+        circle(o, x, (y + z * 1e-6).normalized().unwrap(), 6.0),
+        circle(
+            o,
+            (x * -det::sin(0.7) + y * det::cos(0.7) + z * 1e-6)
+                .normalized()
+                .unwrap(),
+            lean,
+            6.0,
+        ),
+        circle(o + out * 1e-3, out, z, 6.0),
+        circle(o, out, z, 6.001),
+    ] {
+        assert!(form::on_meridian(&off, [0.0, 1.0], &sphere, 1e-6).is_none());
+    }
+}
+
+/// `spline_circle_centre_may_reach` never rules out a pick within reach of the centre the kernel
+/// reads a rational spline's circle with, down to arcs so short that three points hardly place it,
+/// and wherever the record is placed; it rules out picks well off a well-placed centre, straight
+/// splines and splines the kernel takes for no circle.
+#[test]
+fn a_spline_circles_centre_is_never_ruled_out_within_reach() {
+    use super::circle::spline_circle_centre_may_reach;
+    use crate::curve::ellipse::Ellipse;
+    use crate::curve::from_parameters::from_parameters;
+    let k = crate::kernel::Kernel::default();
+    let mut seed = 44908u64;
+    let mut unit = move || {
+        seed = seed
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let (mut circles, mut short, mut left_out) = (0, 0, 0);
+    for _ in 0..4000 {
+        let radius = det::powf(10.0, 4.0 * unit() - 1.0);
+        let turn = det::powf(10.0, -6.5 * unit()) * 2.5;
+        let from = TAU * unit();
+        let place = det::powf(10.0, 4.0 * unit());
+        let mut near =
+            |s: f64| Vec3::new(s * (unit() - 0.5), s * (unit() - 0.5), s * (unit() - 0.5));
+        let (o, x) = (near(place), near(1.0).normalized().unwrap());
+        let y = x.cross(near(1.0)).normalized().unwrap();
+        let on = |t: f64, r: f64| o + x * (r * det::cos(t)) + y * (r * det::sin(t));
+        let w = det::cos(0.5 * turn);
+        let row = |p: Vec3, w: f64| [p.x * w, p.y * w, p.z * w, w];
+        let rows = [
+            row(on(from, radius), 1.0),
+            row(on(from + 0.5 * turn, radius / w), w),
+            row(on(from + turn, radius), 1.0),
+        ];
+        let reach = 1e-3 * (1.0 + radius);
+        // The record placed by a move along `by`: the kernel reads the moved one.
+        let by = near(place);
+        let moved = rows.map(|h| {
+            [
+                h[0] + by.x * h[3],
+                h[1] + by.y * h[3],
+                h[2] + by.z * h[3],
+                h[3],
+            ]
+        });
+        let record = Curve::RationalSpline {
+            knots: knots.to_vec(),
+            homogeneous: moved.to_vec(),
+        };
+        let curve = from_parameters(&k, &record, [0.0, 1.0]).unwrap().curve;
+        let Some(circle) = Ellipse::is_nurb_curve_circle(&k, &curve, None).unwrap() else {
+            continue;
+        };
+        circles += 1;
+        short += usize::from(turn < 1e-4);
+        let centre = circle.canonical().position.origin();
+        for _ in 0..4 {
+            let p = centre + near(1.1 * reach);
+            let picks = [p - by, p];
+            assert!(
+                p.dist(centre) > reach
+                    || spline_circle_centre_may_reach(&knots, &rows, &picks, reach),
+                "radius {radius}, turn {turn}, {:e} off",
+                p.dist(centre)
+            );
+        }
+        // Where the arc is long enough to place its centre, the arc itself is out of its reach.
+        if turn > 1e-2 {
+            let p = on(from, radius) + by;
+            assert!(!spline_circle_centre_may_reach(
+                &knots,
+                &rows,
+                &[p - by],
+                reach
+            ));
+            left_out += 1;
+        }
+        // The same circle on a form of degree 3 is no circle to the kernel.
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| (a[i] + 2.0 * b[i]) / 3.0);
+        let raised = [
+            rows[0],
+            mid(rows[0], rows[1]),
+            mid(rows[2], rows[1]),
+            rows[2],
+        ];
+        let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        assert!(!spline_circle_centre_may_reach(
+            &cubic,
+            &raised,
+            &[centre - by],
+            reach
+        ));
+        // A straight spline is left out, by its rounding too.
+        let (a, b) = (on(from, radius), o);
+        let line = [row(a, 1.0), row(a + (b - a) * 0.37, 0.8), row(b, 1.0)];
+        assert!(!spline_circle_centre_may_reach(
+            &knots,
+            &line,
+            &[a, b],
+            reach
+        ));
+    }
+    assert!(
+        circles > 2000 && short > 500 && left_out > 500,
+        "{circles}, {short}, {left_out}"
+    );
+}

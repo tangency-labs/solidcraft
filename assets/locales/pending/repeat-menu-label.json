@@ -3,7 +3,7 @@
     "ui.repeat_command": "Repeat {command}"
   },
   "ar": {
-    "ui.repeat_command": "تكرار: {command}"
+    "ui.repeat_command": "تكرار {command}"
   },
   "he": {
     "ui.repeat_command": "חזרה על {command}"

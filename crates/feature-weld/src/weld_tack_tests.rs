@@ -2,8 +2,8 @@
 //! to end, one tack in the middle, a short joint, tacks that overlap in any order, a tack rounded
 //! past the end, input refused); the domes on a T joint, a thin stem, a butt joint and a tube
 //! standing on a plate against their volumes (the tube's tack meeting it along its length), the
-//! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
-//! refused; tacks on a joint found between two parts (as on its drawn path, and following the
+//! parts unchanged; picked points moved onto the joint or refused; a free curve tacked as a
+//! line is, broken paths refused; tacks on a joint found between two parts (as on its drawn path, and following the
 //! parts turned, moved and read back; a joint naming a third part refused); tacks bridging a gap
 //! with a notice (found or drawn, a butt's gap evenly, following the parts moved), the gap the
 //! parts' distance wherever the path is drawn, a tack held at its place where the gap widens along
@@ -75,6 +75,19 @@ fn count_and_length_run_from_end_to_end_and_one_tack_sits_in_the_middle() {
     assert_eq!(spans, vec![[90.0, 110.0]]);
 }
 
+/// B49-8: a row whose last tack ends a rounding past the joint's end (3 · (96.3 / 3) + 10 against 106.3)
+/// is not told cut, nor tacks end to end (20 long every 20) told to overlap.
+#[test]
+fn a_row_that_ends_at_the_joint_s_end_is_not_told_cut() {
+    for count in [4, 7] {
+        let (spans, notices) = tack_spans(106.3, &TackPlacement::Count { count, length: 10.0 }).unwrap();
+        assert_eq!(spans.len(), count);
+        assert!(notices.is_empty(), "{count}: {notices:?}");
+    }
+    let (spans, notices) = tack_spans(100.0, &TackPlacement::Pitch { length: L, pitch: 20.0 }).unwrap();
+    assert_eq!((spans.len(), notices.len()), (5, 0), "{notices:?}");
+}
+
 #[test]
 fn a_joint_shorter_than_a_tack_gets_one_tack_cut_to_it() {
     let (spans, notices) = tack_spans(15.0, &TackPlacement::Pitch { length: L, pitch: 50.0 }).unwrap();
@@ -91,9 +104,9 @@ fn tacks_closer_than_their_length_overlap_with_a_notice() {
 
 #[test]
 fn overlaps_are_found_whatever_the_order_of_the_tacks() {
-    let (_, notices) = clip(200.0, vec![[150.0, 170.0], [30.0, 50.0]]);
+    let (_, notices) = clip([0.0, 200.0], vec![[150.0, 170.0], [30.0, 50.0]]);
     assert!(notices.is_empty(), "{notices:?}");
-    let (spans, notices) = clip(300.0, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
+    let (spans, notices) = clip([0.0, 300.0], vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
     assert_eq!(spans, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
     assert_eq!(notices, vec![TackNotice::Overlap { tack: 0 }, TackNotice::Overlap { tack: 2 }]);
 }
@@ -166,6 +179,86 @@ fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
     }
 }
 
+/// Tacks of one length along a joint are one tack moved, along a line and round a ring: each is the one
+/// built there on its own. Round a rod cut off flat at y = 3 the first and the last tack (their middles
+/// half a radian from the ring's ends, at y = 4.8) reach that flat, 1.8 off, where the rod does not run on
+/// alike: they are built from what is there, with more room than the middle one has.
+#[test]
+fn tacks_after_the_first_are_the_first_one_moved() {
+    let (plate, stem, path) = tee(8.0);
+    let tee_joint = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let base = bx([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]);
+    let rod = cylinder(Vec3::from([0.0, 0.0, 0.0]), Vec3::from([0.0, 0.0, 1.0]), 10.0, 30.0).unwrap();
+    // (turned a quarter back: the rod's own seam, 35 degrees round it, lies under no tack. It splits the wall
+    // it crosses in two faces, and a moved tack brings that line along)
+    let rod = solidcraft_kernel::transform_matrix(&rod, affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -FRAC_PI_2).unwrap()).unwrap();
+    let flat = Plane::from_normal([0.0, 3.0, 0.0].into(), [0.0, 1.0, 0.0]).unwrap();
+    let cut = half_space(&rod, &flat, true).unwrap().0.unwrap();
+    let ring = |rod| TackJoint {
+        path: vec![Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 10.0, start: 0.0, end: PI }],
+        faces: [(&base, face_at(&base, [30.0, 30.0, 0.0])), (rod, face_at(rod, [0.0, 10.0, 15.0]))],
+    };
+    let tol = profiles::zone_tolerance().unwrap();
+    for (joint, length, whole) in [(tee_joint, L, true), (ring(&rod), 10.0, true), (ring(&cut), 10.0, false)] {
+        let tacks = tack_weld(&joint, &TackPlacement::Count { count: 3, length }).unwrap();
+        let path = Path::new(&joint.path, tol).unwrap();
+        for (i, b) in tacks.bodies.iter().enumerate() {
+            let s = length / 2.0 + i as f64 * (path.length - length) / 2.0;
+            // (nothing is kept outside `tack_weld`: this one is built)
+            let alone = dome(&joint, &path, i, s, length, RADIUS, tol, true).unwrap().0;
+            assert!((vol(b) - vol(&alone)).abs() <= 1e-5 * vol(&alone), "tack {i}: {} against {}", vol(b), vol(&alone));
+            assert_eq!(b.face_count(), alone.face_count(), "tack {i}");
+            let (got, want) = (b.exact_bounds().unwrap(), alone.exact_bounds().unwrap());
+            for (g, w) in [(got.min, want.min), (got.max, want.max)] {
+                assert!([g.x - w.x, g.y - w.y, g.z - w.z].iter().all(|d| d.abs() <= 1e-4), "tack {i}: {got:?} against {want:?}");
+            }
+        }
+        let [first, middle, _] = [0, 1, 2].map(|i| vol(&tacks.bodies[i]));
+        assert_eq!((first - middle).abs() <= 1e-5 * middle, whole, "{first} and {middle}");
+    }
+}
+
+/// B26-7: a tack on two 60 x 4 pipes butted end to end, outside and in the bore, is the dome cut by the
+/// one round wall they make: the same body as cut by the two pipes, `RADIUS` off the wall at its middle
+/// (34.243 and 21.757 from the axis), and not through the wall. A hole within its reach, or a gap, leaves
+/// the pipes to cut it.
+#[test]
+fn a_tack_on_a_pipe_butt_is_cut_by_one_wall() {
+    let up = [0.0, 0.0, 1.0];
+    let rod = |z: f64, r: f64, h: f64| cylinder([0.0, 0.0, z].into(), up.into(), r, h).unwrap();
+    let less = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let pipe = |z: f64| less(&rod(z, 30.0, 50.0), &rod(z - 1.0, 26.0, 52.0));
+    let (below, above) = (pipe(-50.0), pipe(0.0));
+    let drill = cylinder([20.0, 0.0, 4.0].into(), [1.0, 0.0, 0.0].into(), 2.0, 20.0).unwrap();
+    let drilled = less(&above, &drill);
+    let tol = profiles::zone_tolerance().unwrap();
+    for (r, top) in [(30.0, 30.0 + RADIUS), (26.0, 26.0 - RADIUS)] {
+        // (10 along the arc's middle at x = r)
+        let arc = Curve::Arc { center: [0.0; 3], axis: up, reference: [1.0, 0.0, 0.0], radius: r, start: -1.0, end: 1.0 };
+        let on = |upper| TackJoint {
+            path: vec![arc.clone()],
+            faces: [(&below, face_at(&below, [r, 0.0, -25.0])), (upper, face_at(upper, [r, 0.0, 25.0]))],
+        };
+        let joint = on(&above);
+        let path = Path::new(&joint.path, tol).unwrap();
+        let built = |joint: &TackJoint, quick: bool| dome(joint, &path, 0, r, 15.0, RADIUS, tol, quick).unwrap().0;
+        let (wall, pipes) = (built(&joint, true), built(&joint, false));
+        assert!((vol(&wall) - vol(&pipes)).abs() <= 1e-5 * vol(&pipes), "{} against {}", vol(&wall), vol(&pipes));
+        assert_eq!(wall.lumps().unwrap().len(), 1);
+        let side = |x: f64| wall.classify_point([x, 0.0, 0.0].into()).unwrap();
+        let hair = 0.01 * (top - r).signum();
+        assert_eq!([r + hair, r - hair, top - hair, top + hair].map(|x| side(x) == PointClass::Inside), [true, false, true, false]);
+
+        let station = |joint: &TackJoint| {
+            let out = [(top - r).signum(), 0.0, 0.0];
+            let p = [r, 0.0, 0.0];
+            let at = Station { p, t: [0.0, 1.0, 0.0], into: out, side: up, feet: [p; 2], normals: [out; 2], flat: [false; 2] };
+            flush_wall(joint, &at, &[joint.faces[0].0, joint.faces[1].0], [7.5 + tol, 0.0], tol).is_some()
+        };
+        assert!(station(&joint) && !station(&on(&drilled)), "the hole's wall is 2 off the joint");
+    }
+}
+
 /// A bevelled plate lies behind its bevel's plane though its box does not: read by its vertices.
 #[test]
 fn a_bevelled_plate_lies_behind_its_bevel_by_its_vertices() {
@@ -209,6 +302,20 @@ fn a_tack_on_a_butt_joint_is_half_a_dome() {
     };
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
     near(vol(&tacks.bodies[0]), 2.0 * quarter(L), "the tack across the seam");
+}
+
+/// B39-10: a square cut along its diagonal, the line a hair off two of its corners by rounding,
+/// either way, leaves the three corners of half of it, no fourth beside one of them.
+#[test]
+fn a_section_cut_through_its_corners_has_no_side_of_no_length() {
+    let square = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    for off in [-1e-15, 0.0, 1e-15] {
+        for turn in [-1e-16, 1e-16] {
+            let half = clip_to_half_plane(&square, [k + turn, k - turn], [off, 0.0], 1e-5);
+            assert_eq!(half, [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], "off {off}, turned {turn}");
+        }
+    }
 }
 
 /// Across a root gap the faces' planes miss the dome's axis (no `wedge`), so the ellipsoid is cut
@@ -270,13 +377,24 @@ fn tacks_follow_a_tube_standing_on_a_plate() {
 }
 
 #[test]
-fn free_form_and_broken_paths_are_refused() {
-    let (plate, stem, _) = tee(8.0);
+fn a_free_curve_takes_tacks_as_a_line_does_and_broken_paths_are_refused() {
+    let (plate, stem, path) = tee(8.0);
+    // the joint's own line as one cubic: the same tacks, by pitch and at a point 25 along
+    let points = [-100.0, -40.0, 60.0, 100.0].map(|x| [x, -4.0, 0.0, 1.0]).to_vec();
+    let free = vec![Curve::Nurbs { degree: 3, points, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] }];
+    let own = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+    let at = TackPlacement::Points { length: L, points: vec![[-75.0, -4.0, 0.0]] };
+    for placement in [TackPlacement::Pitch { length: L, pitch: 50.0 }, at] {
+        let lay = |path: &[Curve]| tack_weld(&TackJoint { path: path.to_vec(), faces: own }, &placement).unwrap();
+        let (line, free) = (lay(&path), lay(&free));
+        assert_eq!((free.bodies.len(), free.notices.len()), (line.bodies.len(), 0));
+        for (a, b) in free.places.iter().zip(&line.places) {
+            assert!((0..2).all(|k| len(sub(a[k], b[k])) < 1e-4), "{a:?} {b:?}");
+        }
+        free.bodies.iter().for_each(|tack| near(vol(tack), quarter(L), "a tack on a free curve"));
+    }
     let faces = [(&plate, 0), (&stem, 0)];
-    let spline = Curve::Nurbs { degree: 1, points: vec![[0.0, -4.0, 0.0, 1.0], [10.0, -4.0, 0.0, 1.0]], knots: vec![0.0, 0.0, 1.0, 1.0] };
     let placement = TackPlacement::Count { count: 1, length: L };
-    let got = tack_weld(&TackJoint { path: vec![line([-10.0, -4.0, 0.0], [0.0, -4.0, 0.0]), spline], faces }, &placement);
-    assert!(matches!(got, Err(TackRefusal::NotLineOrArc { piece: 1 })), "{got:?}");
     let broken = vec![line([-50.0, -4.0, 0.0], [0.0, -4.0, 0.0]), line([1.0, -4.0, 0.0], [50.0, -4.0, 0.0])];
     let got = tack_weld(&TackJoint { path: broken, faces }, &placement);
     assert_eq!(got.err(), Some(TackRefusal::Invalid("joint pieces that do not meet end to end")));
@@ -422,6 +540,108 @@ fn a_gap_wider_than_the_tack_or_a_part_reaching_into_the_other_is_refused() {
     let joint = TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, -1.0])).unwrap();
     let got = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L });
     assert!(matches!(got, Err(TackRefusal::Gap { tack: 0, gap, .. }) if (gap + 1.0).abs() < 1e-6), "{got:?}");
+}
+
+/// W538: a post 40 square on a plate, a tack of 10 with its middle on the corner of two sides of its foot. It bends
+/// round it: the quarter ellipsoid cut in half there, and between the halves an eighth of the ball of radius r,
+/// 1/6 π r³; from 15 along the first side to 5 up the second. The post 0.5 off the plate (W679): the same round the
+/// middle of the gap, c = 0.25 over the plate, and down to it: ½ π 5 r (⅔ r + c - c³ / 3r²) and ¼ π (⅔ r³ + r² c - c³ / 3),
+/// 146.08; the gap is told. A foot cut askew, 0.5 off at that side and 4.5 at the far one: not bent, but whole on
+/// the first side, 5 back, and told.
+#[test]
+fn a_tack_over_a_foot_s_corner_bends_round_it_or_is_told_w538() {
+    let plate = bx([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    let floor = face_at(&plate, [0.0, -35.0, 0.0]);
+    let tack = |z: f64, far: f64| {
+        let foot = [[-20.0, z], [20.0, far], [20.0, 60.0], [-20.0, 60.0]].map(|[y, z]| [-20.0, y, z]);
+        let sides: Vec<Curve> = (0..4).map(|k| line(foot[k], foot[(k + 1) % 4])).collect();
+        let post = profiles::extrude_curves(&sides, [1.0, 0.0, 0.0], 40.0, true).unwrap();
+        let side = |start: [f64; 3], end: [f64; 3], on: [f64; 3]| {
+            (TackJoint { path: vec![line(start, end)], faces: [(&plate, floor), (&post, face_at(&post, on))] }, false)
+        };
+        let corner = [20.0, -20.0, z];
+        let round = [side([-20.0, -20.0, z], corner, [0.0, -20.0, 30.0]), side(corner, [20.0, 20.0, far], [20.0, 0.0, 30.0])];
+        tacks_at(&round[0].0, &round, (vec![[35.0, 45.0]], Vec::new()), RADIUS).unwrap()
+    };
+    let bent = tack(0.0, 0.0);
+    assert!(bent.notices.is_empty(), "{:?}", bent.notices);
+    let want = quarter(10.0) + PI * RADIUS.det_powi(3) / 6.0;
+    assert!((vol(&bent.bodies[0]) - want).abs() < 1e-4 * want, "{} for {want}", vol(&bent.bodies[0]));
+    let b = bent.bodies[0].exact_bounds().unwrap();
+    let is = |got: f64, want: f64| assert!((got - want).abs() < 1e-3, "{got} for {want}: {b:?}");
+    is(b.min.x, 15.0);
+    is(b.max.x, 20.0 + RADIUS);
+    is(b.min.y, -20.0 - RADIUS);
+    is(b.max.y, -15.0);
+    is(b.min.z, 0.0);
+    is(b.max.z, RADIUS);
+    let [p, q] = bent.places[0];
+    assert!(len(sub(p, [15.0, -20.0, 0.0])) < 1e-6 && len(sub(q, [20.0, -15.0, 0.0])) < 1e-6, "{p:?} {q:?}");
+    let off = tack(0.5, 0.5);
+    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 0.5).abs() < 1e-6), "{:?}", off.notices);
+    let (r, c) = (RADIUS, 0.25_f64);
+    let want = PI / 2.0 * 5.0 * r * (2.0 * r / 3.0 + c - c.det_powi(3) / (3.0 * r * r))
+        + PI / 4.0 * (2.0 * r.det_powi(3) / 3.0 + r * r * c - c.det_powi(3) / 3.0);
+    assert!((vol(&off.bodies[0]) - want).abs() < 1e-4 * want, "{} for {want}", vol(&off.bodies[0]));
+    let b = off.bodies[0].exact_bounds().unwrap();
+    assert!(b.min.z.abs() < 1e-6 && (b.max.z - c - r).abs() < 1e-3 && (b.min.y + 20.0 + r).abs() < 1e-3, "{b:?}");
+    let off = tack(0.5, 4.5);
+    let told = |n: &TackNotice| matches!(n, TackNotice::NotRound { tack: 0, by: Some(by) } if (by - 5.0).abs() < 1e-9);
+    assert!(off.notices.iter().any(told), "{:?}", off.notices);
+    let b = off.bodies[0].exact_bounds().unwrap();
+    assert!((b.min.x - 10.0).abs() < 1e-3 && (b.max.x - 20.0).abs() < 1e-3, "{b:?}");
+}
+
+/// W679: the post above with its side at x 20 leaning, the tack as before over the corner of an upright side and that
+/// one. Between plate and wall lie 90° + `lean`: half of ⅔ 5 r² (π / 2 + `lean`) beside it, half of 30 π beside the
+/// upright one, 1/6 π r³ outside. Leaning out by 30°, 118.53; leaning in, 149.94 and the little of the first side's
+/// dome over the second's beside the post's edge, 150.06 summed on a fine grid.
+/// A post 3 square with a tack of 15 round it, 12: 11.95 long, told. Sides 3 √2 high, ⅓ π 5.975 18, and outside the
+/// corners 1.5 and 4.5 from its middle 1/6 π h³, h = 3 √2 √(1 - (s / 5.975)²): 207.93.
+#[test]
+fn a_tack_bends_round_a_leaning_wall_and_all_round_a_small_post_w679() {
+    let plate = bx([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    let floor = face_at(&plate, [0.0, -35.0, 0.0]);
+    for (lean, want) in [(-30.0_f64, 118.53), (30.0, 150.06)] {
+        let out = |z: f64| 20.0 - z * lean.to_radians().det_tan();
+        let front = [[-20.0, 0.0], [20.0, 0.0], [out(30.0), 30.0], [-20.0, 30.0]].map(|[x, z]| [x, -20.0, z]);
+        let sides: Vec<Curve> = (0..4).map(|k| line(front[k], front[(k + 1) % 4])).collect();
+        let post = profiles::extrude_curves(&sides, [0.0, 1.0, 0.0], 40.0, true).unwrap();
+        let side = |start: [f64; 3], end: [f64; 3], on: [f64; 3]| {
+            (TackJoint { path: vec![line(start, end)], faces: [(&plate, floor), (&post, face_at(&post, on))] }, false)
+        };
+        let corner = [20.0, -20.0, 0.0];
+        let round = [side([-20.0, -20.0, 0.0], corner, [0.0, -20.0, 15.0]), side(corner, [20.0, 20.0, 0.0], [out(15.0), 0.0, 15.0])];
+        let got = tacks_at(&round[0].0, &round, (vec![[35.0, 45.0]], Vec::new()), RADIUS).unwrap();
+        assert!(got.notices.is_empty(), "{lean}: {:?}", got.notices);
+        let v = vol(&got.bodies[0]);
+        assert!((v - want).abs() < 1e-3 * want, "{lean}: {v} for {want}");
+        assert!(got.bodies[0].exact_bounds().unwrap().min.z > -1e-6, "{lean}: in the plate");
+    }
+    let post = bx([0.0; 3], [3.0, 3.0, 40.0]);
+    let at = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 3.0, 0.0], [0.0, 3.0, 0.0]];
+    let on = [[1.5, 0.0, 20.0], [3.0, 1.5, 20.0], [1.5, 3.0, 20.0], [0.0, 1.5, 20.0]];
+    let round = [0, 1, 2, 3]
+        .map(|k| (TackJoint { path: vec![line(at[k], at[(k + 1) % 4])], faces: [(&plate, floor), (&post, face_at(&post, on[k]))] }, false));
+    let got = tacks_at(&round[0].0, &round, (vec![[-6.0, 9.0]], Vec::new()), RADIUS).unwrap();
+    assert!(matches!(got.notices[..], [TackNotice::Cut { tack: 0, length }] if (length - 11.95).abs() < 1e-9), "{:?}", got.notices);
+    let outside = |s: f64| PI / 6.0 * (RADIUS * (1.0 - (s / 5.975) * (s / 5.975)).sqrt()).det_powi(3);
+    let want = PI / 3.0 * 5.975 * 18.0 + 2.0 * (outside(1.5) + outside(4.5));
+    assert!((vol(&got.bodies[0]) - want).abs() < 1e-3 * want, "{} for {want}", vol(&got.bodies[0]));
+}
+
+/// W679 (check10-rows-tacks.md): two bars 4 wide end to end, a tack of 10 on the top side, the bottom one the only other: it
+/// bends to none and is laid 4 long, told so once. It was told cut to 7.95, the two sides together, as well.
+#[test]
+fn a_tack_longer_than_a_splice_s_two_sides_is_told_cut_once_w679() {
+    let (a, b) = (bx([-20.0, 0.0, 0.0], [0.0, 4.0, 5.0]), bx([0.0, 0.0, 0.0], [20.0, 4.0, 5.0]));
+    let side = |z: f64| {
+        let faces = [(&a, face_at(&a, [-10.0, 2.0, z])), (&b, face_at(&b, [10.0, 2.0, z]))];
+        TackJoint { path: vec![line([0.0, 0.0, z], [0.0, 4.0, z])], faces }
+    };
+    let round = [(side(5.0), false), (side(0.0), true)];
+    let got = tacks_at(&round[0].0, &round, (vec![[-3.0, 7.0]], Vec::new()), RADIUS).unwrap();
+    assert!(matches!(got.notices[..], [TackNotice::Cut { tack: 0, length }] if (length - 4.0).abs() < 1e-9), "{:?}", got.notices);
 }
 
 /// T216: tacks across the gap of a stem lifted 1 off its plate follow both parts turned 37° about

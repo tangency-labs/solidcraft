@@ -342,6 +342,50 @@ fn world_cache_requires_exact_design_model_pending_and_author_context() {
     );
 }
 
+/// A drawing places nothing, so the bodies placed for a design stand for it with its drawings edited
+/// (#32755): through two edits before a command ends, and when the command is taken back, none is placed
+/// again. What keeps them lets go of the edited design before it changes, so the next edit of the design
+/// is made in place (#7502), and its bodies are then placed where it puts them.
+#[test]
+fn an_edited_drawing_keeps_the_placed_bodies_and_the_next_edit_in_place() {
+    use crate::tests::{WORLDS_PLACED, doc_copies};
+    let mut session = Session::default();
+    let part = run(&mut session, "component.create", json!({"name":"Part","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Block"}));
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":part,"translate":[10,0,0],"capture":true}));
+    run(&mut session, "drawing.create", json!({}));
+    let rename = |session: &mut Session, name: &str| {
+        let renamed = session.edit_drawing("test", |drawing| {
+            drawing.name = name.into();
+            Ok(())
+        });
+        renamed.unwrap();
+    };
+    let (before, world) = (session.doc.clone(), session.world_state().unwrap());
+    WORLDS_PLACED.take();
+    for name in ["First", "Second"] {
+        rename(&mut session, name);
+        assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()), "{name}: the bodies were placed again");
+    }
+    session.doc = before;
+    assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()), "taken back: the bodies were placed again");
+    assert_eq!(WORLDS_PLACED.take(), 0);
+
+    rename(&mut session, "Third");
+    doc_copies::take();
+    let at = Arc::as_ptr(&session.doc);
+    let moved = session.doc_mut().occurrences.iter_mut().find(|occurrence| occurrence.id == part).unwrap();
+    moved.transform[3][0] = 25.0;
+    assert_eq!((doc_copies::take(), Arc::as_ptr(&session.doc)), (0, at), "the next edit of the design is made in place");
+    let block = session.world_state().unwrap().bodies.iter().find(|b| b.source_name.as_deref() == Some("Block")).unwrap().clone();
+    let corner = block.mesh().bounds().min;
+    let off = [corner.x - 25.0, corner.y, corner.z];
+    assert!(off.iter().all(|d| d.abs() < 1e-9), "{corner:?}");
+    assert_fresh_world(&session);
+    assert_eq!(WORLDS_PLACED.take(), 1);
+}
+
 #[test]
 fn adopted_scratch_keeps_its_warm_geometry_and_history_stages_invalidate_it() {
     let mut session = Session::default();
@@ -660,4 +704,27 @@ fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodi
     assert!(!active_b.body.holds_kernel_form(), "background release must drop active WorldCache kernel forms");
     assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
     assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");
+}
+
+#[test]
+fn joined_forty_mm_extrude_cap_takes_a_following_sketch_in_a_part() {
+    let mut session = Session::default();
+    run(&mut session, "component.create", json!({"name":"Part"}));
+    run(&mut session, "solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"}));
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Sketch1"}));
+    run(&mut session, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"distance":40,"operation":"join","targets":["Body1"]}));
+    // Untapered positive 40 mm join, as in #9050. Its cap is z=40,
+    // normal +Z, regardless of how the join labels its provenance.
+    // The sole body's cap contains this interior point. A point-only pick avoids assuming
+    // a face index after the join; an explicit body pick would require that index too.
+    let created = run(&mut session, "sketch.create", json!({"plane":{"face":[10,5,40]},"name":"Sketch3"}));
+    assert_eq!(created["attachment"], "exact_face");
+    run(&mut session, "sketch.finish", json!({}));
+    let id = created["sketch"].as_u64().unwrap();
+    let state = session.model.state();
+    let plane = &state.sketch(id).unwrap().plane;
+    assert!((plane.origin.z - 40.).abs() < 1e-7);
+    assert!(plane.normal().dot(Vec3::new(0., 0., 1.)) > 1. - 1e-9);
 }
