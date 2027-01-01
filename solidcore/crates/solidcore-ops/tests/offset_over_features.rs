@@ -829,11 +829,12 @@ fn a_wall_moves_beside_bosses_with_rounded_edges() {
         let e = solidcore_ops::pick::edges(b, &[at], 1e-6).unwrap().unwrap()[0];
         blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
     };
+    // (each circle is picked away from its +x point, where the cylinder's seam ends on it)
     let tube = [[0.0, 1.0, -20.0]];
     let mut failed = Vec::new();
     for (what, at) in [
-        ("a rounded mouth", [7.346, 24.0, TOP + 5.0]),
-        ("a rounded foot", [8.346, 24.0, TOP]),
+        ("a rounded mouth", [6.946, 24.8, TOP + 5.0]),
+        ("a rounded foot", [7.546, 25.6, TOP]),
     ] {
         let mut b = walled_boss(WALL, 24.0, (2.0, 5.0), &tube);
         for (tool, op) in [
@@ -863,7 +864,7 @@ fn a_wall_moves_beside_bosses_with_rounded_edges() {
     for wall in [WALL, 16.5] {
         let y = wall + 7.7;
         let b = walled_boss(wall, y, (1.0, 0.4), &[[0.0, 0.5, 0.2]]);
-        round(&b, [6.846, y, TOP + 0.4], 0.1);
+        round(&b, [6.646, y + 0.4, TOP + 0.4], 0.1);
         round_foot(&b, wall, 6.0).unwrap();
         if let Ok(b) = moved(b, [1.0, wall, 18.5], 5.0) {
             let in_hole = b.classify_point([6.346, y, TOP + 0.3]).unwrap();
