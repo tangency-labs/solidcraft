@@ -8,7 +8,8 @@
 //!
 //! Not upstream, as [`super::section`]. Deviations: none (no upstream counterpart). No recursion.
 
-use super::profile::{halves, height, on_seg, point_of, to_world, Region2, Seg2, H2};
+use super::near_boxes::{BoxTree, PlaneBox};
+use super::profile::{halves, height, on_seg, point_of, to_world, Loop2, Region2, Seg2, H2};
 use super::read::{planar_pieces, Run};
 use super::sheet::READ_WORK;
 use crate::error::{EntityRef, Result, SolidError};
@@ -17,8 +18,9 @@ use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
 use crate::query::brep::BrepClassifier;
+use crate::query::edge_turn::convex_along;
 use crate::topology::brep::p1 as brep1;
-use crate::topology::{edge, Brep};
+use crate::topology::{edge, Brep, EdgeId};
 
 const OP: &str = "prism::section::plane_section_regions";
 
@@ -39,6 +41,11 @@ const CURVE_TOL: f64 = 1.0e-6;
 /// plane cuts near its top a probe is nearer to the ball than that.
 const PROBE_TOL: f64 = 1.0e-9;
 
+/// Two faces that meet within this angle (radians) of running on into each other say nothing of
+/// what is beyond their edge ([`beyond_edge`]): a face taken to lie in the plane may lean
+/// off it a little.
+const FLAT_TURN: f64 = 0.1;
+
 /// One curve of the section, and whether the plane may only meet the boundary there, so that
 /// its sides need looking at.
 #[derive(Clone, Debug)]
@@ -49,13 +56,42 @@ pub(super) struct Candidate {
     pub in_doubt: bool,
 }
 
+/// One of a body's edges lying in the plane.
+#[derive(Clone, Debug)]
+pub(super) struct PlaneEdge {
+    /// The edge, or a piece of it, in the plane's frame.
+    pub seg: Seg2,
+    /// The edge.
+    pub edge: EdgeId,
+}
+
+/// Whether there is material beyond edge `e` of `b`, off that one of its two faces that lies in
+/// the plane: the material fills less than a straight angle at a convex edge, so the face's plane
+/// leaves it there, and more at a concave one. `None` where the edge's turn is not decided.
+///
+/// # Errors
+///
+/// A cancelled evaluation's, or one's not ported.
+fn beyond_edge(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<bool>> {
+    match convex_along(k, b, e, FLAT_TURN) {
+        Ok(convex) => Ok(convex.map(|c| !c)),
+        Err(stop) if stop.is_unported_or_cancelled() => Err(stop),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `b`'s edges lying in `frame`'s plane (their ends within `tol` of it and their quarter points
 /// within the edge's own tolerance too), read in the frame. One not read exactly is left out.
 ///
 /// # Errors
 ///
 /// Those of the topology walk and of evaluating an edge's curve.
-pub(super) fn edges_in_plane(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Vec<Seg2>> {
+pub(super) fn edges_in_plane(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+) -> Result<Vec<PlaneEdge>> {
     let mut out = Vec::new();
     let mut work = READ_WORK;
     'edges: for e in brep1::edges(b, None)? {
@@ -86,7 +122,8 @@ pub(super) fn edges_in_plane(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> R
             forward: true,
             ends: [curve.evaluate_point(k, from)?, curve.evaluate_point(k, to)?],
         };
-        out.extend(planar_pieces(k, &run, frame, wide, &mut work, true).unwrap_or_default());
+        let pieces = planar_pieces(k, &run, frame, wide, &mut work, true).unwrap_or_default();
+        out.extend(pieces.into_iter().map(|seg| PlaneEdge { seg, edge: e }));
     }
     Ok(out)
 }
@@ -197,6 +234,42 @@ impl Piece {
     }
 }
 
+/// Curves of the plane, found by where they are.
+struct Pieces<'p> {
+    list: Vec<&'p Piece>,
+    tree: BoxTree,
+}
+
+impl<'p> Pieces<'p> {
+    fn new(list: Vec<&'p Piece>) -> Self {
+        let boxes: Vec<PlaneBox> = list.iter().map(|p| PlaneBox::of_spans(&p.spans)).collect();
+        Self {
+            list,
+            tree: BoxTree::new(&boxes),
+        }
+    }
+
+    /// The curves `piece` lies on ([`Piece::lies_on`]), by their places in the list.
+    fn under(&self, piece: &Piece, tol: f64) -> Vec<usize> {
+        // a point within `tol` of an arc's circle and of its ends' directions is within twice
+        // `tol` of the arc
+        let place = PlaneBox::around(piece.seg.point_at(0.25), 2.0 * tol);
+        let mut found = self.tree.meeting(&place);
+        found.retain(|&i| self.list.get(i).is_some_and(|o| piece.lies_on(o, tol)));
+        found
+    }
+
+    /// Every curve but `own` that may come within `reach` of `p`, and maybe some that don't.
+    fn near(&self, p: Point2, reach: f64, own: usize) -> Vec<&'p Piece> {
+        self.tree
+            .meeting(&PlaneBox::around(p, reach))
+            .into_iter()
+            .filter(|&i| i != own)
+            .filter_map(|i| self.list.get(i).copied())
+            .collect()
+    }
+}
+
 /// Where a curve is probed ([`Piece::probe`]).
 struct Probe {
     at: Point2,
@@ -246,12 +319,15 @@ fn spans_come_near(spans: &[Vec<H2>], p: Point2, reach: f64) -> bool {
     false
 }
 
-/// `seg` cut at those of `at` that lie on it away from its ends, in its own direction. A
-/// free-form segment is not cut.
-fn split(seg: &Seg2, at: &[Point2], tol: f64) -> Vec<Seg2> {
+/// `seg` cut at those of `at` (with the tree of their boxes) that lie on it away from its ends,
+/// in its own direction. A free-form segment is not cut.
+fn split(seg: &Seg2, (at, tree): (&[Point2], &BoxTree), tol: f64) -> Vec<Seg2> {
     let (from, to) = (seg.start(), seg.end());
-    let mut cuts: Vec<f64> = at
-        .iter()
+    let place = PlaneBox::of_spans(&seg.spans().unwrap_or_default()).grown(2.0 * tol);
+    let mut cuts: Vec<f64> = tree
+        .meeting(&place)
+        .into_iter()
+        .filter_map(|i| at.get(i))
         .filter(|p| p.distance(from) > tol && p.distance(to) > tol && on_seg(seg, **p, tol))
         .map(|&p| match *seg {
             Seg2::Line { a, b } => (p - a).dot(b - a) / (b - a).length_squared(),
@@ -308,7 +384,22 @@ struct Sides<'b, 'f> {
     frame: &'f Frame,
     /// The regions of the body's faces lying in the plane.
     faces: &'f [Region2],
+    /// The boxes of each one's loops, in [`Region2::loops`]'s order.
+    places: Vec<Vec<PlaneBox>>,
     tol: f64,
+}
+
+/// The box of `lp`, a little grown: a point outside it is outside the loop.
+fn loop_box(lp: &Loop2, tol: f64) -> PlaneBox {
+    let mut spans = Vec::new();
+    for s in &lp.segs {
+        match s.spans() {
+            Some(more) => spans.extend(more),
+            // a malformed curve: no box
+            None => return PlaneBox::of_spans(&[]),
+        }
+    }
+    PlaneBox::of_spans(&spans).grown(tol)
 }
 
 impl Sides<'_, '_> {
@@ -319,10 +410,18 @@ impl Sides<'_, '_> {
     ///
     /// Those of the classification.
     fn material(&mut self, k: &Kernel, p: Point2) -> Result<Option<bool>> {
-        for face in self.faces {
-            let mut held = face.outer.holds(p);
-            for hole in &face.holes {
-                held = match (held, hole.holds(p)) {
+        let at = PlaneBox::around(p, 0.0);
+        for (face, places) in self.faces.iter().zip(&self.places) {
+            let mut inside = face.loops().zip(places).map(|(lp, place)| {
+                if place.meets(&at) {
+                    lp.holds(p)
+                } else {
+                    Some(false)
+                }
+            });
+            let mut held = inside.next().flatten();
+            for in_hole in inside {
+                held = match (held, in_hole) {
                     (Some(held), Some(in_hole)) => Some(held && !in_hole),
                     _ => None,
                 };
@@ -345,9 +444,8 @@ impl Sides<'_, '_> {
     }
 
     /// Whether there is material to the left and to the right of `piece`'s middle, nearer than
-    /// any of `others` comes to it. `known_left`: `piece` is a face's edge, read exactly, whose
-    /// left side is material and is not looked at.
-    /// `None` where another curve runs too close to it, or the body's boundary does.
+    /// any of `curves` but itself, the one at `own`, comes to it. `known_left`: `piece` is a
+    /// face's edge, read exactly, whose left side is material and is not looked at. `None` where another curve runs too close to it, or the body's boundary does.
     ///
     /// # Errors
     ///
@@ -356,14 +454,18 @@ impl Sides<'_, '_> {
         &mut self,
         k: &Kernel,
         piece: &Piece,
-        others: &[&Piece],
+        (curves, own): (&Pieces<'_>, usize),
         known_left: bool,
     ) -> Result<Option<[bool; 2]>> {
         let Some(probe) = piece.probe() else {
             return Ok(None);
         };
         let mut step = probe.reach;
-        let mut close: Vec<&[Vec<H2>]> = others.iter().map(|o| o.spans.as_slice()).collect();
+        let mut close: Vec<&[Vec<H2>]> = curves
+            .near(probe.at, 2.0 * step + self.tol, own)
+            .into_iter()
+            .map(|o| o.spans.as_slice())
+            .collect();
         close.push(&probe.rest);
         let mut failed = None;
         let place = if known_left { PROBE_TOL } else { CURVE_TOL };
@@ -405,80 +507,107 @@ impl Sides<'_, '_> {
 /// edge is given back whole; what is left of the edges of the others is given with the curves.
 /// A curve that lies on such an edge is that edge again and is left out, and one in doubt, or on
 /// one of `edges` (`b`'s edges in the plane), is left out where its two sides are proved alike:
-/// both material, or neither.
+/// both material, or neither. What is beyond a face's edge is told by how the body turns at it
+/// ([`beyond_edge`]), and looked at only where that says nothing. `scratch` is a copy of `b`, its edges under the same ids, for the
+/// evaluations that take the B-rep mutably.
 ///
 /// # Errors
 ///
 /// `Unsupported` for a face's edge whose far side is not decided; those of the classification.
 pub(super) fn bounding_curves(
     k: &Kernel,
-    b: &Brep,
+    (b, scratch): (&Brep, &mut Brep),
     frame: &Frame,
     tol: f64,
     curves: &[Candidate],
     faces: Vec<Region2>,
-    edges: &[Seg2],
+    edges: &[PlaneEdge],
 ) -> Result<(Vec<Seg2>, Vec<Region2>)> {
     let ends: Vec<Point2> = faces
         .iter()
         .flat_map(Region2::loops)
         .flat_map(|l| &l.segs)
         .chain(curves.iter().map(|c| &c.seg))
-        .chain(edges)
+        .chain(edges.iter().map(|e| &e.seg))
         .flat_map(|s| [s.start(), s.end()])
         .collect();
+    let places: Vec<PlaneBox> = ends.iter().map(|&p| PlaneBox::around(p, 0.0)).collect();
+    let ends = (ends.as_slice(), &BoxTree::new(&places));
     let mut face_edges: Vec<(usize, Piece)> = Vec::new();
     for (i, face) in faces.iter().enumerate() {
         for s in face.loops().flat_map(|l| &l.segs) {
-            for part in split(s, &ends, tol) {
+            for part in split(s, ends, tol) {
                 face_edges.push((i, Piece::new(part)?));
             }
         }
     }
-    let edges: Vec<Piece> = edges
+    let on_faces = Pieces::new(face_edges.iter().map(|(_, p)| p).collect());
+    let edge_pieces: Vec<Piece> = edges
         .iter()
-        .map(|s| Piece::new(*s))
+        .map(|e| Piece::new(e.seg))
         .collect::<Result<_>>()?;
-    let mut crossing: Vec<(bool, Piece)> = Vec::new();
+    let on_edges = Pieces::new(edge_pieces.iter().collect());
+    let mut parts: Vec<(bool, Piece)> = Vec::new();
     for c in curves {
-        for part in split(&c.seg, &ends, tol) {
-            let part = Piece::new(part)?;
-            if face_edges.iter().any(|(_, e)| part.lies_on(e, tol))
-                || crossing.iter().any(|(_, have)| part.lies_on(have, tol))
-            {
-                continue;
-            }
-            let in_doubt = c.in_doubt || edges.iter().any(|e| part.lies_on(e, tol));
-            crossing.push((in_doubt, part));
+        for part in split(&c.seg, ends, tol) {
+            parts.push((c.in_doubt, Piece::new(part)?));
+        }
+    }
+    let on_parts = Pieces::new(parts.iter().map(|(_, p)| p).collect());
+    let mut crossing: Vec<(bool, &Piece)> = Vec::new();
+    let mut taken: Vec<bool> = Vec::new();
+    for (i, (in_doubt, part)) in parts.iter().enumerate() {
+        // a face's edge again, or a curve given before
+        let again = !on_faces.under(part, tol).is_empty()
+            || on_parts
+                .under(part, tol)
+                .iter()
+                .any(|&j| j < i && taken.get(j) == Some(&true));
+        taken.push(!again);
+        if !again {
+            crossing.push((*in_doubt || !on_edges.under(part, tol).is_empty(), part));
         }
     }
     let mut sides = Sides {
         body: BrepClassifier::of_brep(b),
         frame,
         faces: &faces,
+        places: faces
+            .iter()
+            .map(|f| f.loops().map(|l| loop_box(l, tol)).collect())
+            .collect(),
         tol,
     };
+    // the faces' edges, then the other curves
+    let all = Pieces::new(
+        face_edges
+            .iter()
+            .map(|(_, p)| p)
+            .chain(crossing.iter().map(|(_, p)| *p))
+            .collect(),
+    );
     // whether each face's edge has material on the face's side only
     let mut bounds: Vec<bool> = Vec::new();
     for (i, (_, piece)) in face_edges.iter().enumerate() {
-        let twin = face_edges
-            .iter()
-            .enumerate()
-            .any(|(j, (_, other))| i != j && piece.lies_on(other, tol));
         // two faces that meet there: each is the other's far side
-        if twin {
+        if on_faces.under(piece, tol).iter().any(|&j| j != i) {
             bounds.push(false);
             continue;
         }
-        let others: Vec<&Piece> = face_edges
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| i != *j)
-            .map(|(_, (_, p))| p)
-            .chain(crossing.iter().map(|(_, p)| p))
-            .collect();
+        // the body's edge there tells, where it is the only one and no second face, of a part
+        // that touches the body there, is cut along it
+        let turn = match on_edges.under(piece, tol).as_slice() {
+            [one] if on_parts.under(piece, tol).len() < 2 => edges.get(*one),
+            _ => None,
+        };
+        if let Some(at) = turn {
+            if let Some(far) = beyond_edge(k, scratch, at.edge)? {
+                bounds.push(!far);
+                continue;
+            }
+        }
         // a region's loops run with its material on their left
-        let Some([_, far]) = sides.of(k, piece, &others, true)? else {
+        let Some([_, far]) = sides.of(k, piece, (&all, i), true)? else {
             return Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "an edge of a face in the plane whose far side is not decided",
@@ -489,14 +618,8 @@ pub(super) fn bounding_curves(
     let mut out: Vec<Seg2> = Vec::new();
     for (i, (in_doubt, piece)) in crossing.iter().enumerate() {
         if *in_doubt {
-            let others: Vec<&Piece> = crossing
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| i != *j)
-                .map(|(_, (_, p))| p)
-                .chain(face_edges.iter().map(|(_, p)| p))
-                .collect();
-            if let Some([left, right]) = sides.of(k, piece, &others, false)? {
+            let own = face_edges.len() + i;
+            if let Some([left, right]) = sides.of(k, piece, (&all, own), false)? {
                 if left == right {
                     continue;
                 }
