@@ -717,6 +717,26 @@ mod tests {
         assert!(!corner_stays(&k, &pin, &pocket, 0.3).unwrap());
     }
 
+    /// A blind hole whose floor meets its side along the pocket's wall all the way round. Where that
+    /// edge enters the pocket can't be told either, and it is an inside corner, so it stays one.
+    #[test]
+    fn an_inside_edge_along_the_pocket_s_wall_stays_a_corner() {
+        let mut k = Kernel::default();
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let plate = create_box(&mut k, Point3::new(-5.0, -5.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let frame = Axis2Placement::from_stored(Point3::new(0.0, 0.0, 5.0), x, y);
+        let hole = create_cylinder_on(&mut k, &frame, 1.0, 10.0).unwrap();
+        let plate = boolean_difference(&mut k, plate, hole).unwrap();
+        let pocket = Pocket {
+            faces: Vec::new(),
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 1.0,
+            floors: [None; 2],
+        };
+        assert!(corner_stays(&k, &plate, &pocket, 0.3).unwrap());
+    }
+
     /// Three square faces' offsets meet a wall off along each axis; three whose normals lie nearly
     /// in one plane meet far off, and in one plane nowhere.
     #[test]
