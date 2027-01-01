@@ -542,7 +542,7 @@ fn sheet_reach(k: &mut Kernel, sheet: &Brep, at: Point3, onward: Vec3) -> Result
         k,
         &mut env,
         sheet,
-        &crate::topology::loopuse::notify_ref,
+        &loopuse::notify_ref,
         None,
         None,
         true,
