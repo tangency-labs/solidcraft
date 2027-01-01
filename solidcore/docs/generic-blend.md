@@ -641,7 +641,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 |---|---|---|
 | an end face's offset: the ball touches the end face E | End | the blend ends on E; its end curve is S ∩ E |
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
-| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose side passes onto another surface exactly once before the end, that surface a plane (smooth edges between two faces of one surface, before or after it, are passed as they come; a second passage onto another surface is not planned, whatever the last face is), and whose end face meets the ball section at each smooth edge once or not at all (§3.2). A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
+| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose side passes onto another surface exactly once before the end, that surface a plane (smooth edges between two faces of one surface, before or after it, are passed as they come; a second passage onto another surface is not planned, whatever the last face is), and whose end face meets the ball section at each smooth edge once or not at all (§3.2). Where the end face crosses one otherwise, the blend is built with that face raised past it and cut off again (`end_past_bend.rs`). A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | a smooth edge that only touches its edge, at a vertex both have (a pipe's foot on a dome touching the circle where the dome meets the tank's wall) | none | no corner, though more edges meet there than any corner kind takes: where the blend is refused with the vertex shared, the edge and the smooth edge get a vertex each at that point, and the round rolls over the smooth edge and back as beside it (`blend/chain_touches.rs`) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
@@ -821,6 +821,22 @@ wall and a cylinder along it, with plane ends, those the wedge stops flush with 
 is asked before anything is built, and a round that leaves any of the strip has no plan. Tests:
 `solidcore-ops/tests/tangent_rollover.rs` `a_corner_s_rounds_past_a_flat_strip_build` and its
 neighbours.
+
+Where the end face crosses that section in a way the trace refuses, the round is built by the
+application with the end face out of the way (`solidcore-blend/src/blend/end_past_bend.rs`): the end
+face only cuts the blend off, so on a copy with that face raised past the section, the faces around
+it extended to meet it, the blend is the same one carried on further, and what the copy holds past
+the part is cut away again. How far to raise the face is read in the wall's plane, where the edge,
+the contact line and the smooth edge are straight: more than the section at the smooth edge stands
+past the face, and less than what brings the blended edge's own end up to the smooth edge. The
+executives' rail recovery does not succeed at every height between the two, so a few are tried; the
+blend within the part is the same at each that builds. A height at which a face beside the end face,
+extended, runs into something standing on it would take from the part, and is passed over. It is
+planned for constant convex rounds, and for chamfers that go on round a curved edge, where the edge
+is straight between planes and ends alone at a vertex of three edges on a plane; the face past the
+smooth edge may be of any kind. A chamfer of a straight edge alone is one flat cut instead, and is
+cut as one (`run_out::plan_chamfer_cut`) also where the wall goes on as the outside of a cylinder.
+Tests: `solidcore-ops/tests/tangent_rollover.rs`, module `bend_past_the_end`.
 
 An end that is not planned, whose rail passes the far end of its side edge and rolls over a
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
@@ -1902,7 +1918,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 | [#2403](https://github.com/tangency-labs/solidcore/issues/2403) | a tangent chain over an earlier round's curved end curve fails |
 | [#2404](https://github.com/tangency-labs/solidcore/issues/2404) | building near a refusal's size bound fails |
 | [#2405](https://github.com/tangency-labs/solidcore/issues/2405) | follow-ups: refitted frames, exact plane∩cylinder/torus edges, pcurves, untested paths |
-| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face meets the ball section at each smooth edge once or not at all, and for the corner of two chains of one radius past such an edge, each chain built alone and the two intersected, in a request whose edges are all convex (`blend/joint_corner.rs`; the intersection keeps what a round takes off and would lose what a concave edge's round adds). Open: an end face that crosses such a section twice; a chain's second such event (its end face reaching the section after next); a corner of two chains of two radii, or with a round on the edge between them; such a corner in a request that also rounds a concave edge, or between chains that meet in another corner too; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
+| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face meets the ball section at each smooth edge once or not at all, and for the corner of two chains of one radius past such an edge, each chain built alone and the two intersected, in a request whose edges are all convex (`blend/joint_corner.rs`; the intersection keeps what a round takes off and would lose what a concave edge's round adds). An end face that crosses such a section otherwise is raised past it for the blend and cuts it off again (`end_past_bend.rs`). Open there: concave blends, curved end faces; and in the plan: a chain's second such event (its end face reaching the section after next); a corner of two chains of two radii, or with a round on the edge between them; such a corner in a request that also rounds a concave edge, or between chains that meet in another corner too; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
 | [#2388](https://github.com/tangency-labs/solidcore/issues/2388) | the definition kept through SolidCraft's record: a reopened or split round is solved on S |
 
 ## 7. Case gallery
