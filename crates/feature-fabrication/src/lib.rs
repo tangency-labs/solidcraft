@@ -1,4 +1,4 @@
-//! SolidCraft fabrication: tab and slot, finger joints, plate contact, dogbones, machinability and undercuts.
+//! SolidCraft fabrication: tab and slot, finger joints, plate contact, dogbones, machinability, groove inserts and undercuts.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -7,6 +7,7 @@ pub mod dogbone;
 pub mod dogbone_body;
 pub mod finger_joint;
 pub mod finger_joint_body;
+pub mod groove_insert;
 pub mod machinability;
 pub mod machinability_body;
 pub mod ops;

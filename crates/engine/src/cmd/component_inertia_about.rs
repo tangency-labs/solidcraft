@@ -19,6 +19,9 @@ const POINT: &str = "`about` must be a point [x, y, z] in mm";
 const FORMS: &str = "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}";
 const POINT_FORMS: &str = "`about.point` must be a vertex {\"vertex\": [x, y, z]}, a construction point {\"construct_point\": name} or its name, or a point [x, y, z] in mm";
 const AXIS_FORMS: &str = "`about.axis` must be X, Y, Z, a construction axis, {\"origin\", \"dir\"}, {\"edge\": [x, y, z]}, {\"face\": [x, y, z]} or {\"sketch\", \"curve\"}";
+/// The same for a measurement whose own parameter is the axis ([`line`]).
+const LINE_FORMS: &str =
+    "it must be X, Y, Z, a construction axis, {\"origin\", \"dir\"}, {\"edge\": [x, y, z]}, {\"face\": [x, y, z]} or {\"sketch\", \"curve\"}";
 
 /// `about` as given, before anything is looked up in the design.
 #[derive(Debug)]
@@ -110,7 +113,7 @@ impl About {
     /// whose edge or vertex is gone is never read as another one near it.
     pub(super) fn read(s: &Session, p: &Value, path: &[u64], cmd: &str) -> Result<Option<About>> {
         let Some(form) = p.get("about").map(about_form).transpose().map_err(|why| bad(cmd, why))?.flatten() else { return Ok(None) };
-        let place = Place { s, path, cmd };
+        let place = Place { s, path, cmd, param: "about" };
         Ok(Some(match form {
             AboutForm::Point(at) => About::Point(at),
             AboutForm::PointRef(point) => About::Point(place.point(point)?),
@@ -143,17 +146,25 @@ impl About {
     }
 }
 
+/// The line `axis` names, a point on it and its unit direction in world coordinates, for the
+/// parameter `param` of another measurement: every form [`crate::schema::types::PatternAxis`] takes.
+pub(crate) fn line(s: &Session, axis: &Value, cmd: &str, param: &str) -> Result<(Vec3, Vec3)> {
+    Place { s, path: &[], cmd, param }.axis(axis)
+}
+
 /// Finds what `about` names in the design placed as the properties commands measure it.
 struct Place<'a> {
     s: &'a Session,
     /// The placement measured: occurrence ids from the top of the design.
     path: &'a [u64],
     cmd: &'a str,
+    /// The parameter read, for a refusal.
+    param: &'a str,
 }
 
 impl Place<'_> {
     fn refuse(&self, why: impl std::fmt::Display) -> crate::EngineError {
-        bad(self.cmd, format!("`about`: {why}"))
+        bad(self.cmd, format!("`{}`: {why}", self.param))
     }
 
     /// A pick that finds nothing any more, in words that fit a measurement: no feature holds it.
@@ -267,7 +278,7 @@ impl Place<'_> {
             return self.named_axis(name);
         }
         if is_sketch_curve_ref(axis) {
-            let line = super::super::construct::geo(self.s, Some(axis), self.cmd, "about")?;
+            let line = super::super::construct::geo(self.s, Some(axis), self.cmd, self.param)?;
             let (origin, direction) = construct::measured_axis(&self.s.doc, &*self.world()?, &line).map_err(|e| self.lost(e, "sketch line"))?;
             let GeoRef::SketchCurve { sketch, curve } = line else { return Ok((origin, direction)) };
             // A 3D line kept in the design's coordinates, as older designs have them, is in no
@@ -283,7 +294,7 @@ impl Place<'_> {
             });
         }
         if !axis.is_object() {
-            return Err(bad(self.cmd, AXIS_FORMS));
+            return Err(if self.param == "about" { bad(self.cmd, AXIS_FORMS) } else { self.refuse(LINE_FORMS) });
         }
         let (origin, direction, ..) = super::super::features::axis_line_exprs(self.s, &json!({ "axis": axis }), self.cmd)?;
         Ok((self.s.doc.eval_point(&origin).map_err(|e| self.refuse(e))?, direction))

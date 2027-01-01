@@ -146,6 +146,11 @@ pub(crate) mod free_occurrences {
 mod gears_tests;
 mod generator_tests;
 #[path = "."]
+pub(crate) mod groove_insert {
+    #[path = "groove_insert_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod hole_callout {
     #[path = "hole_callout_tests.rs"]
     mod tests;

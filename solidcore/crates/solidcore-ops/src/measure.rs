@@ -45,7 +45,7 @@ use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::{
     normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
 };
-use solidcore::query::farthest_point::farthest_point;
+use solidcore::query::farthest_point::{farthest_from_axis, farthest_point};
 use solidcore::surface::implicit::plane_of_net;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::brep::mirror::transform_matrix;
@@ -2242,6 +2242,38 @@ impl Body {
         Ok(found.map(|f| MembersClosest {
             distance: f.distance,
             from: p,
+            to: array(f.point),
+            unproved: 0.0,
+        }))
+    }
+
+    /// The point of this body farthest from the axis through `on` along `axis` (any length but
+    /// 0), found as [`Body::farthest_from_point`]'s; `from` is the point of the axis level with
+    /// it, so `distance` is the greatest radius the body reaches about the axis.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite or an axis of no length; any other
+    /// kernel error.
+    pub fn farthest_from_axis(
+        &self,
+        on: [f64; 3],
+        axis: [f64; 3],
+    ) -> Result<Option<MembersClosest>> {
+        let start = point(on)?;
+        point(axis)?;
+        let (_, along) = Vec3::from(axis).length_and_unit().ok_or(Error::Argument)?;
+        let found = with_body("farthest_from_axis", self, |k, b| match farthest_from_axis(
+            k, b, start, along,
+        ) {
+            Err(solidcore::SolidError::Unsupported { .. }) => Ok(None),
+            found => found.map(Some),
+        })?;
+        let Some(f) = found else { return Ok(None) };
+        let (level, _) = solidcore::nurbs::certificate::axis_foot(start, along, f.point)
+            .ok_or(Error::Argument)?;
+        Ok(Some(MembersClosest {
+            distance: f.distance,
+            from: array(level),
             to: array(f.point),
             unproved: 0.0,
         }))

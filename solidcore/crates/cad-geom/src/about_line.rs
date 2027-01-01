@@ -2,7 +2,7 @@
 //! along it, the turn about it from one to another, and which of a direction's two ways looks the
 //! way another does. Lines and `line` arguments are unit vectors.
 
-use cad_values::{Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 
 use crate::circle_points::arc_round;
 use crate::det::DetMath;
@@ -22,6 +22,29 @@ pub fn off_line(p: Vec3, origin: Vec3, axis: Vec3) -> Vec3 {
 #[must_use]
 pub fn same_line(a: (Vec3, Vec3), b: (Vec3, Vec3), lean: f64, off: f64) -> bool {
     a.1.cross(b.1).len() < lean && off_line(a.0, b.0, b.1).len() < off
+}
+
+/// `line`, a point and a unit direction, told as `given` is, a point and a direction of any
+/// length: its place nearest that point, and its direction the way that one runs. `None` where
+/// they are not one line ([`same_line`]) or the direction has no length.
+#[must_use]
+pub fn told_as(
+    line: (Vec3, Vec3),
+    given: (Vec3, Vec3),
+    lean: f64,
+    off: f64,
+) -> Option<(Vec3, Vec3)> {
+    let (on, way) = (given.0, given.1.normalized()?);
+    same_line(line, (on, way), lean, off)
+        .then(|| (on - off_line(on, line.0, line.1), turned_to(line.1, way)))
+}
+
+/// The half plane from the line through `origin` along `axis` out through `at`: x along the line,
+/// y away from it. `None` where `at` lies on the line.
+#[must_use]
+pub fn half_plane(at: Vec3, origin: Vec3, axis: Vec3) -> Option<Plane> {
+    let y = off_line(at, origin, axis).normalized()?;
+    Some(Plane { origin, x: axis, y })
 }
 
 /// Beside `at`, a place on a bar (a point and the direction of its axis, its radius) that lies on the plane through `on` with the
@@ -217,6 +240,28 @@ mod tests {
             assert!(near(turn.ahead(0.7), line.cross(turn.at(0.7))));
         }
         assert!(Swing::between(line, line, b).is_none(), "along the line");
+    }
+
+    /// The line along Z through (3, 4, 0), told by a point 1e-6 beside it at Z = 5 and twice a
+    /// direction down: its own place there, running down. Leaning 1e-3 or 0.1 off it is another line.
+    #[test]
+    fn a_line_is_told_as_the_one_given_and_carries_a_half_plane() {
+        let (on, up) = (Vec3::new(3.0, 4.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let told = |at: Vec3, way: Vec3| told_as((on, up), (at, way), 1e-6, 1e-4);
+        let (at, way) = told(Vec3::new(3.0, 4.0 + 1e-6, 5.0), up * -2.0).unwrap();
+        assert!(near(at, Vec3::new(3.0, 4.0, 5.0)) && near(way, -up));
+        assert!(told(on, Vec3::new(1e-3, 0.0, 1.0)).is_none());
+        assert!(told(Vec3::new(3.1, 4.0, 0.0), up).is_none());
+        assert!(told(on, Vec3::new(0.0, 0.0, 0.0)).is_none());
+
+        let half = half_plane(Vec3::new(3.0, 9.0, 7.0), on, up).unwrap();
+        assert!(
+            near(half.origin, on) && near(half.x, up) && near(half.y, Vec3::new(0.0, 1.0, 0.0))
+        );
+        assert!(
+            half_plane(Vec3::new(3.0, 4.0, 7.0), on, up).is_none(),
+            "on the line"
+        );
     }
 
     /// Toes 4 out from a square corner and the arc 4 from the line between them: its farthest point is

@@ -9298,3 +9298,179 @@ fn the_quarter_turn_button_adds_90_degrees_to_the_angle() {
     }
     assert_eq!(typed, "12.34567 deg");
 }
+
+/// Check Groove Insert (#45010) on the issue's shaft: 40 mm across, a groove 3 mm wide and 1 mm
+/// deep between the shoulders at Z = 12 and 15.
+mod groove_insert_dialog {
+    use super::*;
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+    use solidcraft_ui_intent::form::Element;
+    use std::time::{Duration, Instant};
+
+    /// The rows shown and whether they asked for another frame.
+    #[derive(Default)]
+    struct Host {
+        rows: Vec<(String, String)>,
+        again: std::cell::Cell<bool>,
+    }
+
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                let text = match &field.element {
+                    Element::Value(_, text) | Element::Hint(text) | Element::Status(text, _) => (*text).to_string(),
+                    _ => String::new(),
+                };
+                self.rows.push((field.id.to_string(), text));
+            }
+        }
+        fn request_frame_after(&self, _: Duration) {
+            self.again.set(true);
+        }
+    }
+
+    struct Opened {
+        app: Box<SolveApp>,
+        f: Box<groove_insert::GrooveInsertForm>,
+        inputs: Vec<SelInput>,
+        host: Host,
+    }
+
+    impl Opened {
+        /// The dialog with the groove's floor picked.
+        fn new() -> Opened {
+            let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
+            for (z, height, radius) in [(0, 12, 20), (12, 3, 19), (15, 15, 20)] {
+                let mut p = json!({"base": [0, 0, z], "height": height, "radius": radius});
+                if z == 0 {
+                    p["body_name"] = json!("Shaft");
+                } else {
+                    (p["operation"], p["targets"]) = (json!("join"), json!(["Shaft"]));
+                }
+                app.run("solid.cylinder", p).unwrap();
+            }
+            app.start("inspect.groove_insert");
+            let d = app.dialog.take().expect("the dialog opens");
+            let Kind::Assembly(Asm::GrooveInsert(f)) = d.kind else { panic!("no Check Groove Insert") };
+            let mut o = Opened { app, f, inputs: d.inputs, host: Host::default() };
+            o.frame();
+            assert!(o.f.shown.is_none(), "nothing to check before a pick");
+            o.inputs[0].items = vec![face_sel(&o.app.session, Vec3::new(19.0, 0.0, 13.5)).unwrap()];
+            o
+        }
+
+        fn frame(&mut self) {
+            self.host = Host::default();
+            groove_insert::rows(&self.app, &mut self.host, &mut self.f, &self.inputs);
+        }
+
+        fn answer(&self) -> &groove_insert::Answer {
+            match &self.f.shown {
+                Some((_, Ok(answer))) => answer,
+                shown => panic!("no answer: {shown:?}"),
+            }
+        }
+
+        fn row(&self, id: &str) -> &str {
+            self.host.rows.iter().find(|(row, _)| row == id).map_or("", |(_, text)| text)
+        }
+    }
+
+    /// The volume a closed mesh holds.
+    fn volume(m: &Mesh) -> f64 {
+        m.triangles.iter().filter_map(|t| m.tri(t)).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
+    }
+
+    /// 4 mm wide, half a millimetre is in each shoulder, both marked: a ring from 19 to 20 mm
+    /// 0.5 long twice, 39 pi mm3 in all. 3 mm meets both; 2 mm leaves half a millimetre on each
+    /// side and has 1 mm to move. Nothing of either is in the shaft. The holder reads as not
+    /// checked until it is given.
+    #[test]
+    fn it_shows_the_groove_and_how_each_insert_stands_in_it() {
+        let mut o = Opened::new();
+        for (width, side, conflict, status, words) in [
+            ("4", "overlaps by 0.5 mm", true, "groove_insert_blocked", "cuts into"),
+            ("3", "0 mm clearance", false, "groove_insert_same", "covers the whole floor"),
+            ("2", "0.5 mm clearance", false, "groove_insert_narrow", "1 mm"),
+        ] {
+            o.f.width = width.into();
+            o.frame();
+            assert_eq!((o.row("groove_insert_width"), o.row("groove_insert_depth")), ("3 mm", "1 mm"), "{width}");
+            assert_eq!((o.row("groove_insert_side_0"), o.row("groove_insert_side_1")), (side, side), "{width}");
+            assert!(o.row(status).contains(words), "{width}: {:?}", o.host.rows);
+            assert_eq!(o.row("groove_insert_holder"), "not checked", "{width}");
+            let answer = o.answer();
+            assert_eq!(answer.shoulders.iter().map(|s| s.conflict).collect::<Vec<_>>(), [conflict; 2], "{width}");
+            assert!(
+                answer.shoulders.iter().all(|s| s.faces.iter().any(|m| !m.triangles.is_empty()) && s.edges.len() >= 2),
+                "{width}: both are drawn"
+            );
+            assert_eq!(answer.swept.len(), 1, "{width}: the insert's space");
+            let inside: f64 = answer.overlaps.iter().map(volume).sum();
+            let want = if conflict { 39.0 * std::f64::consts::PI } else { 0.0 };
+            assert!((inside - want).abs() <= want * 0.01, "{width}: {inside} of it in the shaft, not {want}");
+        }
+        // Nothing is added to the design, and OK has nothing to run.
+        assert_eq!(o.app.session.doc.features.len(), 3);
+        assert!(commands(&o.app, &Asm::GrooveInsert(o.f.clone()), &o.inputs).unwrap().is_empty());
+    }
+
+    /// A 2 mm tip on a 5 mm shank 0.6 behind its edge fits, and the shank stops it 0.6 deep, 0.4
+    /// short of the floor: on its own row. Without the shank's sizes the dialog asks for them.
+    #[test]
+    fn the_holder_has_its_own_row() {
+        let mut o = Opened::new();
+        (o.f.width, o.f.holder) = ("2".into(), true);
+        o.frame();
+        assert!(o.row("groove_insert_error").contains("shank"), "{:?}", o.host.rows);
+        (o.f.shank_width, o.f.setback) = ("5".into(), "0.6".into());
+        o.frame();
+        assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
+        assert!(o.row("groove_insert_narrow").contains("fits"), "{:?}", o.host.rows);
+        assert_eq!(o.row("groove_insert_holder"), "overlaps by 0.4 mm");
+        assert_eq!(o.row("groove_insert_held"), "The shank stops the insert at 0.6 mm depth, 0.4 mm short of the floor");
+        assert_eq!((o.answer().swept.len(), o.answer().overlaps.len()), (2, 1), "the insert, the shank and its part in the shaft");
+        assert!(o.answer().shoulders.iter().all(|s| !s.conflict), "the shank's conflict is not the insert's");
+        o.f.shank_width = "3".into();
+        o.frame();
+        assert_eq!(o.row("groove_insert_holder"), "0.6 mm clearance");
+    }
+
+    /// Off the window thread the last values' answer comes in, whatever was asked before; a
+    /// changed design drops it at once, and a pick that is no groove says why.
+    #[test]
+    fn the_answer_is_for_the_values_and_the_design_shown() {
+        let mut o = Opened::new();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        o.app.apply_off_thread = Some(Duration::ZERO);
+        o.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        o.f.width = "4".into();
+        o.frame();
+        assert!(o.f.shown.is_none() && o.host.again.get(), "held, and looked for again");
+        o.f.width = "2".into();
+        o.frame();
+        drop(release);
+        let settle = |o: &mut Opened| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while o.host.again.get() {
+                assert!(Instant::now() < until, "the check never came in");
+                std::thread::yield_now();
+                o.frame();
+            }
+        };
+        settle(&mut o);
+        assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
+        o.app.run("solid.cylinder", json!({"base": [0, 0, 17], "height": 3, "radius": 25, "operation": "join", "targets": ["Shaft"]})).unwrap();
+        o.frame();
+        assert!(o.f.shown.is_none(), "the answer was for the design before");
+        settle(&mut o);
+        assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
+        o.inputs[0].items = vec![face_sel(&o.app.session, Vec3::new(5.0, 0.0, 0.0)).unwrap()];
+        o.frame();
+        settle(&mut o);
+        assert!(o.row("groove_insert_error").contains("no round floor"), "{:?}", o.host.rows);
+        assert_eq!(o.row("groove_insert_width"), "", "no numbers beside a refusal");
+    }
+}

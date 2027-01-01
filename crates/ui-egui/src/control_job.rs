@@ -228,6 +228,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.parameter_variants",
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
+    "inspect.groove_insert",
     "inspect.machinability",
     "inspect.undercuts",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
@@ -563,6 +564,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
             | "model.select"
             | "inspect.measure"
             | "inspect.check_body"
+            | "inspect.groove_insert"
             | "inspect.machinability"
             | "inspect.undercuts"
             | "inspect.center_of_mass"
@@ -1711,6 +1713,7 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.edges"
                 | "model.faces"
                 | "model.select"
+                | "inspect.groove_insert"
                 | "inspect.machinability"
                 | "inspect.undercuts"
         )
@@ -5734,6 +5737,7 @@ mod tests {
             "model.edges",
             "model.faces",
             "model.select",
+            "inspect.groove_insert",
             "inspect.machinability",
             "inspect.undercuts",
             "inspect.center_of_mass",

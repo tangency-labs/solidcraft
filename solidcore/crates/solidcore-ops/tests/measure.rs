@@ -3792,6 +3792,83 @@ fn farthest_from_point_of_primitives_is_the_closed_form() {
     );
 }
 
+/// #45010: how far a primitive reaches about an axis, by hand. A cylinder about its own axis: its
+/// radius; about a line beside it, the way across and its radius; about a line square to it, the
+/// far rim. A box: its far corner seen along the axis. A ball: the way to its centre and its
+/// radius. A ring about its own axis and about a line across it: the core and the tube. The
+/// point is square to the axis from the place named on it.
+#[test]
+fn farthest_from_axis_of_primitives_is_the_closed_form() {
+    type Case = ([f64; 3], [f64; 3], f64);
+    type Make = fn() -> Body;
+    all_fixes();
+    let (up, across) = ([0.0, 0.0, 2.0], [-0.5, 0.0, 0.0]);
+    let bodies: [(&str, Make, Vec<Case>); 4] = [
+        (
+            "cylinder",
+            || make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+            vec![
+                ([0.0, 0.0, 7.0], up, 5.0),
+                ([3.0, 4.0, 0.0], up, 10.0),
+                ([0.0; 3], across, root(425.0)),
+            ],
+        ),
+        (
+            "box",
+            || make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap(),
+            vec![([1.0, 2.0, 3.0], up, root(81.0 + 324.0))],
+        ),
+        (
+            "ball",
+            || make_sphere([0.0; 3], 10.0).unwrap(),
+            vec![([3.0, 4.0, -50.0], up, 15.0)],
+        ),
+        (
+            "ring",
+            || make_torus([0.0; 3], 20.0, 5.0).unwrap(),
+            vec![([0.0; 3], up, 25.0), ([0.0; 3], across, 25.0)],
+        ),
+    ];
+    for (name, make, cases) in bodies {
+        for (pose, scale, m) in farthest_poses() {
+            let body = make();
+            body.transform(&m).unwrap();
+            for &(on, axis, want) in &cases {
+                let place = |p: [f64; 3], w: f64| -> [f64; 3] {
+                    std::array::from_fn(|i| {
+                        p[0] * m[0][i] + p[1] * m[1][i] + p[2] * m[2][i] + w * m[3][i]
+                    })
+                };
+                let (on, axis) = (place(on, 1.0), place(axis, 0.0));
+                let found = body.farthest_from_axis(on, axis).unwrap().unwrap();
+                let far = if pose == "far out" { 1e-9 } else { 0.0 };
+                let tol = 1e-11 * want * scale + far;
+                let off = (found.distance - want * scale).abs();
+                assert!(
+                    off <= tol,
+                    "{name}, {pose}: {} not {want}",
+                    found.distance / scale
+                );
+                let away: [f64; 3] = std::array::from_fn(|i| found.to[i] - found.from[i]);
+                let long = root(away.iter().map(|d| d * d).sum());
+                assert!(
+                    (long - found.distance).abs() <= tol,
+                    "{name}, {pose}: {found:?}"
+                );
+                let lean: f64 = away.iter().zip(axis).map(|(d, a)| d * a).sum();
+                assert!(
+                    lean.abs() <= 1e-10 * scale * scale + far,
+                    "{name}, {pose}: {lean}"
+                );
+            }
+        }
+    }
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    for axis in [[0.0; 3], [f64::NAN, 0.0, 1.0]] {
+        assert!(ball.farthest_from_axis([0.0; 3], axis).is_err(), "{axis:?}");
+    }
+}
+
 /// #34560: a spline body, the ball of radius 1 stretched to half-axes 20, 10 and 10 (its faces
 /// are rational splines). From its centre the longest half-axis. From (0, 0, 6) the squared
 /// distance along the ellipse x^2/400 + z^2/100 = 1 is 400 - 4 z^2 + (z - 6)^2, greatest at

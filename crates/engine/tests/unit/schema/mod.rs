@@ -250,6 +250,13 @@ pub(crate) mod frame_plate {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod groove_insert {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::groove_insert::*;
+    #[path = "groove_insert_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod hole_callout {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::hole_callout::*;

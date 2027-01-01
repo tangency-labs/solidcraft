@@ -395,6 +395,8 @@ fn a_drawing_or_inspect_parameter_the_command_bounds_publishes_the_bounds() {
         ("drawing.sheet.add", &["dpi"], from_to(25.0, 2400.0)),
         ("drawing.sheet.set", &["dpi"], from_to(25.0, 2400.0)),
         ("drawing.export", &["dpi"], from_to(25.0, 2400.0)),
+        ("inspect.groove_insert", &["insert_width"], (None, Some(1e4), Some(0.0), None)),
+        ("inspect.groove_insert", &["offset"], from_to(-1e4, 1e4)),
         ("inspect.machinability", &["min_internal_radius_mm"], from_to(0.0, 1e6)),
         ("inspect.machinability", &["min_wall_mm"], from_to(0.0, 1e6)),
         ("inspect.machinability", &["max_ld_ratio"], (None, Some(1e6), Some(0.0), None)),
@@ -439,6 +441,21 @@ fn a_drawing_or_inspect_parameter_the_command_bounds_publishes_the_bounds() {
     for value in [json!(0), json!(1000001)] {
         let e = s.execute("inspect.machinability", &json!({"max_ld_ratio": value})).unwrap_err().to_string();
         assert!(e.contains("`max_ld_ratio` must be a number above 0 and at most 1000000"), "max_ld_ratio {value}: {e}");
+    }
+    let above_0 = "above 0 and at most 10000";
+    for (key, holder, values, range) in [
+        ("insert_width", false, [0, 10001], above_0),
+        ("offset", false, [-10001, 10001], "from -10000 to 10000"),
+        ("shank_width", true, [0, 10001], above_0),
+        ("setback", true, [-1, 10001], "from 0 to 10000"),
+    ] {
+        for value in values {
+            let mut p = json!({"groove": [0, 0, 0], "insert_width": 3, "holder": {"shank_width": 5, "setback": 1}});
+            let of = if holder { &mut p["holder"] } else { &mut p };
+            of[key] = json!(value);
+            let e = s.execute("inspect.groove_insert", &p).unwrap_err().to_string();
+            assert!(e.contains(&format!("{key}` must be a length in mm {range}")), "{key} {value}: {e}");
+        }
     }
     s.execute("drawing.create", &json!({})).unwrap();
     let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1"})).unwrap()["view"].as_str().unwrap().to_string();

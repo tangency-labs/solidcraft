@@ -136,6 +136,7 @@ pub mod frame_plate;
 pub mod free_occurrences;
 pub mod gears;
 pub mod generator;
+pub mod groove_insert;
 pub mod gusset;
 pub mod hole;
 pub mod hole_callout;

@@ -123,6 +123,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
         })
     },
+    crate::dialogs_assembly::groove_insert::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",
