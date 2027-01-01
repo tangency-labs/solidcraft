@@ -548,6 +548,7 @@ pub fn bisect_rays(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -599,12 +600,6 @@ mod tests {
                 .is_none()
         );
     }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
 
     #[test]
     fn fitted_turns_and_shifts_each_pair_onto_its_end() {
