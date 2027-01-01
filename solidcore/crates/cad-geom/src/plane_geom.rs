@@ -11,6 +11,7 @@ use crate::vec_geom::{Vec2Geom, Vec3Geom, same_way};
 
 /// A straight segment translated in a given direction, with thickness measured
 /// perpendicular to the plane swept out by the segment.
+#[derive(Clone, Copy)]
 pub struct DirectedWall {
     /// The plane of the wall, with the original segment on its x axis.
     pub plane: Plane,
@@ -19,6 +20,8 @@ pub struct DirectedWall {
     pub start: Plane,
     end: Vec2,
     step: Vec2,
+    /// Where a drafted wall has its thickness, if not at its segment.
+    thickness_at: Option<Vec3>,
 }
 
 impl DirectedWall {
@@ -38,6 +41,7 @@ impl DirectedWall {
             start,
             end: Vec2::new((b - a).len(), 0.0),
             step,
+            thickness_at: None,
         })
     }
 
@@ -51,6 +55,24 @@ impl DirectedWall {
     #[must_use]
     pub fn along(&self) -> Vec3 {
         self.start.normal()
+    }
+
+    /// This wall with its thickness on the plane through `at` square to the pull of its draft,
+    /// not on the one through its segment.
+    #[must_use]
+    pub fn with_thickness_at(self, at: Vec3) -> Self {
+        Self {
+            thickness_at: Some(at),
+            ..self
+        }
+    }
+
+    /// The neutral plane and the pull its sides lean about. `None` for a pull without a direction.
+    #[must_use]
+    pub fn draft_plane(&self, pull: Vec3) -> Option<(Plane, Vec3)> {
+        let (neutral, pull) = self.draft_section().draft_plane(&self.plane, Some(pull))?;
+        let origin = self.thickness_at.unwrap_or(neutral.origin);
+        Some((Plane { origin, ..neutral }, pull))
     }
 
     /// Draft about the original sketch line, against the specified travel.
@@ -122,6 +144,12 @@ pub struct WallPlanes {
     pub along: Vec3,
     /// What each plane bounds, with a point of it and its unit normal out of the wall.
     pub planes: [(WallFace, [Vec3; 2]); 6],
+}
+
+/// Whether a unit direction `dir` runs along `plane` (perpendicular to its normal within `tol`).
+#[must_use]
+pub fn direction_in_plane(plane: &Plane, dir: Vec3, tol: f64) -> bool {
+    dir.is_finite() && dir.dot(plane.normal()).abs() <= tol
 }
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
@@ -1520,6 +1548,39 @@ mod outline_tests {
 mod turned_tests {
     use super::*;
 
+    /// On the plane through (1, 2, 3) with x = (0.6, 0.8, 0) and y = Z the normal is
+    /// x × y = (0.8, -0.6, 0), so 5 along it is (1 + 4, 2 - 3, 3) = (5, -1, 3). 2 along x and 3
+    /// along y from there is (6.2, 0.6, 6), which lies at (2, 3) in the first plane, 5 above it.
+    /// Both maps keep to the plain component sums, bit for bit: callers' results rest on them.
+    #[test]
+    fn an_offset_plane_moves_along_its_normal_and_keeps_its_coordinates() {
+        let base = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            x: Vec3::new(0.6, 0.8, 0.0),
+            y: Vec3::Z,
+        };
+        let moved = base.offset(5.0);
+        assert!((moved.origin - Vec3::new(5.0, -1.0, 3.0)).len() < 1e-12);
+        assert_eq!((moved.x, moved.y), (base.x, base.y));
+        let p = Vec3::new(6.2, 0.6, 6.0);
+        for plane in [base, moved] {
+            let at = plane.to_local(p);
+            assert!((at.x - 2.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12);
+        }
+        assert!((base.height(p) - 5.0).abs() < 1e-12);
+
+        let skew = base.turned(0.3);
+        let (o, x, y, n) = (skew.origin, skew.x, skew.y, skew.normal());
+        let by = Vec3::new(o.x + n.x * 0.7, o.y + n.y * 0.7, o.z + n.z * 0.7);
+        assert_eq!(skew.offset(0.7).origin, by);
+        let d = [p.x - o.x, p.y - o.y, p.z - o.z];
+        let local = Vec2::new(
+            d[0] * x.x + d[1] * x.y + d[2] * x.z,
+            d[0] * y.x + d[1] * y.y + d[2] * y.z,
+        );
+        assert_eq!(skew.to_local(p), local);
+    }
+
     /// `turned(a)` turns the frame about its normal from x towards y:
     /// x' = x·cos a + y·sin a, y' = y·cos a − x·sin a. On XY (x = X, y = Y, normal Z):
     /// a = 90° gives x' = Y, y' = −X; a = 30° gives x' = (√3/2, 1/2, 0), y' = (−1/2, √3/2, 0).
@@ -2116,5 +2177,15 @@ mod swept_through_tests {
         ));
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
+    }
+
+    #[test]
+    fn direction_in_plane_checks_orthogonality_and_finiteness() {
+        let p = Plane::XY;
+        assert!(direction_in_plane(&p, Vec3::X, 1e-6));
+        assert!(direction_in_plane(&p, Vec3::Y, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::Z, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(1.0, 0.0, 1e-4), 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(f64::NAN, 0.0, 0.0), 1e-6));
     }
 }

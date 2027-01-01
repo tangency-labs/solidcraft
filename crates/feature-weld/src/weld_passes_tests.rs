@@ -130,6 +130,77 @@ fn a_section_known_beforehand_lays_the_same_passes_w203prism() {
     assert!((sum - whole).abs() <= 1e-6 * whole, "passes {sum}, the V {whole}");
 }
 
+/// W808: the passes are worked out side by side and come in the order they are laid, and a layer the weld does not reach
+/// is refused as before. A fillet's section of throat 15 with its layers side by side: corners (0, 0), (15, 15) and
+/// (15, -15), 225 mm2. Four layers of 7.5, their middles at y -11.25, -3.75, 3.75 and 11.25, with 1, 2, 3 and 4 passes, each
+/// inside its ellipse: at most 7.5 / sqrt 2 = 5.303 from its layer's middle. Two strips of a section at y 0 to 1 and 9 to
+/// 10, in three layers: nothing in the middle one, from 3.3 to 6.7.
+#[test]
+fn passes_worked_out_side_by_side_keep_their_order_and_refusals_w808() {
+    let region = |p: &[[f64; 2]]| Region2 { outer: Loop2::polygon(&p.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>()), holes: Vec::new() };
+    let fillet = Section::prism(&frame(), &region(&[[0.0, 0.0], [15.0, -15.0], [15.0, 15.0]]), [0.0, LEN]);
+    let passes = fillet.passes(&[], &[1, 2, 3, 4]).unwrap();
+    let laid: Vec<(usize, usize)> = passes.iter().map(|p| (p.layer, p.number)).collect();
+    assert_eq!(laid, [(0, 1), (1, 2), (1, 3), (2, 4), (2, 5), (2, 6), (3, 7), (3, 8), (3, 9), (3, 10)]);
+    for p in &passes {
+        let (b, middle) = (p.body.exact_bounds().unwrap(), -11.25 + 7.5 * p.layer as f64);
+        assert!(b.min.y > middle - 5.31 && b.max.y < middle + 5.31, "pass {} at {b:?}", p.number);
+    }
+    let sum: f64 = passes.iter().map(|p| vol(&p.body)).sum();
+    assert!((sum - 225.0 * LEN).abs() <= 1e-6 * 225.0 * LEN, "passes {sum}");
+    let mut strips = Section::prism(&frame(), &region(&[[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0]]), [0.0, LEN]);
+    strips.regions.push(region(&[[0.0, 9.0], [4.0, 9.0], [4.0, 10.0], [0.0, 10.0]]));
+    let got = strips.passes(&[], &[1, 1, 1]).map(|passes| passes.len());
+    assert_eq!(got, Err(PassRefusal::Invalid("a layer the weld does not reach")));
+}
+
+/// ZN01: a wall of 5 on a plate, 2 apart, welded from both sides, each blended face the quarter of an ellipse from 2 up the wall
+/// to 3.5 out on the plate: its middle stands (1 - 1/sqrt 2) x 3.5 = 1.0251 over the wall's edge, so the bead is 5 + 2.0503 high,
+/// one pass, not 5 + 7, two. In two layers all the same, they meet half way, at -2.5 on the wall's sides, each with its own toe:
+/// 5 x 2 + 2 x 14 (1 - pi / 4) = 16.0089 mm2 in all.
+#[test]
+fn a_blended_face_s_toe_is_no_height_to_lay_passes_in_zn01() {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let segs = vec![
+        line(at(2.0, -8.5), at(2.0, 3.5)),
+        Seg2::Conic { a: at(2.0, 3.5), apex: at(2.0, 0.0), b: at(-2.0, 0.0), w: half },
+        line(at(-2.0, 0.0), at(0.0, 0.0)),
+        line(at(0.0, 0.0), at(0.0, -5.0)),
+        line(at(0.0, -5.0), at(-2.0, -5.0)),
+        Seg2::Conic { a: at(-2.0, -5.0), apex: at(2.0, -5.0), b: at(2.0, -8.5), w: half },
+    ];
+    let section = Section::prism(&frame(), &Region2 { outer: Loop2 { segs }, holes: Vec::new() }, [0.0, LEN]);
+    let (height, width, area) = section.size().unwrap();
+    let high = 5.0 + 7.0 * (1.0 - half);
+    assert!((height - high).abs() < 1e-9 && (width - 4.0).abs() < 1e-6, "{height} high, {width} wide");
+    assert_eq!(auto_layout(false, height, width, area, 0.0, pass_limits(None, None, false).as_ref(), None), None);
+    let passes = section.passes(&[], &[1, 1]).unwrap();
+    let bounds: Vec<_> = passes.iter().map(|p| p.body.exact_bounds().unwrap()).collect();
+    assert!((bounds[0].min.y + 8.5).abs() < 1e-3 && (bounds[1].max.y - 3.5).abs() < 1e-3, "each toe in its own layer: {bounds:?}");
+    assert!((bounds[0].max.y + 2.5).abs() < 1e-3, "they meet half way: {bounds:?}");
+    let (sum, whole) = (passes.iter().map(|p| vol(&p.body)).sum::<f64>(), (10.0 + 28.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * LEN);
+    assert!((sum - whole).abs() <= 1e-6 * whole, "passes {sum}, the bead {whole}");
+}
+
+/// W25: the V whose right wall stands 4 further out at its far end than at its near one has the volume of its
+/// middle section, T (GAP + 2 + T tan 30°) LEN, but no one section to lay its passes in: they were drawn as
+/// straight prisms of the middle one.
+#[test]
+fn a_weld_that_widens_evenly_along_it_is_not_laid_in_straight_passes_w025widens() {
+    let b = 30f64.to_radians().det_tan() * T;
+    let at = |z: f64, out: f64| {
+        let corners = [[-GAP / 2.0, -T], [GAP / 2.0 + out, -T], [GAP / 2.0 + b + out, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
+        (frame().offset(z), Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() })
+    };
+    let weld = solidcraft_kernel::loft_regions(&[at(0.0, 0.0), at(LEN, 4.0)]).unwrap();
+    let whole = T * (GAP + 2.0 + b) * LEN;
+    assert!((vol(&weld) - whole).abs() <= 1e-6 * whole, "{} != {whole}", vol(&weld));
+    let got = weld_passes(&weld, &frame(), &[], &[1, 2]);
+    assert!(matches!(got, Err(PassRefusal::Invalid(_))), "{:?}", got.map(|p| p.len()));
+}
+
 /// W203: a ring's passes from its section alone, no ring made first: a section 4 wide from radius 40
 /// to 48 turned about x holds π (48² - 40²) 4, and each pass runs all the way round.
 #[test]

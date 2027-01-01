@@ -701,10 +701,13 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        mark_unstitch_names(&mut d, header.version, header.applied.as_deref());
         tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
         d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
+        keep_blended_toes(&mut d, header.version, header.applied.as_deref());
+        keep_spots_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         renumber_profiles(&mut d, header.version, header.applied.as_deref());
@@ -725,10 +728,13 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    mark_unstitch_names(&mut d, version, applied.as_deref());
     tell_rebuilt_welds(&mut d, version, applied.as_deref());
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
+    keep_blended_toes(&mut d, version, applied.as_deref());
+    keep_spots_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     renumber_profiles(&mut d, version, applied.as_deref());
@@ -1212,6 +1218,9 @@ const PIECES_NAMED: &str = "join-piece-names-settled";
 const ROUNDS_NAMED: &str = "round-face-names-settled";
 /// The change since which a join made in a design stores which piece keeps the body's name.
 const PIECES_STORED: &str = "join-largest-piece-keeps-name";
+/// The change since which Unstitch orders its pieces by each piece itself rather than kernel face
+/// order: see [`Document::unstitch_names_unsettled`].
+const UNSTITCH_NAMED: &str = "unstitch-piece-order";
 
 /// Say in `d`, read from a file of format `version`, what an older build may have left open about the
 /// names of the pieces its joins split bodies into.
@@ -1223,20 +1232,34 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
-const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+/// Record in `d`, when read from a format before [`UNSTITCH_NAMED`], the IDs of all Unstitch
+/// features without explicit face picks, so opening settles each active one once against the
+/// saved model and keeps suppressed or post-marker ones pending until brought back (#42831).
+fn mark_unstitch_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, UNSTITCH_NAMED) {
+        for f in &d.features {
+            if matches!(&f.kind, crate::FeatureKind::Unstitch { faces, .. } if faces.is_empty()) && !d.unstitch_names_unsettled.contains(&f.id) {
+                d.unstitch_names_unsettled.push(f.id);
+            }
+        }
+    }
+}
 
-/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
-/// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
+/// The newest change that gives welds saved before it other beads. A later one that does so too takes this
+/// one's place: a design from before either is told.
+const WELD_BEADS_CHANGED: &str = "weld-plugs-on-tilted-floors";
+
+/// Say of `d`, just read from a design from before then, that its welds can differ in size, length, number or place:
+/// their beads are built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
 /// bodies keeps those as they were saved.
 fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+    if !DESIGN.predates_change(version, applied, WELD_BEADS_CHANGED) {
         return;
     }
     let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
     let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
     if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
-        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
+        d.load_warnings.push("Welds were built again in this version and can differ in size, length, number or place. Check them.".into());
     }
 }
 
@@ -1253,6 +1276,38 @@ const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
 pub(crate) fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
         d.assembly.keep_mesh_centres();
+    }
+}
+
+/// The change since which a weld's own other side says whether its toes are blended.
+const OTHER_TOES_OWN: &str = "weld-other-side-blended-toes";
+
+/// Have each weld of `d`, just read from a design from before then, keep the blended toes of its own
+/// other side: it was built with the arrow side's. Only a fillet or a butt weld has any.
+fn keep_blended_toes(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, OTHER_TOES_OWN) {
+        return;
+    }
+    for weld in &mut d.welds {
+        let blended = weld.settings.blend_toes;
+        if let Some(other) = &mut weld.settings.other_side {
+            other.blend_toes |= blended && matches!(other.weld_type.as_str(), "fillet" | "butt");
+        }
+    }
+}
+
+/// The change since which a resistance spot is laid across no more than a small gap between its sheets.
+const SPOTS_PRESSED: &str = "weld-spots-apart";
+
+/// Have each spot weld of `d`, just read from a design from before then, keep the spots it has across a
+/// wider gap ([`crate::weld::WeldSettings::spots_apart`]). A weld that melts its sheets or has projections
+/// never reads it.
+fn keep_spots_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, SPOTS_PRESSED) {
+        return;
+    }
+    for weld in d.welds.iter_mut().filter(|w| w.settings.weld_type == "spot") {
+        weld.settings.spots_apart = true;
     }
 }
 
@@ -1739,6 +1794,11 @@ fn finish_decode(
     warn_thousands_separators(&mut d);
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
+    }
+    for (name, count) in crate::weld_standard_unknown::named(&d.welds) {
+        d.load_warnings.push(format!(
+            "Weld symbol standard \"{name}\" is not known to this version (welds: {count}): built without their symbol and held to ISO limits. Saving keeps the name"
+        ));
     }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     // A drawing's sketch with a group saved open opens with it closed, as the design's do.
@@ -4800,11 +4860,11 @@ mod tests {
         assert!(!d.to_json().contains("pieces_named_before"));
     }
 
-    /// A design with welds saved before beads stopped at holes says once that they were built again:
+    /// A design with welds saved before their beads last changed says once that they were built again:
     /// saved by a release, or by a build without the change. Not one this build saved, and not where no
     /// weld shows a bead: none in the design, a suppressed one, one converted to bodies.
     #[test]
-    fn a_design_with_welds_from_before_beads_stopped_at_holes_says_they_were_built_again() {
+    fn a_design_with_welds_from_before_their_beads_changed_says_they_were_built_again() {
         let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
         let block = |suppressed: bool| {
             let mut d = Document::default();
@@ -4829,7 +4889,10 @@ mod tests {
                 }
             }
             let d = read(&v.to_string()).unwrap();
-            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            let told = |d: &Document| {
+                let whole = "Welds were built again in this version and can differ in size, length, number or place. Check them.";
+                d.load_warnings.iter().filter(|w| w.as_str() == whole).count()
+            };
             assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
             told(&d)
         };
@@ -4838,12 +4901,69 @@ mod tests {
         let shown = || serde_json::json!([weld(1, false)]);
         assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
         assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        // (releases that had only the changes before the newest: beads that stop at holes, rows past notches)
+        let earlier = ["weld-beads-stop-at-holes", "weld-rows-run-on-past-notches", super::WELD_BEADS_CHANGED];
+        assert_eq!(told(shown(), None, Some((108, &earlier[..1]))), 1, "saved by the first version");
+        assert_eq!(told(shown(), None, Some((108, &earlier[..2]))), 1, "saved by the version before");
+        assert_eq!(told(shown(), None, Some((108, &earlier[..]))), 0, "saved by this version");
         assert_eq!(told(shown(), None, None), 0, "saved by this build");
         assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
         assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
         assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
         assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
         assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
+    }
+
+    /// A spot weld from before the gap under a spot had a limit says so, whatever format before it the design is in, and
+    /// still does saved again; no other weld does, nor one saved since.
+    #[test]
+    fn an_older_spot_weld_keeps_its_spots_across_a_wide_gap() {
+        let apart = |weld_type: &str, format: &str| {
+            let mut settings = serde_json::to_value(crate::weld::WeldSettings::default()).unwrap();
+            assert!(settings.get("spots_apart").is_none(), "none saved");
+            settings["weld_type"] = weld_type.into();
+            settings["size"] = if weld_type == "spot" { serde_json::json!({"d": 5.0}) } else { serde_json::json!({"a": 3.0}) };
+            let welds = serde_json::json!([{"id": 1, "number": 1, "settings": settings, "symbol": null}]);
+            let saved = format!(r#"{{"format":"solidcraft/{format},"name":"A","units":"mm","params":[],"features":[],"next_id":2,"welds":{welds}}}"#);
+            let d = read(&saved).unwrap();
+            let apart = |d: &Document| d.welds[0].settings.spots_apart;
+            assert_eq!(apart(&read(&d.to_json()).unwrap()), apart(&d), "saved again");
+            apart(&d)
+        };
+        for before in [r#"107""#, r#"98""#, r#"108","format_pending":["closed-corner-picks"]"#] {
+            assert!(apart("spot", before) && !apart("fillet", before), "{before}");
+        }
+        assert!(!apart("spot", r#"108","format_pending":["weld-spots-apart"]"#), "saved by this version");
+    }
+
+    /// A weld from before its own other side had toes of its own keeps the blended toes that side was
+    /// built with, the arrow side's, however the design is upgraded; one saved since says it itself.
+    #[test]
+    fn an_older_weld_keeps_the_blended_toes_of_its_other_side() {
+        let blended = |arrow: bool, other: &str, format: &str| {
+            let mut settings = serde_json::to_value(crate::weld::WeldSettings::default()).unwrap();
+            settings["both_sides"] = true.into();
+            settings["blend_toes"] = arrow.into();
+            settings["other_side"] = serde_json::to_value(crate::weld::WeldOtherSide::default()).unwrap();
+            settings["other_side"]["weld_type"] = other.into();
+            if other == "edge" {
+                settings["other_side"]["size"] = serde_json::json!({"w": 4.0});
+            }
+            assert!(settings["other_side"].get("blend_toes").is_none(), "none saved");
+            let welds = serde_json::json!([{"id": 1, "number": 1, "settings": settings, "symbol": null}]);
+            let saved = format!(r#"{{"format":"solidcraft/{format},"name":"A","units":"mm","params":[],"features":[],"next_id":2,"welds":{welds}}}"#);
+            let d = read(&saved).unwrap();
+            let toes = |d: &Document| d.welds[0].settings.other_side.as_ref().unwrap().blend_toes;
+            assert_eq!(toes(&read(&d.to_json()).unwrap()), toes(&d), "saved again");
+            toes(&d)
+        };
+        // (0.77.0's format, an older one, and the next one before the change was in it)
+        for before in [r#"107""#, r#"98""#, r#"108","format_pending":["closed-corner-picks"]"#] {
+            assert!(blended(true, "fillet", before) && blended(true, "butt", before), "{before}");
+            assert!(!blended(false, "fillet", before), "the arrow side has none: {before}");
+            assert!(!blended(true, "edge", before), "no toes to blend: {before}");
+        }
+        assert!(!blended(true, "fillet", r#"108","format_pending":["weld-other-side-blended-toes"]"#), "saved since");
     }
 
     /// #36528: the open gives the steps on faces of rounds their names of today in a design from
