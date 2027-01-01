@@ -249,6 +249,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it holds the snap of the sketch tool that is already out",
         })
     },
+    // A switch in the View and navigation bar menus: it opens no form, and starts with the other
+    // state than the one shown.
+    || {
+        use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+        let id = |path: &str| solidcraft_ui_intent::NodeId::new(path).map_err(|error| error.to_string());
+        let boundary = id("body_styles")?;
+        let mut enabled = true;
+        let fields = [solidcraft_ui_intent::form::Field::toggle("enabled", "Use Body Styles", &mut enabled)];
+        let inputs = [Input { parameter: Some("enabled"), route: Route::Panel(id("body_styles/enabled")?) }];
+        let mode = Mode::bind(id("switch")?, &boundary, &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "view.body_styles", boundary, modes: vec![mode], inventory: None })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

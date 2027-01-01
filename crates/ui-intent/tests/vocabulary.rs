@@ -657,6 +657,7 @@ fn manipulation_tool_round_trips_with_one_canonical_group() {
     let NodeKind::Canvas { data, fallback, .. } = &children[0].kind else { panic!("missing canvas") };
     let set = manipulation::ManipulationSet::decode(data, fallback).unwrap();
     assert_eq!(set.operations.len(), 3);
+    assert_eq!(set.operations[0].id, id("tool/pull"));
     assert_eq!(set.bindings[4].authority, manipulation::Authority::Result);
     let legacy = decoded.root.for_manipulation_version(None);
     assert_eq!(&legacy.id, source.module.as_node_id());
@@ -697,6 +698,7 @@ fn manipulation_rejects_invalid_wire_data_and_fallbacks() {
     reject(|data, _| data["operations"][0]["motion"]["span"]["length"] = json!("tool/missing"));
     reject(|data, _| data["operations"][0]["motion"]["span"]["length"] = json!("tool/result"));
     reject(|data, _| data["operations"][0]["id"] = json!("tool/slide"));
+    reject(|data, _| data["operations"][0]["id"] = json!("tool/spatial"));
     reject(|data, _| data["bindings"][1]["field"] = json!("tool/depth"));
     reject(|data, _| data["bindings"][0]["unit"] = json!("radians"));
     reject(|data, _| data["bindings"][0]["max"] = json!(10.0));
@@ -1100,4 +1102,30 @@ fn registration_intersects_finite_mode_constraints() {
     assert!(check(remaining).unwrap_err().contains("unclassified mode full"));
     let disjoint = json!({"properties":{"mode":{"allOf":[{"const":"split"},{"const":"full"}]}}});
     assert!(check(disjoint).unwrap_err().contains("disjoint mode constraints"));
+}
+
+#[test]
+fn registration_distinguishes_open_and_nullable_mode_alternatives() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    let definition = || {
+        let mut selected = 0;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"])];
+        let inputs = [Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) }];
+        let mode = Mode::bind(id("split"), &id("tool"), &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "test.span", boundary: id("tool"), modes: vec![mode], inventory: None })
+    };
+    let check = |mode: serde_json::Value| {
+        let schema = json!({"properties":{"mode":mode}});
+        audit(["test.span"], "", &[definition], |_| Some(schema.clone()), |_| true)
+            .map(|report| report.iter().any(|line| line.contains("no finite discriminator")))
+    };
+    let open = json!({"anyOf":[{"const":"split"},{"type":"string"}]});
+    assert!(check(open.clone()).unwrap());
+    assert!(check(json!({"oneOf":[{"type":["string","null"]},{"const":"full"}]})).unwrap());
+    assert!(!check(json!({"anyOf":[{"const":"split"},{"type":"null"}]})).unwrap());
+    assert!(!check(json!({"allOf":[open,{"const":"split"}]})).unwrap());
+    let finite = json!({"anyOf":[{"const":"split"},{"const":"full"},{"const":null}]});
+    assert!(check(finite).unwrap_err().contains("unclassified mode full"));
 }

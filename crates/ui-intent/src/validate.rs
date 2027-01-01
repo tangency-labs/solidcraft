@@ -105,7 +105,7 @@ fn validate_nodes<'a>(
             }
             NodeKind::Canvas { kind, data, fallback } => {
                 if *kind == crate::CanvasKind::ManipulationSet
-                    && let Err(reason) = crate::manipulation::ManipulationSet::decode(data, fallback)
+                    && let Err(reason) = crate::manipulation::ManipulationSet::decode_canvas(id, data, fallback)
                 {
                     errors.push(ValidationError::InvalidManipulation { node: id.clone(), reason });
                 }

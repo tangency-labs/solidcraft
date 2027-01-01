@@ -7,6 +7,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod edit;
+pub use edit::{Candidate, Capture, Edit, EditSession, PairEdit, PreviewTag};
+
 pub const VERSION: u16 = 1;
 const MAX_ENTRIES: usize = 256;
 
@@ -37,6 +40,10 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn accepts(&self, value: f64) -> bool {
+        value.is_finite() && self.min.is_none_or(|min| min.is_finite() && value >= min) && self.max.is_none_or(|max| max.is_finite() && value <= max)
+    }
+
     pub fn length(field: NodeId) -> Self {
         Self { field, unit: Unit::Millimetres, authority: Authority::Input, min: None, max: None }
     }
@@ -102,6 +109,10 @@ pub struct ManipulationSet {
 }
 
 impl ManipulationSet {
+    pub fn driver(&self, field: &NodeId, unit: Unit) -> Option<&Binding> {
+        self.bindings.iter().find(|b| &b.field == field && b.unit == unit && b.authority == Authority::Input)
+    }
+
     pub fn new(bindings: Vec<Binding>, operations: Vec<Operation>) -> Self {
         Self { version: VERSION, bindings, operations }
     }
@@ -124,6 +135,15 @@ impl ManipulationSet {
         Ok(set)
     }
 
+    /// Validate identities that only become available on the enclosing canvas.
+    pub(crate) fn decode_canvas(canvas: &NodeId, data: &serde_json::Value, fallback: &Node) -> Result<Self, String> {
+        let set = Self::decode(data, fallback)?;
+        if canvas == &fallback.id || fallback.children().any(|child| &child.id == canvas) || set.operations.iter().any(|op| &op.id == canvas) {
+            return Err(format!("duplicate canvas ID {canvas}"));
+        }
+        Ok(set)
+    }
+
     fn check(&self, fallback: &Node) -> Result<(), String> {
         if self.version != VERSION || !(1..=MAX_ENTRIES).contains(&self.bindings.len()) || !(1..=MAX_ENTRIES).contains(&self.operations.len()) {
             return Err("unsupported manipulation version or size".into());
@@ -132,13 +152,16 @@ impl ManipulationSet {
             return Err("expected a fallback field group".into());
         };
         let mut fields = BTreeMap::new();
+        let mut ids = BTreeSet::from([&fallback.id]);
         for child in children {
-            if let NodeKind::Value(value) = &child.kind
-                && fields.insert(&child.id, value).is_some()
-            {
+            if !ids.insert(&child.id) {
                 return Err(format!("duplicate field {}", child.id));
             }
+            if let NodeKind::Value(value) = &child.kind {
+                fields.insert(&child.id, value);
+            }
         }
+        let mut revision = None;
         let mut bindings = BTreeMap::new();
         for binding in &self.bindings {
             let id = &binding.field;
@@ -158,10 +181,10 @@ impl ManipulationSet {
             {
                 return Err(format!("unlabelled or incompatible fallback for {id}"));
             }
-            if !current.is_finite()
-                || binding.min.is_some_and(|lo| !lo.is_finite() || current < lo)
-                || binding.max.is_some_and(|hi| !hi.is_finite() || current > hi)
-            {
+            if binding.authority == Authority::Input && revision.replace(value.revision).is_some_and(|r| r != value.revision) {
+                return Err("inconsistent driver revisions".into());
+            }
+            if !binding.accepts(current) {
                 return Err(format!("invalid limits for {id}"));
             }
         }
@@ -178,10 +201,9 @@ impl ManipulationSet {
                 }
             }
         }
-        let mut ids = BTreeSet::new();
         let mut writes = BTreeSet::new();
         for op in &self.operations {
-            if !ids.insert(&op.id) || fields.contains_key(&op.id) || op.id == fallback.id {
+            if !ids.insert(&op.id) {
                 return Err(format!("duplicate operation {}", op.id));
             }
             if !op.datum.origin_mm.iter().all(|v| v.is_finite()) {

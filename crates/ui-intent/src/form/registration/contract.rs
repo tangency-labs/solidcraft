@@ -16,11 +16,13 @@ impl Contract {
     pub fn from_schema(root: &Value) -> Result<Self, String> {
         let mut result = Self::default();
         let mut remaining = 8192;
-        result.modes = result.visit(root, root, "", 0, &mut remaining)?;
+        if let Modes::Finite(modes) = result.visit(root, root, "", 0, &mut remaining)? {
+            result.modes = modes;
+        }
         Ok(result)
     }
 
-    fn visit(&mut self, root: &Value, schema: &Value, path: &str, depth: usize, remaining: &mut usize) -> Result<BTreeSet<NodeId>, String> {
+    fn visit(&mut self, root: &Value, schema: &Value, path: &str, depth: usize, remaining: &mut usize) -> Result<Modes, String> {
         if depth > 32 || *remaining == 0 || path.len() > 1024 {
             return Err(format!("recursive or oversized input schema at {path}"));
         }
@@ -36,7 +38,7 @@ impl Contract {
 
         // Only a finite, top-level mode discriminator is authoritative.
         // Never derive modes from captions or the current selection.
-        let mut modes = BTreeSet::new();
+        let mut modes = Modes::Absent;
         if path == "mode" {
             for variants in [schema["enum"].as_array().map(Vec::as_slice), schema.get("const").map(std::slice::from_ref)].into_iter().flatten() {
                 let mut constraint = BTreeSet::new();
@@ -44,7 +46,9 @@ impl Contract {
                     let mode = value.as_str().ok_or("mode keys must be strings")?;
                     constraint.insert(NodeId::new(mode).map_err(|e| format!("invalid mode {mode}: {e}"))?);
                 }
-                intersect(&mut modes, constraint)?;
+                if !constraint.is_empty() {
+                    modes.intersect(Modes::Finite(constraint))?;
+                }
             }
         }
 
@@ -55,21 +59,21 @@ impl Contract {
                 .and_then(|r| r.strip_prefix('#'))
                 .and_then(|pointer| root.pointer(pointer))
                 .ok_or_else(|| format!("unresolved input reference {reference} at {path}"))?;
-            intersect(&mut modes, self.visit(root, target, path, depth + 1, remaining)?)?;
+            modes.intersect(self.visit(root, target, path, depth + 1, remaining)?)?;
             nested = true;
         }
         for kind in ["allOf", "anyOf", "oneOf"] {
             if let Some(branches) = schema.get(kind) {
-                let mut alternatives = BTreeSet::new();
+                let mut alternatives = Modes::Absent;
                 for branch in branches.as_array().filter(|v| !v.is_empty()).ok_or_else(|| format!("invalid {kind} at {path}"))? {
                     let branch_modes = self.visit(root, branch, path, depth + 1, remaining)?;
                     if kind == "allOf" {
-                        intersect(&mut modes, branch_modes)?;
+                        modes.intersect(branch_modes)?;
                     } else {
                         alternatives.extend(branch_modes);
                     }
                 }
-                intersect(&mut modes, alternatives)?;
+                modes.intersect(alternatives)?;
                 nested = true;
             }
         }
@@ -79,7 +83,7 @@ impl Contract {
                     return Err(format!("ambiguous input name {name:?} at {path}"));
                 }
                 let key = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                intersect(&mut modes, self.visit(root, child, &key, depth + 1, remaining)?)?;
+                modes.intersect(self.visit(root, child, &key, depth + 1, remaining)?)?;
             }
             nested = true;
         }
@@ -103,23 +107,48 @@ impl Contract {
             {
                 return Err(format!("untyped or open-ended input at {path}"));
             }
+            if path == "mode"
+                && schema.get("enum").is_none()
+                && schema.get("const").is_none()
+                && (schema["type"] == "string" || schema["type"].as_array().is_some_and(|types| types.iter().any(|ty| ty == "string")))
+            {
+                modes = Modes::Open;
+            }
             self.parameters.insert(path.to_owned());
         }
         Ok(modes)
     }
 }
 
-// An empty set carries no finite string discriminator, for example a
-// sibling that only declares other fields. Never erase a finite constraint
-// by treating disjoint enums as an unconstrained command.
-fn intersect(modes: &mut BTreeSet<NodeId>, constraint: BTreeSet<NodeId>) -> Result<(), String> {
-    if modes.is_empty() {
-        *modes = constraint;
-    } else if !constraint.is_empty() {
-        modes.retain(|mode| constraint.contains(mode));
-        if modes.is_empty() {
-            return Err("disjoint mode constraints".into());
+// A nullable or absent alternative adds no mode names. A free string
+// admits arbitrary names, unless a sibling constraint restricts it.
+enum Modes {
+    Absent,
+    Open,
+    Finite(BTreeSet<NodeId>),
+}
+
+impl Modes {
+    fn extend(&mut self, alternative: Self) {
+        match (&mut *self, alternative) {
+            (Self::Finite(names), Self::Finite(other)) => names.extend(other),
+            (_, Self::Open) => *self = Self::Open,
+            (Self::Absent, other) => *self = other,
+            _ => {}
         }
     }
-    Ok(())
+
+    fn intersect(&mut self, constraint: Self) -> Result<(), String> {
+        match (&mut *self, constraint) {
+            (Self::Finite(names), Self::Finite(other)) => {
+                names.retain(|name| other.contains(name));
+                if names.is_empty() {
+                    return Err("disjoint mode constraints".into());
+                }
+            }
+            (Self::Absent, other) | (Self::Open, other @ Self::Finite(_)) => *self = other,
+            _ => {}
+        }
+        Ok(())
+    }
 }
