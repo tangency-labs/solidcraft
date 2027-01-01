@@ -1785,6 +1785,27 @@ fn box_floor(b: &solidcraft_geom::Aabb3, at: Vec3) -> Option<f64> {
     Some((x * x + y * y + z * z).sqrt() - (scale * 1e-6 + 1e-9))
 }
 
+/// Which cell each point of the Boundary Fill `id` of `doc`, just made or edited, picked in `st`, the
+/// model it starts from (#45357); a point that `old`, the fill before the edit, has too keeps its
+/// cell. `None` for any other feature. For [`keep_fill_cells`], once nothing else reads `s`.
+pub(super) fn picked_fill_cells(
+    s: &Session,
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    id: u64,
+    old: Option<&solidcraft_doc::Feature>,
+) -> Option<Vec<solidcraft_doc::FillCell>> {
+    let f = doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. }))?;
+    Some(solidcraft_doc::fill_cells(&s.placed_document(), st, f, old))
+}
+
+/// Keeps the cells [`picked_fill_cells`] found with their Boundary Fill.
+pub(super) fn keep_fill_cells(f: Option<&mut solidcraft_doc::Feature>, picked: Vec<solidcraft_doc::FillCell>) {
+    if let Some(FeatureKind::BoundaryFill { cell_sides, .. }) = f.map(|f| &mut f.kind) {
+        *cell_sides = picked;
+    }
+}
+
 fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.boundary_fill", boundary_fill_body)
 }
@@ -1817,6 +1838,8 @@ fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
             tool_features,
             planes,
             cells: cells.into_iter().map(Position).collect(),
+            // Kept once the feature has its frame (`keep_fill_cells`).
+            cell_sides: Vec::new(),
             operation,
             remove_tools: bool_(p, "remove_tools").unwrap_or(false),
         },

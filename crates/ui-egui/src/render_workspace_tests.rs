@@ -8550,6 +8550,25 @@ fn render_results_compare_fixture() -> (Harness, solidcraft_engine::render::job:
     (h, first, second)
 }
 
+/// Follow-up to #43604: the model's view is hidden behind the result, so it does not turn there.
+#[test]
+fn the_roll_commands_and_level_view_leave_the_view_behind_a_result() {
+    let mut h = output_viewer_fixture();
+    completed_preview(&mut h, [20, 40, 60]);
+    h.app.run("render.result.select", json!({"index":0})).unwrap();
+    assert!(result_active(&h.app));
+    h.app.pending_fit = None;
+    h.app.cancel_view_animation();
+    h.app.cam.roll = 0.5;
+    let camera = h.app.cam;
+    for id in ["view.roll_left", "view.roll_right", "view.level"] {
+        h.app.start(id);
+        assert!(h.app.cam_anim.is_none(), "{id}");
+        assert_eq!(h.app.cam, camera, "{id}");
+        assert!(result_active(&h.app), "{id}");
+    }
+}
+
 #[test]
 fn render_results_compare_live_two_renders_swap_labels_and_common_framing_use_the_shared_controls() {
     let (mut h, first, second) = render_results_compare_fixture();
