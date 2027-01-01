@@ -2443,9 +2443,11 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
             let carried = CarriedEdges::of(&breps)?;
             let booleans = AtomicBool::new(false);
+            // what the bodies came with, before any union of the list widens an edge
+            let widths_before = sm::wide_edge_widths(&breps);
             let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
                 crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                    union_step(wk, a, b, &booleans)
+                    union_step(wk, a, b, &booleans, &widths_before)
                 })
             });
             match united {
@@ -2496,12 +2498,15 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 /// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
 /// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
 /// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
-/// both routes leave the same tolerances for the next level.
+/// both routes leave the same tolerances for the next level. `widths_before` are the wide edge
+/// widths the list's bodies came with ([`sm::wide_edge_widths`]): a width an earlier step gave
+/// is not among them, and the next step leaves it for the check of the list's result.
 fn union_step(
     k: &mut Kernel,
     mut a: Brep,
     mut b: Brep,
     booleans: &AtomicBool,
+    widths_before: &[f64],
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     let came = matched_tolerances(k, &mut a, &mut b)?;
@@ -2510,7 +2515,7 @@ fn union_step(
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
             booleans.store(true, Ordering::Relaxed);
-            sm::boolean_union_constrained(k, *a, *b)?
+            sm::boolean_union_in_list(k, *a, *b, widths_before)?
         }
     };
     after_boolean(k, &mut r, coarser)?;

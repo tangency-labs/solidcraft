@@ -368,6 +368,9 @@ pub struct ManifoldKernelAdapter<'a> {
     pub topology_deleted: bool,
     /// How a face's region is searched among those its mated edges share.
     pub(crate) mated_regions: MatedRegions,
+    /// For one union of a list, the wide edge widths the list's bodies had before its first
+    /// union: the primary's other wide widths were given by an earlier union of the list.
+    pub(crate) widths_before: Option<Vec<f64>>,
     /// Set by a difference or intersection: a region that cannot take a copied face, or
     /// that lies on the wrong void/solid side of the operation, is looked for again among
     /// those the face's mated edges share. A union leaves the failure to the radial-sector
@@ -489,6 +492,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         std::mem::swap(&mut self.merge, &mut other.merge);
         std::mem::swap(&mut self.topology_deleted, &mut other.topology_deleted);
         std::mem::swap(&mut self.mated_regions, &mut other.mated_regions);
+        std::mem::swap(&mut self.widths_before, &mut other.widths_before);
         std::mem::swap(
             &mut self.recheck_mated_regions,
             &mut other.recheck_mated_regions,
@@ -507,6 +511,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             records: crate::topology::topology::NotifyRecords::new(),
             topology_deleted: false,
             mated_regions: MatedRegions::Free,
+            widths_before: None,
             recheck_mated_regions: false,
             surface_attributes: SurfaceAttributes::ByOwner,
             keys,
@@ -815,10 +820,15 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             });
         }
         let options = self.merge.options;
-        let brought = primary
+        let mut brought = primary
             .as_ref()
             .map(crate::heal::bad_gaps::wide_edge_tolerances)
             .unwrap_or_default();
+        if let Some(before) = self.widths_before.as_deref() {
+            // An earlier union of the same list made this primary. A width it gave an edge
+            // marks a gap it left out, and is not one to prove narrower now.
+            brought.retain(|&width| crate::heal::bad_gaps::is_width_among(width, before));
+        }
         let assigned = manifold_boolean(
             kernels, primary, other, self, state, attributes, options, manifold, operation, lock,
         )?;

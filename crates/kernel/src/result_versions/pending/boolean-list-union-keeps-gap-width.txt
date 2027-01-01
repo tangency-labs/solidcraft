@@ -1,0 +1,1 @@
+boolean: a join of several bodies at once keeps the wide edge an earlier join of the same list left at a thin gap, so a result with the gap filled in is refused again (#43394)

@@ -963,11 +963,19 @@ pub(crate) fn wide_edge_tolerances(b: &Brep) -> Vec<f64> {
         .collect()
 }
 
+/// Whether `width` is one of `widths`. The merge can take a body into its own scale and back.
+pub(crate) fn is_width_among(width: f64, widths: &[f64]) -> bool {
+    widths
+        .iter()
+        .any(|&parent| (width - parent).abs() <= 1e-9 * parent)
+}
+
 /// Re-enclose result boundaries whose old width exceeds the result's limit.
 /// A split can discard the stretch that needed the parent's width on either operand.
 /// Those are the `copied` edges of the other operand, and the primary's own, which the
 /// merge does not list: a piece of one still has its parent's width, one of `brought`
-/// ([`wide_edge_tolerances`] of the primary before the operation).
+/// ([`wide_edge_tolerances`] of the primary before the operation; in a union of a list of
+/// bodies, those of them that the list's bodies had before its first union).
 ///
 /// Every other wide edge got its width from the operation itself, for instance where a
 /// side runs in a thin gap along a face. That width says that the gap was left out, and the
@@ -980,8 +988,6 @@ pub(crate) fn tighten_boolean_edge_tolerances(
     copied: &BTreeSet<EdgeId>,
     brought: &[f64],
 ) -> Result<()> {
-    // The merge can take the body into its own scale and back.
-    let same = |width: f64, parent: f64| (width - parent).abs() <= 1e-9 * parent;
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     for e in b.edge_list().to_vec() {
         k.check_cancelled(OP)?;
@@ -989,7 +995,7 @@ pub(crate) fn tighten_boolean_edge_tolerances(
             let width = edge.tolerance;
             width.is_finite()
                 && width >= limit
-                && (copied.contains(&e) || brought.iter().any(|&parent| same(width, parent)))
+                && (copied.contains(&e) || is_width_among(width, brought))
         }) {
             continue;
         }
