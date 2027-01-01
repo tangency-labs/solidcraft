@@ -39,11 +39,13 @@ length_mm!(setback, setback_schema, "holder.setback", |x| (0.0..=MAX_SIZE).conta
     "type": "number", "minimum": 0, "maximum": MAX_SIZE
 });
 length_mm!(offset, offset_schema, "offset", |x| x.abs() <= MAX_SIZE, "from -10000 to 10000", {
-    "type": "number", "minimum": -MAX_SIZE, "maximum": MAX_SIZE, "default": 0
+    "type": ["number", "null"], "minimum": -MAX_SIZE, "maximum": MAX_SIZE
 });
 
+/// The offset, `null` being none given.
 fn given_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-    offset(d).map(Some)
+    let given = Value::deserialize(d)?;
+    if given.is_null() { Ok(None) } else { offset(given).map(Some).map_err(D::Error::custom) }
 }
 
 /// The holder behind the insert: its shank as a block in line with the insert.

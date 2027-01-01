@@ -19,7 +19,7 @@ fn the_check_takes_what_the_schema_allows() {
     for (p, takes) in [
         (json!({"groove": [1, 2, 3], "insert_width": 2}), true),
         (json!({"groove": {"x": 1, "y": 2, "z": 3}, "insert_width": 0.5, "offset": -1.5, "body": "Shaft"}), true),
-        (json!({"groove": [1, 2, 3], "insert_width": 2, "axis": null, "holder": null, "body": null}), true),
+        (json!({"groove": [1, 2, 3], "insert_width": 2, "axis": null, "offset": null, "holder": null, "body": null}), true),
         (json!({"groove": [1, 2, 3], "insert_width": 2, "axis": "Z"}), true),
         (json!({"groove": [1, 2, 3], "insert_width": 2, "axis": {"edge": [1, 2, 3]}}), true),
         (json!({"groove": [1, 2, 3], "insert_width": 2, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}}), true),

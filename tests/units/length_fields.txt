@@ -905,6 +905,14 @@ inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.distance_to_body .points[] Point3
+inspect.groove_insert .axis<PatternAxis><AxisLine>.edge Point3
+inspect.groove_insert .axis<PatternAxis><AxisLine>.face Point3
+inspect.groove_insert .axis<PatternAxis><AxisLine>.origin PointExpr3
+inspect.groove_insert .axis<PatternAxis><AxisLine>.origin<PointExpr3>.x LengthExpr
+inspect.groove_insert .axis<PatternAxis><AxisLine>.origin<PointExpr3>.y LengthExpr
+inspect.groove_insert .axis<PatternAxis><AxisLine>.origin<PointExpr3>.z LengthExpr
+inspect.groove_insert .axis<PatternAxis><AxisLine>.origin<PointExpr3>[] LengthExpr
+inspect.groove_insert .groove Point3
 inspect.holes .within<MeasureRegion>.max Point3
 inspect.holes .within<MeasureRegion>.min Point3
 inspect.isocurve .faces[] Point3
