@@ -5384,6 +5384,92 @@ fn a_ball_bounded_by_its_seam_and_a_point_it_touches_at() {
     }
 }
 
+/// A radius-5 ball with a flat at `distance` along `direction`, or a blind bore whose floor
+/// is `depth` further in. The spherical face's loop includes a short great-circle seam from
+/// the rim's vertex to (0, 0, 5) and back; its written axis is +z in every case.
+fn ball_with_flat_and_short_seam(direction: V, reference: V, distance: f64, depth: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let radius = (25.0 - distance * distance).sqrt();
+    let centre = direction.map(|v| distance * v);
+    let at = std::array::from_fn(|i| centre[i] + radius * reference[i]);
+    let vertex = w.vertex(at);
+    let circle = w.circle(centre, direction, reference, radius);
+    let rim = w.add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.)"));
+    let north = w.vertex([0.0, 0.0, 5.0]);
+    let normal = v3(at).cross(Vec3::new(0.0, 0.0, 1.0)).normalized().expect("rim vertex off the written axis");
+    let meridian = w.circle([0.0; 3], [normal.x, normal.y, normal.z], at.map(|v| v / 5.0), 5.0);
+    let seam = w.add(format!("EDGE_CURVE('',#{vertex},#{north},#{meridian},.T.)"));
+    let mut faces = Vec::new();
+    if depth == 0.0 {
+        let disc_use = w.oe(rim, true);
+        let bound = w.bound(&[disc_use], true, true);
+        let plane = w.plane(centre, direction, reference);
+        faces.push(w.face(&[bound], plane, true));
+    } else {
+        let floor = direction.map(|v| (distance - depth) * v);
+        let bottom_point = std::array::from_fn(|i| floor[i] + radius * reference[i]);
+        let bottom = w.vertex(bottom_point);
+        let circle = w.circle(floor, direction, reference, radius);
+        let base = w.add(format!("EDGE_CURVE('',#{bottom},#{bottom},#{circle},.T.)"));
+        let base_use = w.oe(base, true);
+        let bound = w.bound(&[base_use], true, true);
+        let plane = w.plane(floor, direction, reference);
+        faces.push(w.face(&[bound], plane, true));
+        let join = w.line_edge((bottom, bottom_point), (vertex, at), true, 1.0);
+        let uses = [w.oe(join, false), w.oe(base, false), w.oe(join, true), w.oe(rim, true)];
+        let bound = w.bound(&uses, true, true);
+        let placement = w.axis(floor, direction, reference);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{placement},{})", real(radius)));
+        faces.push(w.face(&[bound], cylinder, false));
+    }
+    let uses = [w.oe(rim, false), w.oe(seam, true), w.oe(seam, false)];
+    let bound = w.bound(&uses, true, true);
+    let placement = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{placement},5.)"));
+    faces.push(w.face(&[bound], sphere, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball with a flat',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-6)
+}
+
+/// #43226: a short seam to a pole beside the flat does not close the sphere's written frame.
+/// For R=5, a cut at distance d removes a cap of height h=5-d and volume π h²(15-h)/3.
+/// At d=2.5 this is 625π/24, leaving 3375π/24 = 441.7864669 mm³, rather than the cap.
+/// A blind bore removes that cap plus its cylinder π(25-d²) depth. The sphere loses cap
+/// area 10πh, gains disc area π(25-d²), and for a bore gains wall area 2π sqrt(25-d²) depth.
+/// The -x flat tests another orientation; the -z flat already reads correctly and must stay so.
+#[test]
+fn a_ball_with_a_short_seam_from_its_rim_to_a_pole_keeps_the_large_side() {
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (case, direction, reference, distance, depth) in [
+        ("flat towards x", x, z, 5.0 * det::cos(PI / 3.0), 0.0),
+        ("flat towards -x", neg(x), z, 5.0 * det::cos(PI / 3.0), 0.0),
+        ("shallow flat towards x", x, z, 5.0 * det::cos(PI / 6.0), 0.0),
+        ("blind bore towards x", x, z, 5.0 * det::cos(PI / 9.0), 1.0),
+        ("flat towards -z", neg(z), x, 2.5, 0.0),
+    ] {
+        let ex = ball_with_flat_and_short_seam(direction, reference, distance, depth);
+        let read = read_solids_with(&ex, &KernelTrims);
+        assert!(read.failures.is_empty(), "{case}: {:?}", read.failures);
+        let [solid] = read.solids.as_slice() else { panic!("{case}: {} solids", read.solids.len()) };
+        assert!(!solid.sheet, "{case}: {:?}", solid.notes);
+        assert_eq!(solid.brep.faces.len(), if depth == 0.0 { 2 } else { 3 }, "{case}: {:?}", solid.notes);
+        assert!(solid.turned.is_empty(), "{case}: {:?}", solid.notes);
+        solidcore_ops::record_check::validate(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(check.is_valid(), "{case}: {check}");
+        let mass = body.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let height = 5.0 - distance;
+        let radius_squared = 25.0 - distance * distance;
+        let volume = 500.0 * PI / 3.0 - PI * height * height * (15.0 - height) / 3.0 - PI * radius_squared * depth;
+        let area = (100.0 - 10.0 * height + radius_squared + 2.0 * radius_squared.sqrt() * depth) * PI;
+        assert!((mass.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} vs {volume}", mass.volume);
+        assert!((mass.area - area).abs() < 1e-6 * area, "{case}: area {} vs {area}", mass.area);
+    }
+}
+
 /// A radius-5 ball closed by discs at x = 4 and, for two openings, y = -4. Its separate seam
 /// runs through -x from (0, 0, -5) to (0, 0, 5), clear of both openings. The sphere's written
 /// axis is independent of that seam. `turned` cycles the coordinates, a proper rotation.

@@ -3107,7 +3107,7 @@ impl Assembly<'_> {
     /// seam could take, and the loop, winding round the axis at one rim and back at the other,
     /// was taken for a patch the file has the wrong way round.
     ///
-    /// Left as read where the seams join no two rings, or are the sphere's own already: they run
+    /// Left as read where the seams are the sphere's own already: they run
     /// along its meridians, and a ring goes round its axis or the seams reach both its poles
     /// (#39255). Not where a rim runs just beside a pole ([`Self::beside_a_pole`], #38757): there its
     /// angle about the axis turns by up to half a turn within a few micrometres, which no (u, v)
@@ -3130,10 +3130,13 @@ impl Assembly<'_> {
                 return Ok(false);
             }
         }
-        let Some((rings, seams, apart)) = self.rings_and_seams(loops)? else { return Ok(false) };
+        let Some((rings, seams, _)) = self.rings_and_seams(loops)? else { return Ok(false) };
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
         let about = Perpendicular::new(&ax);
-        let own = !apart || self.seams_are_own(&rings, &seams, &ax)?;
+        // A seam attached to just one rim need not close the written frame: if that rim
+        // winds round neither pole, its return at one pole still leaves the other uncovered.
+        // Use the same meridian and winding proof as for seams between several rims.
+        let own = self.seams_are_own(&rings, &seams, &ax)?;
         // An unresolved hull cannot certify the written axis safe. Seating still has to
         // prove the same face from its rims and seams before it changes anything.
         if own && !self.beside_a_pole(&rings, &about)?.unwrap_or(true) {
