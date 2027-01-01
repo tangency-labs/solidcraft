@@ -412,6 +412,7 @@ impl Gaps {
     ) -> Result<Vec<f64>> {
         let mut depths = vec![f64::INFINITY; self.cells.len()];
         for f in b.face_list().to_vec() {
+            k.check_cancelled("gaps under a boss")?;
             let bounds = face_bounding_box(k, b, f, true)?;
             let middle = bounds.min() + (bounds.max() - bounds.min()) * 0.5;
             let reach = (bounds.max() - middle).length() + self.near;
