@@ -392,3 +392,27 @@ fn a_text_that_cannot_be_written_into_a_name_whole_is_told() {
         assert!(!text_fits_name(bad), "`{bad}` does not fit a name");
     }
 }
+
+/// Names go in the order of the numbers in them, wherever they stand, and have a fixed order where the
+/// numbers are the same.
+#[test]
+fn names_are_ordered_by_their_numbers() {
+    let ordered = [
+        "F1:+x",
+        "F1:+x#2",
+        "F1:+x#10",
+        "F2:side:l2",
+        "F2:side:l10",
+        "F4:blend(F1:+x|F2:side:l9)",
+        "F4:blend(F1:+x|F12:top)",
+        "F12:side",
+        "F99999999999999999999998:top",
+        "F99999999999999999999999:top",
+    ];
+    for (at, a) in ordered.iter().enumerate() {
+        for (other, b) in ordered.iter().enumerate() {
+            assert_eq!(by_number(a).cmp(&by_number(b)), at.cmp(&other), "{a} and {b}");
+        }
+    }
+    assert!(by_number("F2:side:l007") < by_number("F2:side:l07") && by_number("F2:side:l07") < by_number("F2:side:l7"));
+}

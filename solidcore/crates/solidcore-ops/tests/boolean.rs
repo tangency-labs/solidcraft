@@ -14475,6 +14475,85 @@ fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
     }
 }
 
+/// tangency-labs/solidcraft#34750: the same planes at the intersection tolerance (2e-5) itself.
+/// No point of the meridian is past it, so its two crossings were one, and all four results of a
+/// torus and a block that overlap in the ring were refused. The ring's volume is that of the test
+/// above; the block is a box, and the four results follow from the two bodies and the ring.
+///
+/// Faces: the ring has two. It takes the tube's top off the torus, leaving the tube either side of
+/// its seam and the ring's flat (3). It leaves the block its six, the base in two parts, and a
+/// trough (8). Joined, the block's seven stand on the torus's two (9).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_block_the_tolerance_deep_in_a_large_toruss_top_shares_its_ring() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (major, r) in [(30_000.0, 8000.0), (3000.0, 800.0)] {
+        let base: f64 = r - 2e-5;
+        let depth = r - base;
+        let h = (depth * (2.0 * r - depth)).sqrt();
+        let x = 2.0 * det::asin(h / r);
+        // x - sin x as its series: x is under 0.002
+        let ring = PI * major * r * r * (x.powi(3) / 6.0 - x.powi(5) / 120.0);
+        let whole = 2.0 * PI * PI * major * r * r;
+        let reach = 2.0 * (major + r);
+        let over = 4.0 * reach * reach * r;
+        for (what, op, block_first, faces, want) in [
+            ("both", BooleanOp::Intersect, false, 2, ring),
+            (
+                "torus less block",
+                BooleanOp::Subtract,
+                false,
+                3,
+                whole - ring,
+            ),
+            (
+                "block less torus",
+                BooleanOp::Subtract,
+                true,
+                8,
+                over - ring,
+            ),
+            ("union", BooleanOp::Union, false, 9, over + whole - ring),
+        ] {
+            let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+            let block = make_box([-reach, -reach, base], [2.0 * reach, 2.0 * reach, r]).unwrap();
+            let (first, second) = if block_first {
+                (&block, &torus)
+            } else {
+                (&torus, &block)
+            };
+            let name = format!("{major} {r} {what}");
+            let got = match boolean_settled(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let count = got.counts().unwrap()[0];
+            let off = volume(&got) - want;
+            // both volumes come from faces as large as the operands'
+            let bound = 1e-14
+                * if op == BooleanOp::Intersect {
+                    whole
+                } else {
+                    want
+                };
+            let one = got.solid_count().unwrap() == 1;
+            let right = off.is_finite() && off.abs() <= bound;
+            if !report.is_valid() || !one || count != faces || !right {
+                wrong.push(format!(
+                    "{name}: {count} faces, {off:e} off {want}, {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
 /// two full discs and top annulus make five faces. Four circles and two cylinder seams make
 /// six edges and put one vertex on each circle.
@@ -28027,6 +28106,188 @@ fn three_walls_a_hair_off_each_other_are_joined_at_once() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The three bodies of tangency-labs/solidcraft#43110, each 60 long in y: a box A with its side on
+/// x = 0, a box B on the other side of it turned about the Y axis by `degrees`, and a wall W that
+/// stands on z = 0 over the side they share. All moved by `place` where there is one.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn boxes_turned_about_their_shared_side(
+    degrees: f64,
+    place: Option<&[[f64; 4]; 4]>,
+) -> solidcore_ops::Result<[Body; 3]> {
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let a = make_box([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0])?;
+    let b = make_box([0.0, 0.0, -2.0], [50.0, 60.0, 4.0])?;
+    b.transform(&[
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])?;
+    let wall = make_box([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])?;
+    if let Some(place) = place {
+        for body in [&a, &b, &wall] {
+            body.transform(place)?;
+        }
+    }
+    Ok([a, b, wall])
+}
+
+/// `a` and `b` joined as the application does: done again another way where the first answer is
+/// refused or the full check finds something in it.
+fn joined_as_the_app_does(a: &Body, b: &Body) -> solidcore_ops::Result<Option<Body>> {
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => {
+            body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()) && body.to_record().is_ok()
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    session::settling_splits(
+        || boolean(a.copy()?, b.copy()?, BooleanOp::Union),
+        stands,
+        |_| true,
+    )
+}
+
+/// How far the volume of a join of [`boxes_turned_about_their_shared_side`] may be from the closed
+/// form. The two long faces on the side where the boxes overlap cross over a strip 2 sin wide
+/// (`w`), and at its edges they are 2 (1 - cos) apart (`g`, to second order). Where `g` is under
+/// the tolerance of intersection, 2e-5, the strip can be one patch, on either face's plane, and
+/// the outline of the union follows the one face up to the crossing and the other past it. Either
+/// plane is off that outline by a triangle of `w / 2` by `g`, 60 long: 15 w g. Twice that leaves
+/// room for the strip's edges, which can be either body's: 2.6e-6 at 0.2 degrees. A wider gap
+/// keeps the crossing as an edge, and the result is exact but for rounding.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn slack_of_a_turned_join(degrees: f64) -> f64 {
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let (w, g) = (2.0 * s.abs(), 2.0 * (1.0 - c));
+    1e-6 + if g < 2e-5 { 30.0 * w * g } else { 0.0 }
+}
+
+/// What is wrong with `made`, which is to be one solid of volume `want` within `slack`.
+fn not_one_solid_of(
+    made: &solidcore_ops::Result<Option<Body>>,
+    want: f64,
+    slack: f64,
+) -> Option<String> {
+    let body = match made {
+        Ok(Some(body)) => body,
+        other => return Some(format!("{other:?}")),
+    };
+    let report = body.check(CheckLevel::All).unwrap();
+    let (n, v) = (body.solid_count().unwrap(), body.volume(1e-11).unwrap());
+    let right = report.is_valid() && n == 1 && (v - want).abs() <= slack;
+    (!right).then(|| format!("{n} solids of {v}, not {want}: {}", report.text))
+}
+
+/// A turn and a move off the axes: the rows are the images of x, y and z, and the move.
+const OFF_THE_AXES: [[f64; 4]; 4] = [
+    [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+    [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 0.0],
+    [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0, 0.0],
+    [110.0, -70.0, 30.0, 1.0],
+];
+
+/// tangency-labs/solidcraft#43110: two boxes of 50 x 60 x 4 share a side, one of them turned by a
+/// tiny angle t about the middle line of that side. At 0.2 degrees the join was refused ("no
+/// radial sector lies between the faces"); at 0.007 and 0.3 it built.
+///
+/// On one half of the side the boxes part, on the other they overlap: with h = 2 the half height,
+/// in the kite (0, 0), (0, -h), (-h tan(t/2), -h), (-h sin t, -h cos t), two right triangles of
+/// sides h and h tan(t/2), so h^2 tan(t/2) in all. The union holds
+/// 2 x 50 x 60 x 4 - 60 x 4 tan(t/2) = 24000 - 240 tan(t/2).
+///
+/// Its outline has eight corners: two at the far end of each box, the point where the long faces
+/// cross on the half that overlaps, and on the half that parts the two boxes' own corners with the
+/// middle line between them. So it has 8 + 2 faces, 3 x 8 edges and 2 x 8 vertices.
+///
+/// The edges of the overlap's strip lie 2 (1 - cos t) off the other face: 3.0e-6 at 0.1 degrees,
+/// 6.9e-6 at 0.15, 1.2e-5 at 0.2, 1.9e-5 at 0.25 and 2.7e-5 at 0.3. Its corners are matched up to
+/// 2e-5, but the lines across the faces came only from curves read within a smaller tolerance.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_box_turned_a_hair_about_the_side_it_shares_is_joined() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for size in [0.1, 0.15, 0.18, 0.2, 0.22, 0.25, 0.3] {
+        let want = 24_000.0 - 240.0 * det::tan(f64::to_radians(size) / 2.0);
+        for degrees in [size, -size] {
+            for (at, place) in [("upright", None), ("off the axes", Some(&OFF_THE_AXES))] {
+                let [a, b, _] = boxes_turned_about_their_shared_side(degrees, place).unwrap();
+                for (order, first, second) in [("A + B", &a, &b), ("B + A", &b, &a)] {
+                    let made = joined_as_the_app_does(first, second);
+                    let slack = slack_of_a_turned_join(degrees);
+                    if let Some(what) = not_one_solid_of(&made, want, slack) {
+                        wrong.push(format!("{degrees} degrees, {at}, {order}: {what}"));
+                    } else if let Ok(Some(body)) = &made {
+                        let counts = body.counts().unwrap();
+                        if counts != [10, 24, 16] {
+                            wrong.push(format!("{degrees} degrees, {at}, {order}: {counts:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// tangency-labs/solidcraft#43110 with a wall of 3 x 60 x 22 standing on the shared side, the three
+/// joined two at a time in every order.
+///
+/// The sections, by inclusion and exclusion: A and B are 200 each and W is 66. A and W share
+/// 1.5 x 2 = 3. With s and c the signed sine and cosine of the angle, B's top is at
+/// z = (2 - 1.5 s) / c = r over W's side x = 1.5, so B and W share the quadrilateral (0, 0),
+/// (1.5, 0), (1.5, r), (2 s, 2 c), which is (1.5 r + 3 c - 2 s r) / 2. A and B share 4 tan(t/2)
+/// (see [`a_box_turned_a_hair_about_the_side_it_shares_is_joined`]). Turned one way (t > 0) that is
+/// below z = 0, where W is not. Turned the other way it lies wholly in W, so what all three share
+/// gives it back. The union is 60 (466 - 3 - (1.5 r + 3 c - 2 s r) / 2 - 4 tan(t/2)), the last
+/// only for t > 0.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_box_turned_a_hair_and_a_wall_over_the_shared_side_join_in_every_order() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for degrees in [0.15, 0.2, -0.15, -0.2] {
+        let t = f64::to_radians(degrees);
+        let (s, c) = det::sin_cos(t);
+        let r = (2.0 - 1.5 * s) / c;
+        let in_wall = (1.5 * r + 3.0 * c - 2.0 * s * r) / 2.0;
+        let overlap = 4.0 * det::tan(t.max(0.0) / 2.0);
+        let want = 60.0 * (466.0 - 3.0 - in_wall - overlap);
+        let bodies = boxes_turned_about_their_shared_side(degrees, None).unwrap();
+        for [i, j, l] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let order = [i, j, l].map(|n| ["A", "B", "W"][n]).join(" + ");
+            let made = match joined_as_the_app_does(&bodies[i], &bodies[j]) {
+                Ok(Some(pair)) => joined_as_the_app_does(&pair, &bodies[l]),
+                other => other,
+            };
+            let slack = slack_of_a_turned_join(degrees);
+            if let Some(what) = not_one_solid_of(&made, want, slack) {
+                wrong.push(format!("{degrees} degrees, {order}: {what}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The upper half of a turned disc's outline, rim to axis, as `(r, z)`: the control points of a
 /// cubic on the knots 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, 4. Its rim is at r = 25, z = 0, where it
 /// runs straight up.
@@ -30754,4 +31015,67 @@ fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
             }
         }
     }
+}
+
+/// #31840: Viviani's window must retain a regular intersection curve when translated.
+/// Integrating the sphere inside the tangent half-radius cylinder gives
+/// R^3 * (2*pi/3 - 8/9), hence pi/1500 - 1/1125 for R = 0.1.
+#[test]
+fn viviani_window_small_far_from_origin() {
+    all_fixes();
+    let expected = PI / 1500.0 - 1.0 / 1125.0;
+    let mut failures = Vec::new();
+    for center in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let a = make_sphere(center, 0.1).unwrap();
+        // Match solid.cylinder's full-circle seam and the issue's base coordinates.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: [center[0] + 0.05, center[1], center[2] - 0.15],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.05,
+            start: seam,
+            end: seam + TAU,
+        };
+        let b = extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            0.3,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        // The application imports operand records before the boolean and validates
+        // the decoded result afterwards. Exercise both sides of that conversion.
+        let (ra, _) = a.to_record().unwrap();
+        let (rb, _) = b.to_record().unwrap();
+        let (a, _) = Body::from_record(&ra, true).unwrap();
+        let (b, _) = Body::from_record(&rb, true).unwrap();
+        let result = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(result.is_manifold_solid().unwrap(), "center={center:?}");
+        let actual = volume(&result);
+        // Allow 1e-8 relative integration error, including world-coordinate
+        // rounding at the distant placement.
+        assert!(
+            (actual - expected).abs() < expected * 1e-8,
+            "center={center:?}: volume={actual:.16e}, expected={expected:.16e}"
+        );
+        let native = result.check(CheckLevel::All).unwrap();
+        let (record, _) = result.to_record().unwrap();
+        let (decoded, _) = Body::from_record(&record, true).unwrap();
+        let check = decoded.check(CheckLevel::All).unwrap();
+        eprintln!(
+            "center={center:?} volume={actual:.16e} native={} decoded={}",
+            native.text, check.text
+        );
+        if !native.is_valid() || !check.is_valid() {
+            failures.push(format!(
+                "center={center:?}: native={} decoded={}",
+                native.text, check.text
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

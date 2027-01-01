@@ -2468,8 +2468,10 @@ impl Body {
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
     /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
     /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
-    /// different regions, which the point classification refuses: the start's region is not
-    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// different regions, and a ray that reaches an edge along one of the edge's faces, or tangent
+    /// to the edge, names the edge. The point classification refuses those rays: the start's
+    /// region is not read here. A ray that runs along a face it starts on is answered with what it
+    /// meets next, not with that face. The kernel's solve may add UV trim curves to the body, as a point
     /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
@@ -2489,8 +2491,8 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
-    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start); any
-    /// other kernel error.
+    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start) and runs
+    /// along none of the faces there; any other kernel error.
     pub fn fire_ray(
         &self,
         order: &Order,
