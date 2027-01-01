@@ -2933,8 +2933,21 @@ fn history_brought_in(
         return Err("its Import feature holds a component tree of its own".into());
     }
     let before = Before::take(s).map_err(text)?;
+    // A material the link itself gave a body goes with it: a frame's body has its frame's, which
+    // its history brings.
+    let slots = crate::cmd::component_link::linked_body_slots(s, link.feature);
+    let from_link = |old: &ModelBody| {
+        let slot = slots.iter().find(|(name, _)| *name == old.name);
+        slot.and_then(|(_, slot)| link.inherited.get(*slot)).is_some_and(|given| {
+            let now = s.doc.materials.get(&old.name).map_or(solidcraft_doc::DEFAULT_MATERIAL, String::as_str);
+            now == given.material && crate::cmd::component_link::material_fingerprint(&s.doc, now).ok().as_ref() == Some(&given.material_fingerprint)
+        })
+    };
     let measured = measurements::standing(s);
     let mut t = s.scratch();
+    for old in old_bodies.iter().filter(|b| from_link(b)) {
+        t.doc_mut().materials.remove(&old.name);
+    }
     t.doc_mut().links.remove(&comp);
     let at = t.doc.feature_index(link.feature).unwrap_or(t.doc.features.len());
     for id in [Some(link.feature), mesh].into_iter().flatten() {
@@ -3030,6 +3043,8 @@ fn history_brought_in(
     }
     // This design's looks and materials of the linked bodies stay, over the design's own.
     {
+        let follows: BTreeSet<&str> =
+            old_bodies.iter().filter(|b| next.doc.body_origins.contains_key(&b.name) && from_link(b)).map(|b| b.name.as_str()).collect();
         let d = next.doc_mut();
         for old in matched.iter().filter(|(_, p)| p.first).map(|(old, _)| old) {
             match s.doc.appearances.bodies.get(&old.name) {
@@ -3041,6 +3056,7 @@ fn history_brought_in(
                 None => d.identification.bodies.remove(&old.name),
             };
             match s.doc.materials.get(&old.name) {
+                _ if follows.contains(old.name.as_str()) => None,
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),
             };
@@ -3267,7 +3283,7 @@ fn bring_configurations(next: &mut Session, part: &Session, copied: &crate::cmd:
         }
         for row in &mut source.configs.rows {
             let Some(used) = row.cells.get(index).filter(|used| part.doc.user_material(used).is_some()).cloned() else { continue };
-            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)])?;
+            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)], &[])?;
             if let Some(here) = next.doc_mut().materials.remove(ROW_MATERIAL)
                 && let Some(cell) = std::sync::Arc::make_mut(row).cells.get_mut(index)
             {

@@ -8069,6 +8069,7 @@ mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
+mod step_materials;
 mod steps_fixed_since_saved;
 mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
