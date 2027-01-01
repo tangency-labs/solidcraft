@@ -1,0 +1,1 @@
+offset: a surface extension up to a body tries a shorter length where the sheet's sides meet, instead of stopping on what the last one met (#42124)

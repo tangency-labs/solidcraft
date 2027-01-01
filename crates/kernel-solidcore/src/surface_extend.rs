@@ -2446,7 +2446,7 @@ enum Refusal {
     /// The kernel refused the edge at `at` (the edges together: `None`) continued `distance` as
     /// too far for its surface (a
     /// pole, an apex or a full turn reached, a weight vanishing, its length not measurable to the
-    /// kernel's stop; a trimmed face's offset folding or leaving its surface, its grown trim
+    /// kernel's stop; a flat face's sides meeting; a trimmed face's offset folding or leaving its surface, its grown trim
     /// running past the surface's continuation or across its outline): why, and the longest
     /// distance that works, when the kernel names one. A shorter extension may build.
     TooFar { at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<f64> },
@@ -2515,6 +2515,9 @@ fn too_far(at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<
                 "not supported yet: extending this edge that far: the grown trim crosses the face's own outline (a shorter distance may not)".into(),
             );
         }
+        ExtendRefusal::SidesMeet => {
+            return KernelError::Invalid("not supported yet: extending this edge: the neighbours cross before the distance".into());
+        }
         why => reason(why),
     };
     KernelError::Invalid(format!("the surface cannot be extended {distance} mm past {edge}: {because}{}", fit_note(largest)))
@@ -2527,6 +2530,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::SidesMeet => "the sheet's sides beside the edge meet before it",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -6227,6 +6231,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "cannot be extended 25 mm: the offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::SidesMeet, "extending this edge: the neighbours cross before the distance"),
         ] {
             let e = too_far_for(why, 25.0).error().to_string();
             assert!(e.contains(says), "{why:?}: {e}");
@@ -6252,6 +6257,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::SidesMeet, "the sheet's sides beside the edge meet before it"),
             (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
             (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
             (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),
