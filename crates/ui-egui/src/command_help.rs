@@ -209,6 +209,7 @@ pub const DOCUMENTED: &[&str] = &[
     "plastic.snap_fit",
     "pointcloud.insert",
     "pulley.insert",
+    "route.create",
     "scan.align",
     "shaft_spline.insert",
     "sheet.convert",

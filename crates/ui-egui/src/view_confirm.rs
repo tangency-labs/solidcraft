@@ -31,6 +31,7 @@ fn answers(app: &SolveApp) -> Option<Answers> {
     }
     match &app.dialog {
         Some(dialog) => crate::dialogs::corner_confirms(dialog).then_some(Answers::Dialog),
+        None if app.cable_route.is_some() => Some(Answers::Dialog),
         None => app.session.active_sketch.is_some().then_some(Answers::Sketch),
     }
 }
@@ -73,7 +74,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (Some(answers), Some(rect)) = (answers(app), rect(app)) else { return };
     let choices = match answers {
         Answers::Dialog => {
-            let (ok, cancel) = app.dialog.as_ref().map_or(("OK", "Cancel"), |dialog| crate::dialogs::action_labels(&dialog.kind));
+            let (ok, cancel) = app.dialog.as_ref().map_or((tr!("ui.apply"), "Cancel"), |dialog| crate::dialogs::action_labels(&dialog.kind));
             [
                 Choice {
                     action: Action::Ok,

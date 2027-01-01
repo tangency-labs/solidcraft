@@ -282,12 +282,7 @@ fn a_parameter_value_changed_while_the_editor_opens_is_kept() {
     assert_whole(&h, 10.0, "the value undone");
 }
 
-// A design another build saved opens with that build's model and is rebuilt beside the window,
-// which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
-// Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
-// waits for the editor to close, and is taken after it, on the design as OK or Cancel left it.
-#[test]
-fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
+pub(crate) fn design_saved_by_another_build() -> Vec<u8> {
     use std::io::{Read as _, Write as _};
     let mut built = make(json!({}));
     // The window leaves the SMLib checks of the last features running beside it, and a model is
@@ -318,22 +313,36 @@ fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
         zip.write_all(&data).unwrap();
     }
     zip.finish().unwrap();
-    let file = file.into_inner();
+    file.into_inner()
+}
+
+pub(crate) fn open_before_rebuild(file: &[u8]) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let path = h.dir.join("another-build.sc");
+    std::fs::write(&path, file).unwrap();
+    h.app.open_path_async(&path.to_string_lossy());
+    // A pointer moving over the window keeps it from being idle until the editor opens, so
+    // the rebuild cannot start before, however long the open takes.
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(641.0, 400.0))]);
+    assert!(h.app.session.recheck_waiting(), "opened as that build saved it, rebuilt beside the window once idle");
+    h
+}
+
+// A design another build saved opens with that build's model and is rebuilt beside the window,
+// which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
+// Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
+// waits for the editor to close, and is taken after it, on the design as OK or Cancel left it.
+#[test]
+fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
+    let file = design_saved_by_another_build();
     for ok in [true, false] {
-        let mut h = Harness::new();
-        h.app.home.open = false;
-        let path = h.dir.join("another-build.sc");
-        std::fs::write(&path, &file).unwrap();
-        h.app.open_path_async(&path.to_string_lossy());
-        // A pointer moving over the window keeps it from being idle until the editor opens, so
-        // the rebuild cannot start before, however long the open takes.
-        let began = std::time::Instant::now();
-        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
-            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(641.0, 400.0))]);
-        assert!(h.app.session.recheck_waiting(), "opened as that build saved it, rebuilt beside the window once idle");
+        let mut h = open_before_rebuild(&file);
         open(&mut h);
         assert!(h.app.session.recheck_waiting(), "the rebuild has not started before the editor opened");
         assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");

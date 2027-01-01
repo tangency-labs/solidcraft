@@ -76,6 +76,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
+                | "route.preview"
                 | "file.slicers"
                 | "file.apps"
                 | "tolerance.study.evaluate"

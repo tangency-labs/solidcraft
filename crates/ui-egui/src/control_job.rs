@@ -245,6 +245,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "joint.find_limits",
     "motion.plot",
     "route.check",
+    // Solve a cable at the design's placed pose, optionally holding it at a temporary point.
+    "route.preview",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
@@ -3115,7 +3117,7 @@ impl SolveApp {
                 name: crate::documents::tab_name(self, s),
                 path: s.path.clone(),
                 active: i == self.docs.active,
-                dirty: s.is_dirty(),
+                dirty: crate::documents::cable_applying(self, i) || s.is_dirty(),
             })
             .collect();
         let shown_document_id = self.session.document_id.clone();
@@ -3190,6 +3192,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                cable_work: crate::documents::CableWork::None,
                 open_documents,
                 shown_document_id,
                 start_page,
@@ -3506,6 +3509,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                cable_work: crate::documents::CableWork::None,
                 open_documents,
                 shown_document_id,
                 start_page,
@@ -3691,6 +3695,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                cable_work: crate::documents::CableWork::None,
                 open_documents,
                 shown_document_id,
                 start_page,

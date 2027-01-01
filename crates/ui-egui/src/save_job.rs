@@ -8,6 +8,7 @@ use solidcraft_engine::Session;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
+use crate::documents::CableWork;
 
 /// A save being written on a worker thread.
 pub struct Saving {
@@ -187,10 +188,39 @@ impl Saving {
     }
 }
 
+impl CableWork {
+    /// A plain save may keep a draft open. Even `file.save` can be a Save As when
+    /// given another path; use the same comparison as the engine's `saved_name`.
+    pub(crate) fn blocks_save(self, session: &Session, command: &str, params: &Value) -> bool {
+        match self {
+            Self::None => false,
+            Self::Applying => true,
+            // Even a plain save takes a pending rebuild, invalidating the draft's picks.
+            Self::Draft if session.rechecking() => true,
+            Self::Draft => match params.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
+                Some(path) => session.path.as_deref().is_none_or(|old| !solidcraft_engine::io::vfs::same_path_text(old, path)),
+                None => command == "file.save_as",
+            },
+        }
+    }
+}
+
+/// A worker, a host save and the synchronous command must all check before taking a copy.
+pub(crate) fn check_cable_save(app: &SolveApp, command: &str, params: &Value) -> Result<(), String> {
+    if crate::documents::cable_work(app, app.docs.active).blocks_save(&app.session, command, params) {
+        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    }
+    Ok(())
+}
+
 /// Run `file.save` or `file.save_as` with `params`. On the desktop it runs on a worker and is
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    if let Err(reason) = check_cable_save(app, command, &params) {
+        app.set_localized_status(reason, true);
+        return false;
+    }
     crate::joint_drag::land(app);
     // A plain-JSON save of a design holding images is refused before any save starts: the
     // refusal depends only on the design, so it never waits behind a save worker (#28675).
@@ -332,6 +362,7 @@ type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync
 /// and its progress. `None` when it does not start.
 fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check: Option<solidcraft_engine::schema::ParamCheck>) -> Option<Written> {
     // What `control::dispatch` and `SolveApp::run` do before a save runs.
+    check_cable_save(app, command, params).ok()?;
     crate::joint_drag::land(app);
     crate::render_workspace::sync_backend(app);
     crate::sketch_view::sync(app).ok()?;
@@ -510,6 +541,7 @@ pub(crate) fn start_host(
     if app.file_picker_busy() || app.file_load_holds() || host_pending(app, app.session.uid) {
         return Err("a file operation is in progress".into());
     }
+    check_cable_save(app, command, &params)?;
     let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
     // The browser keeps only the design file: no Also save as files beside it.
     crate::also_export::not_in_the_save(&mut params);
@@ -706,9 +738,19 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
 
 /// Whether a dirty tab is eligible for `file.save_all`: `None` when clean (ignored silently),
 /// `Some(Ok(()))` when saveable, or `Some(Err(reason))` when dirty and skipped.
-fn classify_save_all_tab(session: &Session, refreshing: bool, host_busy: bool, seen_paths: &[String]) -> Option<Result<(), &'static str>> {
-    if !session.is_dirty() || session.unchanged_import() {
+fn classify_save_all_tab(
+    session: &Session,
+    cable: CableWork,
+    refreshing: bool,
+    host_busy: bool,
+    seen_paths: &[String],
+) -> Option<Result<(), &'static str>> {
+    // The session alone can still look clean until the confirmed change lands.
+    if cable != CableWork::Applying && (!session.is_dirty() || session.unchanged_import()) {
         return None;
+    }
+    if cable.blocks_save(session, "file.save", &Value::Null) {
+        return Some(Err("cable"));
     }
     if let Some(reason) = solidcraft_engine::save_all_skip_reason(session) {
         return Some(Err(reason));
@@ -728,6 +770,7 @@ fn save_all_reason_label(app: &SolveApp, reason: &str) -> &'static str {
         "read_only" => tr!(app, "ui.save_all_reason_read_only"),
         "changed_on_disk" => tr!(app, "ui.save_all_reason_changed_on_disk"),
         "active_form" => tr!(app, "ui.save_all_reason_active_form"),
+        "cable" => tr!(app, "ui.cable.finish_first"),
         "uncaptured_position" => tr!(app, "ui.save_all_reason_uncaptured"),
         "refreshing" => tr!(app, "ui.save_all_reason_refreshing"),
         "ok_held" => tr!(app, "ui.weld.ok_held"),
@@ -769,6 +812,7 @@ fn report_save_all_status(
     let skipped_count = skipped.len();
     let status = match (saved_count, skipped_count) {
         (0, 0) => tr!(app, "ui.save_all_nothing").to_string(),
+        (0, 1) if skipped[0].reason == "cable" => return crate::documents::finish_cable_first(app),
         (1, 0) => tr!(app, "ui.design_saved", path = crate::display_user_path(&saved_paths[0])),
         (n, 0) => tr!(app, "ui.save_all_saved", count = &n.to_string()),
         (0, k) => {
@@ -826,7 +870,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let slots = app.docs.background_slots();
     let held: Vec<u64> = slots.filter(|slot| crate::documents::slot_pending(app, slot)).map(|slot| slot.session.uid).collect();
 
-    crate::documents::for_each_session_mut(app, |_, _, session| {
+    crate::documents::for_each_session_mut(app, |_, _, session, cable| {
         if session.is_dirty() {
             session.recheck_read_only();
         }
@@ -839,7 +883,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)
             || session.path.as_deref().is_some_and(|p| pending_paths.iter().any(|busy| crate::documents::same_path(busy, p)));
-        let Some(eligibility) = classify_save_all_tab(session, refreshing, host_busy, &seen_paths) else {
+        let Some(eligibility) = classify_save_all_tab(session, cable, refreshing, host_busy, &seen_paths) else {
             return;
         };
         match eligibility {
@@ -970,6 +1014,8 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
     } else if let Some((_, first_error)) = errors.first() {
         let friendly = crate::friendly_error("file.save", first_error);
         app.set_localized_status(tr!(app, "ui.save_all_failed", failed = &errors.len().to_string(), error = &friendly), true);
+    } else if skipped.iter().any(|entry| entry.reason == "cable") {
+        crate::documents::finish_cable_first(app);
     }
     started > 0
 }
@@ -1133,12 +1179,12 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut replies: Vec<(String, Value)> = Vec::new();
 
-    crate::documents::for_each_session_mut(app, |_, is_active, session| {
+    crate::documents::for_each_session_mut(app, |_, is_active, session, cable| {
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)
             || session.path.as_deref().is_some_and(|p| pending_paths.iter().any(|busy| crate::documents::same_path(busy, p)));
-        let Some(eligibility) = classify_save_all_tab(session, refreshing, host_busy, &seen_paths) else {
+        let Some(eligibility) = classify_save_all_tab(session, cable, refreshing, host_busy, &seen_paths) else {
             return;
         };
         match eligibility {
@@ -1149,7 +1195,8 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                     document_id: session.document_id.clone(),
                     name: session.doc.name.clone(),
                     path,
-                    reason: reason.to_owned(),
+                    // The control contract lists busy, not individual operations.
+                    reason: if reason == "cable" { "busy" } else { reason }.to_owned(),
                     error: None,
                 });
             }
@@ -1303,8 +1350,6 @@ pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
 
 #[cfg(test)]
 mod tests {
-    // Only the `#[cfg(unix)]` tests translate a string.
-    #[cfg(unix)]
     use crate::tr;
     use serde_json::{Value, json};
     use std::cell::RefCell;
@@ -1582,6 +1627,68 @@ mod tests {
         super::tick(&mut h.app, false);
         assert_eq!(reply.try_recv().unwrap()["ok"], true);
         assert!(!h.app.session.is_dirty());
+    }
+
+    #[test]
+    fn a_cable_draft_survives_save_and_refuses_a_new_path_even_in_a_background_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.keep_work_on_tab_switch = true;
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("a draft must not open a Save As picker")));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.start("route.create");
+        crate::toolbar::save(&mut h.app);
+        assert!(!h.app.file_picker_busy() && h.app.cable_route.is_some());
+        crate::cable_route::cancel(&mut h.app);
+        let original = h.dir.join("Original.sc");
+        let copy = h.dir.join("Copy.sc");
+        h.app.run("file.save_as", json!({"path":original})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
+        h.app.start("route.create");
+        let point = cad_values::Vec3::new(0.0, 0.0, 30.0);
+        h.app.cable_route.as_mut().unwrap().pick_point(Vec::new(), "Root".into(), point);
+        h.app.run("file.save", json!({"path":original})).unwrap();
+        assert!(!crate::documents::any_dirty(&h.app));
+        h.app.start("file.save_as");
+        let reason = tr!(h.app, "ui.cable.finish_first");
+        for command in ["file.save", "file.save_as"] {
+            assert_eq!(h.app.run(command, json!({"path":copy})).unwrap_err(), reason);
+        }
+        let id = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        let request = json!({"document":id,"command":"file.save_as","params":{"path":copy}});
+        let (reply, _) = h.call_queued("engine.execute", request);
+        assert_eq!(reply["error"], reason, "{reply}");
+        assert_eq!(h.app.docs.active, 1);
+        crate::documents::switch(&mut h.app, 0);
+        crate::cable_route::tick(&mut h.app, &h.ctx);
+        assert_eq!(h.app.cable_route.as_ref().unwrap().anchors[0].point, Some(point));
+        assert_eq!(h.app.session.path.as_deref(), original.to_str());
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_cable_apply_blocks_native_and_host_control_saves_before_a_write_starts() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.start("route.create");
+        h.app.cable_route.as_mut().unwrap().applying = true;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let path = h.dir.join("Cable.sc");
+        let save = json!({"command":"  FILE.SAVE_AS  ","params":{"path":path}});
+        for host in [false, true] {
+            let writes = host.then(|| browser_writes(&mut h.app));
+            for (method, params) in [("engine.execute", save.clone()), ("document.export", json!({})), ("document.saved", json!({}))] {
+                let (request, reply) = crate::control::ControlRequest::new(method, params);
+                h.app.run_control(&h.ctx, request);
+                let result = reply.try_recv().unwrap();
+                assert_eq!(result["error"], tr!(h.app, "ui.cable.finish_first"), "{method}: {result}");
+            }
+            assert!(writes.is_none_or(|w| w.borrow().is_empty()));
+            assert!(h.app.saving.is_none() && h.app.session.is_dirty() && !path.exists());
+        }
     }
 
     #[test]
@@ -2178,6 +2285,34 @@ mod tests {
     }
 
     #[test]
+    fn save_all_skips_just_the_tab_with_a_pending_cable_apply() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("Harness.sc");
+        for (i, file) in [h.dir.join("Other.sc"), path.clone()].into_iter().enumerate() {
+            if i != 0 {
+                crate::documents::new_tab(&mut h.app);
+            }
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            h.app.run("file.save_as", json!({"path":file})).unwrap();
+            h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        h.app.start("route.create");
+        h.app.cable_route.as_mut().unwrap().applying = true;
+        let result = h.app.run("file.save_all", json!({})).unwrap();
+        assert_eq!(result["saved_count"], 1);
+        assert_eq!(result["skipped_count"], 1);
+        assert_eq!(result["skipped"][0]["reason"], "busy");
+        assert!(!crate::documents::open_sessions(&h.app)[0].is_dirty());
+        assert!(!super::start_all(&mut h.app));
+        assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "ui.cable.finish_first"));
+        assert_eq!(h.app.docs.active, 1);
+        assert!(h.app.cable_route.as_ref().unwrap().applying && h.app.session.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn save_all_saves_multiple_dirty_tabs_and_preserves_active_tab() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -2406,7 +2541,7 @@ mod tests {
             h.app.run("file.save_as", json!({"path": h.dir.join("tail.sc").to_string_lossy()})).unwrap();
             h.app.run("body.print_face", json!({"body": "Lid", "point": [20, 5, 2.5]})).unwrap();
             // A default name takes the file's when saved: the warnings use the name after it.
-            crate::documents::for_each_session_mut(&mut h.app, |_, _, session| {
+            crate::documents::for_each_session_mut(&mut h.app, |_, _, session, _| {
                 if ["block", "stopped"].contains(&session.doc.name.as_str()) {
                     std::sync::Arc::make_mut(&mut session.doc).name = "Untitled".into();
                 }

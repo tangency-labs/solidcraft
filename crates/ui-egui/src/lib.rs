@@ -44,6 +44,9 @@ pub mod browser_search;
 #[cfg(test)]
 mod browser_search_tests;
 mod brush_3d;
+mod cable_panel;
+mod cable_pick;
+mod cable_route;
 mod cage_edit;
 pub mod canvas;
 mod card_resize;
@@ -1220,6 +1223,7 @@ pub struct SolveApp {
     pub render_workspace: render_workspace::State,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
+    pub(crate) cable_route: Option<crate::cable_route::CableDraft>,
     pub(crate) ink_color: Option<[u8; 3]>,
     pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
@@ -1778,7 +1782,12 @@ impl SolveApp {
     /// tool or dialog, the three values [`theme::publish_tab`] takes, and the text cursor's blink
     /// for the renderer ([`safe_graphics::steady_cursor`]).
     pub(crate) fn publish_tab_accent(&self, ctx: &egui::Context) {
-        theme::publish_tab(&self.ui.tab, self.session.active_sketch.is_some(), self.tool.is_some() || self.dialog.is_some(), ctx);
+        theme::publish_tab(
+            &self.ui.tab,
+            self.session.active_sketch.is_some(),
+            self.tool.is_some() || self.dialog.is_some() || self.cable_route.is_some(),
+            ctx,
+        );
         safe_graphics::steady_cursor(self, ctx);
     }
 
@@ -1884,6 +1893,7 @@ impl SolveApp {
             render_workspace,
             drawing_workspace: Default::default(),
             tool: None,
+            cable_route: None,
             ink_color: None,
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
@@ -2744,6 +2754,9 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        if matches!(id, "file.save" | "file.save_as") {
+            save_job::check_cable_save(self, id, &params)?;
+        }
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
@@ -3373,7 +3386,8 @@ impl SolveApp {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
                         documents::cycle_background(self, id == "view.next_tab");
-                    } else {
+                    } else if self.docs.count() > 1 {
+                        documents::check_cable_switch(self)?;
                         documents::cycle(self, id == "view.next_tab");
                     }
                 }
@@ -3761,6 +3775,7 @@ impl SolveApp {
                     // The old document is already replaced: discard its editor without
                     // applying cancellation hooks (such as restoring its timeline marker).
                     self.dialog = None;
+                    self.cable_route = None;
                     self.inline_sketch = None;
                     self.applying = None;
                     self.editing_state = None;
@@ -4178,6 +4193,19 @@ impl SolveApp {
         if self.file_load_holds() || self.file_picker.is_some() {
             return;
         }
+        if id == "route.create" && !dialogs_assembly::can_start_cable_route(self) {
+            self.set_status(tr!(self, "ui.edit_in_place_busy").to_owned(), true);
+            return;
+        }
+        // Saving is not a replacement tool: keep the draft until the save
+        // policy has checked whether this particular design can be written.
+        if self.cable_route.is_some() {
+            match id {
+                "file.save" => return toolbar::save(self),
+                "file.save_as" => return toolbar::save_as(self),
+                _ => {}
+            }
+        }
         if id == "file.save_all" {
             toolbar::save_all(self);
             return;
@@ -4216,6 +4244,9 @@ impl SolveApp {
         // selected it opens Delete in its Bodies mode, beside Faces (#22513), or with no body to
         // pick says what to pick instead of running with no features.
         if id == "timeline.delete" {
+            if self.cable_route.is_some() {
+                return;
+            }
             if delete::nothing_to_delete(self) && self.tree.picked_timeline_groups.is_empty() {
                 if self.session.active_sketch.is_none()
                     && self.dialog.is_none()
@@ -4493,6 +4524,13 @@ impl SolveApp {
             self.command_tab_before_start = Some(self.ui.tab.clone());
             workspace::select_command_tab(self, id);
         }
+        if self.cable_route.is_some() && matches!(id, "occurrence.move" | "solid.move") {
+            if documents::cable_applying(self, self.docs.active) {
+                self.restore_command_tab();
+                return documents::finish_cable_first(self);
+            }
+            cable_route::cancel(self);
+        }
         if id == "occurrence.move" {
             joint_handles::start(self);
             return;
@@ -4580,6 +4618,12 @@ impl SolveApp {
             let _ = self.run(id, json!({"enabled": !self.preferences.scale_bar}));
             return;
         }
+        // Display toggles above leave the panel in place. A replacement tool (including
+        // plain STEP export) would discard its answer. History explicitly cancels it.
+        if !matches!(id, "edit.undo" | "edit.redo") && documents::cable_applying(self, self.docs.active) {
+            self.restore_command_tab();
+            return documents::finish_cable_first(self);
+        }
         // Another command ends Edit Text (its dialog is not a feature edit to keep).
         sketch_text_move::cancel_drag(self);
         if sketch_text::editing(self) || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::TextMove(_))) {
@@ -4592,6 +4636,12 @@ impl SolveApp {
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
         if !moving_placements && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) && browser::asks_capture(self, id) {
             self.tree.capture_prompt = Some(id.to_string());
+            return;
+        }
+        // Give Capture Position its usual chance, but refuse before cancelling a feature edit.
+        if id == "route.create" && !cable_route::placed(&self.session) {
+            self.restore_command_tab();
+            self.set_status(tr!(self, "cable.placed").to_owned(), true);
             return;
         }
         // A line-type toggle changes the current drawing, including a partly picked shape.
@@ -4610,6 +4660,9 @@ impl SolveApp {
         dim_view::cancel();
         // Finish Sketch adds the spline still being placed, so it has to reach `finish_sketch`
         // with its drawing tool (#7958). Every other command ends the tool it replaces.
+        if self.cable_route.is_some() {
+            cable_route::cancel(self);
+        }
         if id != "sketch.finish" {
             self.tool = None;
         }
@@ -4957,6 +5010,13 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
+        if id == "route.create" {
+            dialogs_assembly::open_cable_route(self, None);
+            if self.cable_route.is_none() {
+                self.restore_command_tab();
+            }
+            return;
+        }
         if matches!(id, "form.pipe" | "form.extrude" | "form.revolve" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
@@ -5223,7 +5283,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface" | "route.create")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -5457,7 +5517,7 @@ impl SolveApp {
             self.set_status(why.clone(), true);
             return Err(why);
         }
-        if self.editing_state.is_some() || self.dialog.as_ref().is_some_and(|d| d.editing.is_some()) {
+        if self.editing_state.is_some() || self.dialog.as_ref().is_some_and(|d| d.editing.is_some()) || self.cable_route.is_some() {
             dialogs::cancel(self);
         }
         Ok(())
@@ -5569,6 +5629,9 @@ impl SolveApp {
         let before = self.settled_cam();
         let context = (self.session.active_component, self.session.active_occurrence_path.clone());
         self.tool = None;
+        if self.cable_route.is_some() {
+            cable_route::cancel(self);
+        }
         self.dialog = None;
         activate(self);
         if self.run("sketch.edit", json!({ "sketch": id, "restore_marker": marker, "view": view })).is_err() {
@@ -5800,6 +5863,9 @@ impl SolveApp {
     /// Visibility in the editor's scene: hidden face-profile sources are temporarily shown
     /// without changing the session's visibility or either history stack.
     pub(crate) fn body_visible(&self, name: &str) -> bool {
+        if self.cable_route.as_ref().is_some_and(|d| d.replaced_bodies.iter().any(|old| old == name)) {
+            return false;
+        }
         self.session.body_visible(name) || self.edits_source(name)
     }
 
@@ -7257,6 +7323,9 @@ impl SolveApp {
                 ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_string_lossy().to_string()).collect();
             self.drop_paths(&dropped);
         }
+        if fresh_input {
+            self.tick_cable_route(ctx);
+        }
         let watch = self.design_watch;
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
             tool_form::adapter::expire_pending(ctx);
@@ -7267,6 +7336,21 @@ impl SolveApp {
         frame_watch::step(self, "after the logic");
         if !fresh_input {
             frame_watch::logic_only_ends(self);
+        }
+    }
+
+    /// A cable draft follows the owner of its panel, including detached Model views. Give
+    /// Escape and Undo a chance to cancel the pending edit before accepting any result.
+    fn tick_cable_route(&mut self, ctx: &egui::Context) {
+        if self.cable_route.is_none() || !view_windows::shows_tool(self) {
+            return;
+        }
+        // Browser edits can open a dialog directly rather than through `start`.
+        if self.home.open || self.dialog.is_some() || self.tool.is_some() || workspace::current_workspace(self) != "design" {
+            cable_route::cancel(self);
+        } else if !self.cable_route.as_ref().is_some_and(|d| d.applying) {
+            // Apply is polled after the owning panel sees this frame's Cancel.
+            cable_route::tick(self, ctx);
         }
     }
 
@@ -7297,6 +7381,9 @@ impl SolveApp {
                 sketch_construction::claim_typed_length(self, ctx);
             }
             toolbar::shortcuts(self, ctx);
+        }
+        if fresh_input {
+            self.tick_cable_route(ctx);
         }
     }
 

@@ -4,7 +4,10 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+pub use solidcraft_feature_route::shape::lengths_for_cut;
+use solidcraft_feature_route::shape::{MAX_SEGMENTS, Rigid3, Shape, SpanShape, moved_shape};
 use solidcraft_geom::Vec3Geom as _;
+use std::borrow::Cow;
 
 use crate::Document;
 
@@ -25,7 +28,8 @@ pub struct RouteAnchor {
     pub component: u64,
     /// The point in that component's own frame, in mm.
     pub point: Vec3,
-    /// The bend radius this anchor's corner allows, in mm. `None`: the route's own, or none.
+    /// The bend radius this anchor's corner allows, in mm. A saved rounded corner needs its
+    /// own radius: a route's minimum bend radius is a check, not a corner rounding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
     /// Whether the cable may round past this corner at its radius, instead of passing
@@ -131,6 +135,10 @@ pub struct CableRoute {
     /// The cable's outside diameter, in mm. `None`: not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od: Option<f64>,
+    /// The minimum bend radius to check, in mm. It changes neither the route's corners nor
+    /// the shape solved from its lengths. `None`: no saved target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bend_radius: Option<f64>,
     /// The cable's length on each span, in mm, one a span in order: what a cable cut to length
     /// and tied at the anchors holds as the parts move (across a sliding anchor, only the sum
     /// of its two spans is held). `None`: the route is a path, not a cable of a set length, and
@@ -154,6 +162,33 @@ pub struct CableRoute {
     /// the cable is solved free of supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support: Option<RouteSupport>,
+}
+
+impl CableRoute {
+    /// Compare and fingerprint the same inputs without copying installed centrelines. Keep
+    /// the field order and omissions of a route with no bend target for existing model caches.
+    pub(crate) fn body_inputs(&self) -> impl PartialEq + Serialize + '_ {
+        #[derive(PartialEq, Serialize)]
+        struct Inputs<'a> {
+            id: &'a u64,
+            name: &'a str,
+            anchors: &'a [RouteAnchor],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            from: &'a Option<RouteBranch>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            od: &'a Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            lengths: &'a Option<Vec<f64>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            section: &'a Option<RouteSection>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            accepted: &'a Option<AcceptedInstallation>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            support: &'a Option<RouteSupport>,
+        }
+        let Self { id, name, anchors, from, od, min_bend_radius: _, lengths, section, accepted, support } = self;
+        Inputs { id, name, anchors, from, od, lengths, section, accepted, support }
+    }
 }
 
 /// A saved route's rounded-edge support: the guide its cable was installed against. The
@@ -190,6 +225,7 @@ pub enum RouteSection {
 
 /// The installation a route's user accepted, as it stood where it was accepted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstallationRecord")]
 pub struct AcceptedInstallation {
     /// Each span's centreline, in world mm at the accepted pose: its length and its points,
     /// one a segment end.
@@ -201,6 +237,32 @@ pub struct AcceptedInstallation {
     /// and arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<Option<Vec3>>,
+    /// The first anchor's part's world x and y axes at acceptance. Its origin is the first
+    /// saved anchor. Older installations have no axes and keep their world-space seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_axes: Option<[Vec3; 2]>,
+}
+
+#[derive(Deserialize)]
+struct InstallationRecord {
+    spans: Vec<AcceptedSpan>,
+    anchors: Vec<Vec3>,
+    #[serde(default)]
+    directions: Vec<Option<Vec3>>,
+    first_axes: Option<[Vec3; 2]>,
+}
+
+impl TryFrom<InstallationRecord> for AcceptedInstallation {
+    type Error = &'static str;
+
+    fn try_from(record: InstallationRecord) -> Result<Self, Self::Error> {
+        let InstallationRecord { spans, anchors, directions, first_axes } = record;
+        let saved = Self { spans, anchors, directions, first_axes };
+        if first_axes.is_some() && saved.first_frame().is_none() {
+            return Err("the cable installation needs a first anchor and two perpendicular unit axes");
+        }
+        Ok(saved)
+    }
 }
 
 /// One span of an accepted installation's centreline.
@@ -213,16 +275,37 @@ pub struct AcceptedSpan {
 }
 
 impl AcceptedInstallation {
-    /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
-    /// `None` where a saved span's points do not make a centreline (two points a segment apart
-    /// coincide): the caller solves cold and says so.
-    pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
-        let spans = self
-            .spans
-            .iter()
-            .map(|span| solidcraft_feature_route::shape::SpanShape::from_points(span.length_mm, span.points.clone()))
-            .collect::<Option<Vec<_>>>()?;
-        Some(solidcraft_feature_route::shape::Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    /// Bound the work before copying any stations. A solve can add one rounding segment
+    /// and one extra endpoint per span to the route's segment budget.
+    pub(crate) fn fits_seed_budget(&self) -> bool {
+        let count = self.spans.len();
+        count <= MAX_SEGMENTS && self.spans.iter().fold(0usize, |n, s| n.saturating_add(s.points.len())) <= MAX_SEGMENTS + 2 * count
+    }
+
+    pub(crate) fn first_frame(&self) -> Option<Rigid3> {
+        let [x, y] = self.first_axes?;
+        Rigid3::frame(*self.anchors.first()?, x, y)
+    }
+
+    /// The original world shape, including for measuring displacement from the installation.
+    /// `None` for a broken centreline: the caller solves cold and says so. Consecutive
+    /// points may coincide only on a zero-length span, where they must all coincide.
+    pub fn seed(&self) -> Option<Shape> {
+        if !self.fits_seed_budget() {
+            return None;
+        }
+        let spans = self.spans.iter().map(|span| SpanShape::from_points(span.length_mm, span.points.clone())).collect::<Option<Vec<_>>>()?;
+        Some(Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    }
+
+    /// Carry the seed and its tangents with the first anchor's part before solving for
+    /// relative movement. Keep the original points when either frame is unknown or unchanged.
+    pub fn seed_at(&self, frame: Option<Rigid3>) -> Option<Shape> {
+        let seed = self.seed()?;
+        match (self.first_frame(), frame) {
+            (Some(then), Some(now)) if then != now => Some(moved_shape(&seed, &then.inverse().then(&now))),
+            _ => Some(seed),
+        }
     }
 }
 
@@ -429,13 +512,19 @@ impl Document {
     /// The full ordered anchors of `route`: its inherited start anchor (when it is a branch)
     /// followed by its own anchors. `None` when `route.from` is broken.
     pub fn route_effective_anchors(&self, route: &CableRoute) -> Option<Vec<RouteAnchor>> {
+        self.route_body_anchors(route).map(Cow::into_owned)
+    }
+
+    /// The effective anchors for placement and evaluation. A standalone route already stores
+    /// them in order, so a pose change need not copy all its paths and linked sources.
+    pub(crate) fn route_body_anchors<'a>(&self, route: &'a CableRoute) -> Option<Cow<'a, [RouteAnchor]>> {
         match self.route_start_anchor(route) {
-            BranchStart::None => Some(route.anchors.clone()),
+            BranchStart::None => Some(Cow::Borrowed(&route.anchors)),
             BranchStart::Anchor(start) => {
                 let mut out = Vec::with_capacity(route.anchors.len() + 1);
                 out.push(start);
                 out.extend(route.anchors.iter().cloned());
-                Some(out)
+                Some(Cow::Owned(out))
             }
             BranchStart::Broken => None,
         }
@@ -445,6 +534,9 @@ impl Document {
     /// cycle-safe. Empty for standalone routes.
     pub fn route_ancestors(&self, route: &CableRoute) -> Vec<(u64, usize)> {
         let mut out = Vec::new();
+        if route.from.is_none() {
+            return out;
+        }
         let mut seen = std::collections::BTreeSet::new();
         seen.insert(route.id);
         let mut next = route.from;
@@ -478,25 +570,27 @@ impl Document {
     }
 
     /// Whether a Cable feature ([`crate::FeatureKind::CableBody`]) of this design follows a route
-    /// (or any ancestor route it branches from) that differs in `other` (changed, added or gone):
-    /// its body is built from the route, so such a route edit changes the model.
+    /// (or any ancestor route it branches from) that differs in `other` (changed, added or gone).
+    /// A change to the bend check alone cannot move a part or change a cable body.
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
-        let chain = |d: &Document, id: u64| -> Vec<CableRoute> {
-            let Some(r) = d.cable_route(id) else { return Vec::new() };
-            let mut out = vec![r.clone()];
-            for (parent_id, _) in d.route_ancestors(r) {
-                if let Some(p) = d.cable_route(parent_id) {
-                    out.push(p.clone());
-                }
-            }
-            out
-        };
+        fn chain(doc: &Document, id: u64) -> impl Iterator<Item = &CableRoute> {
+            let route = doc.cable_route(id);
+            let ancestors = route.map(|r| doc.route_ancestors(r)).unwrap_or_default();
+            route.into_iter().chain(ancestors.into_iter().filter_map(move |(id, _)| doc.cable_route(id)))
+        }
         self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id, .. } => chain(self, id) != chain(other, id),
+            crate::FeatureKind::CableBody { route: id, .. } => {
+                chain(self, id).map(CableRoute::body_inputs).ne(chain(other, id).map(CableRoute::body_inputs))
+            }
             _ => false,
         })
     }
 
+    /// Whether `self` and `other` differ only in the saved cable routes and the shared id
+    /// counter: a route-only edit, or a net-zero one (a route created and deleted again
+    /// leaves the routes as they were and only the counter moved). Motion playback keeps
+    /// its pre-study baseline across such an edit (with the edit carried in); any other
+    /// difference still discards it.
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
         if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
             return false; // Nothing differs: the pointer check in the caller covers this.
@@ -530,7 +624,18 @@ mod tests {
     }
 
     fn route(id: u64, name: &str, from: Option<RouteBranch>, anchors: Vec<RouteAnchor>) -> CableRoute {
-        CableRoute { id, name: name.into(), anchors, from, od: Some(4.0), lengths: None, section: None, support: None, accepted: None }
+        CableRoute {
+            id,
+            name: name.into(),
+            anchors,
+            from,
+            od: Some(4.0),
+            min_bend_radius: None,
+            lengths: None,
+            section: None,
+            support: None,
+            accepted: None,
+        }
     }
 
     #[test]
@@ -577,6 +682,7 @@ mod tests {
         assert!(trunk_json.get("from").is_none(), "{trunk_json}");
         let branch_json = serde_json::to_value(b_a).unwrap();
         assert_eq!(branch_json["from"], serde_json::json!({"route": 1, "anchor": 1}));
+        assert_eq!(serde_json::to_string(&b_a.body_inputs()).unwrap(), serde_json::to_string(b_a).unwrap());
     }
 
     #[test]
@@ -589,6 +695,13 @@ mod tests {
         edited.cable_routes[0].anchors[1].point = Vec3::new(140.0, 0.0, 0.0);
         assert!(doc.cable_body_reads_changed_route(&edited));
         assert!(!doc.differs_only_in_routes(&edited));
+
+        let mut checks = doc.clone();
+        checks.cable_routes[0].min_bend_radius = Some(12.0);
+        checks.cable_routes[1].min_bend_radius = Some(8.0);
+        assert!(doc.differs_only_in_routes(&checks));
+        checks.cable_routes[1].from.as_mut().unwrap().anchor = 0;
+        assert!(doc.cable_body_reads_changed_route(&checks));
     }
 
     /// A branch stays with the place it starts from through each kind of parent edit, moves with

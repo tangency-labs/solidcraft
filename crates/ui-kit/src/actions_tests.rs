@@ -75,6 +75,8 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
         });
         frame(&ctx, key(egui::Key::Enter), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
         assert_eq!(action, if enabled { Action::Ok } else { Action::None });
+        frame(&ctx, key(egui::Key::Enter), |ui| action = footer(ui, "OK", "Cancel", true, Footer::default()));
+        assert_eq!(action, Action::None, "holding Enter cannot submit even if OK just became enabled");
         frame(&ctx, key(egui::Key::Escape), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
         assert_eq!(action, Action::Cancel);
         frame(&ctx, vec![], |ui| {
@@ -99,6 +101,52 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
     });
     // A text editor handles Enter itself; the footer cannot apply merely because it was pressed.
     assert_eq!(action, Action::None);
+}
+
+#[test]
+fn enter_leaving_a_number_field_does_not_also_apply_the_form() {
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    for (handle, typed, expected) in [
+        ("dialog:widget:Samples", "24", (24, 0.0, 0.0)),
+        ("dialog:widget:Angle", "3.5", (17, 3.5, 0.0)),
+        ("dialog:length:Length", "7.25", (17, 0.0, 7.25)),
+    ] {
+        let ctx = context();
+        let (mut samples, mut angle, mut length) = (17_i64, 0.0, 0.0);
+        let mut run = |events| {
+            let mut action = Action::None;
+            frame(&ctx, events, |ui| {
+                row(ui, "Samples", |ui| whole_number_field(ui, &mut samples, 2..=500, ""));
+                row(ui, "Angle", |ui| number_field(ui, &mut angle, -90.0..=90.0, 1.0, "°"));
+                row(ui, "Length", |ui| bounded_length_field(ui, &mut length, "mm", 2, 0.0..=100.0, 0.1));
+                action = footer(ui, "Apply", "Cancel", true, Footer::default());
+            });
+            ((samples, angle, length), action)
+        };
+        run(vec![]);
+        let at = registry::rect_of(handle).unwrap().center();
+        run(pointer(at, true));
+        run(pointer(at, false));
+        run(vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        run(vec![egui::Event::Text(typed.into())]);
+        assert_eq!(run(vec![enter(true)]), (expected, Action::None), "{handle}: Enter only finishes editing");
+        assert!(ctx.memory(|m| m.focused().is_none()));
+        assert!(ctx.input(|i| i.key_pressed(egui::Key::Enter)), "an explicit host handler can still read Enter");
+        assert_eq!(run(vec![enter(false), enter(true)]), (expected, Action::Ok), "a fresh Enter can apply immediately");
+        assert_eq!(run(vec![enter(true)]), (expected, Action::None), "holding Enter is not another press");
+
+        // Reopen without typing. Holding the key that ends the edit must not submit on the next frame.
+        run(vec![enter(false)]);
+        run(pointer(at, true));
+        run(pointer(at, false));
+        run(vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        for pressed in [true, true, false] {
+            assert_eq!(run(vec![enter(pressed)]), (expected, Action::None), "{handle}: Enter in an unchanged field");
+        }
+        assert!(ctx.memory(|m| m.focused().is_none()));
+    }
 }
 
 /// #33830: a click on a row icon does the action and leaves the keyboard free, so the

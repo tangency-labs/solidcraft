@@ -98,6 +98,10 @@ impl FacePicks for Solidcore {
         crate::curvature_comb::edge_closest_point(body, edge, at)
     }
 
+    fn edge_closest_to_ray(&self, body: &Body, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<Vec3>> {
+        crate::curvature_comb::edge_closest_to_ray(body, edge, origin, direction)
+    }
+
     fn edge_distance(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
         crate::curvature_comb::edge_distance(body, edge, at)
     }

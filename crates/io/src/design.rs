@@ -8352,6 +8352,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             from: None,
             od: Some(3.0),
+            min_bend_radius: None,
             lengths: None,
             section: None,
             support: None,
@@ -8361,6 +8362,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
         assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        assert!(raw["cable_routes"][0].get("min_bend_radius").is_none());
         assert!(raw["cable_routes"][0].get("from").is_none(), "standalone route omits `from`");
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
@@ -8386,6 +8388,84 @@ mod tests {
         let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(edited.cable_routes, doc.cable_routes);
         assert_eq!(edited.assembly.origins[0].name, "First origin");
+
+        // A reader that knows routes but not bend targets keeps the field on the same route
+        // even through a rename. Both containers also preserve a target in a current design.
+        doc.cable_routes[0].min_bend_radius = Some(12.5);
+        let plain = crate::write_design(&doc).unwrap();
+        let newer: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            assert_eq!(crate::read_design(&bytes).unwrap().cable_routes, doc.cable_routes);
+        }
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["route-min-bend-radius".into()],
+        });
+        keep.compare(&newer, &raw, "newer_file_feature", &[]);
+        let mut old = raw;
+        old["cable_routes"][0]["name"] = json!("Renamed");
+        assert!(keep.restore_into(&mut old).is_empty());
+        assert_eq!(old["cable_routes"][0]["min_bend_radius"], 12.5);
+        assert_eq!(old["cable_routes"][0]["name"], "Renamed");
+
+        // The restored minimum is inspection data, not an input to the cable's body.
+        let mut restored = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
+        restored.add_feature(FeatureKind::CableBody { route: id, corner_radius: None }, None).unwrap();
+        let mut edit = restored.clone();
+        edit.cable_routes[0].min_bend_radius = None;
+        assert!(restored.differs_only_in_routes(&edit));
+        edit.cable_routes[0].od = Some(4.0);
+        assert!(restored.cable_body_reads_changed_route(&edit));
+    }
+
+    #[test]
+    fn a_cable_installation_keeps_its_first_part_axes_but_never_guesses_old_ones() {
+        use cad_values::Vec3;
+
+        let mut doc = Document::new("Installed cable");
+        let id = doc.allocate_id().unwrap();
+        let mut raw: Value = serde_json::from_slice(&crate::write_design(&doc).unwrap()).unwrap();
+        let ends = [Vec3::new(2.0, 3.0, 4.0), Vec3::new(2.0, 23.0, 4.0)];
+        raw["cable_routes"] = json!([{
+            "id": id, "name": "Cable", "lengths": [20],
+            "anchors": ends.map(|point| json!({"occurrence": [], "component": 0, "point": point})),
+            "accepted": {"anchors": ends, "spans": [{"length_mm": 20, "points": ends}]}
+        }]);
+        let read = |value: &Value| crate::read_design(&serde_json::to_vec(value).unwrap());
+        let old = read(&raw).unwrap();
+        let mut older: Value = serde_json::from_slice(&crate::write_design(&old).unwrap()).unwrap();
+        assert!(older["cable_routes"][0]["accepted"].get("first_axes").is_none());
+
+        let axes = json!([Vec3::Y, -Vec3::X]);
+        raw["cable_routes"][0]["accepted"]["first_axes"] = axes.clone();
+        let with_axes = read(&raw).unwrap();
+        for bytes in [crate::write_design(&with_axes).unwrap(), write_design_container(&with_axes).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            let installation = serde_json::to_value(&reopened.cable_routes[0].accepted).unwrap();
+            assert_eq!(installation["first_axes"], axes);
+            assert_eq!(installation["anchors"], json!(ends));
+            assert_eq!(installation["spans"][0]["points"], json!(ends));
+        }
+        // A reader that knows the installation but not its axes keeps them on a rename.
+        let format = solidcraft_doc::format::FORMAT;
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["route-installation-frame".into()],
+        });
+        keep.compare(&raw, &older, "newer_file_feature", &[]);
+        older["cable_routes"][0]["name"] = json!("Renamed");
+        assert!(keep.restore_into(&mut older).is_empty());
+        assert_eq!(older["cable_routes"][0]["accepted"]["first_axes"], axes);
+
+        for bad in [[Vec3::X, Vec3::X], [Vec3::X, Vec3::ZERO], [Vec3::X, Vec3::Y * 2.0]] {
+            raw["cable_routes"][0]["accepted"]["first_axes"] = json!(bad);
+            assert!(read(&raw).is_err(), "not a rotation: {bad:?}");
+        }
+        raw["cable_routes"][0]["accepted"]["first_axes"] = axes;
+        raw["cable_routes"][0]["accepted"]["anchors"] = json!([]);
+        assert!(read(&raw).is_err(), "the installation has no frame origin");
     }
 
     #[test]
@@ -8413,6 +8493,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(120.0, 0.0, 0.0))],
             from: None,
             od: Some(4.0),
+            min_bend_radius: None,
             lengths: None,
             section: None,
             support: None,
@@ -8424,6 +8505,7 @@ mod tests {
             anchors: vec![anchor(Vec3::new(120.0, 60.0, 0.0))],
             from: Some(RouteBranch { route: trunk_id, anchor: 1 }),
             od: Some(4.0),
+            min_bend_radius: None,
             lengths: None,
             section: None,
             support: None,

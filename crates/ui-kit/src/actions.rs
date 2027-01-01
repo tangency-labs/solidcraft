@@ -310,7 +310,11 @@ pub fn text_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 pub fn keyboard(ctx: &egui::Context, ok_enabled: bool) -> Action {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         Action::Cancel
-    } else if ok_enabled && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    } else if ok_enabled
+        && ctx.memory(|m| m.focused().is_none())
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })))
+        && !super::number_owned_enter(ctx)
+    {
         Action::Ok
     } else {
         Action::None

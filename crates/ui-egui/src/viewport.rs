@@ -81,6 +81,8 @@ mod navigator_controls;
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
+pub(crate) mod exact_pick;
+
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
@@ -364,6 +366,8 @@ pub struct ViewportState {
     /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
     /// and panel all read it every frame: it is worked out once for each change (#28122).
     section_preview: std::sync::Mutex<Option<SectionPreview>>,
+    /// One complete set of route lines shared by projection and highlighting.
+    route_lines: std::sync::Mutex<Option<Box<VisibleRoutes>>>,
     /// How many times [`section_preview_state`] worked a preview out.
     #[cfg(test)]
     pub(crate) section_previews: std::sync::atomic::AtomicUsize,
@@ -1742,6 +1746,7 @@ fn view_keys(
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    app.cable_route.as_ref().map(|d| &d.replaced_bodies).filter(|names| !names.is_empty()).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
@@ -2722,7 +2727,7 @@ const SS_SETTLE: f64 = 0.25;
 /// click on an existing point takes that point. A press outside the view, or farther from the
 /// release than a click may drift, is not this click's own (one the view never saw): that leaves
 /// the release.
-fn tool_click_at(app: &SolveApp, ctx: &egui::Context, rect: Rect, release: Pos2) -> Pos2 {
+pub(crate) fn tool_click_at(app: &SolveApp, ctx: &egui::Context, rect: Rect, release: Pos2) -> Pos2 {
     // A pen's click may drift further than a mouse's (`PEN_CLICK_DIST`), and the click distance
     // egui uses for it is set only while the pen is down, which this release may already have
     // ended: the larger of the two covers either.
@@ -7390,7 +7395,7 @@ fn primary_first_released_at(ui: &egui::Ui) -> Option<Pos2> {
 
 /// Where Primary was last released this frame, from its release event: egui's pointer position
 /// goes on with any motion later in the same frame. `None` without a release event.
-fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
+pub(crate) fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
     ui.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
@@ -12523,22 +12528,87 @@ fn highlight_key_with_projection(app: &SolveApp, projection: impl FnOnce() -> Pr
     highlight_key_with_projection_and_scene(app, scene_key(app), &routes, projection)
 }
 
-// A route is world-space modelling feedback. Product views do not draw it. Resolve it
-// once per frame: use the very same polyline for invalidation and for drawing.
-fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>)]> {
+type RouteLine = (String, Vec<Vec3>);
+
+enum RouteLines<'a> {
+    Preview(&'a [RouteLine]),
+    Saved(Arc<[RouteLine]>),
+}
+
+impl std::ops::Deref for RouteLines<'_> {
+    type Target = [RouteLine];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Preview(lines) => lines,
+            Self::Saved(lines) => lines,
+        }
+    }
+}
+
+// A pass over more routes than the individual preview cache holds can evict every
+// solve on the next pass. Keep just the last view, including an empty result.
+struct VisibleRoutes {
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    revision: u64,
+    pending_moves: std::collections::BTreeMap<u64, Mat>,
+    pending_poses: Option<Vec<solidcraft_engine::doc::joints::PlacedPose>>,
+    drag_moves: std::collections::BTreeMap<u64, Mat>,
+    hidden: Vec<u64>,
+    editing: Option<u64>,
+    lines: Arc<[RouteLine]>,
+}
+
+// Product views do not draw routes. A preview supplies its own pose and lines.
+fn shown_route_lines(app: &SolveApp) -> RouteLines<'_> {
     if crate::render_workspace::active(app) {
-        return std::borrow::Cow::Borrowed(&[]);
+        return RouteLines::Preview(&[]);
     }
     if app.preview.active
         && !app.preview.rolled_back
         && let Some(routes) = &app.preview.routes
     {
-        return std::borrow::Cow::Borrowed(routes);
+        return RouteLines::Preview(routes);
     }
     if let Some(routes) = crate::dialogs_motion::preview_routes(app) {
-        return std::borrow::Cow::Borrowed(routes);
+        return RouteLines::Preview(routes);
     }
-    std::borrow::Cow::Owned(app.session.shown_routes())
+    let s = &app.session;
+    if s.doc.cable_routes.is_empty() || s.folder_hidden("c0/routes") {
+        if let Ok(mut cached) = app.viewport.route_lines.lock() {
+            *cached = None;
+        }
+        return RouteLines::Preview(&[]);
+    }
+    // The draft replaces its saved centreline. Skip it before solving the other
+    // routes, by identity even if several have the same name.
+    let editing = app.cable_route.as_ref().and_then(|draft| draft.route);
+    if let Ok(cached) = app.viewport.route_lines.lock()
+        && let Some(view) = cached.as_ref()
+        && std::ptr::eq(view.doc.as_ptr(), Arc::as_ptr(&s.doc))
+        && view.revision == s.doc_revision()
+        && view.editing == editing
+        && view.hidden == s.visibility.hidden_routes
+        && view.pending_moves == s.pending_moves
+        && view.pending_poses == s.pending_poses
+        && view.drag_moves == *s.drag_moves()
+    {
+        return RouteLines::Saved(view.lines.clone());
+    }
+    let lines: Arc<[RouteLine]> = s.shown_routes_except(editing).into();
+    if let Ok(mut cached) = app.viewport.route_lines.lock() {
+        *cached = Some(Box::new(VisibleRoutes {
+            doc: Arc::downgrade(&s.doc),
+            revision: s.doc_revision(),
+            pending_moves: s.pending_moves.clone(),
+            pending_poses: s.pending_poses.clone(),
+            drag_moves: s.drag_moves().clone(),
+            hidden: s.visibility.hidden_routes.clone(),
+            editing,
+            lines: lines.clone(),
+        }));
+    }
+    RouteLines::Saved(lines)
 }
 
 /// The model scene's blocks the highlight `hl` draws whole bodies from, by key: the runs it tints,
@@ -14958,6 +15028,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // A part dragged in from the parts library lands in the design, not on a face.
             && !design_dragged
     });
+    let cable = app.cable_route.is_some();
+    let cable_snap = if cable && !app.viewport.card && crate::view_windows::shows_tool(app) {
+        let blocked = navigating || primary_nav.is_some() || !ui.is_enabled() || crate::ui_kit::input_blocked() || app.viewport.touch.owned();
+        let pressed_here = primary_pressed && ((picked.is_some() && resp.is_pointer_button_down_on()) || batched_press_on(app, ui, &resp));
+        crate::cable_pick::input(app, ui, &resp, &proj, picked, pressed_here, blocked)
+    } else {
+        None
+    };
+    let picked = picked.filter(|_| !cable);
     let hits = picked
         .map(|p| {
             if primary_down || swatch_released || resp.clicked() || resp.secondary_clicked() {
@@ -14972,7 +15051,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // corner drawn from the origin is the fixed origin, which ends no two curves.
     let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
-    let (cand, profile_behind) = if brush_pointer {
+    let (cand, profile_behind) = if cable {
+        (cable_snap.as_ref().map(|snap| (snap.hit.clone(), None)), false)
+    } else if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
         let point = if primary_pressed && point.is_some() {
             ui.input(|i| i.pointer.press_origin()).or(point).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p))
@@ -15031,7 +15112,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press =
-        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
+        cable || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -15040,7 +15121,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::select_other::hover_override(app);
     crate::cut_face::poll(app, ui.ctx());
     let (canv_pressed, canv_down) =
-        if app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
+        if !cable && app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
     let canvas_dragging = crate::browser_canvas::drag(app, &proj, hover.filter(|_| inside), canv_pressed, canv_down);
     if let Some(icon) = hover.filter(|_| inside && !navigating).and_then(|p| crate::browser_canvas::cursor(app, &proj, p)) {
         ui.ctx().set_cursor_icon(icon);
@@ -15063,7 +15144,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         &proj,
         &resp,
         rotating,
-        app.tool.is_none()
+        !cable && app.tool.is_none()
             && app.dialog.is_none()
             && form.is_none()
             && !joint_handle_pointer
@@ -15082,6 +15163,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.hover = None;
     }
     let still = inside
+        && !cable
         && !navigating
         && !hover_frozen
         && !joint_handle_pointer
@@ -15319,6 +15401,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode };
         crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
         (ui.interact(Rect::NOTHING, ui.scope_id().with("form_mode_inert"), Sense::hover()), None, false, false, false)
+    } else if cable {
+        // Cable picks and pulls already consumed the canvas input before the
+        // highlight pass. Do not also select, move a component or open a menu.
+        (ui.interact(Rect::NOTHING, ui.scope_id().with("cable_inert"), Sense::hover()), None, false, false, false)
     } else {
         (resp, hover, inside, primary_down, secondary_down)
     };
@@ -15330,8 +15416,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
-    let finger_double_tap =
-        app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+    let finger_double_tap = app
+        .viewport
+        .fingers
+        .double_tap
+        .take()
+        .is_some_and(|p| !cable && app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
     let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
@@ -15402,7 +15492,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app,
         ui.ctx(),
         &proj,
-        ui.is_enabled()
+        !cable
+            && ui.is_enabled()
             && !crate::ui_kit::input_blocked()
             && !held
             && primary_nav.is_none()
@@ -17050,6 +17141,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // after `sketch_dims::show` has dropped the picks whose curve is gone (#28169).
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::number_picks(app, tl, &painter, &proj);
+    }
+    if let Some(draft) = &app.cable_route {
+        crate::cable_pick::paint(draft, &painter, &proj, cable_snap.as_ref());
     }
     if !card {
         crate::select_other::show(app, ui.ctx());
@@ -19962,6 +20056,318 @@ mod tests {
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone()]);
         h.app.preferences.select_other_hidden = true;
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone(), ids[0].clone()]);
+    }
+
+    #[test]
+    fn cable_snaps_to_the_front_corner_hole_centre_and_exact_edge() {
+        use exact_pick::{Target, nearest};
+        use solidcraft_engine::snap::SnapKind;
+        use solidcraft_kernel::api::body_values::EdgeCurveKind;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[-20,-10,0],"length":40,"width":20,"height":8,"body_name":"Plate"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":4,"height":10,"base":[0,0,-1],"operation":"cut","targets":["Plate"]})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,0],"distance":120}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pixel = |x, y| proj.to_screen(Vec3::new(x, y, 8.0)).unwrap();
+        // Cutting the hole can recover its circle centre a few ulps off the
+        // axis. The snap must return the kernel's exact front centre, not a
+        // rounded point or the centre of the far rim at z = 0.
+        let world = h.app.session.world_state().unwrap();
+        let plate = &world.body("Plate").unwrap().body;
+        let front = (0..plate.topology().edge_count())
+            .find_map(|i| match plate.edge_curve_kind(i) {
+                EdgeCurveKind::Circle { center, .. } if center.z == 8.0 => Some(center),
+                _ => None,
+            })
+            .unwrap();
+        assert!(front.dist(Vec3::new(0.0, 0.0, 8.0)) < 32.0 * f64::EPSILON * 4.0);
+        let corner = Vec3::new(-20.0, -10.0, 8.0);
+        for (x, y, kind, expected) in [(-20.0, -10.0, SnapKind::Vertex, corner), (0.0, 0.0, SnapKind::Centre, front)] {
+            let snap = nearest(&h.app, &proj, pixel(x, y) + egui::vec2(2.0, 1.0), Target::Point).unwrap();
+            assert_eq!(snap.kind, Some(kind));
+            assert!(matches!(snap.hit, Hit::Vertex { point, .. } if point == expected), "{:?}", snap.hit);
+        }
+        // The click need not be on the middle. The witness sent to route.guide
+        // stays on this edge and clear of vertices, whichever pixel is hovered.
+        for x in [-12.0, 6.0] {
+            let snap = nearest(&h.app, &proj, pixel(x, -10.0), Target::Edge).unwrap();
+            assert!(matches!(snap.hit, Hit::Edge { mid, .. } if mid == Vec3::new(0.0, -10.0, 8.0)));
+        }
+        h.app.ui.pick_off.push("vertices".into());
+        assert!(nearest(&h.app, &proj, pixel(0.0, 0.0), Target::Point).is_none());
+    }
+
+    #[test]
+    fn cable_snaps_do_not_pass_through_a_shaded_mesh_body() {
+        use exact_pick::{Target, nearest};
+
+        let mut app = single_reference_grid(16); // A mesh sheet at z = 0.
+        app.run("solid.box", json!({"corner":[6.25,8.5,-6],"length":5,"width":5,"height":4})).unwrap();
+        let corner = Vec3::new(6.25, 8.5, -2.0);
+        app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        app.cam.target = corner;
+        app.cam.distance = 80.0;
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let pos = proj.to_screen(corner).unwrap();
+        assert!(nearest(&app, &proj, pos, Target::Point).is_none());
+        app.ui.visual_style = 2;
+        assert!(matches!(nearest(&app, &proj, pos, Target::Point).unwrap().hit, Hit::Vertex { point, .. } if point == corner));
+    }
+
+    #[test]
+    fn cable_snaps_respect_section_caps_and_retained_faces() {
+        use exact_pick::{Target, nearest};
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[-12,-12,0],"length":24,"width":24,"height":12,"body_name":"Cover"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[0,0,1],"length":4,"width":4,"height":1,"operation":"new"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,2],"distance":80}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pos = proj.to_screen(Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        h.app.run("inspect.section", json!({"plane":{"origin":[0,0,8],"normal":[0,0,1]}})).unwrap();
+        // The cover's top is gone and its bottom is behind the corner. Only its cap hides the corner.
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_none());
+        // A side slot opens the cap, but the floor at z = 5 still hides the corner.
+        let slot = json!({"corner":[-14,-6,5],"length":20,"width":12,"height":5,"operation":"cut","targets":["Cover"]});
+        h.app.run("solid.box", slot).unwrap();
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_none());
+        h.app.session.visibility.hidden_bodies.push("Cover".into());
+        assert!(nearest(&h.app, &proj, pos, Target::Point).is_some());
+    }
+
+    #[test]
+    fn cable_snaps_to_a_trimmed_arc_seen_almost_edge_on() {
+        use exact_pick::{Target, nearest};
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[100,0,0],"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[140,0,10]],"radius":8,"body":"Block"})).unwrap();
+        h.app.ui.visual_style = 2;
+        h.app.ui.perspective = false;
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Right);
+        h.app.cam.pitch = 2.0_f64.to_radians();
+        h.app.cam.distance = 60.0;
+        // The top fillet runs from (132, 0) to (140, 8). The ray meets its supporting
+        // circle on the missing side. Its mirror on the arc is under 5 px away:
+        // 2 * (8 / sqrt(2)) * sin(2 degrees) * (600 / 48). Both ends are over 29 px away.
+        let offset = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.app.cam.target = Vec3::new(132.0 - offset, 8.0 - offset, 20.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = projection(&h.app, rect);
+        let snap = nearest(&h.app, &proj, rect.center(), Target::Edge).unwrap();
+        let Hit::Edge { point, .. } = snap.hit else { panic!() };
+        assert!(point.x > 132.0 && point.y < 8.0 && (point.z - 20.0).abs() < 1e-6, "{point:?}");
+        assert!((point.dist(Vec3::new(132.0, 8.0, 20.0)) - 8.0).abs() < 1e-6);
+        assert!(proj.to_screen(point).unwrap().distance(rect.center()) < 5.0);
+    }
+
+    fn cable_guide_bracket(copy_z: Option<f64>) -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Bracket","parent":"root","grounded":true})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"corner":[100,0,0],"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[140,0,10]],"radius":8,"body":"Block"})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        if let Some(z) = copy_z {
+            h.app.run("occurrence.copy", json!({"occurrence":part,"translate":[0,0,z]})).unwrap();
+        } else {
+            // The neighbour shares only z = 8..12 of the bracket's z = 0..20 tangent.
+            h.app.run("component.create", json!({"name":"Neighbour","parent":"root","grounded":true})).unwrap();
+            h.app.run("solid.box", json!({"corner":[140,8,8],"length":2,"width":3,"height":4,"body_name":"Neighbour block"})).unwrap();
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        }
+        let anchors = json!([{"occurrence":"root","point":[120,-2,10]},{"occurrence":"root","point":[160,25,10]}]);
+        let route = h.app.run("route.create", json!({"name":"X","od":4,"cut_length":56,"anchors":anchors})).unwrap();
+        h.call("ui.view", json!({"view":"right"}));
+        h.call("ui.camera", json!({"target":[140,8,4],"distance":60}));
+        h.app.session.selection.clear();
+        crate::cable_route::open(&mut h.app, Some(route["route"].as_u64().unwrap()));
+        h.app.cable_route.as_mut().unwrap().pick = crate::cable_route::Pick::Guide;
+        h.frames(3);
+        (h, part)
+    }
+
+    #[test]
+    fn cable_guide_uses_the_exposed_tangent_for_hover_click_and_apply() {
+        let (mut h, part) = cable_guide_bracket(None);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pos = proj.to_screen(Vec3::new(140.0, 8.0, 4.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        h.frames(3);
+        let d = h.app.cable_route.as_ref().unwrap();
+        let hover = d.hover.clone().unwrap_or_else(|| panic!("{:?}", d.error));
+        assert_eq!(hover["occurrence"], "Bracket:1");
+        assert_eq!(hover["radius"], 8.0);
+        // The round's virtual corner at this station is (140, 0, 4), not at the shared midpoint.
+        assert!(crate::cable_route::point(&hover["point"]).unwrap().dist(Vec3::new(140.0, 0.0, 4.0)) < 1e-4);
+        assert!(d.guide.is_none() && !d.can_apply());
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![button(false)]);
+        h.frame();
+        let d = h.app.cable_route.as_mut().unwrap();
+        assert_eq!(d.guide.as_ref(), Some(&hover));
+        assert!(d.can_apply(), "{:?}", d.error);
+        d.apply();
+        h.frames(2);
+        let support = h.app.session.doc.cable_routes[0].support.as_ref().unwrap();
+        assert_eq!(support.occurrence, [part]);
+        assert_eq!(support.point, crate::cable_route::point(&hover["point"]).unwrap());
+    }
+
+    #[test]
+    fn cable_guide_refuses_coincident_copies_even_after_a_unique_hover() {
+        for z in [0.0, -16.0] {
+            let (mut h, _) = cable_guide_bracket(Some(z));
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            let at = |z| proj.to_screen(Vec3::new(140.0, 8.0, z)).unwrap();
+            if z != 0.0 {
+                // Both midpoints are unique; only the first bracket reaches z = 6.
+                h.frame_with(vec![egui::Event::PointerMoved(at(6.0))]);
+                h.frames(2);
+                let d = h.app.cable_route.as_ref().unwrap();
+                assert_eq!(d.hover.as_ref().unwrap()["point"], json!([140.0, 0.0, 10.0]));
+            }
+            // z = 2 is on both tangents. Never choose a placement by iteration order.
+            let pos = at(2.0);
+            h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+            h.frames(3);
+            let d = h.app.cable_route.as_ref().unwrap();
+            assert!(d.hover.is_none() && d.error.is_some());
+            h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
+            h.frame();
+            let d = h.app.cable_route.as_ref().unwrap();
+            assert!(d.error.is_some() && !d.can_apply());
+            assert!(h.app.session.doc.cable_routes[0].support.is_none());
+        }
+    }
+
+    #[test]
+    fn cable_guide_click_checks_the_hit_against_hidden_placements() {
+        let (mut h, part) = cable_guide_bracket(Some(-16.0));
+        let copy = h.app.session.doc.occurrences.iter().find(|o| o.id != part).unwrap().id;
+        h.app.session.visibility.hidden_occurrences.push(vec![copy]);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pos = proj.to_screen(Vec3::new(140.0, 8.0, 2.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        h.frames(2);
+        // A hidden copy is not a screen candidate, but it still shares this point.
+        h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
+        h.frame();
+        let d = h.app.cable_route.as_ref().unwrap();
+        assert_eq!(d.pick, crate::cable_route::Pick::None);
+        assert!(d.error.is_some() && !d.can_apply());
+        assert!(h.app.session.doc.cable_routes[0].support.is_none());
+    }
+
+    #[test]
+    fn cable_click_keeps_the_full_path_and_drag_esc_restores_the_anchor() {
+        let mut h = crate::scenario::Harness::new();
+        let outer = h.app.run("component.create", json!({"name":"Pair"})).unwrap()["occurrence"].as_u64().unwrap();
+        let inner = h.app.run("component.create", json!({"name":"End"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":8})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"occurrence":outer,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[40,0,8],"distance":140}));
+        h.app.session.selection.clear();
+        crate::cable_route::open(&mut h.app, None);
+        h.frames(3);
+        let anchor = Vec3::new(40.0, 0.0, 8.0);
+        let pos = projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(anchor).unwrap();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(pos), button(true)]);
+        h.frame_with(vec![button(false)]);
+        let draft = h.app.cable_route.as_ref().unwrap();
+        assert_eq!(draft.anchors.len(), 1);
+        assert_eq!(draft.anchors[0].path, [copy, inner]);
+        assert_eq!(draft.anchors[0].point, Some(anchor));
+        assert!(h.app.session.selection.is_empty());
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos + egui::vec2(25.0, 12.0))]);
+        let draft = h.app.cable_route.as_ref().unwrap();
+        assert!(draft.dragging);
+        assert_ne!(draft.anchors[0].point, Some(anchor));
+        assert!(crate::cable_route::escape(&mut h.app));
+        h.frame_with(vec![button(false)]);
+        assert_eq!(h.app.cable_route.as_ref().unwrap().anchors[0].point, Some(anchor));
+        assert!(h.app.session.doc.cable_routes.is_empty());
+    }
+
+    #[test]
+    fn cable_control_can_pick_and_drag_in_the_background_but_focus_loss_cancels_a_physical_drag() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":8})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,8],"distance":140}));
+        h.app.session.selection.clear();
+        crate::cable_route::open(&mut h.app, None);
+        h.window_unfocused = true;
+        h.frames(3);
+        let anchor = Vec3::new(0.0, 0.0, 8.0);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let start = proj.to_screen(anchor).unwrap();
+        let end = start + egui::vec2(25.0, 12.0);
+        h.call("ui.click", json!({"x":start.x, "y":start.y}));
+        let point = |h: &crate::scenario::Harness| h.app.cable_route.as_ref().unwrap().anchors[0].point.unwrap();
+        assert_eq!(point(&h), anchor);
+        h.call("ui.drag", json!({"x0":start.x, "y0":start.y, "x1":end.x, "y1":end.y, "steps":6}));
+        let moved = point(&h);
+        assert!(proj.to_screen(moved).unwrap().distance(end) < 0.01);
+        assert!(h.app.cable_route.as_ref().unwrap().drag.is_none());
+
+        h.window_unfocused = false;
+        h.frames(2);
+        let press = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(end), press]);
+        h.frame_with(vec![egui::Event::PointerMoved(start)]);
+        assert!(h.app.cable_route.as_ref().unwrap().dragging);
+        assert_ne!(point(&h), moved);
+        h.window_unfocused = true;
+        h.frame();
+        assert_eq!(point(&h), moved);
+        assert!(h.app.cable_route.as_ref().unwrap().drag.is_none());
+        assert!(h.app.session.doc.cable_routes.is_empty());
+    }
+
+    #[test]
+    fn cable_repaints_share_all_visible_lines_until_the_pose_or_routes_change() {
+        let mut h = crate::scenario::Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let anchors = json!([{"occurrence":"Part", "point":[0,0,0]}, {"occurrence":"Part", "point":[10,0,0]}]);
+        let id = h.app.run("route.create", json!({"anchors":anchors, "lengths":[10]})).unwrap()["route"].as_u64().unwrap();
+        // One more distinct solve than the individual preview cache holds.
+        let doc = h.app.session.doc_mut();
+        for i in 1..129 {
+            let mut route = doc.cable_routes[0].clone();
+            route.id = doc.allocate_id().unwrap();
+            for anchor in &mut route.anchors {
+                anchor.point.y = f64::from(i);
+            }
+            doc.cable_routes.push(route);
+        }
+        let first = shown_route_lines(&h.app);
+        assert_eq!(first.len(), 129);
+        let repaint = shown_route_lines(&h.app);
+        assert_eq!(first.as_ptr(), repaint.as_ptr(), "reuse the complete set, not just the last 128 solves");
+        drop((first, repaint));
+        let mut moved = solidcraft_engine::doc::IDENTITY;
+        moved[3][0] = 11.0;
+        h.app.session.pending_moves.insert(part, moved);
+        assert_eq!(shown_route_lines(&h.app)[0].1[0], Vec3::new(11.0, 0.0, 0.0));
+        h.app.session.visibility.hidden_routes.push(id);
+        assert_eq!(shown_route_lines(&h.app).len(), 128);
+        h.app.session.visibility.hidden_routes.clear();
+        h.app.cable_route = Some(Default::default());
+        h.app.cable_route.as_mut().unwrap().route = Some(id);
+        assert_eq!(shown_route_lines(&h.app).len(), 128);
+        h.app.cable_route = None;
+        h.app.session.doc_mut().cable_routes[0].name = "Edited".into();
+        assert_eq!(shown_route_lines(&h.app)[0].0, "Edited");
+        h.app.session.visibility.hidden_folders.push("c0/routes".into());
+        assert!(shown_route_lines(&h.app).is_empty());
     }
 
     /// The scene's depth range reaches the routes the frame draws: a healthy route far from

@@ -9737,8 +9737,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
         app.cut_check.abandon();
+        if app.cable_route.is_some() {
+            let escape = escape_pressed && !app.esc_handled && escape_routed_here;
+            crate::dialogs_assembly::cable_card(app, ctx, corner, escape);
+        }
         return;
     };
+    if app.cable_route.is_some() {
+        // A Browser row can start a different dialog directly during this frame.
+        crate::cable_route::cancel(app);
+    }
     // The Fabrication Rules window over a Joint Plate dialog owns this frame's Enter and Escape,
     // read before the dialog's own footer turns them into OK or Cancel.
     let rules_keys = crate::dialogs_fabrication_rules::is_open(ctx, Some(&d))
@@ -11066,6 +11074,10 @@ fn enter_applies(d: &Dialog) -> bool {
 /// the next frame, as Enter does, in the dialogs where Enter runs OK. Otherwise the status line
 /// says there is no OK to run.
 pub(crate) fn confirm(app: &mut SolveApp) {
+    if let Some(draft) = app.cable_route.as_mut() {
+        draft.apply();
+        return;
+    }
     match app.dialog.as_mut() {
         Some(d) if enter_applies(d) => d.confirm = true,
         _ => {
@@ -11220,6 +11232,9 @@ pub(crate) fn escape(app: &mut SolveApp) {
 
 /// Close the dialog without applying it. An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    if app.cable_route.is_some() {
+        crate::cable_route::cancel(app);
+    }
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);

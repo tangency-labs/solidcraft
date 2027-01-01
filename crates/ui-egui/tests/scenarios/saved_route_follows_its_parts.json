@@ -110,5 +110,22 @@
     "value": "A:1"
    }
   }
- }
+ },
+ {"note": "Pick both ends, then insert two clips in order with a single visit to Add anchor. The last end stays on B."},
+ {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+ {"call": "ui.view", "params": {"view": "top"}},
+ {"call": "ui.camera", "params": {"target": [20, 5, 10], "distance": 80}},
+ {"frames": 8},
+ {"start": "route.create"},
+ {"frames": 3},
+ {"click": {"world": [0, 10, 10]}},
+ {"click": {"world": [40, 10, 10]}},
+ {"click": {"handle": "cable:anchors"}},
+ {"click": {"world": [20, 10, 10]}},
+ {"click": {"world": [30, 10, 10]}},
+ {"frames": 5},
+ {"click": {"handle": "dialog:ok"}},
+ {"frames": 5},
+ {"expect": {"errors": 0, "query": {"command": "route.list", "path": ["routes", 1, "anchors", 2, "at", 0], "value": 30}}},
+ {"expect": {"query": {"command": "route.list", "path": ["routes", 1, "anchors", 3, "occurrence"], "value": "B:1"}}}
 ]

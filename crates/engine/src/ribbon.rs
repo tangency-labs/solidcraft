@@ -234,7 +234,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "ASSEMBLE",
         panel: "MOTION",
         promoted: 4,
-        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "explode.create"],
+        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "route.create", "explode.create"],
     },
     Section {
         tab: "ASSEMBLE",
@@ -252,7 +252,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["joint.create", "joint.rigid_group", "joint.as_built", "assembly.constraint.create"],
     },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
-    Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 3, ids: &["explode.create", "joint.drive", "route.create"] },
     // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
     // opening the choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
@@ -658,6 +658,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("plastic.manage_rules", "Plastic Rules"),
     ("pointcloud.insert", "Point Clouds"),
     ("render.scene", "Scene"),
+    ("route.create", "Cable Route"),
     ("sheet.export_bend_table", "Bend Table"),
     ("sheet.export_dxf", "Export DXF"),
     ("sheet.flat_pattern", "Flat Pattern"),

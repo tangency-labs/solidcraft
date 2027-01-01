@@ -1242,16 +1242,16 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
     // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
     let pen = app.pen_seen || app.preferences.pencil_mode;
-    let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
-        && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none();
+    let editing = app.tool.is_some() || app.dialog.is_some() || app.cable_route.is_some();
+    let touch_enabled =
+        (app.preferences.touchscreen_navigation || app.preferences.pencil_mode) && (pen || !editing) && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
     // With a tool or a dialog open, fingers navigate only because a pen is in use: the pen's own
     // touches (the ones the platform names a pen's) stay out, or the pen would turn the view.
     let mut ignore = app.viewport.fingers.ignore_now.clone();
-    if app.tool.is_some() || app.dialog.is_some() {
+    if editing {
         let named = &app.pointers.frame().touch_sources;
         let pen_touch = |id: &egui::TouchId| {
             named.iter().any(|(t, s)| t == id && matches!(s, crate::input_sources::Source::Pen | crate::input_sources::Source::Eraser))
@@ -1453,12 +1453,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         };
         // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:
         // its picks are clicks, and Shift+left drag still box-selects for it (#22918).
-        let openscad_orbit = app.preferences.navigation.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && !mods.shift && empty_space(app);
+        // The cable tool handles drags even in empty space (between the parts at its ends).
+        let no_tool = app.tool.is_none() && app.cable_route.is_none();
+        let openscad_orbit = app.preferences.navigation.nav == crate::prefs::OPENSCAD_NAV && no_tool && !mods.shift && empty_space(app);
         let gesture = app.preferences.navigation.nav == crate::prefs::FREECAD_GESTURE_NAV;
         let gesture_orbit = gesture
             && !mods.shift
             && (!app.session.assembling() || empty_space(app))
-            && (mods.alt || (app.tool.is_none() && crate::sketch_view::active_sketch(app).is_none()))
+            && (mods.alt || (no_tool && crate::sketch_view::active_sketch(app).is_none()))
             && !hover.is_some_and(|p| crate::joint_handles::owns_pointer(app, &projection(app, rect), p));
         let custom_left = crate::prefs::nav_choice(&app.preferences, crate::prefs::NavButton::Left).is_some();
         let preset = if (custom_left || !gesture || gesture_orbit) && (app.preferences.navigation.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit)
@@ -9322,6 +9324,34 @@ mod tests {
         h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
         assert!(h.app.preferences.touchscreen_navigation, "Cancel undoes the user's edits, not the pen's");
         assert!(!h.app.preferences.touchscreen_navigation_set_by_user, "the pen's change isn't the user's choice");
+    }
+
+    #[test]
+    fn touchscreen_cable_editor_keeps_its_pointer_but_allows_fingers_with_a_pen() {
+        use egui::TouchPhase::{Move, Start};
+        for (pen_seen, pen_touch, navigates) in [(false, false, false), (true, false, true), (true, true, false)] {
+            let mut app = crate::SolveApp::new(Default::default(), Default::default());
+            app.preferences.touchscreen_navigation = true;
+            app.pen_seen = pen_seen;
+            app.cable_route = Some(Default::default());
+            let ctx = crate::fonts::test_context();
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+            if pen_touch {
+                let mut named = crate::input_sources::PointerFrame::default();
+                named.note_touch_source(egui::TouchId(1), crate::input_sources::Source::Pen);
+                let _ = app.pointers.begin_frame(named, &[]);
+            }
+            let before = app.cam;
+            let mut events = pointer(300.0, 300.0, Some(true));
+            events.push(finger(1, Start, 300.0, 300.0));
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert_eq!(app.viewport.touch.owned, navigates, "{pen_seen} {pen_touch}");
+            let mut events = pointer(360.0, 320.0, None);
+            events.push(finger(1, Move, 360.0, 320.0));
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert_eq!(app.cam != before, navigates, "{pen_seen} {pen_touch}");
+        }
     }
 
     #[test]

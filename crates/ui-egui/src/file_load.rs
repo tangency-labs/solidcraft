@@ -3003,6 +3003,7 @@ fn wait_reason(app: &SolveApp, r: &Running) -> String {
 fn quiet(app: &SolveApp, r: &Running) -> bool {
     app.dialog.is_none()
         && app.tool.is_none()
+        && app.cable_route.is_none()
         && app.session.active_sketch.is_none_or(|sketch| r.sketch == Some(sketch))
         && app.applying.is_none()
         && app.deferred.is_none()
@@ -3573,7 +3574,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 Err(failure) => {
                     request.answer_failure(&failure);
-                    if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
+                    if request.from_home && failure.refusal.is_some() && running.matches(&app.session) && app.cable_route.is_none() {
                         app.home.open = true;
                     }
                     // Only an interactive Open asks for acknowledgement. Programs get the error, and

@@ -113,6 +113,39 @@ fn moves_wait_for_the_weld_beads_in_order_w588() {
     assert!((x(&h, part) - 5.0).abs() < 1e-9, "nothing waits: Undo is the design's again");
 }
 
+#[test]
+fn a_cable_apply_cannot_overtake_a_move_waiting_for_a_bead() {
+    let (mut h, part, held) = part_with_beads_held();
+    moved(&mut h, part, 5).unwrap();
+    let steps = h.app.session.undo.len();
+    crate::cable_route::open(&mut h.app, None);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.flexible = false;
+    d.body = false;
+    for x in [0.0, 50.0] {
+        d.pick_point(Vec::new(), "Root".into(), cad_values::Vec3::new(x, 0.0, 30.0));
+    }
+    // Leave the completed batch in its channel until the window takes up the reply.
+    let worker = h.app.apply_off_thread.take();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let mut d = h.app.cable_route.take().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    d.apply();
+    d.start_if_needed(&h.app, &h.ctx);
+    h.app.cable_route = Some(d);
+    h.app.apply_off_thread = worker;
+    let why = crate::weld_wait::refusal(&h.app).unwrap();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    assert_eq!(h.app.status.as_ref().unwrap().0, why);
+    assert!(h.app.cable_route.as_ref().unwrap().can_apply());
+    assert!(h.app.session.doc.cable_routes.is_empty());
+    assert_eq!(h.app.session.undo.len(), steps);
+    drop(held);
+    h.frames(4);
+    assert!((x(&h, part) - 5.0).abs() < 1e-9);
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
 /// W588: a saved design with a move still waiting, closed with Save: it is written and closed once the move is done, 5
 /// in the file. Cancelled meanwhile, or the move refused (its part is gone), it stays open and nothing is written.
 #[test]
@@ -356,7 +389,7 @@ fn a_design_changed_after_its_save_is_asked_about_again_w588() {
     while !crate::weld_wait::save_waits(&h.app) {
         h.frames(1);
     }
-    for_each_session_mut(&mut h.app, |i, _, s| {
+    for_each_session_mut(&mut h.app, |i, _, s, _| {
         if i == first {
             s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
         }
@@ -669,7 +702,7 @@ fn a_design_changed_while_closing_all_is_asked_about_w588() {
     let all = h.app.docs.count();
     close_many(&mut h.app, (0..all).collect());
     assert!(h.app.docs.save_prompt_busy());
-    for_each_session_mut(&mut h.app, |i, _, s| {
+    for_each_session_mut(&mut h.app, |i, _, s, _| {
         if i == last {
             s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
         }

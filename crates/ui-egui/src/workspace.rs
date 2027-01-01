@@ -59,11 +59,19 @@ pub fn tab_label(tab: &str) -> &str {
 
 /// Workspace switching has one lifecycle for menus and automation.
 pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
-    if workspace.starts_with("plugin:") {
-        return crate::plugin_workspaces::enter(app, workspace);
-    }
-    if !matches!(workspace, "design" | "render" | "drawing") {
+    let plugin = workspace.starts_with("plugin:");
+    if !plugin && !matches!(workspace, "design" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
+    }
+    if workspace != "design" {
+        crate::documents::check_cable_switch(app)?;
+    }
+    if plugin {
+        crate::plugin_workspaces::enter(app, workspace)?;
+        if app.cable_route.is_some() {
+            crate::cable_route::cancel(app);
+        }
+        return Ok(());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
     // the user away from the built-in workspaces.
@@ -71,9 +79,14 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
         app.messages.push(&reason, true, crate::now_ms());
     }
     if app.preferences.workspace_follows_view {
-        return focus_workspace(app, workspace);
+        focus_workspace(app, workspace)?;
+    } else {
+        enter_legacy(app, workspace)?;
     }
-    enter_legacy(app, workspace)
+    if workspace != "design" && app.cable_route.is_some() {
+        crate::cable_route::cancel(app);
+    }
+    Ok(())
 }
 
 /// The workspace shown, as [`enter`] takes it: `design`, `drawing`, `render`, or a plugin
@@ -2792,6 +2805,9 @@ mod tests {
         let joints = ids("ASSEMBLE", "JOINTS");
         assert_eq!(joints.first().copied(), Some("joint.create"));
         assert!(ids("ASSEMBLE", "MOTION").contains(&"joint.drive"));
+        assert!(ids("ASSEMBLE", "MOTION").contains(&"route.create"));
+        let (motion, promoted) = layout(ASSEMBLE_MODE_TAB, "MOTION", &specs).unwrap();
+        assert!(motion.iter().take(promoted).any(|command| command.id == "route.create"));
         assert!(ids("ASSEMBLE", "COMPONENTS").contains(&"component.create"));
         let sheet = ids("SHEET METAL", "CREATE");
         assert_eq!(sheet.first().copied(), Some("sheet.flange"));
@@ -3158,6 +3174,31 @@ mod tests {
         assert_eq!(h.app.session.view_context.focused(), focused);
         assert_eq!(h.app.session.view_context.recent(), recent);
         assert_eq!(h.app.ui.tab, tab);
+    }
+
+    #[test]
+    fn workspace_switches_preserve_a_pending_cable_apply() {
+        for follows in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.workspace_follows_view = follows;
+            crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
+            h.app.start("route.create");
+            h.app.cable_route.as_mut().unwrap().applying = true;
+            let views = h.app.docs.views.len();
+            for target in ["drawing", "render", "plugin:manufacture/cam"] {
+                assert_eq!(enter(&mut h.app, target).unwrap_err(), tr!(h.app, "ui.cable.finish_first"), "{target}");
+                assert_eq!(current_workspace(&h.app), "design");
+                assert_eq!(h.app.docs.views.len(), views);
+                assert!(crate::plugin_workspaces::pending_hooks(&h.app).is_empty());
+            }
+            enter(&mut h.app, "design").unwrap();
+            assert!(h.app.cable_route.as_ref().unwrap().applying);
+
+            h.app.cable_route.as_mut().unwrap().applying = false;
+            enter(&mut h.app, "drawing").unwrap();
+            assert!(h.app.cable_route.is_none());
+        }
     }
 
     #[test]
