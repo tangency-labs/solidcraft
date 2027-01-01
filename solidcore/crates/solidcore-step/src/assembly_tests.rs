@@ -423,6 +423,27 @@ fn an_edge_written_against_its_vertices_is_turned_round_and_noted() {
     }
 }
 
+/// An edge runs at most once round its circle, wherever on it the edge starts: a whole turn is
+/// taken, more is refused by the edge's number.
+#[test]
+fn an_edge_runs_at_most_once_round_its_circle() {
+    for start in [0.0, -1.0, 40.0] {
+        let edge = |turns: f64| {
+            let mut asm = Assembly::new(1e-5, None);
+            let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 2.0 };
+            let at = |t: f64| [2.0 * det::cos(t), 2.0 * det::sin(t), 0.0];
+            let end = start + turns * std::f64::consts::TAU;
+            let ends = [asm.add_vertex(at(start)).unwrap(), asm.add_vertex(at(end)).unwrap()];
+            asm.add_edge(7, circle, [start, end], ends)
+        };
+        assert!(edge(0.25).is_ok() && edge(1.0).is_ok(), "{start}");
+        for turns in [1.5, 3.0] {
+            let e = edge(turns).unwrap_err();
+            assert!(e.contains("edge #7") && e.contains("one turn"), "{e}");
+        }
+    }
+}
+
 #[test]
 fn a_vertex_far_off_its_edge_refuses_the_edge() {
     let mut asm = Assembly::new(1e-6, None);

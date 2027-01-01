@@ -323,7 +323,7 @@ impl Builder<'_, '_> {
     /// other faces only a plane's surface is read, once for the face ([`Builder::face_plane`]).
     pub(super) fn chord_arcs(&mut self, faces: &[u64]) -> HashMap<u64, ChordArc> {
         let mut seen = HashSet::new();
-        let faces: Vec<u64> = faces.iter().filter_map(|&f| self.face_entity(f, 0).ok()).filter(|f| seen.insert(*f)).collect();
+        let faces: Vec<u64> = faces.iter().filter_map(|&f| super::face_entity(self.ex, f, 0).ok()).filter(|f| seen.insert(*f)).collect();
         let mut circles: HashMap<u64, Circle> = HashMap::new();
         let mut left = Some(2 * self.ex.entities.len());
         for &face in &faces {
