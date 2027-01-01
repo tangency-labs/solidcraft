@@ -7,6 +7,90 @@ use solidcraft_derive::json;
 use solidcraft_render::job::textures::{BaseColorMode, TextureMap};
 
 #[test]
+fn meter_finishes_preserve_design_material_mass_and_bill_of_materials() {
+    let example: Value = serde_json::from_str(include_str!("../../../../../examples/render-finish-check.json")).unwrap();
+    let mut s = Session::default();
+    let mut commands = example["commands"].as_array().unwrap().iter().peekable();
+    while commands.peek().is_some_and(|step| step["command"] != "render.library.appearance.apply") {
+        let step = commands.next().unwrap();
+        s.execute(step["command"].as_str().unwrap(), &step["params"]).unwrap();
+    }
+    let engineering = |s: &mut Session| {
+        (
+            s.doc.materials.clone(),
+            s.doc.density("Knob"),
+            s.execute("assembly.mass_properties", &json!({})).unwrap(),
+            s.execute("assembly.bom", &json!({"mass":true})).unwrap(),
+        )
+    };
+    let before = engineering(&mut s);
+    assert_eq!(before.0["Knob"], "Aluminum");
+    assert_eq!(commands.len(), 9);
+    for step in commands {
+        s.execute("render.library.appearance.apply", &step["params"]).unwrap();
+    }
+    assert_eq!(engineering(&mut s), before);
+    let design = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut offline = Session::new(solidcraft_io::read_design(&design).unwrap());
+    assert_eq!(offline.doc.appearances, s.doc.appearances);
+    assert_eq!(engineering(&mut offline), before);
+    offline.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
+    let raster = offline.execute("render.preflight", &json!({"settings":{"width":64,"height":48}})).unwrap();
+    let items = raster["finishes"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 9);
+    assert!(items.iter().all(|body| body["maps"] == json!({}) && body["optics"].is_null()));
+    assert_eq!(engineering(&mut offline), before);
+}
+
+#[test]
+fn finish_support_tracks_the_installed_host_without_mutating_the_document() {
+    let mut s = Session::default();
+    let before = s.doc.clone();
+    let surface = json!({"kind":"surfaces","id":"SURF-001"});
+    let offline = s.execute("render.library.describe", &surface).unwrap();
+    let finish = &offline["projection"]["finish"];
+    assert_eq!(finish["measured"], false);
+    assert_eq!(finish["preview"], "reference_only");
+    for method in ["viewport", "cpu_raster", "cpu_raytrace", "gpu_path"] {
+        assert_eq!(finish["methods"][method]["maps"]["status"], "unavailable");
+        assert_eq!(finish["methods"][method]["uniform"]["status"], "unavailable");
+    }
+    s.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
+    let list = s.execute("render.library.list", &json!({"kind":"surfaces","query":"SURF-001"})).unwrap();
+    let detail = s.execute("render.library.describe", &surface).unwrap();
+    assert_eq!(detail["projection"], list["items"][0]["projection"]);
+    let methods = &detail["projection"]["finish"]["methods"];
+    assert_eq!(methods["cpu_raster"]["uniform"]["status"], "approximate");
+    assert_eq!(methods["cpu_raster"]["maps"]["status"], "unavailable");
+    assert_eq!(methods["cpu_raytrace"]["maps"]["status"], "unavailable");
+    let looks = s.execute("appearance.library", &json!({})).unwrap();
+    let entries = looks["appearances"].as_array().unwrap();
+    assert_eq!(entries.iter().filter(|v| v["finish"]["kind"] == "glass_recipe").count(), 6);
+    for entry in entries {
+        let status = &entry["finish"]["methods"]["cpu_raster"]["uniform"]["status"];
+        match entry["finish"]["kind"].as_str().unwrap() {
+            "flat_color" => assert_eq!(status, "approximate"),
+            "opacity_preview" => {
+                assert_eq!(status, "approximate");
+                for method in ["cpu_raytrace", "gpu_path"] {
+                    assert_eq!(entry["finish"]["methods"][method]["uniform"]["reason"], "opacity_requires_explicit_optics");
+                }
+            }
+            "glass_recipe" => {
+                assert_eq!(status, "unavailable");
+                assert_eq!(entry["available"], false);
+            }
+            "opaque_pbr" => assert_eq!(status, "available"),
+            other => panic!("missing appearance support for {other}"),
+        }
+    }
+    let profile = s.execute("render.library.describe", &json!({"kind":"physical_profiles","id":"steel-304-plate"})).unwrap();
+    assert_eq!(profile["projection"]["finish"]["kind"], "physical_card");
+    assert!(profile["projection"]["candidate_surfaces"].as_array().unwrap().iter().any(|entry| entry["id"] == "SURF-001"));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
 fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
     let mut s = Session::default();
     for (kind, count) in [
@@ -28,6 +112,7 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
     let response = s.execute("render.library.describe", &json!({"kind":"materials","id":"MAT-001"})).unwrap();
     assert_eq!(response["projection"]["status"], "specification_only");
     assert_eq!(response["resource"]["status"], "concept");
+    assert_eq!(response["projection"]["finish"]["status"], "reference_only");
     for params in [
         json!({"limit":129}),
         json!({"limit":0}),
@@ -728,7 +813,11 @@ fn cpu_saved_surface_binding_is_offline_undoable_portable_and_preserves_geometry
     let solidcraft_doc::render_surface::SurfaceSource::Builtin(source) = &mut binding.source else { panic!("built-in fixture") };
     source.normal_sha256 = HdrId::of(b"changed");
     stale.surfaces.set(binding, true).unwrap();
-    assert!(super::super::surface_bindings::resolve(&s, &crate::product_scene::extract(&s).unwrap(), &stale.surfaces, "test").is_err());
+    let error =
+        super::super::surface_bindings::resolve(&s, &crate::product_scene::extract(&s).unwrap(), &stale.surfaces, "test").err().unwrap().to_string();
+    for phrase in ["Coupon", "SURF-001", "SHA-256", "copy"] {
+        assert!(error.contains(phrase), "{error}");
+    }
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc, before);
     s.execute("edit.redo", &json!({})).unwrap();
@@ -795,6 +884,21 @@ fn cpu_path_maps_bind_beside_saved_glass_and_targeted_aging_without_weakening_ta
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc, saved);
     assert!(s.render_job_host().is_none());
+    #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+    {
+        s.set_render_job_host(Some(solidcraft_render::job::CpuHost::for_platform().unwrap())).unwrap();
+        let card = s.execute("render.library.describe", &json!({"kind":"surfaces","id":"SURF-001"})).unwrap();
+        assert_eq!(card["projection"]["finish"]["methods"]["cpu_raytrace"]["maps"]["status"], "available");
+        let check = s.execute("render.preflight", &json!({"setup":"Mixed"})).unwrap();
+        let bodies = check["finishes"]["items"].as_array().unwrap();
+        let panel = bodies.iter().find(|row| row["body_name"] == "Panel").unwrap();
+        let glass = bodies.iter().find(|row| row["body_name"] == "Glass").unwrap();
+        assert_eq!(panel["maps"].as_object().unwrap().len(), 4);
+        assert!(panel["optics"].is_null());
+        assert_eq!(glass["optics"]["ior"], 1.5);
+        assert_eq!(glass["maps"], json!({}));
+        assert_eq!(s.doc, saved);
+    }
 }
 
 #[test]

@@ -35,6 +35,7 @@ pub(super) struct View {
     next: Option<usize>,
     target_query: String,
     targets: Vec<materials::Target>,
+    profiles: BTreeMap<String, String>,
     target: Option<materials::Target>,
     picked_target: Option<String>,
     target_revision: Option<u64>,
@@ -136,6 +137,7 @@ impl Default for View {
             next: None,
             target_query: String::new(),
             targets: Vec::new(),
+            profiles: BTreeMap::new(),
             target: None,
             picked_target: None,
             target_revision: None,
@@ -265,6 +267,12 @@ fn current_target(app: &SolveApp, view: &View) -> bool {
 fn refresh_targets(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
     let reply = app.run("render.library.targets", json!({"query":view.target_query,"limit":128}))?;
     view.targets = serde_json::from_value(reply["items"].clone()).map_err(|e| e.to_string())?;
+    view.profiles = reply["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["name"].as_str()?.to_owned(), row["physical_profile"].as_str()?.to_owned())))
+        .collect();
     view.target = None;
     view.target_revision = Some(app.session.revision);
     view.target_document = Some(Arc::downgrade(&app.session.doc));
@@ -872,8 +880,12 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             let label = entry["name"].as_str().or_else(|| entry["resource"]["designation"].as_str()).unwrap_or(id);
             let mut item = ui_kit::MenuItem::new(id, label, "grid");
             item.highlighted = view.selected.as_deref() == Some(id);
-            let response =
-                item.search_row(ui, &view.query, short_availability(app, entry.pointer("/projection/status").and_then(Value::as_str)), None);
+            let status = if scope == 0 {
+                SurfaceVariants::read(&entry).label(app)
+            } else {
+                short_availability(app, entry.pointer("/projection/status").and_then(Value::as_str))
+            };
+            let response = item.search_row(ui, &view.query, status, None);
             crate::scenario::publish_target(&format!("render:library:{id}"), response.rect);
             if response.clicked() {
                 let kind = view.kind.clone();
@@ -889,8 +901,10 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(id) = view.selected.clone() {
             if scope == 0 {
                 ui_kit::divider(ui, "surface:rule");
-                ui_kit::text(ui, tr!(app, "render.stage_panels.source_note"), ui_kit::Text::Note("surface:note"));
-                source_preview(app, ui, &mut view, &id);
+                if SurfaceVariants::selected(&view).has_maps() {
+                    ui_kit::text(ui, tr!(app, "render.stage_panels.source_note"), ui_kit::Text::Note("surface:note"));
+                    source_preview(app, ui, &mut view, &id);
+                }
                 surface_controls(app, ui, &mut view, &id);
                 if let Some(detail) = view.details.clone() {
                     let title = tr!(app, "render.library_details").to_string();
@@ -946,6 +960,56 @@ fn selected_light_reason(app: &SolveApp, view: &View) -> Option<String> {
     None
 }
 
+/// List and describe report the same projection. A supported finish can still
+/// have only a uniform approximation, for example without the bundled maps.
+#[derive(Default)]
+struct SurfaceVariants {
+    uniform: bool,
+    gpu_maps: bool,
+    cpu_saved_maps: bool,
+}
+
+impl SurfaceVariants {
+    fn selected(view: &View) -> Self {
+        view.details.as_ref().map(Self::read).unwrap_or_default()
+    }
+
+    fn read(entry: &Value) -> Self {
+        let projection = &entry["projection"];
+        if projection["status"] != "implemented_pending_batch_validation" || entry["available"] == false || entry["resource"]["available"] == false {
+            return Self::default();
+        }
+        let variants = projection["variants"].as_array();
+        let has = |name: &str| variants.is_some_and(|items| items.iter().any(|item| item == name));
+        Self { uniform: has("uniform_opaque"), gpu_maps: has("gpu_planar_maps"), cpu_saved_maps: has("cpu_saved_planar_maps") }
+    }
+
+    fn has_maps(&self) -> bool {
+        self.gpu_maps || self.cpu_saved_maps
+    }
+
+    fn map_restriction(&self, method: ImageMethod) -> Option<&'static str> {
+        match (self.cpu_saved_maps, self.gpu_maps, method) {
+            (false, false, _) => Some(if self.uniform { "render.library_no_maps" } else { "render.library_short_blocked" }),
+            (true, _, ImageMethod::CpuRaytrace) | (_, true, ImageMethod::GpuRaytrace) => None,
+            (true, false, _) => Some("render.library_maps_cpu_only"),
+            (false, true, _) => Some("render.library_maps_gpu_only"),
+            (true, true, ImageMethod::Raster) => Some("render.surface_import.raytrace_required"),
+        }
+    }
+
+    fn label<'a>(&self, app: &'a SolveApp) -> &'a str {
+        let method = app.render_workspace.view.method;
+        if self.map_restriction(method).is_none() {
+            if method == ImageMethod::CpuRaytrace { tr!(app, "render.library_saved_maps") } else { tr!(app, "render.library_gpu_maps") }
+        } else if self.uniform {
+            tr!(app, "render.library_uniform_only")
+        } else {
+            tr!(app, "render.library_short_blocked")
+        }
+    }
+}
+
 /// The button uses the same portable numerical validator as saving. Stable
 /// identities distinguish an unrelated optical body from this map target.
 fn cpu_maps_supported(app: &SolveApp, view: &View) -> bool {
@@ -988,6 +1052,15 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
         })
     });
     crate::scenario::publish_target("render:surface:target", target_row.rect);
+    if current_target(app, view)
+        && let Some(profile) = view.target.as_ref().and_then(|t| view.profiles.get(&t.name)).cloned()
+        && ui_kit::button(ui, format!("{} · {profile}", tr!(app, "render.library_surfaces")), ui_kit::Button::Normal).clicked()
+    {
+        if let Err(error) = choose(app, view, "physical_profiles", &profile) {
+            app.set_status(error, true);
+        }
+        return;
+    }
     ui_kit::row(ui, tr!(app, "render.stage_panels.plane"), |ui| {
         ui_kit::segmented(
             ui,
@@ -1004,38 +1077,74 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
         let angle = ui_kit::number_field(ui, &mut view.mapping_angle_deg, -180.0..=180.0, 1.0, "°");
         crate::scenario::publish_target("render:surface:grain-angle", angle.rect);
     });
-    let supported = view
-        .details
-        .as_ref()
-        .is_some_and(|detail| matches!(detail["projection"]["status"].as_str(), Some("implemented_pending_batch_validation" | "native_appearance")));
-    let enabled = supported && current_target(app, view);
-    let gpu = app.render_workspace.view.method == ImageMethod::GpuRaytrace;
-    let cpu = app.render_workspace.view.method == ImageMethod::CpuRaytrace;
-    let cpu_maps = cpu && cpu_maps_supported(app, view);
+    let variants = SurfaceVariants::selected(view);
+    let method = app.render_workspace.view.method;
+    let target_ready = current_target(app, view);
+    let restriction = variants.map_restriction(method);
+    let maps = target_ready && restriction.is_none();
+    let gpu = method == ImageMethod::GpuRaytrace;
+    let cpu = method == ImageMethod::CpuRaytrace;
     let mut requested = None;
     ui.horizontal(|ui| {
-        if ui_kit::button(ui, tr!(app, "render.stage_panels.use_uniform"), ui_kit::Button::Enabled(enabled)).clicked() {
+        let uniform = ui_kit::button(ui, tr!(app, "render.stage_panels.use_uniform"), ui_kit::Button::Enabled(target_ready && variants.uniform));
+        crate::scenario::publish_target("render:surface:use-uniform", uniform.rect);
+        if uniform.clicked() {
             requested = Some(0);
         }
-        if ui_kit::button(ui, tr!(app, "render.stage_panels.use_maps"), ui_kit::Button::Enabled(enabled && gpu)).clicked() {
+        let temporary = ui_kit::button(ui, tr!(app, "render.stage_panels.use_maps"), ui_kit::Button::Enabled(maps && gpu));
+        crate::scenario::publish_target("render:surface:use-maps", temporary.rect);
+        if temporary.clicked() {
             requested = Some(1);
         }
     });
-    let raytrace = app.render_workspace.view.method != ImageMethod::Raster;
-    let save =
-        ui_kit::button(ui, tr!(app, "render.stage_panels.save_maps"), ui_kit::Button::Enabled(enabled && (gpu || cpu_maps) && patch(app).is_ok()));
+    let can_bind = maps && (gpu || cpu_maps_supported(app, view));
+    let save_error = if can_bind { patch(app).err() } else { None };
+    let save = ui_kit::button(ui, tr!(app, "render.stage_panels.save_maps"), ui_kit::Button::Enabled(can_bind && save_error.is_none()));
     crate::scenario::publish_target("render:surface:save-maps", save.rect);
     if save.clicked() {
         requested = Some(2);
     }
-    if !raytrace {
-        ui_kit::text(ui, tr!(app, "render.surface_import.raytrace_required"), ui_kit::Text::Note("surface:gpu:reason"));
+    if let Some(reason) = restriction {
+        ui_kit::text(ui, app.tr_by_id(reason), ui_kit::Text::Note("surface:gpu:reason"));
+    } else if !target_ready {
+        ui_kit::text(ui, tr!(app, "render.material_choose_body"), ui_kit::Text::Note("surface:target:reason"));
+    } else if let Some(error) = save_error {
+        ui_kit::text(ui, &error, ui_kit::Text::Note("surface:save:reason"));
     } else if cpu {
         ui_kit::text(ui, tr!(app, "render.cpu_maps_saved_help"), ui_kit::Text::Note("render.cpu_maps_saved_help"));
     }
-    if !supported {
-        ui_kit::text(ui, tr!(app, "render.library_specification_only"), ui_kit::Text::Note("surface:reference:reason"));
+    // A shot can be authored offline. Recheck the live host here since it can
+    // finish starting after the catalog was loaded.
+    if let Err(reason) = super::image_host(app, method) {
+        ui_kit::text(ui, &reason, ui_kit::Text::Note("surface:host"));
     }
+    let title = tr!(app, "render.library_status").to_string();
+    ui_kit::section(ui, ("finish_methods", id), &title, false, |ui| {
+        let approximate = tr!(app, "render.library_approximate");
+        let unavailable = tr!(app, "render.library_short_blocked");
+        let viewport = match app.session.render_viewport().map(|host| &host.availability) {
+            Some(super::Availability::Available) if variants.uniform => approximate,
+            Some(super::Availability::Unavailable { reason }) => reason.as_str(),
+            _ => unavailable,
+        };
+        ui.label(format!("{} · {viewport}", tr!(app, "perf.viewport")));
+        for (method, label) in [
+            (ImageMethod::Raster, "render.method_raster"),
+            (ImageMethod::CpuRaytrace, "render.method_cpu"),
+            (ImageMethod::GpuRaytrace, "render.method_gpu"),
+        ] {
+            ui.small(app.tr_by_id(label));
+            if let Err(reason) = super::image_host(app, method) {
+                ui.label(format!("{unavailable} · {reason}"));
+                continue;
+            }
+            ui.label(format!("{} · {}", tr!(app, "scale.uniform"), if variants.uniform { approximate } else { unavailable }));
+            let maps = variants.map_restriction(method).map_or_else(|| tr!(app, "ui.workspace_available"), |key| app.tr_by_id(key));
+            ui.label(format!("{} · {maps}", tr!(app, "render.appearance_editor.maps")));
+        }
+        ui.small(tr!(app, "render.library_check_maps"));
+        ui.small(tr!(app, "render.base_opaque_only"));
+    });
     if let (Some(mode), Some(target)) = (requested, view.target.clone()) {
         let result = (|| -> Result<(), String> {
             let label = view.details.as_ref().and_then(|d| d["resource"]["name"].as_str()).unwrap_or(id).to_string();
@@ -1309,7 +1418,11 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                             &format!(
                                 "{} / {}",
                                 if kind == "appearances" { entry["category"].as_str().unwrap_or(tr!(app, "render.library_in_design")) } else { id },
-                                short_availability(app, entry.pointer("/projection/status").and_then(Value::as_str))
+                                if kind == "selene_appearances" {
+                                    SurfaceVariants::read(entry).label(app)
+                                } else {
+                                    short_availability(app, entry.pointer("/projection/status").and_then(Value::as_str))
+                                }
                             ),
                             None,
                         );
@@ -1379,6 +1492,9 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                         return super::assign::tile(app, params, drag);
                     }
                     if kind == "selene_appearances" && !drag {
+                        if !SurfaceVariants::selected(&view).uniform {
+                            return Err(tr!(app, "render.library_short_blocked").to_string());
+                        }
                         let bodies: Vec<_> = app
                             .session
                             .selected_items()
@@ -1495,7 +1611,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if matches!(view.kind.as_str(), "surfaces" | "hdr") {
+        if view.kind == "hdr" || (view.kind == "surfaces" && SurfaceVariants::selected(&view).has_maps()) {
             source_preview(app, ui, &mut view, &id);
         }
         if !native_composition {
@@ -1612,6 +1728,18 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
     }
     match view.kind.as_str() {
         "appearances" => {
+            if let Some(note) = source["preview_note"].as_str() {
+                ui.small(note);
+            }
+            if source["available"] == false
+                || (source["finish"]["kind"] == "opacity_preview" && app.render_workspace.view.method != ImageMethod::Raster)
+            {
+                ui_kit::text(ui, tr!(app, "render.base_opaque_only"), ui_kit::Text::Note("finish:optics"));
+            } else if let Err(reason) = super::image_host(app, app.render_workspace.view.method) {
+                ui_kit::text(ui, &reason, ui_kit::Text::Note("finish:host"));
+            } else if matches!(source["finish"]["kind"].as_str(), Some("flat_color" | "opacity_preview")) {
+                ui.small(format!("{} · {}", tr!(app, "render.library_approximate"), tr!(app, "render.inspector_opaque_help")));
+            }
             target_controls(app, ui, view);
             if ui_kit::button(
                 ui,
@@ -1743,6 +1871,21 @@ pub(super) fn stage_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 fn physical_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str, detail: &Value) {
     ui_kit::text(ui, tr!(app, "render.physical_separate"), ui_kit::Text::Note("render.physical_separate"));
+    if let Some(candidates) = detail["projection"]["candidate_surfaces"].as_array()
+        && !candidates.is_empty()
+    {
+        ui.small(tr!(app, "render.library_surfaces"));
+        for surface in candidates {
+            if let Some(key) = surface["id"].as_str()
+                && ui_kit::button(ui, surface["name"].as_str().unwrap_or(key), ui_kit::Button::Normal).clicked()
+            {
+                if let Err(error) = choose(app, view, "surfaces", key) {
+                    app.set_status(error, true);
+                }
+                return;
+            }
+        }
+    }
     let resource = &detail["resource"];
     ui.strong(resource["designation"].as_str().unwrap_or(id));
     ui.small(resource["reference_state"].as_str().unwrap_or(""));
@@ -1804,6 +1947,9 @@ fn short_availability<'a>(app: &'a SolveApp, status: Option<&str>) -> &'a str {
 }
 
 fn tile_badge<'a>(app: &'a SolveApp, entry: &Value) -> &'a str {
+    if entry["library_kind"] == "selene_appearances" {
+        return SurfaceVariants::read(entry).label(app);
+    }
     app.tr_by_id(match entry.pointer("/projection/status").and_then(Value::as_str) {
         Some("native_appearance" | "native_composition") => "render.stage_panels.badge_native",
         Some("implemented_pending_batch_validation") => "render.stage_panels.badge_projection",
@@ -2888,6 +3034,86 @@ mod studio_browser_tests {
         assert_eq!(tile_sphere(&selene).color, egui::Color32::from_rgb(20, 40, 60));
         assert_eq!(tile_sphere(&selene).kind, ui_kit::FinishKind::Metal);
     }
+
+    #[test]
+    fn surface_variants_follow_the_catalog_and_the_current_method() {
+        let mut h = Harness::new();
+        let describe = |kind: &str, id: &str| json!({"kind":kind,"id":id});
+        let surface = h.app.run("render.library.describe", describe("surfaces", "SURF-001")).unwrap();
+        let variants = SurfaceVariants::read(&surface);
+        assert!(variants.uniform);
+        for (method, key) in [
+            (ImageMethod::Raster, "render.library_uniform_only"),
+            (ImageMethod::CpuRaytrace, "render.library_saved_maps"),
+            (ImageMethod::GpuRaytrace, "render.library_gpu_maps"),
+        ] {
+            super::super::select_image_method(&mut h.app, method);
+            assert_eq!(variants.label(&h.app), h.app.tr_by_id(key));
+        }
+        let selene = h.app.run("render.library.describe", describe("selene_appearances", "SELENE-AP-001")).unwrap();
+        let uniform = SurfaceVariants::read(&selene);
+        assert!(uniform.uniform);
+        assert_eq!(uniform.map_restriction(ImageMethod::GpuRaytrace), Some("render.library_no_maps"));
+        assert_eq!(uniform.map_restriction(ImageMethod::CpuRaytrace), Some("render.library_no_maps"));
+        let reference = h.app.run("render.library.describe", describe("materials", "MAT-001")).unwrap();
+        let spec = SurfaceVariants::read(&reference);
+        assert!(!spec.uniform && !spec.has_maps());
+    }
+
+    #[test]
+    fn surface_variants_require_each_declared_variant_and_an_available_entry() {
+        let mut entry = json!({"projection":{"status":"implemented_pending_batch_validation","variants":["cpu_saved_planar_maps"]}});
+        let cpu = SurfaceVariants::read(&entry);
+        assert!(!cpu.uniform);
+        assert_eq!(cpu.map_restriction(ImageMethod::CpuRaytrace), None);
+        assert_eq!(cpu.map_restriction(ImageMethod::GpuRaytrace), Some("render.library_maps_cpu_only"));
+        entry["projection"]["variants"] = json!(["gpu_planar_maps"]);
+        let gpu = SurfaceVariants::read(&entry);
+        assert_eq!(gpu.map_restriction(ImageMethod::GpuRaytrace), None);
+        assert_eq!(gpu.map_restriction(ImageMethod::CpuRaytrace), Some("render.library_maps_gpu_only"));
+        entry["available"] = json!(false);
+        assert!(!SurfaceVariants::read(&entry).has_maps());
+        entry["available"] = json!(true);
+        entry["projection"]["status"] = json!("blocked");
+        assert!(!SurfaceVariants::read(&entry).has_maps());
+        entry["projection"] = json!({"status":"implemented_pending_batch_validation"});
+        let missing = SurfaceVariants::read(&entry);
+        assert!(!missing.uniform && !missing.has_maps());
+    }
+
+    #[test]
+    fn surface_variants_without_the_pack_allow_only_uniform_review() {
+        let mut h = library_camera_fixture(ImageMethod::GpuRaytrace, false);
+        h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+        h.frames(3);
+        click_mode(&mut h, "references");
+        let mut view = std::mem::take(&mut h.app.render_workspace.view.library);
+        choose(&mut h.app, &mut view, "surfaces", "SURF-001").unwrap();
+        // The UI test build bundles the pack. Use the projection returned by a build without it.
+        view.details.as_mut().unwrap()["projection"]["variants"] = json!(["uniform_opaque"]);
+        refresh_targets(&mut h.app, &mut view).unwrap();
+        view.target = view.targets.iter().find(|target| target.name == "Sample").cloned();
+        assert!(current_target(&h.app, &view));
+        h.app.render_workspace.view.library = view;
+        let before = h.app.session.doc.clone();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        for method in [ImageMethod::GpuRaytrace, ImageMethod::CpuRaytrace, ImageMethod::Raster] {
+            super::super::select_image_method(&mut h.app, method);
+            h.frames(4);
+            for handle in ["render:surface:use-maps", "render:surface:save-maps"] {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                assert!(h.app.render_workspace.view.library.review.is_none(), "{method:?} {handle}");
+            }
+            assert!(crate::scenario::rect_of("dialog:note:surface:gpu:reason").is_some());
+            assert!(h.app.render_workspace.view.library.preview.is_none());
+            assert!(h.app.render_workspace.view.library.preview_error.is_none());
+        }
+        h.step(&json!({"click":{"handle":"render:surface:use-uniform"}})).unwrap();
+        assert_eq!(h.app.render_workspace.view.library.review.as_ref().unwrap().variant, "uniform");
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), history);
+    }
+
     #[test]
     fn scopes_search_categories_and_availability_filter_real_catalog_entries() {
         let mut h = Harness::new();

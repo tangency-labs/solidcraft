@@ -2165,19 +2165,23 @@ pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::a
     Ok(())
 }
 
-fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
+fn appearance_library(s: &mut Session, _p: &Value) -> Result<Value> {
+    let flat = super::render::appearance_support(s, "flat_color");
+    let alpha = super::render::appearance_support(s, "opacity_preview");
+    let opaque = super::render::appearance_support(s, "opaque_pbr");
+    let glass = super::render::appearance_support(s, "glass_recipe");
     let category = |name: &str| name.split(" - ").next().unwrap_or(name).to_string();
     let mut list: Vec<LibraryAppearance> = solidcraft_doc::appearance::LIBRARY
         .iter()
         .map(|(n, c, o)| {
             let look =
                 LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None, emissive: None };
-            LibraryAppearance::Plain(PlainAppearance { look, category: category(n) })
+            LibraryAppearance::Plain(PlainAppearance { look, category: category(n), finish: if *o < 1.0 { alpha.clone() } else { flat.clone() } })
         })
         .collect();
     list.extend(solidcraft_doc::appearance::OPAQUE_FINISHES.iter().filter_map(|(name, ..)| {
         let look = solidcraft_doc::appearance::library(name)?;
-        Some(LibraryAppearance::Plain(PlainAppearance { look: LookReply::from(&look), category: category(name) }))
+        Some(LibraryAppearance::Plain(PlainAppearance { look: LookReply::from(&look), category: category(name), finish: opaque.clone() }))
     }));
     for preset in solidcraft_doc::appearance_pack::STARTER_PACK {
         let c = preset.preview_color();
@@ -2190,6 +2194,7 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
             opacity: 1.0,
             pbr: preset.opaque_look().ok().and_then(|look| look.pbr).map(PbrReply::from),
             available: preset.is_opaque(),
+            finish: if preset.is_opaque() { opaque.clone() } else { glass.clone() },
             requirements: json!(preset.requirements),
             provenance: json!(preset.provenance),
             recipe: json!(preset.recipe),

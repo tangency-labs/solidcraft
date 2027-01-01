@@ -1,0 +1,82 @@
+{
+  "en": {
+    "render.library_approximate": "Approximate",
+    "render.library_check_maps": "Check the shot before rendering. GPU roughness and metallic maps require a body without face overrides.",
+    "render.library_gpu_maps": "GPU maps",
+    "render.library_maps_cpu_only": "To use these maps, choose CPU ray tracing in Output and save the maps to the shot.",
+    "render.library_maps_gpu_only": "To use these maps, choose GPU path tracing in Output.",
+    "render.library_no_maps": "This build offers only a uniform approximation of this finish. Choose another finish for texture maps.",
+    "render.library_saved_maps": "Saved maps",
+    "render.library_uniform_only": "Uniform only"
+  },
+  "ar": {
+    "render.library_approximate": "تقريبي",
+    "render.library_check_maps": "تحقق من اللقطة قبل التصيير. تتطلب خرائط الخشونة والمعدنية على GPU جسمًا بلا تجاوزات لأوجهه.",
+    "render.library_gpu_maps": "خرائط GPU",
+    "render.library_maps_cpu_only": "لاستخدام هذه الخرائط، اختر تتبع الأشعة على CPU في المخرجات واحفظ الخرائط في اللقطة.",
+    "render.library_maps_gpu_only": "لاستخدام هذه الخرائط، اختر تتبع المسارات على GPU في المخرجات.",
+    "render.library_no_maps": "يتيح هذا الإصدار تقريبًا موحدًا فقط لهذا التشطيب. اختر تشطيبًا آخر لاستخدام خرائط النسيج.",
+    "render.library_saved_maps": "خرائط محفوظة",
+    "render.library_uniform_only": "موحّد فقط"
+  },
+  "de": {
+    "render.library_approximate": "Näherung",
+    "render.library_check_maps": "Prüfen Sie die Aufnahme vor dem Rendern. GPU-Texturen für Rauheit und Metallanteil erfordern einen Körper ohne abweichende Flächenzuweisungen.",
+    "render.library_gpu_maps": "GPU-Texturen",
+    "render.library_maps_cpu_only": "Wählen Sie unter „Ausgabe“ CPU-Raytracing und speichern Sie die Texturen in der Aufnahme.",
+    "render.library_maps_gpu_only": "Wählen Sie unter „Ausgabe“ GPU-Pathtracing, um diese Texturen zu verwenden.",
+    "render.library_no_maps": "Für diese Oberfläche ist nur eine einheitliche Näherung verfügbar. Wählen Sie für Texturen eine andere Oberfläche.",
+    "render.library_saved_maps": "Gespeicherte Texturen",
+    "render.library_uniform_only": "Nur einheitlich"
+  },
+  "he": {
+    "render.library_approximate": "בקירוב",
+    "render.library_check_maps": "יש לבדוק את הצילום לפני הרינדור. מפות חספוס ומתכתיות ב־GPU דורשות גוף ללא הגדרות נפרדות לפאות.",
+    "render.library_gpu_maps": "מפות GPU",
+    "render.library_maps_cpu_only": "כדי להשתמש במפות האלה יש לבחור במעקב קרניים ב־CPU תחת פלט ולשמור את המפות בצילום.",
+    "render.library_maps_gpu_only": "כדי להשתמש במפות האלה יש לבחור במעקב מסלולים ב־GPU תחת פלט.",
+    "render.library_no_maps": "גרסה זו מציעה רק קירוב אחיד של הגימור הזה. כדי להשתמש במפות מרקם יש לבחור גימור אחר.",
+    "render.library_saved_maps": "מפות שמורות",
+    "render.library_uniform_only": "אחיד בלבד"
+  },
+  "ja": {
+    "render.library_approximate": "近似",
+    "render.library_check_maps": "レンダリング前にショットを確認してください。GPU の粗さとメタリックのマップには、面の個別設定がないボディが必要です。",
+    "render.library_gpu_maps": "GPU マップ",
+    "render.library_maps_cpu_only": "これらのマップを使うには、「出力」で CPU レイトレーシングを選択し、マップをショットに保存してください。",
+    "render.library_maps_gpu_only": "これらのマップを使うには、「出力」で GPU パストレーシングを選択してください。",
+    "render.library_no_maps": "このビルドでは、この仕上げは均一な近似表現のみ使用できます。テクスチャマップを使うには別の仕上げを選択してください。",
+    "render.library_saved_maps": "保存済みマップ",
+    "render.library_uniform_only": "均一な外観のみ"
+  },
+  "ko": {
+    "render.library_approximate": "근사치",
+    "render.library_check_maps": "렌더링 전에 샷을 확인하세요. GPU 거칠기 및 금속성 맵은 면별 재정의가 없는 바디에만 사용할 수 있습니다.",
+    "render.library_gpu_maps": "GPU 맵",
+    "render.library_maps_cpu_only": "이 맵을 사용하려면 출력에서 CPU 레이 트레이싱을 선택하고 샷에 맵을 저장하세요.",
+    "render.library_maps_gpu_only": "이 맵을 사용하려면 출력에서 GPU 패스 트레이싱을 선택하세요.",
+    "render.library_no_maps": "이 빌드에서는 이 마감을 균일한 외관으로만 근사할 수 있습니다. 텍스처 맵을 사용하려면 다른 마감을 선택하세요.",
+    "render.library_saved_maps": "저장된 맵",
+    "render.library_uniform_only": "균일한 외관만"
+  },
+  "vi": {
+    "render.library_approximate": "Gần đúng",
+    "render.library_check_maps": "Kiểm tra cảnh trước khi kết xuất. Bản đồ độ nhám và độ kim loại trên GPU yêu cầu vật thể không có thiết lập riêng cho từng mặt.",
+    "render.library_gpu_maps": "Bản đồ GPU",
+    "render.library_maps_cpu_only": "Để dùng các bản đồ này, chọn dò tia trên CPU trong phần Đầu ra rồi lưu bản đồ vào khung hình.",
+    "render.library_maps_gpu_only": "Để dùng các bản đồ này, chọn dò đường truyền tia trên GPU trong phần Đầu ra.",
+    "render.library_no_maps": "Bản dựng này chỉ mô phỏng gần đúng lớp hoàn thiện này bằng một màu đồng nhất. Hãy chọn lớp hoàn thiện khác để dùng bản đồ kết cấu.",
+    "render.library_saved_maps": "Bản đồ đã lưu",
+    "render.library_uniform_only": "Chỉ màu đồng nhất"
+  },
+  "zh": {
+    "render.library_approximate": "近似",
+    "render.library_check_maps": "渲染前请检查镜头。GPU 粗糙度和金属度贴图要求实体没有单独指定的面外观。",
+    "render.library_gpu_maps": "GPU 贴图",
+    "render.library_maps_cpu_only": "要使用这些贴图，请在“输出”中选择 CPU 光线追踪，并将贴图保存到镜头中。",
+    "render.library_maps_gpu_only": "要使用这些贴图，请在“输出”中选择 GPU 路径追踪。",
+    "render.library_no_maps": "此版本只能用均匀外观近似呈现这种饰面。要使用纹理贴图，请选择其他饰面。",
+    "render.library_saved_maps": "已保存的贴图",
+    "render.library_uniform_only": "仅限均匀外观"
+  }
+}

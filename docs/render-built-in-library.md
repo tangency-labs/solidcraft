@@ -20,6 +20,26 @@ The Render panel now has a library section using the existing dropdown, list-pic
 
 Original authoring manifests remain unchanged, including their `runtime_ready: false` source labels. The engine returns a separate projection record describing the adapter and its limitations. No mass, density, elastic property, motion parameter or manufacturing claim is inferred from a visual resource.
 
+## Check a finish on this computer
+
+Use [the editable light meter](../examples/render-finish-check.json) to compare the same parts. Its nine components open with uniform finishes even without the optional pack. They are illustrative. No swatch, reference card or recipe in this example is a measured scattering function.
+
+| Part | Recipe to start with | Comparison and limits |
+|---|---|---|
+| Knob | SURF-006 | Turn the planar tool marks by 90°. Compare brushed steel (SURF-001), milled or bead-blasted aluminum (005, 007), copper (009), brass (010) and polished steel (SELENE-AP-008). The marks do not change the cut geometry or follow a cylinder around its axis. |
+| Curved rim | SURF-017 | Compare matte paint (SURF-013), powder coat (014), anodizing (018) and plated nickel (011). Vary clear coat roughness in a separate shot. The lacquer maps approximate orange peel. They do not model individual flakes or tinted layers. |
+| Housing and seal | SURF-019, SURF-024 | Compare ABS grain, silicone (SURF-023), TPU (025), printed PA (044) and starter.plastic.pc-graphite-opaque. Keep the engineering resin fixed. A soft highlight alone does not establish subsurface scattering. |
+| Lens | SELENE-AP-030 | The window starts opaque. Review starter.glass.clear-soda-lime and starter.glass.thin-clear as references. Use a separate optical binding for thickness, absorption and roughness. Acrylic, liquid and frosted films require their own optical inputs. |
+| Deck | SURF-027 | Compare physical repeat length with the plywood edge (SURF-031). SELENE-AP-031 is a ceramic approximation. Wood pores, stone, concrete, porcelain glaze and paper print need independent evidence. |
+| Cable guard | SURF-033 | Turn the weave, compare plain carbon (SURF-034), aramid (035) and the board edge (SELENE-AP-035). Weave maps and a resin coat do not certify fibers, fabric, leather or foam. |
+| Board and switch | SURF-036, SURF-040 | Compare exposed copper (SELENE-AP-010), epoxy (036), FDM top skin (SURF-041) and powder-bed texture (044). An unpowered phosphor (SELENE-AP-038) needs a separate emission setting to glow. These do not simulate display pixels or curing. |
+
+1. Read `appearance.library` → `appearances[].finish` or `render.library.list` / `render.library.describe` → `projection.finish`. A specification or physical card is reference only. For a recipe, read `methods.viewport`, `cpu_raster`, `cpu_raytrace` and `gpu_path`. Each feature gives its status and reason. Available means the installed method supports the feature subject to scene checks. Approximate identifies a reduced representation. Unavailable explains what is missing. Refresh after a device starts. An offline session can still save a shot.
+2. Read `render.library.targets`. For an exact design card match, describe its `physical_profile` in `physical_profiles` and review `projection.candidate_surfaces`. These links work in both directions. A similar name or density cannot establish a grade. Choosing a candidate opens its details without assigning it.
+3. Record the viewport and check CPU raster with the same camera. Expect uniform inputs only. In separate CPU ray tracing and GPU path tracing shots, bind SURF-006 to Knob with the same XY frame, scale and angle. For CPU, enable indirect lighting before combining maps with a separate optical target. Bind Lens explicitly with `render.optics.bind` and the current revision. Compare the closed boundary with a thin sheet in a copy.
+4. Run `render.preflight` for each saved shot. Compare `finishes.items` by exact body name and index. Check map roles, SHA-256 bytes, frame and normal strength, then check lens IOR, absorption and thickness. The report includes all mapped and optical targets plus the first 128 bodies. Check `omitted` for others. A face override can prevent GPU roughness or metallic maps on that occurrence. Device preparation still checks optical geometry.
+5. Save, reopen offline and compare the saved settings. For a missing pack, keep the original shot and unbind its maps in a copy for a uniform comparison. Restore the pack and return to the original. Compare the design material, density, `assembly.mass_properties` and `assembly.bom` with mass enabled throughout.
+
 ## Commands
 
 - `render.library.list`: `kind`, bounded `query`, `offset`, `limit` (1..128). Returns summaries, original status, runtime projection, total and next page.

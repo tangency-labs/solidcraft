@@ -385,6 +385,8 @@ pub enum LibraryAppearance {
 /// A legacy scalar appearance, or an opaque PBR finish (which has `pbr`).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PlainAppearance {
+    /// Per-method capability and limits of ordinary assignment on the current host.
+    pub finish: Value,
     #[serde(flatten)]
     pub look: LookReply,
     /// The part of the name before ` - `, such as `Aluminum`.
@@ -394,6 +396,8 @@ pub struct PlainAppearance {
 /// A starter recipe: its look, where it comes from and what showing it needs.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StarterAppearance {
+    /// Per-method capability and limits of ordinary assignment on the current host.
+    pub finish: Value,
     /// Its stable id, `starter.*`, which `appearance.assign` takes as `appearance`.
     pub id: String,
     pub name: String,
