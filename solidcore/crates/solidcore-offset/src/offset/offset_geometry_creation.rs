@@ -59,8 +59,10 @@
 //!   one, however near, unless it runs round to this side (`way_across_kept_plane`,
 //!   `lies_the_other_way`). An edge of the moved face that ends on that edge (its seam, on a
 //!   whole turn) ends on the same side: a cut of its curve by the kept plane on the other side of
-//!   the old edge is no end of it, however near the old corner (`way_beside_kept_plane`,
-//!   `cut_lies_the_other_way`).
+//!   the old edge is no end of it, however near the old corner, where the face moved at the
+//!   old edge's point nearest the cut as at its middle: by the same distance to the same side.
+//!   A face translated or turned moves its edge to either side, and its cuts are weighed as
+//!   before (`way_beside_kept_plane`, `way_at_cut`, `moved_alike_at`).
 //! - **The crossing an edge had (solidcraft#39008).** In a local operation, as faces move, their edges and corners move
 //!   with them, and the sense in which two faces cross along an edge (`n1 x n2` against its
 //!   direction), or three at a corner (`n1 x n2 . n3`), changes only where they become tangent,
@@ -464,6 +466,21 @@ struct PeriodicClaim<O> {
     ends: Vec<PeriodicBoundaryEnd<O>>,
     /// [`TrimmedEdge::periodic_corner`].
     corner: Option<bool>,
+}
+
+/// Not upstream (solidcraft#40027): the edge between a plane that stays and a face that moves
+/// beside it, as a curve ending on that edge is trimmed against it
+/// (`OffsetGeometryCreation::way_beside_kept_plane`).
+#[derive(Clone, Copy)]
+struct KeptSide<O> {
+    /// The old edge.
+    edge: O,
+    /// Its middle and the direction across it there, in the kept plane, in which it goes.
+    way: (Point3, Vec3),
+    /// The moved face's new surface, extended, and its domain.
+    moved: (O, Extent2d),
+    /// How far the middle lies from that surface.
+    step: f64,
 }
 
 /// An intersection end whose old chart seam no longer meets the intersection.
@@ -8600,9 +8617,10 @@ impl OffsetGeometryCreation {
                 let third_side = facing(brep, off_adj_eu)?;
                 let mut turned_away = false;
                 // Not upstream (solidcraft#40027): where this face is a plane that stays and the
-                // curve's face beside it moves, their edge goes to one side of the old one
-                // ([`Self::mate_edges`]), and the curve ends on that edge. A cut on the other side
-                // is no end of it, however near the old corner: the seam of a turned wall moved in
+                // curve's face beside it moves along its normal, their edge goes to one side of
+                // the old one ([`Self::mate_edges`]), and the curve ends on that edge. A cut on
+                // the other side is no end of it, however near the old corner, where the face
+                // moved at the old edge there as at its middle: the seam of a turned wall moved in
                 // beside a groove meets the flat end's plane again on the far side of the crest,
                 // nearer the old corner than where the wall now ends.
                 let kept_side = match adj_eu {
@@ -8730,23 +8748,37 @@ impl OffsetGeometryCreation {
                                 continue;
                             }
                         }
-                        if let (Some((old_edge, way)), false) =
+                        if let (Some(side), false) =
                             (kept_side, sol.solution_type == SolutionType::RangeOfValues)
                         {
                             let cut =
                                 curve_of(brep, curve_3d)?.evaluate_point(k, sol.start.param(0)?)?;
                             let old_curve = brep
-                                .edge_curve(old_edge)?
+                                .edge_curve(side.edge)?
                                 .ok_or(dangling("edge without curve"))?;
-                            if Self::cut_lies_the_other_way(
+                            let there = Self::way_at_cut(
                                 k,
                                 cut,
-                                (curve_of(brep, old_curve)?, &brep.edge_interval(old_edge)?),
-                                way,
+                                (curve_of(brep, old_curve)?, &brep.edge_interval(side.edge)?),
+                                side.way,
                                 tol_3d,
-                            )? {
-                                turned_away = true;
-                                continue;
+                            )?;
+                            if let Some((foot, across)) = there {
+                                let (moved, domain) = side.moved;
+                                if (cut - foot).dot(across) < -tol_3d
+                                    && Self::moved_alike_at(
+                                        k,
+                                        &*brep,
+                                        (foot, across),
+                                        (moved, &domain),
+                                        side.step,
+                                        sine,
+                                        tol_3d,
+                                    )?
+                                {
+                                    turned_away = true;
+                                    continue;
+                                }
                             }
                         }
                         // save solution as possible trimPoint
@@ -12498,20 +12530,25 @@ impl OffsetGeometryCreation {
 
     /// Not upstream (solidcraft#40027): [`Self::way_across_kept_plane`] for the edge of `kept`,
     /// the use on the face across of a neighbour of a curve being trimmed at a corner
-    /// (`trim_extended_edge_ends`), with that edge. `kept_after` is the extended surface of that
-    /// face's offset, with its domain.
+    /// (`trim_extended_edge_ends`): that edge, its middle and the way it goes there, the extended
+    /// new surface of the neighbour's own face with its domain, and how far the edge's middle
+    /// lies from that surface. `kept_after` is the extended surface of the offset of the face
+    /// across, with its domain.
     ///
     /// The curve lies on the new surface of the neighbour's own face. Where that face moves
-    /// beside a plane it keeps, its edge with the plane is their section on one side of the old
-    /// edge, and the curve ends on that edge: where the plane cuts it on that side.
+    /// along its normal beside a plane it keeps, its edge with the plane is their section on one
+    /// side of the old edge, and the curve ends on that edge: where the plane cuts it on that
+    /// side ([`Self::way_at_cut`], [`Self::moved_alike_at`]).
     ///
     /// `None` where the edge has no other use with an offset on a face with a surface, where the
     /// face across moves or the neighbour's does not (so outside a local operation, before any
-    /// surface is extended), and where [`Self::way_across_kept_plane`] tells no way.
+    /// surface is extended), where [`Self::way_across_kept_plane`] tells no way and where the
+    /// middle has no nearest point on the new surface.
     ///
     /// # Errors
     ///
-    /// Those of the topology queries, of the extension and of [`Self::way_across_kept_plane`].
+    /// Those of the topology queries, of the extension, of [`Self::way_across_kept_plane`], of
+    /// the drop and of the evaluation.
     fn way_beside_kept_plane<O: ClassObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -12519,7 +12556,7 @@ impl OffsetGeometryCreation {
         kept: O,
         kept_after: (O, &Extent2d),
         sine: f64,
-    ) -> Result<Option<(O, (Point3, Vec3))>> {
+    ) -> Result<Option<KeptSide<O>>> {
         let (Some(moved), Some(edge), Some(kept_face)) = (
             brep.edgeuse_radial(kept)?,
             brep.edgeuse_edge(kept)?,
@@ -12544,7 +12581,7 @@ impl OffsetGeometryCreation {
         };
         let (moved_surface, moved_domain) =
             executive.get_create_extended_surface(k, brep, surface)?;
-        let way = Self::way_across_kept_plane(
+        let Some((at, way)) = Self::way_across_kept_plane(
             k,
             brep,
             &*executive,
@@ -12552,35 +12589,48 @@ impl OffsetGeometryCreation {
             [kept, moved],
             [kept_after, (moved_surface, &moved_domain)],
             sine,
-        )?;
-        Ok(way.map(|way| (edge, way)))
+        )?
+        else {
+            return Ok(None);
+        };
+        let new = surface_of(brep, moved_surface)?;
+        let on = new.drop_point::<NoObject>(k, at, &moved_domain, &DropPointOptions::default())?;
+        if !on.success {
+            return Ok(None);
+        }
+        let step = distance(new.evaluate_point(k, on.result_uv)?, at);
+        Ok(Some(KeptSide {
+            edge,
+            way: (at, way),
+            moved: (moved_surface, moved_domain),
+            step,
+        }))
     }
 
-    /// Whether the point `cut` of the kept plane lies on the side of the old edge away from the
-    /// one the edge goes to, by more than `tol`. `old` is the edge's curve over `old_interval`,
-    /// `at` its middle and `way` the direction across it there in which it goes
-    /// ([`Self::way_across_kept_plane`]).
+    /// The point of the old edge nearest `cut`, a point of the kept plane, and the unit
+    /// direction across the edge there in which the edge goes, where it goes there as at its
+    /// middle. `old` is the edge's curve over `old_interval`, `at` its middle and `way` the
+    /// direction across it there in which it goes ([`Self::way_across_kept_plane`]).
     ///
-    /// The side is read at the point of the old edge nearest `cut`: the segment from there to
-    /// `cut` meets the edge nowhere else, so `cut` lies on the side of the edge that segment
-    /// leaves it to. The direction across the edge there is the one at the middle carried along
-    /// the edge in the plane: with `t` the edge's direction, `(t(middle) x way) x t(nearest)`,
-    /// which is `way` at the middle itself.
+    /// The segment from the nearest point to `cut` meets the edge nowhere else, so `cut` lies on
+    /// the side of the edge that segment leaves it to. The direction across the edge there is
+    /// the one at the middle carried along the edge in the plane: with `t` the edge's direction,
+    /// `(t(middle) x way) x t(nearest)`, which is `way` at the middle itself.
     ///
-    /// `false` where the nearest point is an open edge's end (`cut` lies past the end, and its
+    /// `None` where the nearest point is an open edge's end (`cut` lies past the end, and its
     /// side is not told), where a nearest point is not found and where the edge has no direction
     /// there.
     ///
     /// # Errors
     ///
     /// Those of the drops and the evaluations.
-    fn cut_lies_the_other_way(
+    fn way_at_cut(
         k: &Kernel,
         cut: Point3,
         (old, old_interval): (&Curve, &Extent1d),
         (at, way): (Point3, Vec3),
         tol: f64,
-    ) -> Result<bool> {
+    ) -> Result<Option<(Point3, Vec3)>> {
         let nearest_to = |point: Point3| {
             old.drop_point(
                 k,
@@ -12594,13 +12644,13 @@ impl OffsetGeometryCreation {
         };
         let (middle, nearest) = (nearest_to(at)?, nearest_to(cut)?);
         if !middle.success || !nearest.success {
-            return Ok(false);
+            return Ok(None);
         }
         let foot = old.evaluate_point(k, nearest.parameter)?;
         if !old.is_closed(k, old_interval, tol)? {
             for end in [old_interval.min(), old_interval.max()] {
                 if distance(old.evaluate_point(k, end)?, foot) <= tol {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -12610,14 +12660,50 @@ impl OffsetGeometryCreation {
         let (Some(at_middle), Some(at_foot)) =
             (direction(middle.parameter)?, direction(nearest.parameter)?)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let across = at_middle.cross(way).cross(at_foot);
         let size = across.length();
         if size.is_nan() || size <= EFF_ZERO {
+            return Ok(None);
+        }
+        Ok(Some((foot, across / size)))
+    }
+
+    /// Whether the face beside the kept plane moved at `foot`, a point of their old edge, as it
+    /// did at the edge's middle: the new surface `moved` (with its domain) lies `step` from
+    /// `foot` too, within `tol`, on the side `across` points to (by more than `sine`, as the way
+    /// at the middle is read).
+    ///
+    /// A face moved along its normal by one distance lies that distance from every point of its
+    /// old edge, and its edge with the kept plane goes to one side all along
+    /// ([`Self::way_across_kept_plane`]). A face translated or turned lies nearer some points of
+    /// the old edge than others, or on the other side of them: a bore moved sideways crosses its
+    /// old rim, and half its new rim lies inside the old one. There the way at the middle says
+    /// nothing of the edge elsewhere.
+    ///
+    /// `false` where `foot` has no nearest point on the new surface.
+    ///
+    /// # Errors
+    ///
+    /// Those of the drop and of the evaluation.
+    fn moved_alike_at<O: ClassObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        (foot, across): (Point3, Vec3),
+        (moved, domain): (O, &Extent2d),
+        step: f64,
+        sine: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let new = surface_of(brep, moved)?;
+        let on = new.drop_point::<NoObject>(k, foot, domain, &DropPointOptions::default())?;
+        if !on.success {
             return Ok(false);
         }
-        Ok((cut - foot).dot(across) / size < -tol)
+        let here = new.evaluate_point(k, on.result_uv)? - foot;
+        let size = here.length();
+        Ok((size - step).abs() <= tol && here.dot(across) > sine * size)
     }
 
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
@@ -18519,15 +18605,16 @@ mod tests {
         assert!(e.is_defect(), "{e}");
     }
 
-    /// A cut by the kept plane is read on the side of the old edge it lies on, at the edge's
-    /// nearest point. The old edge is the circle of radius 10 about the origin in z = 0, its
-    /// middle at (-10, 0, 0), and the edge goes inward there: `way` = (1, 0, 0). A quarter turn
-    /// on, inward is (0, -1, 0). The cut (0, 5.838, 0) is 4.162 inside the edge, where it goes;
-    /// (0, 13.982, 0) is 3.982 outside, the nearer of the two and on the other side; a cut on
-    /// the edge itself is on neither. Of the quarter arc from (10, 0, 0) to (0, 10, 0), going
-    /// inward at its middle, (12, -3, 0) lies past the end (10, 0, 0): its side is not told.
+    /// The way an edge goes is carried from its middle to its point nearest a cut by the kept
+    /// plane. The old edge is the circle of radius 10 about the origin in z = 0, its middle at
+    /// (-10, 0, 0), and the edge goes inward there: `way` = (1, 0, 0). A quarter turn on, at
+    /// (0, 10, 0), inward is (0, -1, 0): the cut (0, 5.838, 0) lies 4.162 that way, and
+    /// (0, 13.982, 0), the nearer of the two, 3.982 the other way. Half a turn from there inward
+    /// is (0, 1, 0). Of the quarter arc from (10, 0, 0) to (0, 10, 0), going inward at its
+    /// middle, the cut (12, -3, 0) lies past the end (10, 0, 0), where no side is told, and
+    /// 12 (cos 45, sin 45, 0) lies 2 the other way from the middle.
     #[test]
-    fn a_cut_by_the_kept_plane_is_read_on_its_side_of_the_old_edge() {
+    fn the_way_an_edge_goes_is_read_at_its_point_nearest_a_cut() {
         let k = Kernel::default();
         let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
         let arc = |start: f64, end: f64| {
@@ -18547,43 +18634,36 @@ mod tests {
         let whole = arc(0.0, 360.0);
         let interval = whole.natural_interval();
         let inward = (Point3::new(-10.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-        let other_way = |y: f64| {
-            OffsetGeometryCreation::cut_lies_the_other_way(
-                &k,
-                Point3::new(0.0, y, 0.0),
-                (&whole, &interval),
-                inward,
-                tol,
-            )
-            .unwrap()
+        // how far the cut lies the way the edge goes, from the edge's nearest point
+        let along = |old: &Curve, interval: &Extent1d, way: (Point3, Vec3), cut: Point3| {
+            OffsetGeometryCreation::way_at_cut(&k, cut, (old, interval), way, tol)
+                .unwrap()
+                .map(|(foot, across)| (cut - foot).dot(across))
         };
-        assert!(!other_way(5.838), "4.162 inside the old edge");
-        assert!(other_way(13.982), "3.982 outside the old edge");
-        assert!(!other_way(10.0), "on the old edge");
-        assert!(other_way(-13.982), "outside, half a turn from the first");
-        assert!(!other_way(-5.838), "inside, half a turn from the first");
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|got| (got - want).abs() < 1e-6);
+        for (y, want) in [
+            (5.838, 4.162),
+            (13.982, -3.982),
+            (10.0, 0.0),
+            (-13.982, -3.982),
+            (-5.838, 4.162),
+        ] {
+            let got = along(&whole, &interval, inward, Point3::new(0.0, y, 0.0));
+            assert!(near(got, want), "y = {y}: {got:?} against {want}");
+        }
 
         let quarter = arc(0.0, 90.0);
         let interval = quarter.natural_interval();
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let middle = (Point3::new(10.0 * h, 10.0 * h, 0.0), Vec3::new(-h, -h, 0.0));
-        let past_end = OffsetGeometryCreation::cut_lies_the_other_way(
-            &k,
-            Point3::new(12.0, -3.0, 0.0),
-            (&quarter, &interval),
+        let past_end = along(&quarter, &interval, middle, Point3::new(12.0, -3.0, 0.0));
+        assert!(past_end.is_none(), "past the arc's end: {past_end:?}");
+        let outside = along(
+            &quarter,
+            &interval,
             middle,
-            tol,
-        )
-        .unwrap();
-        assert!(!past_end, "past the arc's end");
-        let outside = OffsetGeometryCreation::cut_lies_the_other_way(
-            &k,
             Point3::new(12.0 * h, 12.0 * h, 0.0),
-            (&quarter, &interval),
-            middle,
-            tol,
-        )
-        .unwrap();
-        assert!(outside, "2 outside the arc's middle");
+        );
+        assert!(near(outside, -2.0), "{outside:?}");
     }
 }
