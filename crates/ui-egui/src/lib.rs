@@ -7712,6 +7712,7 @@ impl SolveApp {
         plugin_events::tick(self, ui.ctx());
         touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
+        shortcut_box::read_schemas_ahead();
         // The frame ends last: a frame stuck after its panels is written down too (#32464).
         frame_watch::end(self);
     }
