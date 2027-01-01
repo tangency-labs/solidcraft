@@ -3,7 +3,7 @@
 
 use solidcore_record::Vec3;
 
-use super::{MAX_TRIANGLES, Tessellation, read, shown_exactly};
+use super::{MAX_TRIANGLES, Tessellation, read, shared_beyond, shown_exactly};
 use crate::p21::{self, Exchange, Param};
 use crate::vec::Vec3Geom as _;
 
@@ -120,13 +120,14 @@ fn edges_and_vertices_are_not_faces_left_out() {
 #[test]
 fn a_tessellation_linked_to_a_listed_solid_shows_it() {
     let brep = "#20=MANIFOLD_SOLID_BREP('',#21);\n#21=CLOSED_SHELL('',(#22));\n#22=ADVANCED_FACE('',(),#23,.T.);\n#23=PLANE('',#24);\n";
-    let shows = |text: &str, listed: &[u64]| match shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied()).as_slice() {
-        [] => false,
-        [(1, by)] => {
-            assert_eq!(by, &[20, 21]);
-            true
-        }
-        other => panic!("{other:?}"),
+    let shows = |text: &str, listed: &[u64]| {
+        let shown = shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied());
+        let Some(bodies) = shown.items.get(&1) else {
+            assert!(shown.items.is_empty(), "{shown:?}");
+            return false;
+        };
+        assert_eq!((bodies.as_slice(), shown.bodies[&20].as_slice()), (&[20][..], &[20, 21][..]));
+        true
     };
     let solid = BOX.replace("(#11,#12,#13),$", "(#11,#12,#13),#20");
     let shell = BOX.replace("SOLID('',(#11,#12,#13),$", "SHELL('',(#11,#12,#13),#21");
@@ -145,6 +146,21 @@ fn a_tessellation_linked_to_a_listed_solid_shows_it() {
     assert!(!shows(BOX, &[20]));
     // A face linked to a surface alone has no exact body.
     assert!(!shows(&faces.replace("#22,(),((5", "#23,(),((5"), &[20]));
+}
+
+/// Solids that list the same faces each keep a mesh of their own: what they share is counted, the
+/// first one's own faces are not, and the ones past the limit are named.
+#[test]
+fn faces_that_several_solids_list_are_counted() {
+    // The box has 12 triangles: 8 round it, 2 below and 2 above.
+    let more = "#2=TESSELLATED_SOLID('',(#11,#12,#13),$);\n#3=TESSELLATED_SHELL('',(#13,#13),$);\n#4=TESSELLATED_SHELL('',(#11),$);\n";
+    let ex = file(&(BOX.to_string() + more));
+    let items = [1, 2, 3, 4];
+    assert!(shared_beyond(&ex, &items, 22).is_empty());
+    assert_eq!(shared_beyond(&ex, &items, 21), [4]);
+    assert_eq!(shared_beyond(&ex, &items, 11), [2]);
+    // Nothing is shared: no limit applies.
+    assert!(shared_beyond(&ex, &[1], 0).is_empty());
 }
 
 /// One plain face, so its triangle numbers also index the shell's triangles. Only the test

@@ -1,1 +1,0 @@
-offset: the volume changes where several uprights, or uprights beside a hole or pocket, match the larger of two rim rounds: each now meets a sphere at one end and a torus at the other, and loses up to a quarter less there (#43664)

@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-kernel-scx"
-description = "scx's adapter to SolidCraft's kernel interface (work in progress: it answers no operation yet)"
+description = "scx's adapter to SolidCraft's kernel interface (work in progress: it holds boxes, cylinders, spheres and tori)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,20 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Whether a build of the whole workspace compiles scx: with `default = ["scx"]` this crate is an
+# ordinary member, with `default = []` it is empty until something turns `scx` on (solidcraft-cli's
+# `kernel-scx` does).
+default = []
+scx = ["dep:scx-brep", "dep:scx-cadir", "dep:scx-make", "dep:scx-num", "dep:scx-record"]
+
 [dependencies]
-# The kernel interface, and no other SolidCraft crate. scx's own crates join with the first
-# operation that calls them, pinned to one exact version.
+# The kernel interface, and the open maths any crate may use: no other SolidCraft crate.
 solidcraft-kernel-api = { workspace = true }
+cad-geom = { workspace = true }
+# scx, one exact version for all of it (the workspace manifest).
+scx-brep = { workspace = true, optional = true }
+scx-cadir = { workspace = true, optional = true }
+scx-make = { workspace = true, optional = true }
+scx-num = { workspace = true, optional = true }
+scx-record = { workspace = true, optional = true }

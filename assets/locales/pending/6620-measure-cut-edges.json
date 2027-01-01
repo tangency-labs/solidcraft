@@ -17,9 +17,9 @@
     "cut_vertex.name": "ركن القطع",
     "cut_vertex.of_body": "ركن القطع في {body}",
     "status.selected.cut_edge_one": "{count} حافة قطع",
-    "status.selected.cut_edge_other": "{count} حواف قطع",
+    "status.selected.cut_edge_other": "عدد حواف القطع: {count}",
     "status.selected.cut_vertex_one": "{count} ركن قطع",
-    "status.selected.cut_vertex_other": "{count} أركان قطع"
+    "status.selected.cut_vertex_other": "عدد أركان القطع: {count}"
   },
   "de": {
     "cut_edge.name": "Schnittkante",

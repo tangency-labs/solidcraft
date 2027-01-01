@@ -104,6 +104,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         }
     };
     out.not_read = read.not_read;
+    out.table_sources = read.table_sources.into_iter().map(Into::into).collect();
     let (pmi, ids) = (read.pmi, read.datum_ids);
     for d in &pmi.dimensions {
         let what = match &d.measured {
