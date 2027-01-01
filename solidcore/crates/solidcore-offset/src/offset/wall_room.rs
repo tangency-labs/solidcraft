@@ -1290,7 +1290,7 @@ fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId,
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
-fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
+pub(super) fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
     let mut points = Vec::new();
     for e in face_edges(b, f)? {
         let Some(curve) = edge::curve(b, e)? else {

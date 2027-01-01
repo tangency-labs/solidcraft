@@ -17,6 +17,9 @@
 //!
 //! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
 //! before it reaches the opening (tangency-labs/solidcraft#13704).
+//!
+//! And a round hole through the floor of a pocket, or up into a boss, where the floor or the boss
+//! is so thin that it stays solid (tangency-labs/solidcraft#44084, tangency-labs/solidcraft#43985).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -620,5 +623,97 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
             (got - want).abs() < 1e-8 * want,
             "wall {wall}: {got} for {want}"
         );
+    }
+}
+
+fn more(a: Body, b: Body) -> Body {
+    boolean(a, b, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#44084: a block of 60 x 40 x 10 with a pocket of radius 3 down to `floor` above its
+/// bottom and a hole of radius `h` through that floor. The pocket's inset is a cylinder of radius
+/// `3 + t` down to `floor - t`, which is no higher than the hollow's lowest point here, so the
+/// hollow is the block's less that cylinder all the way:
+/// `((60 - 2t)(40 - 2t) - pi (3 + t)^2) (10 - t)`, or `10 - 2t` high with no face open. The hole
+/// grown by the wall, of radius `h + t`, lies inside that cylinder and takes nothing from it.
+#[test]
+fn a_counterbored_block_whose_floor_stays_solid_is_shelled() {
+    all_fixes();
+    let turn = rotation([3.0, -7.0, 11.0], [1.0, 2.0, -1.5], 0.8).unwrap();
+    for (floor, h, t) in [
+        (2.0, 1.5, 3.0),
+        (2.0, 0.2, 3.0),
+        (2.0, 2.9, 3.0),
+        (2.0, 1.5, 2.0),
+        (2.5, 2.5, 3.0),
+    ] {
+        let block = || {
+            let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+            let pocket = make_cylinder([12.0, 0.0, floor], 3.0, 10.0 - floor).unwrap();
+            let hole = make_cylinder([12.0, 0.0, 0.0], h, floor).unwrap();
+            less(less(block, pocket), hole)
+        };
+        let solid = 24000.0 - PI * (9.0 * (10.0 - floor) + h * h * floor);
+        let across = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) - PI * (3.0 + t) * (3.0 + t);
+        for z in [0.0, 10.0] {
+            shells_open_at(&block(), &[[-10.0, 3.0, z]], t, solid - across * (10.0 - t));
+        }
+        shells_open_at(&block(), &[], t, solid - across * (10.0 - 2.0 * t));
+        let turned = block();
+        turned.transform(&turn).unwrap();
+        let p = [-10.0, 3.0, 0.0];
+        let bottom = [0, 1, 2].map(|i| (0..3).map(|j| p[j] * turn[j][i]).sum::<f64>() + turn[3][i]);
+        shells_open_at(&turned, &[bottom], t, solid - across * (10.0 - t));
+    }
+}
+
+/// The same where the pocket is square, `6 x 6` (its inset `(6 + 2t)^2` with sharp corners), and
+/// with a second hole, of radius 2 right through the block where the hollow is: that one keeps its
+/// own wall, a tube of radius `2 + t`.
+#[test]
+fn a_hole_through_the_hollow_keeps_its_wall_beside_one_through_a_solid_floor() {
+    all_fixes();
+    let t = 3.0;
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+    let pocket = make_box([9.0, -3.0, 2.0], [6.0, 6.0, 8.0]).unwrap();
+    let hole = make_cylinder([12.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+    let through = make_cylinder([-15.0, 0.0, 0.0], 2.0, 10.0).unwrap();
+    let body = less(less(less(block, pocket), hole), through);
+    let solid = 24000.0 - 36.0 * 8.0 - PI * (1.5 * 1.5 * 2.0 + 4.0 * 10.0);
+    let hollow = (54.0 * 34.0 - 12.0 * 12.0 - PI * 25.0) * 7.0;
+    shells_open_at(&body, &[[-24.0, 3.0, 0.0]], t, solid - hollow);
+}
+
+/// solidcraft#43985: a plate of 30 x 30 x 10 with a boss of radius 2.5 under it, no wider than two
+/// walls of 3, so it stays solid: the hollow is the plate's alone, `24 x 24 x 7`. A hole up into the
+/// boss, as far as the plate or not, or a stepped one, is all that changes.
+#[test]
+fn a_boss_with_a_hole_in_its_end_stays_solid() {
+    all_fixes();
+    let t = 3.0;
+    for (high, holes) in [
+        (2.0, &[(1.0, 2.0)][..]),
+        (2.0, &[(1.0, 1.0)]),
+        // (radius and depth of each, from the boss's end)
+        (3.0, &[(1.5, 1.0), (0.8, 3.0)]),
+    ] {
+        let boss = || {
+            let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 10.0]).unwrap();
+            let boss = make_cylinder([0.0, 0.0, -high], 2.5, high).unwrap();
+            let mut body = more(plate, boss);
+            for &(r, deep) in holes {
+                body = less(body, make_cylinder([0.0, 0.0, -high], r, deep).unwrap());
+            }
+            body
+        };
+        // each hole goes on from the one before it
+        let mut solid = 9000.0 + PI * 6.25 * high;
+        let mut from = 0.0;
+        for &(r, deep) in holes {
+            solid -= PI * r * r * (deep - from);
+            from = deep;
+        }
+        shells_open_at(&boss(), &[[5.0, 5.0, 10.0]], t, solid - 24.0 * 24.0 * 7.0);
+        shells_open_at(&boss(), &[], t, solid - 24.0 * 24.0 * 4.0);
     }
 }
