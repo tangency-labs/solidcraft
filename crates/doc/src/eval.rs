@@ -472,6 +472,16 @@ impl ModelBody {
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
     fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
+        self.cut_prepared(tools, bop, validation, None)
+    }
+
+    fn cut_prepared(
+        &self,
+        tools: &[Traced],
+        bop: BoolOp,
+        validation: kernel::Validation,
+        prepared: Option<&parallel::PreparedCut>,
+    ) -> Result<Option<Traced>> {
         // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
         // check here: only features that never cut this way record it (`takes_unchecked_build`).
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
@@ -492,7 +502,10 @@ impl ModelBody {
         let mut left = Some(self.traced());
         if bop == BoolOp::Cut {
             let bodies: Vec<&Body> = tools.iter().map(|t| &t.body).collect();
-            let steps = kernel::cut_in_turn(&self.body, &bodies).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?;
+            let steps = match prepared.and_then(|p| p.take(self, tools, validation)) {
+                Some(result) => vec![Some(result)],
+                None => kernel::cut_in_turn(&self.body, &bodies).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?,
+            };
             for (made, t) in steps.into_iter().zip(tools) {
                 left = left.and_then(|a| Some(Traced::step(made?, &[&a, t])));
             }
@@ -15411,7 +15424,7 @@ impl Model {
                     hit_relative = true;
                 }
                 let mut solid = if reused.is_none() && prefetched_use.is_none() && checks.refused_at(i).is_none() {
-                    primitive_wave.take(i, doc, &base_vals)
+                    primitive_wave.take(i, doc, &base_vals).filter(|s| s.reads_match(eval_doc, &state, f, relative.and(reads).map(|(_, read)| read)))
                 } else {
                     None
                 };
@@ -15606,10 +15619,9 @@ impl Model {
                                         // A worker left the same validation obligation as the inline call.
                                         // Consume it once. A certified retry must build its own geometry.
                                         let built = solid.take_if(|s| s.taken());
-                                        if let Some(s) = &built {
-                                            solid_ms += s.ms;
-                                        }
-                                        let deferred = (steps.deferred || built.is_some_and(|s| s.deferred)) && validation != kernel::Validation::Off;
+                                        let (extra, owed) = built.as_ref().map_or((0.0, false), parallel::PreparedSolid::work);
+                                        solid_ms += extra;
+                                        let deferred = (steps.deferred || owed) && validation != kernel::Validation::Off;
                                         r.map_err(|e| match e {
                                             // A panic the kernel caught stays one.
                                             crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
@@ -20162,6 +20174,23 @@ fn apply_traced_with(
     seed_names: &[String],
     cut_slots: usize,
 ) -> Result<()> {
+    apply_traced_prepared(doc, state, f, tools, op, targets, extra, name_slots, seed_names, cut_slots, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_traced_prepared(
+    doc: &Document,
+    state: &mut ModelState,
+    f: &Feature,
+    tools: Vec<Traced>,
+    op: Operation,
+    targets: &[String],
+    extra: &[String],
+    name_slots: &[usize],
+    seed_names: &[String],
+    cut_slots: usize,
+    prepared: Option<&parallel::PreparedCut>,
+) -> Result<()> {
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
     let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
@@ -20415,7 +20444,16 @@ fn apply_traced_with(
                     {
                         return Err(error);
                     }
-                    target.cut(local_tools, bop, cut_validation)
+                    let ready = prepared.filter(|_| {
+                        named
+                            && target_idx.as_slice() == [ti]
+                            && into.is_none()
+                            && !f.keep_removed
+                            && !f.has_implicit_boolean_targets()
+                            && extra.is_empty()
+                            && cut_slots == 1
+                    });
+                    target.cut_prepared(local_tools, bop, cut_validation, ready)
                 };
                 let acc = match (attempt(), retry_tools.as_ref()) {
                     (Err(error), Some(originals))
@@ -46578,10 +46616,11 @@ fn eval_feature_kind(
             let axis = direction(vals, axis, "axis")?;
             let base = cylinder_base(vals, st, f, base, axis)?;
             let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let b = parallel::Primitive::Cylinder(base, axis, radius, height).take_or_build(prepared_import)?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
+            let (b, prepared) = parallel::Primitive::Cylinder(base, axis, radius, height).cylinder(prepared_import, f, *operation)?;
             let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| {
+                apply_traced_prepared(doc, st, f, vec![tool], *operation, &[], &[], &[], &[], 1, prepared)
+            })
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;

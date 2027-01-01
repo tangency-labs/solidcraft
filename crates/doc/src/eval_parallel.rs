@@ -103,14 +103,44 @@ impl Primitive {
         }
     }
 
+    /// A pair uses the very same certified target and plain cutting tool as the
+    /// worker. An input changed by a frame or re-evaluation is built afresh.
+    pub(super) fn cylinder<'a>(
+        self,
+        ready: Option<Prepared<'a>>,
+        f: &Feature,
+        op: super::Operation,
+    ) -> kernel::Result<(kernel::Body, Option<&'a PreparedCut>)> {
+        if let Some(Prepared::Solid(p)) = ready
+            && let Some(pair) = &p.pair
+            && self.matches(p.input)
+            && !cancelled()
+        {
+            match pair {
+                Pair::Source(id) if *id == f.id && op == super::Operation::NewBody => {
+                    if let Some(body) = p.take_body() {
+                        return Ok((body, None));
+                    }
+                }
+                Pair::Tool(cut) if op == super::Operation::Cut && cut.feature == f.id => {
+                    if let Some(body) = p.take_body() {
+                        return Ok((body, Some(cut)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let b = self.take_or_build(ready)?;
+        let b = if matches!(op, super::Operation::NewBody | super::Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
+        Ok((b, None))
+    }
+
     pub(super) fn take_or_build(self, ready: Option<Prepared<'_>>) -> kernel::Result<kernel::Body> {
         if let Some(Prepared::Solid(p)) = ready
+            && p.pair.is_none()
             && self.matches(p.input)
-            && let Some(body) = p.body.lock().ok().and_then(|mut slot| slot.take())
+            && let Some(body) = p.take_body()
         {
-            for family in p.used.families() {
-                kernel::result_versions::mark_family(family);
-            }
             #[cfg(test)]
             SOLIDS_TAKEN.with(|c| c.set(c.get() + 1));
             return Ok(body);
@@ -121,10 +151,63 @@ impl Primitive {
 
 #[cfg(test)]
 thread_local! {
+    static CUTS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOLIDS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+enum Pair {
+    Source(u64),
+    Tool(Box<PreparedCut>),
+}
+
+/// A successful raw boolean result, never a feature result. The actual operands
+/// supply the lineage, including its names, once the timeline has selected them.
+pub(super) struct PreparedCut {
+    source: u64,
+    feature: u64,
+    component: u64,
+    name: String,
+    target: kernel::Body,
+    tool: kernel::Body,
+    rigor: kernel::rigor::Rigor,
+    result: Mutex<Option<kernel::Body>>,
+    used: kernel::result_versions::Used,
+    deferred: bool,
+    ms: f64,
+}
+
+fn cancelled() -> bool {
+    kernel::watch::cancelled() || crate::progress::cancelled() || kernel::stop_token().is_some_and(|s| s.is_cancelled())
+}
+
+impl PreparedCut {
+    fn target_is(&self, b: &super::ModelBody) -> bool {
+        b.feature == self.source && b.component == self.component && b.name == self.name && !b.transferred && !b.envelope && b.body.same(&self.target)
+    }
+
+    pub(super) fn take(&self, target: &super::ModelBody, tools: &[super::Traced], validation: kernel::Validation) -> Option<kernel::Body> {
+        let [tool] = tools else { return None };
+        if validation != kernel::Validation::EachFeature
+            || kernel::rigor::rigor() != self.rigor
+            || !self.target_is(target)
+            || !tool.body.same(&self.tool)
+            || cancelled()
+        {
+            return None;
+        }
+        let result = self.result.lock().ok()?.take()?;
+        for family in self.used.families() {
+            kernel::result_versions::mark_family(family);
+        }
+        solidcraft_profile::record("doc", "cylinder cut taken", std::time::Duration::ZERO);
+        #[cfg(test)]
+        CUTS_TAKEN.with(|c| c.set(c.get() + 1));
+        Some(result)
+    }
+}
+
 pub(super) struct PreparedSolid {
+    pair: Option<Pair>,
     input: Primitive,
     body: Mutex<Option<kernel::Body>>,
     used: kernel::result_versions::Used,
@@ -133,6 +216,44 @@ pub(super) struct PreparedSolid {
 }
 
 impl PreparedSolid {
+    /// A list of one body may still be an implicit scope. Require one explicit
+    /// participant both in the definition and in the resolved read set.
+    pub(super) fn reads_match(&self, doc: &Document, state: &ModelState, f: &Feature, reads: Option<&super::Reads>) -> bool {
+        let Some(pair) = &self.pair else { return true };
+        let Some(read) = reads.filter(|r| !r.import && r.sketches.is_empty() && r.extra == 0) else { return false };
+        match pair {
+            Pair::Source(id) => *id == f.id && read.bodies.is_empty() && f.body_names.first().is_some_and(|n| state.body(n).is_none()),
+            Pair::Tool(cut) => {
+                let [slot] = read.bodies.as_slice() else { return false };
+                let [name] = f.participants.as_slice() else { return false };
+                !f.has_implicit_boolean_targets()
+                    && f.participant_features.is_empty()
+                    && name == &cut.name
+                    && f.id == cut.feature
+                    && f.component == cut.component
+                    && state.bodies.get(*slot).is_some_and(|b| cut.target_is(b) && doc.model_body_component(b) == cut.component)
+                    && state.bodies.iter().filter(|b| b.name == *name).count() == 1
+            }
+        }
+    }
+
+    pub(super) fn work(&self) -> (f64, bool) {
+        if let Some(Pair::Tool(c)) = &self.pair
+            && c.result.lock().is_ok_and(|r| r.is_none())
+        {
+            return (self.ms + c.ms, self.deferred || c.deferred);
+        }
+        (self.ms, self.deferred)
+    }
+
+    fn take_body(&self) -> Option<kernel::Body> {
+        let body = self.body.lock().ok()?.take()?;
+        for family in self.used.families() {
+            kernel::result_versions::mark_family(family);
+        }
+        Some(body)
+    }
+
     pub(super) fn taken(&self) -> bool {
         self.body.lock().is_ok_and(|slot| slot.is_none())
     }
@@ -181,6 +302,7 @@ impl PrimitiveWave {
                 return None;
             }
             let _span = solidcraft_profile::span("doc", "primitive wave");
+            let end = self.through;
             let scope = crate::worker_scope::capture();
             let progress = crate::progress::current();
             let built = kernel::map_on_threads(&jobs, self.workers.min(jobs.len()), |&(index, input)| {
@@ -200,15 +322,113 @@ impl PrimitiveWave {
                         if worded {
                             return None;
                         }
-                        let body = Mutex::new(Some(body.ok()?));
-                        Some((index, PreparedSolid { input, body, used, deferred, ms: super::ms_since(started) }))
+
+                        let mut body = body.ok()?;
+                        let ms = super::ms_since(started);
+                        let next = if matches!(input, Primitive::Cylinder(..)) { Self::pair(doc, vals, index, end, &mut body) } else { None };
+                        let pair = next.as_ref().map(|(id, _)| Pair::Source(*id));
+                        let here = PreparedSolid { input, pair, body: Mutex::new(Some(body)), used, deferred, ms };
+                        Some((index, here, next.map(|(_, solid)| solid)))
                     })
                 })
                 .flatten()
             });
-            self.ready.extend(built.into_iter().flatten().flatten());
+            for (index, here, next) in built.into_iter().flatten().flatten() {
+                self.ready.insert(index, here);
+                if let Some(next) = next {
+                    self.ready.insert(index + 1, next);
+                }
+            }
         }
         self.ready.remove(&i)
+    }
+
+    // Only the next feature, inside this wave. No reference placement, wildcard,
+    // implicit component scope, participant features, joined copy or removed tool.
+    fn pair(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        index: usize,
+        end: usize,
+        source_body: &mut kernel::Body,
+    ) -> Option<(u64, PreparedSolid)> {
+        use super::{Kind, Operation, direction, point, val};
+        let j = index.checked_add(1)?;
+        if j >= end || cancelled() {
+            return None;
+        }
+        let source = doc.features.get(index)?;
+        let cut = doc.features.get(j)?;
+        let [name] = source.body_names.as_slice() else { return None };
+        let [participant] = cut.participants.as_slice() else { return None };
+        if !matches!(source.kind, FeatureKind::Cylinder { operation: Operation::NewBody, .. })
+            || name.trim().is_empty()
+            || name.trim() != name
+            || participant != name
+            || !source.participants.is_empty()
+            || !source.participant_features.is_empty()
+            || source.component != cut.component
+            || cut.suppressed
+            || cut.keep_removed
+            || !cut.participant_features.is_empty()
+            || cut.has_implicit_boolean_targets()
+            || !cut.body_names.is_empty()
+            || !cut.face_names.is_empty()
+            || !cut.edge_names.is_empty()
+            || !cut.edge_refs.is_empty()
+        {
+            return None;
+        }
+        let FeatureKind::Cylinder { base, axis, radius, height, operation: Operation::Cut, references } = &cut.kind else { return None };
+        if !references.is_empty() {
+            return None;
+        }
+        let tool = Primitive::Cylinder(
+            point(vals, base).ok()?,
+            direction(vals, axis, "axis").ok()?,
+            val(vals, radius, Kind::Length).ok()?,
+            val(vals, height, Kind::Length).ok()?,
+        );
+        let target = source_body.clone().with_cylinder_certificate(source.id).ok()?;
+        let rigor = kernel::rigor::rigor();
+        let fast = rigor == kernel::rigor::Rigor::Fast;
+        kernel::failure::clear();
+        let _ = kernel::result_versions::take_used();
+        let started = now();
+        let ((made, deferred), worded) = kernel::api::rigor::within_retry(fast, || {
+            kernel::rigor::second_try(false, || kernel::validating(kernel::Validation::EachFeature, || tool.build()))
+        });
+        let used = kernel::result_versions::take_used();
+        let body = made.ok()?;
+        let ms = super::ms_since(started);
+        if worded || cancelled() {
+            return None;
+        }
+        let started = now();
+        let ((result, cut_deferred), worded) = kernel::api::rigor::within_retry(fast, || {
+            kernel::rigor::second_try(false, || kernel::validating(kernel::Validation::EachFeature, || kernel::cut_in_turn(&target, &[&body])))
+        });
+        let cut_used = kernel::result_versions::take_used();
+        let mut steps = result.ok()?;
+        if worded || steps.len() != 1 || cancelled() {
+            return None;
+        }
+        let result = steps.pop()??;
+        *source_body = target.clone();
+        let prepared = PreparedCut {
+            source: source.id,
+            feature: cut.id,
+            component: cut.component,
+            name: name.clone(),
+            target,
+            tool: body.clone(),
+            rigor,
+            result: Mutex::new(Some(result)),
+            used: cut_used,
+            deferred: cut_deferred,
+            ms: super::ms_since(started),
+        };
+        Some((source.id, PreparedSolid { pair: Some(Pair::Tool(Box::new(prepared))), input: tool, body: Mutex::new(Some(body)), used, deferred, ms }))
     }
 }
 
@@ -1270,6 +1490,126 @@ mod tests {
             assert!(taken > 0);
             assert!(serial.results[0].error.is_some());
             assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
+        });
+    }
+
+    fn cylinder_pairs() -> (Document, Vec<u64>) {
+        let mut doc = Document::new("Cylinders and bores");
+        let dest = doc.add_component(Some("Other"), 0).unwrap();
+        let cylinder = |x: f64, z: f64, radius: &str, height: &str, operation| FeatureKind::Cylinder {
+            base: crate::point_expr(Vec3::new(x, 0., z)),
+            axis: crate::point_expr(Vec3::Z),
+            radius: radius.into(),
+            height: height.into(),
+            operation,
+            references: Vec::new(),
+        };
+        let mut cuts = Vec::new();
+        for (x, name) in [(0.0, "First"), (20.0, "Other bore")] {
+            let id = doc.add_feature(cylinder(x, 0., "4", "8", Operation::NewBody), None).unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+            let cut = doc.add_feature(cylinder(x, -1., "2", "10", Operation::Cut), None).unwrap();
+            doc.feature_mut(cut).unwrap().participants = vec![name.into()];
+            cuts.push(cut);
+        }
+        doc.add_feature_in(
+            FeatureKind::BodyTransfer { bodies: vec![BodyName("First".into())], from: 0, to: dest, transform: crate::IDENTITY },
+            None,
+            dest,
+        )
+        .unwrap();
+        (doc, cuts)
+    }
+
+    fn evaluate_pairs(doc: &Document, cores: usize) -> (Model, usize) {
+        let mut model = Model::new();
+        model.set_validation(kernel::Validation::EachFeature);
+        CUTS_TAKEN.with(|c| c.set(0));
+        with_cores(cores, || model.evaluate(doc));
+        (model, CUTS_TAKEN.with(|c| c.get()))
+    }
+
+    fn assert_same_pair_results(expected: &Model, actual: &Model) {
+        // An edit can reuse an unchanged prefix, so ignore the recomputation count.
+        let (results, bodies, threads, _) = eval_snapshot(expected);
+        let (other, shapes, info, _) = eval_snapshot(actual);
+        assert_eq!((results, bodies, threads), (other, shapes, info));
+        for (s, p) in expected.results.iter().zip(&actual.results) {
+            assert_eq!(s.result_tag(), p.result_tag());
+            assert_eq!(s.state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>(), p.state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn prepared_cylinder_cut_is_not_reused_after_a_radius_edit() {
+        let (mut doc, cuts) = cylinder_pairs();
+        let (mut edited, taken) = evaluate_pairs(&doc, 4);
+        assert_eq!(taken, 2);
+        let volume = |model: &Model| kernel::measure(&model.results[1].state.bodies[0].body).unwrap().volume;
+        let before = volume(&edited);
+        let FeatureKind::Cylinder { radius, .. } = &mut doc.feature_mut(cuts[0]).unwrap().kind else { unreachable!() };
+        *radius = "3".into();
+        CUTS_TAKEN.with(|c| c.set(0));
+        with_cores(4, || edited.evaluate(&doc));
+        assert_eq!(CUTS_TAKEN.with(|c| c.get()), 0);
+        assert!(edited.results.iter().all(|r| r.error.is_none()));
+        assert!(volume(&edited) < before);
+        let (fresh, _) = evaluate_pairs(&doc, 1);
+        assert_same_pair_results(&fresh, &edited);
+    }
+
+    #[test]
+    fn prepared_cylinder_cut_obeys_a_detached_refusal_of_the_first_bore() {
+        kernel::rigor::following_designs(|| {
+            let (mut doc, cuts) = cylinder_pairs();
+            assert_eq!(doc.features[1].id, cuts[0]);
+            for certified in [true, false] {
+                doc.certify_geometry = certified;
+                // Keep the overlap policy identical. Only the primitive wave changes.
+                let run = |cores| overlap::with_detached_refusal(4, 1, || evaluate_pairs(&doc, cores));
+                let (serial, inline) = run(1);
+                let (parallel, taken) = run(4);
+                assert_eq!(inline, 0);
+                assert!(taken > 0);
+                assert!(parallel.results[0].error.is_none());
+                // Only a fast attempt gets another try, this time certified and inline.
+                assert_eq!(parallel.results[1].error.is_some(), certified);
+                assert_same_pair_results(&serial, &parallel);
+            }
+        });
+    }
+
+    #[test]
+    fn prepared_cylinder_cuts_require_the_actual_single_named_target() {
+        let (doc, cuts) = cylinder_pairs();
+        let compare = |d: &Document, expected| {
+            let (serial, count) = evaluate_pairs(d, 1);
+            let (parallel, taken) = evaluate_pairs(d, 4);
+            assert_eq!((count, taken), (0, expected));
+            assert_eq!(serial.last_recomputed, parallel.last_recomputed);
+            assert_same_pair_results(&serial, &parallel);
+            parallel
+        };
+        let mut checked = compare(&doc, 2);
+        assert!(checked.results.iter().all(|r| r.error.is_none()));
+        CUTS_TAKEN.with(|c| c.set(0));
+        with_cores(4, || checked.evaluate(&doc));
+        assert_eq!(CUTS_TAKEN.with(|c| c.get()), 0);
+        assert_eq!(checked.last_recomputed, 0);
+        // No participants still selects only one body in the first step. Its
+        // implicit scope must not be mistaken for an explicit single target.
+        for scope in [Vec::new(), vec!["*".into()]] {
+            let mut implicit = doc.clone();
+            implicit.feature_mut(cuts[0]).unwrap().participants = scope;
+            compare(&implicit, 1);
+        }
+        let mut elsewhere = doc.clone();
+        elsewhere.feature_mut(cuts[1]).unwrap().participants = vec!["First".into()];
+        compare(&elsewhere, 1);
+        use kernel::rigor::Rigor;
+        overlap::with_checks_refused(1, &[Rigor::Certified, Rigor::Fast], || {
+            let rejected = compare(&doc, 0);
+            assert!(rejected.results[0].error.is_some());
         });
     }
 

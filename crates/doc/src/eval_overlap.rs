@@ -376,7 +376,12 @@ impl Checks {
     ) -> kernel::Result<()> {
         #[cfg(test)]
         let check = {
-            let forced = refused_for_test();
+            let forced = if REFUSE_DETACHED.get() == Some(index) {
+                REFUSE_DETACHED.set(None);
+                Err(kernel::KernelError::Failed("refused detached check for a test".into()))
+            } else {
+                refused_for_test()
+            };
             move || forced.and_then(|()| check())
         };
         // Built on bodies a check refused: it does not stand, whatever its own check would say.
@@ -555,6 +560,8 @@ impl Checks {
 thread_local! {
     /// For tests: the cores [`Checks::new`] counts on this thread.
     static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    // A one-shot refusal of this timeline index, only at Checks::start.
+    static REFUSE_DETACHED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// For tests: the rigors at which this thread's feature checks refuse whatever they check.
     static REFUSED_AT: std::cell::Cell<&'static [kernel::rigor::Rigor]> = const { std::cell::Cell::new(&[]) };
 }
@@ -573,6 +580,21 @@ pub(super) fn with_checks_refused<R>(cores: usize, refused: &'static [kernel::ri
     }
     let _restore = Restore(FORCED_CORES.replace(Some(cores)), REFUSED_AT.replace(refused));
     f()
+}
+
+/// Refuse the detached check at one timeline index, leaving the inline retry alone.
+#[cfg(test)]
+pub(super) fn with_detached_refusal<R>(cores: usize, index: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFUSE_DETACHED.set(self.0);
+        }
+    }
+    let _restore = Restore(REFUSE_DETACHED.replace(Some(index)));
+    let out = with_checks_refused(cores, &[], f);
+    assert_eq!(REFUSE_DETACHED.get(), None, "no detached check for feature at {index}");
+    out
 }
 
 /// The refusal [`with_checks_refused`] asks of a check made now, on the evaluation's thread.
