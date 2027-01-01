@@ -678,6 +678,7 @@ fn build_tool_definitions(opts: Options) -> Vec<Value> {
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
                     "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
+                    "side_by_side": {"type": "boolean", "description": "stl, stla and 3mf: lay the parts out beside each other in rows, 5 mm apart, each on Z = 0 and on its print face if it has one, so none lies over another; the design is not changed; the reply's side_by_side gives how many parts and the size of the whole in mm (default false: where they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
@@ -1731,6 +1732,30 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
+        let state = match b.batch_backend() {
+            Some(active) => active.design_state(),
+            None => b.design_state(),
+        };
+        if let Some(state) = state {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
+        }
+    }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
         let target = if let Some(active) = b.batch_backend() { active } else { b };
@@ -1787,10 +1812,10 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => return call_command(b, a, opts, ctx),
-        "undo" if opts.conjure => return conjure_simple_mutation(b, "undo", "edit.undo", a, opts),
-        "redo" if opts.conjure => return conjure_simple_mutation(b, "redo", "edit.redo", a, opts),
-        "open" if opts.conjure => return conjure_open(b, a, opts),
-        "set_parameter" if opts.conjure => return conjure_set_parameter(b, a, opts),
+        "undo" => return simple_mutation(b, "undo", "edit.undo", a, opts),
+        "redo" => return simple_mutation(b, "redo", "edit.redo", a, opts),
+        "open" => return open_file(b, a, opts),
+        "set_parameter" => return set_parameter(b, a, opts),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1800,19 +1825,21 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
     }
 }
 
-/// Conjure wrapper for `undo` and `redo`: attaches a `delta` and automatic isometric screenshot.
-fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
+/// `undo` and `redo`, with an isometric screenshot when it is wanted; in Conjure mode with a `delta`.
+fn simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("{tool_name}: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = opts.conjure.then(|| crate::step_delta::Snapshot::take(b));
     match dispatch(b, tool_name, a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
+            if let Some(before) = &before {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                v["delta"] = crate::step_delta::delta(b, command, before, &v);
             }
-            v["delta"] = crate::step_delta::delta(b, command, &before, &v);
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1821,20 +1848,22 @@ fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, 
     }
 }
 
-/// Conjure wrapper for `open`: attaches compact model measurements and an automatic isometric
-/// screenshot of the opened STEP/design file.
-fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `open`, with an isometric screenshot of the opened file when it is wanted; in Conjure mode with
+/// compact model measurements.
+fn open_file(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("open: {e}")), true, opts),
     };
     match dispatch(b, "open", a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            if let Ok(m) = exec(b, "inspect.measure", json!({})) {
-                v["measurements"] = measure_summary(m);
+            if opts.conjure {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                if let Ok(m) = exec(b, "inspect.measure", json!({})) {
+                    v["measurements"] = measure_summary(m);
+                }
             }
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -1844,9 +1873,9 @@ fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     }
 }
 
-/// Conjure wrapper for `set_parameter`: runs with pre-call checkpoint, `delta`, automatic rollback
-/// if a parameter edit breaks a feature, and automatic isometric screenshot.
-fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `set_parameter`: when wanted, rolled back if the change breaks a feature, and with an isometric
+/// screenshot (#45283). Both are on in Conjure mode, which also adds a `delta`.
+fn set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
@@ -1855,24 +1884,26 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = (opts.conjure || want_rollback).then(|| crate::step_delta::Snapshot::take(b));
     let mut cp = want_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     match dispatch(b, "set_parameter", a) {
         Ok(mut v) => {
             if let Some(ref mut rp) = cp {
                 rp.mark_after_command(b);
             }
-            let d = crate::step_delta::delta(b, "parameters.change", &before, &v);
-            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
-                crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
-                return rolled;
-            } else if !want_rollback && let Some(rp) = cp.take() {
-                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            if let Some(before) = &before {
+                let d = crate::step_delta::delta(b, "parameters.change", before, &v);
+                if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
+                    crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+                    return rolled;
+                }
+                if opts.conjure {
+                    if !v.is_object() {
+                        v = json!({"result": v});
+                    }
+                    v["delta"] = d;
+                }
             }
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            v["delta"] = d;
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1880,6 +1911,9 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Err(e) => {
             if let Some(rp) = cp {
                 crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if !opts.conjure {
+                return text_result(&Value::String(e), true, opts);
             }
             let mut out = crate::conjure::error_with_suggestion(b, "parameters.change", &e, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -2825,6 +2859,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3262,6 +3297,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3868,6 +3904,9 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "diagnostics.crash_reports.clear"
             | "diagnostics.report_issue"
             | "diagnostics.crash_test"
+            | "weld.library.set"
+            | "weld.library.delete"
+            | "weld.library.import"
     );
     let writes_file = always_side_effect
         || solidcraft_engine::control_pending::command_effect(canonical, params.unwrap_or(&Value::Null)) == solidcraft_control::Effect::WritesFile

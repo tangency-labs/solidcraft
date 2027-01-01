@@ -633,8 +633,8 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
         joint: usize,
         slot_plate: usize,
         plane: Plane,
-        bbox: Option<[f64; 4]>,
-        slots: Vec<(Region2, Option<[f64; 4]>)>,
+        bbox: Option<cad_geom::Aabb2>,
+        slots: Vec<(Region2, Option<cad_geom::Aabb2>)>,
     }
 
     let mut cuts: Vec<JointCuts> = Vec::new();
@@ -675,7 +675,7 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
             out.push((Some(JointSkip::OtherDirection(by)), Vec::new()));
             continue;
         }
-        let mine: Vec<(Region2, Option<[f64; 4]>)> = plan
+        let mine: Vec<(Region2, Option<cad_geom::Aabb2>)> = plan
             .iter()
             .filter_map(|st| st.tabs.as_ref().ok())
             .flatten()
@@ -687,9 +687,9 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
             .collect();
         let mine_bbox = mine
             .iter()
-            .try_fold(None, |acc: Option<[f64; 4]>, (_, b)| {
+            .try_fold(None, |acc: Option<cad_geom::Aabb2>, (_, b)| {
                 let b = (*b)?;
-                Some(Some(acc.map_or(b, |a| ts::union_aabb(a, b))))
+                Some(Some(acc.map_or(b, |a| a.union(&b))))
             })
             .flatten();
         let mut meets = None;
@@ -708,15 +708,15 @@ fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSl
                 };
                 ts::check_apart_args(spec.min_land, tol)?;
                 if let (Some(eb), Some(mb)) = (earlier.bbox, mine_bbox) {
-                    let eb = if flipped { ts::flip_y_aabb(eb) } else { eb };
-                    if ts::aabbs_apart(eb, mb, spec.min_land, tol) {
+                    let eb = if flipped { eb.flip_y() } else { eb };
+                    if eb.separated_by(&mb, spec.min_land, tol) {
                         continue;
                     }
                 }
                 for (cut, cut_box) in &earlier.slots {
-                    let cut_box = cut_box.map(|b| if flipped { ts::flip_y_aabb(b) } else { b });
+                    let cut_box = cut_box.map(|b| if flipped { b.flip_y() } else { b });
                     if let (Some(cb), Some(mb)) = (cut_box, mine_bbox)
-                        && ts::aabbs_apart(cb, mb, spec.min_land, tol)
+                        && cb.separated_by(&mb, spec.min_land, tol)
                     {
                         continue;
                     }

@@ -24,6 +24,7 @@
 
 use crate::dogbone;
 use crate::{Refused, Result};
+use cad_geom::Aabb2;
 use cad_geom::det::DetMath;
 use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement, region_extent_along};
 use solidcraft_math::prelude::*;
@@ -878,22 +879,13 @@ pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Re
     Ok(None)
 }
 
-/// Enclosing 2D AABB `[min_x, min_y, max_x, max_y]` computed by the kernel via
-/// [`region_extent_along`], or `None` for any malformed region.
-pub(crate) fn region_aabb(region: &Region2, tol: f64) -> Option<[f64; 4]> {
+/// Enclosing 2D AABB computed by the kernel via [`region_extent_along`], or `None` for any
+/// malformed region.
+pub(crate) fn region_aabb(region: &Region2, tol: f64) -> Option<Aabb2> {
     let (min_x, max_x) = region_extent_along(region, Vec2::new(1.0, 0.0), tol)?;
     let (min_y, max_y) = region_extent_along(region, Vec2::new(0.0, 1.0), tol)?;
-    (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()).then_some([min_x, min_y, max_x, max_y])
-}
-
-/// Union of two 2D AABBs.
-pub(crate) fn union_aabb(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-}
-
-/// Reflect a 2D AABB across the x-axis (`y -> -y`).
-pub(crate) fn flip_y_aabb(b: [f64; 4]) -> [f64; 4] {
-    [b[0], -b[3], b[2], -b[1]]
+    (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        .then_some(Aabb2 { min: Vec2::new(min_x, min_y), max: Vec2::new(max_x, max_y) })
 }
 
 /// Validate `min_land` and `tol` for [`apart`] and [`pair_meets`].
@@ -907,20 +899,11 @@ pub(crate) fn check_apart_args(min_land: f64, tol: f64) -> Result<()> {
     Ok(())
 }
 
-/// Whether two enclosing 2D AABBs (each end within `tol`) are strictly separated by more than
-/// `min_land` along either axis, guaranteeing disjointness and Euclidean distance above `min_land`.
-pub(crate) fn aabbs_apart(a: [f64; 4], b: [f64; 4], min_land: f64, tol: f64) -> bool {
-    let threshold = min_land + 3.0 * tol;
-    let dx = (a[0] - b[2]).max(b[0] - a[2]);
-    let dy = (a[1] - b[3]).max(b[1] - a[3]);
-    dx >= threshold || dy >= threshold
-}
-
 /// Whether two cut outlines `a` and `b` are not apart (without cloning either region).
-pub(crate) fn pair_meets(a: &Region2, a_box: Option<[f64; 4]>, b: &Region2, b_box: Option<[f64; 4]>, min_land: f64, tol: f64) -> Result<bool> {
+pub(crate) fn pair_meets(a: &Region2, a_box: Option<Aabb2>, b: &Region2, b_box: Option<Aabb2>, min_land: f64, tol: f64) -> Result<bool> {
     check_apart_args(min_land, tol)?;
     if let (Some(ab), Some(bb)) = (a_box, b_box)
-        && aabbs_apart(ab, bb, min_land, tol)
+        && ab.separated_by(&bb, min_land, tol)
     {
         return Ok(false);
     }
@@ -941,7 +924,7 @@ pub(crate) fn pair_meets(a: &Region2, a_box: Option<[f64; 4]>, b: &Region2, b_bo
 /// not more than `tol`, or a placement the loops do not decide.
 pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(usize, usize)>> {
     check_apart_args(min_land, tol)?;
-    let boxes: Vec<Option<[f64; 4]>> = outlines.iter().map(|r| region_aabb(r, tol)).collect();
+    let boxes: Vec<Option<Aabb2>> = outlines.iter().map(|r| region_aabb(r, tol)).collect();
     for (j, b) in outlines.iter().enumerate() {
         let b_box = boxes.get(j).copied().flatten();
         for (i, a) in outlines.iter().enumerate().take(j) {

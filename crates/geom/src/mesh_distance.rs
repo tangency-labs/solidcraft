@@ -186,12 +186,7 @@ pub(crate) fn apply_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
 /// The squared gap between two boxes (0 when they meet; `f64::INFINITY` if either is empty).
 #[inline]
 fn box_gap_sq(a: &Aabb3, b: &Aabb3) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return f64::INFINITY;
-    }
-    let axis = |lo1: f64, hi1: f64, lo2: f64, hi2: f64| (lo2 - hi1).max(lo1 - hi2).max(0.0);
-    let d = Vec3::new(axis(a.min.x, a.max.x, b.min.x, b.max.x), axis(a.min.y, a.max.y, b.min.y, b.max.y), axis(a.min.z, a.max.z, b.min.z, b.max.z));
-    d.len2()
+    a.gap_sq(b)
 }
 
 /// The gap between two boxes (0 when they meet).
