@@ -19,7 +19,7 @@ mod tests {
         let mut file: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
         let feature = |id: u64, name: &str| {
             json!({"id": id, "name": name, "suppressed": false, "type": "split", "body": "Block",
-                   "tool": {"body": "Sheet"}, "tool_sheet": "body"})
+                   "tool": {"body": "Sheet", "point": [60.0, 20.0, 1.0]}, "tool_sheet": "body"})
         };
         let mut newer = feature(2, "Split2");
         newer["tool_faces_where_placed"] = json!(true);

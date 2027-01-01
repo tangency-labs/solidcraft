@@ -1365,14 +1365,14 @@ fn faces_cut_from_turned_components_and_by_two_tools_are_named_after_their_own_w
     sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[-10, -50], [60, -50], [60, -80], [-10, -80]]);
     run(&mut s, "occurrence.move", json!({"occurrence": "Cutter:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}));
     move_cutter(&mut s, 10);
-    let split = |tools: Value| json!({"body": "Block", "tool_bodies": tools, "keep_name_at": [45, 20, 2], "name": "Split"});
-    run(&mut s, "solid.split_body", split(json!(["Sheet"])));
+    let split = |more: Value| json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "tool_bodies": more, "keep_name_at": [45, 20, 2], "name": "Split"});
+    run(&mut s, "solid.split_body", split(json!([])));
     let both_sides = walls(&[(60, "l1"), (60, "l1"), (90, "l3"), (90, "l3")]);
     assert_eq!(walls_of(&mut s, &["Block", "Block (1)", "Block (2)"], "Sheet"), both_sides);
     run(&mut s, "edit.undo", json!({}));
     sheet_in_a_component(&mut s, "Other", "Flat", &[[10, -10], [10, 50]]);
     run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [20, 0, 0], "capture": true, "move_grounded": true}));
-    run(&mut s, "solid.split_body", split(json!(["Sheet", "Flat"])));
+    run(&mut s, "solid.split_body", split(json!(["Flat"])));
     let pieces = ["Block", "Block (1)", "Block (2)", "Block (3)"];
     assert_eq!(walls_of(&mut s, &pieces, "Sheet"), both_sides);
     assert_eq!(walls_of(&mut s, &pieces, "Flat"), walls(&[(30, "l1"), (30, "l1")]));
@@ -1406,7 +1406,7 @@ fn a_block_with_an_offset_of_its_own_is_named_after_the_walls_that_cut_it() {
     s.refresh();
     sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[30, -10], [30, 60], [60, 60], [60, -10]]);
     move_cutter(&mut s, 30);
-    run(&mut s, "solid.split_body", json!({"body": "Block", "tool_bodies": ["Sheet"], "name": "Split"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "name": "Split"}));
     let mut by_piece: Vec<Vec<String>> = Vec::new();
     for piece in ["Block", "Block (1)", "Block (2)"] {
         by_piece.push(walls_of(&mut s, &[piece], "Sheet").into_iter().map(|(_, wall)| wall).collect());
@@ -1477,7 +1477,8 @@ fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
 #[test]
 fn a_sketch_on_a_face_cut_from_a_moved_component_follows_it() {
     let mut s = cut_from_another_component(30, 30, 75);
-    run(&mut s, "sketch.create", json!({"plane": {"face": [60, 20, 15], "body": "Block"}, "name": "On the cut"}));
+    let cut = listed(&mut s, "Block").iter().position(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6).unwrap();
+    run(&mut s, "sketch.create", json!({"plane": {"face": [60, 20, 15], "body": "Block", "index": cut}, "name": "On the cut"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "On the cut", "distance": 5, "operation": "new", "body_name": "Boss", "name": "Boss"}));
@@ -1587,7 +1588,7 @@ fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
     );
     run(&mut s, "timeline.rollback", json!({"position": "end"}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    let params = json!({"body": "Block", "tool_bodies": ["Again"], "keep_name_at": [75, 20, 2]});
+    let params = json!({"body": "Block", "tool": {"body": "Again", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2]});
     run(&mut s, "timeline.redefine", json!({"feature": "Split", "command": "solid.split_body", "params": params}));
     let split = s.doc.features.iter().find(|f| f.name == "Split").unwrap();
     assert!(!split.tool_faces_where_placed, "{split:?}");
