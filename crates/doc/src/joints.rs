@@ -2967,10 +2967,15 @@ const MAX_LINK_PASSES: usize = 64;
 /// value; in a hand-edited design that has either, what follows what depends on the order the links are
 /// stored in, so they are taken as stored.
 fn links_in_order(asm: &Assembly) -> Vec<&MotionLink> {
-    let stored = || asm.links.iter().collect();
+    links_from_their_starts(asm).unwrap_or_else(|| asm.links.iter().collect())
+}
+
+/// Motion links from the values no link sets, down, each after the one it follows; `None` where that
+/// order does not exist or a value has no one source: links that form a cycle, or two onto one value.
+fn links_from_their_starts(asm: &Assembly) -> Option<Vec<&MotionLink>> {
     let set: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
     if set.len() < asm.links.len() {
-        return stored();
+        return None;
     }
     let mut reading: BTreeMap<(u64, usize), Vec<&MotionLink>> = BTreeMap::new();
     for l in &asm.links {
@@ -2985,7 +2990,7 @@ fn links_in_order(asm: &Assembly) -> Vec<&MotionLink> {
         done += 1;
     }
     // The links of a cycle are reached from no such value.
-    if ordered.len() < asm.links.len() { stored() } else { ordered }
+    (ordered.len() == asm.links.len()).then_some(ordered)
 }
 
 /// Motion links, each after the one it follows ([`links_in_order`]), pass after pass until nothing
@@ -3474,6 +3479,16 @@ fn link_sources(asm: &Assembly) -> BTreeMap<(u64, usize), BTreeSet<(u64, usize)>
     }
     // A link from a value its joint doesn't have (a hand-edited design) moves nothing.
     let real: BTreeSet<(u64, usize)> = asm.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
+    // Down each chain from its start, a linked value starts from what the one before it does: one step
+    // a link, where looking back from every value takes the square of a chain's length.
+    if let Some(links) = links_from_their_starts(asm) {
+        for l in links {
+            let a = (l.a, l.ia);
+            let from = sources.get(&a).cloned().unwrap_or_else(|| real.contains(&a).then_some(a).into_iter().collect());
+            sources.insert((l.b, l.ib), from);
+        }
+        return sources;
+    }
     for &v in into.keys() {
         // Back along the links to where the chain starts, each value once.
         let (mut from, mut seen) = (BTreeSet::new(), BTreeSet::from([v]));
@@ -7816,6 +7831,28 @@ mod tests {
             assert_eq!(sources.len(), N as usize - 1);
             assert!(sources.values().all(|from| *from == BTreeSet::from([(1, 0)])), "stored {how}");
         }
+    }
+
+    /// The sources read down the chains are those found looking back from each value, which a cycle
+    /// apart from them makes [`link_sources`] do, and a chain of 10,000 joints is read to its end.
+    #[test]
+    fn sources_read_down_a_chain_are_those_found_looking_back() {
+        let link = |a: u64, ia: usize, b: u64| MotionLink { a, ia, b, ..chain(2, 0.0).links[0].clone() };
+        // A chain that branches at 2, one from a value its joint lacks, and one that stands apart.
+        let mut asm = chain(9, 0.0);
+        asm.links = vec![link(3, 0, 4), link(2, 0, 5), link(2, 0, 3), link(1, 0, 2), link(6, 7, 7), link(8, 0, 9)];
+        assert!(links_from_their_starts(&asm).is_some());
+        let down = link_sources(&asm);
+        asm.links.extend([link(20, 0, 21), link(21, 0, 20)]);
+        assert!(links_from_their_starts(&asm).is_none());
+        let mut back = link_sources(&asm);
+        for v in [20, 21] {
+            assert_eq!(back.remove(&(v, 0)), Some(BTreeSet::new()));
+        }
+        assert_eq!(down, back);
+        assert_eq!((down.len(), down.get(&(4, 0)), down.get(&(7, 0))), (6, Some(&BTreeSet::from([(1, 0)])), Some(&BTreeSet::new())));
+        let long = link_sources(&chain(10_000, 0.0));
+        assert!(long.len() == 9_999 && long.values().all(|from| *from == BTreeSet::from([(1, 0)])));
     }
 
     /// Links are taken each after the one it follows; those of a hand-edited design with a cycle, or with
