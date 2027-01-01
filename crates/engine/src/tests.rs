@@ -13372,6 +13372,46 @@ fn a_face_look_waits_unattached_while_its_pattern_copy_is_gone() {
     assert_eq!(painted(&s, "Plate", [151.0, 16.0, 18.0]).as_deref(), Some("#ff0000"));
 }
 
+/// A face taken out while its feature stays, a round whose edge leaves the fillet or the wall
+/// of a sketch loop that is deleted, leaves its look unattached: before, the face beside it took
+/// the colour. A loop drawn again a little way off is still found, and gets it.
+#[test]
+fn a_face_look_does_not_move_to_the_face_beside_one_taken_out() {
+    let looks = |s: &mut Session| {
+        let faces = run(s, "appearance.list", json!({"body": "B"}))["body"]["faces"].clone();
+        faces.as_array().map_or(0, Vec::len)
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "B", "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[20, 0, 10], [20, 30, 10]], "radius": 2, "name": "R"}));
+    let round = [20.0, 29.4142135, 9.4142135];
+    run(&mut s, "appearance.assign", json!({"faces": [round], "color": "#ff0000"}));
+    run(&mut s, "timeline.edit", json!({"feature": "R", "set": {"edges": [[20, 0, 10]]}}));
+    assert_eq!(looks(&mut s), 0, "the round is gone, and the top is not red");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(painted(&s, "B", round).as_deref(), Some("#ff0000"), "back with its round");
+
+    for moved in [None, Some(20.3)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        let circle = run(&mut s, "sketch.circle.center", json!({"center": [20, 10], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 4, "body_name": "B", "profiles": [{"point": [1, 1]}]}));
+        run(&mut s, "appearance.assign", json!({"faces": [[15, 10, 2]], "color": "#ff0000"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.delete", json!({"entities": circle["curves"]}));
+        if let Some(x) = moved {
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 5}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        match moved {
+            Some(x) => assert_eq!(painted(&s, "B", [x - 5.0, 10.0, 2.0]).as_deref(), Some("#ff0000"), "the wall drawn again"),
+            None => assert_eq!(looks(&mut s), 0, "the hole is gone, and the top is not red"),
+        }
+    }
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]
