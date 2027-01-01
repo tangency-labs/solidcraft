@@ -78,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrence.move's to_matrix} (one component placed once per pose, no joints: many copies in one undo step and one evaluation); \
          parent?: component id|name the new part goes inside (default: the active component; point and placements are in its frame); \
          flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow, washer_large: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow, washer_large: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); standard?: another standard this part is the same in (parts.library: same_as), such as \"DIN 912\" for ISO 4762; the name and part number then carry it; grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); offset?: mm or an expression, with at or picks: how far the part is moved out of the face along its hole, negative into it; auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -165,23 +165,55 @@ const FAMILIES: &[(&str, &str, &str)] = &[
 /// near or substitute part. Insert Part lists them under the part. A standard whose equivalence we
 /// could not confirm is left out.
 const SAME_AS: &[(&str, &[&str])] = &[
-    ("socket_head_cap_screw", &["DIN 912", "GB/T 70.1", "JIS B 1176", "AS 1420", "IS 2269"]),
-    ("button_head_cap_screw", &["GB/T 70.2"]),
-    ("countersunk_socket_screw", &["GB/T 70.3"]),
-    ("pan_head_screw", &["GB/T 818"]),
-    ("hex_bolt", &["GB/T 5782", "GB/T 5783", "JIS B 1180", "AS 1110", "IS 1364-1"]),
-    ("hex_nut", &["GB/T 6170", "JIS B 1181", "AS 1112.1"]),
-    ("hex_nut_thin", &["GB/T 6172.1"]),
-    ("washer", &["GB/T 97.1"]),
-    ("washer_narrow", &["GB/T 848"]),
-    ("washer_large", &["GB/T 96.1"]),
-    ("washer_extra_large", &["GB/T 5287"]),
-    ("set_screw", &["DIN 913", "GB/T 77"]),
-    ("set_screw_cone", &["DIN 914", "GB/T 78"]),
-    ("set_screw_dog", &["DIN 915", "GB/T 79"]),
-    ("dowel_pin", &["DIN 6325", "GB/T 119.2"]),
-    ("parallel_pin_unhardened", &["DIN 7", "GB/T 119.1"]),
+    ("socket_head_cap_screw", &["DIN 912", "GB/T 70.1", "JIS B 1176", "AS 1420", "IS 2269", "BS EN ISO 4762"]),
+    ("button_head_cap_screw", &["GB/T 70.2", "BS EN ISO 7380-1"]),
+    ("countersunk_socket_screw", &["GB/T 70.3", "BS EN ISO 10642"]),
+    ("pan_head_screw", &["GB/T 818", "BS EN ISO 7045"]),
+    ("hex_bolt", &["GB/T 5782", "GB/T 5783", "JIS B 1180", "AS 1110", "IS 1364-1", "BS EN ISO 4014", "BS EN ISO 4017"]),
+    ("hex_nut", &["GB/T 6170", "JIS B 1181", "AS 1112.1", "BS EN ISO 4032"]),
+    ("hex_nut_thin", &["GB/T 6172.1", "BS EN ISO 4035"]),
+    ("washer", &["GB/T 97.1", "BS EN ISO 7089"]),
+    ("washer_narrow", &["GB/T 848", "BS EN ISO 7092"]),
+    ("washer_large", &["GB/T 96.1", "BS EN ISO 7093-1"]),
+    ("washer_extra_large", &["GB/T 5287", "BS EN ISO 7094"]),
+    ("set_screw", &["DIN 913", "GB/T 77", "BS EN ISO 4026"]),
+    ("set_screw_cone", &["DIN 914", "GB/T 78", "BS EN ISO 4027"]),
+    ("set_screw_dog", &["DIN 915", "GB/T 79", "BS EN ISO 4028"]),
+    ("dowel_pin", &["DIN 6325", "GB/T 119.2", "BS EN ISO 8734"]),
+    ("parallel_pin_unhardened", &["DIN 7", "GB/T 119.1", "BS EN ISO 2338"]),
 ];
+
+/// `standard` as a call gives it, as the library spells it: one of the family's [`SAME_AS`] numbers,
+/// in any case and spacing. None when left out. These standards have no fine pitch here.
+fn standard_param(p: &Value, cmd: &str, family: &str, size: &str) -> Result<Option<&'static str>> {
+    let asked = match p.get("standard") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err(bad(cmd, "`standard` must be text")),
+    };
+    let found = listed_standard(family, asked)
+        .ok_or_else(|| bad(cmd, format!("`{asked}` is not a standard this family is the same part in (parts.library: same_as)")))?;
+    if part_thread(family, size).is_some_and(|t| t.fine) {
+        return Err(bad(cmd, "`standard` is for the coarse thread: leave it out with a fine pitch"));
+    }
+    Ok(Some(found))
+}
+
+/// The family's [`SAME_AS`] number that `asked` spells, ignoring case and spaces.
+fn listed_standard(family: &str, asked: &str) -> Option<&'static str> {
+    let plain = |s: &str| s.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()).collect::<String>();
+    let wanted = plain(asked);
+    SAME_AS.iter().find(|r| r.0 == family)?.1.iter().copied().find(|s| plain(s) == wanted)
+}
+
+/// [`part_name`] with the standard asked for, as the part's name carries it: `SHCS DIN 912 M6x20`.
+fn named_in(family: &str, size: &str, sh: &Shape, standard: Option<&str>) -> String {
+    let name = part_name(family, size, sh);
+    match (standard, name.strip_prefix(label(family))) {
+        (Some(standard), Some(rest)) => format!("{} {standard}{rest}", label(family)),
+        _ => name,
+    }
+}
 
 /// The ids other than a family's own that `parts.insert` and `parts.library` take for it: the
 /// standards' names and a common one, as (alias, family).
@@ -3198,7 +3230,7 @@ fn part_name(family: &str, size: &str, sh: &Shape) -> String {
 /// bearing's designation, and the family's name with the size. A hex bolt is ISO 4017 (threaded to
 /// the head) unless its modelled thread leaves a plain shank under the head: that one is ISO 4014.
 /// With a fine pitch they are ISO 8676 and ISO 8765, a cap screw ISO 12474 and a nut ISO 8673.
-fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, String) {
+fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode, asked: Option<&str>) -> (String, String) {
     let off_standard = off_standard(family, size);
     let fine = part_thread(family, size).is_some_and(|t| t.fine);
     let size = match sh {
@@ -3264,6 +3296,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         _ => "",
     };
     let name = FAMILIES.iter().find(|f| f.0 == family).map_or("Part", |f| f.1);
+    let standard = asked.unwrap_or(standard);
     let part_number = if standard.is_empty() || off_standard { size.clone() } else { format!("{standard} {size}{series}") };
     (part_number, format!("{name} {size}"))
 }
@@ -3618,6 +3651,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let hardness = hardness_param(p, cmd, &family)?;
     let property_class = property_class_param(p, cmd, &family, &sh)?;
     let grade = grade_param(p, cmd, &family)?;
+    let standard = standard_param(p, cmd, &family, &size)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
     let mut auto = stack::Opts::parse(p, cmd)?;
@@ -3721,8 +3755,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The material is part of what the part is called, so a design's tree says what it is made of.
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| match grade {
-        Some(grade) => format!("{} {grade}", part_name(&family, &size, &sh)),
-        None => part_name(&family, &size, &sh),
+        Some(grade) => format!("{} {grade}", named_in(&family, &size, &sh, standard)),
+        None => named_in(&family, &size, &sh, standard),
     });
     let active = s.active_component;
     // Hardware is fitted to other parts: it starts free even as the design's first part (#2804).
@@ -3748,8 +3782,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
-    set_identity(s, comp, identity(&family, &size, &sh, mode), None);
-    set_part_properties(s, comp, hardness, property_class, grade);
+    set_identity(s, comp, identity(&family, &size, &sh, mode, standard), None);
+    set_part_properties(s, comp, hardness, property_class, grade, standard);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
         component: comp,
@@ -3922,10 +3956,17 @@ fn property_class_param(p: &Value, cmd: &str, family: &str, sh: &Shape) -> Resul
 
 /// Save a standard part's hardness class and property class as its part properties: an object
 /// under [`PART_PROPERTIES`] in its component's metadata. Nothing is saved when neither is given.
-fn set_part_properties(s: &mut Session, comp: u64, hardness: Option<&str>, property_class: Option<&str>, grade: Option<&str>) {
+fn set_part_properties(
+    s: &mut Session,
+    comp: u64,
+    hardness: Option<&str>,
+    property_class: Option<&str>,
+    grade: Option<&str>,
+    standard: Option<&str>,
+) {
     use solidcraft_doc::metadata::Owner;
     let mut props = serde_json::Map::new();
-    for (key, value) in [("hardness_class", hardness), ("property_class", property_class), ("grade", grade)] {
+    for (key, value) in [("hardness_class", hardness), ("property_class", property_class), ("grade", grade), ("standard", standard)] {
         if let Some(v) = value {
             props.insert(key.to_string(), Value::String(v.to_string()));
         }
@@ -5408,6 +5449,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let same_diameter = same_size || nominal(&size).is_some_and(|n| nominal(&part.size) == Some(n));
     let length = length_param(p, cmd)?.or(if same_diameter { part.length } else { None });
+    // The standard it was inserted under stays with it, but a fine pitch is not in that standard.
+    let had = part_property(s, comp, "standard").and_then(|had| listed_standard(&part.family, &had));
+    let standard = had.filter(|_| !part_thread(&part.family, &size).is_some_and(|t| t.fine));
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
@@ -5440,11 +5484,11 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     // A graded part carries its grade in its name, so the default it is compared with does too.
     let grade = part_property(s, comp, "grade");
-    let named = |size: &str, sh: &Shape| match &grade {
-        Some(g) => format!("{} {g}", part_name(&part.family, size, sh)),
-        None => part_name(&part.family, size, sh),
+    let named = |size: &str, sh: &Shape, standard: Option<&str>| match &grade {
+        Some(g) => format!("{} {g}", named_in(&part.family, size, sh, standard)),
+        None => named_in(&part.family, size, sh, standard),
     };
-    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
+    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old, had));
     let copy_number = match (&old_name, &old_default) {
         (Some(name), Some(default)) => name.strip_prefix(default.as_str()).filter(|rest| is_copy_number(default, rest)),
         _ => None,
@@ -5496,9 +5540,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let default_name = named(&size, &sh);
-    let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
-    set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
+    let default_name = named(&size, &sh, standard);
+    let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part), had));
+    set_identity(s, comp, identity(&part.family, &size, &sh, mode, standard), was);
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });

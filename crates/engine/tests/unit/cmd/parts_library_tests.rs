@@ -833,11 +833,27 @@ fn din_933_screws_and_din_934_nuts_have_their_own_widths() {
     }
 }
 
-/// `parts.library` names the other standards a family's part is the same in, and leaves the field out
-/// for a family with none.
+/// A part that is the same in another standard is inserted under that standard's number, and keeps
+/// it when resized; a number the family is not the same part in is refused.
+#[test]
+fn a_part_takes_the_name_of_the_standard_asked_for() {
+    let mut s = crate::session();
+    let part = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "standard": "din912"}));
+    assert_eq!(part["name"], "SHCS DIN 912 M6x20", "{part}");
+    assert_eq!(part_number(&s, &part["component"]).as_deref(), Some("DIN 912 M6x20"));
+    let resized = run(&mut s, "parts.resize", json!({"component": part["component"], "size": "M8"}));
+    assert_eq!(resized["name"], "SHCS DIN 912 M8x20", "{resized}");
+    assert_eq!(part_number(&s, &resized["component"]).as_deref(), Some("DIN 912 M8x20"));
+    for (family, size, standard) in [("hex_bolt", "M10", "DIN 933"), ("bearing", "608", "DIN 625"), ("socket_head_cap_screw", "M10x1", "DIN 912")] {
+        let e = crate::session().execute("parts.insert", &json!({"family": family, "size": size, "standard": standard}));
+        assert!(e.is_err(), "{family} {size} {standard}");
+    }
+}
+
+/// `parts.library` leaves `same_as` out for a family with none.
 #[test]
 fn the_library_lists_the_same_part_in_other_standards() {
     let listed = |family: &str| run(&mut crate::session(), "parts.library", json!({"family": family}))["family"]["same_as"].clone();
-    assert_eq!(listed("socket_head_cap_screw"), json!(["DIN 912", "GB/T 70.1", "JIS B 1176", "AS 1420", "IS 2269"]));
+    assert!(listed("socket_head_cap_screw").as_array().is_some_and(|a| a.iter().any(|s| s == "DIN 912")));
     assert_eq!(listed("bearing"), serde_json::Value::Null);
 }

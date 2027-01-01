@@ -50,6 +50,10 @@ pub struct PartsInsertParams {
     #[serde(default, deserialize_with = "length")]
     #[schemars(schema_with = "length_schema")]
     pub length: Option<f64>,
+    /// Another standard the part is the same in, one of the family's `same_as` (`DIN 912` for
+    /// ISO 4762): the name and part number carry it. Left out: the family's own standard.
+    #[serde(default)]
+    pub standard: Option<String>,
     #[serde(default)]
     pub at: Option<HolePicks>,
     /// Structured face or edge selections on bore walls, countersinks, their rims, or flat faces

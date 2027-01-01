@@ -122,6 +122,8 @@ pub struct Pt {
     /// The first pick was looked at for a size (`parts.hole_size`): asked once, so a hole no size
     /// fits is not asked about frame after frame, and a Length the person picks stays.
     pub looked: bool,
+    /// The standard it is named by: 0 the family's own, else the entry of its `same_as` before it.
+    pub standard: usize,
     /// Index into the family's materials (none: its first, the default).
     pub grade: Option<usize>,
     /// The person chose the size (in the gallery's search or in the Size list), so a picked hole
@@ -149,6 +151,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         from_gallery: false,
         hole: None,
         looked: false,
+        standard: 0,
         grade: None,
         sized: false,
     };
@@ -212,6 +215,12 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     let mut p = pitched_recipe(f, k.size, k.pitch, k.length, &k.typed_length, scale).ok_or("pick a size")?;
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
+    }
+    // A fine pitch is only in the family's own standard.
+    if k.pitch == 0
+        && let Some(standard) = k.standard.checked_sub(1).and_then(|i| f.same_as.get(i))
+    {
+        p["standard"] = json!(standard);
     }
     // The list always shows a material, so every part inserted here is named with it.
     if let Some(grade) = f.materials.get(k.grade.unwrap_or(0)) {
@@ -515,6 +524,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
             fields.push(Field::error_status("pt_len_unread", tr!("parts.length_unread")));
         }
     }
+    // The same part by another standard's number, which its name and part number then carry.
+    let standards: Vec<&str> = std::iter::once(f.standard.as_str()).chain(f.same_as.iter().map(String::as_str)).collect();
+    let mut standard = k.standard.min(f.same_as.len());
+    if !f.same_as.is_empty() && pitch == 0 {
+        fields.push(Field::choice("pt_standard", "Standard", &mut standard, &standards));
+    }
     // What it is made of, for a family that comes in materials: a bearing is bought as a unit.
     let materials: Vec<&str> = f.materials.iter().map(String::as_str).collect();
     let mut grade = k.grade.unwrap_or(0).min(materials.len().saturating_sub(1));
@@ -548,9 +563,6 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         })
         .collect();
     fields.extend(dimensions.iter().map(|(key, label, value)| Field::value(key, label, value)));
-    if !f.same_as.is_empty() {
-        fields.push(Field::hint("parts_same_as", tr!("parts.same_as", standards = f.same_as.join(", "))));
-    }
     if row.is_some_and(|row| row.get("in_standard") == Some(&Value::Bool(false))) {
         fields.push(Field::hint("parts_not_in_standard", tr!("parts.size_not_in_standard")));
     }
@@ -578,6 +590,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         k.pitch = 0;
         k.length = selected_length(next, k.size, None);
         k.modeled &= next.threaded;
+        k.standard = 0;
         // Another family comes in another set of materials: its default.
         k.grade = None;
     } else if size != k.size && size < f.sizes.len() {
@@ -590,6 +603,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         k.sized |= pitch != k.pitch;
         k.pitch = pitch;
         k.length = selected_length(f, k.size, Some(length));
+    }
+    if next_family.is_none() {
+        k.standard = standard;
     }
     if next_family.is_none() && grade != k.grade.unwrap_or(0) && grade < materials.len() {
         k.grade = Some(grade);
