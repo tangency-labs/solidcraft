@@ -19,17 +19,16 @@ const ACCURACY: f64 = solidcraft_smlib::MEASURE_ACCURACY;
 /// measured from its triangles, exactly.
 pub fn measure(b: &Body) -> Result<BodyMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure");
-    if let Some(mb) = &b.mesh {
+    if let (Some(mb), Some(mm)) = (&b.mesh, mesh_mass(b)) {
         // Exact for a mesh body; topology counts are facets, sides and vertices.
-        let (mm, bbox) = mb.measure();
-        let edges = mb.edge_count();
+        let edges = b.triangle_mesh().map_or(0, |(_, triangles)| cad_geom::mesh_sides::count_sides(triangles, b.is_closed_mesh()));
         let (nf, nv) = (mb.face_count(), mb.vertex_count());
         let merged = TopoCounts { faces: nf, edges, vertices: nv, face_types: [("mesh".to_string(), nf)].into_iter().collect() };
         return Ok(BodyMeasure {
             volume: mm.volume,
             area: mm.area,
             centroid: mm.centroid,
-            bbox,
+            bbox: mm.bbox,
             faces: nf,
             edges,
             vertices: nv,
@@ -58,23 +57,30 @@ pub fn measure(b: &Body) -> Result<BodyMeasure> {
 /// Maximum worker threads used by [`measure_many`] and [`measure_mass_many`].
 const MEASURE_THREADS: usize = 16;
 
+/// A mesh body's volume, area, centre and box, from its triangles; `None` for any other body.
+fn mesh_mass(b: &Body) -> Option<MassMeasure> {
+    let (points, triangles) = b.triangle_mesh()?;
+    let bbox = cad_geom::mass::corner_bounds(points, triangles);
+    let m = cad_geom::mass::surface_measure(points, triangles, b.is_closed_mesh());
+    Some(MassMeasure {
+        volume: m.volume,
+        area: m.area,
+        centroid: m.centroid.unwrap_or_else(|| bbox.center()),
+        bbox,
+        inertia: None,
+        measured_by: "mesh",
+        notes: Vec::new(),
+    })
+}
+
 /// [`measure`]'s volume, area, centre and box alone (for callers that need no topology counts,
 /// such as an interference check). SMLib's `(volume, area, centroid)` integration is cached per
 /// record so repeated measurements (such as `assembly.bom` followed by `component.properties`)
 /// reuse it without re-integrating.
 pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure_mass");
-    if let Some(mb) = &b.mesh {
-        let (mm, bbox) = mb.measure();
-        return Ok(MassMeasure {
-            volume: mm.volume,
-            area: mm.area,
-            centroid: mm.centroid,
-            bbox,
-            inertia: None,
-            measured_by: "mesh",
-            notes: Vec::new(),
-        });
+    if let Some(m) = mesh_mass(b) {
+        return Ok(m);
     }
     // A body another kernel holds (not solidcore's own form behind the loopback): its kernel's
     // integration, when it gives one.
@@ -950,6 +956,46 @@ mod tests {
             assert_eq!(a.merged, b.merged, "merged counts mismatch at {i}");
             assert_eq!(a.measured_by, b.measured_by, "measured_by mismatch at {i}");
             assert_eq!(a.notes, b.notes, "notes mismatch at {i}");
+        }
+    }
+
+    /// A mesh body measures, to the bit, what its display mesh with a vertex of its own at every
+    /// corner does, and its sides are counted once each: a closed body here and far away, an open
+    /// one, one with a vertex no triangle uses, a flat one and one of a single triangle.
+    #[test]
+    fn a_mesh_body_measures_as_its_display_mesh() {
+        let grid = |far: f64, lift: f64| -> Vec<Vec3> {
+            (0..36)
+                .map(|i| (f64::from(i % 6), f64::from(i / 6)))
+                .map(|(x, y)| Vec3::new(far + x * 1.1, y * 0.7, lift * (x * y * 0.37 - x * x * 0.11)))
+                .collect()
+        };
+        let sheet: Vec<[u32; 3]> = (0..25).map(|i| i / 5 * 6 + i % 5).flat_map(|i| [[i, i + 1, i + 7], [i, i + 7, i + 6]]).collect();
+        let corners = |far: f64| [[0., 0., 0.], [3., 0., 0.1], [0., 2., 0.], [0.3, 0.2, 5.]].map(|[x, y, z]| Vec3::new(far + x, y, z));
+        let solid = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let mut spare = corners(0.0).to_vec();
+        spare.push(Vec3::new(50.0, 50.0, 50.0));
+        let meshes: [(Vec<Vec3>, &[[u32; 3]], usize); 7] = [
+            (corners(0.0).to_vec(), &solid, 6),
+            (corners(1e6).to_vec(), &solid, 6),
+            (corners(0.0).to_vec(), &solid[1..], 6),
+            (spare, &solid, 6),
+            (grid(0.0, 1.0), &sheet, 85),
+            (grid(1e5, 0.0), &sheet, 85),
+            (corners(0.0).to_vec(), &solid[..1], 3),
+        ];
+        for (k, (positions, triangles, sides)) in meshes.into_iter().enumerate() {
+            let body = crate::mesh_body(&positions, triangles).unwrap();
+            let mesh = body.mesh.as_ref().unwrap();
+            assert_eq!(mesh.closed, [0, 1, 3].contains(&k), "mesh {k}");
+            let (display, whole, mass) = (mesh.to_mesh(), measure(&body).unwrap(), measure_mass(&body).unwrap());
+            let bits = |volume: f64, area: f64, c: Vec3| [volume, area, c.x, c.y, c.z].map(f64::to_bits);
+            let expected = display.measure();
+            let expected = bits(expected.volume, expected.area, expected.centroid);
+            assert_eq!(bits(whole.volume, whole.area, whole.centroid), expected, "mesh {k}");
+            assert_eq!(bits(mass.volume, mass.area, mass.centroid), expected, "mesh {k}");
+            assert_eq!((whole.bbox, mass.bbox), (display.bounds(), display.bounds()), "mesh {k}");
+            assert_eq!(whole.edges, sides, "mesh {k}");
         }
     }
 

@@ -91,7 +91,6 @@ pub use mesh::MeshMeasure;
 pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
-pub use mesh::measure_triangles;
 pub use mesh::weld_distance;
 pub use solidcore_nurbs::Grid;
 pub use solidcraft_math::Aabb2;

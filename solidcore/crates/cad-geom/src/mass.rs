@@ -4,6 +4,7 @@
 //! application that measures a mesh without a kernel run one implementation. The arithmetic is
 //! the kernel's, operation for operation; solidcore's mesh tests still cover it.
 
+use crate::Aabb3;
 use crate::hash::BitsMap;
 use crate::mesh_sides::for_each_side;
 use crate::vec_geom::Vec3Geom as _;
@@ -168,7 +169,7 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
 
 /// [`closed_surface_volume`] of a surface the caller knows to be closed, which is not looked at
 /// again. Of an open one the result means nothing: it depends on the first triangle.
-pub fn known_closed_volume<P: Copy + Into<[f64; 3]>>(
+fn known_closed_volume<P: Copy + Into<[f64; 3]>>(
     points: &[P],
     triangles: &[[u32; 3]],
 ) -> Option<(f64, Option<[f64; 3]>)> {
@@ -207,40 +208,98 @@ pub fn known_closed_volume<P: Copy + Into<[f64; 3]>>(
 }
 
 /// Whether every side of the triangles is met as often one way round as the other, once their
-/// corners are matched by position. A triangle with a missing vertex is left out.
+/// corners are matched by position. A triangle with a missing vertex is left out. The work grows
+/// with the triangles, however many points no triangle names.
 fn closes_by_position<P: Copy + Into<[f64; 3]>>(points: &[P], triangles: &[[u32; 3]]) -> bool {
-    let mut first = BitsMap::<[u64; 3], u32>::with_capacity_and_hasher(
-        points.len(),
-        BuildHasherDefault::default(),
-    );
-    let mut count = 0u32;
-    // Numbered as they come: `+ 0.0` turns -0 into 0, so both are one position.
-    let place: Vec<u32> = points
-        .iter()
-        .map(|&p| {
-            let p: [f64; 3] = p.into();
-            *first
+    let most = points.len().min(triangles.len().saturating_mul(3));
+    let mut numbers =
+        BitsMap::<[u64; 3], u32>::with_capacity_and_hasher(most, BuildHasherDefault::default());
+    // Each point's position, numbered from 1 as the corners come to it; 0 before that.
+    let mut place = vec![0u32; points.len()];
+    let mut number = |i: u32| -> Option<u32> {
+        let (p, place) = (points.get(i as usize)?, place.get_mut(i as usize)?);
+        if *place == 0 {
+            let p: [f64; 3] = (*p).into();
+            let next = u32::try_from(numbers.len() + 1).ok()?;
+            // `+ 0.0` turns -0 into 0, so both are one position.
+            *place = *numbers
                 .entry(p.map(|v| (v + 0.0).to_bits()))
-                .or_insert_with(|| {
-                    count = count.saturating_add(1);
-                    count - 1
-                })
-        })
-        .collect();
-    drop(first);
+                .or_insert(next);
+        }
+        Some(*place)
+    };
     let placed: Vec<[u32; 3]> = triangles
         .iter()
-        .filter_map(|t| {
-            let [a, b, c] = t.map(|i| place.get(i as usize).copied());
-            Some([a?, b?, c?])
-        })
+        .filter(|t| t.iter().all(|&i| (i as usize) < points.len()))
+        .filter_map(|&[a, b, c]| Some([number(a)?, number(b)?, number(c)?]))
         .collect();
     let mut closes = true;
-    for_each_side(count as usize, &placed, |side| {
+    for_each_side(numbers.len() + 1, &placed, |side| {
         // A side of no length runs both ways at once.
         closes &= side.low == side.high || side.up.count == side.down.count;
     });
     closes
+}
+
+/// What the triangles of a surface measure ([`surface_measure`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceMeasure {
+    /// The signed volume: negative when a closed surface faces inwards.
+    pub volume: f64,
+    /// The area of the triangles.
+    pub area: f64,
+    /// The centre of the volume, or `None` where the volume is too small to place one.
+    pub centroid: Option<Vec3>,
+}
+
+/// Volume, area and centre of volume of the `triangles` on `points`. `closed`: the caller knows
+/// that they close, so it is not worked out from their positions. A triangle with a missing vertex
+/// is left out.
+///
+/// A closed surface's volume and centre come from a point on it, so they don't lose to rounding far
+/// from the origin. An open one's volume depends on the point it is measured from, so it keeps the
+/// coordinate origin: one that measures inside out from there still does.
+pub fn surface_measure(points: &[Vec3], triangles: &[[u32; 3]], closed: bool) -> SurfaceMeasure {
+    let (mut six, mut area, mut first) = (0.0, 0.0, Vec3::ZERO);
+    for t in triangles {
+        let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
+            continue;
+        };
+        let det = a.dot(b.cross(c));
+        six += det;
+        first += (a + b + c) * det;
+        area += (b - a).cross(c - a).len() * 0.5;
+    }
+    let of_closed = if closed {
+        known_closed_volume(points, triangles)
+    } else {
+        closed_surface_volume(points, triangles)
+    };
+    match of_closed {
+        Some((volume, centroid)) => SurfaceMeasure {
+            volume,
+            area,
+            centroid: centroid.map(Vec3::from),
+        },
+        None => SurfaceMeasure {
+            volume: six / 6.0,
+            area,
+            centroid: (six.abs() > 1e-12).then(|| first / (4.0 * six)),
+        },
+    }
+}
+
+/// The box of the corners of `triangles`: a point that no triangle names is no part of it.
+pub fn corner_bounds(points: &[Vec3], triangles: &[[u32; 3]]) -> Aabb3 {
+    let mut bounds = Aabb3::EMPTY;
+    for t in triangles {
+        if let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) {
+            for p in [a, b, c] {
+                bounds.add(*p);
+            }
+        }
+    }
+    bounds
 }
 
 /// The moment of inertia about the line through `origin` along `direction` (any length, either
@@ -441,6 +500,30 @@ mod tests {
             }
         }
         assert!(closed > 100 && open > 100, "{closed} closed, {open} open");
+    }
+
+    /// Points that no triangle names are not looked at: a few triangles among a million points are
+    /// closed or open as they are on their own.
+    #[test]
+    fn points_no_triangle_names_are_not_read() {
+        /// A point that counts how often it is read.
+        #[derive(Clone, Copy)]
+        struct Read<'a>([f64; 3], &'a std::cell::Cell<usize>);
+        impl From<Read<'_>> for [f64; 3] {
+            fn from(p: Read<'_>) -> [f64; 3] {
+                p.1.set(p.1.get() + 1);
+                p.0
+            }
+        }
+        let (corners, triangles) = cube();
+        let reads = std::cell::Cell::new(0);
+        let mut points: Vec<_> = corners.iter().map(|&p| Read(p, &reads)).collect();
+        points.resize(1_000_000, Read([7.0; 3], &reads));
+        for (triangles, closed) in [(&triangles[..], true), (&triangles[1..], false)] {
+            reads.set(0);
+            assert_eq!(super::closes_by_position(&points, triangles), closed);
+            assert_eq!(reads.get(), 8, "each corner once");
+        }
     }
 
     /// Unwelded vertices that differ only by `-0.0` vs `+0.0` still represent the same shared

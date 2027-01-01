@@ -215,32 +215,6 @@ pub struct MeshMeasure {
     pub centroid: Vec3,
 }
 
-/// [`MeshGeom::measure`] of `triangles` on shared `positions`, with no mesh built for it. `closed`:
-/// the caller knows that they close, so it is not worked out from their positions. `bounds` is
-/// their box, whose middle stands in for a centre that the volume does not give.
-pub fn measure_triangles(positions: &[Vec3], triangles: &[[u32; 3]], closed: bool, bounds: impl Fn() -> Aabb3) -> MeshMeasure {
-    let (mut v6, mut area, mut c) = (0.0, 0.0, Vec3::ZERO);
-    for t in triangles {
-        let [Some(a), Some(b), Some(cc)] = t.map(|i| positions.get(i as usize).copied()) else { continue };
-        let d = a.dot(b.cross(cc));
-        v6 += d;
-        c += (a + b + cc) * d;
-        area += (b - a).cross(cc - a).len() * 0.5;
-    }
-    // A closed mesh's volume and centre come from a point on it, so they don't lose to
-    // rounding far from the origin. An open mesh's volume depends on the point it is measured
-    // from, so it keeps the coordinate origin: one that measures inside out from there still
-    // does, and its mass stays unknown.
-    let volume_of = if closed { cad_geom::mass::known_closed_volume } else { cad_geom::mass::closed_surface_volume };
-    if let Some((volume, centroid)) = volume_of(positions, triangles) {
-        let centroid = centroid.map_or_else(|| bounds().center(), Vec3::from);
-        return MeshMeasure { volume, area, centroid };
-    }
-    let volume = v6 / 6.0;
-    let centroid = if v6.abs() > 1e-12 { c / (4.0 * v6) } else { bounds().center() };
-    MeshMeasure { volume, area, centroid }
-}
-
 /// Volume, centroid and inertia tensor of a closed mesh at unit density: the inertia is about
 /// the centroid, in the mesh's axes (times a density, mass and inertia in that density's units).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -656,7 +630,8 @@ impl MeshGeom for Mesh {
     }
 
     fn measure(&self) -> MeshMeasure {
-        measure_triangles(&self.positions, self.triangle_indices(), false, || self.bounds())
+        let m = cad_geom::mass::surface_measure(&self.positions, self.triangle_indices(), false);
+        MeshMeasure { volume: m.volume, area: m.area, centroid: m.centroid.unwrap_or_else(|| self.bounds().center()) }
     }
 
     fn append(&mut self, o: &Mesh, face_offset: u32) {

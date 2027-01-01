@@ -3,6 +3,8 @@
 //! the bucket of its lowest vertex, and only the few in one bucket are compared, so a mesh of a
 //! million triangles is walked almost in memory order, whatever its indices are.
 
+use crate::hash::BitsSet;
+
 /// A side used by one or more triangles: the triangles that run it from its lower to its higher
 /// vertex, and those that run it the other way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +93,21 @@ pub fn for_each_side(vertices: usize, triangles: &[[u32; 3]], mut each: impl FnM
             }
         },
     );
+}
+
+/// How many distinct sides `triangles` have. `closed`: the caller knows that each side has exactly
+/// two triangles, so that there are three sides for every two of them.
+pub fn count_sides(triangles: &[[u32; 3]], closed: bool) -> usize {
+    if closed {
+        return triangles.len() / 2 * 3;
+    }
+    let mut sides = BitsSet::<u64>::default();
+    for &[a, b, c] in triangles {
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            sides.insert((u64::from(a.min(b)) << 32) | u64::from(a.max(b)));
+        }
+    }
+    sides.len()
 }
 
 /// Calls `each` with the indices, ascending, of every two or more of `triangles` on the same three
@@ -209,6 +226,7 @@ mod tests {
             }
             let mut found = Vec::new();
             for_each_side(vertices, &triangles, |side| found.push(side));
+            assert_eq!(count_sides(&triangles, false), expected.len());
             assert_eq!(
                 found.iter().map(|s| (s.low, s.high)).collect::<Vec<_>>(),
                 expected.keys().copied().collect::<Vec<_>>()
