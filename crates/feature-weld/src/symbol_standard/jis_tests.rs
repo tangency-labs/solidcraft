@@ -5,7 +5,7 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_geom::paper::Item;
 
 fn side(kind: Kind, size: Option<Size>) -> WeldSide {
-    WeldSide { kind, size, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
+    WeldSide { kind, size, groove_depth_mm: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
 }
 
 fn row(side: WeldSide, length_mm: Option<f64>, count: u16, pitch_mm: f64, staggered: bool) -> WeldSide {

@@ -143,6 +143,15 @@ impl Kind {
         )
     }
 
+    /// A groove cut into the plates' edges, so with a depth of its own: not a square groove, nor
+    /// a flare one, which lies between the parts' own round faces.
+    fn is_prepared(self) -> bool {
+        matches!(
+            self,
+            Self::SingleVButt | Self::SingleBevelButt | Self::VBroadRootButt | Self::BevelBroadRootButt | Self::SingleUButt | Self::SingleJButt
+        )
+    }
+
     /// The kinds that take one plain size (a diameter, a width, a thickness).
     pub(crate) fn takes_nominal(self) -> bool {
         matches!(
@@ -349,6 +358,15 @@ pub struct WeldSide {
     /// left, and `contour` is then its face's. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fillet: Option<Size>,
+    /// How deep a groove is cut into the plates (depth of groove, or depth of bevel), beside the
+    /// depth its weld reaches ([`Size::ButtPenetration`]), which may be more or less. Only AWS
+    /// writes it, left of the weld size: `10(16)` (Althouse et al., Modern Welding, 12th ed., Figs.
+    /// 3-21 and 3-30, which letter the two S(E); AWS A2.4:2012 letters them D(S), its Foreword).
+    /// Given with the symbol, never worked out from a weld's settings. Left out of the file when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
+    pub groove_depth_mm: Option<f64>,
 }
 
 impl WeldSide {
@@ -357,6 +375,11 @@ impl WeldSide {
             dimension(fillet.value())?;
             require(self.kind.is_butt(), "a fillet is laid over a groove weld")?;
             require(matches!(fillet, Size::Leg(_) | Size::Throat(_)), "a fillet over a groove is given by its leg or its throat")?;
+        }
+        if let Some(depth) = self.groove_depth_mm {
+            dimension(depth)?;
+            require(self.kind.is_prepared(), "a groove depth belongs to a V, bevel, U or J groove weld")?;
+            require(matches!(self.size, Some(Size::ButtPenetration(_))), "a groove depth needs the groove weld's size beside it")?;
         }
         if let Some(gap) = self.gap_mm {
             dimension(gap)?;
@@ -515,6 +538,7 @@ impl Weld {
             side.fillet = side.fillet.map(|size| size.map(&f));
             side.length_mm = side.length_mm.map(&f);
             side.gap_mm = side.gap_mm.map(&f);
+            side.groove_depth_mm = side.groove_depth_mm.map(&f);
             side.intermittent = side.intermittent.map(|row| Intermittent { pitch_mm: f(row.pitch_mm), ..row });
         }
         note
@@ -609,6 +633,26 @@ impl Weld {
         if back_run_after { vec![groove, run] } else { vec![run, groove] }
     }
 
+    /// The groove depths given with this symbol, [the arrow side's, the other side's], each with the
+    /// groove it was given for: what a symbol built from a weld's settings has not
+    /// ([`Self::keep_groove_depths`]).
+    pub fn groove_depths(&self) -> [Option<(Kind, f64)>; 2] {
+        [&self.arrow_side, &self.other_side].map(|side| side.as_ref().and_then(|s| s.groove_depth_mm.map(|depth| (s.kind, depth))))
+    }
+
+    /// Give this symbol, built again from its weld's edited settings, the groove depths of the one
+    /// before ([`Self::groove_depths`]): on each side that is still the same groove with a weld size.
+    pub fn keep_groove_depths(&mut self, given: [Option<(Kind, f64)>; 2]) {
+        for (side, given) in [&mut self.arrow_side, &mut self.other_side].into_iter().zip(given) {
+            if let (Some(side), Some((kind, depth))) = (side, given)
+                && side.kind == kind
+                && matches!(side.size, Some(Size::ButtPenetration(_)))
+            {
+                side.groove_depth_mm = Some(depth);
+            }
+        }
+    }
+
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
@@ -673,6 +717,9 @@ impl Weld {
                     if let Size::Hole { depth_mm: Some(depth), .. } = size {
                         text.push_str(&format!(", depth of filling={depth} mm"));
                     }
+                }
+                if let Some(depth) = s.groove_depth_mm {
+                    text.push_str(&format!(", groove depth={depth} mm"));
                 }
                 if let Some(gap) = s.gap_mm {
                     text.push_str(&format!(", root gap={gap} mm"));
@@ -1054,7 +1101,9 @@ impl Weld {
         let Style { height_mm: h, width_mm: d } = style;
         let standard = convention.standard();
         let g = h * standard.sign_scale;
-        let symmetric = self.arrow_side.is_some() && self.arrow_side == self.other_side;
+        // (ISO writes no groove depth, so one never tells two sides apart there)
+        let written = |side: &Option<WeldSide>| side.clone().map(|s| WeldSide { groove_depth_mm: None, ..s });
+        let symmetric = self.arrow_side.is_some() && written(&self.arrow_side) == written(&self.other_side);
         // a weld between the sheets sits on the middle of the line: it names no side
         let sided = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|s| !s.kind.is_centred());
         // how far the dashed line runs from the other one, where it is drawn
@@ -1068,7 +1117,14 @@ impl Weld {
                 let size = if s.kind == Kind::Plug && matches!(s.size, Some(Size::Nominal(_))) { String::new() } else { size };
                 let over = match s.fillet {
                     Some(size) => {
-                        let fillet = WeldSide { kind: Kind::Fillet, size: Some(size), length_mm: None, intermittent: None, ..s.clone() };
+                        let fillet = WeldSide {
+                            kind: Kind::Fillet,
+                            size: Some(size),
+                            groove_depth_mm: None,
+                            length_mm: None,
+                            intermittent: None,
+                            ..s.clone()
+                        };
                         callout(&fillet, convention, &format_number)?.0
                     }
                     None => String::new(),
@@ -1381,7 +1437,13 @@ fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64)
         }
         Some(Size::ButtPenetration(v)) => {
             let [open, close] = sizes.depth;
-            format!("{open}{}{close}", number(v)?.0)
+            // AWS A2.4 writes a groove weld's size in parentheses, the groove's depth left of it
+            let depth = if convention == Convention::AwsA2_4_2020 {
+                side.groove_depth_mm.map(number).transpose()?.map_or_else(String::new, |(text, _)| text)
+            } else {
+                String::new()
+            };
+            format!("{depth}{open}{}{close}", number(v)?.0)
         }
         Some(Size::Nominal(v)) => number(v)?.0,
         Some(Size::UnequalLegs { first_mm, second_mm }) if standard.rules.equal_legs_only => {

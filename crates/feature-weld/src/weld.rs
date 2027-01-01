@@ -1472,6 +1472,7 @@ impl WeldSettings {
                 Some(&leg) => Size::Leg(leg),
                 None => Size::Throat(self.size.get("a").copied().unwrap_or(crate::weld_build::ADDED_THROAT)),
             }),
+            groove_depth_mm: None,
         };
         // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
         // No. 5.1; AWS A2.4:2012 11.3, 11.4.1); otherwise each spot has a symbol of its own
@@ -1510,6 +1511,7 @@ impl WeldSettings {
                 gap_mm: None,
                 angle_deg: None,
                 fillet: None,
+                groove_depth_mm: None,
             });
         let backing = backing.map(|side| {
             let size = self.root_height.filter(|_| side.kind == Kind::MeltThrough).map(Size::Nominal);

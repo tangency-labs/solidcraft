@@ -182,7 +182,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
 }
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    let record = settings(state, true)?.symbol()?;
+    let mut record = settings(state, true)?.symbol()?;
+    record.keep_groove_depths(state.groove_depths);
     // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
     Ok(if state.stake { record.as_stake(state.stake_size, state.unit.1) } else { record })
 }
@@ -270,7 +271,8 @@ pub(crate) fn as_built(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let settings = settings(state, true)?;
     // (refused in the symbol's own words)
     settings.symbol()?;
-    let built = settings.symbol_as_built(None, &state.built, state.unit.1).ok_or(weld::Invalid("no symbol for this weld"))?;
+    let mut built = settings.symbol_as_built(None, &state.built, state.unit.1).ok_or(weld::Invalid("no symbol for this weld"))?;
+    built.keep_groove_depths(state.groove_depths);
     let built = settings.symbol_in_corners(built, || corners(state), state.unit.1);
     let built = if state.stake { built.as_stake(state.stake_size, state.unit.1) } else { built };
     let built = built.with_hole(state.plug_hole, state.unit.1);

@@ -428,6 +428,9 @@ pub struct WeldPanelState {
     /// How wide a plug weld's hole is where the parts meet, whether it is a slot and how long a slot is, as read
     /// from the parts: the d or c of its symbol (ISO 2553:2019 5.6, 5.7) and its length. None for any other weld.
     pub plug_hole: Option<(f64, bool, Option<f64>)>,
+    /// The groove depths given with the symbol of the weld edited, which no field here shows
+    /// ([`solidcraft_feature_weld::symbol_drawing::Weld::groove_depths`]): its symbol keeps them.
+    pub groove_depths: [Option<(solidcraft_feature_weld::symbol_drawing::Kind, f64)>; 2],
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
@@ -732,6 +735,7 @@ impl Default for WeldPanelState {
             stake_size: None,
             hole_shut: false,
             plug_hole: None,
+            groove_depths: [None; 2],
             no_other_side: None,
             other_types: None,
             side_kept: None,

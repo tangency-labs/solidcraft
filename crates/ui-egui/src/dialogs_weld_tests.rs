@@ -7827,6 +7827,75 @@ fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
     }
 }
 
+/// Edit Weld shows the groove depth given with a weld's symbol, which the panel has no field for, also
+/// when the weld's own depth is typed anew, and leaves building that symbol to `weld.create`; a new
+/// weld made after it in the same panel has none.
+#[test]
+fn an_edited_weld_keeps_the_groove_depth_given_with_its_symbol() {
+    let mut weld = json!({"weld_type":"butt","process":"135","groove":"v","penetration":"partial","size":{"s":16},"symbol_standard":"aws_a2_4_2020"});
+    let mut app = app();
+    let mut symbol = serde_json::to_value(app.session.weld_settings(&weld).unwrap().symbol().unwrap()).unwrap();
+    symbol["arrow_side"]["groove_depth_mm"] = json!(10.0);
+    weld["symbol"] = symbol.clone();
+    let id = saved_unplaced(&mut app.session, &weld);
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    assert!(request(&d).unwrap()["symbol"].is_null(), "built by the command");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    let shown = |state: &WeldDialog| serde_json::to_value(crate::weld_panel::symbol::record(&state.panel).unwrap()).unwrap();
+    assert_eq!(shown(state), symbol, "nothing changed");
+    state.panel.size.s = "14".into();
+    let side = &shown(state)["arrow_side"];
+    assert_eq!((&side["groove_depth_mm"], &side["size"]["mm"]), (&json!(10.0), &json!(14.0)));
+    applied_again(&app, state);
+    let next = &params(state).unwrap()["symbol"]["arrow_side"];
+    assert!(next.is_object() && next.get("groove_depth_mm").is_none(), "{next}");
+}
+
+/// A groove weld with a groove depth, opened in Edit Weld and confirmed with OK, is refused and
+/// left as it is when the panel's change would lose the depth (switching from partial to full
+/// penetration); an edit that keeps the groove and its partial depth is applied and keeps the
+/// depth, beside the root gap typed as a sum: 1 mm + 2 mm = 3 mm.
+#[test]
+fn an_edited_weld_that_would_lose_a_groove_depth_is_refused() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let line = h.app.run("sketch.line", json!({"points":[[0, 0], [40, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut weld = json!({"weld_type":"butt","groove":"v","penetration":"partial","size":{"s":16},"path":{"sketch":sketch,"curves":line["curves"]}});
+    let mut symbol = h.app.session.weld_settings(&weld).unwrap().symbol().unwrap();
+    symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+    weld["symbol"] = json!(symbol);
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    for lose in [true, false] {
+        edit(&mut h.app, id);
+        h.frames(3);
+        let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel") };
+        if lose {
+            state.panel.partial_penetration = false;
+            state.panel.size.t = "16".into();
+        } else {
+            state.panel.root_gap = "1 mm + 2 mm".into();
+        }
+        let before = h.app.session.doc.clone();
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.frames(3);
+        let error = h.app.dialog.as_ref().and_then(|d| d.error.clone());
+        let saved = h.app.session.doc.welds.iter().find(|w| w.id == id).unwrap();
+        let built = saved.symbol.as_ref().unwrap();
+        assert_eq!(built.groove_depths(), symbol.groove_depths());
+        if lose {
+            assert!(error.as_deref().is_some_and(|why| why.contains("groove depth")), "{error:?}");
+            assert_eq!(h.app.session.doc, before);
+            h.app.dialog = None;
+        } else {
+            assert!(h.app.dialog.is_none(), "{error:?}");
+            assert_eq!(built.arrow_side.as_ref().and_then(|side| side.gap_mm), Some(3.0));
+        }
+    }
+}
+
 #[test]
 fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     let mut app = app();

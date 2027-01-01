@@ -699,6 +699,16 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### groove depth
+
+How deep the edges of the parts are cut away to make room for a groove weld.
+
+- **In SolidCraft:** `groove_depth_mm` on a side of a welding symbol, which AWS writes left of the
+  weld size: `10(16)`.
+- **Don't use:** penetration, weld size (how deep the weld itself reaches).
+- **Elsewhere:** depth of groove, depth of bevel, depth of preparation.
+- **For translators:** a depth of the cut, not of the weld.
+
 ### grow selection, shrink selection
 
 Selection steps that add or take off one layer of neighbouring points, edges or faces of a Form's
