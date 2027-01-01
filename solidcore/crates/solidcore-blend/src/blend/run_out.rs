@@ -4173,7 +4173,9 @@ pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) ->
 /// Where the far edge meets another inside corner at an end (a pad on a plate, a step that ends
 /// partway along it), other material can stand within the prism past the step's end, so the chamfer
 /// takes nothing past the flat faces its edge ends on ([`RunOut::knows_its_ends`]), and there is no
-/// plan where it does not end on one at each end.
+/// plan where it does not end on one at each end. Nor is there one where anything else meets the
+/// step's side in an inside corner: the side goes, and a gap would be left behind what stood
+/// against it (#43489).
 fn chamfer_keeping_far_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -4197,6 +4199,15 @@ fn chamfer_keeping_far_edge(
         return Ok(None);
     };
     if !runs_through {
+        let side = if ns.n == 0 { w.faces[0] } else { w.faces[1] };
+        let mut inside_corners = 0_usize;
+        for o in face_edges(b, side)? {
+            inside_corners += usize::from(is_concave_edge(k, b, o)?);
+        }
+        // the foot is one
+        if inside_corners != 1 {
+            return Ok(None);
+        }
         let [v0, v1] = w.vertices;
         let (Some(f0), Some(f1)) = (end_face(b, w, v0)?, end_face(b, w, v1)?) else {
             return Ok(None);

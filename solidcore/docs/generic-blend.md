@@ -1604,11 +1604,14 @@ top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge:
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
 edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Where the
 far edge ends in another inside corner (a pad on a plate, a step that ends partway along it), the
-chamfer takes nothing past the flat faces its edge ends on, so what stands there stays whole. A round
-is not built at such a foot. Rolled past (the default of saved designs and of chamfers SolidCraft
-makes), it is built as below. Tests: `blend_room.rs`
+chamfer takes nothing past the flat faces its edge ends on, so what stands there stays whole. Where
+anything else meets the step's side in an inside corner, this is not tried: the side goes, and it
+would leave a gap behind what stood against it. A round is not built at such a foot. Rolled past
+(the default of saved designs and of chamfers SolidCraft makes), it is built as below. Tests:
+`blend_room.rs`
 `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`,
-`a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`.
+`a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`,
+`a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane

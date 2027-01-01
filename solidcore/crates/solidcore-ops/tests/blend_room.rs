@@ -6066,6 +6066,59 @@ fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
     }
 }
 
+/// Where something stands against the side of the pad, a chamfer that took the side off down to the
+/// foot would leave a gap behind it (tangency-labs/solidcraft#43489): with Keep edges too it is
+/// refused, as one rolled past is, and the body stays as it was.
+#[test]
+fn a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side() {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Union};
+    all_fixes();
+    // each reaches into what it stands on or against, so that no two faces only touch
+    let block = vec![([16., 6., 5.], [6., 5., 7.])];
+    // a leg on the plate, and an arm 0.5 over the plate to the pad: the foot runs on under it
+    let bracket = vec![
+        ([16., 2., 5.], [6., 2., 7.]),
+        ([16., 3., 10.5], [6., 8., 1.5]),
+    ];
+    for (what, stands) in [("a block on the plate", block), ("a bracket", bracket)] {
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            let label = format!("{what} {overflow:?}");
+            let plate = make_box([0.; 3], [40., 30., 10.]).unwrap();
+            let pad = ([10., 10., 5.], [20., 10., 8.]);
+            let b = std::iter::once(&pad)
+                .chain(&stands)
+                .fold(plate, |b, &(corner, size)| {
+                    boolean(b, make_box(corner, size).unwrap(), Union)
+                        .unwrap()
+                        .unwrap()
+                });
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [20., 10., 13.]);
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            let refused = blend_with(
+                &b,
+                Blend::Chamfer,
+                &[e],
+                &[4.],
+                &[],
+                Corners::Filled,
+                options,
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::TooLarge { .. } | Error::NoRoom | Error::NoRoomBecause { .. })
+                ),
+                "{label}: {refused:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "{label}");
+        }
+    }
+}
+
 /// All the uprights of a prism of n sides, its corners on a circle of radius R, rounded so wide
 /// that the rounds meet across every side: each edge is in two strips. What is left is n arcs of
 /// radius r about points d = R - r / cos t from the middle (t = pi / n), each from its corner's
