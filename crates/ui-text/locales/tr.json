@@ -15,7 +15,7 @@
   "nav.creo.help": "Orta sürükleme döndürür, Shift+orta kaydırır, Ctrl+orta dikey sürükleme yakınlaştırır (yakınlaştırmak için aşağı); tekerleği kaydırarak da yakınlaştırabilirsiniz",
   "nav.drag_keeps_mode.help": "Orta veya sağ tuşla sürükleme, bu sırada hangi tuşlara basılıp bırakılırsa bırakılsın, düğme bırakılana kadar başladığı döndürme, kaydırma veya yakınlaştırma modunda devam eder. Kapalı: Sürüklemenin her anında basılı tutulan tuşlar modu belirler.",
   "nav.drag_keeps_mode.label": "Sürükleme, başladığı gezinme modunu korur",
-  "nav.free_orbit.snap_help": "Fare ve 3B fare, her iki kutuptan geçerek döndürür ve yuvarlanmayı korur. Görünüm yönünü ve yuvarlanmayı hizalamak için döndürme sürüklemesi sırasında Shift tuşunu basılı tutun.",
+  "nav.free_orbit.snap_help": "Fare, her iki kutuptan geçerek döndürür ve yuvarlanmayı korur. 3B fare, kendi sayfasında başka bir döndürme stili seçmediğiniz sürece bu ayarı izler. Görünüm yönünü ve yuvarlanmayı hizalamak için döndürme sürüklemesi sırasında Shift tuşunu basılı tutun.",
   "nav.free_orbit_key.help": "Bir yörünge sürüklemesi başladığında bu tuşu basılı tutun; o sürükleme serbest yörünge veya yukarıda Serbest seçildiyse döner tablalı yörünge olur. \"Bir sürükleme başladığı gezinmeyi korur\" açıkken sürükleme, düğme bırakılana kadar stilini korur; kapalıyken her anda basılı olan tuş karar verir. Fare eşlemesinin yörünge için zaten gerektirdiği bir tuş hiçbir şey yapmaz.",
   "nav.free_orbit_key.label": "Basılı tutarken serbest yörünge",
   "nav.free_orbit_upright.help": "Fareyle yana sürüklemek modeli dünyanın dikey ekseni etrafında döndürür; yukarı ve aşağı sürüklemek tepe noktasını da aşarak sınırsız eğim verir.",

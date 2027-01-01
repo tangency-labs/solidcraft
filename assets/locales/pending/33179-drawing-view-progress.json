@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sheet_page.working_percent": "Drawing the sheet: {count} left, this view {percent} %"
+  },
+  "ar": {
+    "ui.sheet_page.working_percent": "جارٍ رسم الورقة: بقي {count}، هذا العرض {percent} %"
+  },
+  "de": {
+    "ui.sheet_page.working_percent": "Blatt wird gezeichnet: noch {count}, diese Ansicht {percent} %"
+  },
+  "he": {
+    "ui.sheet_page.working_percent": "משרטט את הגיליון: נותרו {count}, תצוגה זו {percent} %"
+  },
+  "ja": {
+    "ui.sheet_page.working_percent": "シートを描画中: 残り {count}、このビュー {percent} %"
+  },
+  "ko": {
+    "ui.sheet_page.working_percent": "시트를 그리는 중: {count}개 남음, 이 뷰 {percent} %"
+  },
+  "vi": {
+    "ui.sheet_page.working_percent": "Đang vẽ tờ: còn {count}, hình chiếu này {percent} %"
+  },
+  "zh": {
+    "ui.sheet_page.working_percent": "正在绘制图纸：还剩 {count}，此视图 {percent} %"
+  }
+}

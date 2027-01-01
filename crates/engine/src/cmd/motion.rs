@@ -55,7 +55,7 @@ pub(crate) mod contact_sweep;
 mod route_check;
 #[path = "routes.rs"]
 mod routes;
-pub(crate) use routes::route_id;
+pub(crate) use routes::{CableJunctions, Elsewhere, route_id};
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -1740,10 +1740,41 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
     m.keys.iter().map(|k| (k.joint, k.index)).collect()
 }
 
+/// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
+/// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
+#[derive(Default)]
+pub(super) struct Positions {
+    names: String,
+    /// Where each name ends in `names`.
+    ends: Vec<usize>,
+    worlds: Vec<Mat>,
+}
+
+impl Positions {
+    fn len(&self) -> usize {
+        self.worlds.len()
+    }
+
+    fn name(&mut self, name: &str) {
+        self.names.push_str(name);
+        self.ends.push(self.names.len());
+    }
+
+    fn push(&mut self, name: &str, world: Mat) {
+        self.name(name);
+        self.worlds.push(world);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &Mat)> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts.zip(&self.ends).map(|(start, &end)| self.names.get(start..end).unwrap_or_default()).zip(&self.worlds)
+    }
+}
+
 /// Where each occurrence is: (name, world transform).
-pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let worlds = joints::occurrence_worlds(&s.doc);
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
+pub(super) fn positions(s: &Session) -> Positions {
+    let mut all = Positions { worlds: joints::occurrence_worlds(&s.doc), ..Positions::default() };
+    s.doc.occurrences.iter().for_each(|o| all.name(&o.name));
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
@@ -1751,10 +1782,10 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
     if !posed.is_empty() {
         let names: std::collections::HashMap<u64, &str> = s.doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
         let name = |id: u64| names.get(&id).copied().unwrap_or_default();
-        all.extend(posed.into_iter().map(|copy| {
+        for copy in posed {
             let way: Vec<&str> = std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect();
-            (way.join("/"), copy.world)
-        }));
+            all.push(&way.join("/"), copy.world);
+        }
     }
     all
 }
@@ -1762,27 +1793,24 @@ pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
 /// The occurrences placed differently `after` than `before` ([`positions`] of one design, so in
 /// the same order even where two share a name), and the copies of flexible occurrences that
 /// are: one of those that `before` has not got was made since, so it moved.
-pub(super) fn moved<'a>(before: &'a [(String, Mat)], after: &'a [(String, Mat)]) -> impl Iterator<Item = &'a (String, Mat)> {
+pub(super) fn moved<'a>(before: &'a Positions, after: &'a Positions) -> impl Iterator<Item = (&'a str, &'a Mat)> {
     let differs = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
     // The same lists: side by side. A copy was made or given up between them: by name.
-    let aligned = before.len() == after.len() && before.iter().zip(after).all(|((a, _), (b, _))| a == b);
-    let was: std::collections::HashMap<&str, Vec<&Mat>> = if aligned {
-        std::collections::HashMap::new()
-    } else {
-        let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
-        for (name, m) in before {
-            was.entry(name.as_str()).or_default().push(m);
+    let aligned = before.ends == after.ends && before.names == after.names;
+    let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
+    if !aligned {
+        for (name, m) in before.iter() {
+            was.entry(name).or_default().push(m);
         }
-        was
-    };
+    }
     after
         .iter()
         .enumerate()
         .filter(move |(i, (name, a))| {
             if aligned {
-                before.get(*i).is_none_or(|(_, b)| differs(a, b))
+                before.worlds.get(*i).is_none_or(|b| differs(a, b))
             } else {
-                !was.get(name.as_str()).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
+                !was.get(name).is_some_and(|all| all.iter().any(|b| !differs(a, b)))
             }
         })
         .map(|(_, a)| a)
@@ -2005,9 +2033,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);
-    let moved: Vec<&(String, Mat)> = moved(&before, &after).collect();
+    let moved: Vec<(&str, &Mat)> = moved(&before, &after).collect();
     let any_moved = !moved.is_empty();
-    let shown: Vec<&(String, Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
+    let shown: Vec<(&str, &Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
     let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
     let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
@@ -2285,7 +2313,7 @@ const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 /// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
 /// says whether that left rows out: it does where a sub-assembly is placed more than once.
 /// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
-fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
+fn export_positions(s: &Session, samples: usize) -> (Positions, bool) {
     let mut all = positions(s);
     if !s.doc.placements_complete() {
         // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
@@ -2308,7 +2336,7 @@ fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
         if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
             return (all, true);
         }
-        all.push((names.join("/"), world));
+        all.push(&names.join("/"), world);
     }
     (all, false)
 }

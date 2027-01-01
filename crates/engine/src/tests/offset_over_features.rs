@@ -879,3 +879,61 @@ fn a_pad_moved_down_level_with_its_plate_builds_with_a_hole_or_along_an_edge() {
     let got2 = volume(&mut s2);
     assert!((got2 - 6000.0).abs() < 1e-2, "edge pad volume {got2} vs 6000.0");
 }
+
+/// #41831: a plate with a disc about one corner, sketched in one outline, whose side ending on the
+/// disc moves in past the whole of the short bevel at its other end. The disc stays whole. 0.78.0
+/// refused these moves where the side goes far round the disc ("meet nowhere near their edge").
+/// Tests run with "Certify geometry" on, where 13.9 is refused, as in 0.77.0.
+///
+/// The first plate is 50 x 44 x 10, its disc of radius 14 about the origin and its bevel 4 wide. With
+/// its side x = 0 at `d` the plate holds `(50 - d) 44`, and a quarter of the disc less its strip up
+/// to `d` lies in both. The second is the fourth part of the report: its six-sided plate cut along
+/// the moved side, with the disc of radius 12.6506 less what lies in both, 6.7498 thick.
+#[test]
+fn a_side_moves_in_along_a_disc_past_the_bevel_beside_it() {
+    let plate = |d: f64| {
+        let r = 14.0f64;
+        let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).det_asin());
+        10.0 * (0.75 * PI * r * r + strip + (50.0 - d) * 44.0)
+    };
+    let first = json!([[0, -14], [0, -40], [4, -44], [50, -44], [50, 0], [14, 0]]);
+    let through = -14.0 * 0.5f64.sqrt();
+    let first_arc = json!({"start": [14, 0], "through": [through, -through], "end": [0, -14]});
+    let second = json!([
+        [-14.707077156, -37.772854681],
+        [46.1272, -10.5096],
+        [47.0908, -4.5415],
+        [18.7087, 43.4529],
+        [-22.0211, 41.8717],
+        [-22.705034427, -26.608231335]
+    ]);
+    let second_arc = json!({
+        "start": [-22.705034427, -26.608231335],
+        "through": [-37.627287888, -45.745071551],
+        "end": [-14.707077156, -37.772854681]
+    });
+    let mut cases: Vec<_> = [4.5, 8.0, 12.0, 13.0, 13.5].map(|d| (&first, &first_arc, 10.0, json!([0, -27, 5]), d, plate(d))).to_vec();
+    cases.push((&second, &second_arc, 6.7498, json!([15.710061422, -24.141227341, 3.3749]), 12.2333, 24_775.770_773));
+    let mut wrong = Vec::new();
+    for (points, arc, high, side, d, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.arc.three_point", arc.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": high, "operation": "new", "body_name": "B"}));
+        match s.execute("solid.offset_face", &json!({"faces": [side], "distance": -d})) {
+            Err(e) => wrong.push(format!("in by {d}: {e}")),
+            Ok(_) => {
+                let got = volume(&mut s);
+                if (got - want).abs() > 1e-5 {
+                    wrong.push(format!("in by {d}: {got} against {want}"));
+                }
+                let check = run(&mut s, "inspect.check_body", json!({}));
+                let body = &check["bodies"][0];
+                assert!(body["closed"] == true && body["errors"] == 0, "in by {d}: {check}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

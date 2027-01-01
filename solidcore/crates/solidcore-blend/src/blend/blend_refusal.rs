@@ -992,7 +992,7 @@ pub fn law_corner_where_it_closes(
     let scale = map.length() / interval.length();
     // a law with corners inside the edge runs in the edge's parameter
     // (`FilletLaw::along_arc_length`)
-    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+    let length = if law.own_corner_parameters(&interval, false)?.is_empty() {
         match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
             Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
