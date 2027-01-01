@@ -295,9 +295,10 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         let mesh: Arc<Mesh> = body.mesh_uncached().ok()?;
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
-        let face_colors =
-            s.doc.face_colors(body).into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
+        let looks = s.doc.face_colors(body);
+        let face_colors = looks.iter().map(|(face, look)| (*face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
         let opacity = s.doc.model_body_opacity(body) as f32;
+        let face_opacity = looks.iter().map(|(face, look)| (*face as u32, look.opacity as f32)).filter(|(_, own)| *own != opacity).collect();
         for (i, edge) in mesh.edges.iter().enumerate() {
             if mesh.shaded_edge_visible(i) {
                 scene.lines.push(SceneLine {
@@ -318,6 +319,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             finish: None,
             turns: Vec::new(),
             opacity,
+            face_opacity,
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
@@ -495,6 +497,20 @@ mod tests {
     fn draw_cpu(s: &Session) -> Vec<u8> {
         let (scene, camera) = scene(s, SIZE, None).unwrap();
         solidcraft_viewport::render_transparent(&scene, &camera, SIZE[0], SIZE[1]).rgba
+    }
+
+    /// #45755: a face with a see-through look of its own is as see-through in the picture as in the window.
+    #[test]
+    fn a_picture_has_the_opacity_of_a_single_face() {
+        let mut s = boxed(40, 30, 10);
+        let solid = draw_cpu(&s);
+        for (opacity, alpha) in [(1.0, 1.0), (0.25, 0.25)] {
+            s.execute("appearance.assign", &json!({"faces": [[20, 15, 10]], "color": "#00ff00", "opacity": opacity})).unwrap();
+            let mesh = &scene(&s, SIZE, None).unwrap().0.meshes[0];
+            let [(face, ..)] = mesh.face_colors.as_slice() else { panic!("one painted face") };
+            assert_eq!((mesh.face_alpha(Some(*face)), mesh.alpha()), (alpha, 1.0));
+            assert_ne!(draw_cpu(&s), solid);
+        }
     }
 
     #[test]

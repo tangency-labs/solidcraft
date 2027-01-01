@@ -1129,6 +1129,39 @@ fn identification_colors_in_a_step_file_keep_the_bodys_opacity() {
     }
 }
 
+/// #45755: a marked face with a see-through look of its own stays as see-through as it was, in the
+/// file as in the window and the picture. The mark of a whole body takes the body's opacity.
+#[test]
+fn a_marked_face_keeps_its_own_opacity_in_a_step_file() {
+    for (body, face) in [(1.0, 0.25), (0.5, 1.0)] {
+        let mut s = crate::session();
+        let script = json!([
+            {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Pane"}},
+            {"command": "appearance.assign", "params": {"bodies": ["Pane"], "color": "#124578", "opacity": body}},
+            {"command": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 8, "depth": 3}},
+            {"command": "appearance.assign", "params": {"faces": [[20, 15, 7]], "color": "#00ff00", "opacity": face}},
+        ]);
+        run(&mut s, script);
+        let hole = s.doc.features.iter().rev().find(|f| f.name.contains("Hole")).unwrap().id;
+        let opacities = |s: &mut Session| {
+            let read = step_import(&step_text(s, "file.export_step", json!({"identification_colors": true})).0).unwrap();
+            // A solid body in one colour has no paint beside it.
+            let Some(paint) = read.bodies[0].body.paint() else { return (1.0, Vec::new()) };
+            let mut faces: Vec<_> = paint.faces.iter().map(|f| (f.color, (f.opacity * 100.0).round() / 100.0)).collect();
+            faces.sort_by(|a, b| a.1.total_cmp(&b.1));
+            ((paint.opacity * 100.0).round() / 100.0, faces)
+        };
+        assert_eq!(opacities(&mut s), (body, vec![([0.0, 1.0, 0.0], face)]), "before the mark");
+        s.execute("appearance.identification_color", &json!({"feature": hole, "color": "#ff0000"})).unwrap();
+        let red = [1.0, 0.0, 0.0];
+        let (low, high) = (f32::min(body, face), f32::max(body, face));
+        assert_eq!(opacities(&mut s), (body, vec![(red, low), (red, high)]), "the floor {face}, the wall as the body");
+        s.execute("appearance.identification_color", &json!({"feature": hole})).unwrap();
+        s.execute("appearance.identification_color", &json!({"body": "Pane", "color": "#ff0000"})).unwrap();
+        assert_eq!(opacities(&mut s), (body, vec![]), "a marked body");
+    }
+}
+
 /// #45755: a format or writer without the option refuses it, and no file is written.
 #[test]
 fn identification_colors_are_refused_where_they_are_not_written() {

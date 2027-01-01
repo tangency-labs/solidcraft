@@ -1779,6 +1779,7 @@ fn build_scene(
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
+        let mut face_opacity = Vec::new();
         let face_colors = if selected {
             Vec::new()
         } else if s.surface_types {
@@ -1795,6 +1796,7 @@ fn build_scene(
             let marks = identified.as_ref().map_or(&[][..], |own| &own.faces);
             for (f, l) in marked_face_looks(&s.doc, body, marks) {
                 opaque &= l.opacity >= 0.999;
+                face_opacity.push((f as u32, l.opacity as f32));
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1825,6 +1827,8 @@ fn build_scene(
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
             None => (Arc::clone(&mesh), None),
         };
+        // Only the faces that are not as see-through as their body.
+        face_opacity.retain(|(_, own)| *own != opacity);
         let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,
@@ -1833,6 +1837,7 @@ fn build_scene(
             finish,
             turns,
             opacity,
+            face_opacity,
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),

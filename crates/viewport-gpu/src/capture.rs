@@ -749,9 +749,14 @@ fn sky_uniform(up: UpAxis) -> [f32; 4] {
     [dir.x as f32, dir.y as f32, dir.z as f32, 6.0]
 }
 
-/// A mesh's colour in the palette's bytes: the colour with the body's alpha.
-fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
-    [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8]
+/// The faces of a mesh with an opacity of their own, with the alpha each is blended with.
+fn own_alphas(m: &SceneMesh) -> HashMap<u32, f64> {
+    m.face_opacity.iter().map(|(f, _)| (*f, m.face_alpha(Some(*f)))).collect()
+}
+
+/// A colour in the palette's bytes, with the alpha it is blended with.
+fn palette_colour(c: Rgb, alpha: f64) -> [u8; 4] {
+    [c.0, c.1, c.2, (alpha * 255.0).round().clamp(0.0, 255.0) as u8]
 }
 
 /// The slots a body is drawn in: its own colour and finish, each of its faces' own, and each
@@ -759,7 +764,10 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
 fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
     let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
     let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
-    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))));
+    let (alphas, body) = (own_alphas(m), m.alpha());
+    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| {
+        (palette_colour(c, face.and_then(|f| alphas.get(&f).copied()).unwrap_or(body)), s.map(|s| (s, turn_of(&turns, face, s))))
+    };
     std::iter::once(slot(None, m.color, m.finish.as_ref()))
         .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
         .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
@@ -838,7 +846,8 @@ pub fn frame_with_slot(
 /// normals; a face normal where a vertex has none), lines as wide lines (over everything when
 /// `on_top`), the grid under everything. A body whose appearance is see-through
 /// ([`solidcraft_viewport::SceneMesh::glass`]) goes into the scene's glass, drawn as the viewport
-/// draws glass: far sides first, then near sides, so what lies inside it shows through. When the
+/// draws glass: far sides first, then near sides, so what lies inside it shows through. So does a
+/// face with a see-through look of its own ([`solidcraft_viewport::SceneMesh::face_opacity`]). When the
 /// scene hatches its cut by part ([`Scene::part_hatch`]), each body's colours are palette entries
 /// of its own, carrying its hatch.
 ///
@@ -897,12 +906,15 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
         let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
+        let (alphas, body) = (own_alphas(m), m.alpha());
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let face = mesh.tri_face.get(ti).copied();
             let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
-            let rgba = palette_colour(m, colour);
+            let alpha = face.and_then(|f| alphas.get(&f).copied()).unwrap_or(body);
+            let glass = alpha < 1.0;
+            let rgba = palette_colour(colour, alpha);
             let key = (rgba, finish.map(finish_key), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
@@ -946,11 +958,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
                 // A closed see-through body's cut is capped as a solid one's (#20870).
                 match value {
-                    _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
-                    Some(value) if m.glass() => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
+                    _ if glass && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
+                    Some(value) if glass => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.closed => sc.tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) => sc.open_tri_value(p.to_f32(), n.to_f32(), col, value),
-                    None if m.glass() => sc.glass_tri(p.to_f32(), n.to_f32(), col),
+                    None if glass => sc.glass_tri(p.to_f32(), n.to_f32(), col),
                     None if m.closed => sc.tri(p.to_f32(), n.to_f32(), col),
                     None => sc.open_tri(p.to_f32(), n.to_f32(), col),
                 }
@@ -1141,6 +1153,7 @@ mod tests {
             finish: None,
             turns: Vec::new(),
             opacity,
+            face_opacity: Vec::new(),
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
@@ -1249,6 +1262,7 @@ mod tests {
                     finish: None,
                     turns: Vec::new(),
                     opacity: 1.0,
+                    face_opacity: Vec::new(),
                     shown: 1.0,
                     closed: false,
                     hatch: Default::default(),
@@ -1845,6 +1859,7 @@ mod tests {
             finish: None,
             turns: Vec::new(),
             opacity: 0.5,
+            face_opacity: Vec::new(),
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
@@ -1854,6 +1869,30 @@ mod tests {
         let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() });
         assert_eq!(sc.tris.len(), 0);
         assert_eq!(color(&sc, &sc.glass), Some([0, 255, 0, 128]), "the face's own colour at the body's alpha");
+    }
+
+    /// #45755: a face with a see-through look of its own is glass at its own alpha, and a solid face
+    /// of a see-through body is solid. In a section its closed body keeps its cut.
+    #[test]
+    fn a_face_with_an_opacity_of_its_own_is_drawn_at_it() {
+        let red = Rgb(255, 0, 0);
+        let geometry = |body: f32, face: f32, clip: Vec<(Vec3, f64)>| {
+            let mesh = SceneMesh {
+                face_colors: vec![(0, red, None)],
+                face_opacity: vec![(0, face)],
+                opacity: body,
+                ..SceneMesh::solid(sheet(), Rgb(0, 0, 200))
+            };
+            scene_geometry(&Scene { meshes: vec![mesh], clip, ..Default::default() })
+        };
+        let glass = geometry(1.0, 0.25, Vec::new());
+        assert_eq!((glass.tris.len(), glass.glass.len(), glass.cut_glass.len()), (0, 3 * TRI_SIZE, 0));
+        assert_eq!(color(&glass, &glass.glass), Some([255, 0, 0, 64]));
+        let solid = geometry(0.25, 1.0, Vec::new());
+        assert_eq!((solid.tris.len(), solid.glass.len()), (3 * TRI_SIZE, 0));
+        assert_eq!(color(&solid, &solid.tris), Some([255, 0, 0, 255]));
+        let cut = geometry(1.0, 0.25, vec![(Vec3::X, 0.0)]);
+        assert_eq!((cut.glass.len(), cut.cut_glass.len()), (3 * TRI_SIZE, 3 * TRI_SIZE));
     }
 
     #[test]

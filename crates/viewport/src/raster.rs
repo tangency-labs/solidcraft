@@ -277,18 +277,17 @@ fn render_over<const DRAW: bool>(
         // takes part in the solid pass too while a section is shown, for its cut face alone: the
         // cut is material, drawn opaque and hatched like any closed body's (#20870); its faces
         // are blended in the glass passes as without a section.
-        let cut_glass = |m: &crate::SceneMesh| m.glass() && m.closed && !scene.clip.is_empty();
+        let cut_glass = |m: &crate::SceneMesh| m.has_faces(true) && m.closed && !scene.clip.is_empty();
         let mut meshes: Vec<_> = scene
             .meshes
             .iter()
             .enumerate()
-            .filter(|(_, m)| (DRAW || m.shown > 0.0) && (m.glass() == pass.glass() || (!pass.glass() && cut_glass(m))))
+            .filter(|(_, m)| (DRAW || m.shown > 0.0) && (m.has_faces(pass.glass()) || (!pass.glass() && cut_glass(m))))
             .collect();
         if !pass.glass() && !scene.clip.is_empty() {
             meshes.sort_by_key(|(_, m)| !m.closed);
         }
         for (mesh_index, sm) in meshes {
-            let alpha = sm.alpha();
             let m = &sm.mesh;
             let body = sm.color.f();
             // The hatch of its cut face: its own by part, else the cap's at 45 degrees.
@@ -302,6 +301,13 @@ fn render_over<const DRAW: bool>(
             let inv_w: Vec<f64> = if world_positions { m.positions.iter().map(|p| 1.0 / vp.apply(*p)[3].max(1e-9)).collect() } else { Vec::new() };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
+                // See-through by the look of its own or of its body. The solid pass takes such a
+                // face for the cut of its closed body alone.
+                let alpha = sm.face_alpha(face);
+                let glass = alpha < 1.0;
+                if glass != pass.glass() && (pass.glass() || !cut_glass(sm)) {
+                    continue;
+                }
                 let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of
@@ -377,9 +383,9 @@ fn render_over<const DRAW: bool>(
                         if hid {
                             continue;
                         }
-                        // A see-through body in the solid pass only counts and offers its cut
+                        // A see-through face in the solid pass only counts and offers its cut
                         // face (above); the cap is drawn after the pass, where the count says so.
-                        if !pass.glass() && sm.glass() {
+                        if !pass.glass() && glass {
                             continue;
                         }
                         // Where the cut lies inside a body, the cap hides all the section keeps
@@ -808,6 +814,7 @@ mod tests {
             finish: None,
             turns: Vec::new(),
             opacity: front_opacity,
+            face_opacity: Vec::new(),
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
@@ -902,6 +909,22 @@ mod tests {
         // picture changes all the way down.
         let faint = middle(0.0);
         assert!(faint[0] > 0 && faint[0] < glass[0], "opacity 0 is a trace, not nothing and not glass: {faint:?} vs {glass:?}");
+    }
+
+    /// #45755: a face with a see-through look of its own is as see-through as a whole body of that
+    /// opacity, and a solid face of a see-through body hides what is behind it.
+    #[test]
+    fn a_face_is_as_see_through_as_its_own_look() {
+        let picture = |body: f32, face: Option<f32>| {
+            let (mut scene, cam) = two_panels(body);
+            scene.meshes[1].face_colors = vec![(0, Rgb(255, 0, 0), None)];
+            scene.meshes[1].face_opacity = face.map(|opacity| (0, opacity)).into_iter().collect();
+            (render(&scene, &cam, 64, 64).rgba, mesh_visibility(&scene, &cam, 64, 64).unwrap())
+        };
+        let (solid, glass) = (picture(1.0, None), picture(0.35, None));
+        assert_ne!(solid, glass);
+        assert!(picture(1.0, Some(0.35)) == glass, "a see-through face of a solid body");
+        assert!(picture(0.35, Some(1.0)) == solid, "a solid face of a see-through body");
     }
 
     #[test]

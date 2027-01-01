@@ -167,9 +167,12 @@ too. Construction curves are left out. The details are in
 To send a machinist the marks you made with **Identification Color**, such as a pocket in red, check
 **Use identification colors** under File › Export › CAD & 2D › STEP options. The file then holds the marks
 as ordinary STEP colours, so the recipient sees them as the part's own colours. A feature's mark wins
-over its body's and a body's over its component's, as in the view. What has no mark keeps its usual
-appearance. The option starts off for each export, and showing or hiding **Component Colors** does not
-change the file. In a script, pass `"identification_colors": true` to `file.export_step`.
+over its body's and a body's over its component's, as in the view. The exception is **Show one color**:
+a body or component that has it is written in that one colour, whatever marks the features and parts in it
+have. Clear it first if the recipient needs those marks. What has no mark keeps its usual appearance. A
+marked feature's faces stay as see-through as they were. The option starts off for each export, and showing
+or hiding **Component Colors** does not change the file. In a script, pass
+`"identification_colors": true` to `file.export_step`.
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly

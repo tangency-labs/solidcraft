@@ -55,8 +55,8 @@ solidcraft-cli snapshot plate.sc --out glass.png --body "Plate:opacity=0.25" --b
 A body drawn see-through is drawn see-through everywhere a picture is drawn, not only here:
 an appearance with an opacity below 1 (`Glass - Clear` in the library, or any `opacity` you
 assign) now reads as glass in `snapshot`, in MCP screenshots and in a design's thumbnail, as it
-always has in the window. A face painted with a see-through look of its own still draws at its
-body's opacity.
+always has in the window. So does a face painted with a see-through look of its own, on a body
+that is solid otherwise.
 
 Windows PowerShell 5.1 drops the double quotes inside an argument it passes to a program: write them as `\"` there.
 

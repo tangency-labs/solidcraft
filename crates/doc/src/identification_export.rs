@@ -35,11 +35,17 @@ impl Document {
                 paint.name = None;
                 paint.faces.clear();
             }
+            // A marked face stays as see-through as it was, by its own look or its body's, as in the view.
+            let own: std::collections::BTreeMap<usize, _> = paint.faces.iter().map(|face| (face.face, face.opacity)).collect();
             let marked: std::collections::BTreeSet<usize> = marks.faces.iter().map(|(face, _)| *face).collect();
             paint.faces.retain(|face| !marked.contains(&face.face));
-            // A marked face is as see-through as its body, as in the view.
-            let opacity = paint.opacity;
-            paint.faces.extend(marks.faces.into_iter().map(|(face, color)| FacePaint { face, color: rgb(color), opacity, name: None }));
+            let usual = paint.opacity;
+            paint.faces.extend(marks.faces.into_iter().map(|(face, color)| FacePaint {
+                face,
+                color: rgb(color),
+                opacity: own.get(&face).copied().unwrap_or(usual),
+                name: None,
+            }));
             paint.faces.sort_by_key(|face| face.face);
             body.body = body.body.clone().with_color(color).with_paint(Some(paint));
         }

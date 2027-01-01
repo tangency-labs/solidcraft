@@ -986,6 +986,45 @@ fn unmarked_geometry_keeps_its_own_look_beside_identification_colors() {
     assert!(s.execute("inspect.colored_components", &json!({"clear":true,"enabled":true})).is_err());
 }
 
+/// #45755: a picture draws a face as see-through as its own look, as the window does, marked or not.
+#[test]
+fn a_picture_keeps_a_faces_own_opacity_with_and_without_a_mark() {
+    let mut s = Session::default();
+    let [pocket, _] = stock_with_two_pockets(&mut s);
+    s.execute("appearance.assign", &json!({"faces":[[15,15,7]],"color":"#00ff00","opacity":0.25})).unwrap();
+    s.selection.clear();
+    // Of each body, the faces in a look of their own with their colour and alpha, in percent.
+    let drawn = |s: &Session| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        let state = s.world_state().unwrap();
+        let bodies = state.bodies.iter().zip(&scene.meshes).map(|(body, mesh)| {
+            let percent = |alpha: f64| (alpha * 100.0).round() as i32;
+            let mut faces: Vec<_> = mesh.face_colors.iter().map(|(f, c, _)| (percent(mesh.face_alpha(Some(*f))), (c.0, c.1, c.2))).collect();
+            faces.sort_unstable();
+            let marks = crate::view::component_colors(s, &s.doc, body).filter(|own| own.body.is_none()).map(|own| own.faces);
+            if mesh.color != Rgb(0, 0, 255) {
+                let mut window: Vec<_> = crate::view::marked_face_looks(&s.doc, body, &marks.unwrap_or_default())
+                    .into_iter()
+                    .map(|(_, look)| (percent(look.opacity), (look.color[0], look.color[1], look.color[2])))
+                    .collect();
+                window.sort_unstable();
+                assert_eq!(faces, window, "the picture as the window");
+            }
+            (percent(mesh.alpha()), faces)
+        });
+        bodies.collect::<Vec<_>>()
+    };
+    let (red, green) = ((255, 0, 0), (0, 255, 0));
+    let guard = (40, vec![(100, (204, 34, 34))]);
+    assert_eq!(drawn(&s), [(100, vec![(25, green)]), guard.clone()]);
+    s.execute("appearance.identification_color", &json!({"feature":pocket,"color":"#ff0000"})).unwrap();
+    assert!(s.shows_marks_only());
+    assert_eq!(drawn(&s), [(100, vec![(25, red), (100, red)]), guard]);
+    // A marked body is drawn in one colour at its own opacity.
+    s.execute("appearance.identification_color", &json!({"body":"Stock","color":"#0000ff"})).unwrap();
+    assert_eq!(drawn(&s)[0], (100, vec![(100, red), (100, red)]));
+}
+
 /// #45740: one call marks features, bodies and components together, in one undo step, or nothing.
 #[test]
 fn one_identification_color_reaches_mixed_targets_in_one_undo_step() {

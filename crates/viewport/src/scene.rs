@@ -41,6 +41,9 @@ pub struct SceneMesh {
     /// drawn see-through, so what lies inside it shows, as the viewport draws glass. A body
     /// without an appearance of its own is solid.
     pub opacity: f32,
+    /// Faces as see-through as a look of their own: (B-rep face index, its opacity), each of them
+    /// in [`Self::face_colors`] too. A face that is not listed takes the body's opacity.
+    pub face_opacity: Vec<(u32, f32)>,
     /// How much of that opacity the view draws the body with (the body's display opacity): 1 all
     /// of it, 0 none.
     pub shown: f32,
@@ -76,6 +79,7 @@ impl SceneMesh {
             finish: None,
             turns: Vec::new(),
             opacity: 1.0,
+            face_opacity: Vec::new(),
             shown: 1.0,
             closed: true,
             hatch: Hatch(0),
@@ -97,7 +101,24 @@ impl SceneMesh {
     /// The alpha the body is blended with: its opacity, never so low that it vanishes
     /// altogether ([`glass_alpha`]), and 1 when it is solid.
     pub fn alpha(&self) -> f64 {
-        if self.glass() { glass_alpha(f64::from(self.opacity), f64::from(self.shown)) } else { 1.0 }
+        self.shown_alpha(self.opacity)
+    }
+
+    /// The alpha B-rep face `face` is blended with: its own ([`Self::face_opacity`]), else the
+    /// body's. Below 1 the face is drawn see-through.
+    pub fn face_alpha(&self, face: Option<u32>) -> f64 {
+        let own = self.face_opacity.iter().find(|(f, _)| Some(*f) == face);
+        self.shown_alpha(own.map_or(self.opacity, |(_, opacity)| *opacity))
+    }
+
+    /// Is the body or one of its faces drawn see-through (`true`), or solid (`false`)?
+    pub fn has_faces(&self, see_through: bool) -> bool {
+        let drawn = |opacity: f32| (self.shown_alpha(opacity) < 1.0) == see_through;
+        drawn(self.opacity) || self.face_opacity.iter().any(|(_, opacity)| drawn(*opacity))
+    }
+
+    fn shown_alpha(&self, opacity: f32) -> f64 {
+        if opacity * self.shown < SEE_THROUGH { glass_alpha(f64::from(opacity), f64::from(self.shown)) } else { 1.0 }
     }
 }
 
