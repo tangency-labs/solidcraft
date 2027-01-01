@@ -14504,6 +14504,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             zones: vec![DockZone::Bottom],
             initially_visible: true,
             default_height: None,
+            on_show: None,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -15973,6 +15974,8 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         files: Vec::new(),
         quotes: Vec::new(),
         request: None,
+        from_control: false,
+        control_tab: None,
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();

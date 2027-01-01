@@ -213,3 +213,37 @@ fn a_bore_at_an_angle_to_the_wall_takes_nothing_out_of_the_chamfer() {
         Err(_) => assert!((volume(&mut s) - before).abs() < 1e-9),
     }
 }
+
+/// #43467: a concave chamfer filling an inside corner keeps the protruding part of a low post
+/// standing on the floor, for two-distance, equal-distance, and distance-angle chamfers.
+#[test]
+fn a_concave_chamfer_keeps_a_post_that_pokes_through_it() {
+    let build = |len: f64, y0: f64, r: f64, h: f64, chamfer: serde_json::Value| {
+        let half = 0.5 * len;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-half, -8, -8], "length": len, "width": 32, "height": 8}));
+        run(&mut s, "solid.box", json!({"corner": [-half, -8, -8], "length": len, "width": 8, "height": 24, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": h, "base": [10, y0, 0], "axis": [0, 0, 1], "operation": "join"}));
+        let start = volume(&mut s);
+        run(&mut s, "solid.chamfer", chamfer);
+        volume(&mut s) - start
+    };
+
+    // #43467 report: 10 up the wall and 8 along the floor, post at (10, 4) R=3 h=4
+    // (the floor faces +z so it is the first face by default; flip: true makes the wall first)
+    let two_dist = build(40.0, 4.0, 3.0, 4.0, json!({"edges": [[0, 0, 0]], "distance": 8, "distance2": 10}));
+    assert!((two_dist - 1_497.651_134).abs() < 1e-3, "two-distance 8x10: {two_dist}");
+
+    let two_dist_flip = build(40.0, 4.0, 3.0, 4.0, json!({"edges": [[0, 0, 0]], "distance": 10, "distance2": 8, "flip": true}));
+    assert!((two_dist_flip - 1_497.651_134).abs() < 1e-3, "two-distance 10x8 flipped: {two_dist_flip}");
+
+    let dist_angle = build(40.0, 4.0, 3.0, 4.0, json!({"edges": [[0, 0, 0]], "distance": 8, "angle": 10.0_f64.det_atan2(8.0).to_degrees()}));
+    assert!((dist_angle - 1_497.651_134).abs() < 1e-3, "distance-angle 8x10: {dist_angle}");
+
+    // Equal-distance protruding posts (far rim poking out, and whole center poking above chamfer)
+    let rim_pokes = build(50.0, 6.0, 4.0, 3.0, json!({"edges": [[0, 0, 0]], "distance": 12}));
+    assert!((rim_pokes - 3_450.674_19).abs() < 1e-2, "equal 12 rim pokes: {rim_pokes}");
+
+    let center_pokes = build(50.0, 8.0, 3.0, 6.0, json!({"edges": [[0, 0, 0]], "distance": 12}));
+    assert!((center_pokes - 3_488.161_77).abs() < 1e-2, "equal 12 center pokes: {center_pokes}");
+}

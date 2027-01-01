@@ -131,6 +131,10 @@ The header has two rows:
      design back to just before that step. A click on a feature chip selects the feature and does
      not roll back. In the Assembly & Joints track, a click on a joint step moves the assembly
      marker. It does not roll back the design or change the joints.
+   - With the history rolled back, deleting a feature still builds the later ones once, to tell you
+     which would fail. In a large design that can take minutes. **Check deletes only up to the
+     history marker**, on the **Design** page of the Preferences, skips them: they show any failure
+     when you move the marker on, and the confirmation names them as not checked.
 2. **Group row**:
    - Shows a bracket and a name for each feature group.
    - Shows the **movable corridor** (`[ ... ]`) while a feature is selected: the steps the feature
@@ -182,7 +186,7 @@ You can put features in named groups:
    Selection**.
 3. **Fold and open**:
    - An open group shows a bracket with its name over its steps in the group row. When the name is
-     too long for the bracket, it ends in an ellipsis (`...`). Hover over it to see the full name
+     too long for the bracket, it ends in an ellipsis (`…`). Hover over it to see the full name
      and the number of features.
    - Click the group's bracket once to fold the group into a single **group card**. Don't
      double-click it: the second click lands on the folded card and opens the group again.
