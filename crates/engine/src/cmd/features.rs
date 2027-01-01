@@ -6650,6 +6650,7 @@ fn copy_turn_seen_from(
     if let Some(FeatureKind::Move { rotate_about: Some(was), copy_frames: frames, turn_seen_from, .. }) = redefined(s)
         && frames.as_slice() == copy_frames
         && same_edge(was)
+        && (was == about || solidcraft_doc::at_same_placement(&s.doc, &s.model.state(), s.active_component, was, about))
     {
         return *turn_seen_from;
     }
@@ -6739,8 +6740,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
         let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
         origin = match (copy_frames.first(), turn_line) {
-            // A copy keeps it as seen from the placement it is made of, which can be a second one.
-            (Some(copied_at), Some((at, _))) => {
+            // A copy keeps it as seen from the placement it is made of, which can be a second one. One
+            // that turns as a move does, as an older copy, keeps it as a move does.
+            (Some(copied_at), Some((at, _))) if turn_seen_from.is_some() => {
                 let placed = solidcraft_doc::mat_mul(&s.active_component_frame(), copied_at);
                 solidcraft_doc::mat_inverse(&placed).map(|inverse| solidcraft_doc::apply_point(&inverse, at))
             }
