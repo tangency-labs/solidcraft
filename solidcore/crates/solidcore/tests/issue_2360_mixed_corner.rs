@@ -453,6 +453,62 @@ fn a_moved_mixed_face_is_certified_again() {
     }
 }
 
+/// SolidCraft #45674: a Mixed corner's faces go with their body. A rotation comes through
+/// `transform_matrix` with a scale of 1, which they refused as a scale: they keep their rule
+/// over it. A scale leaves them without it. Volumes go by the determinants: 1,
+/// 0.75^3 = 0.421875 and 0.75 x 0.75 x 1 = 0.5625.
+#[test]
+fn a_mixed_corner_is_turned_and_scaled_with_its_body() {
+    use solidcore::topology::brep::mirror::transform_matrix;
+    let (k, mut b, res) = blended(2.0, 0);
+    res.unwrap();
+    let before = volume(&k, &mut b, 1e-9);
+    for (what, [x, y, z], factor, kept) in [
+        // turned about z by the angle of 3-4-5, and moved
+        (
+            "turned",
+            [[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]],
+            1.0,
+            2,
+        ),
+        (
+            "x0.75",
+            [[0.75, 0.0, 0.0], [0.0, 0.75, 0.0], [0.0, 0.0, 0.75]],
+            0.421_875,
+            0,
+        ),
+        (
+            "x0.75, x0.75, x1",
+            [[0.75, 0.0, 0.0], [0.0, 0.75, 0.0], [0.0, 0.0, 1.0]],
+            0.5625,
+            0,
+        ),
+    ] {
+        let (mut k, mut b, res) = blended(2.0, 0);
+        res.unwrap();
+        let row = |r: [f64; 3]| [r[0], r[1], r[2], 0.0];
+        let m = [row(x), row(y), row(z), [100.0, -50.0, 30.0, 1.0]];
+        transform_matrix(&mut k, &mut b, &m, true).unwrap();
+        let faces = corner_faces(&b, CornerKind::Mixed);
+        assert_eq!(faces.len(), kept, "{what}");
+        for s in &faces {
+            let d = s.procedural_blend().unwrap();
+            assert!(d.recertify(&k).unwrap() <= d.bound(), "{what}");
+        }
+        let (got, want) = (volume(&k, &mut b, 1e-9), factor * before);
+        assert!(
+            check_brep(&mut k, &mut b, CheckLevel::Level2)
+                .unwrap()
+                .is_valid(),
+            "{what}"
+        );
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "{what}: {got}, want {want}"
+        );
+    }
+}
+
 #[test]
 fn a_mixed_face_off_its_blend_or_t_is_refused() {
     let (k, faces) = mixed_faces(1);

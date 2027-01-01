@@ -9289,6 +9289,104 @@ fn a_chamfer_angle_past_the_other_face_is_refused_naming_its_bound() {
     refused(&b, edge_at(&b, [0.0, 10.0, 0.0]), 2.5, 0.75 * PI);
 }
 
+/// SolidCraft #45674: a 40 x 40 x 15 block with its top edges chamfered by 5, the slanted edge
+/// between two of the chamfers rounded at 3 and then the top face's rim at 1, scaled unevenly.
+/// The slanted round meets the top in an ellipse, so the rim's round there is an exact round on a
+/// spline net, which refused the scale: that face stayed where it was while the body moved. A
+/// linear map multiplies every volume by its determinant, 0.75 x 0.75 x 1 = 0.5625 and
+/// 2 x 1 x 0.5 = 1, and the block's box [-20, 20]^2 x [0, 15] goes with it.
+#[test]
+fn a_rim_round_past_a_slanted_round_is_scaled_unevenly_with_its_body() {
+    all_fixes();
+    let body = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 15.0]).unwrap();
+    let top = [
+        [0.0, 20.0, 15.0],
+        [0.0, -20.0, 15.0],
+        [20.0, 0.0, 15.0],
+        [-20.0, 0.0, 15.0],
+    ]
+    .map(|p| edge_at(&body, p));
+    blend(&body, Blend::Chamfer, &top, &[5.0; 4], &[], Corners::Filled).unwrap();
+    let slanted = edge_at(&body, [17.5, 17.5, 12.5]);
+    blend(
+        &body,
+        Blend::Round,
+        &[slanted],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (_, brep) = kernel_copy(&body);
+    let rim: Vec<usize> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|(_, &e)| {
+            edge::vertices(&brep, e, None)
+                .unwrap()
+                .into_iter()
+                .all(|v| (brep.vertex(v.unwrap()).unwrap().point.z - 15.0).abs() < 1e-9)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    // the four sides and the ellipse's arc
+    assert_eq!(rim.len(), 5);
+    blend(&body, Blend::Round, &rim, &[1.0; 5], &[], Corners::Filled).unwrap();
+    // the spline faces that are a blend by their definition
+    let defined = |b: &Body| {
+        let (_, brep) = kernel_copy(b);
+        brep.faces()
+            .ids()
+            .filter_map(|f| brep.face(f).unwrap().surface.as_ref())
+            .filter(|s| {
+                matches!(s.kind(), SurfaceKind::BSpline(_)) && s.procedural_blend().is_some()
+            })
+            .count()
+    };
+    assert!(defined(&body) > 0, "no exact round on a spline net");
+    let before = volume(&body);
+
+    for scale in [[0.75, 0.75, 1.0], [2.0, 1.0, 0.5]] {
+        let [x, y, z] = scale;
+        let scaled = body.copy().unwrap();
+        scaled
+            .transform(&[
+                [x, 0.0, 0.0, 0.0],
+                [0.0, y, 0.0, 0.0],
+                [0.0, 0.0, z, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        scaled.check_solid().unwrap();
+        assert!(
+            scaled.check(CheckLevel::All).unwrap().is_valid(),
+            "{scale:?}"
+        );
+        assert_eq!(defined(&scaled), 0, "{scale:?}: no round is one any more");
+        let want = before * x * y * z;
+        let got = volume(&scaled);
+        assert!(
+            rel(got, want) < 1e-7,
+            "{scale:?}: volume {got}, want {want}"
+        );
+        let (k, brep) = kernel_copy(&scaled);
+        for f in brep.faces().ids() {
+            let b = face_bounding_box(&k, &brep, f, true).unwrap();
+            let (lo, hi) = (b.min(), b.max());
+            assert!(
+                lo.x > -20.0 * x - 1e-3
+                    && hi.x < 20.0 * x + 1e-3
+                    && lo.y > -20.0 * y - 1e-3
+                    && hi.y < 20.0 * y + 1e-3
+                    && lo.z > -1e-3
+                    && hi.z < 15.0 * z + 1e-3,
+                "{scale:?}: a face at {lo:?} to {hi:?}"
+            );
+        }
+    }
+}
+
 /// The index of the edge of `b` nearest `p` (a case's pick lies off its edge).
 fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
     let (k, brep) = kernel_copy(b);

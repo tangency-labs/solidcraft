@@ -709,8 +709,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    definition by its identity (`DefinitionIdentity`), and the one kernels share by its content, so
    two threads agree with one bit for bit.
 10. **Motions move the definition.** A transform moves S with B and adds its rounding to ε;
-    a motion a definition cannot follow (`KeptDefinition::follows`: a sweep under a non-uniform
-    scale) drops it rather than keep a wrong one.
+    a motion a definition cannot follow (`KeptDefinition::follows`: a sweep, a round, a corner or
+    a draft under a non-uniform scale) drops it rather than keep a wrong one.
 11. **An extension keeps its source.** Over the source's box the extended surface is the source,
     net and knots bit for bit; `Ruled` past the reach of rows whose end weight ratios differ keeps
     the surface and parameters within `Extended::source` (§6.2).
