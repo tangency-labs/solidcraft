@@ -4089,8 +4089,7 @@ fn a_refused_linked_record_is_not_replaced_when_a_nested_linked_design_changed()
     part(&leaf, 30);
     part(&other, 25);
 
-    let mut b = Session::default();
-    b.linked_bodies = false;
+    let mut b = Session { linked_bodies: false, ..Default::default() };
     run(&mut b, "component.insert_design", json!({"path": leaf}));
     run(&mut b, "file.save", json!({"path": mid}));
     assert_eq!(linked_payloads(&mid), [false]);
@@ -4145,8 +4144,7 @@ fn refused_record_recovery_preserves_dirty_with_print_faces_and_works_in_opened_
     let source = dir.join("part.sc");
     part(&source, 30);
 
-    let mut host = Session::default();
-    host.keep_print_faces = true;
+    let mut host = Session { keep_print_faces: true, ..Default::default() };
     run(&mut host, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
     let feature = run(&mut host, "component.insert_design", json!({"path": source}))["feature"].as_u64().unwrap();
     run(&mut host, "body.print_face", json!({"body": "Body1", "point": [105, 5, 10]}));
@@ -4160,8 +4158,7 @@ fn refused_record_recovery_preserves_dirty_with_print_faces_and_works_in_opened_
     let broken_with_pf = solidcraft_io::write_design_container(&doc).unwrap();
     std::fs::write(&file, &broken_with_pf).unwrap();
 
-    let mut opened = Session::default();
-    opened.keep_print_faces = false;
+    let mut opened = Session { keep_print_faces: false, ..Default::default() };
     let reply = run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(named_boxes(&mut opened), boxes, "{reply}");
     assert!(said(&reply, "save this design to keep them"), "{reply}");
