@@ -136,6 +136,37 @@ impl Drop for Solve {
     }
 }
 
+/// What [`beside`] works out, once it is there.
+pub(crate) type Beside<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
+/// `work` on a thread of its own (in the browser, which has none, here). A worker that ends without an answer fails.
+pub(crate) fn beside<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Beside<T> {
+    struct Ended<T>(Beside<T>);
+    impl<T> Drop for Ended<T> {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.0.lock()
+                && slot.is_none()
+            {
+                *slot = Some(Err("the work beside the window stopped".to_string()));
+            }
+        }
+    }
+    let slot: Beside<T> = Arc::default();
+    let ended = Ended(slot.clone());
+    let run = move || {
+        let out = work();
+        if let Ok(mut slot) = ended.0.lock() {
+            *slot = Some(out);
+        }
+    };
+    // (not started: the closure goes, and says so in the slot)
+    #[cfg(not(target_arch = "wasm32"))]
+    drop(solidcraft_engine::kernel::kernel_thread("motion study").spawn(run));
+    #[cfg(target_arch = "wasm32")]
+    run();
+    slot
+}
+
 /// The step the open Motion Study dialog is solving, if any.
 pub(crate) fn solving(app: &SolveApp) -> Option<&Solve> {
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
