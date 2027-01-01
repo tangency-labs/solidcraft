@@ -1,7 +1,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::form_clearance;
-use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::BodyQueries as _;
@@ -3381,6 +3381,24 @@ impl Body {
             let (ops, order) = &**form.as_ref()?;
             let [lo, hi] = ops.face_tight_box(order, f).ok()?;
             Some(Aabb3 { min: v3(lo), max: v3(hi) }.inflated(reach))
+        })
+    }
+
+    /// The radial outline in the sketch plane. `None` asks the caller to use the
+    /// display mesh for a tilted body that exceeds the exact section budget.
+    pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+        let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Some(Vec::new())) };
+        if let Some(mesh) = &self.mesh {
+            let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals, crate::watch::stopped)
+                .ok_or_else(|| KernelError::Stopped("Spun Profile: cancelled".into()))?;
+            return Ok(Some(vec![points.into_iter().map(place).collect()]));
+        }
+        let form = self.exact_form("Spun Profile")?;
+        guard("Spun Profile", || {
+            let (body, _) = &*form;
+            let profile = crate::watch::under_stop(|| body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()))
+                .map_err(|e| ops_failure("Spun Profile", e))?;
+            Ok(profile.map(|runs| runs.into_iter().map(|run| run.into_iter().map(&place).collect()).collect()))
         })
     }
 
@@ -8432,6 +8450,17 @@ mod section_tests {
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
         let made = stop.within(|| body.area_samples(0.5, 1000, all));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
+    }
+
+    #[test]
+    fn spun_profile_stops_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let ask = || body.spun_profile(Vec3::ZERO, Vec3::Z, &Plane::XZ, 240);
+        assert!(!ask().unwrap().unwrap().is_empty());
+        stop.stop();
+        let made = stop.within(ask);
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
