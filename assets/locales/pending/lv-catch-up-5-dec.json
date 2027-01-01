@@ -219,7 +219,7 @@
     "help.sketch.group.open": "Atver grupu, lai mainītu tās līknes uz vietas, to neatgrupējot. Izmantojiet to, lai apgrieztu, noapaļotu, izmērotu vai pārzīmētu grupas līknes, kamēr tā paliek savā vietā.",
     "help.sketch.group.properties": "Maina grupas mērogu, nosaukumu vai līknes un saglabā tās pašreizējo formu. Izmantojiet to, lai pievienotu vai noņemtu līknes, piemēram, pēc tam, kad esat atgrupējis un rediģējis dažas no tām.",
     "help.sketch.group.ungroup": "Pārvērš grupu atpakaļ par parastu skices ģeometriju ar saistībām, kas tai bija. Izmantojiet to, kad līknēm vairs nav jāsaglabā forma; lai tās mainītu un saglabātu grupu, izmantojiet Rediģēt grupas saturu.",
-    "help.solid.vertex_chamfer": "Nogriež stūri, kur satiekas trīs taisnas šķautnes, ar vienu plakanu skaldni jūsu iestatītajā attālumā gar katru šķautni. Izmantojiet to, lai noņemtu asu ārējo stūri blokam vai plāksnei. Stūri tiek saglabāti kā punkti: ja izmēra maiņa pārvieto stūri, rediģējiet operāciju un izvēlieties to vēlreiz.",
+    "help.solid.vertex_chamfer": "Nogriež stūri, kur satiekas trīs taisnas šķautnes, ar vienu plakanu skaldni jūsu iestatītajā attālumā gar katru šķautni. Izmantojiet to, lai noņemtu asu ārējo stūri blokam vai plāksnei.",
     "help.view.timeline": "Rāda vai paslēpj vēstures laika skalas joslu ar modeļa operācijām. Izmantojiet to, lai atgrieztu laika skalu pēc tam, kad tā aizvērta no tās pašas izvēlnes.",
     "hole.class_band": "Klase {class}: caurums no {low} līdz {high} mm",
     "hole.class_band_inch": "Klase {class}: caurums no {low} līdz {high} mm (no {low_in} līdz {high_in} in)",

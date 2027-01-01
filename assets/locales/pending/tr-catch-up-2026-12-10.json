@@ -389,7 +389,7 @@
     "help.sketch.group.open": "Bir grubu çözmeden, eğrilerini olduğu yerde değiştirmek için açar. Grup yerinde dururken eğrilerini budamak, yuvarlatmak, ölçülendirmek veya yeniden çizmek için kullanın.",
     "help.sketch.group.properties": "Bir grubun ölçeğini, adını veya eğrilerini değiştirir ve biçimini olduğu gibi korur. Eğri eklemek veya çıkarmak için kullanın; örneğin grubu çözüp bazılarını düzenledikten sonra.",
     "help.sketch.group.ungroup": "Bir grubu, tuttuğu kısıtlamalarla birlikte yeniden düz eskiz geometrisine çevirir. Eğrilerin artık biçimini koruması gerekmiyorsa kullanın; onları değiştirip grubu tutmak için Grup İçeriğini Düzenle'yi kullanın.",
-    "help.solid.vertex_chamfer": "Üç düz kenarın buluştuğu köşeyi, belirlediğiniz mesafede tek bir düz yüzle keser. Bir bloğun veya plakanın keskin dış köşesini almak için kullanın. Köşeler nokta olarak tutulur: boyut değişimi bir köşeyi taşırsa özelliği düzenleyin ve yeniden seçin.",
+    "help.solid.vertex_chamfer": "Üç düz kenarın buluştuğu köşeyi, belirlediğiniz mesafede tek bir düz yüzle keser. Bir bloğun veya plakanın keskin dış köşesini almak için kullanın.",
     "help.view.review": "İncele listesini ve modeldeki inceleme raptiyelerini gösterir veya gizler. Değişmesi gerekeni bir not ve resimlerle işaretlemek, bir ajanın veya meslektaşın tasarımın yanında bıraktığı işaretleri işlemek için kullanın.",
     "help.view.timeline": "Tasarımın özellikleriyle Geçmiş zaman çizelgesi çubuğunu gösterir veya gizler. Zaman çizelgesini kendi menüsünden kapattıktan sonra geri getirmek için kullanın.",
     "hole.class_band": "Sınıf {class}: {low} ile {high} mm arasında delik",

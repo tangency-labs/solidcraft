@@ -1110,7 +1110,7 @@
     "prefs.layout_page.timeline_note": "Zobrazovat lištu časové osy Historie s prvky návrhu.",
     "cmd.inspect.tolerance_stack": "Řetězec tolerancí",
     "cmd.solid_vertex_chamfer": "Zkosení vrcholu",
-    "help.solid.vertex_chamfer": "Odřízne roh, kde se stýkají tři přímé hrany, jednou rovinnou plochou ve vzdálenosti zadané podél každé hrany. Použijte ho k odstranění ostrého vnějšího rohu kvádru nebo desky. Rohy se ukládají jako body: když změna rozměru roh posune, upravte prvek a vyberte ho znovu.",
+    "help.solid.vertex_chamfer": "Odřízne roh, kde se stýkají tři přímé hrany, jednou rovinnou plochou ve vzdálenosti zadané podél každé hrany. Použijte ho k odstranění ostrého vnějšího rohu kvádru nebo desky.",
     "ui.vertex_chamfer_needs_vertices": "Vyberte jeden nebo více vrcholů rohů a pak klikněte na Zkosení vrcholu.",
     "cmd.assembly_propagate": "Rozšířit změny",
     "cmd.inspect_where_used": "Kde je použito",
