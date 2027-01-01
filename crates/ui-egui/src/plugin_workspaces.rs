@@ -387,8 +387,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         let package_changed = app_error("ui.plugin_workspace.updated");
         #[cfg(not(target_arch = "wasm32"))]
-        let started = std::thread::Builder::new()
-            .name("plugin-workspace-hook".into())
+        let started = solidcraft_engine::kernel::kernel_thread("plugin-workspace-hook")
             .spawn(move || {
                 let result = solidcraft_engine::plugin::read_package(&workspace.plugin.path)
                     .and_then(|package| {

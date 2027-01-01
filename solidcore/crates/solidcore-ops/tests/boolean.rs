@@ -13,7 +13,7 @@ use std::io::Read as _;
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
 use solidcore_ops::boolean::{
-    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+    boolean, boolean_with, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::session::telling_sunk_cylinders;
@@ -62,6 +62,385 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&d), 7.0), "{}", volume(&d));
     let i = boolean(a(), b(), BooleanOp::Intersect).unwrap().unwrap();
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
+}
+
+/// Two slots through a 24 × 8 × 12 block, with widths 3.25 and 2.75 and floors
+/// at 8.1257 and 8.125. Their x intervals are disjoint, so the volume is
+/// 2304 - 3.25 * 8 * (12 - 8.1257) - 2.75 * 8 * (12 - 8.125)
+/// = 2304 - 100.7318 - 85.25 = 2118.0182 mm³. The section has twelve corners:
+/// its extrusion has 14 faces, 36 edges and 24 vertices. Reflection and swapping the
+/// disjoint union operands preserve all four quantities.
+///
+/// With zone 1e-5 the near top pair is 1.8e-5 apart, inside xs = 2e-5 and the
+/// chain cap 4e-5; the far pair is sqrt((1.8e-5)² + (7e-4)²) > 7e-4 apart,
+/// beyond that cap. Joining just the top would pinch two separate walls. Filling the
+/// web would remove another 1.8e-5 * 8 * 3.8743 = 0.0005578992 mm³, well above
+/// the volume bound. The wider neighbour's 1.2e-4 gap is beyond the cap at both ends.
+fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: bool, gap: f64) {
+    check_slot_walls(
+        extruded,
+        reflected,
+        swapped,
+        gap,
+        &SeparateSlots {
+            block: [24.0, 8.0, 12.0],
+            start: 4.0,
+            right_start: 7.25 + gap,
+            widths: [3.25, 2.75],
+            floors: [8.1257, 8.125],
+            tool_reach: [2.0, 18.0],
+            volume: 2118.0182,
+        },
+    );
+}
+
+struct SeparateSlots {
+    block: [f64; 3],
+    start: f64,
+    right_start: f64,
+    widths: [f64; 2],
+    floors: [f64; 2],
+    tool_reach: [f64; 2],
+    volume: f64,
+}
+
+fn check_slot_walls(
+    extruded: bool,
+    reflected: bool,
+    swapped: bool,
+    gap: f64,
+    dimensions: &SeparateSlots,
+) {
+    all_fixes();
+    let &SeparateSlots {
+        block: size,
+        start,
+        right_start,
+        widths: [left_width, right_width],
+        floors: [left_floor, right_floor],
+        tool_reach: [margin, tool_height],
+        volume: expected,
+    } = dimensions;
+    let [_, width, height] = size;
+    let wall = start + left_width;
+    let made = |[mut x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3]| {
+        if reflected {
+            x = -x - dx;
+        }
+        if extruded {
+            let a = [x, y, z];
+            let b = [x + dx, y, z];
+            let c = [x + dx, y + dy, z];
+            let d = [x, y + dy, z];
+            let profile =
+                [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                dz,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        } else {
+            make_box([x, y, z], [dx, dy, dz]).unwrap()
+        }
+    };
+    let block = made([0.0, 0.0, 0.0], size);
+    let q = made(
+        [start, -margin, left_floor],
+        [left_width, width + 2.0 * margin, tool_height],
+    );
+    let s = made(
+        [right_start, -margin, right_floor],
+        [right_width, width + 2.0 * margin, tool_height],
+    );
+    let (q, s) = if swapped { (s, q) } else { (q, s) };
+    let tools = boolean(q, s, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(tools.solid_count().unwrap(), 2);
+    assert_eq!(tools.counts().unwrap(), [12, 24, 16]);
+    // Export the joined tool as in the diagnostic control; also exercise the input
+    // records used by the application for the extruded construction.
+    let (tool_record, _) = tools.to_record().unwrap();
+    let (block, tools) = if extruded {
+        let (block_record, _) = block.to_record().unwrap();
+        (
+            Body::from_record(&block_record, true).unwrap().0,
+            Body::from_record(&tool_record, true).unwrap().0,
+        )
+    } else {
+        (block, tools)
+    };
+    // A pinched wall passes every test of the solid: it is what asks for the second reading.
+    let cut = boolean_with(block, tools, BooleanOp::Subtract, Contract::Proved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.counts().unwrap(), [14, 36, 24]);
+    let got = cut.volume(1e-8).unwrap();
+    assert!((got - expected).abs() <= 1e-7, "volume {got:.12}");
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (record, _) = cut.to_record().unwrap();
+    // The block's bottom corners are far from both slots: no corner may get a wider zone
+    // than the cut gives those.
+    let untouched = record
+        .vertices
+        .iter()
+        .filter(|v| v.point[2].abs() < 1e-9)
+        .map(|v| v.tolerance)
+        .fold(0.0, f64::max);
+    assert!(untouched > 0.0 && untouched < 1e-4, "{untouched}");
+    for v in &record.vertices {
+        assert!(v.tolerance <= untouched, "grown vertex zone: {v:?}");
+    }
+    // Both top corners and both floor corners at each end must remain distinct,
+    // at their original positions. A correct volume alone misses the pinched web.
+    for (x, floor) in [(wall, left_floor), (right_start, right_floor)] {
+        let x = if reflected { -x } else { x };
+        for y in [0.0, width] {
+            for z in [floor, height] {
+                assert!(
+                    record.vertices.iter().any(|v| {
+                        (v.point[0] - x).abs() <= 1e-9
+                            && (v.point[1] - y).abs() <= 1e-9
+                            && (v.point[2] - z).abs() <= 1e-9
+                    }),
+                    "missing corner [{x}, {y}, {z}]"
+                );
+            }
+        }
+    }
+    let decoded = Body::from_record(&record, true).unwrap().0;
+    assert_eq!(decoded.solid_count().unwrap(), 1);
+    assert!(decoded.is_manifold_solid().unwrap());
+    assert_eq!(decoded.counts().unwrap(), [14, 36, 24]);
+    let got = decoded.volume(1e-8).unwrap();
+    assert!((got - expected).abs() <= 1e-7, "decoded volume {got:.12}");
+    // A record's plane is only as wide as its face, and the surface check refuses a plane
+    // narrower than the tolerance ("partially coincident boundaries"), whatever cut made it.
+    if gap > 2e-5 {
+        let report = decoded.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+}
+
+/// A primitive control detects the lost two vertices even when the raw check accepts
+/// the pinched web.
+#[test]
+fn slots_with_separate_walls_keep_both_top_corners() {
+    check_slots_with_separate_walls(false, false, false, 1.8e-5);
+}
+
+/// The extrusion/record construction must keep the same twelve-corner section.
+#[test]
+fn slots_with_separate_walls_extruded_and_read_back() {
+    check_slots_with_separate_walls(true, false, false, 1.8e-5);
+}
+
+/// Reflecting the part and reversing the tool union cannot change the corner decision.
+#[test]
+fn slots_with_separate_walls_reflected_and_swapped() {
+    check_slots_with_separate_walls(true, true, true, 1.8e-5);
+}
+
+/// Preservation control: the existing wider web has the same section and removed volumes.
+#[test]
+fn slots_with_separate_walls_wider_neighbour_stays_separate() {
+    check_slots_with_separate_walls(true, false, false, 1.2e-4);
+}
+
+/// The reported block is 20 × 10 × 10. The disjoint slots remove
+/// 3.3976 × 10 × (10 - 6.6029) = 115.4198696 and
+/// 3 × 10 × (10 - 6.6024) = 101.928 mm³, leaving
+/// 2000 - 115.4198696 - 101.928 = 1782.6521304 mm³.
+/// Their 0.00002 mm web connects to the block below both floors. Identifying its
+/// top corners alone pinches two distinct plane walls onto one edge. The first
+/// construction must then give way to the certified separate reading.
+/// The 0.00012 mm neighbour keeps exactly the same removed volumes and section.
+fn check_reported_slot_walls(reflected: bool, swapped: bool) {
+    for (gap, right_start) in [(2e-5, 8.39762), (1.2e-4, 8.39772)] {
+        check_slot_walls(
+            reflected,
+            reflected,
+            swapped,
+            gap,
+            &SeparateSlots {
+                block: [20.0, 10.0, 10.0],
+                start: 5.0,
+                right_start,
+                widths: [3.3976, 3.0],
+                floors: [6.6029, 6.6024],
+                tool_reach: [1.0, 20.0],
+                volume: 1782.6521304,
+            },
+        );
+    }
+}
+
+#[test]
+fn neighbouring_slot_floors_keep_the_reported_material() {
+    check_reported_slot_walls(false, false);
+}
+
+#[test]
+fn neighbouring_slot_floors_keep_the_reported_material_reflected_and_swapped() {
+    check_reported_slot_walls(true, true);
+}
+
+/// An oval bar from x = 2 to 30 in a 32 × 12 × 9 block, with a V groove across
+/// x = 12..18 whose bottom is z = 6.2. The ellipse has semiaxes a = 2.4, b = 1.9,
+/// turned 0.36 radians about the bar. Its vertical radius is
+/// r = sqrt((a sin(0.36))² + (b cos(0.36))²); its centre c puts its top 4e-6
+/// above the block. The two crossings at z = 9 are only
+/// 2ab/r * sqrt(1 - ((9-c)/r)²) apart. They belong to one connected intersection:
+/// below z = 6.2 a strip of the bar runs continuously under the entire groove.
+///
+/// Derivation: an affine disc's area below height z is
+/// A(z) = ab [pi/2 + asin(u) + u sqrt(1-u²)], u = (z-c)/r.
+/// An antiderivative is
+/// J(z) = ab r [pi u/2 + u asin(u) + sqrt(1-u²) - (1-u²)^(3/2)/3]. Outside the groove, 22 mm of bar keeps A(9).
+/// On each 3 mm slope, dz/dx has magnitude (9-6.2)/3, so the volume is
+/// 22 A(9) + 6/(9-6.2) [J(9)-J(6.2)] mm³. This is an elementary integral,
+/// independent of any Boolean output or numerical quadrature. In the neighbour the
+/// bar's top is 0.02 below the block: above the oval J is continued linearly.
+///
+/// Preservation control: the strip below the groove keeps the intersection connected.
+/// Both orders, a rigid turn and a reflection must keep one solid, before and after
+/// recording. The neighbour avoids the close crossings and must keep its analytically
+/// derived volume and connectivity too.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact test construction and independent integral
+fn an_oval_bar_crossing_a_groove_rim_twice_keeps_one_piece() {
+    all_fixes();
+    let (a, b) = (2.4_f64, 1.9_f64);
+    let (sin, cos) = det::sin_cos(0.36_f64);
+    let r = ((a * sin).powi(2) + (b * cos).powi(2)).sqrt();
+    for past_top in [4e-6, -0.02] {
+        let centre = 9.0 - r + past_top;
+        // The affine image of a unit disc has constant area factor ab. Below and above
+        // its vertical extent use the exact constant/linear extensions of A and J.
+        let area_and_integral = |z: f64| {
+            let u = (z - centre) / r;
+            if u <= -1.0 {
+                (0.0, 0.0)
+            } else if u >= 1.0 {
+                (a * b * PI, a * b * r * PI * u)
+            } else {
+                let root = (1.0 - u * u).sqrt();
+                let angle = det::asin(u);
+                (
+                    a * b * (PI / 2.0 + angle + u * root),
+                    a * b * r * (PI * u / 2.0 + u * angle + root - root.powi(3) / 3.0),
+                )
+            }
+        };
+        let (area, upper) = area_and_integral(9.0);
+        let (_, lower) = area_and_integral(6.2);
+        let expected = 22.0 * area + 6.0 / (9.0 - 6.2) * (upper - lower);
+        for pose in [None, Some(false), Some(true)] {
+            for swapped in [false, true] {
+                let block = make_box([0.0, 0.0, 0.0], [32.0, 12.0, 9.0]).unwrap();
+                let section = [
+                    [12.0, -1.0, 9.0],
+                    [15.0, -1.0, 6.2],
+                    [18.0, -1.0, 9.0],
+                    [18.0, -1.0, 12.0],
+                    [12.0, -1.0, 12.0],
+                ];
+                let [p, q, r, s, t] = section;
+                let profile = [(p, q), (q, r), (r, s), (s, t), (t, p)]
+                    .map(|(start, end)| Curve::Line { start, end });
+                let groove = extrude(
+                    &profile,
+                    [0.0, 1.0, 0.0],
+                    14.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let grooved = boolean(block, groove, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                // Four exact rational quadrants of the ellipse, with Euclidean control
+                // points as Curve::Nurbs takes them, not a polygonal approximation.
+                let quadrants = [
+                    [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    [[0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0]],
+                    [[-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0]],
+                    [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0]],
+                ];
+                let oval = quadrants.map(|points| Curve::Nurbs {
+                    degree: 2,
+                    points: points
+                        .into_iter()
+                        .zip([1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0])
+                        .map(|([u, v], weight)| {
+                            [
+                                2.0,
+                                6.0 + a * u * cos - b * v * sin,
+                                centre + a * u * sin + b * v * cos,
+                                weight,
+                            ]
+                        })
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                });
+                let bar = extrude(
+                    &oval,
+                    [1.0, 0.0, 0.0],
+                    28.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                if let Some(mirrored) = pose {
+                    let sign = if mirrored { -1.0 } else { 1.0 };
+                    // Orthogonal row-vector matrix, determinant ±1. Turn the whole part
+                    // out of its construction plane, then reflect its first local axis.
+                    let matrix = [
+                        [sign * 0.8, 0.0, sign * 0.6, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [-0.6, 0.0, 0.8, 0.0],
+                        [3.0, -4.0, 7.0, 1.0],
+                    ];
+                    grooved.transform(&matrix).unwrap();
+                    bar.transform(&matrix).unwrap();
+                }
+                let (first, second) = if swapped {
+                    (bar, grooved)
+                } else {
+                    (grooved, bar)
+                };
+                let answer = boolean(first, second, BooleanOp::Intersect)
+                    .unwrap()
+                    .unwrap();
+                let label = format!("past_top={past_top} pose={pose:?} swapped={swapped}");
+                assert_eq!(answer.solid_count().unwrap(), 1, "{label}");
+                let got = volume(&answer);
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "{label}: {got} != {expected}"
+                );
+                let report = answer.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{label}: {}", report.text);
+                let (record, _) = answer.to_record().unwrap();
+                let decoded = Body::from_record(&record, true).unwrap().0;
+                assert_eq!(decoded.solid_count().unwrap(), 1, "decoded {label}");
+                let got = volume(&decoded);
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "decoded {label}: {got} != {expected}"
+                );
+                let report = decoded.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "decoded {label}: {}", report.text);
+            }
+        }
+    }
 }
 
 /// tangency-labs/solidcraft#31835: a 60 x 40 x 25 block (times `scale`) with a hole of radius 5
@@ -2627,6 +3006,80 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
             "{d}: {}, closed form {want}",
             volume(&cut)
         );
+    }
+}
+
+/// A round loft with a G3 end cut along its own axis (tangency-labs/solidcraft#38677): circles of
+/// radius 7 and 2, 12 apart, the wall leaving free and arriving at the last square to it. With
+/// u = (1 - t)⁴, S = 1 - u and the straight way's length c = √(5² + 12²) = 13, the wall is
+/// r = 2 + 5 u, z = 12 S + 13 (t - S), turned about the axis (z' ≥ 48 - 39 = 9 at the wide end, so
+/// it never turns back). Its volume is
+///
+/// π ∫ r² dz = π ((12 - 13) ∫ r² dS + 13 ∫ r² dt) = π (-(7³ - 2³)/15 + 13 (4 + 20/5 + 25/9))
+///           = π (-67/3 + 1261/9) = 1060 π/9.
+///
+/// A tool of radius 1 about the same axis lies inside the wall everywhere (r ≥ 2), so right
+/// through it takes 12 π and from 1 above the wide end 11 π. So does one 1e-7, 1e-3 or 0.1 beside
+/// the axis. Upright and leaning.
+#[test]
+fn a_round_loft_with_a_g3_end_is_cut_along_and_beside_its_axis() {
+    use solidcore_ops::sweep::{loft_with_ends, LoftEnd};
+    all_fixes();
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    for (axis, reference) in [
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6]),
+    ] {
+        let ring = |z: f64, beside: f64, radius: f64| {
+            let mut center = [0.0; 3];
+            for ((c, a), x) in center.iter_mut().zip(axis).zip(reference) {
+                *c = a * z + x * beside;
+            }
+            vec![Curve::Arc {
+                center,
+                axis,
+                reference,
+                radius,
+                start: 0.0,
+                end: TAU,
+            }]
+        };
+        let sections = [ring(0.0, 0.0, 7.0), ring(12.0, 0.0, 2.0)];
+        let loft = || loft_with_ends(&sections, true, [LoftEnd::Free, end], false).unwrap();
+        let whole = 1060.0 * PI / 9.0;
+        assert!(
+            near(volume(&loft()), whole),
+            "{axis:?}: {}",
+            volume(&loft())
+        );
+        for beside in [0.0, 1e-7, 1e-3, 0.1] {
+            for (from, taken) in [(-1.0, 12.0 * PI), (1.0, 11.0 * PI)] {
+                let case = format!("{axis:?}, {beside} beside, from {from}");
+                let tool = extrude(
+                    &ring(from, beside, 1.0),
+                    axis,
+                    14.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let cut = boolean(loft(), tool, BooleanOp::Subtract)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                assert!(
+                    near(volume(&cut), whole - taken),
+                    "{case}: {}",
+                    volume(&cut)
+                );
+            }
+        }
     }
 }
 
@@ -30028,6 +30481,41 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
         // planes and cylinders are exact but for rounding, some 1e-14 here: 1e-9 is well clear of that,
         // and of the 1e-5 the bore's wall is off the flat end (a NaN distance fails)
         assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
+    }
+}
+
+/// solidcraft#11296: a box joined to the sheet that is one of its walls, 30 x 20, lost that wall
+/// where the sheet faced into the box, and came out open: whether a union kept the wall depended
+/// on which way the sheet faced. The box is 30 x 11 x 20 = 6600 mm³ with a skin of
+/// 2 * (30 * 11 + 30 * 20 + 11 * 20) = 2300 mm², whichever way the sheet faces, on either side of
+/// it, in either order.
+#[test]
+fn a_box_joined_to_the_sheet_it_stands_on_keeps_that_wall_whichever_way_the_sheet_faces() {
+    all_fixes();
+    let line = |z: f64| RecordCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0, z], [30.0, 0.0, z]],
+    };
+    for turned in [false, true] {
+        let (low, high) = if turned { (20.0, 0.0) } else { (0.0, 20.0) };
+        let record = solidcore_ops::surface::ruled(&line(low), &line(high), false).unwrap();
+        for y in [0.0, -11.0] {
+            for sheet_first in [true, false] {
+                let case = format!("turned {turned}, box from y = {y}, sheet first {sheet_first}");
+                let sheet = Body::from_record(&record, true).unwrap().0;
+                let block = make_box([0.0, y, 0.0], [30.0, 11.0, 20.0]).unwrap();
+                let (a, b) = if sheet_first {
+                    (sheet, block)
+                } else {
+                    (block, sheet)
+                };
+                let joined = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+                assert!(joined.is_manifold_solid().unwrap(), "{case}");
+                assert!(near(volume(&joined), 6600.0), "{case}: {}", volume(&joined));
+                let area = joined.area(1e-8).unwrap();
+                assert!(near(area, 2300.0), "{case}: {area}");
+            }
+        }
     }
 }
 
