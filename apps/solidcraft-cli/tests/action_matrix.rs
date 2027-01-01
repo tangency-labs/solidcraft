@@ -41,8 +41,9 @@ use std::time::{Duration, Instant};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::construct::GeoRef;
 use solidcraft_engine::doc::kernel::{FaceSurface, face_surface};
-use solidcraft_engine::doc::{FaceAttachmentStatus, ModelBody, naming};
+use solidcraft_engine::doc::{FaceAttachmentStatus, FeatureKind, ModelBody, PlaneRef, naming};
 
 /// One in this many actions runs in the sample (by a stable hash of its key).
 const PR_SAMPLE: u64 = 40;
@@ -266,7 +267,7 @@ fn actions(s: &Session) -> Vec<Action> {
                         "face.angle_plane",
                         Act::Run(
                             "construct.plane.perpendicular",
-                            json!({"plane": {"face": pt(p), "body": world}, "line": {"edge": pt(polyline_mid(e))}}),
+                            json!({"plane": {"face": pt(p), "body": world}, "line": {"edge": pt(polyline_mid(e)), "body": world}}),
                         ),
                     );
                 }
@@ -1642,7 +1643,8 @@ fn edge_round_actions_keep_the_picked_body() {
 }
 
 /// Two boxes in one place: every point of a face lies on both, and without the body's name a
-/// command takes the first. Each action tried on the second one's faces is that one's.
+/// command takes the first. Each action tried on the second one's faces is that one's; a plane
+/// at an angle moves no body, so its face and its edge are read from what it saved.
 #[test]
 fn face_actions_keep_the_picked_body() {
     let mut s = crate::cli_support::session();
@@ -1653,6 +1655,12 @@ fn face_actions_keep_the_picked_body() {
         let st = s.world_state().unwrap();
         st.bodies.iter().map(|b| (b.name.clone(), b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.005)).unwrap().measure().volume)).collect()
     };
+    let names_on = |body: &str| -> BTreeSet<String> {
+        let st = s.world_state().unwrap();
+        let b = st.bodies.iter().find(|b| b.name == body).unwrap();
+        naming::face_names(b).iter().cloned().chain(naming::edge_names(b)).collect()
+    };
+    let (plate, block) = (names_on("Plate"), names_on("Block"));
     let before = volumes(&s);
     let mut tried = BTreeMap::new();
     for a in actions(&s).iter().filter(|a| a.entity.starts_with("Block/")) {
@@ -1666,6 +1674,18 @@ fn face_actions_keep_the_picked_body() {
         assert_eq!(named, "Block", "{} on {}: {p}", a.action, a.entity);
         let mut t = s.scratch();
         perform(&mut t, &a.act, &errors(&s)).unwrap();
+        if !solid {
+            let Some(FeatureKind::ConstructionPlane { plane: PlaneRef::Perpendicular { plane, line }, .. }) = t.doc.features.last().map(|f| &f.kind)
+            else {
+                panic!("{} made no plane at an angle", a.entity)
+            };
+            let (GeoRef::Face { name: Some(face), .. }, GeoRef::Edge { name: Some(edge), .. }) = (&**plane, &**line) else {
+                panic!("{}: {plane:?}, {line:?}", a.entity)
+            };
+            for picked in [face, edge] {
+                assert!(block.contains(picked) && !plate.contains(picked), "{} took {picked}", a.entity);
+            }
+        }
         let after = volumes(&t);
         assert_eq!(after["Plate"], before["Plate"], "{} on {}", a.action, a.entity);
         assert_eq!((after["Block"] - before["Block"]).abs() > 1.0, solid, "{} on {}: {after:?}", a.action, a.entity);
