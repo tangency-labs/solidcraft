@@ -14327,6 +14327,24 @@ fn a_call_goes_back_in_its_own_design_after_a_tab_change() {
     assert_eq!(names_in(&app.tabs[1]), ["B", "Second"], "{reply}");
 }
 
+/// Two tabs with copies of one file have one id, which the app looks up as the first of them: a call
+/// made with the second in front still goes there.
+#[test]
+fn a_script_or_batch_stays_in_the_copy_shown_of_a_file_open_twice() {
+    for (name, args) in [("run_script", json!({"source": cylinder_line("First")})), ("batch", json!({"commands": [cylinder_step("First")]}))] {
+        let (addr, app) = two_designs("never", Person::Watches, false);
+        {
+            let mut app = app.lock().unwrap();
+            app.tabs[1].session.document_id = app.tabs[0].session.document_id.clone();
+        }
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A"], "{reply}");
+        assert_eq!(names_in(&app.tabs[1]), ["B", "First"], "{reply}");
+    }
+}
+
 /// #42039, for the tools that try something and put the design back on their own.
 #[test]
 fn a_check_or_export_goes_back_in_its_own_design_after_a_tab_change() {

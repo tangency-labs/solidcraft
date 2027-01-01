@@ -1650,6 +1650,27 @@ impl Backend for DocumentScopedBackend<'_> {
     }
 }
 
+/// The design in front, to pin a call to that sends several requests and named no `document`.
+/// `None` leaves the call as it is: there is no window, which means one design, or two tabs hold
+/// copies of one file, whose common id would name the first of them.
+fn design_shown(b: &mut dyn Backend) -> Option<String> {
+    fn shown(b: &mut dyn Backend) -> Option<String> {
+        if !b.has_ui() {
+            return None;
+        }
+        if let Ok(list) = exec(b, "document.list", json!({}))
+            && let (Some(front), Some(tabs)) = (list["active_document_id"].as_str(), list["documents"].as_array())
+        {
+            return (tabs.iter().filter(|tab| tab["document_id"] == front).count() == 1).then(|| front.to_owned());
+        }
+        b.design_state().map(|state| state.document_id)
+    }
+    if let Some(active) = b.batch_backend() {
+        return shown(active);
+    }
+    shown(b)
+}
+
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
 /// cancellation).
 pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opts: Options, ctx: &CallContext) -> Value {
@@ -1699,29 +1720,27 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
-    // A dry run that names no tab puts the design back at its end, and the app runs a request that
-    // names none on the tab then in front: another tab brought forward meanwhile would be
-    // restored in its place (#42039). So the run is pinned to the tab it started on.
-    // Not without a window, which has one design, and not for a batch that starts or opens
-    // another design: its later steps and the way back must follow it there.
-    if matches!(name, "batch" | "run_script")
-        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
-        && b.has_ui()
-        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
-    {
-        let state = match b.batch_backend() {
-            Some(active) => active.design_state(),
-            None => b.design_state(),
-        };
-        if let Some(state) = state {
-            let target = if let Some(active) = b.batch_backend() { active } else { b };
-            let document = json!(state.document_id);
-            let mut scoped =
-                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
-            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
-            scoped.say_design(&mut result, opts);
-            return with_lost_projection_hint(result);
+    // These send several requests, and most put the design back at their end. The app runs a request
+    // that names no tab on the one then in front: another tab brought forward meanwhile would get
+    // the later steps, and would be restored in its place (#42039). So the call is pinned to the
+    // design it started on. `batch` pins one that goes step by step itself, and a dry run that
+    // starts or opens another design is not pinned: its later steps and the way back must follow
+    // it there.
+    let pins = match name {
+        "run_script" | "check_parameters" | "cross_section" | "finalize_part" => true,
+        "batch" => {
+            a.get("dry_run").and_then(Value::as_bool) == Some(true)
+                && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
         }
+        _ => false,
+    };
+    if pins && let Some(design) = design_shown(b) {
+        let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let document = json!(design);
+        let mut scoped = DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
     }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
@@ -4468,7 +4487,14 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    // From here the steps go one by one, so someone else can change the design between them.
+    // From here the steps go one by one, so someone else can change the design between them, or turn
+    // to another tab: steps that don't turn to one themselves are pinned to the design in front now
+    // (#42039; a dry run is already). A step that turns to a design names it for the steps after it.
+    let unnamed = a.get("document").is_none_or(Value::is_null);
+    let stays = |step: &Value| batch_step_command(step).is_some_and(|(id, _)| !changes_design(&json!({"command": id})));
+    let pinned = (!dry_run && unnamed && steps.iter().all(stays)).then(|| design_shown(b)).flatten().map_or(Value::Null, Value::String);
+    let b =
+        &mut DocumentScopedBackend { inner: b, document: pinned.clone(), named: pinned, moved: false, beside: None, takes_back: rollback || dry_run };
     let start = if dry_checkpoint.is_none() && rollback {
         let (start, from) = Undo::begin(b, steps);
         own = from;
@@ -4486,17 +4512,6 @@ fn batch_run(
     // The kernel's share can only be measured where the commands run: in this process.
     let profile = profile && b.in_process();
     let total = steps.len() as f64;
-    // A step that turns to a design names it for the steps after it: the user can turn to another
-    // one between two steps.
-    let unnamed = a.get("document").is_none_or(Value::is_null);
-    let b = &mut DocumentScopedBackend {
-        inner: b,
-        document: Value::Null,
-        named: Value::Null,
-        moved: false,
-        beside: None,
-        takes_back: rollback || dry_run,
-    };
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
