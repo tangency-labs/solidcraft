@@ -15569,6 +15569,54 @@ mod round_consumes_small_arc {
         (brep.face_list().len(), brep.edge_list().len())
     }
 
+    /// A pocket's corner between the wall `x = 0` and a round wall of radius 3.6 that leaves it at 80
+    /// degrees, 3.3 long, with a flat wall of 4.2 on from there. Seven from the edge the foot on the
+    /// round wall, carried on, lies inside the block, and the flat passes under the flat wall too: by hand
+    /// it would add 336.08. It was built as far as that foot, adding 0.32.
+    #[test]
+    fn a_chamfer_whose_foot_lies_inside_the_part_is_refused() {
+        use solidcore_record::Seg2;
+        fixes();
+        let (r, start) = (3.6, 80.0_f64.to_radians());
+        let c = [-r * start.cos(), -r * start.sin()];
+        let end = start - 3.3 / r;
+        let far = [c[0] + r * end.cos(), c[1] + r * end.sin()];
+        let on = [far[0] + 4.2 * end.sin(), far[1] - 4.2 * end.cos()];
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -33.0]),
+            line([0.0, -33.0], [6.5, -33.0]),
+            line([6.5, -33.0], on),
+            line(on, far),
+            Seg2::Arc {
+                center: v(c),
+                radius: r,
+                start: end,
+                sweep: 3.3 / r,
+            },
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let pocket = extrude_planar_regions(&plane, &[outline], 0.0, 15.0).unwrap();
+        let block = make_box([-10.0, -43.0, 0.0], [26.5, 53.0, 15.0]).unwrap();
+        let b = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = b.volume(1e-10).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 7.5]);
+        let refused = blend(&b, Blend::Chamfer, &[e], &[7.0], &[], Corners::Filled);
+        assert!(refused.is_err(), "{:?}", b.volume(1e-10).unwrap() - before);
+        check(&b, before);
+    }
+
     /// A slot in the small arc's face, deeper than the chamfer that takes that face whole, stays open
     /// in the chamfer's flat: the slot's walls and floor cut it. Such a chamfer was refused, or the slot
     /// closed over and what was left of it under the flat filled. A slot shallower than the flat
