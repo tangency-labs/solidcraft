@@ -678,7 +678,7 @@ fn a_shaded_drawing_admits_dense_geometry_within_the_raster_budget() {
     assert!(a.estimated_total_bytes <= MAX_JOB_BYTES);
     assert!(a.geometry_bytes <= MAX_GEOMETRY_BYTES);
     let expected = picture(scene(vec![seen]), paper.clone());
-    assert!(expected.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(expected.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     assert_eq!(picture(parts.clone(), paper.clone()), expected);
 
     let camera = Projection::Camera { camera: request().camera, width: 100, height: 50 };
