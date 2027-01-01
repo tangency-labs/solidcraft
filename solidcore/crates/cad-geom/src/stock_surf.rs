@@ -18,6 +18,11 @@ const ON_LINE: f64 = 1e-4;
 /// The most a leg may turn round a cylinder (radians of its section's angle).
 const REACH: f64 = 2.0;
 
+/// The sine of the angle between two surfaces under which they only touch, for the line in which they cross.
+const CROSS_SINE: f64 = 0.05;
+/// How far (rad) the end tangent of a curve fitted to the line in which two surfaces cross leans off it at most.
+const FIT_LEAN: f64 = 1e-3;
+
 /// The surface of a stock face.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Surf {
@@ -451,6 +456,20 @@ pub fn sides(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<(Vec3, Vec3, Vec3
     Some((na, nb, away(na, nb)?, away(nb, na)?))
 }
 
+/// The way the line in which the surfaces `a` and `b` cross runs at `r`, a point of both, towards `tan`, the tangent there of a
+/// curve fitted to that line. The curve's own is off by up to 1e-4 rad at its ends, and two curves that go on into one another
+/// so end square to two different planes. `None` where the surfaces touch without crossing, and where `tan` runs another way
+/// than their line by more than such a fit is off: `r` is then no place of it.
+#[must_use]
+pub fn along_crossing(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<Vec3> {
+    let across = a.normal(r)?.cross(b.normal(r)?);
+    let way = (across.len() > CROSS_SINE)
+        .then_some(across)?
+        .normalized()?;
+    let way = if way.dot(tan) < 0.0 { way * -1.0 } else { way };
+    ((way - tan.normalized()?).len() <= FIT_LEAN).then_some(way)
+}
+
 /// The share of `way` that runs to the left of a line along `along` on a face of the unit normal
 /// `normal`, looked at from outside: 1 square to the line, below 0 to its right.
 #[must_use]
@@ -500,6 +519,39 @@ pub fn runs_near(points: &[Vec3], p: Vec3) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tube of radius 30 round z crosses a level plane in a circle: at (30, 0) it runs along y, whichever way and up to 1e-3 rad off
+    /// a curve fitted to it says. One that runs another way, and a plane that only touches the tube, give none.
+    #[test]
+    fn two_surfaces_cross_along_their_own_line() {
+        let tube = Surf::Cylinder {
+            origin: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 30.0,
+            out: 1.0,
+        };
+        let level = Surf::Plane {
+            point: Vec3::new(0.0, 0.0, 30.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let at = Vec3::new(30.0, 0.0, 30.0);
+        for (tan, way) in [
+            (Vec3::new(8e-5, 1.0, -8e-5), 1.0),
+            (Vec3::new(8e-5, -1.0, 0.0), -1.0),
+        ] {
+            let along = along_crossing(&tube, &level, at, tan).unwrap();
+            assert!(
+                (along - Vec3::new(0.0, way, 0.0)).len() < 1e-15,
+                "{along:?}"
+            );
+        }
+        assert!(along_crossing(&tube, &level, at, Vec3::new(0.01, 1.0, 0.0)).is_none());
+        let beside = Surf::Plane {
+            point: Vec3::new(30.0, 0.0, 0.0),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+        };
+        assert!(along_crossing(&tube, &beside, at, Vec3::new(0.0, 1.0, 0.0)).is_none());
+    }
 
     /// A ball of radius 1 and a level plane: at 0.99 they meet where `x^2 + z^2` is 1 in the plane through
     /// the root, at 1.001 nowhere, and a place off the ball is not given for one. At 0.999, looked for from
