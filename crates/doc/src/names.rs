@@ -157,6 +157,12 @@ impl std::fmt::Display for FeatureId {
 #[serde(transparent)]
 pub struct SketchId(pub u64);
 
+impl SketchId {
+    /// No sketch: what a path or a loft section along a body's edges is saved with in its sketch's
+    /// place. No feature ever has this id.
+    pub const NONE: SketchId = SketchId(0);
+}
+
 impl Deref for SketchId {
     type Target = u64;
     fn deref(&self) -> &u64 {

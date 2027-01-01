@@ -4079,3 +4079,80 @@ fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
         }
     }
 }
+
+/// A surface loft between the rims of two cylinders of the part, 10 mm in radius and 30 mm apart
+/// (#46525). Its sections are edges, not sketches: Paste New reports nothing outside the part, and the
+/// part goes into another design, where the wall is 2π × 10 × 30 mm² again (to 0.001: a loft's wall is fitted).
+#[test]
+fn a_loft_between_the_parts_own_edges_is_copied() {
+    let check = |s: &Session, component: u64| {
+        let loft = s.doc.features.iter().find(|f| f.component == component && f.kind.type_name() == "SurfaceLoftFeature").unwrap().id;
+        let state = s.model.state();
+        let area = solidcraft_kernel::measure(&state.bodies.iter().find(|b| b.feature == loft).unwrap().body).unwrap().area;
+        assert!((area - std::f64::consts::TAU * 10.0 * 30.0).abs() < 1e-3, "{area}");
+    };
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    for (name, z) in [("Foot", 0), ("Lid", 40)] {
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,z],"radius":10,"height":10,"body_name":name}));
+    }
+    run(&mut s, "surface.loft", json!({"sections":[{"body":"Foot","edges":[[10,0,10]]},{"body":"Lid","edges":[[10,0,40]]}],"body_name":"Skirt"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    check(&s, part);
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    assert!(target.model.results.iter().all(|r| r.error.is_none()));
+    let pasted = target.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+    check(&target, pasted);
+    let copied = copy(&mut s, part);
+    assert_eq!(copied["notices"], json!([]), "{copied}");
+    check(&s, copied["component"].as_u64().unwrap());
+}
+
+/// A groove cut from the top level along an edge of the part goes along with the part's copy as a hole
+/// made there does (#46525): it was taken to need a sketch that isn't there, and the copy's block came
+/// without its history. A round groove of radius 2 mm centred on the edge takes a quarter of a rod:
+/// π mm² of section. The copy's block made longer takes the groove along, and the original stays.
+#[test]
+fn paste_new_brings_a_groove_cut_from_outside_along_the_parts_edge() {
+    let grooved = |length: f64| length * (30.0 * 10.0 - std::f64::consts::PI);
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(
+        &mut s,
+        "solid.pipe",
+        json!({"path_body":"Block","path_edges":[[20,0,10]],"diameter":4,"operation":"cut","targets":["Block"],"name":"Groove"}),
+    );
+    near(volume(&mut s, part), grooved(40.0));
+    let copied = copy(&mut s, part);
+    assert_eq!(copied["notices"], json!([]), "{copied}");
+    assert_eq!(copied["frozen_bodies"], json!([]), "{copied}");
+    let new = copied["component"].as_u64().unwrap();
+    near(volume(&mut s, new), grooved(40.0));
+    let length = s.doc.features.iter().find(|f| f.component == new && f.kind.type_name() == "BoxFeature").unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":length,"expression":"60 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    near(volume(&mut s, new), grooved(60.0));
+    near(volume(&mut s, part), grooved(40.0));
+}
+
+/// A pipe along an edge of `Jig`, a body outside the part (#46525): Paste New says the copy still uses
+/// that body, and Paste from Another Design refuses it by the body's name, not by a sketch 0.
+#[test]
+fn a_path_along_an_edge_outside_the_part_names_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Jig"}));
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.pipe", json!({"path_body":"Jig","path_edges":[[20,0,10]],"diameter":3,"operation":"new","body_name":"Bead","name":"Along"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    let refused = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(refused.ends_with("another design: Along uses body Jig"), "{refused}");
+    assert_eq!(copy(&mut s, part)["notices"], json!(["Along retains external body Jig"]));
+}
