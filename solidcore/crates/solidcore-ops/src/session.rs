@@ -418,6 +418,9 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// tangency-labs/solidcraft#38419). The first answer that stands is returned, and the first of all
 /// (not the exact helix's) where none does, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
+/// So too where two walls cross at an angle a hair into each other: only the second attempt
+/// reads their patches by a point inside the other wall (tangency-labs/solidcraft#31835), so
+/// whatever builds without that stays as it is.
 ///
 /// Where a curve of one body dips through a plane of the other no deeper than about the tolerance,
 /// the dip is first taken for a touch, and where no answer above stands the operation runs once
@@ -1249,9 +1252,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
+/// The last of all, on the same terms, is for such a strip that lacked an edge on one of the two
+/// faces: it is given that edge, and the two are one patch ([`ContactReadings::with_strip_edges`],
+/// tangency-labs/solidcraft#43110). What any try before builds stays as it is.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
-/// touched so or a wall's own curve was taken.
+/// touched so, a strip lacked an edge or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1277,6 +1284,7 @@ pub fn settling_splits_held<T>(
     let in_part = Cell::new(false);
     let past = Cell::new(false);
     let strip = Cell::new(false);
+    let bare_strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
@@ -1289,6 +1297,7 @@ pub fn settling_splits_held<T>(
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
+                bare_strip.set(bare_strip.get() || readings.lacked_strip_edges());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
@@ -1304,6 +1313,7 @@ pub fn settling_splits_held<T>(
         &in_part,
         &past,
         &strip,
+        &bare_strip,
         &own_curve,
     ];
     if !doubts.into_iter().any(Cell::get) {
@@ -1367,6 +1377,12 @@ pub fn settling_splits_held<T>(
         let (patched, stands) = again(ContactReadings::one_patch);
         if stands {
             return patched;
+        }
+    }
+    if bare_strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (edged, stands) = again(ContactReadings::with_strip_edges);
+        if stands {
+            return edged;
         }
     }
     DETAIL.with(|d| d.replace(words));
@@ -2562,11 +2578,37 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
+    with_body_keeping(call, body, true, f)
+}
+
+/// [`with_body`] for a question about `body` whose kernel calls take `&mut Brep`: whatever `f`
+/// answers, the body is put back as it was and counts as not changed, so a blend refused after
+/// the question leaves the count a retry expects ([`crate::body::expecting_unchanged`]). A body
+/// another call changed since that count is still answered [`Error::ChangedMeanwhile`].
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn ask_body<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    with_body_keeping(call, body, false, f)
+}
+
+/// [`with_body`], or with `keep` not set [`ask_body`].
+fn with_body_keeping<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    keep: bool,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
     let mut f = Some(f);
     let out = Cell::new(None);
     with_body_erased(
         call,
         body,
+        keep,
         &mut |k, br| {
             let Some(f) = f.take() else {
                 return Err(session_invoked_twice("solidcore_ops::session::with_body"));
@@ -2586,6 +2628,7 @@ pub fn with_body<T: Answer>(
 fn with_body_erased(
     call: &'static str,
     body: &Body,
+    keep: bool,
     f: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
     discard: &mut dyn FnMut(),
 ) -> Result<()> {
@@ -2609,6 +2652,11 @@ fn with_body_erased(
             let log_before = k.blend_face_log.clone();
             let mut committed = false;
             let r = catch_unwind(AssertUnwindSafe(|| {
+                if !keep {
+                    // asked of a copy: the body itself keeps its write stamps, by which a blend
+                    // told that its input passed its caller's check knows it is that body still
+                    return b.with_rollback_untouched(|br| f(k, br), |_| false);
+                }
                 b.with_rollback(
                     |br| f(k, br),
                     |result| {
@@ -2622,8 +2670,8 @@ fn with_body_erased(
             }));
             if !committed || r.is_err() {
                 k.blend_face_log = log_before;
-                if !elsewhere {
-                    // (solidcraft#41907) a blend given up has no ends
+                if keep && !elsewhere {
+                    // (solidcraft#41907) a blend given up has no ends; a question gives up none
                     solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
                 }
                 // put back as it was: as it was counted
