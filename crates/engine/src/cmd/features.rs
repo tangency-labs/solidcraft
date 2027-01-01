@@ -2528,24 +2528,29 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
+/// The physical material a piece of body `from` takes, if any.
+fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
+    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+}
+
+/// Whether a cell of the active configuration says what the piece is made of, Default and none included.
+fn configured(doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column) -> bool {
+    doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+}
+
+fn takes_material(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+}
+
+fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
 /// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
-    let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
-        doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
-    };
-    // A cell of the active configuration says what the piece is made of, Default and none included.
-    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
-        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
-    };
-    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
-    };
-    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
-    };
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -2555,10 +2560,13 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
                 .any(|set| set.contains(from) && !set.contains(piece))
             || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
-    if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
-        return;
+    if pieces.iter().any(|(piece, from)| needs(piece, from)) {
+        give_looks(s.doc_mut(), pieces);
     }
-    let doc = s.doc_mut();
+}
+
+/// [`carry_looks`] in `doc`, whether or not a piece needs any.
+pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, String)]) {
     for (piece, from) in pieces {
         if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
