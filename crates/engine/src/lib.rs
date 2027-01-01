@@ -297,14 +297,15 @@ impl EngineError {
         }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
-    /// the backend reported one (#10849).
+    /// the backend reported one (#10849). None where the refusal only names a size at which the
+    /// blend stays on its faces: larger ones may build (#36093 review).
     pub fn largest_fit(&self) -> Option<solidcraft_kernel::BlendFit> {
         let text = match self {
             EngineError::Feature(f) => f.error.as_str(),
             EngineError::Other(s) => s.as_str(),
             _ => return None,
         };
-        solidcraft_kernel::named_blend_fit(text)
+        solidcraft_kernel::largest_blend_fit(text)
     }
 }
 
@@ -3927,6 +3928,7 @@ impl Session {
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
+        session.note_body_origins();
         session
     }
 
@@ -5843,6 +5845,7 @@ impl Session {
             self.sketching_view = None;
         }
         self.release_left();
+        self.note_body_origins();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
             && self.model.primed_count() == 0
@@ -6249,8 +6252,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        if !self.model.state().origins_known() && self.doc.features.iter().any(|f| f.material.is_some()) {
+            // A model from before origins were saved can't say which pieces this material is of.
+            let kept = self.model.kept().map(|k| k.rebuilt());
+            self.rebuild_from_nothing(kept);
+        }
+        self.note_body_origins();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which Frame Member or Endplate Connector each body comes from, as the model
+    /// has them ([`solidcraft_doc::Document::body_origins`]): a body's material is that step's by it.
+    pub(crate) fn note_body_origins(&mut self) {
+        if self.model.is_stale() {
+            return;
+        }
+        let origins = self.model.state().body_origins(&self.doc);
+        if origins == *self.doc.body_origins {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().body_origins = Arc::new(origins);
+        if !self.model.is_shown_only() {
+            self.model.refingerprint_shared(&self.doc, keep);
+        }
     }
 
     /// The Extrudes, Patches and Extract Faces that count their bodies (no `Feature::names_by_pick`)
@@ -11541,6 +11568,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         beads_rebuilt,
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,

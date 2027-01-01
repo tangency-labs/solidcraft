@@ -457,7 +457,7 @@ type MarksRead = (bool, bool, AutoKinds, AutoKinds);
 /// flat pattern, a broken view.
 fn marks_read(drawing: &Drawing, view: &solidcraft_engine::doc::drawing::view::View) -> Option<MarksRead> {
     use solidcraft_engine::drawing_view::{no_model_edges, unsupported_centre_view};
-    let readable = view.breaks.is_none() && no_model_edges(view).is_none() && unsupported_centre_view(drawing, view.id).is_none();
+    let readable = view.breaks.is_none() && no_model_edges(drawing, view.id).is_none() && unsupported_centre_view(drawing, view.id).is_none();
     let followed = view.kind.parent().map_or(drawing.auto_centres().kinds, |parent| drawing.auto_kinds(parent));
     let own = view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some());
     readable.then(|| (view.centre_marks.is_some(), own, drawing.auto_kinds(view.id), followed))
