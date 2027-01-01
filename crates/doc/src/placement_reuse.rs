@@ -1407,6 +1407,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_origins: _,
@@ -1490,6 +1491,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1514,8 +1517,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         welds: _,
         weld_standard: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
+        weld_procedures: _,
         bend_notes: _,
         // Design notes record changes; no feature reads them.
         design_notes: _,
@@ -1642,7 +1647,8 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
-        material: _, // No geometry reads it.
+        material: _,         // No geometry reads it.
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
     *id == b.id

@@ -852,6 +852,8 @@ struct DesignSnapshot {
     evaluations: usize,
     active_sketch: Option<u64>,
     sketching_view: Option<u64>,
+    /// What is hidden or locked goes by body name, and an import can rename a body that is gone.
+    visibility: crate::Visibility,
 }
 
 impl DesignSnapshot {
@@ -863,6 +865,7 @@ impl DesignSnapshot {
             evaluations: s.evaluations,
             active_sketch: s.active_sketch,
             sketching_view: s.sketching_view,
+            visibility: s.visibility.clone(),
         }
     }
 
@@ -873,6 +876,7 @@ impl DesignSnapshot {
         s.evaluations = self.evaluations;
         s.active_sketch = self.active_sketch;
         s.sketching_view = self.sketching_view;
+        s.visibility = self.visibility;
     }
 }
 
@@ -921,8 +925,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
 /// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
 /// told by its bytes, whatever the file is called.
-/// `file_names` is set to the names a link finds the bodies by, where they are not the bodies'
-/// names ([`super::component_link::file_names`]).
+/// `file_names` is set to the names a link finds the bodies by: the file's, also where the bodies are
+/// called otherwise here ([`super::component_link::file_names`], or numbered as their name is taken).
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -974,7 +978,8 @@ fn add_step_bytes(
         }
     };
     sf.warnings.splice(0..0, not_rebuilt);
-    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
+    let given = if options.flatten { solidcraft_io::flat_body_names(&sf.import, &sf.body_names) } else { sf.body_names.clone() };
+    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten).or(Some(given));
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
     if let Some(sketches) = sketches {
         add_freecad_sketches(s, sketches.read, &mut reply);
@@ -5533,7 +5538,8 @@ fn saved_geometry_within(s: &Session, design: &Document, limit: usize) -> Option
     if !s.model.final_sketches_fit(limit) {
         return None;
     }
-    s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
+    let saved = s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))?;
+    Some(saved.with_weld_beads(s.beads_to_save()))
 }
 
 /// The model of `design` to keep a copy of for the next open: [`saved_geometry`] without waiting
@@ -5998,6 +6004,38 @@ fn chosen_placements(s: &Session, bodies: &[String]) -> std::collections::HashMa
     chosen
 }
 
+/// The browser folders of the placed bodies of converted welds, by the names the world shows them by:
+/// the body's own, or those of the component that holds nothing but converted welds.
+fn weld_folders(s: &Session) -> solidcraft_io::Folders {
+    let mut folders = solidcraft_io::Folders::new();
+    if s.doc.weld_bodies.is_empty() {
+        return folders;
+    }
+    let state = s.model.state();
+    let is_weld = |b: &solidcraft_doc::ModelBody| s.doc.weld_bodies.iter().any(|w| w.feature == b.feature);
+    let others: std::collections::HashSet<u64> =
+        state.bodies.iter().zip(s.doc.model_body_components(&state)).filter(|(b, _)| !is_weld(b)).map(|(_, c)| c).collect();
+    for (world, source, component, path, _) in s.doc.body_frames_with_source(&state) {
+        let Some(body) = state.body(&source).filter(|b| is_weld(b)) else { continue };
+        let mut groups = s.doc.weld_body_group_path(body);
+        if groups.is_empty()
+            && !others.contains(&component)
+            && let Some(o) = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id))
+        {
+            groups = s.doc.group_path(o.parent, "components", &o.id.to_string());
+        }
+        if !groups.is_empty() {
+            folders.insert(world, groups);
+        }
+    }
+    folders
+}
+
+/// Whether the whole design is written with the folder of its converted welds, as an assembly.
+fn in_weld_folder(s: &Session) -> bool {
+    !s.doc.weld_bodies.is_empty() && s.model.state().bodies.iter().any(|b| !s.doc.weld_body_group_path(b).is_empty())
+}
+
 fn export_to(
     s: &Session,
     cmd: &str,
@@ -6189,8 +6227,9 @@ fn export_to_stamped(
     if format.only_by_cadmpeg() {
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices::default());
     }
-    // A design with components exports as a STEP assembly; otherwise bodies as placed.
-    if format == Format::STEP && !s.doc.occurrences.is_empty() && !written.only_curves {
+    // A design with components exports as a STEP assembly, and one with converted welds in their
+    // folder too, so the file has that folder; otherwise bodies as placed.
+    if format == Format::STEP && !written.only_curves && (!s.doc.occurrences.is_empty() || bodies.is_empty() && in_weld_folder(s)) {
         let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
         let delivery = StepDelivery { stamp, ..StepDelivery::default() };
         if !bodies.is_empty() {
@@ -6227,7 +6266,12 @@ fn export_to_stamped(
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
         let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
         let thumbnail = export_thumbnail(s, format, bodies);
+        // Several bodies named for a STEP file, a converted weld's among them: in its folder there too.
+        let folders = if format == Format::STEP && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            if bodies.iter().any(|b| folders.contains_key(b)) {
+                return solidcraft_io::export_step_in_folders(&painted, bodies, &[], &name, &s.doc.metadata, &folders, Default::default());
+            }
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
         })?;
         bytes
@@ -7209,8 +7253,10 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
         reply["pmi"] = serde_json::to_value(pmi_written(s, report, gone)).map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    // Nothing here needs a flat file: a design with components exports as a STEP assembly.
-    if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
+    // Nothing here needs a flat file: a design with components exports as a STEP assembly, and one with
+    // converted welds in their folder too, so the file has that folder.
+    let flat = !names.is_empty() || persistent || only_curves;
+    if !products && !flat && (!s.doc.occurrences.is_empty() || bodies.is_empty() && in_weld_folder(s)) {
         let options = StepAssemblyOptions { instance_suffix, form };
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, &bodies, options, written.curves.as_ref());
@@ -7237,8 +7283,12 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
+    // Several bodies named, a converted weld's among them: in its folder there too.
+    let folders = if products || !flat && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
     let (bytes, mut warnings) = if products {
-        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, form)?
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, form)?
+    } else if bodies.iter().any(|b| folders.contains_key(b)) {
+        solidcraft_io::export_step_in_folders(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, form)?
     } else {
         solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, form)?
     };
