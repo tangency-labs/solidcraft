@@ -961,8 +961,7 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
         let g = super::ContactGeometry::new(&s).unwrap();
         // The gap of the one pair, and whether it keeps a stand-off.
         let gap_of = |at: &super::FlatsAt<'_, '_>, levels_kept: bool| {
-            let mut placed = vec![None; g.bodies.len()];
-            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut placed, &mut super::Spent::default()).unwrap()
+            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut super::Spent::default()).unwrap()
         };
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         let mut frames_at = |value: &Value| {
@@ -3296,8 +3295,7 @@ fn closing_in_counts_its_checks_on_curved_faces() {
     assert_eq!((hits.len(), spent.curved), (1, 1));
     assert!(!g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
     assert_eq!(spent.curved, 2);
-    let mut placed = vec![None; g.bodies.len()];
-    let mut gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, &mut placed, spent).unwrap();
+    let gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, spent).unwrap();
     let (on_faces, stands_off) = gap(&mut spent);
     assert!(stands_off && (on_faces - 1.0).abs() < 1e-8 && spent.curved == 3, "{on_faces}");
     spent.curved = super::MAX_CURVED;
