@@ -1043,7 +1043,7 @@ pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Resu
 }
 
 /// The most turns [`helix_curve`] makes, as in the solidcore build.
-pub const HELIX_CURVE_MAX_TURNS: f64 = 124.0;
+pub const HELIX_CURVE_MAX_TURNS: f64 = 250.0;
 
 /// The helix `placement` describes, as its exact record curve on its knot interval.
 ///

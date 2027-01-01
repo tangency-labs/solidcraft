@@ -361,6 +361,31 @@ mod tests {
         assert!(err.contains("would sweep over itself"), "{err}");
     }
 
+    /// A helix of the most turns is still a path a sweep takes. A height no more than the radius
+    /// needs the most spans: the tolerance is then the least for the radius, a millionth of it.
+    #[test]
+    fn a_helix_of_the_most_turns_is_still_a_path() {
+        let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let placed = cad_geom::helix::HelixPlacement {
+            matrix,
+            height: 250.0,
+            radius_start: 250.0,
+            radius_end: 250.0,
+            turns: HELIX_CURVE_MAX_TURNS,
+            pitch: 1.0,
+            right_handed: true,
+            start: [250.0, 0.0, 0.0],
+            end: [250.0, 0.0, 250.0],
+        };
+        assert_eq!(HELIX_CURVE_MAX_TURNS, 250.0);
+        let (curve, interval) = helix_curve(&placed).unwrap();
+        let path = crate::curve_path(&curve, interval).unwrap();
+        assert!((13_000..15_000).contains(&path.len()), "{} spans", path.len());
+        let past = cad_geom::helix::HelixPlacement { turns: 251.0, ..placed };
+        let err = helix_curve(&past).unwrap_err().to_string();
+        assert!(err.contains("a helix takes at most 250 turns"), "{err}");
+    }
+
     #[test]
     fn exact_coil_topology_does_not_follow_reference_mesh_stations() {
         let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };

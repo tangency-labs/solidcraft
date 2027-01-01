@@ -457,7 +457,7 @@ pub fn circle(centre: [f64; 3], normal: [f64; 3], x_dir: [f64; 3], radius: f64) 
 }
 
 /// The most turns [`helix`] takes: the kernel's helix constructor's bound.
-pub const HELIX_MAX_TURNS: f64 = 124.0;
+pub const HELIX_MAX_TURNS: f64 = solidcore::primitive::api_curves::HELIX_MAX_TURNS;
 
 /// The helix of `turns` turns rising `height` about `+z` from `(radius_start, 0, 0)`, its radius
 /// going linearly to `radius_end` (a conical helix where they differ), anticlockwise about `+z`
@@ -2791,6 +2791,40 @@ mod tests {
             let early = at(&c, t0 + (t1 - t0) * 0.02);
             assert_eq!(early[0] < 1.0, right_handed, "{early:?}");
         }
+    }
+
+    /// A lead screw of 700 mm at a 5 mm pitch, and the most turns there are: every point is on
+    /// the cylinder, at the angle its height gives.
+    #[test]
+    fn a_long_helix_winds_evenly_to_its_last_turn() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (height, radius, turns) in [(700.0, 8.0, 140.0), (1250.0, 8.0, HELIX_MAX_TURNS)] {
+            let c = helix(&identity, height, radius, radius, turns, true).unwrap();
+            let Curve::Spline { knots, .. } = &c else {
+                panic!("a spline: {c:?}")
+            };
+            let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+            let tol = cad_geom::helix::helix_tolerance(height, radius, radius);
+            for i in 0..=1999 {
+                let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 1999.0);
+                let angle = std::f64::consts::TAU * turns * p[2] / height;
+                let on = [radius * angle.cos(), radius * angle.sin(), p[2]];
+                assert!(dist(p, on) < tol, "{turns} turns, {i}: {p:?}, not {on:?}");
+            }
+            assert!(
+                dist(at(&c, t1), [radius, 0.0, height]) < tol,
+                "{turns} turns"
+            );
+        }
+        assert_eq!(
+            helix(&identity, 1250.0, 8.0, 8.0, HELIX_MAX_TURNS + 1.0, true),
+            Err(Error::Argument)
+        );
     }
 
     /// A conical helix keeps its radius linear in its height.

@@ -70,7 +70,7 @@ pub struct HelixParams {
     /// Which of `turns` and `pitch` are given. Default: turns.
     #[serde(default)]
     pub input: Option<HelixInputParam>,
-    /// The turns (more than 0, at most 124), with input turns or turns_and_pitch.
+    /// The turns (more than 0, at most 250), with input turns or turns_and_pitch.
     #[serde(default)]
     pub turns: Option<f64>,
     /// The pitch in mm per turn (more than 0), with input pitch or turns_and_pitch.
