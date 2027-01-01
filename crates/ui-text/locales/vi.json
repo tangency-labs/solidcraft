@@ -17,7 +17,7 @@
   "nav.creo.help": "Kéo nút giữa để xoay, Shift+nút giữa để di chuyển, Ctrl+kéo nút giữa theo chiều dọc để thu phóng (kéo xuống để phóng to); lăn con lăn để thu phóng",
   "nav.drag_keeps_mode.help": "Kéo bằng nút giữa hoặc nút phải sẽ tiếp tục xoay, di chuyển hoặc thu phóng như lúc bắt đầu cho đến khi nhả nút, dù trong lúc đó có nhấn hay nhả phím nào. Tắt: các phím đang giữ quyết định ở mọi thời điểm của thao tác kéo.",
   "nav.drag_keeps_mode.label": "Thao tác kéo giữ nguyên kiểu điều hướng lúc bắt đầu",
-  "nav.free_orbit.snap_help": "Chuột và chuột 3D xoay qua cả hai cực và giữ nguyên góc nghiêng cuộn. Giữ Shift trong khi kéo xoay quỹ đạo để bắt dính hướng nhìn và góc nghiêng cuộn.",
+  "nav.free_orbit.snap_help": "Chuột xoay qua cả hai cực và giữ nguyên góc nghiêng cuộn. Chuột 3D theo thiết lập này, trừ khi bạn chọn kiểu xoay khác trên trang riêng của nó. Giữ Shift trong khi kéo xoay quỹ đạo để bắt dính hướng nhìn và góc nghiêng cuộn.",
   "nav.free_orbit_key.help": "Giữ phím này khi bắt đầu kéo xoay thì lần kéo đó là xoay tự do, hoặc xoay bàn xoay nếu ở trên đã chọn Tự do. Lần kéo giữ kiểu đó cho đến khi nhả nút khi \"Kéo giữ điều hướng đã bắt đầu\" được bật; khi tắt, phím đang giữ ở từng thời điểm quyết định. Phím mà ánh xạ chuột đã cần cho việc xoay thì không có tác dụng ở đây.",
   "nav.free_orbit_key.label": "Xoay tự do khi giữ phím",
   "nav.free_orbit_upright.help": "Kéo chuột sang ngang sẽ xoay mô hình quanh trục thẳng đứng của không gian; kéo lên và xuống sẽ nghiêng qua đỉnh mà không bị giới hạn.",
