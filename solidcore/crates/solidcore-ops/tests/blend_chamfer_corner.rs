@@ -27,6 +27,841 @@ use solidcore_ops::{
     Order, RimBound,
 };
 
+fn spline_rim_points(sign: f64) -> [solidcore::math::Vec2; 9] {
+    [
+        [1003.520817528608, 2.0],
+        [1003.2132349946639, 3.2411233837264657],
+        [1002.1, 3.6997073116406014],
+        [1001.0357333486509, 2.9250719302951484],
+        [1000.3352329491711, 2.0],
+        [1001.0074095656888, 1.0423794875025252],
+        [1002.1, 0.41040542278277004],
+        [1003.2002651159793, 0.9179485479645175],
+        [1003.520817528608, 2.0],
+    ]
+    .map(|[x, y]| solidcore::math::Vec2::new(sign * x, y))
+}
+
+/// The natural (not periodic) fit spline, bore and joined box of #40673. Reflection in
+/// x = 0 changes the orientation without changing the setbacks. The repeated fit point is
+/// intentional: replacing this with a periodic fit changes the seam's end conditions.
+fn spline_rim_with_crossing_box(sign: f64, join_box: bool) -> Body {
+    use solidcore::curve::fit_projection::fit_beziers;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::join_profile_pieces;
+    use solidcore_ops::BooleanOp;
+
+    let mut points = spline_rim_points(sign);
+    // The app orients the region counterclockwise before making its profile. It takes
+    // Sketch::exact_segs' Bezier spans through join_profile_pieces, NOT fit_splines'
+    // compact C2 representation. Keep the same joints, knot spacing and sweep entry.
+    if sign < 0.0 {
+        points.reverse();
+    }
+    let pieces: Vec<_> = fit_beziers(&points, false)
+        .unwrap()
+        .into_iter()
+        .map(|span| Curve::Nurbs {
+            degree: 3,
+            points: span.map(|p| [p.x, p.y, 0.0, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        })
+        .collect();
+    let a = extrude(
+        &[join_profile_pieces(&pieces).unwrap()],
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let bore = built(|k| {
+        create_cylinder(
+            k,
+            Point3::new(sign * 1001.8167699578702, 1.9542664188005259, -0.1),
+            0.3926525266420826,
+            3.0,
+        )
+    });
+    let a = boolean(a, bore, BooleanOp::Subtract).unwrap().unwrap();
+    if !join_box {
+        return a;
+    }
+    let x = if sign > 0.0 {
+        1001.3649261131717
+    } else {
+        -(1001.3649261131717 + 1.6224338973792816)
+    };
+    let across = built(|k| {
+        create_box(
+            k,
+            Point3::new(x, 2.905037764062965, 1.7605321713020685),
+            1.6224338973792816,
+            1.221074610818138,
+            0.40842015239951607,
+        )
+    });
+    boolean(a, across, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// Independent volume enclosure, in mm^3. Green's theorem gives the spline footprint
+/// A = -sum integral(y dx). Each integrand is a quintic, integrated term by term below.
+/// The box overlap J is the same integral of (y-c) dx, from its right x crossing on
+/// span 1 to its left x crossing on span 2, with sign reversed (the arc runs leftward).
+/// The bore misses the box: cy+r < c. Inclusion-exclusion therefore gives
+/// V0 = 2(A-pi*r^2) + length*width*height - (2-bottom)*J.
+///
+/// At height 2-d+r, material removed by the chamfer is within r of the outer rim.
+/// The entire planar tube of a rectifiable curve of length L has area at most
+/// 2*L*r + pi*r^2; using the full tube also bounds its part inside the body, without
+/// assuming convexity. Integrating from 0 to d bounds the loss by L*d^2+pi*d^3/3.
+/// The sum of Bezier control-polygon lengths bounds L. The box can only reduce this
+/// loss because its bottom is below 2-d. This is a deliberately coarse volume enclosure,
+/// paired with the exact local setback assertions, not a measured output expectation.
+///
+/// Arithmetic bound: after translation each Bezier control coordinate is below 4
+/// (checked below). Cubic power coefficients have absolute sum at most 27*4,
+/// their derivative coefficients at most 54*4. Thus the absolute term sum of one
+/// Green integral is at most 23328. With u = 2^-53, gamma(100) = 100*u/(1-100*u)
+/// covers coefficient conversion, powers through six, the twelve products and their
+/// accumulation. The eight spans, extrusion factor two and box terms contribute less
+/// than 1e-8 mm^3. Monotone crossing bisection adds less than 1e-11 mm^3, including
+/// Horner rounding. This bounds this integral's arithmetic on the supplied controls,
+/// not the constructed body's volume query or the spline fit's error.
+fn spline_rim_volume_bounds(join_box: bool, d: f64) -> (f64, f64) {
+    use solidcore::curve::fit_projection::fit_beziers;
+    let spans = fit_beziers(&spline_rim_points(1.0), false).unwrap();
+    assert_eq!(spans.len(), 8);
+    assert!(spans
+        .iter()
+        .flatten()
+        .all(|p| { (p.x - 1002.1).abs() < 4.0 && (p.y - 2.0).abs() < 4.0 }));
+    let polynomial = |p: [f64; 4]| {
+        [
+            p[0],
+            3.0 * (p[1] - p[0]),
+            3.0 * (p[2] - 2.0 * p[1] + p[0]),
+            p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0],
+        ]
+    };
+    // Work near the origin to avoid subtracting large Green integrals at x = 1000.
+    let coefficients: Vec<_> = spans
+        .iter()
+        .map(|span| {
+            (
+                polynomial(span.map(|p| p.x - 1002.1)),
+                polynomial(span.map(|p| p.y - 2.0)),
+            )
+        })
+        .collect();
+    let integral = |x: [f64; 4], y: [f64; 4], a: f64, b: f64| {
+        let mut sum = 0.0;
+        for (i, yi) in y.into_iter().enumerate() {
+            for (j, xj) in x.into_iter().enumerate().skip(1) {
+                let power = i32::try_from(i + j).unwrap();
+                sum += yi
+                    * xj
+                    * f64::from(u32::try_from(j).unwrap())
+                    * (b.powi(power) - a.powi(power))
+                    / f64::from(power);
+            }
+        }
+        sum
+    };
+    let area = -coefficients
+        .iter()
+        .map(|&(x, y)| integral(x, y, 0.0, 1.0))
+        .sum::<f64>();
+    let mut volume = 2.0 * (area - std::f64::consts::PI * 0.3926525266420826_f64.powi(2));
+    if join_box {
+        // Convex hulls establish which spans can enter the box footprint. On the
+        // two upper spans x decreases strictly and c < y < c + width throughout.
+        let a = 1001.3649261131717_f64;
+        let big_a = a + 1.6224338973792816;
+        let c = 2.905037764062965_f64;
+        for (i, span) in spans.iter().enumerate() {
+            if i == 1 || i == 2 {
+                assert!(span.iter().all(|p| p.y > c && p.y < c + 1.221074610818138));
+                assert!(span.iter().zip(span.iter().skip(1)).all(|(p, q)| p.x > q.x));
+            } else {
+                assert!(
+                    span.iter().all(|p| p.x > big_a)
+                        || span.iter().all(|p| p.x < a)
+                        || span.iter().all(|p| p.y < c)
+                );
+            }
+        }
+        assert!(spans[1][0].x > big_a && spans[1][3].x < big_a);
+        assert!(spans[2][0].x > a && spans[2][3].x < a);
+        let crossing = |x: [f64; 4], at: f64| {
+            let (mut lo, mut hi) = (0.0, 1.0);
+            // Both upper spans decrease strictly in x. Bisect their cubic, not a mesh.
+            for _ in 0..60 {
+                let t = (lo + hi) * 0.5;
+                let value = ((x[3] * t + x[2]) * t + x[1]) * t + x[0];
+                if value > at {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            (lo + hi) * 0.5
+        };
+        let (right_x, mut right_y) = coefficients[1];
+        let (left_x, mut left_y) = coefficients[2];
+        let a = 1001.3649261131717 - 1002.1;
+        let big_a = a + 1.6224338973792816;
+        right_y[0] -= 2.905037764062965 - 2.0;
+        left_y[0] -= 2.905037764062965 - 2.0;
+        let overlap = -integral(right_x, right_y, crossing(right_x, big_a), 1.0)
+            - integral(left_x, left_y, 0.0, crossing(left_x, a));
+        volume += 1.6224338973792816 * 1.221074610818138 * 0.40842015239951607
+            - (2.0 - 1.7605321713020685) * overlap;
+    }
+    let length_bound: f64 = spans
+        .iter()
+        .map(|p| {
+            p.iter()
+                .zip(p.iter().skip(1))
+                .map(|(a, b)| (b.x - a.x).hypot(b.y - a.y))
+                .sum::<f64>()
+        })
+        .sum();
+    let loss = length_bound * d * d + std::f64::consts::PI * d * d * d / 3.0;
+    (volume - loss, volume)
+}
+
+/// For a cubic Bezier span B'(0)=3(P1-P0), B'(1)=3(P3-P2). The factor 3 cancels
+/// in atan2(cross,dot). The natural fit's endpoint directions are about
+/// (-.03981,.99921) and (.11382,.99350): the closing turn is 2.28 + 6.54 degrees.
+/// Reflection changes the cross product's sign; reversal exchanges the two ends.
+fn check_spline_rim_closed_turn(
+    k: &mut Kernel,
+    raw: &mut Brep,
+    rim: solidcore::EdgeId,
+    sign: f64,
+    distance: f64,
+) {
+    use solidcore::blend::fillet_executive::session::{
+        with_closed_rim_joins, ClosedRimJoins, FilletSession,
+    };
+    use solidcore::curve::fit_projection::fit_beziers;
+    use solidcore::topology::edge;
+
+    let spans = fit_beziers(&spline_rim_points(sign), false).unwrap();
+    let first = spans.first().unwrap();
+    let last = spans.last().unwrap();
+    let start = first[1] - first[0];
+    let end = last[3] - last[2];
+    let angle = det::atan2(
+        end.x * start.y - end.y * start.x,
+        end.x * start.x + end.y * start.y,
+    )
+    .abs()
+    .to_degrees();
+    assert!((8.8..8.9).contains(&angle), "seam angle {angle} degrees");
+
+    // Without the fix this is a closed Join: 8.8 degrees is below the solver's
+    // 10 degrees, but the ends' sections cannot join within the body tolerance.
+    assert!(edge::is_closed(raw, rim).unwrap());
+    // The tighter construction now belongs only to the second whole-blend attempt.
+    with_closed_rim_joins(ClosedRimJoins::Tight, || {
+        let mut session = FilletSession::new(k, raw).unwrap();
+        session
+            .prepare_constant_radius_edges(k, &[rim], distance, 0, 0, 1.0)
+            .unwrap();
+        session.create_corners(k, None).unwrap();
+        let corners = session.fillet_corners().unwrap();
+        assert_eq!(corners.len(), 1);
+        let corner = session.corner(corners[0]).unwrap();
+        assert!(
+            corner.is_closed_turn(),
+            "sign {sign}, d {distance}: {corner:?}"
+        );
+        assert!(!corner.is_closed_join());
+    });
+}
+
+/// At an interior station Q on this vertical extrusion's top rim the supports meet square.
+/// A chamfer d therefore has feet Q - d Z on the wall and Q + d N on the top, N the inward
+/// planar unit normal. Its section is a right triangle of area d^2 / 2. These sizes follow
+/// from the two support planes, independently of the fitted blend and any measured volume.
+fn check_crossed_spline_rim_chamfer(sign: f64, join_box: bool, distance: f64) {
+    use solidcore::math::Vec3;
+    use solidcore::query::api_queries::{edge_closest_point, edge_inward};
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::edge;
+    use solidcore_ops::blend::tangent_chain;
+
+    all_fixes();
+    let body = spline_rim_with_crossing_box(sign, join_box);
+    let (lower, upper) = spline_rim_volume_bounds(join_box, distance);
+    let before = body.volume(1e-10).unwrap();
+    assert!(
+        (before - upper).abs() < 1e-6,
+        "sign {sign}, box {join_box}, d {distance}: initial volume {before}, want {upper}"
+    );
+    let (mut k, mut raw) = kernel_copy(&body);
+    let seed = Point3::new(sign * 1003.520817528608, 2.0, 2.0);
+    let mut nearest = (f64::INFINITY, None);
+    for &e in raw.edge_list() {
+        let t = raw.edge(e).unwrap().interval.evaluate(0.5);
+        let curve = edge::curve(&raw, e).unwrap().unwrap();
+        // The reported pick is at the rim's seam, also the end of a vertical edge.
+        // Resolve the top rim explicitly, then pass its interior point through ops.
+        if (curve.evaluate_point(&k, t).unwrap().z - 2.0).abs() > 1e-9 {
+            continue;
+        }
+        let gap = edge_closest_point(&k, &raw, e, seed)
+            .unwrap()
+            .closest
+            .distance;
+        if gap < nearest.0 {
+            nearest = (gap, Some(e));
+        }
+    }
+    let e = nearest.1.unwrap();
+    let t = raw.edge(e).unwrap().interval.evaluate(0.5);
+    let q = edge::curve(&raw, e)
+        .unwrap()
+        .unwrap()
+        .evaluate_point(&k, t)
+        .unwrap();
+    let top = edge::faces(&raw, e, None)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            matches!(
+                raw.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                SurfaceKind::Plane(_)
+            )
+        })
+        .unwrap();
+    let inward = edge_inward(&k, &mut raw, e, top).unwrap();
+    let picked = edge_at(&body, [q.x, q.y, q.z]);
+    let chain = tangent_chain(&body, None, &[picked], &[], 2.0_f64.to_radians()).unwrap();
+    if !join_box {
+        check_spline_rim_closed_turn(&mut k, &mut raw, e, sign, distance);
+    }
+    blend(
+        &body,
+        Blend::Chamfer,
+        &chain.members,
+        &[distance],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("sign {sign}, box {join_box}, d {distance}: {e:?}"));
+    let checked = body.check(CheckLevel::All).unwrap();
+    assert!(
+        checked.is_valid(),
+        "sign {sign}, box {join_box}, d {distance}: {checked}"
+    );
+    let volume = body.volume(1e-10).unwrap();
+    assert!(
+        volume >= lower - 1e-6 && volume < upper,
+        "sign {sign}, box {join_box}, d {distance}: volume {volume}, enclosure [{lower}, {upper})"
+    );
+    let (k, raw) = kernel_copy(&body);
+    for want in [q - Vec3::Z * distance, q + inward * distance] {
+        let gap = raw
+            .edge_list()
+            .iter()
+            .map(|&e| {
+                edge_closest_point(&k, &raw, e, want)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            gap <= 1e-6,
+            "sign {sign}, box {join_box}, d {distance}: {gap}"
+        );
+    }
+}
+
+#[test]
+fn a_spline_rim_chamfers_through_its_nontangent_seam_at_neighbouring_sizes() {
+    for d in [
+        0.014,
+        0.018,
+        0.0196,
+        0.020000000000000004,
+        0.022,
+        0.026,
+        0.040,
+    ] {
+        check_crossed_spline_rim_chamfer(1.0, false, d);
+    }
+}
+
+#[test]
+fn a_mirrored_spline_rim_chamfers_through_its_nontangent_seam() {
+    for d in [
+        0.014,
+        0.018,
+        0.0196,
+        0.020000000000000004,
+        0.022,
+        0.026,
+        0.040,
+    ] {
+        check_crossed_spline_rim_chamfer(-1.0, false, d);
+    }
+}
+
+#[test]
+fn a_spline_seam_turns_while_a_tangent_closed_rim_keeps_its_join() {
+    check_crossed_spline_rim_chamfer(1.0, false, 0.020000000000000004);
+    check_tangent_closed_rim_chamfer();
+}
+
+/// A smooth neighbour must keep its closed Join. The annular prism has volume
+/// pi*(R^2-r^2)*H. At depth s below its top, an equal-distance chamfer removes
+/// the outer annulus of width d-s, of area pi*(2*R*(d-s)-(d-s)^2).
+/// Its integral over 0 <= s <= d is pi*(R*d^2-d^3/3). The bore is untouched.
+fn check_tangent_closed_rim_chamfer() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::topology::edge;
+
+    all_fixes();
+    let body = built(|k| create_cylinder(k, Point3::ZERO, 2.0, 2.0));
+    let bore = built(|k| create_cylinder(k, Point3::new(0.0, 0.0, -0.1), 0.4, 3.0));
+    let body = solidcore_ops::boolean::boolean(body, bore, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let distance = 0.0196_f64;
+    let picked = edge_at(&body, [0.0, 2.0, 2.0]);
+    let (mut k, mut raw) = kernel_copy(&body);
+    let rim = *raw
+        .edge_list()
+        .iter()
+        .find(|&&e| {
+            let interval = raw.edge(e).unwrap().interval;
+            let point = edge::curve(&raw, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, interval.evaluate(0.5))
+                .unwrap();
+            (point.z - 2.0).abs() < 1e-9 && point.x.hypot(point.y) > 1.0
+        })
+        .unwrap();
+    let mut session = FilletSession::new(&mut k, &mut raw).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &[rim], distance, 0, 0, 1.0)
+        .unwrap();
+    session.create_corners(&k, None).unwrap();
+    let corners = session.fillet_corners().unwrap();
+    assert_eq!(corners.len(), 1);
+    assert!(session.corner(corners[0]).unwrap().is_closed_join());
+    blend(
+        &body,
+        Blend::Chamfer,
+        &[picked],
+        &[distance],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let expected = std::f64::consts::PI
+        * (2.0 * (4.0 - 0.16) - 2.0 * distance.powi(2) + distance.powi(3) / 3.0);
+    let volume = body.volume(1e-10).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-6,
+        "{volume}, want {expected}"
+    );
+}
+
+/// One clamped cubic, with uniform simple interior knots, as a repeated-end control-point
+/// sketch spline. This deliberately does not use the natural fit-point construction above.
+fn control_spline_prism(points: &[[f64; 2]], height: f64) -> Body {
+    let end = f64::from(u32::try_from(points.len() - 3).unwrap());
+    let knots = [0.0; 4]
+        .into_iter()
+        .chain((1..points.len() - 3).map(|i| f64::from(u32::try_from(i).unwrap())))
+        .chain([end; 4])
+        .collect();
+    let profile = Curve::Nurbs {
+        degree: 3,
+        points: points.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        knots,
+    };
+    extrude(
+        &[profile],
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+fn control_spline_top(body: &Body, height: f64) -> usize {
+    use solidcore::topology::edge;
+    let (k, raw) = kernel_copy(body);
+    let at = raw
+        .edge_list()
+        .iter()
+        .filter(|&&e| edge::is_closed(&raw, e).unwrap())
+        .map(|&e| {
+            edge::curve(&raw, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, raw.edge(e).unwrap().interval.evaluate(0.5))
+                .unwrap()
+        })
+        .find(|q| (q.z - height).abs() < 1e-9)
+        .unwrap();
+    edge_at(body, [at.x, at.y, at.z])
+}
+
+fn check_control_spline_plain_join(body: &Body, picked: usize, radius: f64) {
+    use solidcore::blend::fillet_executive::session::{
+        with_closed_rim_joins, ClosedRimJoins, FilletSession,
+    };
+    use solidcore::topology::edge;
+    let (mut k, mut raw) = kernel_copy(body);
+    let rim = raw.edge_list()[picked];
+    assert!(edge::is_closed(&raw, rim).unwrap());
+    let ((), observed) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        let mut s = FilletSession::new(&mut k, &mut raw).unwrap();
+        s.prepare_constant_radius_edges(&mut k, &[rim], radius, 1, 0, 1.0)
+            .unwrap();
+        s.create_corners(&k, None).unwrap();
+        let corners = s.fillet_corners().unwrap();
+        assert_eq!(corners.len(), 1);
+        assert!(s.corner(corners[0]).unwrap().is_closed_join());
+    });
+    // the ends meet at 0.1 degrees, too little for a corner: no second attempt is asked for
+    assert_eq!(observed, ClosedRimJoins::Watching(false));
+}
+
+/// Independently extract six cubic Bezier spans by inserting the uniform simple knots to
+/// multiplicity three. The first span's end is P1/4 + 7P2/12 + P3/6; in the interior it is
+/// (Pi + 4Pi+1 + Pi+2)/6. No kernel conversion or volume query supplies the oracle.
+fn control_spline_spans(p: [solidcore::math::Vec2; 9]) -> [[solidcore::math::Vec2; 4]; 6] {
+    let mut spans = [[p[0]; 4]; 6];
+    spans[0] = [
+        p[0],
+        p[1],
+        (p[1] + p[2]) * 0.5,
+        p[1] * 0.25 + p[2] * (7.0 / 12.0) + p[3] / 6.0,
+    ];
+    for i in 1..5 {
+        spans[i] = [
+            spans[i - 1][3],
+            (p[i + 1] * 2.0 + p[i + 2]) / 3.0,
+            (p[i + 1] + p[i + 2] * 2.0) / 3.0,
+            (p[i + 1] + p[i + 2] * 4.0 + p[i + 3]) / 6.0,
+        ];
+    }
+    spans[4][3] = p[5] / 6.0 + p[6] * (7.0 / 12.0) + p[7] * 0.25;
+    spans[5] = [spans[4][3], (p[6] + p[7]) * 0.5, p[7], p[8]];
+    spans
+}
+
+/// Green's theorem: A = -integral(y dx), a quintic on each cubic span. For length,
+/// de Casteljau subdivision gives chord <= L <= control polygon on every subspan.
+/// The hodograph's positive cross products prove convexity; a positive projection m of
+/// its controls bounds speed below and the acceleration hull M bounds curvature by M/m^2.
+/// Checking r*M < m^2 therefore rules out a focal point on every inward offset up to r.
+fn control_spline_integrals(points: [[f64; 2]; 9], radius: f64) -> (f64, f64, f64) {
+    use solidcore::math::Vec2;
+    let spans = control_spline_spans(points.map(|[x, y]| Vec2::new(x, y)));
+    let mut area = 0.0;
+    let mut lower = 0.0;
+    let mut upper = 0.0;
+    let power = |p: [f64; 4]| {
+        [
+            p[0],
+            3.0 * (p[1] - p[0]),
+            3.0 * (p[2] - 2.0 * p[1] + p[0]),
+            p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0],
+        ]
+    };
+    for b in spans {
+        let v = [
+            (b[1] - b[0]) * 3.0,
+            (b[2] - b[1]) * 3.0,
+            (b[3] - b[2]) * 3.0,
+        ];
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        assert!(cross(v[0], v[1]) > 0.0);
+        assert!(cross(v[0], v[2]) > 0.0);
+        assert!(cross(v[1], v[2]) > 0.0);
+        let axis = v[0] + v[2];
+        let axis = axis / axis.x.hypot(axis.y);
+        let m = v
+            .iter()
+            .map(|v| v.x * axis.x + v.y * axis.y)
+            .fold(f64::INFINITY, f64::min);
+        let a = (v[1] - v[0]) * 2.0;
+        let c = (v[2] - v[1]) * 2.0;
+        let big_m = a.x.hypot(a.y).max(c.x.hypot(c.y));
+        assert!(m > 0.0 && radius * big_m < 0.1 * m * m);
+        let x = power(b.map(|p| p.x));
+        let y = power(b.map(|p| p.y));
+        for (i, yi) in y.into_iter().enumerate() {
+            for (j, xj) in x.into_iter().enumerate().skip(1) {
+                area -= yi * xj * f64::from(u32::try_from(j).unwrap())
+                    / f64::from(u32::try_from(i + j).unwrap());
+            }
+        }
+        let mut pieces = vec![b];
+        for _ in 0..10 {
+            let mut halves = Vec::new();
+            for b in pieces {
+                let a = (b[0] + b[1]) * 0.5;
+                let c = (b[1] + b[2]) * 0.5;
+                let d = (b[2] + b[3]) * 0.5;
+                let e = (a + c) * 0.5;
+                let f = (c + d) * 0.5;
+                let middle = (e + f) * 0.5;
+                halves.extend([[b[0], a, e, middle], [middle, f, d, b[3]]]);
+            }
+            pieces = halves;
+        }
+        for b in pieces {
+            lower += (b[3].x - b[0].x).hypot(b[3].y - b[0].y);
+            upper += b
+                .iter()
+                .zip(b.iter().skip(1))
+                .map(|(p, q)| (q.x - p.x).hypot(q.y - p.y))
+                .sum::<f64>();
+        }
+    }
+    (area, lower, upper)
+}
+
+/// An original control-point spline, with a 0.1 degree convex seam, keeps the plain Join
+/// that builds a small fillet. The expected volume is an independent integral:
+/// at inward distance s the smooth arc contributes A-L*s+(pi-alpha/2)*s^2, since it turns
+/// by 2*pi-alpha. The seam's tangent miter adds tan(alpha/2)*s^2. Its curved ends perturb
+/// this triangle; the curvature bound r*kappa < 0.1 keeps their whole correction within
+/// twice that wedge. Use C=pi-alpha/2+tan(alpha/2) for the central value below.
+/// At height z above the fillet's bottom, s=r-sqrt(r^2-z^2). Integrating gives
+/// integral(s dz)=(1-pi/4)*r^2 and integral(s^2 dz)=(5/3-pi/2)*r^3, hence
+/// V=H*A-(1-pi/4)*r^2*L+C*(5/3-pi/2)*r^3.
+///
+/// All control coordinates are below 11; a cubic's power coefficients have absolute sum
+/// below 27*11, its derivative's below 54*11. Six Green integrals, times H<10, with
+/// gamma(512) rounding per integral (including knot insertion and power conversion) contribute
+/// below 6e-7 mm^3. Ten midpoint subdivisions need under 1e-8 mm of length rounding
+/// (the coordinates stay below 11); 1e-7 mm pads each
+/// length bound. Allowing the entire tiny seam wedge, 2*r^3*tan(alpha/2), and these arithmetic
+/// terms costs less than 1e-6 mm^3. The length interval is checked separately below.
+#[test]
+fn an_almost_smooth_control_spline_keeps_its_plain_join_and_volume() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    all_fixes();
+    let points = [
+        [10.0, 0.0],
+        [9.994764011, 6.0],
+        [0.0, 10.5],
+        [-7.2, 7.1],
+        [-10.5, 0.0],
+        [-7.0, -7.5],
+        [0.0, -10.0],
+        [9.994764011, -6.0],
+        [10.0, 0.0],
+    ];
+    let radius = 0.025_f64;
+    let height = 9.5;
+    let alpha = 2.0 * det::atan2(10.0 - 9.994764011, 6.0);
+    assert!((0.099..0.101).contains(&alpha.to_degrees()));
+    let (area, low_length, high_length) = control_spline_integrals(points, radius);
+    let pi = std::f64::consts::PI;
+    let curvature = pi - alpha * 0.5 + det::tan(alpha * 0.5);
+    let volume_at = |length: f64| {
+        height * area - (1.0 - pi * 0.25) * radius.powi(2) * length
+            + curvature * (5.0 / 3.0 - pi * 0.5) * radius.powi(3)
+    };
+    let low = volume_at(high_length + 1e-7) - 1e-6;
+    let high = volume_at(low_length - 1e-7) + 1e-6;
+    assert!(high - low < 3e-6);
+    for sign in [1.0, -1.0] {
+        let mut controls = points.map(|[x, y]| [sign * x, y]);
+        if sign < 0.0 {
+            controls.reverse();
+        }
+        let body = control_spline_prism(&controls, height);
+        let picked = control_spline_top(&body, height);
+        check_control_spline_plain_join(&body, picked, radius);
+        let plain = body.copy().unwrap();
+        with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+            blend(
+                &plain,
+                Blend::Round,
+                &[picked],
+                &[radius],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+        });
+        let main_volume = plain.volume(1e-10).unwrap();
+        assert!(
+            (low..=high).contains(&main_volume),
+            "{main_volume}, want [{low}, {high}]"
+        );
+        blend(
+            &body,
+            Blend::Round,
+            &[picked],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(body.volume(1e-10).unwrap().to_bits(), main_volume.to_bits());
+    }
+}
+
+/// The supplied slow near-smooth rim is refused on main as `CornerEdgesNotComputed`.
+/// Compare to a whole plain attempt, including the exact words and failure detail, rather
+/// than predicting which step the tighter corner will refuse at.
+#[test]
+fn a_refused_almost_smooth_rim_keeps_its_first_refusal() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    all_fixes();
+    let points = [
+        [40.0, 0.0],
+        [42.0363998, 28.1164195],
+        [-8.0187321, 41.573499],
+        [-34.2985843, 17.710145],
+        [-36.7500713, -17.2870498],
+        [-8.7563626, -39.2599536],
+        [38.0126757, -28.1199308],
+        [40.0, 0.0],
+    ];
+    let body = control_spline_prism(&points, 16.68042);
+    let picked = control_spline_top(&body, 16.68042);
+    check_control_spline_plain_join(&body, picked, 0.5);
+    let plain = body.copy().unwrap();
+    let (first, observed) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        blend(
+            &plain,
+            Blend::Round,
+            &[picked],
+            &[0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_err()
+    });
+    // 0.1 degrees is too little for a corner, so no second attempt is asked for
+    assert_eq!(observed, ClosedRimJoins::Watching(false));
+    assert!(
+        matches!(
+            first,
+            Error::BlendFailed {
+                class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    let words = first.to_string();
+    let code = session::take_failure_code();
+    let detail = session::take_failure_detail();
+    let actual = blend(&body, Blend::Round, &[picked], &[0.5], &[], Corners::Filled).unwrap_err();
+    assert_eq!(actual, first);
+    assert_eq!(actual.to_string(), words);
+    assert_eq!(session::take_failure_code(), code);
+    assert_eq!(session::take_failure_detail(), detail);
+}
+
+/// The rim of the review of #40673: a closed control-point spline whose ends meet at 5 degrees, on a
+/// prism 10 high.
+fn spline_rim_five_degrees() -> Body {
+    control_spline_prism(
+        &[
+            [20.0, 0.0],
+            [19.694_664_288, 6.993_337_551],
+            [15.239_191_899, 15.132_085_117],
+            [5.577_931_368, 21.153_775_596],
+            [-6.017_161_853, 22.119_701_422],
+            [-16.439_191_899, 16.546_298_68],
+            [-20.817_123_267, 5.926_956_133],
+            [-20.817_123_267, -5.668_137_088],
+            [-16.439_191_899, -15.132_085_117],
+            [-6.017_161_853, -21.153_775_596],
+            [5.577_931_368, -22.119_701_422],
+            [15.239_191_899, -16.546_298_68],
+            [19.694_664_288, -6.993_337_551],
+            [20.0, 0.0],
+        ],
+        10.0,
+    )
+}
+
+/// #40673: a hole or pin inside the band of such a rim is kept, or the blend is refused and the body
+/// left as it was: never a success without it. The extra attempt that turns a corner at the
+/// spline's ends lost a hole halfway round, where two faces of its band meet. Each volume is that of
+/// the same rim blended first and drilled, or the pin joined, after.
+#[test]
+fn a_blend_round_a_spline_rim_with_a_corner_never_loses_a_hole_or_pin_in_its_band() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+
+    let blended = |body: &Body, kind| {
+        let rim = control_spline_top(body, 10.0);
+        blend(body, kind, &[rim], &[1.0], &[], Corners::Filled)
+    };
+    let volume = |body: &Body| body.volume(1e-10).unwrap();
+    let mut wrong = Vec::new();
+    // halfway round, opposite the corner, and beside it; a hole 5 deep, one right through, one the
+    // band covers in part, and a pin
+    let (opposite, beside, partly) = ([-20.134_709, 0.153_48], [19.2, 1.2], [-19.85, 0.153_48]);
+    for (kind, at, [from, to], op) in [
+        (Blend::Chamfer, opposite, [5.0, 14.0], Subtract),
+        (Blend::Round, opposite, [5.0, 14.0], Subtract),
+        (Blend::Chamfer, opposite, [-1.0, 14.0], Subtract),
+        (Blend::Chamfer, partly, [5.0, 14.0], Subtract),
+        (Blend::Chamfer, beside, [5.0, 14.0], Subtract),
+        (Blend::Round, beside, [5.0, 14.0], Subtract),
+        (Blend::Chamfer, opposite, [5.0, 14.0], Union),
+        (Blend::Round, opposite, [5.0, 14.0], Union),
+    ] {
+        let bar = || {
+            let base = Point3::new(at[0], at[1], from);
+            built(|k| create_cylinder(k, base, 0.2, to - from))
+        };
+        let first = boolean(spline_rim_five_degrees(), bar(), op)
+            .unwrap()
+            .unwrap();
+        let before = volume(&first);
+        match blended(&first, kind) {
+            Ok(_) => {
+                let last = spline_rim_five_degrees();
+                blended(&last, kind).unwrap();
+                let last = boolean(last, bar(), op).unwrap().unwrap();
+                let (got, want) = (volume(&first), volume(&last));
+                if (got - want).abs() > 1e-4 {
+                    wrong.push(format!(
+                        "{kind:?}, {op:?} at {at:?} from {from}: {got}, not {want}"
+                    ));
+                }
+            }
+            Err(e) => {
+                let left = volume(&first);
+                // beside the corner the hole is no obstacle
+                if at == beside || (left - before).abs() > 1e-9 {
+                    wrong.push(format!(
+                        "{kind:?}, {op:?} at {at:?} from {from}: {e}, {left} left of {before}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
 /// pair either way round.
 fn edges(body: &Body, pairs: &[([f64; 3], [f64; 3])]) -> (Order, Vec<usize>) {

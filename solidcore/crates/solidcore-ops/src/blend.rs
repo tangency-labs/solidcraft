@@ -84,7 +84,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    is_lone_round, not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession,
+    closed_rim_input_size, closed_rim_joins, is_lone_round, not_noting_narrow_rims,
+    runs_on_across_seams, with_closed_rim_joins, ClosedRimJoins, FilletObject, FilletSession,
     BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
@@ -170,6 +171,7 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
+use band_features::{keeping_islands, BandReach};
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -1832,6 +1834,7 @@ impl ConcaveTrim {
                         let made = match f(&trim) {
                             Err(e)
                                 if trim.taken.get()
+                                    && !in_closed_rim_retry()
                                     && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
                             {
                                 let untrimmed = Self::with(false).joining(sides);
@@ -1883,7 +1886,7 @@ fn or_without_rim_reach<T>(run: impl Fn(&RimReach) -> Result<T>) -> Result<T> {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
-        Err(e) if first.taken.get() => e,
+        Err(e) if !in_closed_rim_retry() && first.taken.get() => e,
         other => return other,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -1985,6 +1988,10 @@ fn pass_as_asked(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    if in_closed_rim_retry() {
+        // No seam-turn or contact-split attempts inside the extra closed-rim attempt.
+        return pass_on(k, b, p, stopped, &[], None);
+    }
     let one_size_an_edge =
         matches!(p.section, Section::Round(sizes) if sizes.len() == p.edges.len());
     let poles = if one_size_an_edge && p.laws.is_empty() {
@@ -5227,19 +5234,22 @@ fn blend_impl(
             },
         )
     };
-    let made = if kind == Blend::Chamfer {
-        // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
-        // only with that face's derivatives from the basis functions there too
-        // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
-    } else {
-        then_at_end_rims(tried, ends_the_work)
+    let every_try = || {
+        if kind == Blend::Chamfer {
+            // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
+            // only with that face's derivatives from the basis functions there too
+            // (tangency-labs/solidcraft#40024)
+            or_differenced_otherwise(
+                body,
+                DifferencedSpans::None,
+                |_, sliver| sliver,
+                || then_at_end_rims(tried, ends_the_work),
+            )
+        } else {
+            then_at_end_rims(tried, ends_the_work)
+        }
     };
+    let made = then_with_closed_rim_corners(every_try, ends_the_work);
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -5765,6 +5775,22 @@ fn blend_impl_tried(
     };
     let turns = TurnsNoted::from_here();
     let made = or_size_carried_past(|| {
+        if in_closed_rim_retry() {
+            let reaches: Vec<(usize, BandReach)> = (0..edges.len())
+                .filter_map(|i| {
+                    let size = *sizes.get(if sizes.len() == 1 { 0 } else { i })?;
+                    let reach = match kind {
+                        Blend::Chamfer => BandReach::Setbacks(ChamferSize::Distances([size; 2])),
+                        Blend::Chord => BandReach::Chord(size),
+                        _ => BandReach::Radius(size),
+                    };
+                    Some((*edges.get(i)?, reach))
+                })
+                .collect();
+            return keeping_islands(body, order, &reaches, |body, order| {
+                build(body, order, sizes)
+            });
+        }
         if let Some(made) = past_slight_turn()? {
             return Ok(made);
         }
@@ -5781,6 +5807,9 @@ fn blend_impl_tried(
             ),
         }
     });
+    if in_closed_rim_retry() && made.is_err() {
+        return made;
+    }
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
         Err(refused)
@@ -6451,7 +6480,13 @@ fn or_with_swept_walls<T>(
             | Error::OutOfFuel { .. }
             | Error::ChangedMeanwhile),
         ) => return Err(e),
-        Err(e) if !swept_walls() && beside_swept_walls(body, order, edges)? => e,
+        Err(e)
+            if !in_closed_rim_retry()
+                && !swept_walls()
+                && beside_swept_walls(body, order, edges)? =>
+        {
+            e
+        }
         made => return made,
     };
     match with_swept_walls(build) {
@@ -6645,7 +6680,12 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
-    f()
+    if matches!(closed_rim_joins(), ClosedRimJoins::Watching(_)) {
+        // A smaller-size verification is no observation of the size asked for.
+        with_closed_rim_joins(ClosedRimJoins::Outside, f).0
+    } else {
+        f()
+    }
 }
 
 /// `size` rounded down to the six decimals a refusal shows it with: the largest number of six
@@ -7175,10 +7215,11 @@ const fn ends_the_work(e: &Error) -> bool {
     )
 }
 
-/// Whether this is the second try of [`then_at_end_rims`] or of [`or_differenced_otherwise`]: a
-/// blend's other second tries are not made inside either, so that no two of them multiply.
+/// Whether this is the second try of [`then_at_end_rims`], of [`or_differenced_otherwise`] or of
+/// [`then_with_closed_rim_corners`]: a blend's other second tries are not made inside any of them,
+/// so that no two of them multiply.
 fn in_a_last_try() -> bool {
-    trimming_at_end_rims() || crate::session::is_differenced_otherwise()
+    trimming_at_end_rims() || crate::session::is_differenced_otherwise() || in_closed_rim_retry()
 }
 
 /// Whether this is the second try of [`then_at_end_rims`].
@@ -7186,6 +7227,85 @@ fn trimming_at_end_rims() -> bool {
     END_RIMS
         .try_with(std::cell::Cell::get)
         .is_ok_and(|state| state == EndRims::Trimmed)
+}
+
+// The extra attempt's whole work allowance per input vertex, edge and face: exact to
+// count, and the same for a mirrored, moved or turned body and for exchanged supports.
+// Of 200 nearly smooth closed spline rims, each second attempt that built took at most
+// 4,413 polls per entity, and those that refused up to 85,877. The next power of two above
+// three times the largest that built leaves room for harder rims and ends the hopeless
+// attempts early. It limits work only: a rim that runs out keeps its first refusal. The
+// first attempt is never counted here.
+const CLOSED_RIM_UNITS_PER_ENTITY: u64 = 16_384;
+
+/// `run`, a whole blend including its caller's ways past a refusal, with the plain Join at
+/// a closed edge. Only after all of it refuses, and only if a Join's end angle exceeded the
+/// section's intersection limit but met the tangency tolerance, try it once with that tighter
+/// Join test. A blend that builds keeps its result. If both refuse, keep the first refusal,
+/// its note and its failure detail. `stops` identifies cancellation and exhausted fuel.
+///
+/// The extra attempt never verifies smaller sizes, and is never made within a size search or
+/// another second attempt. Its nested blends belong to that one attempt. One input-sized
+/// total fuel tank bounds all of its ops calls. Exhausting only that tank restores the first
+/// refusal; the caller's own cancellation and fuel exhaustion still stop immediately.
+///
+/// # Errors
+/// Those of `run`.
+pub fn then_with_closed_rim_corners<T, E: std::fmt::Debug>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    if closed_rim_joins() != ClosedRimJoins::Outside
+        || estimated_sizes()
+        || SEARCHED_SIZES.with(std::cell::Cell::get)
+        || crate::session::tries_sizes()
+        || in_a_last_try()
+        || trace_try() == TraceTry::Closed
+        || tolerance_try() == ToleranceTry::Looser
+        || wall_rolls() == WallRolls::Withheld
+        || seam_split() == SeamSplit::Armed
+    {
+        return run();
+    }
+    let input_size = std::cell::Cell::new(0_u64);
+    let refused = match with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        let made = run();
+        input_size.set(closed_rim_input_size());
+        made
+    }) {
+        (Err(e), ClosedRimJoins::Watching(true)) if !stops(&e) => e,
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let units = input_size.get().saturating_mul(CLOSED_RIM_UNITS_PER_ENTITY);
+    let (made, ran_out) = crate::fuel::within_total(units, || {
+        with_closed_rim_joins(ClosedRimJoins::Tight, || {
+            with_estimated_sizes(|| crate::attempts::run("ops.blend.closed_rim_corners", &run))
+        })
+        .0
+    });
+    if ran_out {
+        // Even a swallowed ops error cannot turn an exhausted optional attempt into success.
+        crate::session::note_back(note);
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
+    match made {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
+}
+
+/// Whether the whole blend is making its one extra closed-rim attempt
+/// ([`then_with_closed_rim_corners`]). Its caller's own ways past a refusal ran in the first
+/// attempt, and are not repeated inside this one.
+#[must_use]
+pub fn in_closed_rim_retry() -> bool {
+    closed_rim_joins() == ClosedRimJoins::Tight
 }
 
 /// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]).
@@ -7538,7 +7658,7 @@ fn blend_impl_in(
             return or_split_at_crossings(body, run);
         }
         match with_band_seams(false, || or_split_at_crossings(body, run)) {
-            (Err(refused), true) if !stops(&refused) => {
+            (Err(refused), true) if !stops(&refused) && !in_closed_rim_retry() => {
                 match with_band_seams(true, || or_split_at_crossings(body, run)).0 {
                     Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
                     made => made,
@@ -7578,7 +7698,7 @@ fn or_with_poles_off<T>(
     builds: impl Fn(f64) -> Result<bool>,
     run: impl Fn() -> Result<T>,
 ) -> Result<T> {
-    if poles_asked() {
+    if poles_asked() || in_closed_rim_retry() {
         return run();
     }
     let (first, pole) = watching_poles(&run);
@@ -7694,7 +7814,7 @@ fn picked_ends(body: &Body, edges: &[usize]) -> PickedEnds {
 /// looser tolerance ([`or_at_a_looser_tolerance`]).
 fn or_split_at_crossings(body: &Body, run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     or_at_a_looser_tolerance(|| {
-        if seam_split() != SeamSplit::Off {
+        if seam_split() != SeamSplit::Off || in_closed_rim_retry() {
             return run();
         }
         or_with_seams_left(body, || {
@@ -7805,6 +7925,26 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    if in_closed_rim_retry() {
+        // One session at the requested sizes; the ordinary route ladder already refused.
+        return blend_session(
+            body,
+            order,
+            kind,
+            edges,
+            &each,
+            edge_turns,
+            setbacks,
+            corners,
+            options,
+            &mut Vec::new(),
+            &std::cell::Cell::new(false),
+            &std::cell::Cell::new(false),
+            &std::cell::Cell::new(false),
+            &std::cell::Cell::new(PolygonLimit::default()),
+            split,
+        );
+    }
     // where picks by place end, for the last try below to know them again
     let picked_ends = if order.is_none() && in_turn == InTurn::No && edges.len() >= 2 {
         taken_whole::picked_ends(body, edges).ok().flatten()
@@ -12829,6 +12969,9 @@ fn blend_session(
         let tried = crate::attempts::begin("ops.session.run");
         let built = run(crossing, &trim);
         tried.end(&built);
+        if in_closed_rim_retry() {
+            return built;
+        }
         // A blend whose rail leaves its face where a seam splits its concave edge: built once more
         // with the edge whole, since the walls past the face trim one blend, not two joined there
         // (solidcraft#32172). Refused too, the larger of the two sizes is named.
@@ -18251,6 +18394,25 @@ pub fn fillet_two_distances(
     distances: [f64; 2],
     flip: bool,
 ) -> Result<()> {
+    let reach = BandReach::Setbacks(ChamferSize::Distances(distances));
+    let reaches: Vec<_> = edges.iter().map(|&e| (e, reach)).collect();
+    then_with_closed_rim_corners(
+        || {
+            keeping_islands(body, None, &reaches, |body, _| {
+                fillet_two_distances_tried(body, edges, distances, flip)
+            })
+        },
+        ends_the_work,
+    )
+}
+
+/// The whole plain attempt of [`fillet_two_distances`].
+fn fillet_two_distances_tried(
+    body: &Body,
+    edges: &[usize],
+    distances: [f64; 2],
+    flip: bool,
+) -> Result<()> {
     if edges.is_empty() || !distances.into_iter().all(size_ok) {
         return Err(Error::Argument);
     }
@@ -18450,6 +18612,28 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
+    then_with_closed_rim_corners(
+        || {
+            chamfer_sides_plain(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        },
+        ends_the_work,
+    )
+}
+
+/// The whole plain attempt of [`chamfer_sides_impl`].
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_plain(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
     let build = |body: &Body, order: Option<&crate::Order>, distance| {
         let turns = TurnsNoted::from_here();
         let made = or_with_trace_ends_closed(|| {
@@ -18498,6 +18682,11 @@ fn chamfer_sides_tried(
             )
         })
     };
+    if in_closed_rim_retry() {
+        let reach = BandReach::Setbacks(side_size(distance, second));
+        let reaches: Vec<_> = edges.iter().map(|&e| (e, reach)).collect();
+        return keeping_islands(body, order, &reaches, executives);
+    }
     // (not upstream) beside a round face, at the size asked wherever it fits
     let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
     let run_plain = |body: &Body, order: Option<&crate::Order>| {
@@ -18814,6 +19003,9 @@ fn held_or_one_offset_as_placed<T>(
     // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
     // where it builds
     let attempt = || noting_narrow_rims(&attempt);
+    if in_closed_rim_retry() {
+        return attempt();
+    }
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -19096,7 +19288,7 @@ fn chamfer_sides_once(
                 why: Some(RoomReason::RailLeavesFace),
                 ..
             },
-        ) if split_by_seams(body, order, edges, &reaches)? => e,
+        ) if !in_closed_rim_retry() && split_by_seams(body, order, edges, &reaches)? => e,
         made => return made,
     };
     match run(PieceLength::AnyConcave) {
@@ -19658,7 +19850,10 @@ fn other_run_ons(
     body: &Body,
     edges: impl FnOnce(&Kernel, &Brep) -> solidcore::Result<Vec<EdgeId>>,
 ) -> &'static [RunOn] {
-    if NO_OTHER_RUN_ONS.with(std::cell::Cell::get) || crate::session::is_differenced_otherwise() {
+    if NO_OTHER_RUN_ONS.with(std::cell::Cell::get)
+        || crate::session::is_differenced_otherwise()
+        || in_closed_rim_retry()
+    {
         return &[];
     }
     let read = read_body("fillet_variable", body, |k, b| {
@@ -19715,6 +19910,27 @@ fn held_then(others: impl FnOnce() -> &'static [RunOn]) -> impl Iterator<Item = 
 /// The round of [`fillet_variable_chain_from`] of each of `chains`, in one pass, each edge's law as
 /// `with` makes it.
 fn fillet_variable_chains_impl(
+    body: &Body,
+    chains: &[&[usize]],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+) -> Result<()> {
+    let reach = BandReach::Radius(radii.iter().copied().fold(0.0, f64::max));
+    let picked = chains.iter().flat_map(|chain| chain.iter());
+    let reaches: Vec<_> = picked.map(|&e| (e, reach)).collect();
+    then_with_closed_rim_corners(
+        || {
+            keeping_islands(body, None, &reaches, |body, _| {
+                fillet_variable_chains_tried(body, chains, start, (degree, knots, radii), with)
+            })
+        },
+        ends_the_work,
+    )
+}
+
+/// The whole plain attempt of [`fillet_variable_chains_impl`].
+fn fillet_variable_chains_tried(
     body: &Body,
     chains: &[&[usize]],
     start: [f64; 3],
@@ -20001,6 +20217,32 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
+    let reach = BandReach::Radius(radii.iter().copied().fold(0.0, f64::max));
+    then_with_closed_rim_corners(
+        || {
+            keeping_islands(body, order, &[(edge, reach)], |body, order| {
+                fillet_variable_tried(
+                    body, order, edge, start, degree, knots, radii, contract, section,
+                )
+            })
+        },
+        ends_the_work,
+    )
+}
+
+/// The whole plain attempt of [`fillet_variable_impl`].
+#[allow(clippy::too_many_arguments)]
+fn fillet_variable_tried(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    start: VariableStart,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    contract: Contract,
+    section: RoundSection,
+) -> Result<()> {
     let others = || {
         other_run_ons(body, |k, b| {
             let mut chain = asked_edges_on(b, order, &[edge]).unwrap_or_default();
@@ -20125,6 +20367,9 @@ fn fillet_variable_run_on(
     let Some(failed) = as_it_closes.failed.take() else {
         return Err(refused);
     };
+    if in_closed_rim_retry() {
+        return Err(refused);
+    }
     let (note, failure) = (crate::session::note(), crate::session::failed_so_far());
     crate::session::note_back(noted);
     let turning = ClosingCorner {
@@ -20174,7 +20419,7 @@ fn or_with_wider_crossings<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
-        Err(e) if corners_left_to_wider_search() != before => e,
+        Err(e) if !in_closed_rim_retry() && corners_left_to_wider_search() != before => e,
         made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -20232,7 +20477,7 @@ fn or_with_corners_after_the_trim<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
-        Err(e) if rounds_built_before_the_trim() != before => e,
+        Err(e) if !in_closed_rim_retry() && rounds_built_before_the_trim() != before => e,
         made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -20276,7 +20521,7 @@ fn divided_where_refused_as_one<T>(
             | Error::Internal(_)
             | Error::Argument),
         ) => return Err(e),
-        Err(e) if let_by.any() => e,
+        Err(e) if !in_closed_rim_retry() && let_by.any() => e,
         made => return made,
     };
     match crate::body::expecting_unchanged(body, edits, || attempt(true, &let_by)) {
@@ -20400,7 +20645,7 @@ fn law_corners_or_as_before<T>(
         SmoothRound::held()
     };
     let mut made = attempt(&split);
-    if ended(&made) {
+    if ended(&made) || in_closed_rim_retry() {
         return made;
     }
     let cornered = law_only_corners_found() != before;

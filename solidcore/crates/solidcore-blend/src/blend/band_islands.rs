@@ -80,6 +80,31 @@ pub fn chord_radius(k: &Kernel, b: &mut Brep, e: EdgeId, chord: f64) -> Result<f
     Ok(radius_of_chord(chord, wedge_at_middle(k, b, e)?))
 }
 
+/// The radius of the circular round of edge `e` of `b` as wide on its faces, at the edge's middle, as
+/// a chamfer of `size` is on the face it reaches farther along: that band is the chamfer's
+/// ([`islands_in_band`]). Not finite where the faces are tangent along the edge.
+///
+/// # Errors
+/// Those of reading the faces' normals at the edge.
+pub fn chamfer_radius(k: &Kernel, b: &mut Brep, e: EdgeId, size: &ChamferSize) -> Result<f64> {
+    let wedge = wedge_at_middle(k, b, e)?;
+    let half = wedge / 2.0;
+    let setback = match *size {
+        ChamferSize::Distances([first, second]) => first.max(second),
+        // the law of sines in the section, the faces `pi - wedge` apart inside the body
+        ChamferSize::DistanceAngle { distance, angle } => {
+            let third = det::sin(wedge - angle);
+            if third > 0.0 {
+                distance.max(distance * det::sin(angle) / third)
+            } else {
+                distance
+            }
+        }
+        ChamferSize::Chord(chord) => chord / (2.0 * det::cos(half)),
+    };
+    Ok(setback / det::tan(half))
+}
+
 /// [`chord_radius`] between faces whose outward normals are `wedge` apart.
 fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * det::sin(wedge / 2.0))

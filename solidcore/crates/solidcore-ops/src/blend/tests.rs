@@ -4,6 +4,85 @@
 
 use super::*;
 
+/// A successful whole plain attempt runs once, with nested blends in that same attempt.
+#[test]
+fn a_closed_rim_retry_keeps_a_plain_success_and_its_scope() {
+    let calls = std::cell::Cell::new(0);
+    let made: Result<_> = then_with_closed_rim_corners(
+        || {
+            calls.set(calls.get() + 1);
+            assert_eq!(closed_rim_joins(), ClosedRimJoins::Watching(false));
+            then_with_closed_rim_corners(
+                || {
+                    assert_eq!(closed_rim_joins(), ClosedRimJoins::Watching(false));
+                    Ok(17)
+                },
+                ends_the_work,
+            )
+        },
+        ends_the_work,
+    );
+    assert_eq!(made, Ok(17));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(closed_rim_joins(), ClosedRimJoins::Outside);
+}
+
+/// Searching sizes and an existing second attempt must not start a closed-rim attempt.
+#[test]
+fn a_closed_rim_retry_never_multiplies_a_search_or_another_try() {
+    let plain = || {
+        then_with_closed_rim_corners(
+            || {
+                assert_eq!(closed_rim_joins(), ClosedRimJoins::Outside);
+                Err::<(), _>(Error::NoRoom)
+            },
+            ends_the_work,
+        )
+    };
+    assert_eq!(with_estimated_sizes(plain), Err(Error::NoRoom));
+    assert_eq!(with_searched_sizes(plain), Err(Error::NoRoom));
+    assert_eq!(crate::session::trying_sizes(plain), Err(Error::NoRoom));
+    assert_eq!(in_trace_try(TraceTry::Closed, plain).0, Err(Error::NoRoom));
+    assert_eq!(
+        in_tolerance_try(ToleranceTry::Looser, plain),
+        Err(Error::NoRoom)
+    );
+
+    with_closed_rim_joins(ClosedRimJoins::Tight, || {
+        let calls = std::cell::Cell::new(0);
+        let run = || {
+            calls.set(calls.get() + 1);
+            assert!(estimated_sizes());
+            assert_eq!(tolerance_try(), ToleranceTry::Outside);
+            assert_eq!(trace_try(), TraceTry::Outside);
+            Err::<(), _>(Error::NotSolid)
+        };
+        let made = with_estimated_sizes(|| {
+            then_with_closed_rim_corners(
+                || {
+                    then_at_end_rims(
+                        || or_with_trace_ends_closed(|| or_at_a_looser_tolerance(run)),
+                        ends_the_work,
+                    )
+                },
+                ends_the_work,
+            )
+        });
+        assert_eq!(made, Err(Error::NotSolid));
+        assert_eq!(calls.get(), 1);
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            with_joint_sides(|_| {
+                calls.set(calls.get() + 1);
+                (Err::<(), _>(Error::NoRoom), true)
+            }),
+            Err(Error::NoRoom)
+        );
+        assert_eq!(calls.get(), 1);
+    });
+    assert_eq!(closed_rim_joins(), ClosedRimJoins::Outside);
+}
+
 #[test]
 fn laws_are_checked_as_their_data() {
     assert!(law_ok(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0]));

@@ -160,6 +160,70 @@ thread_local! {
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+    /// The exact input topology size observed in this closed-rim attempt.
+    static CLOSED_RIM_INPUT_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The whole blend's closed-rim Join attempt, restored by [`with_closed_rim_joins`].
+    static CLOSED_RIM_JOINS: std::cell::Cell<ClosedRimJoins> = const { std::cell::Cell::new(ClosedRimJoins::Outside) };
+}
+
+/// The least angle between the two ends of a closed edge, in degrees, that a second attempt makes
+/// a corner of. The corner's faces get thinner with the angle. Of 220 random closed spline rims the
+/// plain Join refused 195: the corner built all 78 whose ends meet at 1 degree or more and none of
+/// the 117 at half a degree or less, which took up to 45 s to be refused again.
+pub(in crate::blend) const LEAST_CLOSED_RIM_CORNER_DEG: f64 = 0.75;
+
+/// How a whole blend treats the two ends of one closed edge at their common vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedRimJoins {
+    /// No whole-blend attempt is watching: keep the plain Join.
+    Outside,
+    /// Keep the plain Join; `true` once one exceeded the section's intersection tolerance.
+    Watching(bool),
+    /// The whole plain attempt refused: require a Join within that intersection tolerance.
+    Tight,
+}
+
+/// This thread's closed-rim Join attempt.
+pub fn closed_rim_joins() -> ClosedRimJoins {
+    CLOSED_RIM_JOINS.with(std::cell::Cell::get)
+}
+
+/// `run` in `state`, returning the state it left and restoring the enclosing attempt even
+/// when unwinding. The state changes only which construction a closed edge's ends take;
+/// neither the tangency tolerance nor the body's intersection tolerance changes.
+pub fn with_closed_rim_joins<T>(
+    state: ClosedRimJoins,
+    run: impl FnOnce() -> T,
+) -> (T, ClosedRimJoins) {
+    struct Restore(ClosedRimJoins, u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            CLOSED_RIM_JOINS.with(|c| c.set(before));
+            CLOSED_RIM_INPUT_SIZE.with(|c| c.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        CLOSED_RIM_JOINS.with(|c| c.replace(state)),
+        CLOSED_RIM_INPUT_SIZE.with(|c| c.replace(0)),
+    );
+    let made = run();
+    (made, closed_rim_joins())
+}
+
+/// Notes a plain Join whose ends exceed the section's intersection tolerance.
+pub(in crate::blend) fn note_closed_rim_join(input_size: u64) {
+    if matches!(closed_rim_joins(), ClosedRimJoins::Watching(_)) {
+        CLOSED_RIM_JOINS.with(|c| c.set(ClosedRimJoins::Watching(true)));
+        CLOSED_RIM_INPUT_SIZE.with(|c| c.set(c.get().max(input_size)));
+    }
+}
+
+/// The largest exact input topology observed at an eligible closed Join in this attempt:
+/// vertices + edges + faces. It is read before [`with_closed_rim_joins`] restores its caller.
+#[must_use]
+pub fn closed_rim_input_size() -> u64 {
+    CLOSED_RIM_INPUT_SIZE.with(std::cell::Cell::get)
 }
 
 /// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the

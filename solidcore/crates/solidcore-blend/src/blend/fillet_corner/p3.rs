@@ -1156,7 +1156,49 @@ impl FilletCorner {
                             BlendEnd::OnEndFace,
                         )),
                         (None, 1..=3) => {
-                            if test_g1_continuity(k, b, vertex, e, e, tan_tol_deg)? {
+                            use crate::blend::blend_corner::join_within_xsect_tolerance_deg;
+                            use crate::blend::fillet_executive::session::{
+                                closed_rim_joins, note_closed_rim_join, ClosedRimJoins,
+                                LEAST_CLOSED_RIM_CORNER_DEG,
+                            };
+                            // Keep the plain Join wherever the whole blend builds with it.
+                            // Only its refused attempt may ask for the tighter section test.
+                            let mut join = test_g1_continuity(k, b, vertex, e, e, tan_tol_deg)?;
+                            let state = closed_rim_joins();
+                            if join && state != ClosedRimJoins::Outside {
+                                let within = (|| {
+                                    let join_deg = join_within_xsect_tolerance_deg(
+                                        round_size(solver_of(eu0)?)?,
+                                        crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
+                                        tan_tol_deg,
+                                    )
+                                    .max(LEAST_CLOSED_RIM_CORNER_DEG);
+                                    test_g1_continuity(k, b, vertex, e, e, join_deg)
+                                })();
+                                match within {
+                                    Ok(false) => {
+                                        // Observed where the plain Join is chosen: only
+                                        // this angular band arms the whole blend's retry.
+                                        let input_size = b
+                                            .vertex_list()
+                                            .len()
+                                            .saturating_add(b.edge_list().len())
+                                            .saturating_add(b.face_list().len());
+                                        note_closed_rim_join(
+                                            u64::try_from(input_size).unwrap_or(u64::MAX),
+                                        );
+                                        join = state != ClosedRimJoins::Tight;
+                                    }
+                                    Err(e)
+                                        if e.is_cancelled() || state == ClosedRimJoins::Tight =>
+                                    {
+                                        return Err(e);
+                                    }
+                                    // Watching must never refuse a plain Join that builds.
+                                    Ok(true) | Err(_) => {}
+                                }
+                            }
+                            if join {
                                 Some(blend_corner(
                                     FilletCornerKind::NByTwo,
                                     BlendCornerEvent::Join,

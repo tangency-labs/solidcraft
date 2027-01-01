@@ -770,7 +770,7 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
         let faces = copy.counts().unwrap()[0];
         SEEN.lock()
             .unwrap()
-            .push((faces, cancel::current().is_some(), fuel::current()));
+            .push((faces, cancel::current().is_some(), fuel::current().policy()));
     }
     // (each has the judge's signature, `fn(Body) -> Option<bool>`)
     #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
@@ -830,6 +830,303 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
     assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
     assert_eq!(seen, vec![(7, true, Fuel::Default)]);
     assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
+}
+
+/// The natural fit spline and bore of the passing seam-chamfer tests in
+/// `blend_chamfer_corner.rs`, without the crossing box. Reverse the reflected fit points
+/// to preserve the extrusion's orientation while exchanging the seam's ends.
+fn closed_budget_rim(sign: f64, distance: f64) -> (Body, usize, (f64, f64)) {
+    use solidcore::curve::fit_projection::fit_beziers;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::join_profile_pieces;
+
+    let mut points = [
+        [1003.520817528608, 2.0],
+        [1003.2132349946639, 3.2411233837264657],
+        [1002.1, 3.6997073116406014],
+        [1001.0357333486509, 2.9250719302951484],
+        [1000.3352329491711, 2.0],
+        [1001.0074095656888, 1.0423794875025252],
+        [1002.1, 0.41040542278277004],
+        [1003.2002651159793, 0.9179485479645175],
+        [1003.520817528608, 2.0],
+    ]
+    .map(|[x, y]| solidcore::math::Vec2::new(sign * x, y));
+    if sign < 0.0 {
+        points.reverse();
+    }
+    let spans = fit_beziers(&points, false).unwrap();
+    assert_eq!(spans.len(), 8);
+    assert!(spans
+        .iter()
+        .flatten()
+        .all(|p| (p.x - sign * 1002.1).abs() < 4.0 && (p.y - 2.0).abs() < 4.0));
+    let power = |p: [f64; 4]| {
+        [
+            p[0],
+            3.0 * (p[1] - p[0]),
+            3.0 * (p[2] - 2.0 * p[1] + p[0]),
+            p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0],
+        ]
+    };
+    let mut area = 0.0;
+    let mut length_bound = 0.0;
+    for span in &spans {
+        let x = power(span.map(|p| p.x - sign * 1002.1));
+        let y = power(span.map(|p| p.y - 2.0));
+        for (i, yi) in y.into_iter().enumerate() {
+            for (j, xj) in x.into_iter().enumerate().skip(1) {
+                area -= yi * xj * f64::from(u32::try_from(j).unwrap())
+                    / f64::from(u32::try_from(i + j).unwrap());
+            }
+        }
+        length_bound += span
+            .iter()
+            .zip(span.iter().skip(1))
+            .map(|(a, b)| (b.x - a.x).hypot(b.y - a.y))
+            .sum::<f64>();
+    }
+    // An interior point of the outer rim, not the bore or the upright seam edge.
+    let first = spans.first().unwrap();
+    let midpoint = (first[0] + first[1] * 3.0 + first[2] * 3.0 + first[3]) * 0.125;
+    let pieces: Vec<_> = spans
+        .into_iter()
+        .map(|span| Curve::Nurbs {
+            degree: 3,
+            points: span.map(|p| [p.x, p.y, 0.0, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        })
+        .collect();
+    let body = extrude(
+        &[join_profile_pieces(&pieces).unwrap()],
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let bore = built(|k| {
+        create_cylinder(
+            k,
+            Vec3::new(sign * 1001.8167699578702, 1.9542664188005259, -0.1),
+            0.3926525266420826,
+            3.0,
+        )
+    });
+    let body = boolean(body, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let picked = edge_at(&body, [midpoint.x, midpoint.y, 2.0]);
+    let upper = 2.0 * (area - PI * 0.3926525266420826_f64.powi(2));
+    let loss = length_bound * distance * distance + PI * distance * distance * distance / 3.0;
+    (body, picked, (upper - loss, upper))
+}
+
+/// The issue's natural fit spline has an 8.8-degree seam, inside plain tangency but
+/// outside the section's intersection bound. Its chamfer and reflection already build
+/// in the seam tests. The unbudgeted `Tight` construction supplies only the bit comparison.
+/// Independently, Green's theorem gives `A = -integral(y dx)`: for cubic power coefficients,
+/// each term is `-yi*j*xj/(i+j)`. The bore and height give `V0 = 2*(A-pi*r^2)`.
+/// The Bezier control polygons bound the rim's length L. Integrating its planar tube-area
+/// bound `2*L*s + pi*s^2` over `0..d` bounds the chamfer's removal by `L*d^2 + pi*d^3/3`.
+/// Thus `V0-loss <= V < V0`, without a measured volume oracle. Translated controls are below 4;
+/// coefficient absolute sums are at most 27*4 and 54*4 for the derivative. Eight quintic
+/// integrals times height 2, with `gamma(100)` rounding per integral, contribute below 1e-8 mm^3.
+/// The 1e-6 allowance also covers the volume query, as in the existing seam tests.
+/// Reflection and reversal preserve the enclosure, eligibility and budget. The tangent
+/// cylinder below keeps its closed-form volume and uncounted plain path.
+#[test]
+fn a_closed_rim_retry_keeps_its_built_body_bits() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    all_fixes();
+    let distance = 0.020000000000000004_f64;
+    for sign in [1.0, -1.0] {
+        let (body, picked, (lower, upper)) = closed_budget_rim(sign, distance);
+        assert!((body.volume(1e-10).unwrap() - upper).abs() < 1e-6);
+        let plain = body.copy().unwrap();
+        let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+            blend(
+                &plain,
+                Blend::Chamfer,
+                &[picked],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
+        });
+        assert!(
+            first.is_err(),
+            "this fixture must reach the retry: {first:?}"
+        );
+        assert_eq!(watched, ClosedRimJoins::Watching(true));
+        let unbudgeted = body.copy().unwrap();
+        with_closed_rim_joins(ClosedRimJoins::Tight, || {
+            solidcore_ops::with_estimated_sizes(|| {
+                blend(
+                    &unbudgeted,
+                    Blend::Chamfer,
+                    &[picked],
+                    &[distance],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        })
+        .0
+        .unwrap();
+        let options = BlendOptions {
+            judge: Some(solidcore_ops::body::FinishJudge(|_| {
+                assert!(solidcore_ops::fuel::current().counts_polls());
+                None
+            })),
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &body,
+            Blend::Chamfer,
+            &[picked],
+            &[distance],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let volume = body.volume(1e-10).unwrap();
+        assert!(
+            volume >= lower - 1e-6 && volume < upper,
+            "sign {sign}: {volume}, enclosure [{lower}, {upper})"
+        );
+        assert_eq!(
+            volume.to_bits(),
+            unbudgeted.volume(1e-10).unwrap().to_bits()
+        );
+        assert_eq!(
+            format!("{:?}", body.to_record().unwrap().0),
+            format!("{:?}", unbudgeted.to_record().unwrap().0)
+        );
+    }
+
+    // A cylinder R2, H2: V0 = 8 pi. Chamfering its outer top rim by d removes
+    // integral_0^d pi (2 R s - s^2) ds = pi (R d^2 - d^3/3).
+    let body = make_cylinder([0.0; 3], 2.0, 2.0).unwrap();
+    let picked = edge_at(&body, [0.0, 2.0, 2.0]);
+    let d = 0.02_f64;
+    let options = BlendOptions {
+        judge: Some(solidcore_ops::body::FinishJudge(|_| {
+            assert!(!solidcore_ops::fuel::current().counts_polls());
+            Some(true)
+        })),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Chamfer,
+        &[picked],
+        &[d],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    let expected = PI * (8.0 - 2.0 * d.powi(2) + d.powi(3) / 3.0);
+    assert!((body.volume(1e-10).unwrap() - expected).abs() < 1e-6);
+}
+
+/// The rim with the 8.8-degree seam, whose plain attempt is refused, must keep that whole refusal,
+/// including the kernel's text and stable code, when its one `Tight` attempt is refused or spent.
+/// The `Tight` attempt would build here, so the test refuses it itself.
+#[test]
+fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    use solidcore_ops::session;
+    all_fixes();
+    let distance = 0.020000000000000004_f64;
+    let (body, picked, _) = closed_budget_rim(1.0, distance);
+    let plain = body.copy().unwrap();
+    let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        blend(
+            &plain,
+            Blend::Chamfer,
+            &[picked],
+            &[distance],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_err()
+    });
+    assert_eq!(watched, ClosedRimJoins::Watching(true));
+    let words = first.to_string();
+    let code = session::take_failure_code();
+    let detail = session::take_failure_detail();
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let saw_total = std::cell::Cell::new(false);
+    let actual = blend::then_with_closed_rim_corners(
+        || {
+            if solidcore::blend::fillet_executive::session::closed_rim_joins()
+                == ClosedRimJoins::Tight
+            {
+                saw_total.set(solidcore_ops::fuel::current().counts_polls());
+                return Err(Error::NoRoom);
+            }
+            blend(
+                &body,
+                Blend::Chamfer,
+                &[picked],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
+        },
+        stops,
+    )
+    .unwrap_err();
+    assert!(saw_total.get(), "the retry's calls must share a total");
+    assert_eq!(actual, first);
+    assert_eq!(actual.to_string(), words);
+    assert_eq!(session::take_failure_code(), code);
+    assert_eq!(session::take_failure_detail(), detail);
+
+    // Exercise exhaustion deterministically, independently of where the real Tight corner
+    // refuses: two separate ops calls in the same retry must spend the same total. This is
+    // deliberately a work-count fixture, not a timing assertion or a geometry expectation.
+    let actual = blend::then_with_closed_rim_corners(
+        || {
+            if solidcore::blend::fillet_executive::session::closed_rim_joins()
+                == ClosedRimJoins::Tight
+            {
+                session::run("first retry fuel call", |k| k.check_cancelled("retry fuel"))?;
+                assert!(solidcore_ops::fuel::current().counts_polls());
+                let spent = session::run("second retry fuel call", |k| {
+                    for _ in 0..10_000_000 {
+                        k.check_cancelled("retry fuel")?;
+                    }
+                    Ok(())
+                });
+                assert!(matches!(spent, Err(Error::OutOfFuel { .. })));
+                return spent;
+            }
+            blend(
+                &body,
+                Blend::Chamfer,
+                &[picked],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
+            .map(drop)
+        },
+        stops,
+    )
+    .unwrap_err();
+    assert_eq!(actual, first);
+    assert_eq!(actual.to_string(), words);
+    assert_eq!(session::take_failure_code(), code);
+    assert_eq!(session::take_failure_detail(), detail);
 }
 
 /// tangency-labs/solidcraft#31451: a refused round's size is judged as the caller keeps its build,

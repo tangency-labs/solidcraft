@@ -47,9 +47,9 @@
 use std::cell::Cell;
 
 use solidcore::blend::band_islands::{
-    chamfer_band_width, chord_radius, holds_more, islands_in_band, islands_in_widths,
-    islands_rolled_onto, islands_rolled_onto_widths, left_open, may_roll_onto_islands,
-    passages_in_band, BandIsland,
+    chamfer_band_width, chamfer_radius, chord_radius, holds_more, islands_in_band,
+    islands_in_widths, islands_rolled_onto, islands_rolled_onto_widths, left_open,
+    may_roll_onto_islands, passages_in_band, BandIsland,
 };
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -344,6 +344,117 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
+/// How far a blend reaches from its edge, as the blend was asked for ([`keeping_islands`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BandReach {
+    /// A round's radius: the largest, where it changes along the edge.
+    Radius(f64),
+    /// The width of a round's chord.
+    Chord(f64),
+    /// A chamfer's sizes, or the two setbacks of a conic round.
+    Setbacks(ChamferSize),
+}
+
+/// What `blend` makes of `body` where the whole blend is in its extra closed-rim attempt, refused
+/// where it would lose a hole or a boss inside its bands. That attempt builds in one go, past
+/// the ways that look for them ([`round_over`], and the chamfers' own), so its result is read here
+/// for every kind of blend. `picked` are the edges (indices in `order.edges`, or in `body`'s own
+/// list with no order), each with how far its blend reaches. Outside that attempt, and where no
+/// hole or boss stands in a band, `blend` of `body` as it is.
+///
+/// `blend` runs on a copy, which `body` takes only once every hole and boss is found in it: a refusal
+/// leaves it as it was. A round of a concave edge that covers a piece of a boss, or fills the
+/// hole in its top, is refused too: this attempt gives nothing back.
+///
+/// # Errors
+/// Those of `blend`; [`Error::BandFeatureLost`]; the classifications'; [`Error::ChangedMeanwhile`].
+pub(super) fn keeping_islands<T>(
+    body: &Body,
+    order: Option<&Order>,
+    picked: &[(usize, BandReach)],
+    blend: impl Fn(&Body, Option<&Order>) -> Result<T>,
+) -> Result<T> {
+    if !super::in_closed_rim_retry() {
+        return blend(body, order);
+    }
+    let own_order = order.cloned().unwrap_or_else(|| body.own_order());
+    let edges: Vec<usize> = picked.iter().map(|&(e, _)| e).collect();
+    // the search may fail where the blend would not (a pick that is no edge, for one): then the
+    // blend is made, or refused, as asked
+    if !super::each_once(&own_order.edges, &edges).is_ok_and(|own| may_hold_islands(body, &own)) {
+        return blend(body, order);
+    }
+    let Ok((copy, input, searched)) = body.copy_counted_with_order(&own_order) else {
+        return blend(body, order);
+    };
+    let Ok(picks) = super::each_once(&input.edges, &edges) else {
+        return blend(body, order);
+    };
+    let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+        let mut bands = Vec::new();
+        for (&e, &(_, reach)) in picks.iter().zip(picked) {
+            let radius = match reach {
+                BandReach::Radius(r) => r,
+                BandReach::Chord(chord) => chord_radius(k, b, e, chord)?,
+                BandReach::Setbacks(size) => chamfer_radius(k, b, e, &size)?,
+            };
+            bands.push((e, radius));
+        }
+        let mut found = islands_in_band(k, b, &bands)?;
+        found.extend(islands_rolled_onto(k, b, &bands, &found)?);
+        // (a boss's pieces only under a round that adds material, as in `round_over`; read before
+        // the holes below, which fill nothing)
+        let filling = found.iter().all(|i| i.fills);
+        // holes that open on two of these faces, as `round_over` looks for them
+        match passages_in_band(k, b, &bands) {
+            Ok(passages) => found.extend(passages),
+            Err(e) if e.is_cancelled() => return Err(e),
+            // the islands are watched all the same
+            Err(_) => {}
+        }
+        Ok((!found.is_empty()).then_some((found, filling)))
+    });
+    let (islands, filling) = match islands {
+        Ok(Some(found)) => found,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return blend(body, order),
+    };
+    let Some(watch) = watch(&copy, islands, filling, false)? else {
+        return blend(body, order);
+    };
+    // (the search above may have built trims on its own copy)
+    let (blended, blended_order, seen) = body.copy_counted_with_order(&own_order)?;
+    if seen != searched {
+        return Err(Error::ChangedMeanwhile);
+    }
+    let made = blend(&blended, Some(&blended_order))?;
+    if let Some(w) = lost(&blended, &watch)?.first() {
+        return Err(Error::BandFeatureLost {
+            kind: w.kind,
+            at: [w.at.x, w.at.y, w.at.z],
+        });
+    }
+    if !body.take_from_unchanged(&blended, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(made)
+}
+
+/// Whether a face beside one of `edges` of `body` holds more than a plain face's boundary
+/// ([`holds_more`]), or a round of that edge may roll onto one that does: read without a copy,
+/// before the islands themselves are looked for.
+fn may_hold_islands(body: &Body, edges: &[EdgeId]) -> bool {
+    crate::session::read_locked(body, |b| {
+        edges.iter().any(|&e| {
+            edge::faces(b, e, None).is_ok_and(|faces| {
+                faces
+                    .iter()
+                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
+        })
+    })
+}
+
 /// Chamfers of `edges` with unequal or distance-angle `size` when at least one edge is concave:
 /// keeps any solid boss that pokes out of an all-concave fill (solidcraft#43467), and refuses a
 /// mixed concave/convex selection that would silently drop a boss inside a concave band. `None`
@@ -472,16 +583,7 @@ pub(super) fn round_over(
     let Ok(own) = super::each_once(&order.edges, edges) else {
         return Ok(None);
     };
-    let inner = crate::session::read_locked(body, |b| {
-        own.iter().any(|&e| {
-            edge::faces(b, e, None).is_ok_and(|faces| {
-                faces
-                    .iter()
-                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            }) || may_roll_onto_islands(b, e).unwrap_or(false)
-        })
-    });
-    if !inner {
+    if !may_hold_islands(body, &own) {
         return Ok(None);
     }
     // the search may fail where the blend would not: then the blend is made as before

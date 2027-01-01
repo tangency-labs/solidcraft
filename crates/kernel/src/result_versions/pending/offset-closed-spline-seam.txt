@@ -1,0 +1,1 @@
+offset: rounded tools keep the plain Join at a closed spline seam on their first attempt (#40673)
