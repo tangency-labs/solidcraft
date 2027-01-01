@@ -15102,7 +15102,7 @@ impl Model {
                 failed = s.failed;
                 rolled_results = s.rolled_results;
                 if let Some(stepper) = stepper.as_mut() {
-                    stepper.restore(start, s.occurrence_transforms, s.stood, s.joint_states, s.joints_dirty, s.failed_joints);
+                    stepper.restore(start, s.occurrence_transforms, s.stood, s.joint_states, s.joints);
                 }
                 resolved_joints = s.resolved_joints;
                 checks.refuse(refused.index, refused.failure);
@@ -15515,8 +15515,7 @@ impl Model {
                                 occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
                                 stood: stepper.as_ref().and_then(CaptureStepper::stood),
                                 joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
-                                joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
-                                failed_joints: stepper.as_ref().map(CaptureStepper::failed_joints).unwrap_or_default(),
+                                joints: stepper.as_ref().map(CaptureStepper::joints_reached).unwrap_or_default(),
                                 resolved_joints: resolved_joints.clone(),
                             };
                             let failure = overlap::Failure {
@@ -15948,8 +15947,7 @@ impl Model {
                                     occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
                                     stood: stepper.as_ref().and_then(CaptureStepper::stood),
                                     joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
-                                    joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
-                                    failed_joints: stepper.as_ref().map(CaptureStepper::failed_joints).unwrap_or_default(),
+                                    joints: stepper.as_ref().map(CaptureStepper::joints_reached).unwrap_or_default(),
                                     resolved_joints: resolved_joints.clone(),
                                 };
                                 let failure = overlap::Failure {
@@ -16708,31 +16706,19 @@ fn late_joints(doc: &Document) -> Vec<(u64, usize, Vec<u64>)> {
 }
 
 /// The parts whose place the active Capture Positions keep ([`crate::CapturedPlacement`]), by
-/// marker, and where the captured moves alone leave them at the end.
-fn placed_parts(doc: &Document, vals: &BTreeMap<String, Value>) -> (BTreeMap<u64, (usize, Vec<PlacedPart>)>, JointPlaces) {
-    let mut placed = BTreeMap::new();
-    let mut places = JointPlaces { marker: doc.marker, ..JointPlaces::default() };
-    if !doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::CapturePosition { placed, .. } if !placed.is_empty())) {
-        return (placed, places);
+/// marker, with its index in the timeline.
+fn placed_parts(doc: &Document) -> BTreeMap<u64, (usize, Vec<PlacedPart>)> {
+    let keeps = |f: &Feature| matches!(&f.kind, FeatureKind::CapturePosition { placed, .. } if !placed.is_empty());
+    if !doc.features.iter().any(keeps) {
+        return BTreeMap::new();
     }
     let index: std::collections::HashMap<u64, usize> = doc.occurrences.iter().enumerate().rev().map(|(i, o)| (o.id, i)).collect();
-    let mut kept = std::collections::BTreeSet::new();
-    // shortcut: a move that reads a driven dimension is replayed with the value it had before this
-    // evaluation; work these out step by step, with each step's own values, if that ever shows
-    let end = doc.replay_captured_moves(vals, |at, f, free| {
-        let FeatureKind::CapturePosition { placed: parts, .. } = &f.kind else { return };
-        let parts = parts.iter().filter_map(|p| {
-            let index = *index.get(&p.occurrence)?;
-            Some(PlacedPart { index, free: *free.get(index)?, by: p.by })
-        });
-        let parts: Vec<PlacedPart> = parts.collect();
-        if !parts.is_empty() {
-            kept.extend(parts.iter().map(|p| p.index));
-            placed.insert(f.id, (at, parts));
-        }
+    let kept = doc.active_captures().filter_map(|(at, f)| {
+        let FeatureKind::CapturePosition { placed, .. } = &f.kind else { return None };
+        let parts: Vec<PlacedPart> = placed.iter().filter_map(|p| Some(PlacedPart { index: *index.get(&p.occurrence)?, by: p.by })).collect();
+        (!parts.is_empty()).then_some((f.id, (at, parts)))
     });
-    places.free = kept.into_iter().filter_map(|i| Some((doc.occurrences.get(i)?.id, *end.get(i)?))).collect();
-    (placed, places)
+    kept.collect()
 }
 
 /// Tracks per-step occurrence transforms and joint values along a timeline with `CapturePosition`
@@ -16775,18 +16761,28 @@ pub(super) struct CaptureStepper {
     follower: Option<step_solves::Follower>,
     /// Where the joints had parts at a marker, by marker: its index in the timeline and the parts.
     placed: BTreeMap<u64, (usize, Vec<PlacedPart>)>,
+    /// Where the captured moves alone have left every occurrence so far, which `placed` is measured
+    /// from. Empty where no marker keeps a place.
+    free: Vec<Mat>,
     /// A marker of those whose joints are not solved yet: where they have its parts is noted in
     /// `places` once they are.
     unsolved: Option<u64>,
     places: JointPlaces,
 }
 
+/// How far [`CaptureStepper`] is with the joints, for going back to there ([`overlap::Saved`]).
+#[derive(Default)]
+struct JointsReached {
+    dirty: bool,
+    failed: Vec<u64>,
+    free: Vec<Mat>,
+    unsolved: Option<u64>,
+}
+
 /// A part a Capture Position keeps a place of, as [`CaptureStepper`] replays it.
 struct PlacedPart {
     /// Of the occurrence, in the design.
     index: usize,
-    /// Where the captured moves alone leave it at that step.
-    free: Mat,
     /// [`crate::CapturedPlacement::by`].
     by: Mat,
 }
@@ -17010,7 +17006,8 @@ impl CaptureStepper {
                 }
             }
             let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::worlds_by_id(&d));
-            let (placed, places) = placed_parts(doc, vals);
+            let placed = placed_parts(doc);
+            let free = if placed.is_empty() { Vec::new() } else { d.occurrences.iter().map(|o| o.transform).collect() };
             CaptureStepper {
                 doc: d,
                 stood,
@@ -17033,8 +17030,9 @@ impl CaptureStepper {
                 late,
                 follower: None,
                 placed,
+                free,
                 unsolved: None,
-                places,
+                places: JointPlaces { marker: doc.marker, ..JointPlaces::default() },
             }
         })
     }
@@ -17100,7 +17098,7 @@ impl CaptureStepper {
         {
             let solved = parts.iter().filter_map(|p| {
                 let o = self.doc.occurrences.get(p.index)?;
-                Some(crate::CapturedPlacement { occurrence: o.id, by: crate::mat_mul(&crate::mat_inverse(&p.free)?, &o.transform) })
+                Some(crate::CapturedPlacement { occurrence: o.id, by: crate::mat_mul(&crate::mat_inverse(self.free.get(p.index)?)?, &o.transform) })
             });
             self.places.at.insert(marker, solved.collect());
         }
@@ -17126,6 +17124,10 @@ impl CaptureStepper {
             self.flush(before);
             let places = self.follower.as_ref().and_then(|follower| follower.before(&self.doc));
             let _ = self.doc.apply_capture_position_step(vals, moves);
+            let mut free = self.free.clone();
+            if !free.is_empty() && self.doc.apply_captured_moves(vals, moves, &mut free).is_ok() {
+                self.free = free;
+            }
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
                 if let Some(j) = self.doc.assembly.joints.iter_mut().find(|j| j.id == resolved.joint)
@@ -17145,8 +17147,8 @@ impl CaptureStepper {
             // The joints that hold these parts place them from there; the others leave them there.
             if let Some((_, parts)) = self.placed.get(&f.id) {
                 for p in parts {
-                    if let Some(o) = self.doc.occurrences.get_mut(p.index) {
-                        o.transform = crate::mat_mul(&p.free, &p.by);
+                    if let (Some(o), Some(free)) = (self.doc.occurrences.get_mut(p.index), self.free.get(p.index)) {
+                        o.transform = crate::mat_mul(free, &p.by);
                     }
                 }
                 self.unsolved = Some(f.id);
@@ -17190,7 +17192,9 @@ impl CaptureStepper {
 
     pub(super) fn into_resolved_occurrences(mut self, state: &ModelState) -> (BTreeMap<u64, Mat>, JointPlaces) {
         self.flush(state);
-        if !self.places.free.is_empty() {
+        if !self.placed.is_empty() {
+            let kept = self.placed.values().flat_map(|(_, parts)| parts);
+            self.places.free = kept.filter_map(|p| Some((self.doc.occurrences.get(p.index)?.id, *self.free.get(p.index)?))).collect();
             self.places.ties = self.doc.active_assembly().joint_ties(state, &self.failed_joints);
             self.places.grounded = self.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
         }
@@ -17209,12 +17213,8 @@ impl CaptureStepper {
         self.doc.assembly.joints.iter().map(|j| (j.values.clone(), j.exprs.values.clone())).collect()
     }
 
-    fn joints_dirty(&self) -> bool {
-        self.joints_dirty
-    }
-
-    fn failed_joints(&self) -> Vec<u64> {
-        self.failed_joints.clone()
+    fn joints_reached(&self) -> JointsReached {
+        JointsReached { dirty: self.joints_dirty, failed: self.failed_joints.clone(), free: self.free.clone(), unsolved: self.unsolved }
     }
 
     fn restore(
@@ -17223,8 +17223,7 @@ impl CaptureStepper {
         occurrence_transforms: Option<Vec<Mat>>,
         stood: Option<BTreeMap<u64, Mat>>,
         joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
-        joints_dirty: bool,
-        failed_joints: Vec<u64>,
+        joints: JointsReached,
     ) {
         // The steps kept so far include ones that are made again now.
         self.follower = None;
@@ -17246,11 +17245,13 @@ impl CaptureStepper {
             }
         }
         self.stood = stood;
-        self.joints_dirty = joints_dirty;
-        self.failed_joints = failed_joints;
-        // The last marker before there, where its joints still wait to be solved.
-        let before = self.placed.iter().filter(|(_, (at, _))| *at < start).max_by_key(|(_, (at, _))| *at);
-        self.unsolved = before.map(|(marker, _)| *marker).filter(|_| joints_dirty);
+        self.joints_dirty = joints.dirty;
+        self.failed_joints = joints.failed;
+        self.free = joints.free;
+        self.unsolved = joints.unsolved;
+        // What was noted from there on is noted again.
+        let (placed, unsolved) = (&self.placed, self.unsolved);
+        self.places.at.retain(|marker, _| unsolved != Some(*marker) && placed.get(marker).is_some_and(|(at, _)| *at < start));
     }
 
     fn body_component(&self, b: &ModelBody) -> u64 {

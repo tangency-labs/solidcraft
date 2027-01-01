@@ -10,6 +10,7 @@
 //! longer do, it stays there.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use solidcraft_doc::joints::{self, JointKind, placement_moved};
 use solidcraft_doc::{CapturedJoint, CapturedPlacement, Document, FeatureKind, JointPlaces, JointTie, Mat, mat_inverse, mat_mul};
@@ -246,8 +247,9 @@ impl Session {
     }
 
     /// The parts that the joints `given` to the Capture Position `step` moved are kept on it, as
-    /// those of a capture of all joints are. `was`: [`Self::timeline_places`] before it.
-    pub(crate) fn keep_parts_of_given_joints(&mut self, step: u64, given: &BTreeSet<u64>, was: &BTreeMap<u64, Mat>) {
+    /// those of a capture of all joints are. `was`: [`Self::timeline_places`] before it; `started`:
+    /// the parts that got their timeline start with it, where a joint may have had them already.
+    pub(crate) fn keep_parts_of_given_joints(&mut self, step: u64, given: &BTreeSet<u64>, was: &BTreeMap<u64, Mat>, started: &BTreeSet<u64>) {
         self.refresh();
         let ties = self.doc.active_assembly().joint_ties(&self.model.state(), &[]);
         let held = held_together(&self.doc, &ties, &grounded(&self.doc), ends(&ties, |j| given.contains(&j)));
@@ -258,6 +260,9 @@ impl Session {
         let mut jointed: BTreeMap<u64, Mat> = moved.map(|(id, was)| (*id, *was)).collect();
         if !jointed.is_empty() {
             self.pending_joint_bases.parts.retain(|id, _| !jointed.contains_key(id));
+            for o in self.doc_mut().occurrences.iter_mut().filter(|o| started.contains(&o.id) && jointed.contains_key(&o.id)) {
+                o.base_transform = None;
+            }
             self.start_jointed_parts(&mut jointed);
             place_parts(self.doc_mut(), step, &jointed.into_keys().collect());
         }
@@ -294,9 +299,19 @@ impl Session {
         place_parts(doc, step, &parts);
     }
 
+    /// The session went from `before` to another design of its history: where the joints had the
+    /// parts there says nothing about a joint that is gone here. Only where the model is evaluated
+    /// again for it; one that stays as it was (an item hidden, a colour) keeps its places.
+    pub(crate) fn forget_joint_places_of(&mut self, before: &crate::Snapshot) {
+        if !Arc::ptr_eq(&self.doc, &before.doc) && !self.render_only_change(before) {
+            self.model.forget_joint_places();
+        }
+    }
+
     /// The parts that the joints moved since the last capture, when that is kept without a step of
-    /// its own: each is where it stands now on the last step that keeps a place of it.
-    pub(crate) fn keep_joint_moves_on_last_captures(&mut self) {
+    /// its own: each is where it stands now on the last step that keeps a place of it. Returns
+    /// those parts by step.
+    pub(crate) fn keep_joint_moves_on_last_captures(&mut self) -> BTreeMap<u64, BTreeSet<u64>> {
         let mut steps: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         for part in self.parts_moved_by_joints().into_keys() {
             let mut active = self.doc.features.iter().take(self.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
@@ -305,9 +320,10 @@ impl Session {
                 steps.entry(step.id).or_default().insert(part);
             }
         }
-        for (step, parts) in steps {
-            place_parts(self.doc_mut(), step, &parts);
+        for (step, parts) in &steps {
+            place_parts(self.doc_mut(), *step, parts);
         }
+        steps
     }
 
     /// Each part the joints moved, with where it stood before, gets that as its timeline start if it

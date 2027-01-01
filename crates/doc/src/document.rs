@@ -5634,6 +5634,20 @@ pub struct CapturedPlacement {
 
 impl crate::walk::Walk for CapturedPlacement {}
 
+impl CapturedPlacement {
+    /// Why a Capture Position can't keep `placed`, if it can't.
+    pub fn refusal(placed: &[Self]) -> Option<&'static str> {
+        if placed.len() > crate::MAX_PLACEMENTS {
+            return Some("too many captured placements");
+        }
+        if placed.iter().any(|p| !crate::is_placement(&p.by)) {
+            return Some("invalid captured placement");
+        }
+        let mut parts = std::collections::HashSet::new();
+        (!placed.iter().all(|p| parts.insert(p.occurrence))).then_some("two captured placements of one occurrence")
+    }
+}
+
 /// A fillet corner set back: the vertex at `vertex`, where every edge is rounded, has its corner
 /// patch start `distance` along each of its edges from the vertex, the rounds running whole up to
 /// their sections there. One distance for all of a corner's edges.

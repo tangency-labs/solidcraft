@@ -34,7 +34,7 @@ pub(super) fn capture(s: &mut Session, uncaptured: &BTreeMap<u64, Mat>) -> Resul
     for id in placed.keys() {
         repin_after_move(s, *id);
     }
-    s.keep_joint_moves_on_last_captures();
+    let kept = s.keep_joint_moves_on_last_captures();
     let joints = keep_joints(s);
     if !placed.is_empty() || joints > 0 {
         s.revision += 1;
@@ -57,6 +57,10 @@ pub(super) fn capture(s: &mut Session, uncaptured: &BTreeMap<u64, Mat>) -> Resul
         }
     }
     if back {
+        // Their starts are back, which the places kept above are measured from.
+        for (step, parts) in &kept {
+            crate::joint_places::place_parts(s.doc_mut(), *step, parts);
+        }
         s.revision += 1;
     }
     reply(CapturePositionResult { captured: placed.len(), joints, feature: None, pending, reverted, warning, param_warnings: Vec::new() })

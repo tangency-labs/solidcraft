@@ -1741,8 +1741,8 @@ fn finish_decode(
             if [moves.len(), joints.len(), placed.len()].into_iter().any(|n| n > crate::MAX_PLACEMENTS) {
                 return Err(DocError::Invalid(format!("damaged design: feature `{}` has too many captured entries", feature.name)));
             }
-            if placed.iter().any(|p| !crate::is_placement(&p.by)) {
-                return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid captured placement", feature.name)));
+            if let Some(why) = crate::CapturedPlacement::refusal(placed) {
+                return Err(DocError::Invalid(format!("damaged design: feature `{}`: {why}", feature.name)));
             }
             for m in moves {
                 if let Some(rot) = &m.rotation

@@ -49,8 +49,7 @@ pub(super) struct Saved {
     pub occurrence_transforms: Option<Vec<crate::Mat>>,
     pub stood: Option<std::collections::BTreeMap<u64, crate::Mat>>,
     pub joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
-    pub joints_dirty: bool,
-    pub failed_joints: Vec<u64>,
+    pub joints: super::JointsReached,
     pub resolved_joints: std::collections::BTreeMap<u64, crate::CapturedJoint>,
 }
 
@@ -750,8 +749,7 @@ mod tests {
             occurrence_transforms: None,
             stood: None,
             joint_states: None,
-            joints_dirty: false,
-            failed_joints: Vec::new(),
+            joints: Default::default(),
             resolved_joints: Default::default(),
         }
     }

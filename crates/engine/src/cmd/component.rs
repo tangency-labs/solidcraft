@@ -2375,11 +2375,13 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         let was = (!resolved_joints.is_empty()).then(|| s.timeline_places());
         let placed = crate::joint_places::placed_of(&s.doc, occ_ids.iter().copied());
         let mut pending_bases = std::mem::take(&mut s.pending_joint_bases.joints);
+        let mut started = BTreeSet::new();
         let feature_id = {
             let doc = s.doc_mut();
             for o in &mut doc.occurrences {
-                if occ_ids.contains(&o.id) {
-                    o.base_transform.get_or_insert(o.transform);
+                if occ_ids.contains(&o.id) && o.base_transform.is_none() {
+                    o.base_transform = Some(o.transform);
+                    started.insert(o.id);
                 }
             }
             for (idx, next) in updates {
@@ -2427,7 +2429,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         s.revision += 1;
         let (reverted, warning) = put_back_by_joints(s, &occ_ids);
         if let Some(was) = was {
-            s.keep_parts_of_given_joints(feature_id, &resolved_joints.iter().map(|cj| cj.joint).collect(), &was);
+            s.keep_parts_of_given_joints(feature_id, &resolved_joints.iter().map(|cj| cj.joint).collect(), &was, &started);
         }
         return reply(CapturePositionResult {
             captured: occ_ids.len(),

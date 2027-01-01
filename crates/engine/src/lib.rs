@@ -8519,7 +8519,9 @@ impl Session {
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
-                    self.model.forget_joint_places();
+                    if !render_only && !Arc::ptr_eq(&previous_doc, &self.doc) {
+                        self.model.forget_joint_places();
+                    }
                     self.visibility = before.visibility;
                     self.bodies_hidden_together = before.bodies_hidden_together;
                     if render_only {
@@ -8841,7 +8843,7 @@ impl Session {
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
-        self.model.forget_joint_places();
+        self.forget_joint_places_of(&before);
         self.visibility = c.visibility;
         self.bodies_hidden_together = c.bodies_hidden_together;
         self.undo = c.undo;

@@ -288,7 +288,6 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         // One step that Undo brings back: the design as the mode left it.
         let left = Snapshot::of(s, label);
         s.undo.truncate(start);
-        s.undo.push(left);
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
         s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
@@ -297,7 +296,8 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
         s.last_capture_state = entry.capture_state;
-        s.model.forget_joint_places();
+        s.forget_joint_places_of(&left);
+        s.undo.push(left);
         s.selection.clear();
     }
     s.revision += 1;

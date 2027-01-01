@@ -2530,7 +2530,7 @@ impl Document {
 
     /// [`Self::compute_capture_position_step`] on `transforms`, one per occurrence in document
     /// order, which a step that fails leaves partly moved.
-    fn apply_captured_moves(
+    pub(crate) fn apply_captured_moves(
         &self,
         vals: &std::collections::BTreeMap<String, crate::expr::Value>,
         moves: &[crate::CapturedOccurrenceMove],
@@ -2790,7 +2790,7 @@ impl Document {
     }
 
     /// The active Capture Positions, in timeline order, with their index.
-    fn active_captures(&self) -> impl DoubleEndedIterator<Item = (usize, &crate::Feature)> {
+    pub(crate) fn active_captures(&self) -> impl DoubleEndedIterator<Item = (usize, &crate::Feature)> {
         let marker = self.marker.unwrap_or(usize::MAX);
         let captures = self.features.iter().enumerate().take(marker);
         captures.filter(|(_, f)| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
@@ -2800,7 +2800,7 @@ impl Document {
     /// ([`crate::CapturedPlacement::by`]).
     pub fn placed_by_joints(&self, occurrence: u64) -> Option<&Mat> {
         self.active_captures().rev().find_map(|(_, f)| match &f.kind {
-            FeatureKind::CapturePosition { placed, .. } => placed.iter().find(|p| p.occurrence == occurrence).map(|p| &p.by),
+            FeatureKind::CapturePosition { placed, .. } => placed.iter().rfind(|p| p.occurrence == occurrence).map(|p| &p.by),
             _ => None,
         })
     }
@@ -2825,10 +2825,10 @@ impl Document {
     ) -> Vec<Mat> {
         let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.base_transform.unwrap_or(o.transform)).collect();
         for (i, f) in self.active_captures() {
-            if let FeatureKind::CapturePosition { moves, .. } = &f.kind {
-                // As the timeline has it: a step that fails moves nothing.
+            if let FeatureKind::CapturePosition { moves, joints, .. } = &f.kind {
+                // As the timeline has it: a step that fails, by a move or a joint, moves nothing.
                 let mut next = transforms.clone();
-                if self.apply_captured_moves(vals, moves, &mut next).is_ok() {
+                if self.apply_captured_moves(vals, moves, &mut next).is_ok() && joints.iter().all(|cj| eval_captured_joint(self, vals, cj).is_ok()) {
                     transforms = next;
                 }
             }

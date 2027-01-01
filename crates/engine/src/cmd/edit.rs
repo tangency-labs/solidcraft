@@ -742,7 +742,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
-    s.model.forget_joint_places();
+    s.forget_joint_places_of(&was);
     // The Browser's display order is not an undo step. An unrelated undo or
     // redo must not roll it back to the choice in an older snapshot either.
     let mut orders = std::mem::take(&mut s.visibility.placement_orders);
@@ -3936,8 +3936,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut capture_removed_joints = std::collections::BTreeSet::new();
     let mut capture_edited = false;
     let mut captured_from = None;
-    if let (FeatureKind::CapturePosition { joints: old_joints, .. }, FeatureKind::CapturePosition { moves, joints, .. }) = (&f.kind, &nf.kind) {
+    if let (FeatureKind::CapturePosition { joints: old_joints, .. }, FeatureKind::CapturePosition { moves, joints, placed }) = (&f.kind, &nf.kind) {
         capture_edited = true;
+        if let Some(why) = solidcraft_doc::CapturedPlacement::refusal(placed) {
+            return Err(bad(cmd, why));
+        }
         if moves.len() > solidcraft_doc::MAX_PLACEMENTS {
             return Err(bad(cmd, format!("too many moves (at most {})", solidcraft_doc::MAX_PLACEMENTS)));
         }
@@ -4101,7 +4104,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if let Some((joints, was)) = captured_from {
-        s.keep_parts_of_given_joints(id, &joints, &was);
+        s.keep_parts_of_given_joints(id, &joints, &was, &Default::default());
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;

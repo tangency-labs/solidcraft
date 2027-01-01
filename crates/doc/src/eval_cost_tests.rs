@@ -13100,6 +13100,57 @@ fn a_drag_follows_the_solves_past_a_kept_place() {
     assert_eq!(s.solves("the same design again"), 0);
 }
 
+/// A Capture Position that fails moves nothing, also where a joint it has fails and its moves don't:
+/// a later one's places are measured without it.
+#[test]
+fn a_kept_place_is_measured_without_a_step_that_fails() {
+    let mut s = DraggedBesideLoop::new();
+    let (loose, last) = (s.loose, s.doc.features.last().unwrap().id);
+    let FeatureKind::CapturePosition { joints, .. } = &mut s.doc.feature_mut(last).unwrap().kind else { panic!("the marker is last") };
+    joints.push(CapturedJoint { joint: 3, values: vec![15.0], exprs: vec![Some("gone".into())] });
+    let mut by = IDENTITY;
+    by[3][2] = 20.0;
+    let placed = vec![crate::CapturedPlacement { occurrence: loose, by }];
+    s.doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new(), placed }, Some("Kept")).unwrap();
+    s.model.evaluate(&s.doc);
+    assert!(s.model.result(last).unwrap().error.is_some(), "the step fails");
+    assert!(s.at(loose).dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "{:?}", s.at(loose));
+    let free = s.doc.replay_captured_moves(&s.doc.evaluation_values(), |_, _, _| {});
+    let at = s.doc.occurrences.iter().position(|o| o.id == loose).unwrap();
+    assert_eq!(free[at], s.model.joint_places().free[&loose]);
+}
+
+/// A feature whose check refuses it beside the evaluation goes back to before it, where the joints
+/// wait for a body made after a Capture Position: the places on that step stay as they were solved.
+#[test]
+fn a_refused_check_leaves_the_kept_places_before_it() {
+    use super::overlap::with_checks_refused;
+    use kernel::rigor::Rigor;
+    kernel::rigor::following_designs(|| {
+        let mut s = DraggedBesideLoop::new();
+        s.doc.certify_geometry = false;
+        let base = s.doc.features[0].component;
+        let placed = vec![crate::CapturedPlacement { occurrence: s.joined, by: IDENTITY }];
+        let step = s.doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new(), placed }, Some("Kept")).unwrap();
+        // The face the joints are on grows, so its middle moves 5 mm.
+        joint_test_block(&mut s.doc, base, Vec3::new(10.0, 0.0, 0.0), ["10 mm", "10 mm", "10 mm"], Operation::Join, None);
+        block(&mut s.doc, "Apart", Vec3::new(0.0, 200.0, 0.0), [10.0, 10.0, 10.0]);
+        let (doc, _) = with_feature(&s.doc, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 205.0, 10.0]], "radius": "2"}));
+        let places = |cores: usize, refused: &'static [Rigor]| {
+            let mut m = Model::new();
+            let work = counted(|| with_checks_refused(cores, refused, || m.evaluate(&doc)));
+            assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+            (m.joint_places().clone(), m.resolved_occurrences()[&s.joined], work.blends)
+        };
+        let (want, end, blends) = places(1, &[]);
+        let (got, after, refused_blends) = places(4, &[Rigor::Fast]);
+        assert!(refused_blends > blends, "the round is made again: {refused_blends} for {blends}");
+        let kept = apply_point(&want.at[&step][0].by, Vec3::ZERO);
+        assert!(kept.dist(apply_point(&end, Vec3::ZERO)) > 1.0, "the block moves the part after the step: {kept:?}, {end:?}");
+        assert_eq!((got, after), (want, end));
+    });
+}
+
 /// Every change of what the solves along the timeline read has them made again, and setting it
 /// back does too.
 #[test]
