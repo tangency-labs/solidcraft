@@ -1090,7 +1090,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   Where neither order builds, a side refused alone as too large gives that refusal (of the
   two sides', the one naming the smaller size), else a side refused alone for want of room
   gives that one, which names no place; only where neither side is refused so is the corner
-  refused as unsupported, naming the vertex. A third such corner is built: two rounds of one
+  refused as unsupported, naming the vertex. Rims that only touch are built in turns too: two
+  bores through a plate whose cylinders touch along a line. Both picked edges are convex, share
+  the plate's top, run along one line at the vertex, and their other faces have opposite outward
+  normals there. Each blend only takes material away, and it is measured on the top and its own
+  wall, which the other blend does not move. So the two together take off what each takes off
+  alone, and the second ends on the first. The plan is the kernel's (`blend/touching_rims.rs`):
+  edges that run on into each other are one rim, and rims that touch get different turns. Each
+  has to close, so a piece of a rim is not planned, nor an outer edge of the plate that a bore
+  touches. Ops blends the rims in those turns, or in the reverse order where a wide blend of one
+  rim takes a short edge of the other away whole. Where neither order builds, the refusal stands.
+  A third such corner is built: two rounds of one
   radius meet at a vertex with a sharp edge that is not rounded between their plane faces, and
   their other faces there are one smooth skin (a narrow round between a wall and a leaning
   side, held as one face or as several joined by smooth edges). The corner is at the ball that

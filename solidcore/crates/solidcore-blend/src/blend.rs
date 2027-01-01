@@ -78,5 +78,6 @@ pub mod straight_wedge;
 pub mod strip_under_round;
 mod tangent_seam;
 pub mod touching_faces;
+pub mod touching_rims;
 pub mod wall_carried_down;
 pub mod weld_bead;

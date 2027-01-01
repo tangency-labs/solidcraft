@@ -49039,6 +49039,276 @@ fn a_round_beside_two_walls_crossing_at_a_sharp_edge_never_gets_the_walls_wordin
     }
 }
 
+/// The area two discs of radius `a` and `b`, centred `d` apart, have in common.
+fn common_of_discs(a: f64, b: f64, d: f64) -> f64 {
+    if a + b <= d {
+        return 0.0;
+    }
+    let x = (d * d + a * a - b * b) / (2.0 * d);
+    let y = d - x;
+    a * a * det::acos(x / a) - x * det::sqrt(a * a - x * x) + b * b * det::acos(y / b)
+        - y * det::sqrt(b * b - y * y)
+}
+
+/// Bores through a plate whose cylinders touch along a line, their rims on the plate's top blended
+/// together. The expected volume is worked out without the kernel. At the depth `z` under the top
+/// a blend of size `s` has widened its bore by `s - z` (a chamfer) or by
+/// `s - sqrt(s^2 - (s - z)^2)` (a round: a quarter circle tangent to the top and to the bore), so
+/// the plate has lost there the discs of the widened radii, less what two neighbours have in
+/// common, less the bores themselves. The volume is the integral of that area over the depth, by
+/// Simpson's rule. The bores touch but do not overlap, and no three widened discs have a point in
+/// common at these sizes.
+#[test]
+fn rims_of_bores_that_touch_are_blended_together() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    // each bore: its centre, radius and size
+    type Bore = ([f64; 2], f64, f64);
+
+    all_fixes();
+    let widened = |kind: Blend, s: f64, z: f64| match kind {
+        _ if z >= s => 0.0,
+        Blend::Chamfer => s - z,
+        _ => s - det::sqrt((s * s - (s - z) * (s - z)).max(0.0)),
+    };
+    let taken = |kind: Blend, bores: &[Bore]| -> f64 {
+        let area = |z: f64| {
+            let mut area = 0.0;
+            for (i, &(c, r, s)) in bores.iter().enumerate() {
+                let wide = r + widened(kind, s, z);
+                area += PI * (wide * wide - r * r);
+                for &(d, q, t) in &bores[i + 1..] {
+                    let apart = det::sqrt((c[0] - d[0]).powi(2) + (c[1] - d[1]).powi(2));
+                    area -= common_of_discs(wide, q + widened(kind, t, z), apart);
+                }
+            }
+            area
+        };
+        // from one size's depth to the next, in a parameter that is slow at both ends, where the
+        // areas' slopes are not finite
+        let mut depths: Vec<f64> = bores.iter().map(|b| b.2).chain([0.0]).collect();
+        depths.sort_by(f64::total_cmp);
+        depths.dedup();
+        let mut sum = 0.0;
+        for d in depths.windows(2) {
+            let (from, over) = (d[0], d[1] - d[0]);
+            let at =
+                |u: f64| area(from + over * u * u * (3.0 - 2.0 * u)) * over * 6.0 * u * (1.0 - u);
+            let n = 2000;
+            for i in 0..n {
+                let (a, b) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+                sum += (at(a) + 4.0 * at((a + b) / 2.0) + at(b)) / f64::from(6 * n);
+            }
+        }
+        sum
+    };
+    let row = |s: f64, t: f64, r: f64| vec![([0.0, 0.0], 6.0, s), ([6.0 + r, 0.0], r, t)];
+    let high = 6.0 * det::sqrt(3.0);
+    let both: [Blend; 2] = [Blend::Chamfer, Blend::Round];
+    let cases: [(&str, Vec<Bore>, &[Blend]); 8] = [
+        ("equal, small", row(0.1, 0.1, 6.0), &both),
+        ("equal", row(1.0, 1.0, 6.0), &both),
+        // (a round this wide on the second rim is refused)
+        ("equal, wide", row(2.0, 2.0, 6.0), &both[..1]),
+        ("a smaller bore", row(1.0, 1.0, 3.0), &both),
+        ("two sizes", row(1.0, 0.4, 6.0), &both),
+        ("the sizes the other way", row(0.4, 1.0, 6.0), &both),
+        (
+            "three in a row",
+            vec![
+                ([-12.0, 0.0], 6.0, 0.5),
+                ([0.0, 0.0], 6.0, 0.5),
+                ([12.0, 0.0], 6.0, 0.5),
+            ],
+            &both,
+        ),
+        // each touches the two others, so they take three turns
+        (
+            "three in a triangle",
+            vec![
+                ([0.0, -5.0], 6.0, 0.3),
+                ([12.0, -5.0], 6.0, 0.3),
+                ([6.0, high - 5.0], 6.0, 0.3),
+            ],
+            &both,
+        ),
+    ];
+    for (name, bores, kinds) in &cases {
+        for &kind in *kinds {
+            let mut b = make_box([-25.0, -18.0, 0.0], [70.0, 36.0, 6.0]).unwrap();
+            for &(c, r, _) in bores {
+                let bore = make_cylinder([0.0, 0.0, -1.0], r, 8.0).unwrap();
+                // the seam clear of every touch
+                bore.transform(&turn_about(2, 100.0)).unwrap();
+                let mut to = turn_about(2, 0.0);
+                to[3] = [c[0], c[1], 0.0, 1.0];
+                bore.transform(&to).unwrap();
+                b = boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap();
+                // as the application hands a step's result to the next
+                b = Body::from_record(&b.to_record().unwrap().0, true)
+                    .unwrap()
+                    .0;
+            }
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.3, 0.6]).unwrap();
+            let (mut edges, mut sizes) = (Vec::new(), Vec::new());
+            for (i, s) in samples.iter().enumerate() {
+                let on = |&&(c, r, _): &&Bore| {
+                    s.iter().all(|p| {
+                        let out = det::sqrt((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2));
+                        (p[2] - 6.0).abs() < 1e-6 && (out - r).abs() < 1e-6
+                    })
+                };
+                if let Some(&(_, _, size)) = bores.iter().find(on) {
+                    edges.push(i);
+                    sizes.push(size);
+                }
+            }
+            let want = volume(&b) - taken(kind, bores);
+            let made = blend(&b, kind, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{name}, {kind:?}: {e}"));
+            assert_eq!(made.dropped, vec![false; edges.len()], "{name}, {kind:?}");
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{name}, {kind:?}: {got} vs {want}"
+            );
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{name}, {kind:?}: {check:?}");
+            // every piece of a rim has its blend face
+            assert!(made.made.len() >= edges.len(), "{name}, {kind:?}");
+        }
+    }
+}
+
+/// One whole rim and a piece of the other, of two bores that touch: the piece runs on smoothly
+/// into the rest of its rim at the seam, where a blend cannot end, so the picks stay refused.
+#[test]
+fn a_piece_of_a_rim_beside_one_it_touches_is_still_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let mut b = make_box([-25.0, -18.0, 0.0], [70.0, 36.0, 6.0]).unwrap();
+    for x in [0.0, 12.0] {
+        let bore = make_cylinder([0.0, 0.0, -1.0], 6.0, 8.0).unwrap();
+        bore.transform(&turn_about(2, 35.0)).unwrap();
+        let mut to = turn_about(2, 0.0);
+        to[3] = [x, 0.0, 0.0, 1.0];
+        bore.transform(&to).unwrap();
+        b = boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap();
+        b = Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+    }
+    let order = b.own_order();
+    let samples = b.edge_samples(&order, &[0.3, 0.6]).unwrap();
+    let on = |x: f64, p: &[f64; 3]| {
+        (p[2] - 6.0).abs() < 1e-6
+            && (det::sqrt((p[0] - x).powi(2) + p[1] * p[1]) - 6.0).abs() < 1e-6
+    };
+    let left = |i: usize| samples[i].iter().all(|p| on(0.0, p));
+    // of the right rim, the piece that runs round below (y < 0) from the touch to the seam
+    let piece =
+        |i: usize| samples[i].iter().all(|p| on(12.0, p)) && samples[i].iter().any(|p| p[1] < -1.0);
+    let edges: Vec<usize> = (0..samples.len())
+        .filter(|&i| left(i) || piece(i))
+        .collect();
+    assert_eq!(edges.len(), 3);
+    let before = volume(&b);
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let sizes = vec![1.0; edges.len()];
+        let made = blend(&b, kind, &edges, &sizes, &[], Corners::Filled);
+        assert!(made.is_err(), "{kind:?}: built");
+        assert_eq!(volume(&b), before, "{kind:?}: refused, yet changed");
+    }
+}
+
+/// Three blind bores, each touching the two others, part the plate's top into an island between
+/// them and the rest, which meet only at the three touches. An edge of one rim on the island and
+/// an edge of another on the rest share no face, and are not taken for one rim: each rim gets a
+/// turn of its own. With a piece of one rim left out nothing is planned, also where the piece that
+/// is picked runs from touch to touch, nor with the outer edge of a plate for the second rim:
+/// none of them closes.
+#[test]
+fn touching_rims_are_told_apart_across_a_top_they_part_in_two() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let bored = |centres: &[[f64; 2]]| {
+        let mut b = make_box([-25.0, -18.0, 0.0], [70.0, 36.0, 6.0]).unwrap();
+        for c in centres {
+            let bore = make_cylinder([0.0, 0.0, 2.0], 6.0, 8.0).unwrap();
+            bore.transform(&turn_about(2, 100.0)).unwrap();
+            let mut to = turn_about(2, 0.0);
+            to[3] = [c[0], c[1], 0.0, 1.0];
+            bore.transform(&to).unwrap();
+            b = boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        b
+    };
+    let plan = |b: &Body, picks: &[usize]| {
+        let (k, mut brep) = kernel_copy(b);
+        let native = brep.edge_list().to_vec();
+        let picked: Vec<EdgeId> = picks.iter().map(|&i| native[i]).collect();
+        solidcore::blend::touching_rims::plan(&k, &mut brep, &picked, 0.035).unwrap()
+    };
+    // the edges on the top whose points are all at 0 of `at`
+    let along = |b: &Body, at: &dyn Fn(&[f64; 3]) -> f64| -> Vec<usize> {
+        let order = b.own_order();
+        let samples = b.edge_samples(&order, &[0.3, 0.6]).unwrap();
+        (0..samples.len())
+            .filter(|&i| {
+                let on = |p: &[f64; 3]| (p[2] - 6.0).abs() < 1e-6 && at(p).abs() < 1e-6;
+                samples[i].iter().all(on)
+            })
+            .collect()
+    };
+    let rim = |c: [f64; 2]| {
+        move |p: &[f64; 3]| det::sqrt((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)) - 6.0
+    };
+
+    let high = 6.0 * det::sqrt(3.0);
+    let centres = [[0.0, -5.0], [12.0, -5.0], [6.0, high - 5.0]];
+    let b = bored(&centres);
+    let (mut picks, mut want) = (Vec::new(), Vec::new());
+    for (turn, &c) in centres.iter().enumerate() {
+        let of = along(&b, &rim(c));
+        // two touches and a seam
+        assert_eq!(of.len(), 3);
+        want.extend(of.iter().map(|_| turn));
+        picks.extend(of);
+    }
+    assert_eq!(plan(&b, &picks), Some(want));
+    assert_eq!(plan(&b, &picks[..picks.len() - 1]), None);
+
+    // three in a row, of the middle rim only the half below (y < 0), which runs from one touch to
+    // the other: the half above it is left out
+    let row = [[-12.0, 0.0], [0.0, 0.0], [12.0, 0.0]];
+    let b = bored(&row);
+    let [left, middle, right] = row.map(|c| along(&b, &rim(c)));
+    let order = b.own_order();
+    let halfway = b.edge_samples(&order, &[0.5]).unwrap();
+    let below: Vec<usize> = (middle.iter().copied())
+        .filter(|&i| halfway[i][0][1] < 0.0)
+        .collect();
+    assert_eq!((middle.len(), below.len()), (3, 1));
+    let whole = [left.clone(), middle, right.clone()].concat();
+    let turns = plan(&b, &whole).unwrap();
+    assert_eq!(turns.iter().max(), Some(&1));
+    assert_eq!(plan(&b, &[left, below, right].concat()), None);
+
+    // a bore that touches the plate's side at x = -25
+    let c = [-19.0, 0.0];
+    let b = bored(&[c]);
+    let mut picks = along(&b, &rim(c));
+    picks.extend(along(&b, &|p| p[0] + 25.0));
+    assert!(picks.len() >= 4, "{picks:?}");
+    assert_eq!(plan(&b, &picks), None);
+}
+
 #[test]
 fn a_round_beside_two_walls_touching_along_a_line_names_the_touch_and_the_gap() {
     use solidcore_ops::boolean::boolean;

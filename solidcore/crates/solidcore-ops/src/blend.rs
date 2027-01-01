@@ -169,6 +169,7 @@ mod round_into_wall;
 mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
+mod touching_rims;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
@@ -9443,6 +9444,44 @@ fn blend_routes(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
                 }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#46361) the rims of openings that only touch each
+        // other, blended together: one rim after the other ([`touching_rims::in_turns_of_rims`]).
+        // Tried after every route above, so whatever one of them builds keeps its result; where it
+        // does not build, the refusal stands
+        Err(refused)
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edges.len() > 1
+                && !ends_the_work(&refused)
+                && !estimated_sizes() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.touching_rims_in_turns", || {
+                touching_rims::in_turns_of_rims(body, asked, kind, options)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e) if ends_the_work(&e) => Err(e),
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     crate::session::failure_back(failed);
