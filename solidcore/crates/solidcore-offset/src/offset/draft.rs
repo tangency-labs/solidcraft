@@ -141,12 +141,54 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
 /// `N = 1 + a^2 + b^2`, `P0 += a e / N`, `P1 -= e / N` and `P2 += b e / N`. No point moves
 /// more than `|e| / N`, and a non-rational curve moves no more than its points.
 ///
+/// That moves the joint's point off the section by up to `limit`. A cut that only touches the
+/// wall there, as at the end of an ellipse's axis, then runs into it: with the point 1.4e-8 mm
+/// out, the cut's edges ended 1.6e-3 mm apart and none of them could be rounded (#46283). So
+/// [`smooth_beside_joints`] is tried first.
+///
 /// Every column moves alike, so the ruled wall between them is `C1` across the joint along
 /// its whole length. A closed row's seam (its first row of points its last, exactly) is a
 /// joint too, its two ends moved together. Only non-rational 3D rows of degree 3 or more are
 /// touched; at those degrees two joints never share a neighbour. The caller keeps the result
 /// only where the wall's certificate still holds.
 fn smooth_joints(rows: &mut [Vec<CPoint>], knots: &[f64], degree: usize, limit: f64) -> bool {
+    smooth_all_joints(rows, knots, degree, limit, JointPoint::Moves)
+}
+
+/// Not upstream (#46283): [`smooth_joints`] with each joint's own point held where the offset
+/// has it. The offset's pieces end on the offset section itself, so the wall goes through its
+/// joints to rounding.
+///
+/// The least change of `P0` and `P2` alone that meets `P1 = a P0 + b P2` is `P0 += a e / M` and
+/// `P2 += b e / M`, with `M = a^2 + b^2`. The same joints are smoothed as there, those where
+/// `|e| / N` is within `limit`: the two points move at most twice that (1.5 times with equal
+/// spans), and the curve at the joint not at all.
+fn smooth_beside_joints(
+    rows: &mut [Vec<CPoint>],
+    knots: &[f64],
+    degree: usize,
+    limit: f64,
+) -> bool {
+    smooth_all_joints(rows, knots, degree, limit, JointPoint::Stays)
+}
+
+/// What becomes of a joint's own point where the wall is made tangent continuous there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JointPoint {
+    /// It moves with its two neighbours ([`smooth_joints`]).
+    Moves,
+    /// It stays, and its two neighbours move ([`smooth_beside_joints`]).
+    Stays,
+}
+
+/// The joints of [`smooth_joints`] and [`smooth_beside_joints`], found alike for both.
+fn smooth_all_joints(
+    rows: &mut [Vec<CPoint>],
+    knots: &[f64],
+    degree: usize,
+    limit: f64,
+    own: JointPoint,
+) -> bool {
     if degree < 3 || rows.iter().flatten().any(|c| c.w != NOW || c.z == NOZ) {
         return false;
     }
@@ -194,15 +236,16 @@ fn smooth_joints(rows: &mut [Vec<CPoint>], knots: &[f64], degree: usize, limit: 
     }
     let mut moved = false;
     for (before, at, after, dl, dr) in joints {
-        moved |= smooth_joint(rows, before, &at, after, [dl, dr], limit);
+        moved |= smooth_joint(rows, before, &at, after, [dl, dr], limit, own);
     }
     moved
 }
 
 /// One joint of [`smooth_joints`]: the points of rows `before`, `at` (one point, or a seam's
 /// two) and `after` in every column moved by the least change that makes the joint `C1`,
-/// with spans `dl` and `dr` either side. A joint where a point would move more than `limit`
-/// is left as it is. Returns whether any point moved.
+/// with spans `dl` and `dr` either side, `at` moving or not as `own` says. A joint where a point
+/// would move more than `limit`, were all of them to move, is left as it is. Returns whether any
+/// point moved.
 fn smooth_joint(
     rows: &mut [Vec<CPoint>],
     before: usize,
@@ -210,6 +253,7 @@ fn smooth_joint(
     after: usize,
     [dl, dr]: [f64; 2],
     limit: f64,
+    own: JointPoint,
 ) -> bool {
     let total = dl + dr;
     if !(dl > 0.0 && dr > 0.0 && total.is_finite()) {
@@ -243,6 +287,11 @@ fn smooth_joint(
         }
         residuals.push(e);
     }
+    // `N`, or `M` where the joint's own point takes no share
+    let shared = match own {
+        JointPoint::Moves => n,
+        JointPoint::Stays => a * a + b * b,
+    };
     let mut moved = false;
     for (c, e) in residuals.into_iter().enumerate() {
         if e.iter().all(|&x| x == 0.0) {
@@ -254,15 +303,17 @@ fn smooth_joint(
             p.z += t * e[2];
         };
         if let Some(p) = rows.get_mut(before).and_then(|r| r.get_mut(c)) {
-            shift(p, a / n);
+            shift(p, a / shared);
         }
-        for &i in at {
-            if let Some(p) = rows.get_mut(i).and_then(|r| r.get_mut(c)) {
-                shift(p, -1.0 / n);
+        if own == JointPoint::Moves {
+            for &i in at {
+                if let Some(p) = rows.get_mut(i).and_then(|r| r.get_mut(c)) {
+                    shift(p, -1.0 / n);
+                }
             }
         }
         if let Some(p) = rows.get_mut(after).and_then(|r| r.get_mut(c)) {
-            shift(p, b / n);
+            shift(p, b / shared);
         }
         moved = true;
     }
@@ -356,12 +407,15 @@ fn build_extrusion_wall(
         };
         rows.push(vec![a, on_weight_of(a, b)]);
     }
-    // the rows made tangent continuous at their joints, each point moved no more than
-    // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
-    let mut smooth = rows.clone();
+    // the rows made tangent continuous at their joints, within a row's own bound, and kept where
+    // the wall still certifies: with the joints' points where the offset has them, on the
+    // section (#46283), else with those moved too; otherwise the rows as built
     let mut candidates = Vec::new();
-    if smooth_joints(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
-        candidates.push(smooth);
+    for smoothed in [smooth_beside_joints, smooth_joints] {
+        let mut smooth = rows.clone();
+        if smoothed(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
+            candidates.push(smooth);
+        }
     }
     candidates.push(rows);
     let mut certified = None;
@@ -1141,6 +1195,101 @@ mod tests {
         let mut corner = net(1.0);
         assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
         assert_eq!(corner, net(1.0));
+    }
+
+    /// #46283: the net of the test above with the joint's own point held. `M = 1/4 + 1/4 = 1/2`,
+    /// so points 2 and 4 each move by `(e / 2) / (1/2) = e`, which is `-h/2` in y: to `-h/2` and
+    /// `h/2`, and point 3, still at 0, is the middle of them. A raise of 1 stays here too.
+    #[test]
+    fn a_drafted_walls_kinked_joint_is_made_tangent_continuous_through_its_point() {
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let net = |h: f64| -> Vec<Vec<CPoint>> {
+            (0..7)
+                .map(|i| {
+                    let x = f64::from(i);
+                    let y = if i == 4 { h } else { 0.0 };
+                    vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)]
+                })
+                .collect()
+        };
+        let h = 3e-7;
+        let mut rows = net(h);
+        assert!(smooth_beside_joints(&mut rows, &knots, 3, 1e-6));
+        for (i, y) in [(2, -h / 2.0), (4, h / 2.0)] {
+            for (c, z) in [(0, 0.0), (1, 10.0)] {
+                let p = rows[i][c];
+                assert!(
+                    (p.y - y).abs() <= 1e-20,
+                    "point {i}, column {c}: {} vs {y}",
+                    p.y
+                );
+                assert_eq!((p.x, p.z), (net(h)[i][c].x, z));
+            }
+        }
+        // the joint's point and those off the joint are untouched
+        for i in [0, 1, 3, 5, 6] {
+            assert_eq!(rows[i], net(h)[i]);
+        }
+
+        let mut corner = net(1.0);
+        assert!(!smooth_beside_joints(&mut corner, &knots, 3, 1e-6));
+        assert_eq!(corner, net(1.0));
+    }
+
+    /// #46283: half an ellipse of half axes 18 and 14, two rational quarters that meet at the end
+    /// of its minor axis, extruded 40 and drafted 5 degrees about `z = 0`. There the outline's
+    /// normal is y, so the wall's ruling is `y = 14 - z tan 5 degrees` in the plane `x = 0`. The
+    /// wall is a spline within `wall_target` of the drafted surface, and goes through that ruling
+    /// to rounding: a cut that touches it there only touches it. Its point was 1e-8 off.
+    #[test]
+    fn a_drafted_ellipse_goes_through_the_end_of_its_axis() {
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, w: f64| {
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 40.0 * w, w),
+            ]
+        };
+        let net = Nurb::new(
+            vec![
+                row(18.0, 0.0, 1.0),
+                row(18.0, 14.0, w),
+                row(0.0, 14.0, 1.0),
+                row(-18.0, 14.0, w),
+                row(-18.0, 0.0, 1.0),
+            ],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        for swapped in [false, true] {
+            let mut net = net.clone();
+            if swapped {
+                net.swap_uv();
+            }
+            let source = Surface::from(BSplineSurface::from_nurb(net, false));
+            // the net's normal is outward, its transpose's inward
+            let wall = drafted_extrusion(&k, &source, !swapped, &up())
+                .unwrap()
+                .unwrap();
+            let definition = DraftDefinition::create(&k, &source, !swapped, up()).unwrap();
+            assert!(definition.recertify(&k, &wall).unwrap() <= wall_target(&k));
+            let form = as_b_spline(&k, &wall).unwrap().unwrap();
+            for j in 0..=8 {
+                let t = f64::from(j) / 8.0;
+                let (u, v) = if swapped { (t, 1.0) } else { (1.0, t) };
+                let p = form.evaluate_point(Point2::new(u, v)).unwrap();
+                let want = 14.0 - p.z * det::tan(THETA);
+                assert!(
+                    p.x.abs() <= 1e-12 && (p.y - want).abs() <= 1e-12,
+                    "{p:?}: y is to be {want}"
+                );
+                assert!((p.z - 40.0 * t).abs() <= 1e-12);
+            }
+        }
     }
 
     /// #28777 (review): a wall whose section is a circle's arc, kept as a spline. Its offsets are

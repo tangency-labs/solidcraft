@@ -1,0 +1,1 @@
+offset: the drafted side of a spline outline goes through the joints of the outline, where it stood a few 1e-8 mm beside them, so that a cut which only touches it there no longer runs into it (#46283)

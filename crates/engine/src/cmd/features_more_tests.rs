@@ -11592,6 +11592,95 @@ fn a_spline_plates_side_drafts_under_two_bosses_that_nearly_touch() {
     assert!((got - expected).abs() <= 1e-9 * expected, "{got} vs {expected}");
 }
 
+/// What a small round takes of the top edge of [`post_cut_along_its_outline`] at x > 0, over its
+/// radius squared: the integral along the edge of `tan q - q`, with `2 q` the angle the faces turn
+/// through there. The outline's point `C` at the angle `t` with outward normal `n` carries the
+/// wall's ruling `C + z tan(draft) n` at height z, which meets the arc, of radius `r` about
+/// y = 0, z = `zc`, where `y^2 + (z - zc)^2 = r^2`. The wall's normal is `(n cos, -sin)` of the
+/// draft and the arc's `(0, y, z - zc) / r`.
+fn fading_edge_share([a, b]: [f64; 2], draft: f64, [r, zc]: [f64; 2]) -> f64 {
+    let (sin, cos) = draft.det_sin_cos();
+    let lean = sin / cos;
+    let at = |t: f64| {
+        let (st, ct) = t.det_sin_cos();
+        let long = (b * ct).det_hypot(a * st);
+        let n = [b * ct / long, a * st / long];
+        // y = b st + k z
+        let k = n[1] * lean;
+        let (q, half) = (1.0 + k * k, b * st * k - zc);
+        let rest = half * half - q * (b * st * b * st + zc * zc - r * r);
+        let z = (rest.max(0.0).sqrt() - half) / q;
+        let p = Vec3::new(a * ct + z * lean * n[0], b * st + z * k, z);
+        let turn = (n[1] * cos * p.y - sin * (z - zc)) / r;
+        (p, turn.clamp(-1.0, 1.0).det_acos() / 2.0)
+    };
+    let steps = 2000;
+    let angle = |i: f64| std::f64::consts::PI * (i / f64::from(steps) - 0.5);
+    (0..steps)
+        .map(|i| {
+            let (from, to) = (at(angle(f64::from(i))).0, at(angle(f64::from(i) + 1.0)).0);
+            let q = at(angle(f64::from(i) + 0.5)).1;
+            (q.det_tan() - q) * (to - from).length()
+        })
+        .sum()
+}
+
+/// A post on an ellipse of half axes `a` along x and `b` along y, `height` tall, its side drafted
+/// `draft` about its foot and wider toward the top. Cut from the side, along x, by what lies
+/// outside a rounded profile: two straight sides on the post's outline seen from there, and the
+/// arc about y = 0, z = `zc` that is tangent to both, of the radius returned with it. With
+/// `decimals` the profile's coordinates have 9 decimals, as typed ones do.
+fn post_cut_along_its_outline([a, b]: [f64; 2], height: f64, draft: f64, zc: f64, decimals: bool) -> (Session, f64) {
+    let (sin, cos) = draft.det_sin_cos();
+    let r = b * cos + zc * sin;
+    let typed = |v: f64| if decimals { (v * 1e9).round() / 1e9 } else { v };
+    let (y, z) = (typed(r * cos), typed(zc - r * sin));
+    let foot = typed(b - 5.0 * sin / cos);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Base", "plane": "XY", "project_edges": false}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor": [0, b], "axes": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": height, "operation": "new", "body_name": "Post"}));
+    let neutral = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    run(&mut s, "solid.draft", json!({"angle": draft.to_degrees(), "faces": [[a, 0, height / 2.0]], "neutral": neutral, "pull": [0, 0, -1]}));
+    run(&mut s, "sketch.create", json!({"name": "Side", "plane": "YZ", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-y, z], [-foot, -5], [foot, -5], [y, z]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, zc], "start": [y, z], "end": [-y, z], "clockwise": false}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, -60], "p1": [60, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "operation": "cut", "direction": "symmetric", "distance": 100}));
+    (s, r)
+}
+
+/// #46283: the top edge of a drafted elliptical post cut exactly along its outline fades out where
+/// the cut touches the wall, and takes a round there, as it does 0.001 mm to either side. The
+/// drafted wall, a spline, stood 1.4e-8 mm outside the outline at just that point, so the cut ran
+/// into it, its edges ended 1.6e-3 mm apart, and the round was refused at every size.
+///
+/// What the round takes is [`fading_edge_share`] times the radius squared, and a little more for
+/// the edge's own bend, a share of the order of the radius (0.43 % at 1 mm). The first is the
+/// issue's part, its profile typed with 9 decimals.
+#[test]
+fn an_edge_that_fades_out_on_a_drafted_ellipse_takes_a_round() {
+    for (half_axes, height, degrees, zc, radius, decimals) in
+        [([18.0, 14.0], 40.0, 2.0_f64, 24.0, 1.0, true), ([18.0, 14.0], 40.0, 2.0, 24.0, 3.0, false), ([22.0, 15.0], 52.0, 3.0, 30.0, 1.5, false)]
+    {
+        let draft = degrees.to_radians();
+        let (mut s, r) = post_cut_along_its_outline(half_axes, height, draft, zc, decimals);
+        let before = body_volume(&s, "Post");
+        let top = zc + r;
+        run(&mut s, "solid.fillet", json!({"edges": [[half_axes[0] + top * draft.det_tan(), 0, top]], "radius": radius}));
+        let took = before - body_volume(&s, "Post");
+        let small = fading_edge_share(half_axes, draft, [r, zc]) * radius * radius;
+        let more = took / small - 1.0;
+        assert!((0.0..=0.006 * radius).contains(&more), "{half_axes:?} R{radius}: {took} vs {small}");
+        let state = s.model.state();
+        let b = &state.body("Post").unwrap().body;
+        assert!(b.validity().is_empty(), "{:?}", b.validity());
+        assert_eq!(solidcraft_kernel::measure(b).unwrap().shells, 1);
+    }
+}
+
 /// #22803: a cylinder R 20 x 60 whose top edge is rounded 2, its side drafted 3° about its circle
 /// on XY, leaning in. The round follows the drafted side, as if the side had been drafted first
 /// and the edge rounded after. With t = tan 3°, q = sqrt(1 + t^2): the round's centre circle is
