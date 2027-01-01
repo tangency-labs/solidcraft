@@ -133,11 +133,11 @@ pub(crate) fn opened_from_text(doc: Document, validation: solidcraft_kernel::Val
     already_read(doc, None, |doc, saved| Session::opened_validating(doc, saved, validation))
 }
 
-/// [`on_its_kernel`] for `doc`, already read. One that has a kernel of its own, as a linked design has
-/// its assembly's, is opened there and nowhere else. `saved`, read on the kernels of this thread, is
+/// [`on_its_kernel`] for `doc`, already read. One whose kernel is settled ([`RunsOn::is_settled`]), as a
+/// linked design has its assembly's, is opened there and nowhere else. `saved`, read on the kernels of this thread, is
 /// left out on any other: its bodies are theirs.
 pub(super) fn already_read<T: Built>(doc: Document, saved: Option<&SavedModel>, open: impl Fn(Document, Option<&SavedModel>) -> T) -> T {
-    if doc.runs_on.name().is_some() || for_designs().is_none() {
+    if doc.runs_on.is_settled() || for_designs().is_none() {
         return open(doc, saved);
     }
     let read_on = route_for_a_cache();
