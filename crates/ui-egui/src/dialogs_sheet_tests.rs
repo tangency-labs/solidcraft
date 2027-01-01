@@ -4473,3 +4473,22 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
 }
+
+/// A bare gap in an inch design is in inches where the hem's handle starts, as at OK.
+#[test]
+fn hem_handle_reads_a_bare_gap_in_the_designs_unit() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    std::sync::Arc::make_mut(&mut app.session.doc).units = "in".into();
+    app.session.selection = vec![edge_sel(&app.session, Vec3::new(50.0, 0.0, 2.5)).unwrap()];
+    app.start("sheet.hem");
+    let at = |gap_text: &str| {
+        let mut d = app.dialog.clone().unwrap();
+        let Kind::Sheet(Sm::Hem { gap, .. }) = &mut d.kind else { panic!("hem dialog") };
+        *gap = gap_text.into();
+        crate::canvas::anchor(&app, &d).unwrap().0
+    };
+    let (bare, written, mm) = (at("0.1"), at("0.1 in"), at("0.1 mm"));
+    assert!(bare.dist(written) < 1e-6, "{bare:?} vs {written:?}");
+    assert!(bare.dist(mm) > 0.5, "{bare:?} vs {mm:?}");
+}
