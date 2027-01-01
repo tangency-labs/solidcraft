@@ -35874,6 +35874,109 @@ fn a_turned_step_of_flat_faces_thickens_with_one_face_on_each_side() {
     }
 }
 
+/// solidcraft#45613: a pipe whose bend is as tight as the pipe is thick, as the app sweeps it along
+/// a line, a quarter arc and a line, shelled with its starting end open. The bend is a horn torus:
+/// its tube touches the bend's axis. Whether the shell built hung on where the path started, since
+/// the coordinates there decide on which side of the axis the touch rounds to. The first two paths
+/// were refused ("the generatrix's profile is not proved off the axis"), the last two built.
+///
+/// Volume: the section is the same all along the middle line, so the walls are the ring
+/// `pi (r^2 - (r - w)^2)` times the lines' and the arc's length (Pappus: the section's middle is on
+/// the middle line), and the closed end adds the disc of radius `r - w` and thickness `w`.
+#[test]
+fn a_pipe_bent_as_tightly_as_it_is_thick_shells_wherever_it_starts() {
+    use crate::sweep::{sweep_placed, Curve, SweepFrame};
+    all_fixes();
+    // the radius, the wall, and the path as the app hands it over: where it starts and the line
+    // ends (y), the arc's centre, radius and the second component of its reference, and the
+    // second line from x to x, at y
+    let cases = [
+        (
+            (5.0, 0.5),
+            [-10.0, 4.999_999_999_999_999],
+            [5.0, 5.0],
+            5.0,
+            1.776_356_839_400_250_6e-16,
+            [5.000_000_000_000_001, 30.0, 10.0],
+        ),
+        (
+            (7.0, 0.8),
+            [-12.0, 4.999_999_999_999_999],
+            [6.999_999_999_999_999, 5.000_000_000_000_001],
+            6.999_999_999_999_999,
+            1.268_826_313_857_322e-16,
+            [7.000_000_000_000_001, 40.0, 12.0],
+        ),
+        (
+            (5.0, 0.5),
+            [0.0, 15.0],
+            [5.0, 15.0],
+            5.0,
+            0.0,
+            [5.000_000_000_000_001, 30.0, 20.0],
+        ),
+        (
+            (7.0, 0.8),
+            [0.0, 17.0],
+            [7.0, 17.0],
+            7.0,
+            0.0,
+            [7.0, 40.0, 24.0],
+        ),
+    ];
+    let mut misses = Vec::new();
+    for ((r, wall), [start, end], [cx, cy], radius, lean, [from, to, level]) in cases {
+        let label = format!("radius {r}, wall {wall}, from y {start}");
+        let profile = Curve::Arc {
+            center: [0.0, start, 0.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [-1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let path = [
+            Curve::Line {
+                start: [0.0, start, 0.0],
+                end: [0.0, end, 0.0],
+            },
+            Curve::Arc {
+                center: [cx, cy, 0.0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [-1.0, lean, 0.0],
+                radius,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [from, level, 0.0],
+                end: [to, level, 0.0],
+            },
+        ];
+        let (swept, _, _) = sweep_placed(&[profile], &path, SweepFrame::Follow, true).unwrap();
+        let (b, o) = Body::from_record(&swept.to_record().unwrap().0, true).unwrap();
+        let along = (end - start) + PI / 2.0 * r + (to - from);
+        let solid = PI * r * r * along;
+        assert!(rel(volume(&b), solid) < 1e-9, "{label}: {}", volume(&b));
+        let open = face(&b, &o, |bx| bx.max().y < start + 1e-6);
+        // every case is tried before the test fails
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        let inner = r - wall;
+        let want = PI * (r * r - inner * inner) * along + PI * inner * inner * wall;
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        if !b.is_manifold_solid().unwrap() || failures != 0 || rel(volume(&b), want) >= 1e-7 {
+            misses.push(format!(
+                "{label}: {failures} check failures, volume {} for {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
 /// solidcraft#39735: a pipe of radius 10 bent along the rim of a disc of radius 50 (its middle
 /// line a circle of radius 56 about the disc's axis, over 80 degrees), both ends of the pipe open.
 /// The pipe reaches 4 into the disc, and its wall meets the rim along two inside edges, 8 above and

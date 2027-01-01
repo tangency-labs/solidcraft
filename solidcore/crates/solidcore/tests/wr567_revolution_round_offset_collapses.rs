@@ -658,3 +658,56 @@ fn wr567_a_horn_torus_is_decided() {
         assert!(!s.offset_collapses(&k, d, 1e-7).unwrap(), "{d}");
     }
 }
+
+/// solidcraft#45613: the horn torus of [`wr567_a_horn_torus_is_decided`] as rounding leaves it,
+/// its circle a hair past the axis (the centre at `1 - past`) or a hair off the plane through it
+/// (the centre at y `aside`), by less than the tolerance `1e-7`. It is within that hair of the horn
+/// torus and is decided as it is; allowing only the rounding of its own control points refused
+/// every offset. The circle `1e-6` past the axis turns into a torus that runs through itself to ten
+/// times the tolerance, and one `1e-6` aside is in no plane through the axis: still refused.
+#[test]
+fn wr567_a_horn_torus_to_the_tolerance_is_decided() {
+    let k = Kernel::default();
+    let turned = |past: f64, aside: f64| {
+        let circle = Ellipse::new_circle(
+            &k,
+            Point3::new(1.0 - past, aside, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            1.0,
+            &EllipseOptions::default(),
+        );
+        revolved(&k, Curve::from(circle.unwrap()))
+    };
+    for (past, aside) in [
+        (1e-13, 0.0),
+        (1e-10, 0.0),
+        (4e-8, 0.0),
+        (0.0, 1e-13),
+        (0.0, 1e-10),
+        (1e-10, 1e-10),
+    ] {
+        let s = turned(past, aside);
+        let at = |d: f64| s.offset_collapses(&k, d, 1e-7).unwrap();
+        assert!(at(-2.0), "{past} {aside}");
+        for d in [2.0, 0.5, -0.5] {
+            assert!(!at(d), "{past} {aside}: {d}");
+        }
+        // the tube of half the radius, clear of the axis
+        assert!(
+            s.create_offset_surface(&k, -0.5, 1e-7).unwrap().is_some(),
+            "{past} {aside}"
+        );
+    }
+    for (past, aside) in [(1e-6, 0.0), (0.0, 1e-6)] {
+        let s = turned(past, aside);
+        for d in [-2.0, 2.0, 0.5, -0.5] {
+            let r = s.offset_collapses(&k, d, 1e-7);
+            assert!(
+                matches!(r, Err(SolidError::Unsupported { .. })),
+                "{past} {aside} {d}: {r:?}"
+            );
+        }
+    }
+}

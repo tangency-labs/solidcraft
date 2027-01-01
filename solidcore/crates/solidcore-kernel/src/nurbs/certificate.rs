@@ -1542,9 +1542,9 @@ pub fn axis_foot(axis_point: Point3, axis: Vec3, near: Point3) -> Option<(Point3
 /// bound; [`one_sign`], `meridian_piece`). So the generatrix may end on the axis (a pole) or
 /// up to `tol` past it (a pole snapped with noise, decided to the tolerance; only that
 /// depth is bounded, not how far along the axis the part past it runs), and may touch the
-/// axis inside only where a piece ends with a zero (a horn torus, whose touch is a knot or a
+/// axis inside where a piece ends with a zero (a horn torus, whose touch is a knot or a
 /// halving point; an interior touch elsewhere leaves a coefficient of the other sign and is
-/// refused). Where
+/// decided to the tolerance, below). Where
 /// `x` keeps its sign the normal `N ~ x (x' a - z' e)` keeps its side of the profile; past a
 /// tangential touch it does not change. With
 /// `A = W H' - W' H` (so `X' = A / W^2`) and `B = (A x A') . m` the curvature is
@@ -1566,6 +1566,16 @@ pub fn axis_foot(axis_point: Point3, axis: Vec3, near: Point3) -> Option<(Point3
 /// `18 r - 6`). A generatrix that meets the axis is not proved this way (`sigma` comes to
 /// zero), nor is a profile with an inflection or a straight one (a circle square to the
 /// axis).
+///
+/// **To the tolerance.** What neither proves is asked once more of the generatrix's projection
+/// onto the plane through the axis, if it is within `tol` of that plane all along: the surface
+/// the projection sweeps is within `tol` of the generatrix's. The distance times the weight is
+/// charged to every coefficient, and the projection may come up to `tol` past the axis between
+/// its ends too, as at an end above ([`Touch::Anywhere`]: `x >= -max(tol, 2 e / w)`
+/// everywhere). A horn torus is such a surface when its axis was fitted to its circles, or its
+/// circle placed, with a few units in the last place more than the rounding charged above (a
+/// pipe bent as tightly as it is thick, solidcraft#45613). A generatrix that crosses the axis
+/// by more than `tol` is not proved this way either. An answer given before is never asked again.
 ///
 /// **Both.** For `q <= 0` (rounding keeps the sign of a sum, and gives zero only for an
 /// exact zero) no point collapses: `rho - along >= rho + tol >= tol`. A piece whose test
@@ -1614,7 +1624,7 @@ pub fn meridian_collapse(
     }
     let a = axis / axis_len;
     // (finite control points and positive weights: checked here first)
-    let spans = RailSpans::about(nurb, center)?;
+    let mut spans = RailSpans::about(nurb, center)?;
     // the bounds are taken about a point of the axis near the generatrix, never about a far
     // `axis_point` (solidcraft#18018's review)
     let Some((foot, off)) = axis_foot(axis_point, axis, center) else {
@@ -1622,14 +1632,43 @@ pub fn meridian_collapse(
     };
     let bi = Binomials::new();
     let q = along + tol;
-    if let Some(plane) = meridian_plane(nurb, &spans, a, foot, off, center, &bi)? {
-        if 12 * nurb.degree() > MAX_DEGREE + 6 {
-            return Ok(Collapse::Unproved);
+    let strict = match meridian_plane(nurb, &spans, a, foot, off, center, None, &bi)? {
+        Some((plane, _)) => {
+            if 12 * nurb.degree() > MAX_DEGREE + 6 {
+                return Ok(Collapse::Unproved);
+            }
+            collapse_pieces(k, &spans, |h, e, ends| {
+                meridian_piece(h, e, Touch::AtEnds(ends), &plane, q, tol, &bi)
+            })?
         }
-        return collapse_pieces(k, &spans, |h, e, ends| {
-            meridian_piece(h, e, ends, &plane, q, tol, &bi)
-        });
+        None => profile_collapse(k, nurb, axis, foot, off, q, &bi)?,
+    };
+    if strict != Collapse::Unproved || 12 * nurb.degree() > MAX_DEGREE + 6 {
+        return Ok(strict);
     }
+    // to the tolerance: the generatrix's projection onto the plane, which may touch the axis
+    // inside (each coefficient within `out` of the generatrix's, charged to the spans' error)
+    let Some((plane, out)) = meridian_plane(nurb, &spans, a, foot, off, center, Some(tol), &bi)?
+    else {
+        return Ok(strict);
+    };
+    spans.err = (spans.err + out) * (1.0 + gamma(1));
+    collapse_pieces(k, &spans, |h, e, _| {
+        meridian_piece(h, e, Touch::Anywhere, &plane, q, tol, &bi)
+    })
+}
+
+/// [`meridian_collapse`] of a generatrix in no plane through the axis, on its profile: `foot`
+/// the point of the axis the bounds are taken about, within `off` of it, and `q = along + tol`.
+fn profile_collapse(
+    k: &Kernel,
+    nurb: &NurbCurve,
+    axis: Vec3,
+    foot: Point3,
+    off: f64,
+    q: f64,
+    bi: &Binomials,
+) -> Result<Collapse> {
     if 18 * nurb.degree() > MAX_DEGREE + 6 {
         return Ok(Collapse::Unproved);
     }
@@ -1645,7 +1684,7 @@ pub fn meridian_collapse(
     // `4 |v|^2 q^2`, its rounding charged in `profile_piece`
     let f = 4.0 * axis.length_squared() * (q * q);
     collapse_pieces(k, &about_foot, |h, e, _| {
-        profile_piece(h, e, axis, q, f, &bi)
+        profile_piece(h, e, axis, q, f, bi)
     })
 }
 
@@ -1663,7 +1702,10 @@ pub struct Meridian {
 
 /// [`meridian_collapse`]'s plane test: the plane through the axis (unit `a` through `foot`,
 /// within `off` of it) and the control point farthest from it, if every span lies in it to
-/// the test's rounding; `None` otherwise.
+/// the test's rounding, or, given `within`, to that distance; `None` otherwise. With the plane,
+/// the most a coefficient `X - foot` times its weight lies off it: `0` where it is in the plane
+/// to the rounding, which the spans' error holds.
+#[allow(clippy::too_many_arguments)]
 fn meridian_plane(
     nurb: &NurbCurve,
     spans: &RailSpans,
@@ -1671,8 +1713,9 @@ fn meridian_plane(
     foot: Point3,
     off: f64,
     center: Point3,
+    within: Option<f64>,
     bi: &Binomials,
-) -> Result<Option<Meridian>> {
+) -> Result<Option<(Meridian, f64)>> {
     let mut farthest: Option<(f64, Vec3)> = None;
     for c in nurb.cpts() {
         let w = if c.w == NOW { 1.0 } else { c.w };
@@ -1701,6 +1744,7 @@ fn meridian_plane(
     let es = shift(m);
     // (the direction of `a`, normalised from the axis, is within `gamma_2` of it)
     let tilt = m.dot(a).abs() + gamma(5) * one(m) * one(a);
+    let mut out = 0.0_f64;
     for (_, [hx, hy, hz, hw]) in &spans.spans {
         let g = hx
             .scale(m.x)
@@ -1721,22 +1765,34 @@ fn meridian_plane(
             + es * (w_max + spans.err)
             + gamma(5) * size
             + tilt * reach;
-        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-        if !(g.max_abs_coefficient() <= eg) {
-            return Ok(None);
+        let g = g.max_abs_coefficient();
+        if g <= eg {
+            continue;
+        }
+        // (a coefficient's distance from the plane is at most `beyond`, its weight at least
+        // the piece's `w_lo`, so the curve is within `beyond / w_lo` of the plane)
+        let beyond = (g + eg) * (1.0 + gamma(4));
+        let w_lo = hw.min_coefficient() - spans.err;
+        match within {
+            Some(d) if beyond <= d * w_lo * (1.0 - gamma(4)) => out = out.max(beyond),
+            // (past it, or NaN)
+            _ => return Ok(None),
         }
     }
     let e = a.cross(m);
-    Ok(Some(Meridian {
-        m,
-        e,
-        s_e: e.dot(cp),
-        es_e: shift(e),
-        cp_one: one(cp),
-        // `a x m` against the exact axis's: `a` within `gamma_2` of its direction, the
-        // cross product's rounding `gamma_2`, both of `|a|_1 |m|_1`
-        dir: gamma(6) * one(a) * one(m),
-    }))
+    Ok(Some((
+        Meridian {
+            m,
+            e,
+            s_e: e.dot(cp),
+            es_e: shift(e),
+            cp_one: one(cp),
+            // `a x m` against the exact axis's: `a` within `gamma_2` of its direction, the
+            // cross product's rounding `gamma_2`, both of `|a|_1 |m|_1`
+            dir: gamma(6) * one(a) * one(m),
+        },
+        out,
+    )))
 }
 
 /// [`meridian_collapse`]'s pieces: the spans' work list, each piece `decide`d (with whether
@@ -1806,9 +1862,18 @@ enum PieceCollapse {
     Unbounded,
 }
 
+/// Where [`one_sign`] lets the generatrix come to the axis to the tolerance.
+#[derive(Clone, Copy)]
+enum Touch {
+    /// At the generatrix's ends: whether the piece starts it, and whether it ends it.
+    AtEnds([bool; 2]),
+    /// At its ends and between them.
+    Anywhere,
+}
+
 /// The sign `p` keeps on its piece (`true` positive): some coefficient beyond `err` of zero
-/// with that sign, none beyond `err` with the other, except a coefficient at an end of the
-/// generatrix (`ends`: the piece starts it, ends it), which may be within `end_allow`
+/// with that sign, none beyond `err` with the other, except a coefficient where the generatrix
+/// may `touch` the axis, which may be within `end_allow`
 /// (at least `err`) of zero on either side. `None` if no coefficient is beyond `err`, two
 /// beyond it have opposite signs, or one is NaN.
 ///
@@ -1816,16 +1881,20 @@ enum PieceCollapse {
 /// Each true coefficient is within `err` of the computed one, so it is at least `-2 err`, or
 /// `-(end_allow + err)` at an end of the generatrix. The Bernstein basis is non-negative and
 /// sums to one, so on the piece `p >= -2 err (1 - B_end) - (end_allow + err) B_end >=
-/// -max(2 err, end_allow + err)`, `B_end` the end coefficients' basis functions summed.
-fn one_sign(p: &Bernstein2, err: f64, ends: [bool; 2], end_allow: f64) -> Option<bool> {
+/// -max(2 err, end_allow + err)`, `B_end` the end coefficients' basis functions summed (every
+/// one of them, for [`Touch::Anywhere`]).
+fn one_sign(p: &Bernstein2, err: f64, touch: Touch, end_allow: f64) -> Option<bool> {
     let c = p.coefficients();
     let last = c.len().saturating_sub(1);
     let mut sign: Option<bool> = None;
     for (i, &x) in c.iter().enumerate() {
-        let at_end = (i == 0 && ends[0]) || (i == last && ends[1]);
-        // at an end of the generatrix, a zero within the end's allowance signs nothing (a
-        // pole, to the tolerance)
-        if at_end && x.abs() <= end_allow.max(err) {
+        let may_touch = match touch {
+            Touch::AtEnds(ends) => (i == 0 && ends[0]) || (i == last && ends[1]),
+            Touch::Anywhere => true,
+        };
+        // where the generatrix may touch the axis, a zero within the allowance signs nothing
+        // (a pole, to the tolerance)
+        if may_touch && x.abs() <= end_allow.max(err) {
             continue;
         }
         let s = if x > err {
@@ -1849,12 +1918,12 @@ fn one_sign(p: &Bernstein2, err: f64, ends: [bool; 2], end_allow: f64) -> Option
 }
 
 /// [`meridian_collapse`] on one piece `h` of a generatrix in the plane `plane`
-/// (homogeneous about the centre, within `e`; `ends` as [`collapse_pieces`]'), with
+/// (homogeneous about the centre, within `e`), which may `touch` the axis, with
 /// `q = along + tol`: the radial coordinate's sign, then [`collapse_piece`].
 fn meridian_piece(
     h: &[Bernstein2; 4],
     e: f64,
-    ends: [bool; 2],
+    touch: Touch,
     plane: &Meridian,
     q: f64,
     tol: f64,
@@ -1882,7 +1951,7 @@ fn meridian_piece(
     if !ex.is_finite() {
         return Ok(PieceCollapse::Unbounded);
     }
-    // At an end of the generatrix the radial coordinate may come up to `tol` past the axis
+    // Where the generatrix may touch the axis its radial coordinate may come up to `tol` past it
     // (a pole snapped to the axis, to the tolerance; solidcraft#18018's second review):
     // `w_lo` bounds the true weight below on the piece, so a true end coefficient
     // `>= -(end_allow + ex) >= -tol w_lo` bounds `x / W >= -tol` there ([`one_sign`]). The
@@ -1893,7 +1962,7 @@ fn meridian_piece(
     } else {
         ex
     };
-    let Some(outside) = one_sign(&x, ex, ends, end_allow) else {
+    let Some(outside) = one_sign(&x, ex, touch, end_allow) else {
         return Ok(PieceCollapse::Halve);
     };
     Ok(match collapse_piece(h, e, plane.m, q, bi)? {
