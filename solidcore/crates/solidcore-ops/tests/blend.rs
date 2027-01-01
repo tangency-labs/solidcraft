@@ -48971,6 +48971,26 @@ mod round_into_wall {
         }
     }
 
+    /// The arm at the step's end, thinner: more of the step's side lies under it, where the chamfer
+    /// was cut too (188, 212.75 and 243 taken). By hand as above, 18 long.
+    #[test]
+    fn a_chamfer_wider_than_its_step_leaves_what_is_under_an_arm_at_the_step_s_end() {
+        all_fixes();
+        for under in [11.0, 11.5, 12.0] {
+            let at = format!("the arm's underside at z = {under}");
+            let mut b = step_behind_arms(&[], false);
+            for (corner, size) in [
+                ([0.0, 2.0, 10.0], [22.0, 2.0, 3.0]),
+                ([0.0, 4.0, under], [22.0, 6.0, 13.0 - under]),
+            ] {
+                let more = make_box(corner, size).unwrap();
+                b = boolean(b, more, BooleanOp::Union).unwrap().unwrap();
+            }
+            let got = step_blend_takes(&b, Blend::Chamfer, 30.0, 4.0, &[10.0], &at);
+            assert!(rel(got, 144.0) < 1e-9, "{at}: took {got}, not 144");
+        }
+    }
+
     /// The arm lying on the step as well, 2 thick above its top and 5 in from its side: it stands
     /// on both of the picked edge's faces, by three walls on each, and the chamfer ends at its side
     /// on both (272 with the edge beyond it).
