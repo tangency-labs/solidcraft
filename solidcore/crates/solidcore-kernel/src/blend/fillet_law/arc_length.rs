@@ -511,13 +511,13 @@ impl FilletLaw {
     /// The law read at the edge parameter `t` is this law's at `u(t)`, the parameter that
     /// runs with the arc length ([`ArcLengthMap`]). As a function of the share `T` of the
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
-    /// map's nodes (the curve's knots among them) and, on an edge that does not close, a
-    /// B-spline law's own inner knots (where its second derivative can jump: no quintic runs
-    /// across one, however short; a closed rim's law with such a knot inside a piece keeps the
-    /// rim's parameter), the Hermite quintic of its value and first two derivatives at the
-    /// piece's ends (each from inside the piece), a piece halved until it
-    /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
-    /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
+    /// map's nodes (the curve's knots among them), the Hermite quintic of its value and first
+    /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
+    /// is within `1e-12` of the radius of the law at three points inside it. Where a piece is
+    /// not after [`MAX_HALVINGS`], a B-spline law's second derivative can jump inside it, at one
+    /// of the law's own knots: no quintic runs across that, however short. On an edge that does
+    /// not close the pieces are then cut at the law's inner knots too. A law that still does not
+    /// fit, and a closed rim's, is left on the edge's parameter (`None`). The pieces join
     /// with the law's value and slope, so this law has no corners ([`FilletLaw::joins_smoothly`]).
     /// Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
@@ -567,7 +567,7 @@ impl FilletLaw {
                 (t - t0) / length
             }
         };
-        // the pieces' ends: the map's nodes and the law's own knots
+        // the pieces' ends: the map's nodes
         let mut cuts: Vec<f64> = map.node_parameters().map(share_of).collect();
         // the law over the edge and as far past its ends as the map follows the curve
         let (lo, hi) = {
@@ -581,32 +581,13 @@ impl FilletLaw {
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= JOINT_GAP);
-        // the shares where the law's own inner knots are read, each with its knot (one beside a
-        // node of the map is read there)
-        let mut law_knots: Vec<(f64, f64)> = Vec::new();
-        let inner = if closed {
-            Vec::new()
-        } else {
-            self.inner_knots(interval, reverse)?
+        let (Some(&first), Some(_)) = (cuts.first(), cuts.get(1)) else {
+            return Ok(None);
         };
-        for (u, knot) in inner {
-            let share = share_of(map.inverse(u));
-            if !(share > lo && share < hi) {
-                continue;
-            }
-            let beside = cuts
-                .iter()
-                .copied()
-                .find(|x| (x - share).abs() <= JOINT_GAP);
-            law_knots.push((beside.unwrap_or(share), knot));
-            if beside.is_none() {
-                cuts.push(share);
-            }
-        }
-        cuts.sort_by(f64::total_cmp);
+        // the law's value and derivatives by T at the share T, from the left of T or its right,
+        // `law_knots` the cuts at a knot of the law, each with its knot
         let mut law = self.clone();
-        // the law's value and derivatives by T at the share T, from the left of T or its right
-        let mut at = |share: f64, from_left: bool| -> Result<Node> {
+        let mut at = |law_knots: &[(f64, f64)], share: f64, from_left: bool| -> Result<Node> {
             let t = t_of(share);
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
@@ -634,24 +615,34 @@ impl FilletLaw {
                 right: slopes,
             })
         };
-        let mut pieces: Vec<[f64; 6]> = Vec::new();
-        let mut knots: Vec<f64> = Vec::new();
-        // (the radius at a joint, one value for the pieces on both sides of it: read from each
-        // side it differs by the rounding of the edge's parameter, which would turn the law)
-        let mut joint: Option<f64> = None;
-        for pair in cuts.windows(2) {
-            let [a, b] = *pair else {
-                continue;
-            };
-            let mut start = at(a, false)?;
-            start.s = joint.unwrap_or(start.s);
-            let end = at(b, true)?;
-            joint = Some(end.s);
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
-                return Ok(None);
+        let mut fitted = fit_pieces(&mut |x, left| at(&[], x, left), &cuts)?;
+        if fitted.is_none() && !closed {
+            // the shares where the law's own inner knots are read, each with its knot (one
+            // beside a node of the map is read there)
+            let mut law_knots: Vec<(f64, f64)> = Vec::new();
+            for (u, knot) in self.inner_knots(interval, reverse)? {
+                let share = share_of(map.inverse(u));
+                if !(share > lo && share < hi) {
+                    continue;
+                }
+                let beside = cuts
+                    .iter()
+                    .copied()
+                    .find(|x| (x - share).abs() <= JOINT_GAP);
+                law_knots.push((beside.unwrap_or(share), knot));
+                if beside.is_none() {
+                    cuts.push(share);
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            if !law_knots.is_empty() {
+                fitted = fit_pieces(&mut |x, left| at(&law_knots, x, left), &cuts)?;
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let Some((pieces, knots)) = fitted else {
+            return Ok(None);
+        };
+        let Some(last) = pieces.last() else {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
@@ -702,6 +693,34 @@ impl FilletLaw {
             joins_smoothly: true,
         }))
     }
+}
+
+/// Each piece's Bezier points and its end's share.
+type FittedPieces = (Vec<[f64; 6]>, Vec<f64>);
+
+/// The law fitted between each two neighbours of `cuts` ([`fit_piece`]), `at` its value and
+/// slopes at a share from the left or the right; `None` where a piece does not fit.
+fn fit_pieces(
+    at: &mut dyn FnMut(f64, bool) -> Result<Node>,
+    cuts: &[f64],
+) -> Result<Option<FittedPieces>> {
+    let (mut pieces, mut knots) = (Vec::new(), Vec::new());
+    // (the radius at a joint, one value for the pieces on both sides of it: read from each
+    // side it differs by the rounding of the edge's parameter, which would turn the law)
+    let mut joint: Option<f64> = None;
+    for pair in cuts.windows(2) {
+        let [a, b] = *pair else {
+            continue;
+        };
+        let mut start = at(a, false)?;
+        start.s = joint.unwrap_or(start.s);
+        let end = at(b, true)?;
+        joint = Some(end.s);
+        if !fit_piece(at, start, end, 0, &mut pieces, &mut knots)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((pieces, knots)))
 }
 
 /// The law between `start` and `end` (value `s` and slopes by the share): its quintic
