@@ -893,6 +893,42 @@ impl Error {
         )
     }
 
+    /// True for a blend refused for want of room ([`Error::is_no_room`]) whose refusal was given a
+    /// size (#10843): a caller with another way to build a blend that has no room takes it for these
+    /// too. Pinned by `an_arc_too_tight_for_a_round_alone_is_rounded_with_its_chain`,
+    /// `a_round_past_a_low_end_goes_round_the_corner_before_it` and
+    /// `a_slanted_end_of_a_rounded_slope_rounds_at_every_size`: without it, those rounds are refused.
+    #[must_use]
+    pub const fn is_no_room_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(RoomReason::PastFaces | RoomReason::RailLeavesFaceAtEnd),
+                ..
+            }
+        )
+    }
+
+    /// True for a blend refused as too large ([`Error::TooLarge`]) by a failure that was only given
+    /// a size: its trim past its faces, or a corner or an end there, could not be built, and the
+    /// size is that at which it stays on its faces. The kernel found no want of room, so a caller
+    /// with another way to build a blend that failed takes it for these too. The mark is part of
+    /// the refusal, so a failure of a try that was given up says nothing of another try's refusal.
+    #[must_use]
+    pub const fn is_a_failure_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(
+                    RoomReason::PastFacesNotBuilt
+                        | RoomReason::PastFacesCornerNotBuilt
+                        | RoomReason::PastFacesEndNotBuilt
+                ),
+                ..
+            }
+        )
+    }
+
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
     /// stands for: a bare status's own number, and `SM_ERR` (1001) for
     /// [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`]; `None` for every other error. For a caller that still
@@ -1179,9 +1215,13 @@ impl Error {
             | Error::Unported(..) => Some(Remedy::Unsupported),
             // the refusing check meets its own size (`builds` says whether the whole blend
             // did, which a weld bead's closed fit leaves false); 0 where a blend of one size was
-            // built at the kernel's estimate and refused, so no size is named
-            Error::TooLarge { size, kind, .. } => {
-                if *size == 0.0 {
+            // built at the kernel's estimate and refused, so no size is named. Nor is one named at
+            // which the blend only stays on its faces: larger ones can build, so it is no bound
+            // (SolidCraft #36093 review)
+            Error::TooLarge {
+                size, kind, why, ..
+            } => {
+                if *size == 0.0 || why.is_some_and(RoomReason::sized_on_its_faces) {
                     SOME_SIZE
                 } else {
                     resize(*size, kind.measure(), Bound::AtMost, true, None)
@@ -2316,6 +2356,11 @@ pub enum RoomReason {
     TooLargeForRoundFace,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
+    /// A contact line leaves the face it rolls on where the blend ends: a want of room the kernel
+    /// finds there with no size, given the size under which the blend stays on its faces (#10843).
+    /// Callers that build a blend with no room another way take it as they take that refusal
+    /// ([`Error::is_no_room_given_a_size`]).
+    RailLeavesFaceAtEnd,
     /// The blends take the whole of a face they roll on.
     FaceConsumed,
     /// One blend's contact line runs inside the band another takes off a face they share.
@@ -2346,6 +2391,20 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// The blend runs past the faces beside its edge and has no room there: off a face that ends in
+    /// the material where none of its edges limits the blend, or past an end that does not cut it.
+    /// The size named is that at which it stays on its faces ([`Self::sized_on_its_faces`]).
+    PastFaces,
+    /// The blend runs past the faces beside its edge and could not be trimmed there: a failure
+    /// given a size ([`Error::is_a_failure_given_a_size`]), at which its contact lines stay on
+    /// their faces and it has nothing to trim.
+    PastFacesNotBuilt,
+    /// The round runs past the faces beside its edge and a corner of it could not be built
+    /// there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesCornerNotBuilt,
+    /// The round runs past the faces beside its edge and could not be met with the face at its
+    /// end there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesEndNotBuilt,
     /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
     PastFirstFace,
     /// A chamfer of two sizes ends past the other face, the one its first size does not run along
@@ -2391,7 +2450,9 @@ impl RoomReason {
             RoomReason::TooLargeForRoundFace => {
                 "it is too large for the round face beside the edge"
             }
-            RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "a contact line leaves the face it rolls on"
+            }
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
                 "one blend runs inside the band another takes off a face they share"
@@ -2419,6 +2480,18 @@ impl RoomReason {
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
             }
+            RoomReason::PastFaces => {
+                "the blend runs past the faces beside its edge and has no room there"
+            }
+            RoomReason::PastFacesNotBuilt => {
+                "the blend runs past the faces beside its edge and could not be built there"
+            }
+            RoomReason::PastFacesCornerNotBuilt => {
+                "the round runs past the faces beside its edge, and its corner could not be built there"
+            }
+            RoomReason::PastFacesEndNotBuilt => {
+                "the round runs past the faces beside its edge, and could not be met with the face at its end"
+            }
             RoomReason::PastFirstFace => {
                 "it reaches past the end of the face its first distance runs along"
             }
@@ -2434,6 +2507,21 @@ impl RoomReason {
         }
     }
 
+    /// Whether a size named with this reason is only that at which the blend stays on its faces
+    /// (#10843). It builds, and it is no estimate of the largest that does: past its faces a blend
+    /// can build again at larger sizes, so a search for the largest is not led by it (#36093
+    /// review; [`crate::FitRefusal::PastItsFaces`]).
+    #[must_use]
+    pub const fn sized_on_its_faces(self) -> bool {
+        matches!(
+            self,
+            RoomReason::PastFaces
+                | RoomReason::PastFacesNotBuilt
+                | RoomReason::PastFacesCornerNotBuilt
+                | RoomReason::PastFacesEndNotBuilt
+        )
+    }
+
     /// The reason in words for a blend whose size is `kind`: a chamfer (a distance or a scale)
     /// has no rolling ball, so its reasons speak of its offset instead (#12128); a round's are
     /// [`RoomReason::words`].
@@ -2444,7 +2532,9 @@ impl RoomReason {
         }
         match self {
             RoomReason::BallDoesNotFit => "the chamfer's offset does not fit a face it runs along",
-            RoomReason::RailLeavesFace => "the chamfer's contact line leaves the face it runs along",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "the chamfer's contact line leaves the face it runs along"
+            }
             RoomReason::FaceConsumed => "the chamfers take the whole of a face they run along",
             RoomReason::BallsFold => "the chamfer's offsets fold over each other along the edge",
             RoomReason::OffsetCollapses => {

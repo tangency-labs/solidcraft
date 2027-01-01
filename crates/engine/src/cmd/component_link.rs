@@ -3928,7 +3928,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     Ok(((name, feature, faces, metadata, properties, meshes, Vec::new()), source))
 }
 
-fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
+pub(super) fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
     if solidcraft_doc::material_density(material).is_some() {
         return Ok(None);
     }
@@ -3990,7 +3990,9 @@ fn forget_contacts(doc: &mut Document, gone: &[String]) {
 }
 
 fn referenced_materials(doc: &Document) -> std::collections::HashSet<String> {
-    let mut referenced: std::collections::HashSet<String> = doc.materials.values().map(|m| m.to_ascii_lowercase()).collect();
+    let steps = doc.features.iter().filter_map(|f| f.material.as_ref()?.named());
+    let mut referenced: std::collections::HashSet<String> =
+        doc.materials.values().map(String::as_str).chain(steps).map(str::to_ascii_lowercase).collect();
     for link in doc.links.values() {
         for snap in &link.inherited {
             if !snap.material.is_empty() {
@@ -4171,6 +4173,13 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     if !remap.is_empty() {
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
+                mat.clone_from(canon);
+            }
+        }
+        for f in &mut doc.features {
+            if let Some(solidcraft_doc::FeatureMaterial::Named(mat)) = &mut f.material
+                && let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase())
+            {
                 mat.clone_from(canon);
             }
         }
@@ -4393,7 +4402,7 @@ fn inherit_faces(
 
 /// The bodies the link feature `feature` made that are still in the model, each with the slot of
 /// the linked body it came from.
-fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
+pub(super) fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     let state = s.model.state();
     let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()

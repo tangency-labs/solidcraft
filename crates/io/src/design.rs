@@ -8,7 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-mod deflate;
+pub(crate) mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
