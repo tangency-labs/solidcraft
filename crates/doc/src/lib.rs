@@ -381,6 +381,7 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
+pub use eval::midsurface_kept_sides;
 pub use eval::missing_copied_bodies;
 pub use eval::move_turn_point;
 pub use eval::object_height;

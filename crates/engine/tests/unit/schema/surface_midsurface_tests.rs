@@ -2,6 +2,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::Vec3Geom as _;
 
 use super::{MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceParams};
 use crate::Session;
@@ -2190,4 +2191,577 @@ fn a_floor_that_stops_short_beside_one_length_of_a_wall_says_so() {
     // Once the floor reaches every halfway plane, it has nothing to say: then this test can go.
     assert!(floor < expected - 1.0, "{floor} against {expected}, {reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("was not made")), "{floor} against {expected}, {reply}");
+}
+
+/// The faces of body `Mid`: a point inside each and the way it faces there.
+fn facings(s: &Session) -> Vec<(Vec3, Vec3)> {
+    let state = s.model.state();
+    let mid = &state.body("Mid").unwrap_or_else(|| panic!("no body Mid")).body;
+    let facing = |f| {
+        let at = mid.point_inside_face(f).unwrap_or_else(|e| panic!("{e}"));
+        (at, mid.face_normal_at(f, at).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("face {f} has no normal")))
+    };
+    (0..mid.face_count()).map(facing).collect()
+}
+
+/// Which way the one sheet of `Mid` at height `z` faces, up or down.
+fn faces_up(s: &Session, z: f64) -> bool {
+    let level: Vec<f64> = facings(s).iter().filter(|(at, n)| (at.z - z).abs() < 1e-6 && n.z.abs() > 0.999).map(|(_, n)| n.z).collect();
+    assert!(!level.is_empty() && level.iter().all(|n| (n > &0.0) == (level[0] > 0.0)), "{level:?}");
+    level[0] > 0.0
+}
+
+/// The number of the face of body `Part` at `at`.
+fn part_face(s: &Session, at: Vec3) -> usize {
+    let state = s.model.state();
+    let part = &state.body("Part").unwrap_or_else(|| panic!("no body Part")).body;
+    part.face_at_point(at).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face at {at:?}"))
+}
+
+/// #42580: which way the sheets of a new Midsurface face, which saving the sides must not change. A
+/// flat wall's sheet faces from the wall's face the kernel numbers first to the other, whichever
+/// comes first in `pairs` and with `faces_one_way` or without it. The two halves of a floor under a
+/// wall face one way. A round wall's sheet faces away from the axis, whatever the numbers.
+#[test]
+fn the_sheets_of_a_new_midsurface_face_by_the_numbers_of_the_walls_faces() {
+    let (below, above) = (Vec3::new(20.0, 15.0, 0.0), Vec3::new(20.0, 15.0, 2.0));
+    for one_way in [true, false] {
+        for pair in [[[20, 15, 0], [20, 15, 2]], [[20, 15, 2], [20, 15, 0]]] {
+            let mut s = design(&[("solid.box", json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"}))]);
+            midsurface_area(&mut s, "Part", json!({"pairs": [pair], "faces_one_way": one_way}));
+            assert_eq!(faces_up(&s, 1.0), part_face(&s, below) < part_face(&s, above), "{pair:?}, one way {one_way}");
+        }
+    }
+
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, -40, 0], "length": 100, "width": 80, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, -1.5, 4], "length": 100, "width": 3, "height": 20, "operation": "join", "targets": ["Part"]})),
+    ]);
+    midsurface_area(&mut s, "Part", json!({}));
+    let floor: Vec<_> = facings(&s).into_iter().filter(|(at, _)| (at.z - 2.0).abs() < 1e-6).collect();
+    assert_eq!(floor.len(), 2, "the wall parts the floor");
+    let (below, above) = (part_face(&s, Vec3::new(50.0, 20.0, 0.0)), part_face(&s, Vec3::new(50.0, 20.0, 4.0)));
+    assert_eq!(faces_up(&s, 2.0), below < above);
+
+    let mut s = design(&[
+        ("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Part"})),
+        ("solid.cylinder", json!({"radius": 8, "height": 20, "operation": "cut", "targets": ["Part"]})),
+    ]);
+    midsurface_area(&mut s, "Part", json!({}));
+    let sheets = facings(&s);
+    assert!(!sheets.is_empty() && sheets.iter().all(|(at, n)| Vec3::new(at.x, at.y, 0.0).dot(*n) > 8.9), "{sheets:?}");
+}
+
+/// The sides the Midsurface of `s` saves, null when it saves none.
+fn saved_sides(s: &Session) -> Value {
+    let doc = serde_json::to_value(&*s.doc).unwrap_or_else(|e| panic!("{e}"));
+    let features = doc.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+    features.iter().find_map(|f| f.get("sheet_sides").cloned()).unwrap_or(Value::Null)
+}
+
+/// The design of `s` read from its saved text, `sheet_sides` first replaced by `sides`.
+fn reopened_with(s: &Session, sides: &Value) -> Session {
+    reopened(s, &|f| f["sheet_sides"] = sides.clone())
+}
+
+/// The design of `s` read from its saved text, its Midsurface first changed by `change`.
+fn reopened(s: &Session, change: &dyn Fn(&mut Value)) -> Session {
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    let features = doc.get_mut("features").and_then(Value::as_array_mut).unwrap_or_else(|| panic!("no features"));
+    for f in features.iter_mut().filter(|f| f.get("sheet_sides").is_some()) {
+        change(f);
+    }
+    let doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    let mut opened = crate::session();
+    *opened.doc_mut() = doc;
+    opened.refresh();
+    opened
+}
+
+/// What the feature `Halfway` warns of.
+fn halfway_warning(s: &Session) -> String {
+    let id = s.doc.find_feature("Halfway").map(|f| f.id).unwrap_or_else(|| panic!("no feature Halfway"));
+    let result = s.model.result(id).unwrap_or_else(|| panic!("no result"));
+    assert!(result.error.is_none(), "{:?}", result.error);
+    result.warning.clone().unwrap_or_default()
+}
+
+/// The square tee, a floor 100 x 80 x 4 and a wall 3 thick on it, its midsurface `Halfway`, and an
+/// offset by 1 of the floor's two sheets and of the wall's.
+fn tee_with_offsets() -> Session {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, -40, 0], "length": 100, "width": 80, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, -1.5, 4], "length": 100, "width": 3, "height": 20, "operation": "join", "targets": ["Part"]})),
+    ]);
+    midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+    for (faces, name) in [(json!([[50, 20, 2], [50, -20, 2]]), "OffFloor"), (json!([[50, 0, 14]]), "OffWall")] {
+        let p = json!({"body": "Mid", "faces": faces, "distance": 1, "body_name": name});
+        s.execute("surface.offset", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    s
+}
+
+/// Where the offsets of [`tee_with_offsets`] lie: the floor's height and the wall's y.
+fn offsets_at(s: &Session) -> [f64; 2] {
+    let state = s.model.state();
+    let bounds = |name: &str| state.body(name).unwrap_or_else(|| panic!("no {name}")).body.exact_bounds().unwrap_or_else(|e| panic!("{e}"));
+    let (floor, wall) = (bounds("OffFloor"), bounds("OffWall"));
+    assert!(floor.max.z - floor.min.z < 1e-6 && wall.max.y - wall.min.y < 1e-6, "{floor:?} {wall:?}");
+    [floor.min.z, wall.min.y]
+}
+
+/// #42580: a Midsurface saves which face of its pair each sheet faces, and a rebuild turns the sheets to
+/// it, whatever side the kernel makes them face: as saved, the offsets of the tee's sheets lie where
+/// they did; with the floor's two sheets or the wall's saved the other way, those go to the other side
+/// of the sheet, z = 3 or 1 and y = 1 or -1, and no other does. The names the offsets pick hold.
+#[test]
+fn a_rebuild_turns_each_sheet_to_the_side_saved() {
+    let s = tee_with_offsets();
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    assert_eq!(sides.len(), 3);
+    assert!(sides.iter().all(|side| side == "first" || side == "second"), "{sides:?}");
+    // Saving them builds nothing again: the results stand for the design with its sides.
+    let mut same = tee_with_offsets();
+    let before = same.model.recomputed;
+    same.refresh();
+    assert_eq!(same.model.recomputed, before);
+    let [z, y] = offsets_at(&s);
+    let points = match s.doc.find_feature("Halfway").map(|f| f.kind.face_points()) {
+        Some(points) if points.len() == 6 => points,
+        other => panic!("{other:?}"),
+    };
+    let floor: Vec<bool> = points.chunks(2).map(|pair| (pair[0].z - pair[1].z).abs() > 3.0).collect();
+    assert_eq!(floor.iter().filter(|floor| **floor).count(), 2);
+    let turned = |turn: &dyn Fn(bool) -> bool| -> Value {
+        let other = |side: &String| if side == "first" { "second" } else { "first" };
+        json!(sides.iter().zip(&floor).map(|(side, floor)| if turn(*floor) { other(side) } else { side }).collect::<Vec<_>>())
+    };
+    for (what, sides, want) in [
+        ("as saved", turned(&|_| false), [z, y]),
+        ("the floor", turned(&|floor| floor), [4.0 - z, y]),
+        ("the wall", turned(&|floor| !floor), [z, -y]),
+        ("all", turned(&|_| true), [4.0 - z, -y]),
+    ] {
+        let again = reopened_with(&s, &sides);
+        let got = offsets_at(&again);
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+        assert_eq!(halfway_warning(&again), "", "{what}");
+        // Three sheets of four edges: the floor's two share the seam, and the wall stands on it with its own.
+        let state = again.model.state();
+        let mid = &state.body("Mid").unwrap_or_else(|| panic!("no Mid")).body;
+        assert_eq!((mid.face_count(), mid.edge_count()), (3, 11), "{what}");
+        assert_eq!(saved_sides(&again), sides, "{what}: saved as it was");
+    }
+}
+
+/// Sides that can't be read or don't fit are said, and the sheets face as the kernel makes them: a list
+/// too short or too long, one that is no list, a word that is no side. Without sides, as an older
+/// design has it, nothing is said. A body is made each time.
+#[test]
+fn damaged_sides_are_said_and_the_design_opens() {
+    let s = tee_with_offsets();
+    let at = offsets_at(&s);
+    for (sides, said) in [
+        (json!([]), ""),
+        (json!(null), ""),
+        (json!(["first"]), "do not fit its pairs of faces (1 for 3)"),
+        (json!(["first", "first", "first", "first"]), "do not fit its pairs of faces (4 for 3)"),
+        (json!(7), "do not fit its pairs of faces (1 for 3)"),
+        (json!({"first": "first"}), "do not fit its pairs of faces (1 for 3)"),
+        (json!(["up", 3, null]), "could not be read"),
+        (json!(["unknown", "unknown", "unknown"]), ""),
+    ] {
+        let opened = reopened_with(&s, &sides);
+        let warning = halfway_warning(&opened);
+        assert!(if said.is_empty() { warning.is_empty() } else { warning.contains(said) }, "{sides}: {warning}");
+        assert_eq!(offsets_at(&opened), at, "{sides}");
+    }
+
+    // What could not be read stays, and is said, past the next command; an edit of the feature saves its sides.
+    let mut opened = reopened_with(&s, &json!(["up", 3, null]));
+    opened.execute("solid.box", &json!({"corner": [500, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap_or_else(|e| panic!("{e}"));
+    opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(halfway_warning(&opened).contains("could not be read"), "{}", halfway_warning(&opened));
+    let points = opened.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    let faces: Vec<[f64; 3]> = points.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
+    opened.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&opened)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sides.len() == 3 && sides.iter().all(|side| side == "first" || side == "second"), "{sides:?}");
+    assert_eq!((offsets_at(&opened), halfway_warning(&opened).as_str()), (at, ""));
+}
+
+/// The round sheet of a tube and the freeform one of a bowl turn to the side saved too. The tube's faces away
+/// from the axis as made. A tube of radii 10 and 8, a bowl of radii 20 and 17 cut off 5 above its middle.
+#[test]
+fn a_round_and_a_freeform_wall_turn_to_the_side_saved() {
+    let tube = design(&[
+        ("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Part"})),
+        ("solid.cylinder", json!({"radius": 8, "height": 20, "operation": "cut", "targets": ["Part"]})),
+    ]);
+    let bowl = design(&[
+        ("solid.sphere", json!({"radius": 20, "body_name": "Part"})),
+        ("solid.sphere", json!({"radius": 17, "operation": "cut", "targets": ["Part"]})),
+        ("solid.box", json!({"corner": [-30, -30, 5], "length": 60, "width": 60, "height": 30, "operation": "cut", "targets": ["Part"]})),
+    ]);
+    for (what, mut s) in [("tube", tube), ("bowl", bowl)] {
+        midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+        let outward = |s: &Session| -> Vec<bool> {
+            facings(s).iter().map(|(at, n)| Vec3::new(at.x, at.y, if what == "bowl" { at.z } else { 0.0 }).dot(*n) > 0.0).collect()
+        };
+        let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let made = outward(&s);
+        assert!(sides.len() == 1 && made.len() == 1 && (made[0] || what == "bowl"), "{what}: {sides:?} {made:?}");
+        let other = if sides == ["first"] { "second" } else { "first" };
+        let turned = reopened_with(&s, &json!([other]));
+        assert_eq!(outward(&turned), vec![!made[0]], "{what}");
+        // A freeform wall's sheet always tells how near it lies to the true mid-surface.
+        assert!(!halfway_warning(&turned).contains("saved"), "{what}: {}", halfway_warning(&turned));
+    }
+}
+
+/// Two walls joined along an edge face one way, so sides saved the two ways can't both be had: the sheets
+/// go as the first pair says, and the feature names the other pair's faces. An angle of two plates
+/// 40 x 30, 2 thick.
+#[test]
+fn sides_that_contradict_each_other_are_said() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 2, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 2, "width": 30, "height": 40, "operation": "join", "targets": ["Part"]})),
+    ]);
+    midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let up = faces_up(&s, 1.0);
+    assert_eq!((sides.len(), halfway_warning(&s).as_str()), (2, ""));
+    let other = |side: &String| json!(if side == "first" { "second" } else { "first" });
+    let same = reopened_with(&s, &json!([sides[0], other(&sides[1])]));
+    let turned = reopened_with(&s, &json!([other(&sides[0]), sides[1]]));
+    for opened in [&same, &turned] {
+        let warning = halfway_warning(opened);
+        assert!(warning.contains("face the other way than saved, as the sheets joined to them do"), "{warning}");
+    }
+    assert_eq!((faces_up(&same, 1.0), faces_up(&turned, 1.0)), (up, !up));
+    let both = reopened_with(&s, &json!([other(&sides[0]), other(&sides[1])]));
+    assert_eq!((faces_up(&both, 1.0), halfway_warning(&both).as_str()), (!up, ""));
+
+    // The first pair there twice, as only a damaged file has it, the second time with its points swapped: its
+    // sheet goes as the first of the two sides says. The same side given both ways round is no contradiction.
+    // One said the second time alone holds.
+    for (once, again, contradict, up) in [
+        (json!(sides[0]), json!(sides[0]), true, up),
+        (json!(sides[0]), other(&sides[0]), false, up),
+        (json!("unknown"), json!(sides[0]), false, !up),
+    ] {
+        let twice = reopened(&s, &|f| {
+            let first = [f["faces"][1].clone(), f["faces"][0].clone()];
+            f["sheet_sides"] = json!([once, "unknown"]);
+            for list in ["faces", "sheet_sides"] {
+                let more: Vec<Value> = if list == "faces" { first.to_vec() } else { vec![again.clone()] };
+                f[list].as_array_mut().unwrap_or_else(|| panic!("no {list}")).extend(more);
+            }
+        });
+        assert_eq!((faces_up(&twice, 1.0), halfway_warning(&twice).contains("is there twice")), (up, contradict), "{again}");
+        // An edit down to the pair as it is there the second time keeps the side shown.
+        let mut twice = twice;
+        let points = twice.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+        let faces: Vec<[f64; 3]> = points[4..].iter().map(|p| [p.x, p.y, p.z]).collect();
+        twice.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(faces_up(&twice, 1.0), up, "{again}, once");
+    }
+}
+
+/// An edit of the Midsurface keeps the side each sheet faces, for a pair given in the other order too: a
+/// plate's sheet saved the other way than the kernel makes it still faces that way.
+#[test]
+fn an_edit_keeps_the_side_saved() {
+    let mut s = design(&[("solid.box", json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"}))]);
+    midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+    let up = faces_up(&s, 1.0);
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let other = if sides == ["first"] { "second" } else { "first" };
+    for pair in [json!([[20, 15, 0], [20, 15, 2]]), json!([[20, 15, 2], [20, 15, 0]])] {
+        let mut turned = reopened_with(&s, &json!([other]));
+        assert_eq!(faces_up(&turned, 1.0), !up);
+        let id = turned.doc.find_feature("Halfway").map(|f| f.id).unwrap_or_else(|| panic!("no feature Halfway"));
+        let p = json!({"feature": id, "command": "surface.midsurface", "params": {"body": "Part", "max_thickness": "4 mm", "pairs": [pair]}});
+        turned.execute("timeline.redefine", &p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((faces_up(&turned, 1.0), halfway_warning(&turned).as_str()), (!up, ""), "{pair}");
+    }
+}
+
+/// `timeline.edit` that gives other pairs takes the sides of those that stay: the tee's three pairs, all
+/// saved the other way than the kernel makes them, given in another order and the two points of each
+/// swapped.
+#[test]
+fn pairs_edited_alone_keep_their_sides() {
+    let s = tee_with_offsets();
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let others: Vec<&str> = sides.iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    let mut turned = reopened_with(&s, &json!(others));
+    let at = offsets_at(&turned);
+    assert_ne!(at, offsets_at(&s));
+    let points = turned.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    let faces: Vec<[f64; 3]> = points.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
+    turned.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((offsets_at(&turned), halfway_warning(&turned).as_str()), (at, ""));
+
+    // One pair taken out and given again later is saved as it builds then, and no side is left out.
+    let sides = |s: &Session| serde_json::from_value::<Vec<String>>(saved_sides(s)).unwrap_or_else(|e| panic!("{e}"));
+    turned.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces[..4]}})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sides(&turned).len(), 2);
+    turned.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+    let all = sides(&turned);
+    assert!(all.len() == 3 && all.iter().all(|side| side == "first" || side == "second"), "{all:?}");
+    assert_eq!(halfway_warning(&turned), "");
+
+    for given in [json!([]), json!(7), json!(["first", "first", "first"])] {
+        let e = turned.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"sheet_sides": given}}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("can't be set")), "{given}: {e:?}");
+    }
+    assert_eq!(sides(&turned), all);
+}
+
+/// An edit that finds a pair overruled by the sheet joined to it keeps the side saved for the pair: once the
+/// two are apart it holds again. The angle of [`sides_that_contradict_each_other_are_said`], its second
+/// plate saved against the first; edited with both, then with the second alone.
+#[test]
+fn an_edit_keeps_a_side_the_joined_sheets_overrule() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 2, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 2, "width": 30, "height": 40, "operation": "join", "targets": ["Part"]})),
+    ]);
+    midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+    let made: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let other = if made[1] == "first" { "second" } else { "first" };
+    let mut against = reopened_with(&s, &json!([made[0], other]));
+    let points = s.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    let pair =
+        |k: usize| json!([[points[2 * k].x, points[2 * k].y, points[2 * k].z], [points[2 * k + 1].x, points[2 * k + 1].y, points[2 * k + 1].z]]);
+    let id = s.doc.find_feature("Halfway").map(|f| f.id).unwrap_or_else(|| panic!("no feature Halfway"));
+    let edit = |s: &mut Session, pairs: Value| {
+        let p = json!({"feature": id, "command": "surface.midsurface", "params": {"body": "Part", "max_thickness": "5 mm", "pairs": pairs}});
+        s.execute("timeline.redefine", &p).unwrap_or_else(|e| panic!("{e}"));
+    };
+    edit(&mut against, json!([pair(0), pair(1)]));
+    assert_eq!(saved_sides(&against), json!([made[0], other]));
+    assert!(halfway_warning(&against).contains("face the other way than saved"));
+    edit(&mut against, json!([pair(1)]));
+    assert_eq!(saved_sides(&against), json!([other]));
+    assert!(!halfway_warning(&against).contains("than saved"), "{}", halfway_warning(&against));
+}
+
+/// A thick wall beside a thin one on the same halfway plane: a point of the thick wall's sheet is nearer both
+/// faces of the thin wall than its own two. Each sheet still saves its own pair's side and turns by it
+/// alone, sewn or apart. The thick wall is 8 x 400 x 10, the thin one 92 x 400 x 2.
+#[test]
+fn a_thick_wall_beside_a_thin_one_keeps_its_own_side() {
+    for stitch in [true, false] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 8, "width": 400, "height": 10, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [8, 0, 4], "length": 92, "width": 400, "height": 2, "operation": "join", "targets": ["Part"]})),
+        ]);
+        let pairs = json!([[[4, 200, 0], [4, 200, 10]], [[50, 200, 4], [50, 200, 6]]]);
+        let p = json!({"body": "Part", "max_thickness": 11, "pairs": pairs, "stitch": stitch, "body_name": "Mid", "name": "Halfway"});
+        s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+        assert!(sides.len() == 2 && sides.iter().all(|side| side == "first" || side == "second"), "stitch {stitch}: {sides:?}");
+        // Whether the sheet at `x` faces up, in whichever body it is.
+        let up = |s: &Session, x: f64| {
+            let state = s.model.state();
+            let at = Vec3::new(x, 200.0, 5.0);
+            let of =
+                |b: &solidcraft_doc::ModelBody| b.body.face_at_point(at).ok().flatten().and_then(|f| b.body.face_normal_at(f, at).ok().flatten());
+            let normal = state.bodies.iter().filter(|b| b.name.starts_with("Mid")).find_map(of);
+            normal.unwrap_or_else(|| panic!("stitch {stitch}: no sheet at x = {x}")).z > 0.0
+        };
+        let was = [up(&s, 4.0), up(&s, 50.0)];
+        let other = |side: &String| if side == "first" { "second" } else { "first" };
+        let turned = reopened_with(&s, &json!([other(&sides[0]), other(&sides[1])]));
+        assert_eq!([up(&turned, 4.0), up(&turned, 50.0)], was.map(|up| !up), "stitch {stitch}");
+        assert_eq!(saved_sides(&reopened_with(&s, &json!(sides))), json!(sides));
+        if !stitch {
+            let one = reopened_with(&s, &json!([other(&sides[0]), sides[1]]));
+            assert_eq!([up(&one, 4.0), up(&one, 50.0)], [!was[0], was[1]], "apart, the thick wall's alone");
+        }
+    }
+}
+
+/// The designs with a midsurface that releases 0.67.0 to 0.76.0 saved, `midsurface-*.sc` in the fixtures: each
+/// opens with every face of every sheet, the offsets among them, facing as the file's own model has it,
+/// before the rebuild beside the window and after it.
+#[test]
+fn every_saved_midsurface_opens_facing_as_it_was_saved() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let names = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{e}")).map(|entry| entry.unwrap_or_else(|e| panic!("{e}")).file_name());
+    let mut files: Vec<String> = names.filter_map(|n| n.into_string().ok()).filter(|n| n.starts_with("midsurface-") && n.ends_with(".sc")).collect();
+    files.sort();
+    assert!(files.len() >= 16, "{files:?}");
+    let mut built = Vec::new();
+    for file in files {
+        let bytes = std::fs::read(dir.join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let saved = solidcraft_io::read_stale_model(&bytes).unwrap_or_else(|| panic!("{file}: no saved model"));
+        let saved = saved.final_state().unwrap_or_else(|e| panic!("{file}: {e}"));
+        let check = |s: &Session, when: &str| {
+            let state = s.model.state();
+            let mut looked_at = 0;
+            for was in saved.bodies.iter().filter(|b| b.body.is_surface()) {
+                let now = &state.body(&was.name).unwrap_or_else(|| panic!("{file}, {when}: no {}", was.name)).body;
+                for f in 0..was.body.face_count() {
+                    let at = was.body.point_inside_face(f).unwrap_or_else(|e| panic!("{file}: {e}"));
+                    let there = now.face_at_point(at).unwrap_or_else(|e| panic!("{file}: {e}"));
+                    let there = there.unwrap_or_else(|| panic!("{file}, {when}: {} has no face at {at:?}", was.name));
+                    let normal =
+                        |body: &solidcraft_kernel::Body, f| body.face_normal_at(f, at).ok().flatten().unwrap_or_else(|| panic!("{file}: no normal"));
+                    let (a, b) = (normal(&was.body, f), normal(now, there));
+                    assert!(a.dot(b) > 0.999, "{file}, {when}: {} face {f} at {at:?} faces {b:?}, saved {a:?}", was.name);
+                    looked_at += 1;
+                }
+            }
+            assert!(looked_at > 0, "{file}");
+        };
+        let mut opened = open_saved(&file);
+        check(&opened, "opened");
+        let said = opened.settle_recheck(true).join(" ");
+        check(&opened, "after the recheck");
+        // A body that came out in another shape is shown as saved; every other one is this build's.
+        if !said.contains("came out differently") {
+            opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
+            check(&opened, "built again");
+            built.push(file);
+        }
+    }
+    for name in ["drilled-rib-offset-0.70.0", "filleted-rib-offset-sheets-0.70.0", "square-tee-0.67.0"] {
+        assert!(built.contains(&format!("midsurface-{name}.sc")), "{name} is built again: {built:?}");
+    }
+}
+
+/// A plate's midsurface saved facing the other way than the kernel makes it keeps that side through scripted
+/// edits that name the same pair another way: its two points swapped in an inch design, where the limit
+/// `1/4` is a quarter inch and no quarter millimetre; the solid no longer named, with one solid there; and,
+/// suppressed, with limits it can't be built with, given back after. A plate 2 in x 1.5 in x 1/8 in.
+#[test]
+fn a_scripted_edit_of_the_same_pair_keeps_its_side() {
+    let plate = || {
+        let mut s = design(&[
+            ("document.units", json!({"units": "in"})),
+            ("solid.box", json!({"length": "2 in", "width": "1.5 in", "height": "1/8 in", "corner": [0, 0, 0], "body_name": "Part"})),
+            ("surface.midsurface", json!({"body": "Part", "max_thickness": "1/4", "body_name": "Mid", "name": "Halfway"})),
+        ]);
+        let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+        let up = facings(&s)[0].1.z > 0.0;
+        s = reopened_with(&s, &json!([if sides == ["first"] { "second" } else { "first" }]));
+        assert_eq!(facings(&s)[0].1.z > 0.0, !up);
+        (s, !up)
+    };
+    let points = |s: &Session| -> Vec<[f64; 3]> {
+        let picks = s.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+        picks.iter().rev().map(|p| [p.x, p.y, p.z]).collect()
+    };
+    let edit = |s: &mut Session, set: Value| {
+        let e = s.execute("timeline.edit", &json!({"feature": "Halfway", "set": set}));
+        e.unwrap_or_else(|e| panic!("{set}: {e}"))
+    };
+
+    let (mut s, up) = plate();
+    let swapped = points(&s);
+    edit(&mut s, json!({"faces": swapped}));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "its points swapped");
+
+    let (mut s, up) = plate();
+    edit(&mut s, json!({"body": null}));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "its solid not named");
+
+    let (mut s, up) = plate();
+    s.execute("timeline.suppress", &json!({"feature": "Halfway"})).unwrap_or_else(|e| panic!("{e}"));
+    let swapped = points(&s);
+    edit(&mut s, json!({"faces": swapped, "max_thickness": "0.01 in"}));
+    edit(&mut s, json!({"max_thickness": "1/4"}));
+    s.execute("timeline.suppress", &json!({"feature": "Halfway", "suppressed": false})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "while it could not be built");
+}
+
+/// The sides of the tee's three pairs and the pairs' points, two a pair.
+fn sides_and_pairs(s: &Session) -> (Vec<String>, Vec<[f64; 3]>) {
+    let sides = serde_json::from_value(saved_sides(s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let points = s.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    (sides, points.iter().map(|p| [p.x, p.y, p.z]).collect())
+}
+
+/// A pair whose face is gone takes no other pair's side along: an angle of two plates, both sheets saved the
+/// other way, its second plate suppressed, so that the feature fails; edited down to the first pair, the first
+/// plate's sheet faces as it was saved.
+#[test]
+fn a_pair_lost_upstream_leaves_the_others_their_sides() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 2, "body_name": "Part"})),
+        (
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": 2, "width": 30, "height": 40, "operation": "join", "targets": ["Part"], "name": "Upright"}),
+        ),
+    ]);
+    midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+    let up = faces_up(&s, 1.0);
+    let (sides, points) = sides_and_pairs(&s);
+    let others: Vec<&str> = sides.iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    let mut turned = reopened_with(&s, &json!(others));
+    turned.execute("timeline.suppress", &json!({"feature": "Upright", "suppressed": true})).unwrap_or_else(|e| panic!("{e}"));
+    let level = points.chunks(2).position(|pair| (pair[0][2] - pair[1][2]).abs() > 1.0).unwrap_or_else(|| panic!("no level pair: {points:?}"));
+    let p = json!({"feature": "Halfway", "set": {"faces": points[2 * level..2 * level + 2]}});
+    turned.execute("timeline.edit", &p).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((saved_sides(&turned), faces_up(&turned, 1.0)), (json!([others[level]]), !up));
+}
+
+/// A pair added while the feature is suppressed has its side saved once it is built again; the pairs it had
+/// keep theirs. The tee's first two pairs, saved the other way, with the third added.
+#[test]
+fn a_pair_added_while_suppressed_is_saved_when_it_is_built() {
+    let s = tee_with_offsets();
+    let (sides, points) = sides_and_pairs(&s);
+    let others: Vec<&str> = sides.iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    let mut two = reopened_with(&s, &json!(others));
+    for name in ["OffFloor", "OffWall"] {
+        let id = two.model.state().body(name).map(|b| b.feature).unwrap_or_else(|| panic!("no {name}"));
+        two.execute("timeline.delete", &json!({"feature": id})).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let edit = |s: &mut Session, pairs: usize| {
+        let p = json!({"feature": "Halfway", "set": {"faces": points[..2 * pairs]}});
+        s.execute("timeline.edit", &p).unwrap_or_else(|e| panic!("{e}"));
+    };
+    edit(&mut two, 2);
+    two.execute("timeline.suppress", &json!({"feature": "Halfway", "suppressed": true})).unwrap_or_else(|e| panic!("{e}"));
+    edit(&mut two, 3);
+    two.execute("timeline.suppress", &json!({"feature": "Halfway", "suppressed": false})).unwrap_or_else(|e| panic!("{e}"));
+    let (now, _) = sides_and_pairs(&two);
+    assert!(now[..2] == others[..2] && (now[2] == "first" || now[2] == "second"), "{now:?}, not {others:?}");
+}
+
+/// A closed body's faces face out of it, whatever sides were saved: the six walls of a sealed box, built apart
+/// and saved facing the other way, then sewn. The feature says so, the body is a solid with the sides out of
+/// it, and those are saved, so the next rebuild says nothing. A box 40 wide with a void 36 wide.
+#[test]
+fn sheets_sewn_into_a_solid_face_out_of_it_and_save_that() {
+    let make = |stitch: bool| {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [2, 2, 2], "length": 36, "width": 36, "height": 36, "operation": "cut", "targets": ["Part"]})),
+        ]);
+        let p = json!({"body": "Part", "max_thickness": "5 mm", "stitch": stitch, "body_name": "Mid", "name": "Halfway"});
+        s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        s
+    };
+    let (out, _) = sides_and_pairs(&make(true));
+    assert_eq!(out.len(), 6);
+    let others: Vec<&str> = out.iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    let mut s = reopened_with(&make(false), &json!(others));
+    s.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"stitch": true}})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(halfway_warning(&s).contains("face the other way than saved"), "{}", halfway_warning(&s));
+    {
+        let state = s.model.state();
+        let mid = &state.body("Mid").unwrap_or_else(|| panic!("no Mid")).body;
+        assert_eq!((mid.is_surface(), mid.face_count(), mid.edge_count()), (false, 6, 12));
+        let volume = solidcraft_kernel::measure(mid).unwrap_or_else(|e| panic!("{e}")).volume;
+        assert!((volume - 38.0_f64 * 38.0 * 38.0).abs() < 1e-6, "{volume}");
+    }
+    assert_eq!(saved_sides(&s), json!(out));
+    s.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!halfway_warning(&s).contains("than saved"), "{}", halfway_warning(&s));
 }

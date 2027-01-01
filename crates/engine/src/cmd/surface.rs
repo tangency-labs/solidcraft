@@ -1267,7 +1267,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faces_one_way` must be true or false"))?,
     };
-    let kind = FeatureKind::SurfaceMidsurface {
+    let mut kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
         max_thickness: max_expr,
@@ -1280,7 +1280,16 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: input.tolerance_expr,
         bridge_root_fillets,
         faces_one_way,
+        // Open: the sides the sheets are built with are saved after it ([`Session::pin_body_names`]).
+        sheet_sides: vec![mid::SheetSide::Unknown; chosen.len()],
     };
+    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) {
+        let edited = solidcraft_doc::Feature { kind: kind.clone(), face_names: Vec::new(), ..old.clone() };
+        let kept = solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state(), old, &edited);
+        if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut kind {
+            *sheet_sides = kept;
+        }
+    }
     add_feature(s, p, kind)
 }
 
