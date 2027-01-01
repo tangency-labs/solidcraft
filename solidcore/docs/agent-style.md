@@ -16,6 +16,26 @@ nice -n 10 cargo test -p solidcore                     # every cargo command und
 - After merging, delete your worktree's `bin/` (each worktree has its own cargo target).
 - Unset `RUSTC_WRAPPER` if sccache is missing; the repo never requires it.
 
+### Run one group while editing
+
+In the kernel workspace, name the test program before the filter. The first
+command runs the fillet session tests. The second runs the package's library
+and integration tests, including cases that need the [upstream test files](../README.md#goldens).
+
+```sh
+nice -n 10 cargo test --profile goldens -p solidcore --test blend fillet_session::
+nice -n 10 cargo test --profile goldens -p solidcore --lib --tests
+```
+
+A filter on its own still builds every program. Find the group that includes
+your file in `crates/solidcore/tests/<group>/main.rs`. The panic fuzz tests
+run in their own program because they install a process-wide panic hook.
+
+For build timings, add `--no-run --timings` to either command. Repeat once
+without an edit to check that Cargo reuses the result. After switching from
+one program to all of them, let Cargo update the remaining programs before
+timing the next edit. Use the same profile and target directory throughout.
+
 ## Code style
 
 **Numerics: ported code keeps upstream's, new code chooses for correctness.** Code that is
