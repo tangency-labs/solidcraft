@@ -189,7 +189,11 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let continuity = patch_continuity(s, p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
-    let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
+    // Beside a named sketch `edges` is not read (the contract check says so). Without one, a value
+    // that is not a list is a mistake, not a patch on whichever sketch is current.
+    let unread = p.get("sketch").is_some_and(|v| !v.is_null()) && p.get("edges").is_some_and(|v| !v.is_array());
+    let given = p.get("edges").filter(|_| !unread);
+    let edges = edge_points(given, cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -258,7 +262,9 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
 /// The points of an edge list, none when `v` is not a list. A point that cannot be read is
 /// refused with `message`: skipped, the surface would be made from the edges left.
 fn edge_points(v: Option<&Value>, cmd: &str, message: &str) -> Result<Vec<cad_values::Vec3>> {
-    let Some(list) = v.and_then(Value::as_array) else { return Ok(Vec::new()) };
+    // Left out or null is no edges; anything else that is not a list is a mistake, not "none".
+    let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let list = v.as_array().ok_or_else(|| bad(cmd, message))?;
     list.iter().map(vec3).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, message))
 }
 
