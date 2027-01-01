@@ -3363,7 +3363,7 @@ impl ModelState {
         let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
+                kept_by = crate::lineage::order_lumps(doc, &mut self.bodies, &origin, split_chose);
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
@@ -5981,6 +5981,37 @@ fn copies_chained_blend(doc: &Document, features: &[FeatureId]) -> bool {
     false
 }
 
+/// Whether `f` can cut in pieces a body with a saved offset ([`Document::body_offsets`]) that a
+/// feature before it made: a part of an imported assembly, say.
+fn splits_an_offset_body(doc: &Document, f: &Feature) -> bool {
+    // Blends split nothing, and the pieces of the others here don't trade names.
+    let keeps_names = f.shell_piece_order
+        || matches!(
+            f.kind,
+            FeatureKind::Fillet { .. }
+                | FeatureKind::Chamfer { .. }
+                | FeatureKind::VertexChamfer { .. }
+                | FeatureKind::Split { keep_name_at: Some(_), .. }
+        );
+    !doc.body_offsets.is_empty()
+        && !keeps_names
+        && (takes_material(doc, f, 0)
+            || matches!(
+                f.kind,
+                FeatureKind::Split { .. }
+                    | FeatureKind::Shell { .. }
+                    | FeatureKind::CellGrid { .. }
+                    | FeatureKind::LivingHinge { .. }
+                    | FeatureKind::Form { operation: Operation::Cut | Operation::Intersect, .. }
+            ))
+        && doc
+            .features
+            .iter()
+            .take_while(|g| g.id != f.id)
+            .flat_map(Feature::stored_body_names)
+            .any(|name| doc.body_offsets.get(name).is_some_and(|m| !crate::is_identity(m)))
+}
+
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
@@ -6050,6 +6081,20 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
+    }
+    if splits_an_offset_body(doc, f) {
+        // Saved cuts, splits and shells predating a piece that keeps its place when it takes
+        // another's name (#45169) rebuild once.
+        "split-pieces-keep-their-offset-45169".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && features.len() > 1
+        && !doc.occurrences.is_empty()
+        && takes_material(doc, f, 0)
+    {
+        // Saved copies of several cuts predating a piece they split twice staying in its component
+        // (#45169) rebuild once.
+        "piece-split-twice-stays-in-its-component-45169".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Rib { normal: false, growth: None, .. }) {
         // Saved ribs in the sketch plane that stand with one face against a face of the part could
@@ -21563,11 +21608,15 @@ fn named_pieces_of(
         let mut piece = ModelBody::new(name, p, made_by).with_lineage(lineage);
         piece.component = mb.component;
         // Every piece is in the whole's frame. `lineage::order_lumps` may then hand the first
-        // piece's body a later piece's name and mark, so the first carries the frame too.
+        // piece's body a later piece's name and mark, so the first carries the frame too. Where
+        // [`apply_piece_offset`] moves the later ones to another frame, it moves the body there.
         piece.source_transform = mb.source_transform.clone();
         piece.support_frame = mb.support_frame.clone();
         if k == 0 {
             piece.separated_from = mb.separated_from.clone();
+            // `stamp` restores the mark only of a body that was there before the feature. A piece the
+            // feature itself split off and splits again would go to the feature's component (#45169).
+            piece.transferred = mb.transferred;
         }
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
@@ -51691,7 +51740,8 @@ mod body_name_tests {
         assert_eq!((b.component, b.transferred, b.source_transform), (5, true, base.source_transform));
     }
 
-    /// A cut that splits a placed body leaves every piece in the body's frame, the first one too:
+    /// A cut that splits a placed body leaves every piece in the body's frame and marked as placed
+    /// there, the first one too, so a later cut of the same feature still finds it in its component:
     /// `lineage::order_lumps` can give the first piece's body a later piece's name and its
     /// `transferred` mark, and that body must then still carry the frame (#21156).
     #[test]
@@ -51700,7 +51750,7 @@ mod body_name_tests {
         let mut taken = std::collections::BTreeSet::new();
         let pieces = named_pieces_of(&base, vec![cube_at(0.0), cube_at(20.0)], &mut taken, 9, &[], &mut 0);
         let names: Vec<_> = pieces.iter().map(|p| (p.name.as_str(), p.feature, p.transferred)).collect();
-        assert_eq!(names, [("Base", 3, false), ("Base (1)", 9, true)]);
+        assert_eq!(names, [("Base", 3, true), ("Base (1)", 9, true)]);
         for p in &pieces {
             assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
