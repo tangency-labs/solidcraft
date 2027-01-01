@@ -505,6 +505,74 @@ pub struct ContactReadings {
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
     by_sectors: bool,
+    /// The corner identifications of this Boolean, observed without a geometry query.
+    glue_corners: GlueCorners,
+}
+
+/// The corners of one Boolean: the first try glues them as usual and only notes groups of
+/// definitions. After a refusal, a later try may keep an inconsistent group separate. The
+/// consistency query belongs to that later try, so it cannot spend the first try's budget or
+/// populate its geometry caches. A clone shares the observations with the Boolean's workers.
+#[derive(Clone, Debug, Default)]
+pub struct GlueCorners {
+    separate: bool,
+    met: Arc<AtomicU8>,
+}
+
+impl GlueCorners {
+    const GROUP: u8 = 1;
+    const SEPARATE: u8 = 2;
+
+    /// A later try, keeping only inconsistent groups with proved separate walls apart.
+    #[must_use]
+    pub fn separating() -> Self {
+        Self {
+            separate: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the first try met a group worth examining after a refusal. This is not a
+    /// geometric finding: only the later try asks whether its continuations are inconsistent.
+    #[must_use]
+    pub fn had_group(&self) -> bool {
+        self.met.load(Ordering::Relaxed) & Self::GROUP != 0
+    }
+
+    /// Whether the later try kept corners with proved separate wall supports apart.
+    #[must_use]
+    pub fn kept_separate(&self) -> bool {
+        self.met.load(Ordering::Relaxed) & Self::SEPARATE != 0
+    }
+
+    pub(crate) const fn separates(&self) -> bool {
+        self.separate
+    }
+
+    pub(crate) fn note_group(&self) {
+        self.met.fetch_or(Self::GROUP, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_separate(&self) {
+        self.met.fetch_or(Self::SEPARATE, Ordering::Relaxed);
+    }
+}
+
+impl ContactReadings {
+    /// These readings, observing the corner identifications of this Boolean in `corners`.
+    #[must_use]
+    pub fn with_glue_corners(self, corners: GlueCorners) -> Self {
+        Self {
+            glue_corners: corners,
+            ..self
+        }
+    }
+
+    /// The corner identifications of this Boolean.
+    #[must_use]
+    pub const fn glue_corners(&self) -> &GlueCorners {
+        &self.glue_corners
+    }
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -2007,6 +2075,34 @@ impl ZoneCrossings {
     /// Cuts them from here on, or not. Whether one was left uncut since this was last called.
     pub fn set_cut(&self, cut: bool) -> bool {
         self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
+/// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
+/// that was refused after such a chamfer was taken out is made again with them left in.
+#[derive(Debug, Default)]
+pub struct CurvedStrips {
+    taken_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl CurvedStrips {
+    /// Whether such chamfers are taken out.
+    #[must_use]
+    pub fn taken_out(&self) -> bool {
+        self.taken_out.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them out from here on, or not. Whether one was taken out since this was last called.
+    pub fn take_out(&self, take: bool) -> bool {
+        self.taken_out.set(take);
         self.met.replace(false)
     }
 }
@@ -4736,6 +4832,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
+    /// Not upstream (tangency-labs/solidcraft#38322): how a shell takes a chamfer beside curved
+    /// faces whose inset closes up.
+    pub curved_strips: CurvedStrips,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -4981,6 +5080,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -5190,6 +5290,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

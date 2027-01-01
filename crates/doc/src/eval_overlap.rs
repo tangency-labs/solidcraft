@@ -35,7 +35,7 @@ use super::{CacheEntry, EvalCache, FeatureResult, KeptSlot, ModelBody, ModelStat
 #[derive(Default)]
 pub(super) struct Saved {
     pub state: Arc<ModelState>,
-    pub reserved: std::collections::BTreeSet<String>,
+    pub reserved: crate::ReservedBodyNames,
     pub out_len: usize,
     pub reuse: bool,
     pub prev_fp: u64,
@@ -764,6 +764,7 @@ mod tests {
         let whole = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning: None,
             import_report: None,
             repair: None,

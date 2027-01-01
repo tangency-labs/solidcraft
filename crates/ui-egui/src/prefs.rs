@@ -21,7 +21,7 @@ pub const STORAGE_KEY: &str = "solidcraft.prefs";
 
 /// Keys inside `preferences` that hold personal libraries merged entry-by-entry across
 /// concurrent writes from two tabs (#33554).
-pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
+pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes", "weld_presets"];
 
 /// Most entries kept when merging a personal library array across concurrent writes.
 pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
@@ -9049,6 +9049,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
             ("viewport_analysis_status", json!(false), PAGE_GRAPHICS),
@@ -9793,6 +9794,15 @@ mod tests {
         let names: Vec<&str> = merged["preferences"]["hole_presets"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, ["Keep", "B", "A"], "{merged}");
         assert_eq!(merged["dark"], false, "tab B's scalar change is kept");
+
+        // Every personal library is merged so: each tab's weld preset is kept too.
+        for library in super::PERSONAL_LIBRARY_KEYS {
+            let tab = |name: &str| json!({"preferences": {*library: [{"name": name}]}}).to_string();
+            let none = json!({"preferences": {*library: []}}).to_string();
+            let merged: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&none), &tab("B"), Some(&tab("A")))).unwrap();
+            assert_eq!(merged["preferences"][*library], json!([{"name": "B"}, {"name": "A"}]), "{library}");
+        }
+        assert!(super::PERSONAL_LIBRARY_KEYS.contains(&"weld_presets"));
 
         // Deleting a record in one tab respects the deletion unless the other tab replaced it.
         let base2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}]}}).to_string();
@@ -16967,7 +16977,8 @@ mod ambient_occlusion_tests {
     }
 }
 
-/// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
+/// Manual edits are preserved and shown as Custom rather than claiming to match a preset. The looks of weld beads
+/// a preset also sets do not count.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
         (true, "normal", 1.0, _) => "default",
@@ -17307,6 +17318,25 @@ mod graphics_preset_tests {
             }
             assert_eq!(h.app.preferences.perspective_fov, 0.6);
         }
+    }
+
+    /// W66: choosing Performance draws weld beads plainly and Quality in full. A new user keeps both looks, and one
+    /// switched on again by hand stays on.
+    #[test]
+    fn the_performance_preset_draws_weld_beads_plainly() {
+        let mut h = crate::scenario::Harness::new();
+        let shown = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            (graphics_preset(p), p.weld_section_lines, p.process_textures)
+        };
+        assert_eq!(shown(&h), ("default", true, true), "the defaults keep both looks");
+        for (preset, on) in [("performance", false), ("quality", true), ("performance", false)] {
+            h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":preset}}));
+            assert_eq!(shown(&h), (preset, on, on));
+        }
+        h.app.preferences.process_textures = true;
+        h.frames(2);
+        assert_eq!(shown(&h), ("performance", false, true));
     }
 
     #[test]

@@ -2884,7 +2884,7 @@
     "ui.weld.notice.joints_lost": "Joints manquants exclus de la soudure : {count} ({why}). Le reste de la soudure est construit. Les joints réapparaissent avec leur pièce.",
     "ui.weld.notice.row_end_gap": "Un point en bout de rangée se trouve à {value} mm de l’extrémité de l’arête, en dessous du minimum de {passes} mm (1,25 d, {source}).",
     "ui.weld.notice.row_inset": "Les points de la rangée se trouvent à {value} mm du bord, en dessous du minimum de {passes} mm (1,25 d, {source}).",
-    "ui.weld.notice.row_past_joint": "Tronçons sur le joint de {length} mm : {built} sur {saved} enregistrés. Les autres commenceraient au-delà de son extrémité.",
+    "ui.weld.notice.row_past_joint": "Tronçons sur le joint {joint} (long de {length} mm) : {built} sur {saved} enregistrés. Les autres commenceraient au-delà de son extrémité.",
     "ui.weld.notice.row_spacing": "Les points de la rangée sont espacés de {value} mm, en dessous du minimum de {passes} mm (16 t, {source}).",
     "ui.weld.notice.stack_differs": "Le point {spot} traverse {sheets} ({count}T) et le point {first_spot} traverse {first} ({first_count}T).",
     "ui.weld.notice.stops_at_gap": "Le cordon s’interrompt à une discontinuité du joint (trou, découpe d’ajustement ou encoche). Il est construit en {stretches} tronçons d’une longueur totale de {length} mm.",
