@@ -120,6 +120,18 @@ struct Sweep {
     error: f64,
 }
 
+/// One meeting of a band's rim and its spline's boundary line. `order` keeps the old
+/// preference for vertices, then edges in loop order, when that preference is a clear seam.
+#[derive(Clone, Copy)]
+struct SplineMeeting {
+    across: f64,
+    rim: usize,
+    edge: u32,
+    parameter: f64,
+    vertex: Option<u32>,
+    order: usize,
+}
+
 /// The turns a loop makes round a surface periodic in u, v or both, counted sample by sample.
 pub(crate) struct Turns {
     periods: [Option<f64>; 2],
@@ -4598,15 +4610,8 @@ impl Assembly<'_> {
         if wound {
             return self.wound_band_seam(fi, la, lb, ax, eval, splits);
         }
-        if let Kind::Iso { start, .. } = ax.kind {
-            // Both loops start on the spline's boundary column, split there where they don't.
-            let i = self.seam_start(fi, la, start, ax, eval)?;
-            let j = self.seam_start(fi, lb, start, ax, eval)?;
-            *splits += 2;
-            if *splits > MAX_SPLITS {
-                return Err(format!("more than {MAX_SPLITS} edges split for seams"));
-            }
-            return self.join_by_seam(fi, la, lb, i, j, ax, eval);
+        if let Kind::Iso { .. } = ax.kind {
+            return self.spline_band_seam(fi, la, lb, ax, eval, splits);
         }
         // The seam must be an edge of the face as it stands: longer than its tolerance (an edge
         // no smaller than its tube, Edge 7), and meeting no other loop of the face (one it crossed
@@ -5140,10 +5145,123 @@ impl Assembly<'_> {
         crate::kernel::curves_apart(&[(&seam, [short - back, -short], self.tol)], &rims)
     }
 
+    /// Join a spline band's rims at neighbouring meetings along its boundary line. A rim can
+    /// meet the line repeatedly on one edge: choosing each rim's first meeting independently
+    /// can take the seam through the rim and outside the face. The global curve intersector
+    /// finds every meeting; their order along the line, not along either edge, decides which
+    /// pairs are clear of both rims. Fitted edges also keep their projected crossings. Other
+    /// loops are handled by the later seam completion as before. Of the clear pairs, keep the
+    /// existing vertex/edge preference.
+    fn spline_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
+        let Kind::Iso { start, line, dir } = &ax.kind else { return Err("a spline seam without its boundary line".into()) };
+        let across = 1 - dir;
+        let Some((lo, hi)) = eval.domain().range.get(across).copied().flatten() else {
+            return Err("a closed spline with no range across it".into());
+        };
+        let mut meetings = Vec::new();
+        for rim in [la, lb] {
+            let Some(Bound::Edges(es)) = self.faces.get(fi).and_then(|f| f.loops.get(rim)) else { return Err("loop reference".into()) };
+            for &u in es {
+                super::go_on()?;
+                let vertex = self.start(u)?;
+                if let Some(at) = self.seam_position(self.vpoint(vertex)?, *start, *dir, eval) {
+                    meetings.push(SplineMeeting { across: at, rim, edge: u.0, parameter: 0.0, vertex: Some(vertex), order: meetings.len() });
+                }
+            }
+            for &(e, _) in es {
+                super::go_on()?;
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                let mut roots = crate::kernel::curve_meetings(&edge.curve, edge.interval, line, [lo, hi], self.tol)?;
+                // Fitted edges need not meet the surface in 3D. Keep the projected crossings
+                // the reader already uses for them, alongside the geometric meetings. This
+                // changes neither their reach nor the projection walk's resolution.
+                for t in self.crossing_candidates(e, *dir, *start, ax.period, eval)?.into_iter().flatten() {
+                    let p = c.point(t).ok_or("edge point")?;
+                    let q = eval.project(p, None, f64::INFINITY).ok_or("a crossing off its surface")?;
+                    if let Some(at) = q.get(across) {
+                        roots.push([t, *at]);
+                    }
+                }
+                roots.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                for [mut t, at] in roots {
+                    super::go_on()?;
+                    let p = c.point(t).ok_or("edge point")?;
+                    // A meeting within the tolerance of an end uses that end's vertex, already
+                    // collected above; never make a tolerance-sized edge beside it.
+                    if edge.vertices.iter().any(|&v| self.vpoint(v).is_ok_and(|q| q.dist(p) <= self.tol)) {
+                        continue;
+                    }
+                    // Keep a meeting at a knot exactly at that knot, as `crossing` does. The
+                    // projection/intersection solve may put it a rounding to either side.
+                    if let BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } = &edge.curve {
+                        t = knots
+                            .iter()
+                            .copied()
+                            .filter(|&k| k > edge.interval[0] && k < edge.interval[1])
+                            .filter(|&k| edge.interval.iter().all(|&end| c.point(k).zip(c.point(end)).is_some_and(|(p, q)| p.dist(q) > self.tol)))
+                            .filter(|&k| c.point(k).is_some_and(|q| q.dist(p) <= self.tol && self.seam_position(q, *start, *dir, eval).is_some()))
+                            .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+                            .unwrap_or(t);
+                    }
+                    let clear = edge.interval.iter().all(|&end| c.point(t).zip(c.point(end)).is_some_and(|(p, q)| p.dist(q) > self.tol));
+                    if t > edge.interval[0] && t < edge.interval[1] && clear {
+                        meetings.push(SplineMeeting { across: at, rim, edge: e, parameter: t, vertex: None, order: meetings.len() });
+                    }
+                }
+            }
+        }
+        meetings.sort_by(|a, b| a.across.total_cmp(&b.across).then(a.order.cmp(&b.order)));
+        let pair = meetings
+            .iter()
+            .zip(meetings.iter().skip(1))
+            .filter(|(a, b)| a.rim != b.rim && a.across < b.across)
+            .map(|(a, b)| if a.rim == la { (*a, *b) } else { (*b, *a) })
+            .min_by_key(|(a, b)| (a.order, b.order))
+            .ok_or_else(|| unsupported("a spline band's rims with no neighbouring meetings on its boundary line"))?;
+        let mut vertices = Vec::new();
+        for at in [pair.0, pair.1] {
+            let vertex = match at.vertex {
+                Some(v) => v,
+                None => {
+                    *splits += 1;
+                    if *splits > MAX_SPLITS {
+                        return Err(format!("more than {MAX_SPLITS} edges split for seams"));
+                    }
+                    self.split_edge(at.edge, at.parameter)?
+                }
+            };
+            vertices.push(vertex);
+        }
+        let [a, b] = vertices.as_slice() else { return Err("two seam ends".into()) };
+        self.join_by_seam(fi, la, lb, self.use_at(fi, la, *a)?, self.use_at(fi, lb, *b)?, ax, eval)
+    }
+
+    /// The across-seam parameter of a point on the seam, using the same vertex reach as
+    /// `seam_start`: the file's tolerance or its own measured distance from the surface.
+    fn seam_position(&self, p: Vec3, start: f64, d: usize, eval: &SurfaceEval) -> Option<f64> {
+        let q = eval.project(p, None, f64::INFINITY)?;
+        let on = if d == 0 { [start, q[1]] } else { [q[0], start] };
+        let c = eval.point(on)?;
+        if c.dist(p) <= self.tol {
+            return q.get(1 - d).copied();
+        }
+        let foot = eval.point(q)?;
+        let reach = self.tol.max(foot.dist(p)).min(super::MAX_TOLERANCE);
+        if c.dist(foot) <= reach { q.get(1 - d).copied() } else { None }
+    }
+
     /// The parameter inside edge `e`'s interval where its curve reaches the value `target` of
     /// the surface's parameter `d` (0: u, an angle about the axis; 1: v), if it does, further
     /// than the tolerance from both of its ends.
     fn crossing(&self, e: u32, d: usize, target: f64, period: f64, eval: &SurfaceEval) -> R<Option<f64>> {
+        Ok(self.crossing_candidates(e, d, target, period, eval)?.into_iter().next().flatten())
+    }
+
+    /// The existing projection walk's candidates, including a rejected near-end crossing.
+    /// Keeping that rejection preserves `crossing`'s first-candidate semantics for its other
+    /// callers; spline bands need every candidate, not just the first one.
+    fn crossing_candidates(&self, e: u32, d: usize, target: f64, period: f64, eval: &SurfaceEval) -> R<Vec<Option<f64>>> {
         let edge = self.edges.get(e as usize).ok_or("edge reference")?;
         let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
         let [lo, hi] = edge.interval;
@@ -5155,7 +5273,9 @@ impl Assembly<'_> {
         let near = period / TAU;
         let n = 64;
         let mut prev: Option<(f64, f64)> = None;
+        let mut out = Vec::new();
         for k in 0..=n {
+            super::go_on()?;
             let t = lo + (hi - lo) * k as f64 / n as f64;
             let Some(x) = d(t) else { continue };
             if let Some((t0, x0)) = prev
@@ -5222,11 +5342,11 @@ impl Assembly<'_> {
                 // nearer an end would leave an edge no longer than its tolerance (the end vertex
                 // is then the one on the line, within the tolerance).
                 let clear = |end: f64| c.point(t).zip(c.point(end)).is_some_and(|(p, q)| p.dist(q) > self.tol);
-                return Ok((t > lo && t < hi && clear(lo) && clear(hi)).then_some(t));
+                out.push((t > lo && t < hi && clear(lo) && clear(hi)).then_some(t));
             }
             prev = Some((t, x));
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// The first edge of `es` that crosses the value `target` of the surface's parameter `d`
@@ -5352,21 +5472,8 @@ impl Assembly<'_> {
         // that distance of the vertex, too near it for a split. The seam starts on the line at
         // the vertex's place along it, the vertex's tolerance raised to cover the gap, as a new
         // edge's covers its ends.
-        let on_seam = |s: &Self, v: u32| -> R<bool> {
-            let p = s.vpoint(v)?;
-            let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(false) };
-            let on = if d == 0 { [start, q[1]] } else { [q[0], start] };
-            let Some(c) = eval.point(on) else { return Ok(false) };
-            if c.dist(p) <= s.tol {
-                return Ok(true);
-            }
-            // Measured on the surface: from the vertex's foot on it to the line.
-            let Some(foot) = eval.point(q) else { return Ok(false) };
-            let reach = s.tol.max(foot.dist(p)).min(super::MAX_TOLERANCE);
-            Ok(c.dist(foot) <= reach)
-        };
         for (k, u) in es.iter().enumerate() {
-            if on_seam(self, self.start(*u)?)? {
+            if self.seam_position(self.vpoint(self.start(*u)?)?, start, d, eval).is_some() {
                 return Ok(k);
             }
         }
@@ -6114,6 +6221,52 @@ mod tests {
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let ellipse = [(0.0, -8.0, 1.0), (5.0, -8.0, h), (5.0, 0.0, 1.0), (5.0, 8.0, h), (0.0, 8.0, 1.0)];
         assert!(!sheet(vec![0.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 1.0, 1.0], &ellipse, 8.0));
+    }
+
+    #[test]
+    fn geometric_seam_meetings_keep_two_crossings_inside_one_projection_bracket() {
+        // y=(t-a)(t-b), z=20t: a=129/256 and b=131/256 are both between 32/64
+        // and 33/64. The old 64 brackets see positive y at both ends, missing both.
+        let (a, b) = (129.0 / 256.0, 131.0 / 256.0);
+        let curve = BCurve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[10.0, a * b, 0.0], [10.0, a * b - 0.5 * (a + b), 10.0], [10.0, (1.0 - a) * (1.0 - b), 20.0]],
+        };
+        let line = BCurve::Spline { knots: vec![0.0, 0.0, 20.0, 20.0], points: vec![[10.0, 0.0, 0.0], [10.0, 0.0, 20.0]] };
+        let meetings = crate::kernel::curve_meetings(&curve, [0.0, 1.0], &line, [0.0, 20.0], 1e-7).unwrap();
+        assert_eq!(meetings.len(), 2, "{meetings:?}");
+        for root in [a, b] {
+            assert!(meetings.iter().any(|m| (m[0] - root).abs() < 1e-8 && (m[1] - 20.0 * root).abs() < 1e-7), "{root}: {meetings:?}");
+        }
+    }
+
+    #[test]
+    fn a_fitted_notch_edge_keeps_its_projected_seam_crossings() {
+        let profile = [[10.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0], [10.0, -10.0], [10.0, 0.0]];
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0],
+            v_knots: vec![0.0, 0.0, 20.0, 20.0],
+            points: profile.into_iter().map(|[x, y]| vec![[x, y, 0.0], [x, y, 20.0]]).collect(),
+        };
+        let eval = SurfaceEval::new(&surface).unwrap();
+        // The edge is ten file tolerances off the wall: it has no 3D meeting with the
+        // boundary column, but its feet on the wall cross it at t=1/4 and 3/4.
+        let curve = BCurve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: vec![[10.0001, 3.0, 18.0], [10.0001, -7.0 / 3.0, 44.0 / 3.0], [10.0001, -7.0 / 3.0, 34.0 / 3.0], [10.0001, 3.0, 8.0]],
+        };
+        let mut asm = Assembly::new(1e-5, None);
+        let a = asm.add_vertex([10.0001, 3.0, 18.0]).unwrap();
+        let b = asm.add_vertex([10.0001, 3.0, 8.0]).unwrap();
+        let (edge, _) = asm.add_edge(1, curve.clone(), [0.0, 1.0], [a, b]).unwrap();
+        let ax = spline_axis(&surface, &eval).unwrap().unwrap();
+        let Kind::Iso { line, .. } = ax.kind else { panic!("a closed spline's axis") };
+        assert!(crate::kernel::curve_meetings(&curve, [0.0, 1.0], &line, [0.0, 20.0], asm.tol).unwrap().is_empty());
+        let roots: Vec<f64> = asm.crossing_candidates(edge, 0, 0.0, 5.0, &eval).unwrap().into_iter().flatten().collect();
+        for root in [0.25, 0.75] {
+            assert!(roots.iter().any(|t| (t - root).abs() < 1e-8), "{root}: {roots:?}");
+        }
+        assert!((asm.crossing(edge, 0, 0.0, 5.0, &eval).unwrap().unwrap() - 0.25).abs() < 1e-8);
     }
 
     #[test]
