@@ -6456,6 +6456,11 @@ pub struct SimpleShell {
 /// before: a hollow without the chamfer need not close where one with it does. That shell, or its
 /// refusal, stands.
 ///
+/// (not upstream, solidcraft#45501) One that is still refused, of a body with flat walls split on
+/// one plane, is made of the body with those joined
+/// ([`super::open_splits::join_flat_walls`]), and kept only where no hollow is lost and no wall is
+/// thinner than asked.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6468,6 +6473,41 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    match shell_with_or_without_strips(kernel, original, options, faces) {
+        Err(e) if !e.is_cancelled() => {
+            shell_joining_flat_walls(kernel, original, options, faces, e)
+        }
+        r => r,
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell that was `refused`, of the body with its walls
+/// on one plane joined ([`super::open_splits::join_flat_walls`]); that refusal where there are
+/// none, and where this shell is refused too, lost a hollow or has a wall thinner than asked.
+fn shell_joining_flat_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    if !options.offset.extend_convex_edges
+        || super::open_splits::flat_splits(kernel, original, faces)?.is_empty()
+    {
+        return Err(refused);
+    }
+    let again = shell_trying_clearances(kernel, original, options, faces, OpenSplits::FlatWalls);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell with the chamfers beside curved faces that close
+/// up in its inset left out of it, and made again with them in where that one does not stand.
+fn shell_with_or_without_strips(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.curved_strips.take_out(true);
     let made = shell_or_completed(kernel, original, options, faces);
     if !kernel.curved_strips.take_out(false) {
@@ -7443,8 +7483,16 @@ fn run_shell_offset_closing(
         }
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
-        let joined = splits != OpenSplits::Apart
-            && super::open_splits::join(kernel, &mut source, &mut open, t)?;
+        let joined = match splits {
+            OpenSplits::Apart => false,
+            OpenSplits::Joined | OpenSplits::Completed => {
+                super::open_splits::join(kernel, &mut source, &mut open, t)?
+            }
+            // (solidcraft#45501) flat walls on one plane, where a corner parts beside their split
+            OpenSplits::FlatWalls => {
+                super::open_splits::join_flat_walls(kernel, &mut source, &open)?
+            }
+        };
         let trims = super::cap_trims::defer(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
