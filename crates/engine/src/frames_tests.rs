@@ -2990,12 +2990,15 @@ fn a_fixed_plane_goes_by_the_named_placement_of_a_nested_part() {
 /// The same part in an assembly placed twice, edited in the second, turned placement: the body's name
 /// and a plane given by name are both read there, so the part's own XY splits it as in the first one
 /// (#46106). The block is 40 x 30 x 20 mm from 5 mm below XY: 6000 and 18000 mm³, and 8400 and 15600
-/// by the part's own plane 2 mm higher.
+/// by the part's own plane 2 mm higher. So it does where the assembly splits it, and where the split is
+/// edited after a later feature has removed the body.
 #[test]
 fn a_named_plane_goes_with_the_named_body_in_the_active_placement_of_a_nested_part() {
     for second in [false, true] {
-        for (plane, halves) in [("XY", [6_000.0, 18_000.0]), ("Mid", [8_400.0, 15_600.0])] {
-            let case = format!("{plane}, second placement active: {second}");
+        for (active, plane, halves) in
+            [("part", "XY", [6_000.0, 18_000.0]), ("part", "Mid", [8_400.0, 15_600.0]), ("assembly", "XY", [6_000.0, 18_000.0])]
+        {
+            let case = format!("{plane}, {active} active, in its second placement: {second}");
             let mut s = Session::default();
             let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}))["component"].clone();
             let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
@@ -3006,16 +3009,25 @@ fn a_named_plane_goes_with_the_named_body_in_the_active_placement_of_a_nested_pa
             run(&mut s, "component.activate", json!({"component": "root"}));
             let copy = run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
             run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
-            let path = [if second { copy } else { first }, inner];
-            run(&mut s, "component.activate", json!({"component": part, "occurrence": inner, "path": path}));
-            run(&mut s, "solid.split_body", json!({"body": "Block", "plane": plane}));
+            let outer = if second { copy } else { first };
+            if active == "part" {
+                run(&mut s, "component.activate", json!({"component": part, "occurrence": inner, "path": [outer, inner]}));
+            } else {
+                run(&mut s, "component.activate", json!({"component": sub, "occurrence": outer, "path": [outer]}));
+            }
+            let split = json!({"body": "Block", "plane": plane});
+            let id = run(&mut s, "solid.split_body", split.clone())["feature"].as_u64().unwrap();
             let st = s.model.state();
             let mut volumes: Vec<f64> = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
             volumes.sort_by(f64::total_cmp);
             assert!(volumes.len() == 2 && volumes.iter().zip(halves).all(|(a, b)| (a - b).abs() < 1e-3), "{case}: {volumes:?}");
             // The split keeps the plane itself, not a copy of where it was.
-            let kind = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
-            assert!(kind["plane"]["plane"].is_null(), "{case}: {kind}");
+            let kind = |s: &Session| serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            let saved = kind(&s);
+            assert!(saved["plane"]["plane"].is_null(), "{case}: {saved}");
+            run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.split_body", "params": split}));
+            assert_eq!(kind(&s), saved, "{case}, edited with the body removed later");
         }
     }
 }

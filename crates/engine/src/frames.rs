@@ -677,6 +677,8 @@ fn body_distance(b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<f64> {
 struct Mapper<'a> {
     /// The session the body frames are read from (only when a pick needs them).
     s: &'a Session,
+    /// For an edit, the model its feature is made on: a later feature may have removed the body.
+    input: Option<&'a solidcraft_doc::ModelState>,
     /// The placed model the picks are on.
     world: &'a solidcraft_doc::ModelState,
     f: Frames,
@@ -1104,17 +1106,20 @@ impl Mapper<'_> {
         self.first
     }
 
-    /// The frame of the active component's own body `body` in the placement being edited, where the
-    /// command gives the body by name alone. A plane given by name is read in that placement, so the
-    /// body is taken there too: in a part placed twice, `Block` and `XY` belong together whichever
-    /// placement is active, although `Block` is also the name the first one is shown by.
+    /// The frame of body `body` (by its own name) in the placement being edited, its own or that of a
+    /// part inside it, where the command gives the body by name alone. A plane given by name is read in
+    /// that placement, so the body is taken there too: in a part placed twice, `Block` and `XY` belong
+    /// together whichever placement is active, although `Block` is also the name the first one is shown by.
     fn active_body_frame(&self, body: Option<&str>) -> Option<Mat> {
         if !self.by_name {
             return None;
         }
-        let st = self.s.model.state();
-        let b = st.body(body?)?;
-        (self.s.doc.model_body_component(b) == self.s.active_component).then(|| self.s.placed_document().placed_body_frame(b, &self.f.active))
+        let body = body?;
+        let live = self.s.model.state();
+        let inside = self.s.active_path();
+        let mut frames = self.s.placed_document().body_frames_with_source(self.input.unwrap_or(&live));
+        frames.retain(|(_, own, _, path, _)| own == body && path.starts_with(&inside));
+        frames.iter().find(|(shown, ..)| shown == body).or_else(|| frames.first()).map(|(.., m)| *m)
     }
 
     /// A direction in `frame`'s local axes.
@@ -2611,6 +2616,7 @@ fn map_local_with_input(
     };
     let mut m = Mapper {
         s,
+        input,
         world,
         f: command_frames,
         first,
