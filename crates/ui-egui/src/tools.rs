@@ -16,6 +16,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "construct.plane.best_fit",
+            reason: "takes its points as parameters, and has no button or dialog yet",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.graphics.read",
             reason: "searches the text of an imported STEP file and returns the evidence",
         })
@@ -125,6 +131,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "mesh.check",
+            reason: "it only reads the mesh and returns a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "measurement.add",
             reason: "keeps a measurement of the items given",
         })
@@ -151,6 +163,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "browser.toggle_bodies",
             reason: "hides or shows every body at once and takes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.list",
+            reason: "lists files in an allowed folder and never opens a tool",
         })
     },
     || {
@@ -211,6 +229,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.same_surface",
             reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.own_grants",
+            reason: "tells a running plugin what the user approved for it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.undo_own",
+            reason: "a running plugin asks for its own last step to be undone",
         })
     },
     || {

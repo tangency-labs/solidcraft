@@ -26,8 +26,8 @@ use crate::params::{
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletEditParams, FilletEditResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS,
-    MAX_OFFSET_CURVES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams,
-    OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SpatialMoveParams,
+    MAX_OFFSET_CURVES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetEnds,
+    OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SpatialMoveParams,
     TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult, UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -116,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "direction?: one_side|symmetric (default one_side) or symmetric?: bool (the same distance each way; no `side`, whose job it takes over), ",
             "distance2?: positive length expression (Two Sides: an independent distance the other way, as for `solid.extrude`). Each side is its own offset association, listed in `sides`; flip?: bool reverses the primary side; `param`/`param2` name the driving dimensions; ",
             "instances?: whole number or unitless expression, 1…100 (default 1): each instance after the first offsets the instance before it by the same distance again, so instance n stands n distances from the curves picked. Every instance of a side is driven by that side's own dimension, and each entry of `sides` names its `instance`; an instance the shape cannot take refuses the whole command; ",
-            "free_ends?: bool (default false): let the ends of an open line or arc chain slide along the offset while keeping its distance; construction?: bool (default false): the offset curves are construction geometry",
+            "free_ends?: bool (default false): let the ends of an open line or arc chain slide along the offset while keeping its distance; ends?: open|line|arc (default open): close both ends of each open chain with straight lines or half circles, listed in `ends` and last in `curves`. One side is joined to the curves picked, two sides to each other; with `instances`, the outermost offset is joined; construction?: bool (default false): the offset curves are construction geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -1030,11 +1030,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let mut cuts = Vec::new();
+    let on_lines = cut_notes::Watch::of(s, sketch);
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
-        let pieces_watch = cut_notes::watch(sk, doc, sketch);
+        let whole = on_lines.sketch(sk, doc);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let (ci, released) = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), live_driven.as_ref(), ci, at, cmd)?;
@@ -1047,7 +1048,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
             cuts.push((cut, pieces));
-            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
+            warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -1856,11 +1857,12 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let mut followed = Vec::new();
+    let on_lines = cut_notes::Watch::of(s, sketch);
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
-        let pieces_watch = cut_notes::watch(sk, doc, sketch);
+        let whole = on_lines.sketch(sk, doc);
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
@@ -1874,7 +1876,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             for gone in cuts.iter().flat_map(|(_, pieces)| pieces).filter(|p| !before_ids.contains(*p) && sk.curve_index(p).is_none()) {
                 doc.follow_split_curve(sketch, gone, &[]);
             }
-            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
+            warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         followed = cuts;
@@ -1983,11 +1985,12 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
         return Ok(None);
     }
     let live_driven = measured_now(s);
+    let on_lines = cut_notes::Watch::of(s, Some(id));
     let preview = super::sketch::preview_edit(s, p, cmd, |sk, doc| {
-        let watch = cut_notes::watch(sk, doc, Some(id));
+        let whole = on_lines.sketch(sk, doc);
         let mut cuts = Vec::new();
         let trims = trim_along(sk, &mut TrimDoc::Preview(doc), live_driven.as_ref(), &mut cuts, path, cmd)?;
-        let notes = cut_notes::notes(doc, watch.as_ref(), sk, &cuts);
+        let notes = on_lines.preview(doc, whole.as_ref(), sk, &cuts);
         Ok(solve_reads_only(sk, &kept).then_some((trims, notes)))
     })?;
     Ok(preview.map(|(((trimmed, removed, skipped), warnings), info)| TrimPathResult {
@@ -2074,10 +2077,11 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let mut cuts = Vec::new();
+    let on_lines = cut_notes::Watch::of(s, sketch);
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
-        let pieces_watch = cut_notes::watch(sk, doc, sketch);
+        let whole = on_lines.sketch(sk, doc);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
@@ -2256,7 +2260,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
             cuts.push((cut, pieces));
-            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
+            warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
@@ -7093,6 +7097,95 @@ fn offset_ladder(
     Ok((sides, sources, strays))
 }
 
+/// The curves that close an offset's ends, and the constraints that hold them there.
+#[derive(Default)]
+struct Caps {
+    curves: Vec<usize>,
+    constraints: Vec<String>,
+}
+
+/// The two free ends of the open chain `ids` form, each as its curve and end point. `None` for a
+/// closed chain, a circle or an infinite line. Ends join as in [`chain`]: at one point or at most
+/// [`ENDPOINT_JOIN`] apart.
+fn chain_ends(sk: &Sketch, ids: &[String]) -> Option<[(usize, usize); 2]> {
+    let mut all = Vec::new();
+    // A picked curve can be listed twice.
+    for id in ids.iter().collect::<std::collections::BTreeSet<_>>() {
+        let c = sk.curve_index(id)?;
+        let curve = sk.curves.get(c)?;
+        if curve.infinite {
+            return None;
+        }
+        // A closed curve among them has no ends of its own.
+        if let Some((a, b)) = curve.kind.ends() {
+            all.extend([(c, a, sk.point(a)?), (c, b, sk.point(b)?)]);
+        }
+    }
+    let free = |i: usize, q: Vec2| !all.iter().enumerate().any(|(k, (_, _, other))| k != i && other.dist(q) <= ENDPOINT_JOIN);
+    let mut ends = all.iter().enumerate().filter(|(i, (_, _, q))| free(*i, *q)).map(|(_, (c, p, _))| (*c, *p));
+    let found = [ends.next()?, ends.next()?];
+    ends.next().is_none().then_some(found)
+}
+
+/// Close both ends of one open chain: each end of `outer`'s one side to the chain's own end, or
+/// the ends of its two sides to each other. `outer` holds each side's curves and how far they
+/// stand from the chain.
+fn close_offset_ends(sk: &mut Sketch, cmd: &str, sources: &[String], outer: &[(Vec<String>, f64)], ends: OffsetEnds, caps: &mut Caps) -> Result<()> {
+    let Some(from) = chain_ends(sk, sources) else { return Ok(()) };
+    let short =
+        || bad(cmd, "the offset does not reach both ends of the curves, so they can't be closed: use a smaller distance, or leave the ends open");
+    let at = |sk: &Sketch, p: usize| sk.point(p).ok_or_else(short);
+    let mut joined = [Vec::new(), Vec::new()];
+    for (curves, distance) in outer {
+        let [mut a, mut b] = chain_ends(sk, curves).ok_or_else(short)?;
+        // How far a pair of ends is from standing straight across from the chain's.
+        let miss = |sk: &Sketch, x: usize, y: usize| -> Result<f64> {
+            let off = |p: usize, q: usize| Ok::<_, crate::EngineError>((at(sk, p)?.dist(at(sk, q)?) - distance).abs());
+            Ok(off(from[0].1, x)?.max(off(from[1].1, y)?))
+        };
+        if miss(sk, b.1, a.1)? < miss(sk, a.1, b.1)? {
+            (a, b) = (b, a);
+        }
+        if miss(sk, a.1, b.1)? > (distance * 1e-4).max(TOL * 10.0) {
+            return Err(short());
+        }
+        joined[0].push(a);
+        joined[1].push(b);
+    }
+    for (own, mut pair) in from.into_iter().zip(joined) {
+        if pair.len() == 1 {
+            pair.push(own);
+        }
+        let [(curve, p), (facing, q)] = pair[..] else { return Err(short()) };
+        let (a, b) = (at(sk, p)?, at(sk, q)?);
+        if ends == OffsetEnds::Line {
+            caps.curves.push(sk.add_line_pts(p, q, None)?);
+            continue;
+        }
+        // The half circle goes round on the side the chain does not come from.
+        let shown = sk.polyline(own.0);
+        let end = at(sk, own.1)?;
+        let inside = match (shown.first(), shown.last()) {
+            (Some(first), Some(last)) if first.dist(end) <= last.dist(end) => shown.get(1),
+            _ => shown.len().checked_sub(2).and_then(|i| shown.get(i)),
+        };
+        let left = cad_geom::polyline::segment_side(*inside.ok_or_else(short)?, a, b) > 0.0;
+        let centre = a.lerp(b, 0.5);
+        let arc =
+            if left { sk.add_arc(centre, a, b, [None, Some(p), Some(q)], None)? } else { sk.add_arc(centre, b, a, [None, Some(q), Some(p)], None)? };
+        caps.curves.push(arc);
+        // Its ends are the offset's; the tangency holds its centre halfway between them.
+        caps.constraints.push(add_c(sk, ConstraintKind::Tangent { a: curve, b: arc })?);
+        // An offset's free end could slide past the end it faces and leave a kink there: the
+        // tangency at that end too keeps the arc a half circle, and the two ends together. An
+        // offset that places its ends itself (always so for a spline) needs none.
+        if sk.offset_pinned_point_curve(p).is_none() {
+            caps.constraints.push(add_c(sk, ConstraintKind::Tangent { a: facing, b: arc })?);
+        }
+    }
+    Ok(())
+}
+
 fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
     let mut others: Vec<&str> = doc
         .features
@@ -7146,6 +7239,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`symmetric` offsets both sides, so `side` has no side left to pick: drop one of them"));
     }
     let instances = offset_instances(s, p, cmd)?;
+    let ends = OffsetEnds::read(p).map_err(|why| bad(cmd, why))?.unwrap_or_default();
     for key in ["param", "param2"] {
         if p.get(key).is_some_and(|value| !value.is_null() && !value.is_string()) {
             return Err(bad(cmd, format!("`{key}` must be a parameter name (a string)")));
@@ -7160,7 +7254,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`param` and `param2` must be different names"));
     }
     let live_driven = measured_now(s);
-    let ((sides, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
+    let ((sides, caps, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
         super::sketch_group::refuse_members(sk, &ids, cmd)?;
         sk.refresh_offsets()?;
         for id in &ids {
@@ -7195,6 +7289,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         let mut chains = 0;
+        let mut open_chains = Vec::new();
         while !pending.is_empty() {
             if chains == MAX_OFFSET_CHAINS {
                 return Err(bad(cmd, format!("`curves` form more than {MAX_OFFSET_CHAINS} separate chains; offset them in smaller groups")));
@@ -7209,6 +7304,10 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             if pending.len() == before {
                 return Err(bad(cmd, "offset did not consume its source selection"));
             }
+            if ends != OffsetEnds::Open {
+                let outer = group.iter().filter(|(instance, _)| *instance == instances);
+                open_chains.push((sources, outer.map(|(n, side)| (side.curves.clone(), side.distance.abs() * *n as f64)).collect::<Vec<_>>()));
+            }
             sides.extend(group);
         }
         if bool_(p, "free_ends").unwrap_or(false) {
@@ -7219,6 +7318,16 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         // The line that only touches its neighbour in the middle is snapped onto that
         // neighbour's offset here, once both exist, whichever was built first.
         sk.refresh_offsets()?;
+        // The ends are closed last, where the offsets are final (#14925).
+        let mut caps = Caps::default();
+        for (sources, outer) in &open_chains {
+            close_offset_ends(sk, cmd, sources, outer, ends, &mut caps)?;
+        }
+        if ends != OffsetEnds::Open && caps.curves.is_empty() {
+            return Err(bad(cmd, "a closed outline has no ends to close: leave the ends open"));
+        }
+        mark_construction(sk, &caps.curves, p);
+        let caps = (ids_of(sk, &caps.curves), caps.constraints);
         // Construction offsets (#29333). A rebuild keeps a live output's line type. An output
         // with no curve yet (a corner arc a smaller distance brings back) takes its role's
         // flags, so the roles of these offsets are construction too.
@@ -7239,10 +7348,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         let param = used(&param).then_some(param);
         let param2 = param2.filter(|name| used(name));
         doc.params.retain(|p| !made.contains(&p.name) || param.as_ref() == Some(&p.name) || param2.as_ref() == Some(&p.name));
-        Ok((sides, param, param2))
+        Ok((sides, caps, param, param2))
     })?;
-    let curves: Vec<String> = sides.iter().flat_map(|(_, side)| side.curves.iter().cloned()).collect();
-    let constraints: Vec<String> = sides.iter().flat_map(|(_, side)| side.constraints.iter().cloned()).collect();
+    let (ends, held) = caps;
+    let curves: Vec<String> = sides.iter().flat_map(|(_, side)| side.curves.iter()).chain(&ends).cloned().collect();
+    let constraints: Vec<String> = sides.iter().flat_map(|(_, side)| side.constraints.iter()).chain(&held).cloned().collect();
     let each: Vec<OffsetSide> = sides
         .iter()
         .map(|(instance, side)| OffsetSide {
@@ -7263,6 +7373,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         OffsetResult {
             curves,
+            ends,
             constraints,
             sketch: info,
             sides: each,

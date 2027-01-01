@@ -2214,7 +2214,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
         let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) });
+        let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) };
+        if let Some(first) = continuing {
+            entry.by_pick = first.by_pick.clone();
+        }
+        s.sketch_entry = Some(entry);
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2247,6 +2251,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        by_pick: std::sync::Arc::new(s.counted_with_a_body_per_pick()),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2311,12 +2316,16 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
-        // design with the older counter (#30199).
+        // design with the older counter (#30199). In an older design Create Sketch also marks the
+        // features whose bodies are named by pick from then on (#42077).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
-                || (doc.next_id < entry.doc.next_id && {
+                || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
+                    for f in &mut raised.features {
+                        f.names_by_pick |= entry.doc.feature(f.id).is_some_and(|marked| marked.names_by_pick);
+                    }
                     raised == *entry.doc
                 })
         };
@@ -2392,6 +2401,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
+            let marker = marker_in(marker, &entry.doc, &s.doc);
             restore_history_marker(s, marker);
         }
         s.selection.clear();
@@ -2450,20 +2460,35 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
     // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
-    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
-    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, entry, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry, marker);
+}
+
+/// The place `marker` in the timeline of the design `entered` for an edit, in `now`: a Break or Trim adds a
+/// Rotate step for a new piece of a frame member right after the member's own (#42978).
+fn marker_in(marker: Option<usize>, entered: &solidcraft_doc::Document, now: &solidcraft_doc::Document) -> Option<usize> {
+    let mut marker = marker?;
+    if now.features.len() != entered.features.len() {
+        let known: std::collections::HashSet<u64> = entered.features.iter().map(|f| f.id).collect();
+        for (at, _) in now.features.iter().enumerate().filter(|(_, f)| !known.contains(&f.id)) {
+            if at <= marker {
+                marker = marker.saturating_add(1);
+            }
+        }
+    }
+    Some(marker)
 }
 
 /// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
 /// (and further-future model redo steps built on it) whose open patterned seed cannot close
 /// cleanly so Redo can never restore a detached pattern copy.
-fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, entry: &SketchEntry, marker: Option<usize>) {
     let mut poisoned_model = false;
     let mut keep = vec![true; redo.len()];
     for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
         if poisoned_model && step.part.is_none() {
             *retain = false;
-        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+        } else if step.active_sketch == Some(entry.sketch) && !complete_edit_step(step, entry, marker) {
             *retain = false;
             poisoned_model = true;
         }
@@ -2478,10 +2503,10 @@ fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Opt
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
+fn complete_edit_step(step: &mut crate::Snapshot, entry: &SketchEntry, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
-    doc.marker = marker.filter(|m| *m < doc.features.len());
+    doc.marker = marker_in(marker, &entry.doc, doc).filter(|m| *m < doc.features.len());
     // A drawing step restores only its drawing, never this model sketch.
     if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
         return false;
@@ -2504,7 +2529,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     let mut before = (*entry.doc).clone();
     before.marker = marker.filter(|m| *m < before.features.len());
     let mut after = (*s.doc).clone();
-    after.marker = marker.filter(|m| *m < after.features.len());
+    after.marker = marker_in(marker, &entry.doc, &after).filter(|m| *m < after.features.len());
     let section = s.undo.get(start..).unwrap_or_default().iter().find_map(|snap| snap.section.clone()).filter(|was| *was != s.section_state());
     let changed = before != after
         || entry.pending_moves != s.pending_moves
@@ -2518,6 +2543,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             id: crate::StepId::next(),
             label: "Edit Sketch".into(),
             steps: folded_steps,
+            plugin_owner: None,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -2542,7 +2568,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     }
     // Redo of a step undone while editing must not reopen a finished temporary rollback or
     // normalize an unclosable open patterned seed into a detached pattern.
-    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+    complete_redo_steps(&mut s.redo, entry, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4233,7 +4259,7 @@ fn constrain(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) 
             return Err(bad(cmd, PROJECTED_ONLY));
         }
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let order = entity_order(sk, p);
         let id = add_c(sk, k)?;
         residual = residual_of(sk, &id);
@@ -4911,7 +4937,13 @@ fn direction_conflicts(sk: &Sketch, new: &[String]) -> Vec<String> {
 
 /// Degrees of freedom of a sketch as it is.
 pub(super) fn dof_now(sk: &Sketch) -> usize {
-    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None).dof
+    freedom_now(sk).dof
+}
+
+/// The solve report of a sketch as it is, with its freedoms counted: what [`redundancy`] compares
+/// an edit with.
+pub(super) fn freedom_now(sk: &Sketch) -> SolveReport {
+    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None)
 }
 
 /// A constraint just added that removes no degree of freedom (`before` → the edit's `info`) is
@@ -4924,7 +4956,7 @@ pub(super) fn redundancy(
     s: &Session,
     p: &Value,
     cmd: &str,
-    before: Option<usize>,
+    before: Option<SolveReport>,
     info: &Value,
     residual: Option<f64>,
     cid: &str,
@@ -4932,7 +4964,7 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
+    if a < b.dof || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) || firms_a_touch(s, p, cmd, &b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
@@ -4948,6 +4980,20 @@ fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
     let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
     sk.constraints.retain(|c| c.id != cid);
     Some(dof_now(&sk))
+}
+
+/// Whether the target sketch now holds firmly what it held only by a touch `before` the edit: the
+/// tangent at a line's end that just touches a circle takes away no degree of freedom, but without
+/// it the end drifts along the circle when a size changes (#43692). A constraint that was there
+/// already changes nothing.
+fn firms_a_touch(s: &Session, p: &Value, cmd: &str, before: &SolveReport) -> bool {
+    if before.touching == 0 {
+        return false;
+    }
+    sketch_store::read_for_command(s, p, cmd).is_ok_and(|sk| {
+        let now = freedom_now(&sk);
+        now.ok() && now.unheld() < before.unheld()
+    })
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -5272,12 +5318,12 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     enum Outcome {
-        Added(String, Option<usize>, Option<f64>),
+        Added(String, Option<f64>),
         Existing(String),
         Merged(String),
     }
 
-    let mut before_dof = None;
+    let mut before_edit = None;
     let mut residual = None;
     let (outcome, info) = edit(s, p, cmd, true, |sk, _| {
         let k = pick(sk)?;
@@ -5307,7 +5353,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(Outcome::Existing(existing.id.clone()));
         }
         let rep = solve(&mut sk.clone());
-        before_dof = Some(rep.dof);
+        before_edit = Some(rep.clone());
         let order = entity_order(sk, p);
         let used_by_curve = |sk: &Sketch, idx: usize| sk.curves.iter().any(|c| c.kind.uses(idx));
         let merge_pair = match k {
@@ -5327,13 +5373,13 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             // Solve once with the temporary constraint so `survive` sits at the solved position,
             // but keep an explicit Coincident constraint when it is redundant so callers see `redundant: true`.
             let after_rep = solve(sk);
-            let is_redundant = holds && before_dof == Some(after_rep.dof);
+            let is_redundant = holds && rep.dof == after_rep.dof;
             if !is_redundant && let Some(surviving) = merge_points(sk, survive, remove) {
                 let point_id = sk.points.get(surviving).map(|pt| pt.id.clone()).unwrap_or_default();
                 return Ok(Outcome::Merged(point_id));
             }
         }
-        Ok(Outcome::Added(id, before_dof, residual))
+        Ok(Outcome::Added(id, residual))
     })?;
 
     match outcome {
@@ -5343,8 +5389,8 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         Outcome::Existing(constraint) => {
             reply(cmd, CoincidentResult { made: CoincidentMade::Existing { constraint, existing: true, sketch: info }, param_warnings: Vec::new() })
         }
-        Outcome::Added(id, before, res) => {
-            let by = redundancy(s, p, cmd, before, &info, res, &id)?;
+        Outcome::Added(id, res) => {
+            let by = redundancy(s, p, cmd, before_edit, &info, res, &id)?;
             let made = constrained(p, cmd, id, info, by)?;
             reply(cmd, CoincidentResult { made: CoincidentMade::Added(made), param_warnings: Vec::new() })
         }
@@ -5494,7 +5540,7 @@ fn tangent_at_end(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let mut residual = None;
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let (pa, pb) = (tangent_end(sk, p, "a"), tangent_end(sk, p, "b"));
         let ca = if pa.is_none() { Some(line_or_axis_ref(sk, p.get("a"), cmd, "a")?) } else { None };
         let cb = if pb.is_none() { Some(line_or_axis_ref(sk, p.get("b"), cmd, "b")?) } else { None };
@@ -6492,7 +6538,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
-        before = Some(dof_now(sk));
+        before = Some(freedom_now(sk));
         let ents: Vec<String> = ents
             .iter()
             .map(|r| -> Result<String> {

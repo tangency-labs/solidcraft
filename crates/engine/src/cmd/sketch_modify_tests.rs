@@ -7761,6 +7761,158 @@ fn free_offset_ends_determine_when_a_corner_collapses() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// `ends` closes an open offset with lines or half circles that follow the distance (#14925).
+#[test]
+fn an_offsets_ends_close_with_lines_or_arcs() {
+    let area = |ends: &str, more: Value| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["src"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["src"], "fixed": true}));
+        let mut p = json!({"curves": ["src"], "distance": 4, "param": "wall", "ends": ends});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = run(&mut s, "sketch.offset", p);
+        assert_eq!(r["ends"].as_array().unwrap().len(), 2, "{r}");
+        assert_eq!(r["sketch"], json!({"solved": true, "dof": 0}), "{r}");
+        let first: f64 = profiles(&s).iter().sum();
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": "6 mm"}));
+        (first, profiles(&s).iter().sum::<f64>())
+    };
+    let round = |d: f64| std::f64::consts::PI * d * d / 4.0;
+    for (ends, more, want) in [
+        ("line", json!({}), (80.0, 120.0)),
+        ("line", json!({"symmetric": true}), (160.0, 240.0)),
+        ("line", json!({"instances": 2}), (160.0, 240.0)),
+        ("line", json!({"distance2": 1}), (100.0, 140.0)),
+        ("arc", json!({"symmetric": true}), (160.0 + round(8.0), 240.0 + round(12.0))),
+        ("arc", json!({}), (80.0 + round(4.0), 120.0 + round(6.0))),
+        ("arc", json!({"flip": true}), (80.0 + round(4.0), 120.0 + round(6.0))),
+        ("arc", json!({"distance2": 1}), (100.0 + round(5.0), 140.0 + round(7.0))),
+    ] {
+        let got = area(ends, more.clone());
+        assert!((got.0 - want.0).abs() < 1e-4 && (got.1 - want.1).abs() < 1e-4, "{ends} {more}: {got:?}, not {want:?}");
+    }
+}
+
+#[test]
+fn an_offsets_ends_close_on_chains_arcs_and_splines() {
+    for (id, p) in [
+        ("sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [10, 6], "end": [20, 0]})),
+        ("sketch.spline.fit_point", json!({"points": [[0, 0], [20, 10], [40, 0], [60, 8]]})),
+    ] {
+        for ends in ["line", "arc"] {
+            for symmetric in [false, true] {
+                let mut s = new_sketch();
+                let made = run(&mut s, id, p.clone());
+                let r = run(
+                    &mut s,
+                    "sketch.offset",
+                    json!({"curves": [made["curves"][0]], "distance": 2, "symmetric": symmetric, "ends": ends, "param": "wall"}),
+                );
+                assert_eq!(r["ends"].as_array().map(Vec::len), Some(2), "{id} {ends}: {r}");
+                // One side closes with its source, two sides with each other.
+                let sources = made["curves"].as_array().unwrap().iter().filter(|_| !symmetric);
+                let curves: Vec<String> = sources.chain(r["curves"].as_array().unwrap()).map(|c| c.as_str().unwrap().to_string()).collect();
+                assert_closed_offset(&sketch(&s), &curves);
+                let before: f64 = profiles(&s).iter().sum();
+                run(&mut s, "parameters.change", json!({"name": "wall", "expression": "3 mm"}));
+                assert_closed_offset(&sketch(&s), &curves);
+                let after: f64 = profiles(&s).iter().sum();
+                assert!(before > 1.0 && after > before * 1.4, "{id} {ends} {symmetric}: {before} then {after}");
+            }
+        }
+    }
+}
+
+/// Half circles on one side of an offset leave the picked curve where it is when the distance
+/// changes, also with nothing holding it (#14925).
+#[test]
+fn an_offsets_half_circles_leave_a_free_source_in_place() {
+    for (id, p) in [
+        ("sketch.line", json!({"points": [[5, 5], [35, 12]]})),
+        ("sketch.line", json!({"points": [[5, 5], [35, 12], [30, 40]]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [10, 6], "end": [20, 0]})),
+        ("sketch.spline.fit_point", json!({"points": [[0, 0], [20, 10], [40, 0], [60, 8]]})),
+    ] {
+        for flip in [false, true] {
+            let mut s = new_sketch();
+            let made = run(&mut s, id, p.clone());
+            let shape = json!({"curves": [made["curves"][0]], "distance": 2, "flip": flip, "ends": "arc", "param": "wall"});
+            let r = run(&mut s, "sketch.offset", shape);
+            let source = |s: &Session| -> Vec<Vec2> {
+                let sk = sketch(s);
+                let curves = made["curves"].as_array().unwrap().iter().map(|c| sk.curve_index(c.as_str().unwrap()).unwrap());
+                curves.flat_map(|c| sk.curves[c].kind.point_ids()).map(|p| sk.point(p).unwrap()).collect()
+            };
+            let before = source(&s);
+            for distance in [3., 1.5] {
+                run(&mut s, "parameters.change", json!({"name": "wall", "expression": distance}));
+                let now = source(&s);
+                assert!(before.iter().zip(&now).all(|(a, b)| a.dist(*b) < 1e-7), "{id} {flip} {distance}: {before:?} became {now:?}");
+                let sk = sketch(&s);
+                for end in r["ends"].as_array().unwrap() {
+                    let radius = sk.radius(sk.curve_index(end.as_str().unwrap()).unwrap()).unwrap();
+                    assert!(close(radius, distance / 2.), "{id} {flip}: {radius}");
+                }
+            }
+        }
+    }
+}
+
+/// An offset's free ends take their half circles along: still tangent at both joints (#14925).
+#[test]
+fn half_circles_on_free_offset_ends_stay_half_circles() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["src"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["src"], "fixed": true}));
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["src"], "distance": 4, "ends": "arc", "free_ends": true}));
+    assert_eq!(r["sketch"], json!({"solved": true, "dof": 0}), "{r}");
+    let outer = r["sides"][0]["curves"][0].as_str().unwrap().to_string();
+    // The drag may be refused, but it must not leave a kink.
+    let _ = s.execute("sketch.move_point", &json!({"point": format!("{outer}.end"), "to": [23, 4]}));
+    let sk = sketch(&s);
+    for end in r["ends"].as_array().unwrap() {
+        let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(end.as_str().unwrap()).unwrap()].kind else { panic!("{end}") };
+        let (c, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!(close(a.x, b.x) && close(c.dist(a.lerp(b, 0.5)), 0.) && close(a.dist(b), 4.), "{a:?} {c:?} {b:?}");
+    }
+    let free = run(&mut s, "sketch.line", json!({"points": [[0, 40], [20, 40]]}));
+    let r = run(&mut s, "sketch.offset", json!({"curves": free["curves"], "distance": 4, "symmetric": true, "ends": "arc", "free_ends": true}));
+    assert_eq!(r["ends"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["sketch"]["dof"], 6, "the line's four, and each end's two sides together: {r}");
+    // A spline's offset has no free ends, so nothing more is held there.
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 80], [20, 90], [40, 80], [60, 88]]}));
+    let shape = json!({"curves": spline["curves"], "distance": 2, "symmetric": true, "ends": "arc", "free_ends": true});
+    assert_eq!(run(&mut s, "sketch.offset", shape)["sketch"]["solved"], true);
+}
+
+#[test]
+fn closing_an_offsets_ends_needs_an_open_curve() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]]}));
+    let before = sketch(&s).curves.len();
+    let refused = s.execute("sketch.offset", &json!({"curves": ["c1"], "distance": 2, "ends": "arc"})).unwrap_err().to_string();
+    assert!(refused.contains("a closed outline has no ends to close"), "{refused}");
+    let refused = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": 2, "ends": "round"})).unwrap_err().to_string();
+    assert!(refused.contains("(open, line, arc)"), "{refused}");
+    assert_eq!(sketch(&s).curves.len(), before);
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["c1", "l1"], "distance": 2, "ends": "line", "construction": true}));
+    assert_eq!(r["ends"].as_array().unwrap().len(), 2, "the circle has none: {r}");
+    let sk = sketch(&s);
+    assert!(r["curves"].as_array().unwrap().iter().all(|c| sk.curves[sk.curve_index(c.as_str().unwrap()).unwrap()].construction));
+    let open = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "ends": "open"}));
+    assert!(open.get("ends").is_none(), "{open}");
+    // Two lines with their corner 0.00005 mm open are one chain, as for the offset itself.
+    for (ends, symmetric, count) in [("line", false, 4), ("arc", false, 4), ("line", true, 6)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[10.00005, 0], [15, 8]], "connect": false}));
+        let r = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "symmetric": symmetric, "ends": ends}));
+        assert_eq!((r["ends"].as_array().unwrap().len(), r["curves"].as_array().unwrap().len()), (2, count), "{r}");
+    }
+}
+
 #[test]
 fn free_offset_ends_only_affect_open_chains() {
     let mut s = new_sketch();

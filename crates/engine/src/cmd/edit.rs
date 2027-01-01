@@ -614,6 +614,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        plugin_owner: snap.plugin_owner.clone(),
         id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
@@ -1865,6 +1866,14 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
             Some((f.id, made(f), state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
         })
         .collect()
+}
+
+/// The names of the bodies feature `id` makes now, and the name slots it leaves empty.
+fn names_and_empty_slots(s: &Session, id: u64) -> (Vec<String>, Vec<usize>) {
+    let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped);
+    let made =
+        |r: &solidcraft_doc::FeatureResult| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect();
+    built.map(|r| (made(r), r.state.pattern_left_out(id).to_vec())).unwrap_or_default()
 }
 
 /// Whether an edit of the pattern `f` finds the names of its copies stored by their places
@@ -3793,6 +3802,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
+    // Names the edit gives are those of the picks it gives.
+    if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
+        s.flush_deferred_edits();
+        let (made, left_out) = names_and_empty_slots(s, id);
+        nf.close_empty_pick_slots(&f, &made, &left_out, false);
+    }
     // Before the names: a point that keeps or loses its reference names a face or not.
     keep_object_refs(
         &f,
@@ -4309,7 +4324,7 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
 
 /// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
 /// Fillet's edge picks read them.
-fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+pub(super) fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
@@ -5302,17 +5317,18 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
-    // pattern dropped.
+    // plates it hasn't, a Joint Plate's the plates and packers it doesn't make, and those of a feature
+    // that names its bodies by pick the picks that make none: not copies a pattern dropped.
     let include_left_out = |id: u64| {
         include_left_out
             && !after_doc.feature(id).is_some_and(|f| {
-                matches!(
-                    f.kind,
-                    solidcraft_doc::FeatureKind::FrameEndPlate { .. }
-                        | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
-                        | solidcraft_doc::FeatureKind::FrameMember { .. }
-                )
+                f.names_by_pick
+                    || matches!(
+                        f.kind,
+                        solidcraft_doc::FeatureKind::FrameEndPlate { .. }
+                            | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
+                            | solidcraft_doc::FeatureKind::FrameMember { .. }
+                    )
             })
     };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
@@ -6708,7 +6724,7 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     let mut edited = s.scratch();
     super::browser::set_marker(&mut edited, s.doc.feature_index(id).map(|at| at + 1));
     // The redefinition itself says why it is refused.
-    if redefine(&mut edited, p).is_err() {
+    if redefine(&mut edited, p, None).is_err() {
         return NotFollowed::default();
     }
     let found = same_bodies(s, &edited, id);
@@ -6820,8 +6836,12 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
     if made.is_empty() {
         made = old.body_names.iter().filter(|n| !n.trim().is_empty()).cloned().collect();
     }
+    // The names stored for the bodies there are, without those of picks that make none (#42077).
+    let slots = old.body_name_slots_left_out(made.len(), &names_and_empty_slots(s, old.id).1);
+    let of_made = |names: &[String]| -> Vec<String> { slots.iter().map(|slot| names.get(*slot).cloned().unwrap_or_default()).collect() };
+    let (had, had_asked) = (of_made(&old.body_names), of_made(&old.requested_body_names));
     let picked = picked_profiles(before, &old.kind, &new.kind).filter(|(was, now)| {
-        let stored = old.body_names.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
+        let stored = had.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
         stored && made.len() == was.len() && built.is_none_or(|built| built == now.len())
     });
     let Some((was, now)) = picked else {
@@ -6835,9 +6855,9 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
     }
     let first = old.body_names.first().map(|n| n.trim()).unwrap_or_default();
     let mut fresh = fresh_body_names(s, before, old.id, solidcraft_doc::disambiguated_body_name_base(first).unwrap_or(first));
-    let names = places.iter().map(|place| place.and_then(|at| old.body_names.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
-    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| old.requested_body_names.get(at)).cloned().unwrap_or_default()).collect();
-    let gone = old.body_names.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
+    let names = places.iter().map(|place| place.and_then(|at| had.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
+    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| had_asked.get(at)).cloned().unwrap_or_default()).collect();
+    let gone = had.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
     NamesByProfile::Move { names, requests: Feature::requests(&asked), gone: gone.collect() }
 }
 
@@ -7102,7 +7122,9 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
     // puts back the rest.
     let selection = s.selection.clone();
-    let done = rename_the_bodies_first(s, p).and_then(|told| Ok((told, redefine(s, p)?)));
+    // The names the edit was made with, before the bodies are renamed.
+    let named = feature_id(s, p.get("feature"), "timeline.redefine").ok().and_then(|id| s.doc.feature(id).cloned());
+    let done = rename_the_bodies_first(s, p).and_then(|told| Ok((told, redefine(s, p, named.as_ref())?)));
     let (NotFollowed { left, reused }, mut reply) = done.inspect_err(|_| s.selection = selection)?;
     let left = (!left.is_empty()).then(|| stays_with_the_names(&left));
     let reused = (!reused.is_empty()).then(|| {
@@ -7117,7 +7139,8 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+/// `named` is the feature before its bodies were renamed for the edit, `None` where none were.
+fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
@@ -8457,6 +8480,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             && slot.body_names.len() == old_bodies.len()
         {
             slot.keep_pattern_names_with_sources(old_bodies);
+        }
+        if matches!(by_profile, NamesByProfile::Move { .. }) {
+            // The names are those of the bodies there are, one after another.
+            slot.names_by_pick = false;
+        } else if old.names_by_pick {
+            let given = params.get("body_name").is_some() || params.get("body_names").is_some();
+            let (made, left_out) = names_and_empty_slots(s, id);
+            slot.close_empty_pick_slots(named.unwrap_or(&old), &made, &left_out, given);
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
