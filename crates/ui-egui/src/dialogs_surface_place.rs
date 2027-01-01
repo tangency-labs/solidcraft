@@ -354,7 +354,7 @@ pub(crate) fn overlay(painter: &egui::Painter, proj: &Proj, d: &Dialog) {
         let (Some(from), Some(to)) = (corners[0], side) else { continue };
         painter.line_segment([from, to], Stroke::new(2.5, colour));
         let at = from.lerp(to, 0.5) + egui::vec2(LABEL_OFF, LABEL_OFF);
-        painter.text(at, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), colour);
+        painter.text(at, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(t.font_label), colour);
     }
 }
 

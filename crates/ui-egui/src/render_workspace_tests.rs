@@ -17472,10 +17472,9 @@ fn a_surface_is_placed_by_picks_and_handles_and_saved_in_one_undo_step() {
     // The live picture is asked for with it, and the open shot keeps what is saved.
     let form = crate::dialogs_surface_place::form(h.app.dialog.as_ref().unwrap()).unwrap();
     let solved = form.solved().unwrap_or_else(|| panic!("{:?}", form.refusal()));
-    let drawn = serde_json::to_string(&solved.1.local_frame).unwrap();
-    let request = live::asked(&mut h.app).unwrap().to_string();
-    let same: serde_json::Value = serde_json::from_str(&drawn).unwrap();
-    assert!(request.contains(&same.to_string()), "{same} is not in {request}");
+    let drawn = live::surfaces_drawn(&h.app).unwrap();
+    assert_eq!(drawn.iter().map(|surface| surface.local_frame).collect::<Vec<_>>(), [solved.1.local_frame]);
+    assert_ne!(solved.1.local_frame.origin, start.0);
     assert_eq!(h.app.render_workspace.view.draft.surfaces, h.app.session.doc.render.setups["Cover"].surfaces);
     let (_, u, v) = placing(&h);
     assert!(u.dist(Vec3::new(24.0, 18.0, 0.0)) < 1e-9 && v.dist(Vec3::new(-36.0, 48.0, 0.0)) < 1e-9, "{u:?} {v:?}");

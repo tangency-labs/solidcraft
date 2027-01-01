@@ -308,6 +308,15 @@ pub(crate) fn projection_rect(app: &SolveApp, rect: Rect) -> Rect {
     super::shot::frame_rect(f64::from(width) / f64::from(height), rect).unwrap_or(rect)
 }
 
+/// The shot's surfaces with the one being placed where it would go; what is saved stays until OK.
+pub(super) fn surfaces_drawn(app: &SolveApp) -> Option<solidcraft_engine::doc::render_surface::SurfaceBindings> {
+    let (_, surface) = crate::dialogs_surface_place::form(app.dialog.as_ref()?)?.solved()?;
+    let mut surfaces = app.render_workspace.view.draft.surfaces.clone();
+    // (one that the shot cannot hold is left out: the window says why)
+    surfaces.set(surface.clone(), true).ok()?;
+    Some(surfaces)
+}
+
 /// Build a separate, labelled live-size request. Final size, AA and saved intent are restored
 /// before returning, including on refusal. Effects are never removed to obtain a preview.
 fn request(app: &mut SolveApp) -> Result<Value, String> {
@@ -344,14 +353,7 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
             reflections.samples = 1;
         }
     }
-    // A surface being placed shows where it would go; what is saved stays until OK.
-    let placed = app.dialog.as_ref().and_then(crate::dialogs_surface_place::form).and_then(|form| form.solved()).map(|(_, surface)| surface.clone());
-    let old_surfaces = placed.map(|surface| {
-        let old = app.render_workspace.view.draft.surfaces.clone();
-        // (one that the shot cannot hold is left out: the window says why)
-        let _ = app.render_workspace.view.draft.surfaces.set(surface, true);
-        old
-    });
+    let old_surfaces = surfaces_drawn(app).map(|now| std::mem::replace(&mut app.render_workspace.view.draft.surfaces, now));
     let result = super::image_request(app);
     if let Some(old) = old_surfaces {
         app.render_workspace.view.draft.surfaces = old;
@@ -364,12 +366,6 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
         reflections.samples = samples;
     }
     result
-}
-
-/// What the live picture would be asked for now.
-#[cfg(test)]
-pub(super) fn asked(app: &mut SolveApp) -> Result<Value, String> {
-    request(app)
 }
 
 fn target(request: &Value) -> u32 {
