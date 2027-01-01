@@ -1399,6 +1399,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_names_unsettled: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
@@ -1458,6 +1459,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         print_faces,
         // Read only by Use Rebuilt Body: no feature's geometry depends on it.
         kept_faces: _,
+        // Read only as an edit brings such a body back: no feature's geometry depends on it.
+        kept_pieces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1487,6 +1490,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1629,6 +1634,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1682,6 +1688,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
