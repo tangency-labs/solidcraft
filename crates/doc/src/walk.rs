@@ -531,7 +531,14 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
-                PlaneRef::AlongPath { t, .. } => return f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input)),
+                PlaneRef::AlongPath { t, distance, .. } => {
+                    f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input));
+                    if let Some(distance) = distance {
+                        f(("Distance", distance, Kind::Length, ExprRole::Input));
+                    }
+                    return;
+                }
+                PlaneRef::SquareToLine { distance: Some(distance), .. } => return f(("Distance", distance, Kind::Length, ExprRole::Input)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
@@ -574,7 +581,14 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
-                PlaneRef::AlongPath { t, .. } => return f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input)),
+                PlaneRef::AlongPath { t, distance, .. } => {
+                    f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input));
+                    if let Some(distance) = distance {
+                        f(("Distance", distance, Kind::Length, ExprRole::Input));
+                    }
+                    return;
+                }
+                PlaneRef::SquareToLine { distance: Some(distance), .. } => return f(("Distance", distance, Kind::Length, ExprRole::Input)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
@@ -647,7 +661,7 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_feature_refs(f, depth + 1);
                 b.walk_feature_refs(f, depth + 1);
             }
@@ -699,7 +713,7 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_feature_refs_mut(f, depth + 1);
                 b.walk_feature_refs_mut(f, depth + 1);
             }
@@ -797,7 +811,7 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
+            | Self::SquareToLine { line: a, point: b, .. } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
             Self::BestFit { points } => points.iter().any(geo),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
@@ -868,7 +882,7 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_names(f, depth + 1);
                 b.walk_names(f, depth + 1);
             }
