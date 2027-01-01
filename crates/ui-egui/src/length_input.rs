@@ -588,11 +588,12 @@ pub(crate) fn solved(doc: &Document, params: &std::collections::BTreeMap<String,
         return None;
     }
     let lookup = |name: &str| params.get(name).copied().ok_or_else(|| solidcraft_engine::doc::DocError::Expr(format!("unknown parameter `{name}`")));
-    let value = expr::eval_with(text, &lookup).or_else(|_| expr::eval_with(&doc.with_design_unit(text, Kind::Length), &lookup)).ok()?;
-    let plain = |v: f64| {
-        let text = format!("{v:.9}");
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
+    // As a feature reads it: a bare number beside a length is in the design's units.
+    let len = unit_info(unit(doc)).map(|(_, scale)| scale).unwrap_or(1.0);
+    let value = expr::eval_with_defaults(text, &lookup, expr::Defaults { len, ..expr::Defaults::default() }).ok()?;
+    // Fifteen significant digits: no binary noise from a degree conversion, and a tiny factor
+    // stays what it was.
+    let plain = |v: f64| format!("{}", format!("{v:.14e}").parse().unwrap_or(v));
     match value.kind()? {
         Kind::Length => Some(model(doc, value.v)),
         Kind::Angle => Some(format!("{} deg", plain(value.v.to_degrees()))),

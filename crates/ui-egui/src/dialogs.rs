@@ -10517,6 +10517,15 @@ fn each_string(value: &mut Value, f: &mut impl FnMut(&mut String)) {
 /// The extra values of a dialog that hold lengths.
 const REMEMBERED_LENGTHS: [&str; 4] = ["radius2", "mid", "radii", "coil_height"];
 
+/// The extra values that hold angles, which may name parameters too.
+const REMEMBERED_ANGLES: [&str; 2] = ["angle2", "start_angle"];
+
+/// Whether the extra value `key` is an expression. The others name options, and a parameter may
+/// share an option's name (`variable`).
+fn holds_expression(key: &str) -> bool {
+    REMEMBERED_LENGTHS.contains(&key) || REMEMBERED_ANGLES.contains(&key)
+}
+
 /// Every text in `value` (a radius, a list of radii, `[position, radius]` pairs) as
 /// [`crate::length_input::carried`] reads it.
 fn carried_value(doc: &solidcraft_engine::doc::Document, typed_in: &str, value: &mut Value) {
@@ -10679,7 +10688,7 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
         }
     };
     each_value(&app.session.doc, &mut kind.clone(), &mut solve);
-    extra.values().cloned().for_each(|mut value| each_string(&mut value, &mut solve));
+    extra.iter().filter(|(key, _)| holds_expression(key)).for_each(|(_, value)| each_string(&mut value.clone(), &mut solve));
     app.remembered_commands.push(RememberedCommand { kind, extra, unit, solved });
 }
 
@@ -10859,7 +10868,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for key in remembered_extra_keys(&dialog.kind) {
         if let Some(value) = last.extra.get(*key) {
             let mut value = value.clone();
-            each_string(&mut value, &mut { resolve });
+            if holds_expression(key) {
+                each_string(&mut value, &mut { resolve });
+            }
             if REMEMBERED_LENGTHS.contains(key) {
                 carried_value(&app.session.doc, &last.unit, &mut value);
             }

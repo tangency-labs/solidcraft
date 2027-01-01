@@ -2312,7 +2312,8 @@ fn remembered_values_naming_a_missing_parameter_come_back_as_numbers() {
     let dialog = |h: &Harness, id| Dialog::for_command(&h.app, id).unwrap();
     let mut h = design("mm");
     h.app.preferences.remember_dialog_values = true;
-    for (name, expression, unit) in [("w", "7 mm", "mm"), ("a", "12 deg", "deg"), ("n", "3", "")] {
+    // `variable` is also a fillet type: the type is an option's name, not a value.
+    for (name, expression, unit) in [("w", "7 mm", "mm"), ("a", "12 deg", "deg"), ("n", "3", ""), ("variable", "3", ""), ("s", "0.0000000014", "")] {
         h.app.run("parameters.add", json!({"name": name, "expression": expression, "unit": unit})).unwrap();
     }
     let mut shell = dialog(&h, "solid.shell");
@@ -2331,18 +2332,36 @@ fn remembered_values_naming_a_missing_parameter_come_back_as_numbers() {
     fillet.extra.insert("type".into(), json!("variable"));
     fillet.extra.insert("radius2".into(), json!("w / 2"));
     crate::dialogs::remember(&mut h.app, &fillet);
+    let mut scale = dialog(&h, "solid.scale");
+    let Kind::Scale { factor, .. } = &mut scale.kind else { panic!("a scale dialog") };
+    *factor = "s".into();
+    crate::dialogs::remember(&mut h.app, &scale);
     let values = |h: &Harness| {
         let Kind::Shell { thickness } = dialog(h, "solid.shell").kind else { panic!("a shell dialog") };
         let Kind::Draft { angle, .. } = dialog(h, "solid.draft").kind else { panic!("a draft dialog") };
         let Kind::PatternCirc { count, .. } = dialog(h, "solid.pattern.circular").kind else { panic!("a pattern dialog") };
-        let radius2 = dialog(h, "solid.fillet").extra["radius2"].as_str().unwrap().to_string();
-        [thickness, angle, count, radius2]
+        let fillet = dialog(h, "solid.fillet").extra;
+        let [radius2, fillet_type] = ["radius2", "type"].map(|key| fillet[key].as_str().unwrap().to_string());
+        let Kind::Scale { factor, .. } = dialog(h, "solid.scale").kind else { panic!("a scale dialog") };
+        [thickness, angle, count, radius2, fillet_type, factor]
     };
-    assert_eq!(values(&h), ["w * 2", "a", "n", "w / 2"]);
-    for name in ["w", "a", "n"] {
+    assert_eq!(values(&h), ["w * 2", "a", "n", "w / 2", "variable", "s"]);
+    for name in ["w", "a", "n", "variable", "s"] {
         h.app.run("parameters.delete", json!({"name": name})).unwrap();
     }
-    assert_eq!(values(&h), ["14 mm", "12 deg", "3", "3.5 mm"]);
+    assert_eq!(values(&h), ["14 mm", "12 deg", "3", "3.5 mm", "variable", "0.0000000014"]);
+
+    // In an inch design the 2 of `w + 2` is 2 in, as the feature read it.
+    let mut h = design("in");
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run("parameters.add", json!({"name": "w", "expression": "7 mm", "unit": "mm"})).unwrap();
+    let mut shell = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &mut shell.kind else { panic!("a shell dialog") };
+    *thickness = "w + 2".into();
+    crate::dialogs::remember(&mut h.app, &shell);
+    h.app.run("parameters.delete", json!({"name": "w"})).unwrap();
+    let Kind::Shell { thickness } = dialog(&h, "solid.shell").kind else { panic!("a shell dialog") };
+    assert!(thickness.starts_with("2.27559055") && thickness.ends_with(" in"), "{thickness}");
 }
 
 /// Remember command dialog values: a length typed without a unit comes back as the same length
