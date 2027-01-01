@@ -11,4 +11,7 @@ pub struct ModeResult {
     /// How many changes were made in the mode: kept as one undo step by Finish, dropped by
     /// Cancel; 0 from Begin.
     pub steps: usize,
+    /// Whether Cancel dropped moves not captured yet and no step: `steps` is 0 then, and Undo
+    /// still brings the moves back. False from Begin and Finish.
+    pub uncaptured_only: bool,
 }

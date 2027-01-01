@@ -3004,6 +3004,7 @@ impl SolveApp {
     /// Cancel drops what was made in Assemble mode: say so, and how to get it back (#45015).
     fn report_assemble_cancel(&mut self, reply: &Value) {
         let text = match reply.get("steps").and_then(Value::as_u64) {
+            Some(0) if reply["uncaptured_only"] == true => tr!(self, "ui.assemble_cancelled_moves").to_owned(),
             None | Some(0) => return,
             Some(1) => tr!(self, "ui.assemble_cancelled_one").to_owned(),
             Some(steps) => tr!(self, "ui.assemble_cancelled_other", count = &steps.to_string()).to_string(),
