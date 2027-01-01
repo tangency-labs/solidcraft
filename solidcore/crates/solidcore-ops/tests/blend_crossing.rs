@@ -3538,3 +3538,162 @@ fn two_ribs_feet_start_on_the_edges_their_top_rounds_leave() {
         right_or_refused(&part, &edges, &[r], want, &format!("length={length}"));
     }
 }
+
+/// SolidCraft #45474: a prismatic hole through a leaning wall continues straight along its own
+/// walls through a concave round or chamfer at the wall's foot (matching cutting the hole after
+/// the blend in both volume and face count) rather than bending square to the leaning wall.
+#[test]
+fn a_hole_through_a_leaning_wall_continues_straight_through_its_foot_blend() {
+    all_fixes();
+    let wall_part = |top_y: f64| {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [0.0, 30.0, 18.0],
+            [0.0, top_y, 18.0],
+            [0.0, 15.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let profile: Vec<Curve> = pts
+            .iter()
+            .zip(pts.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let round_hole = || {
+        let cyl = make_cylinder([0.0; 3], 1.0, 60.0).unwrap();
+        cyl.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        cyl.transform(&translation([15.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        cyl
+    };
+    let square_hole = || make_box([14.0, -20.0, 11.0], [2.0, 60.0, 2.0]).unwrap();
+    let slot_hole = || {
+        let mid = make_box([14.0, -20.0, 11.2], [2.0, 60.0, 1.6]).unwrap();
+        let left = make_cylinder([0.0; 3], 0.8, 60.0).unwrap();
+        left.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        left.transform(&translation([14.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        let right = make_cylinder([0.0; 3], 0.8, 60.0).unwrap();
+        right
+            .transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        right
+            .transform(&translation([16.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        let u = boolean(mid, left, BooleanOp::Union).unwrap().unwrap();
+        boolean(u, right, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let check_case = |label: &str,
+                      top_y: f64,
+                      kind: Blend,
+                      size: f64,
+                      hole: &dyn Fn() -> Body,
+                      expect_vol: Option<f64>| {
+        // Hole first, then blend:
+        let holed = boolean(wall_part(top_y), hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e1 = edge_at(&holed, [28.0, 15.0, 10.0]);
+        solidcore::blend::fillet_executive::session::with_features_kept_in_fills(|| {
+            blend(&holed, kind, &[e1], &[size], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|err| panic!("{label} (hole first): {err:?}"));
+        assert!(
+            holed.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: hole-first invalid"
+        );
+
+        // Blend first, then hole (ground truth):
+        let blended = wall_part(top_y);
+        let e2 = edge_at(&blended, [28.0, 15.0, 10.0]);
+        blend(&blended, kind, &[e2], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{label} (blend first): {err:?}"));
+        let truth = boolean(blended, hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        assert!(
+            truth.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: truth invalid"
+        );
+
+        let got = volume(&holed);
+        let want = volume(&truth);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "{label}: hole-first volume {got:.6} vs truth {want:.6} (diff {:+.6})",
+            got - want
+        );
+        if let Some(exact) = expect_vol {
+            assert!(
+                (got - exact).abs() < 2e-3,
+                "{label}: {got:.6} vs expected {exact:.6}"
+            );
+        }
+    };
+
+    // Report case: wall leaning 14° over floor (top_y = 13), round hole r=1, fillet r=5 -> 13,064.832 mm³, 10 faces
+    check_case(
+        "14deg-over-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &round_hole,
+        Some(13_064.832),
+    );
+    // Smaller fillets on the same 14° leaning wall
+    check_case("14deg-over-r4", 13.0, Blend::Round, 4.0, &round_hole, None);
+    check_case("14deg-over-r3", 13.0, Blend::Round, 3.0, &round_hole, None);
+    // Square 2x2 hole and obround slot hole on the 14° leaning wall
+    check_case(
+        "14deg-over-square-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &square_hole,
+        None,
+    );
+    check_case(
+        "14deg-over-slot-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &slot_hole,
+        None,
+    );
+    // 4 mm chamfer in place of the fillet
+    check_case(
+        "14deg-over-chamfer4",
+        13.0,
+        Blend::Chamfer,
+        4.0,
+        &round_hole,
+        None,
+    );
+    // Other lean angles: 7° over, 27° over, upright, 7° away, 14° away, 27° away
+    check_case("7deg-over-r5", 14.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("27deg-over-r5", 11.0, Blend::Round, 5.0, &round_hole, None);
+    check_case(
+        "upright-r5",
+        15.0,
+        Blend::Round,
+        5.0,
+        &round_hole,
+        Some(12_710.528),
+    );
+    check_case("7deg-away-r5", 16.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("14deg-away-r5", 17.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("27deg-away-r5", 19.0, Blend::Round, 5.0, &round_hole, None);
+}

@@ -1691,7 +1691,20 @@ pub(crate) fn sync_step_structure(
         [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
         roots => roots.to_vec(),
     };
+    // Once the import filled all its component slots, later products stayed as bodies in
+    // the parent. They never had occurrences for the user to delete. Count distinct rigid
+    // products in the original file, including ones removed from the design since. A name
+    // can stand for several products, so this gives a lower bound on the slots used.
+    let mut products = std::collections::HashSet::new();
     for node in &nodes {
+        if nodes.len() > MAX_COMPONENTS {
+            if products.len() >= MAX_COMPONENTS {
+                break;
+            }
+            if has_bodies(node, 0) && subtree_rigid(node, 0) && solidcraft_doc::mat_inverse(&node.transform).is_some() {
+                products.insert(node.name.as_str());
+            }
+        }
         made.walk(doc, top, old, node, top, 0);
     }
     if made.products.is_empty() {

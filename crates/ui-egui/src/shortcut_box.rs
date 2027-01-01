@@ -176,14 +176,19 @@ pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
     listed
 }
 
+/// Commands that run with no values but answer only in their reply, which picking one from search
+/// shows nowhere: for scripts and agents. In the window Weld Check, the Welds folder's rows and the
+/// Weld panel's library form show what they say.
+const ANSWER_ONLY: &[&str] = &["weld.library.check", "weld.library.list", "weld.procedure.check", "weld.procedure.list", "weld.status"];
+
 /// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
 /// or starting it does something of its own (a dialog, a tool, the Render workspace's settings,
 /// the Drawing workspace's options panel, values `start` gives it). The rest exist for scripts and
-/// agents; picking one only fails with a missing value ("`name` is required"), so search leaves
-/// them out unless their exact id is typed.
+/// agents; picking one only fails with a missing value ("`name` is required") or shows nothing
+/// ([`ANSWER_ONLY`]), so search leaves them out unless their exact id is typed.
 pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool {
     crate::workspace::destination(c).is_some()
-        || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
+        || !(needs_values(c.id) || ANSWER_ONLY.contains(&c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
         || app.starts_its_own_way(c.id)
         || crate::drawing_workspace::can_open_options(c.id)
 }
@@ -821,10 +826,24 @@ mod tests {
             ("delete parameter", "parameters.delete"),
             ("comment parameter", "parameters.comment"),
             ("activate configuration", "config.activate"),
+            ("weld status", "weld.status"),
+            ("list weld library", "weld.library.list"),
         ] {
             assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");
             assert_eq!(ids(&search(&app, id)).first(), Some(&id), "typing the id {id} finds it first");
+        }
+    }
+
+    /// Search never offers a command that only agents, scripts or plugins use, by name or by id.
+    #[test]
+    fn search_never_offers_an_agent_only_command() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for id in crate::workspace::AGENT_ONLY {
+            let label = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} is a command")).label;
+            for query in [label, *id] {
+                assert!(!ids(&search(&app, query)).contains(id), "{query:?} must not offer {id}");
+            }
         }
     }
 
@@ -837,7 +856,7 @@ mod tests {
         for c in command_specs() {
             let keeps = crate::workspace::destination(c).is_some()
                 || crate::tools::Tool::for_command(c.id).is_some()
-                || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
+                || !(needs_values(c.id) || ANSWER_ONLY.contains(&c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
             if keeps {
                 assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
             }

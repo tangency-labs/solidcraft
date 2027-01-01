@@ -249,17 +249,36 @@ pub fn repair_mesh(
     })
 }
 
+/// Whether [`repair_mesh`] would close the mesh, asked with a small part of its work limit:
+/// `None` where that is not enough to tell.
+///
+/// # Errors
+/// A malformed mesh, and cancellation.
+pub fn repair_closes(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<bool>> {
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let stopped = || crate::cancel::is_cancelled() || stop();
+    repair::closes(&points, triangles, &stopped).map_err(|error| match error {
+        RepairError::Cancelled => Error::Cancelled,
+        other => Error::Mesh(other.to_string().into()),
+    })
+}
+
 /// What the repair's [`RepairError::Limit`] means for a mesh of `triangles` (#36058): more
 /// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it (counted on
 /// the repaired mesh, which gains triangles where holes are filled, so the source must stay under
 /// it with room to spare: "fewer than", not "or fewer", #36110 review); under that
 /// size, more work than the repair allows in one of the stages that share its work limit
 /// (splitting edges where corners meet them part way, pairing the triangles of edges that more
-/// than two share, filling holes, turning each closed shell by the shells it lies inside), more
+/// than two share, filling holes, turning each closed shell by the shells it lies inside), too
+/// many rounds to set aside closed pieces, more
 /// points than a facet's index can number (2^32: indices 0 to `u32::MAX`, the points the repair
 /// adds included), or,
 /// at any size, memory it could not reserve (each failed reservation also ends in `Limit`). The
-/// repair does not say which stopped it, so under that size the words name the work's four
+/// repair does not say which stopped it, so under that size the words name the work's five
 /// stages, the point limit and the memory. The repair's own words say none of this.
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
@@ -269,7 +288,7 @@ fn limit_refusal(triangles: usize) -> String {
         )
     } else {
         format!(
-            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, more points than the repair can number ({}), or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again",
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, more points than the repair can number ({}), or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, to set aside closed pieces too small to repair, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again",
             u64::from(u32::MAX) + 1
         )
     }

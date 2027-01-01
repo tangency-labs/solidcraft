@@ -463,6 +463,23 @@ impl Annotations {
         })
     }
 
+    /// The frames `after` refuses in a design in `units_after` that these annotations don't in one
+    /// in `units`: what another standard, or other units, leave needing attention. In plane then id
+    /// order.
+    pub fn newly_refused(&self, units: &str, after: &Annotations, units_after: &str) -> Vec<u64> {
+        let refused = |a: &Annotations, units: &str| -> Vec<u64> {
+            a.findings(units)
+                .into_iter()
+                .filter_map(|f| match f {
+                    Attention::InvalidFrame { frame, .. } => Some(frame),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before: BTreeSet<u64> = refused(self, units).into_iter().collect();
+        refused(after, units_after).into_iter().filter(|id| !before.contains(id)).collect()
+    }
+
     /// Follow simultaneous body renames (old name to new) in what frames and datums are on, in the
     /// faces planes lie on, in the faces of a frame's saved flatness checks, and in the model
     /// geometry a plane's dimensions are on, as a drawing's references do (#44672).

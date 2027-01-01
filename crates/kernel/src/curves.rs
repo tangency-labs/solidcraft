@@ -12,7 +12,9 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
+pub use solidcraft_kernel_api::curves::{
+    BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RebuiltSpline, RimError, SplineSource,
+};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
     PlaneSection,
@@ -165,6 +167,17 @@ pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<Bezie
         Which::Stub => {
             pieces.iter().enumerate().map(|(i, _)| BezierChain { pieces: vec![(i, false)], curve: Err(CurveRefused(NO_KERNEL.into())) }).collect()
         }
+    }
+}
+
+/// `source` rebuilt to `degree` within `tolerance` with at most `most` control points, or with
+/// `most` of them, and its certified bound ([`Curves::rebuild_spline`]).
+pub fn rebuild_spline(source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rebuild_spline(source, degree, tolerance, most),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 

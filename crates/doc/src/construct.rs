@@ -28,6 +28,19 @@ use crate::{DocError, Document, PlaneRef, Result};
 pub enum GeoRef {
     /// A fixed point.
     Point { p: Vec3 },
+    /// A point of a point cloud, found again on each evaluation by its place in the cloud's file,
+    /// so it follows the cloud and does not depend on the other points (#32190).
+    CloudPoint {
+        cloud: crate::ids::ObjectId,
+        /// Where the point is in the file: its own units and up axis.
+        at: Vec3,
+        /// How far off `at` can be, in the same units, by the precision the cloud had the point in.
+        #[serde(default)]
+        within: f64,
+        /// Where it was last found, in the feature's frame: it stays there once the cloud has no
+        /// such point.
+        seen: Vec3,
+    },
     /// An origin datum of an exact placement (its O point, an axis or a plane), found again on
     /// each evaluation, so it follows the component the way a named reference does.
     Datum { datum: DatumRef },
@@ -455,6 +468,7 @@ pub(crate) enum Asked {
     PlaneTwoEdges,
     AxisPoint,
     ThreePoints,
+    BestFit,
     Tangent,
     Perpendicular,
     LieAlong,
@@ -485,6 +499,7 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
             "the point is on the axis: pick a point off the axis to define a unique plane. For a plane square to the axis through this point, use Plane Through Point, Square To Line"
         }
         (Asked::ThreePoints, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the three points are on one line",
+        (Asked::BestFit, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the points are on one line: pick one off it",
         (Asked::Tangent, DatumRefusal::ReferenceAlongAxis) => {
             "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"
         }
@@ -1019,6 +1034,7 @@ pub fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, V
 pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
         GeoRef::Point { p } => Ok(*p),
+        GeoRef::CloudPoint { seen, .. } => Ok(crate::scan_points::places(ctx.doc, ctx.component, &[g]).first().copied().flatten().unwrap_or(*seen)),
         GeoRef::Origin => Ok(Vec3::ZERO),
         GeoRef::Vertex { at, edges } => {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
@@ -2195,6 +2211,40 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     read(piece, local)
 }
 
+/// The exact length of the whole path.
+fn run_length(run: &PathRun) -> Result<f64> {
+    let of = |curves: &[(Curve, [f64; 2])]| curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum::<f64>();
+    let length = match run {
+        // A lone edge is walked without its length (`ChainEdge::length`).
+        PathRun::Edges { b, pieces } => match pieces.as_slice() {
+            [only] => {
+                b.body.edge_exact(only.edge).and_then(|e| kernel::curves::arc_length(e.parameters(), Some(e.interval)).ok()).unwrap_or(f64::NAN)
+            }
+            pieces => pieces.iter().map(Piece::length).sum(),
+        },
+        PathRun::Curves(curves) => of(curves),
+        PathRun::SketchChain(pieces) => pieces.iter().map(Piece::length).sum(),
+    };
+    if length.is_finite() && length > 0.0 { Ok(length) } else { Err(bad("the path has no length to measure a distance along")) }
+}
+
+/// The position (0 to 1) `distance` further along the path than `t`: back towards its start for a
+/// negative one. A position past either end is refused with how long the path is (#14695).
+fn further_along(run: &PathRun, t: f64, distance: f64) -> Result<f64> {
+    if !(0.0..=1.0).contains(&t) {
+        // `path_at` refuses the position itself, in its own words.
+        return Ok(t);
+    }
+    let length = run_length(run)?;
+    let at = t * length + distance;
+    let slack = solidcraft_geom::LINEAR_TOL;
+    if !(at >= -slack && at <= length + slack) {
+        let (past, end) = if at < 0.0 { (-at, "start") } else { (at - length, "end") };
+        return Err(bad(format!("the plane would lie {past:.3} mm past the {end} of the path, which is {length:.3} mm long")));
+    }
+    Ok((at / length).clamp(0.0, 1.0))
+}
+
 /// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
 /// it is (0 to 1). One piece, or a `t` outside 0 to 1, is the first piece at `t` itself, which
 /// the edge refuses in the usual words.
@@ -2371,13 +2421,21 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     // On the picked face the plane faces as one touching there without a point does: a round
     // surface away from its axis or centre, in a hole too (#36438), any other face out of the
     // material. That side is kept on the faces joined to it, so the plane does not turn over
-    // where a hole's wall meets the round on its rim.
+    // where a hole's wall meets the round on its rim. A wall saved by number keeps the side it
+    // faced then ([`facing_as_saved`]).
     let inward = {
         let on =
             kernel::point_closest(p, &b.body, kernel::Members::Faces(&[picked]))?.ok_or_else(|| bad("the face has no exact surface to touch"))?.to;
-        match touched_face(b, picked) {
+        let inward = match touched_face(b, picked) {
             Touched::Surface(s) => kernel::datum::surface_foot_and_normal(s, on).is_ok_and(|(_, n)| n.dist(out_of(picked, on).unwrap_or(n)) > 1.0),
             Touched::Face(..) => false,
+        };
+        match out_of(picked, on) {
+            Ok(out) => {
+                let n = if inward { -out } else { out };
+                inward != cad_geom::facing::opposed(facing_as_saved(ctx, face, on, n), n)
+            }
+            Err(_) => inward,
         }
     };
     let touch = |f: usize| -> Result<Option<(f64, Plane)>> {
@@ -2414,6 +2472,53 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     } else {
         "the point is not on the picked face, and this body has too many faces to read the ones joined to it: pick the face the point is on, or move the point back onto it"
     }))
+}
+
+/// Which way a wall saved by number and found again ([`crate::name_lookup::wall_found_again`]) faced
+/// when it was saved, at `on`: `None` for a face found any other way, `Some(None)` where that can't
+/// be worked out any more: also on a solid, whose walls face out of the material, and on a body with
+/// other faces, which sewing may have turned to agree with each other.
+fn saved_wall_normal(doc: &Document, st: &ModelState, component: u64, face: &GeoRef, on: Vec3) -> Option<Option<Vec3>> {
+    let GeoRef::Face { at, name: Some(name), .. } = face else { return None };
+    let (hit, alone) = crate::name_lookup::wall_found_again(st, name, *at)?;
+    Some((|| {
+        let loft = name.strip_prefix('F')?.split_once(':')?.0.parse().ok()?;
+        let b = st.bodies.get(hit.body).filter(|b| alone && !b.is_closed())?;
+        let turned = crate::eval::blended_loft_wall_turned(doc, st, component, loft)?;
+        let (_, now) = face_normal_near(b, hit.face, on).ok()?;
+        Some(if turned { -now } else { now })
+    })())
+}
+
+/// The normal `n` of a tangent plane at `on`, turned to the side its wall faced when it was saved, so
+/// what was built on the plane stays on its side (#22855). [`wall_side_note`] says where that isn't known.
+fn facing_as_saved(ctx: &Ctx, face: &GeoRef, on: Vec3, n: Vec3) -> Vec3 {
+    match saved_wall_normal(ctx.doc, ctx.st, ctx.component, face, on) {
+        Some(Some(saved)) if cad_geom::facing::opposed(saved, n) => -n,
+        _ => n,
+    }
+}
+
+/// What a tangent plane says when its wall was saved by number and found again, but the side it
+/// faced then can't be worked out. A tangent under an offset, a flip or an angle is read from that base.
+pub(crate) fn wall_side_note(doc: &Document, st: &ModelState, component: u64, plane: &PlaneRef) -> Option<String> {
+    let mut plane = plane;
+    for _ in 0..64 {
+        match plane {
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } => plane = base,
+            PlaneRef::Tangent { face, at, .. } => {
+                let GeoRef::Face { name: Some(name), .. } = &**face else { return None };
+                return saved_wall_normal(doc, st, component, face, *at)?.is_none().then(|| {
+                    format!(
+                        "the wall `{}` was saved by number and found again, but not which way it faced: the plane may face the other way, check what stands on it",
+                        crate::name_lookup::quoted(name)
+                    )
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The point of face `face` of `b` nearest `at` and the face's unit normal there, both exact:
@@ -2635,6 +2740,26 @@ pub(crate) fn midway(a: (Vec3, Vec3), b: (Vec3, Vec3), at: Vec3) -> Option<Vec3>
 }
 
 /// Planes built from model geometry (the `PlaneRef` kinds that need the model).
+/// The plane nearest `points` (least squares), with the root mean square and the largest of their
+/// distances from it. Scan points are taken where their clouds have them, all of them or none: a
+/// plane that lost one stays where it was instead of turning about those that are left.
+pub(crate) fn nearest_plane(ctx: &Ctx, points: &[GeoRef]) -> Result<(Plane, f64, f64)> {
+    if points.len() < 3 {
+        return Err(bad("a best-fit plane needs three or more points"));
+    }
+    let found = crate::scan_points::places(ctx.doc, ctx.component, &points.iter().collect::<Vec<_>>());
+    let lost = points.iter().zip(&found).any(|(g, at)| matches!(g, GeoRef::CloudPoint { .. }) && at.is_none());
+    let places = points
+        .iter()
+        .zip(found)
+        .map(|(g, found)| match g {
+            GeoRef::CloudPoint { seen, .. } => Ok(found.filter(|_| !lost).unwrap_or(*seen)),
+            g => point(ctx, g),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    kernel::datum::plane_nearest_points(&places).map_err(|e| worded(Asked::BestFit, e))
+}
+
 pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     let degenerate = || bad("degenerate plane");
     match p {
@@ -2684,6 +2809,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (pa, pb, pc) = (point(ctx, a)?, point(ctx, b)?, point(ctx, c)?);
             through_points(pa, pb, pc)
         }
+        PlaneRef::BestFit { points } => nearest_plane(ctx, points).map(|(plane, ..)| plane),
         PlaneRef::Tangent { reference: Some(_), point: Some(_), .. } => {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
@@ -2699,7 +2825,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
                         ));
                     }
                     let (on, n) = face_normal_near(b, fi, *at)?;
-                    return Plane::from_normal(on, n).ok_or_else(degenerate);
+                    return Plane::from_normal(on, facing_as_saved(ctx, face, on, n)).ok_or_else(degenerate);
                 }
             };
             let at = match reference {
@@ -2714,19 +2840,25 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
                 None => *at,
             };
             let (on, n) = kernel::datum::surface_foot_and_normal(s, at).map_err(|e| worded(Asked::Tangent, e))?;
-            Plane::from_normal(on, n).ok_or_else(degenerate)
+            Plane::from_normal(on, facing_as_saved(ctx, face, on, n)).ok_or_else(degenerate)
         }
         PlaneRef::Perpendicular { plane: base, line: l } => {
             let pl = plane(ctx, base)?;
             kernel::datum::plane_perpendicular_through_line(&pl, line(ctx, l)?).map_err(|e| worded(Asked::Perpendicular, e))
         }
-        PlaneRef::SquareToLine { line: l, point: at } => {
+        PlaneRef::SquareToLine { line: l, point: at, distance } => {
             let (_, d) = line(ctx, l)?;
-            Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
+            let plane = Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))?;
+            let Some(distance) = distance else { return Ok(plane) };
+            Ok(plane.offset(crate::eval::val(ctx.vals, distance, Kind::Length)?))
         }
-        PlaneRef::AlongPath { path, t, chain, lie_along } => {
+        PlaneRef::AlongPath { path, t, distance, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             let run = resolve_path(ctx, path, *chain)?;
+            let t = match distance {
+                Some(d) => further_along(&run, t, crate::eval::val(ctx.vals, d, Kind::Length)?)?,
+                None => t,
+            };
             let (p, tangent) = path_at(&run, t)?;
             if *lie_along {
                 return lying_along(&run, t, p, tangent);
@@ -2812,7 +2944,7 @@ impl GeoRef {
     /// Map the reference's world points (component frames).
     pub fn map_points(&mut self, pt: &mut dyn FnMut(&mut Vec3), plane: &mut dyn FnMut(&mut PlaneRef)) {
         match self {
-            GeoRef::Point { p } => pt(p),
+            GeoRef::Point { p } | GeoRef::CloudPoint { seen: p, .. } => pt(p),
             GeoRef::Vertex { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Face { at, .. } => pt(at),
             GeoRef::Plane { plane: p } => plane(p),
             GeoRef::Snap { of, at, .. } => {
@@ -3080,9 +3212,10 @@ impl PlaneRef {
             PlaneRef::Midplane { a, b, .. }
             | PlaneRef::TwoEdges { a, b }
             | PlaneRef::AxisPoint { axis: a, point: b }
-            | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
+            | PlaneRef::SquareToLine { line: a, point: b, .. } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
+            PlaneRef::BestFit { points } => points.iter_mut().collect(),
             PlaneRef::Tangent { face, reference, point, .. } => {
                 let mut v = vec![face.as_mut()];
                 v.extend(reference.as_deref_mut());

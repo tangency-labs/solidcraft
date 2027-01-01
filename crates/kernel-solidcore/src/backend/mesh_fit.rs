@@ -65,6 +65,10 @@ impl MeshFit for Solidcore {
         Ok((fitted(solid), converted))
     }
 
+    fn repair_closes(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<Option<bool>, MeshFitError> {
+        mesh_fit::repair_closes(positions, triangles, stop).map_err(failed)
+    }
+
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {
         let mesh_fit::MeshRepair { positions, triangles, report: r } = mesh_fit::repair_mesh(positions, triangles, stop).map_err(failed)?;
         let report = MeshRepairReport {

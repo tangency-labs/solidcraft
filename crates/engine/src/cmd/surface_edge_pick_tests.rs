@@ -1131,3 +1131,54 @@ fn a_design_saved_with_the_picked_side_gone_stays_as_it_was_saved() {
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 70.0, 0.0]);
     assert!((area(&mut s) - 7000.0).abs() < 1e-6, "{}", area(&mut s));
 }
+
+/// The sheet of #40636 (`two-extensions-<release>.sc`, `solidcraft-cli run --save`): 52.37 by 75.23,
+/// 3.31 added at the right and then 4.53 at the bottom, whose edge both releases held by its number.
+/// It opens as it was saved. The rebuild gives the second extension the edge's lasting name, a save
+/// keeps it, and 84.76 wide the 4.53 are still at the bottom.
+#[test]
+fn two_extensions_saved_by_older_releases_open_as_saved_and_then_keep_their_sides() {
+    for release in ["0.77.0", "0.78.0"] {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/two-extensions-{release}.sc"));
+        let dir = tempfile::tempdir().unwrap();
+        let again = dir.path().join("again.sc");
+        for path in [&fixture, &again] {
+            let mut s = window(path);
+            assert_bounds(&mut s, "S", [0.0, 0.0, -4.53, 55.68, 0.0, 75.23]);
+            let told = s.settle_recheck(true).join(" ");
+            assert!(!told.contains("came out differently"), "{release}: {told}");
+            assert_bounds(&mut s, "S", [0.0, 0.0, -4.53, 55.68, 0.0, 75.23]);
+            assert_eq!(kept(&s, "Extend2").1, ["F2:side:l1#[rim:4:base]~1"], "{release}, {path:?}");
+            run(&mut s, "file.save_as", json!({"path": again}));
+        }
+        let mut s = window(&again);
+        s.settle_recheck(true);
+        set(&mut s, "W", "84.76 mm");
+        assert_bounds(&mut s, "S", [0.0, 0.0, -4.53, 88.07, 0.0, 75.23]);
+        assert_eq!(said(&mut s, "Extend2"), "");
+    }
+}
+
+/// The same sheet saved by 0.78.0 after it was made 84.76 wide, with the second extension on the left
+/// side already: 92.6 by 75.23. It opens and rebuilds so, with its warning, and keeps the number:
+/// which edge was meant is for the user to say. Picked again at the bottom it stays there.
+#[test]
+fn a_second_extension_saved_on_another_side_stays_there_with_its_warning() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-extensions-other-side-0.78.0.sc");
+    let mut s = window(&fixture);
+    for rebuilt in [false, true] {
+        if rebuilt {
+            let told = s.settle_recheck(true).join(" ");
+            assert!(!told.contains("came out differently"), "{told}");
+        }
+        assert_bounds(&mut s, "S", [-4.53, 0.0, 0.0, 88.07, 0.0, 75.23]);
+        assert!(said(&mut s, "Extend2").starts_with("may be on a different edge than was picked: [27, 0, 0]"), "rebuilt {rebuilt}");
+    }
+    assert_eq!(kept(&s, "Extend2").1, ["F2:side:l1~1"]);
+    redefine(&mut s, "Extend2", "surface.extend", &json!({"body": "S", "edges": [[44, 0, 0]], "distance": 4.53}));
+    for (w, right) in [("84.76 mm", 88.07), ("52.37 mm", 55.68), ("120 mm", 123.31)] {
+        set(&mut s, "W", w);
+        assert_bounds(&mut s, "S", [0.0, 0.0, -4.53, right, 0.0, 75.23]);
+        assert_eq!(said(&mut s, "Extend2"), "", "{w}");
+    }
+}

@@ -261,12 +261,26 @@ pub(crate) fn left_panels(app: &SolveApp) -> Vec<Rect> {
         .layout
         .sections
         .iter()
-        .filter(|section| {
-            let browser = matches!(section.instance.0.as_str(), "browser" | "render-browser");
-            section.zone == Zone::Left || (section.zone == Zone::Floating && browser)
-        })
+        .filter(|section| section.zone == Zone::Left || floats_a_browser(section))
         .map(|section| crate::panel_runtime::egui_rect(section.outer))
         .filter(|bounds| bounds.is_positive() && bounds.center().x < middle)
+        .collect()
+}
+
+fn floats_a_browser(section: &crate::panel_runtime::HostSection) -> bool {
+    section.zone == solidcraft_engine::panels::Zone::Floating && matches!(section.instance.0.as_str(), "browser" | "render-browser")
+}
+
+/// The panels on both sides of the view, the Browser also where it floats. They lie over the view:
+/// [`workspace_content`] keeps their room.
+pub(crate) fn side_panels(app: &SolveApp) -> Vec<Rect> {
+    use solidcraft_engine::panels::Zone;
+    let Some(frame) = app.universal_panel_frame() else { return Vec::new() };
+    let sections = frame.layout.sections.iter();
+    sections
+        .filter(|section| matches!(section.zone, Zone::Left | Zone::Right) || floats_a_browser(section))
+        .map(|section| crate::panel_runtime::egui_rect(section.outer))
+        .filter(|bounds| bounds.is_positive())
         .collect()
 }
 

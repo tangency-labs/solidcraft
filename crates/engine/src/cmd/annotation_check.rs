@@ -189,8 +189,9 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|&kind| CheckCount { kind, count: findings.iter().filter(|f| f.kind == kind).count() })
         .filter(|count| count.count > 0)
         .collect();
+    let standards = crate::schema::annotation_standard::StandardInUse::each(annotations, &s.doc.units, wanted);
     let coverage = report.map(|r| r.finish(s, request.component)).transpose()?;
-    serde_json::to_value(CheckResult { findings, counts, unchecked, coverage }).map_err(EngineError::from)
+    serde_json::to_value(CheckResult { standards, findings, counts, unchecked, coverage }).map_err(EngineError::from)
 }
 
 /// Whether `plane`, on a face, was saved by a version that didn't keep where its part stood (#43408), and that part is

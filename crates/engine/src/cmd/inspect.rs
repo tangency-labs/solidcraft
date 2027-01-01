@@ -129,6 +129,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              B-spline, NURBS), in the component colours' palette, without changing appearances",
         ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
+        .for_viewing()
         .at("SOLID", "INSPECT")
         .icon("measure")
         .key("I")
@@ -1062,7 +1063,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(|r| r.info_note(&s.doc));
-                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
+                let notice = super::features::kept_separate_notice(s, f.id);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,

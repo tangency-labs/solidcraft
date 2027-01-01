@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use solidcraft_engine::{
-    Sel,
+    Sel, StepId,
     doc::{Document, expr::Kind as ValueKind},
-    sketch::{LinkKind, LinkSource, TextAlign, TextStyle, TextVerticalAlign},
+    find_command,
+    sketch::{LinkKind, LinkSource, MissingCharacters, TextAlign, TextStyle, TextVerticalAlign},
 };
 
 use crate::SolveApp;
@@ -73,8 +74,11 @@ pub struct Tx {
     /// The checkpoint from before the dialog changed the design (its first live change, or the
     /// Text tool placing the text): Cancel goes back to it.
     start: Option<u64>,
-    /// The undo history holds the step from before the dialog: later changes fold into it.
-    folded: bool,
+    /// The newest undo step when `start` was made.
+    before: Option<StepId>,
+    /// The dialog's own undo step, from before its first change: while the history holds it,
+    /// later changes fold into it.
+    folded: Option<StepId>,
     /// The last parameters the canvas was given (tried once, whether they worked or not).
     tried: Option<Value>,
     /// The source the live preview made: a design that shows it was changed by the dialog itself.
@@ -436,7 +440,8 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         focus: true,
         font_filter: String::new(),
         start: None,
-        folded: false,
+        before: None,
+        folded: None,
         tried: None,
         shown: None,
         placed: false,
@@ -474,6 +479,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// the first one is `height` high in the built-in font. After Apply the open dialog goes on with
 /// the new text and keeps all its settings.
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
+    let before = newest_step(app);
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
     let last = app.last_text.clone();
@@ -493,7 +499,8 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     match curve.and_then(|curve| kind_for(app, &curve)) {
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
-            tx.folded = true;
+            tx.before = before;
+            tx.folded = newest_step(app);
             tx.placed = true;
             app.dialog = Some(match open {
                 Some(mut d) => {
@@ -539,14 +546,16 @@ pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
 }
 
 /// Run one of the dialog's changes: the undo history keeps one step for the whole dialog (the
-/// first change's, which goes back to the design from before it).
+/// first change's, which goes back to the design from before it). Once Undo has taken that one
+/// back, the next change makes a new one.
 fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> T) -> T {
     let mut undo = std::mem::take(&mut app.session.undo);
     let out = run(app);
     let pushed = std::mem::take(&mut app.session.undo);
-    if !k.folded && !pushed.is_empty() {
+    let held = k.folded.is_some_and(|own| undo.iter().any(|step| step.id == own));
+    if !held && !pushed.is_empty() {
+        k.folded = pushed.iter().map(|step| step.id).next();
         undo.extend(pushed);
-        k.folded = true;
     }
     app.session.undo = undo;
     out
@@ -573,6 +582,7 @@ pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), Strin
             Err(error) => return Some(Err(error.to_string())),
         };
         k.start = Some(checkpoint);
+        k.before = newest_step(app);
     }
     let mut live = params;
     live["live"] = json!(true);
@@ -628,8 +638,24 @@ pub(crate) fn closed(app: &mut SolveApp, k: &mut Tx, applied: bool) {
         app.tool = None;
     }
     if let Some(checkpoint) = k.start.take() {
-        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied}));
+        // The checkpoint holds the whole design and its history: restoring it would also
+        // discard whatever else was done since.
+        let others = !applied && edited_since(app, k.before);
+        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied || others}));
+        if others {
+            app.set_status(tr!(app, "sketch.text_kept").to_owned(), false);
+        }
     }
+}
+
+fn newest_step(app: &SolveApp) -> Option<StepId> {
+    app.session.undo.iter().map(|step| step.id).max()
+}
+
+/// Is there an undo step after `before` that is not one of the dialog's own, the text's?
+fn edited_since(app: &SolveApp, before: Option<StepId>) -> bool {
+    let own = |label: &str| ["sketch.text", "sketch.edit_text"].iter().any(|id| find_command(id).is_some_and(|c| c.label == label));
+    app.session.undo.iter().any(|step| Some(step.id) > before && !own(&step.label))
 }
 
 /// Is the Edit Text dialog open?
@@ -702,6 +728,38 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     true
 }
 
+/// What the rows under the font say of the characters it lacks: those that installed fonts have, with the fonts, then
+/// those that none has. A font that has only some of them is named with those.
+fn missing_characters_rows(missing: &MissingCharacters) -> Vec<String> {
+    // A space shows as its code: by itself it would read as nothing.
+    let shown = |ch: &char| if ch.is_whitespace() { format!("U+{:04X}", u32::from(*ch)) } else { ch.to_string() };
+    let spaced = |characters: &[char]| characters.iter().map(shown).collect::<Vec<_>>().join(" ");
+    let listed = |characters: &[char], more: bool| spaced(characters) + if more { " …" } else { "" };
+    let Some(fonts) = &missing.fonts else {
+        let characters = listed(&missing.characters, missing.more);
+        return vec![tr!("sketch_text.missing_characters", characters = characters.as_str())];
+    };
+    let (found, nowhere): (Vec<char>, Vec<char>) = missing.characters.iter().copied().partition(|ch| fonts.iter().any(|(_, has)| has.contains(ch)));
+    let mut rows = Vec::new();
+    if !found.is_empty() {
+        let named = |(name, has): &(String, Vec<char>)| if has.len() == found.len() { name.clone() } else { format!("{name} ({})", spaced(has)) };
+        let (characters, fonts) = (listed(&found, missing.more), fonts.iter().map(named).collect::<Vec<_>>().join(", "));
+        rows.push(tr!("sketch_text.missing_characters_fonts", characters = characters.as_str(), fonts = fonts.as_str()));
+    }
+    if !nowhere.is_empty() {
+        let characters = listed(&nowhere, missing.more && found.is_empty());
+        rows.push(tr!("sketch_text.missing_characters_no_font", characters = characters.as_str()));
+    }
+    rows
+}
+
+/// The expression that builds the words, when the text is one: `=` starts it. An untouched text keeps what it was, so
+/// a typed text that happens to start with `=` stays typed.
+fn words_expression(k: &Tx) -> Option<&str> {
+    let untouched = k.text == k.initial_text;
+    k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula)
+}
+
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
 pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs: &mut [SelInput], active: &mut usize) -> bool {
@@ -737,9 +795,14 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     });
     let mut color_activated = false;
 
-    let font_note = family
-        .filter(|_| !k.text.trim_start().starts_with(FORMULA))
-        .and_then(|name| solidcraft_engine::sketch::sketch_text_font_note((!name.is_empty()).then_some(name), &k.text, k.style.bold, k.style.italic));
+    // The font the words are drawn in. A parameter whose font can't be read has none to ask about.
+    let font = family.filter(|_| words_expression(k).is_none()).map(|name| (!name.is_empty()).then_some(name));
+    let missing = font.and_then(|font| solidcraft_engine::sketch::sketch_text_missing_characters(font, &k.text, k.style.bold, k.style.italic));
+    if missing.as_ref().is_some_and(|missing| missing.fonts.is_none()) {
+        host.request_frame_after(std::time::Duration::from_millis(100));
+    }
+    let missing_rows = missing.as_ref().map(missing_characters_rows).unwrap_or_default();
+    let font_note = font.and_then(|font| solidcraft_engine::sketch::sketch_text_font_note(font, &k.text, k.style.bold, k.style.italic));
     let font_status = font_note.as_ref().and_then(|note| {
         if !note.missing_scripts.is_empty() {
             let scripts = note.missing_scripts.join(", ");
@@ -783,6 +846,9 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
         fields.push(Field::status("font_family", name));
     }
     if let Some((id, text)) = &font_status {
+        fields.push(Field::status(id, text));
+    }
+    for (id, text) in ["font_missing_characters", "font_missing_characters_more"].into_iter().zip(&missing_rows) {
         fields.push(Field::status(id, text));
     }
     fields.extend([
@@ -1002,10 +1068,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         "letter_spacing": letter_spacing, "line_spacing": line_spacing,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
     });
-    // `=` starts the words' expression; an untouched text keeps what it was, so a typed text that
-    // happens to start with `=` stays typed.
-    let untouched = k.text == k.initial_text;
-    match k.text.trim_start().strip_prefix(FORMULA).filter(|_| !untouched || k.initial_formula) {
+    match words_expression(k) {
         Some(e) => params["text_expression"] = json!(e.trim()),
         None => params["text"] = json!(k.text),
     }
@@ -1968,6 +2031,56 @@ mod tests {
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
     }
 
+    /// Cancel goes back to a checkpoint of the whole design; once something else was done while
+    /// the window was open, that would lose it for good, so everything stays.
+    #[test]
+    fn cancel_never_discards_an_edit_made_while_the_dialog_was_open() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "OK");
+        h.frames(2);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        assert!(!editing(&h.app));
+        assert_eq!(h.app.session.doc.params.len(), 1, "the parameter stays");
+        assert_eq!(h.app.session.undo.len(), steps, "and so does its history");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
+        assert!(matches!(source, LinkSource::Text { text, .. } if text == "I"), "Undo takes the text back: {source:?}");
+    }
+
+    #[test]
+    fn a_change_after_the_dialogs_step_was_undone_has_a_step_of_its_own() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "OK");
+        h.frames(2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Text", "No");
+        h.frames(2);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        let text = |h: &Harness| {
+            let sid = h.app.session.active_sketch.unwrap();
+            h.app.session.doc.sketch(sid).unwrap().link(&link).map(|l| l.source.clone())
+        };
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(matches!(text(&h), Some(LinkSource::Text { text, .. }) if text == "No"), "the parameter went back");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let source = text(&h);
+        assert!(matches!(&source, Some(LinkSource::Text { text, .. }) if text == "I"), "Undo takes only the change back: {source:?}");
+    }
+
     #[test]
     fn shift_enter_starts_a_new_line_in_the_text() {
         let (mut h, link, _) = setup();
@@ -2379,5 +2492,62 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
         assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
+    }
+
+    /// #33849: Edit Text names a character the font lacks while it is typed, not only the command's warning.
+    #[test]
+    fn edit_text_names_the_characters_the_font_lacks() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        // Which installed fonts have it is this computer's: any of the three messages names the character.
+        let shown = |h: &Harness| {
+            let missing = solidcraft_engine::sketch::sketch_text_missing_characters(None, "A\u{2161}", false, false)?;
+            h.widget(missing_characters_rows(&missing).first()?)
+        };
+        let named = |h: &mut Harness| {
+            (0..200).any(|_| {
+                h.frames(1);
+                shown(h).is_some() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        assert!(shown(&h).is_none(), "nothing is missing from the text yet");
+        replace(&mut h, "dialog:Text", "A\u{2161}");
+        assert!(named(&mut h), "the row under the font names the character");
+        replace(&mut h, "dialog:Text", "AB");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "the row goes away with the character");
+        ok(&mut h);
+        assert_eq!(words_of(&h, &link), "AB");
+
+        // Saved words that start with `=` are words, not an expression, until they are edited.
+        h.app.run("sketch.edit_text", json!({"link": link, "text": "=\u{2161}"})).unwrap();
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        assert!(named(&mut h), "the row names a character of saved words that start with =");
+        replace(&mut h, "dialog:Text", "='\u{2161}'");
+        h.frames(3);
+        assert!(shown(&h).is_none(), "an expression isn't the words it makes");
+    }
+
+    #[test]
+    fn the_missing_characters_row_names_each_font_with_what_it_has() {
+        crate::i18n::install();
+        let note = |fonts| missing_characters_rows(&MissingCharacters { characters: vec!['▶', 'Ⅱ'], more: false, fonts });
+        assert_eq!(note(None), ["This font lacks ▶ Ⅱ"]);
+        assert_eq!(note(Some(Vec::new())), ["This font lacks ▶ Ⅱ. No installed font was found with it; choose a font file"]);
+        assert_eq!(note(Some(vec![("Arrows".into(), vec!['▶', 'Ⅱ'])])), ["This font lacks ▶ Ⅱ. Found in: Arrows"]);
+        let two = note(Some(vec![("Arrows".into(), vec!['▶']), ("Numerals".into(), vec!['Ⅱ'])]));
+        assert_eq!(two, ["This font lacks ▶ Ⅱ. Found in: Arrows (▶), Numerals (Ⅱ)"]);
+        // What no font has is said apart from what one has.
+        assert_eq!(
+            note(Some(vec![("Arrows".into(), vec!['▶'])])),
+            ["This font lacks ▶. Found in: Arrows", "This font lacks Ⅱ. No installed font was found with it; choose a font file"]
+        );
+        let space = MissingCharacters { characters: vec![' ', '▶'], more: true, fonts: None };
+        assert_eq!(missing_characters_rows(&space), ["This font lacks U+0020 ▶ …"]);
     }
 }

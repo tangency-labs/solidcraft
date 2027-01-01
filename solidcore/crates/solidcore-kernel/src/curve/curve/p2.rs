@@ -680,6 +680,25 @@ impl CurvePieces<'_> {
             Self::Spline(s) => s.hull_points(interval),
         }
     }
+
+    /// The piece over `interval` as one Bézier arc
+    /// ([`CrvPieces::arc`](crate::nurbs::nurbs_crv::CrvPieces::arc)). `None` for a line, whose
+    /// hull is the line itself.
+    pub(crate) fn arc(&self, interval: &Extent1d) -> Option<crate::nurbs::nurbs_crv::BezierArc> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline(s) => s.arc(interval),
+        }
+    }
+
+    /// The knot strictly inside `interval` nearest to `at`, `None` where there is none, as on a
+    /// line.
+    pub(crate) fn knot_in(&self, interval: &Extent1d, at: f64) -> Option<f64> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline(s) => s.knot_in(interval, at),
+        }
+    }
 }
 
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:

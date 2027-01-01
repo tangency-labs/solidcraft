@@ -324,6 +324,38 @@ impl Lineage {
             .collect()
     }
 
+    /// The bodies of the model before the feature that the body this is the lineage of was made
+    /// from, by name, through every stage, and `own`, that body's own name: a face no role names is
+    /// named after the faces of these it lies on, never after another body that stands in the same
+    /// place (`history_names::derive`). A copy of a body a feature built (a pattern of a Coil) is
+    /// named after that body, moved back.
+    pub(crate) fn bodies_before<'a>(&'a self, own: &'a str) -> std::collections::BTreeSet<&'a str> {
+        let mut found = std::collections::BTreeSet::from([own]);
+        let mut open = vec![self];
+        while let Some(lineage) = open.pop() {
+            for operand in &lineage.operands {
+                match operand.as_ref() {
+                    Operand::Body(name) | Operand::Copy { body: name, .. } | Operand::Inner(name) | Operand::Grown { body: Some(name), .. } => {
+                        found.insert(name.as_str());
+                    }
+                    Operand::Historical(body) => {
+                        found.insert(body.name.as_str());
+                    }
+                    Operand::CopiedTool { source: Some(name), .. } => {
+                        found.insert(name.as_str());
+                    }
+                    Operand::Stage(stage) => open.push(&stage.lineage),
+                    Operand::Made(_)
+                    | Operand::CopiedTool { source: None, .. }
+                    | Operand::Rebuilt { .. }
+                    | Operand::Halves { .. }
+                    | Operand::Grown { body: None, .. } => {}
+                }
+            }
+        }
+        found
+    }
+
     /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
     /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
     /// history alone, through every stage: a pattern has one for each copy. `named` gives a body's
@@ -2629,10 +2661,7 @@ pub(crate) fn kept_split_piece(
     f: &crate::Feature,
 ) -> Option<(usize, (u64, String))> {
     let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
-    let own = || -> Vec<std::collections::BTreeSet<String>> {
-        let body = std::collections::BTreeSet::from([source.name.clone()]);
-        parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
-    };
+    let own = || faces_of_parts(parts, source, before);
     if record.is_empty() {
         let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
         let at = first_largest(&pieces.iter().collect::<Vec<_>>(), &f.name)?;
@@ -2651,6 +2680,213 @@ pub(crate) fn kept_split_piece(
         }
     }?;
     Some((at, entry.clone()))
+}
+
+/// The mark in the record of a Split Body whose piece was picked by a point ([`split_pick`]): what follows says
+/// which piece that is. No face name has this form, nor that of the next two.
+const SPLIT_PICKED: &str = "picked";
+
+/// How the record of a picked piece gives its side of each plane, where a plane trim cuts: `+` where the
+/// plane's normal points, as in `sides:+-`.
+const SPLIT_SIDES: &str = "sides:";
+
+/// How the record of a picked piece says which way a plane that cuts looked then, in hundredths of its
+/// normal: `looks:100,0,0`. That is enough to tell a plane turned over, and the last digits of a normal, which
+/// can differ between machines, are not in the file.
+const SPLIT_LOOKS: &str = "looks:";
+
+/// How many faces of its own the record of a picked piece names at most.
+const SPLIT_FACES: usize = 8;
+
+/// How a Split Body's tool cut the body, for the record of the piece its point picks ([`split_pick`]).
+pub(crate) struct SplitCut {
+    /// The side of the tool that each piece is on.
+    sides: Vec<String>,
+    /// Which way each plane that cuts looks, in the frame of the body. Empty where something else cuts.
+    looks: Vec<Vec3>,
+}
+
+impl SplitCut {
+    /// One tool, with the place of each piece's side among those it gives.
+    pub(crate) fn by_tool(sides: &[usize], looks: Vec<Vec3>) -> SplitCut {
+        SplitCut { sides: sides.iter().map(|side| format!("{SPLIT_PLACE}{side}")).collect(), looks }
+    }
+
+    /// The planes of a plane trim, with the sides of each piece.
+    pub(crate) fn by_planes<'a>(sides: impl Iterator<Item = &'a [bool]>, looks: Vec<Vec3>) -> SplitCut {
+        let entry = |sides: &[bool]| format!("{SPLIT_SIDES}{}", sides.iter().map(|side| if *side { '+' } else { '-' }).collect::<String>());
+        SplitCut { sides: sides.map(entry).collect(), looks }
+    }
+
+    /// The places of the pieces on `side`.
+    fn beside(&self, side: &str) -> Vec<usize> {
+        self.sides.iter().enumerate().filter(|(_, of)| *of == side).map(|(at, _)| at).collect()
+    }
+}
+
+/// The piece of `parts`, what `cut` made of `source`, that Split Body `f` picks by a point, and what
+/// [`crate::Feature::name_kept_by`] stores of it (#45358). Where a record says which piece was at the point when
+/// it was picked, it is that one, wherever the point lies now. The point decides, by `at_point`:
+///
+/// - among all pieces where nothing is recorded, and where no piece is the recorded one ([`Recorded::None`]);
+/// - among the pieces on the recorded side, whose places it is given, where that side is in several now and the
+///   recorded faces don't tell one ([`Recorded::Among`]). A piece across the plane is not asked, wherever the
+///   point lies.
+///
+/// The record stays as it is then: once the plane is turned back it holds again.
+///
+/// The record is a mark, the piece's side of the tool and which way each plane looked. Of several pieces on that
+/// side only faces the body had can tell it, since the kernel lists them in an order of its own: those that
+/// it alone of them has. They must agree, or a face that went over to another piece would take the pick with
+/// it. Without such a face there is no record. Nor is there one where no plane cuts: the sides of a face, a
+/// surface or a sheet through sketch curves swap when it is turned over, and nothing would say so.
+///
+/// What the split had recorded without a point stays before the mark, for when the point is taken away
+/// ([`forget_split_pick`]).
+pub(crate) fn split_pick(
+    parts: &[Traced],
+    cut: &SplitCut,
+    source: &crate::ModelBody,
+    before: &crate::ModelState,
+    f: &crate::Feature,
+    at_point: impl FnOnce(Option<&[usize]>) -> crate::Result<usize>,
+) -> crate::Result<(usize, Option<Vec<(u64, String)>>)> {
+    let record = f.name_kept_by.as_deref().unwrap_or_default();
+    if let Some(mark) = pick_mark(f) {
+        let pick = record.get(mark + 1..).unwrap_or_default();
+        let at = match recorded(parts, cut, source, before, pick) {
+            Recorded::Piece(at) => at,
+            Recorded::Among(beside) => at_point(Some(&beside))?,
+            Recorded::None => at_point(None)?,
+        };
+        return Ok((at, Some(record.to_vec())));
+    }
+    let at = at_point(None)?;
+    let pick = pick_record(parts, cut, source, before, at);
+    Ok((at, pick.map(|pick| record.iter().cloned().chain(pick).collect())))
+}
+
+/// Whether Split Body `f` has its piece picked by a point, and no record yet of the piece that was at the
+/// point when it was picked (#45358): it is one just made or edited, or an older build saved it. Not where the
+/// tool can't be a plane, for which there is none ([`split_pick`]).
+pub fn split_pick_unrecorded(f: &crate::Feature) -> bool {
+    let crate::FeatureKind::Split {
+        keep_name_at, plane_trim, tool, tool_plane, tool_bodies, tool_body_features, sketch, line, curves, extend, ..
+    } = &f.kind
+    else {
+        return false;
+    };
+    let kept = || plane_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).is_some_and(|piece| piece.at.is_some());
+    let by_plane = || match (sketch, tool) {
+        _ if plane_trim.is_some() => true,
+        // One line, continued past the body, is the plane through it.
+        (Some(_), _) => *extend && line.iter().chain(curves).count() == 1,
+        (None, Some(_)) => *tool_plane,
+        (None, None) => tool_bodies.is_empty() && tool_body_features.is_empty(),
+    };
+    (keep_name_at.is_some() || kept()) && by_plane() && pick_mark(f).is_none()
+}
+
+/// Take the piece picked by a point out of the record of Split Body `f`. The point decides again then or,
+/// without one, what the split had recorded before the pick.
+pub fn forget_split_pick(f: &mut crate::Feature) {
+    let mark = pick_mark(f);
+    if let Some((mark, record)) = mark.zip(f.name_kept_by.as_mut()) {
+        record.truncate(mark);
+    }
+}
+
+/// Where the record of `f` has the mark of a piece picked by a point ([`SPLIT_PICKED`]).
+fn pick_mark(f: &crate::Feature) -> Option<usize> {
+    f.name_kept_by.as_ref()?.iter().position(|(_, entry)| entry == SPLIT_PICKED)
+}
+
+/// What [`split_pick`] stores of the piece at `at`, from the mark on.
+fn pick_record(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Option<Vec<(u64, String)>> {
+    if cut.looks.is_empty() {
+        return None;
+    }
+    let side = cut.sides.get(at)?;
+    let mut entries = vec![SPLIT_PICKED.to_string(), side.clone()];
+    entries.extend(cut.looks.iter().map(|way| looks_entry(*way)));
+    let beside = cut.beside(side);
+    if beside.len() > 1 {
+        let held = faces_of_parts(parts, source, before);
+        let others = |face: &String| beside.iter().any(|k| *k != at && held.get(*k).is_some_and(|faces| faces.contains(face)));
+        let named = entries.len();
+        entries.extend(held.get(at)?.iter().filter(|face| !others(face)).take(SPLIT_FACES).cloned());
+        if entries.len() == named {
+            return None;
+        }
+    }
+    Some(entries.into_iter().map(|entry| (source.feature, entry)).collect())
+}
+
+/// Which of the pieces now is the recorded one ([`recorded`]), by its place.
+enum Recorded {
+    Piece(usize),
+    /// One of these: its side is in several pieces, and no one of them has all its faces. Those that have one of
+    /// them come first.
+    Among(Vec<usize>),
+    /// A plane looks the other way than it did then, or the piece is gone: none is on its side, or none there has
+    /// any of its faces.
+    None,
+}
+
+/// The piece of `parts` that `pick`, what a record has after the mark, says was picked ([`split_pick`]).
+fn recorded(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, pick: &[(u64, String)]) -> Recorded {
+    let Some(((_, side), rest)) = pick.split_first() else { return Recorded::None };
+    let (looked, faces): (Vec<&str>, Vec<&str>) = rest.iter().map(|(_, entry)| entry.as_str()).partition(|entry| entry.starts_with(SPLIT_LOOKS));
+    let as_then = |(then, now): (&&str, &Vec3)| looked_way(then).is_some_and(|then| !cad_geom::facing::opposed(then, *now));
+    if looked.len() != cut.looks.len() || !looked.iter().zip(&cut.looks).all(as_then) {
+        return Recorded::None;
+    }
+    let beside = cut.beside(side);
+    if faces.is_empty() {
+        return match beside.as_slice() {
+            [] => Recorded::None,
+            [at] => Recorded::Piece(*at),
+            _ => Recorded::Among(beside),
+        };
+    }
+    let held = faces_of_parts(parts, source, before);
+    let has = |at: usize, face: &&str| held.get(at).is_some_and(|faces| faces.contains(*face));
+    let (mut with, others): (Vec<usize>, Vec<usize>) = beside.into_iter().partition(|at| faces.iter().any(|face| has(*at, face)));
+    // Each face that one piece alone has now tells that piece. They must agree, or a face that went over to another
+    // piece would take the pick with it.
+    let mut told = faces.iter().filter_map(|face| {
+        let mut on = with.iter().copied().filter(|at| has(*at, face));
+        on.next().filter(|_| on.next().is_none())
+    });
+    let first = told.next();
+    let agreed = first.filter(|at| told.all(|other| other == *at));
+    if let Some(at) = agreed {
+        return Recorded::Piece(at);
+    }
+    if with.is_empty() {
+        return Recorded::None;
+    }
+    with.extend(others);
+    Recorded::Among(with)
+}
+
+/// The faces of `source`, a body of the model `before`, that each of `parts` holds.
+fn faces_of_parts(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState) -> Vec<std::collections::BTreeSet<String>> {
+    let body = std::collections::BTreeSet::from([source.name.clone()]);
+    parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
+}
+
+/// The entry of a record for a plane that looks `way` ([`SPLIT_LOOKS`]).
+fn looks_entry(way: Vec3) -> String {
+    // Adding 0 takes the sign off a part that rounds to nothing.
+    let hundredths = |part: f64| (part * 100.0).round() + 0.0;
+    format!("{SPLIT_LOOKS}{},{},{}", hundredths(way.x), hundredths(way.y), hundredths(way.z))
+}
+
+/// Which way the plane of `entry` looked ([`looks_entry`]).
+fn looked_way(entry: &str) -> Option<Vec3> {
+    let mut parts = entry.strip_prefix(SPLIT_LOOKS)?.split(',').map(|part| part.parse::<f64>().ok());
+    Some(Vec3::new(parts.next()??, parts.next()??, parts.next()??))
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in

@@ -1224,7 +1224,7 @@ pub fn refine_snap(
             };
             let (label, arg) = match woken_kind {
                 Some(kind @ (SnapKind::Centre | SnapKind::FaceCentre)) => ("Ctr", ext_arg(kind)),
-                Some(kind @ SnapKind::Middle) => ("Mid", ext_arg(kind)),
+                Some(kind @ (SnapKind::Middle | SnapKind::AxisMiddle)) => ("Mid", ext_arg(kind)),
                 Some(kind @ SnapKind::End) if body.is_empty() => ("End", ext_arg(kind)),
                 Some(SnapKind::End) => ("End", vertex),
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),
@@ -2696,7 +2696,8 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
             json!({"curves": curves, "faces": faces})
         }
     };
-    if surface_along_curves() {
+    // A 3D sketch nobody chose a plane for has no normal of its own to project along.
+    if surface_along_curves() || crate::sketch3d::no_plane_chosen(app) {
         params["direction"] = json!("curve");
     }
     if surface_past_edge() {
@@ -3683,10 +3684,19 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         _ => hidden.contains(c.id.as_str()),
     };
     let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
+    let round_starts = ss.sketch.lead_in_starts();
     for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
+            continue;
+        }
+        // What holds a curvature-continuous round on its lines shows where they run into it, not at
+        // the hidden corner.
+        if let solidcraft_engine::sketch::ConstraintKind::PointOnCurve { p, c: on } = c.kind
+            && let Some(at) = round_starts.get(&(p, on))
+        {
+            anchors.push((c.id.clone(), None, ss.plane.to_world(*at), None));
             continue;
         }
         anchors.extend(
@@ -5227,6 +5237,47 @@ mod project_surface_tests {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert!(crate::scenario::handle_at("sketch_palette:project_surface:along_sketch").is_none(), "the choice goes with the tool");
+    }
+
+    /// In a 3D sketch nobody chose a plane for, the palette names no current plane, and Project to
+    /// Surface follows the curves' own sketch while its direction is still set to This sketch:
+    /// along the XY plane such a sketch rests on, the line (x -8..8, z = 20, 40 from the axis) would
+    /// miss the wall. The line lands on the cylinder of radius 20 at z = 20, and the direction kept for other sketches stays. A 3D sketch on a chosen plane still names it.
+    #[test]
+    fn a_3d_sketch_without_a_chosen_plane_names_none_and_projects_along_the_curves_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.cylinder", json!({"radius": 20, "height": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[-8, -20], [8, -20]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+
+        h.app.run("sketch.create3d", json!({})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("sketch_palette:plane").is_none(), "no plane was chosen, so none is named");
+
+        h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [0, -20, 20]}})).unwrap();
+        h.settle();
+        {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sketch.wires.len(), 1, "the line on the cylinder");
+            for p in &sketch.wires[0].pts {
+                assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && (p.z - 20.0).abs() < 1e-3, "{p:?}");
+            }
+        }
+        assert!(!super::surface_along_curves(), "the choice for other sketches is kept");
+        h.app.run("sketch.finish", json!({})).unwrap();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("sketch_palette:plane").is_some(), "a chosen plane is still named");
     }
 
     /// Project to Surface's Continue past the face's edge (#34823): a line at x = 0, y = 40 from

@@ -1,1 +1,0 @@
-offset: a round remade on a step's edge as large as the step is high builds after the round of the step's front edge, where it was refused (#41316)

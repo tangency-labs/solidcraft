@@ -64,6 +64,10 @@ pub trait Datums: Backend {
     fn plane_through_lines(&self, a: Line, b: Line) -> Result<Plane, DatumRefused>;
     /// The plane through three points: origin `a`, x along `b - a`.
     fn plane_through_points(&self, a: Vec3, b: Vec3, c: Vec3) -> Result<Plane, DatumRefused>;
+    /// The plane nearest three or more points, and the root mean square and the largest of their
+    /// distances from it: for three points [`Self::plane_through_points`] and 0, for more the
+    /// least-squares plane. The same points in the same order give the same frame.
+    fn plane_nearest_points(&self, points: &[Vec3]) -> Result<(Plane, f64, f64), DatumRefused>;
     /// The plane through a line and a point off it.
     fn plane_through_line_and_point(&self, l: Line, p: Vec3) -> Result<Plane, DatumRefused>;
     /// The plane halfway between two planes.
