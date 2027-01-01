@@ -192,8 +192,11 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 }
             }
         }
-        // Sizes alone are set as they are: the hole's place is not read again.
+        // Sizes alone are set as they are: the hole's place is not read again. Those of a hole for sheet
+        // metal hardware are its hardware's, which its own command reads.
+        let hardware = matches!(app.session.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Hole { hardware: Some(_), .. }));
         if keep.is_some()
+            && !hardware
             && let Some(mut set) = sizes_alone(&app.session.doc, params, &changed)
         {
             // With nothing changed the hole stays as it is.

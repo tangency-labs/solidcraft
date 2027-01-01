@@ -998,17 +998,21 @@ fn edit_holes_on_a_folder_keeps_the_saved_places() {
 }
 
 /// #44892: a thread given to a folder's holes makes each of them again, and its place is put back:
-/// with a move that is not captured, and where a second placement has a face at the hole's start.
+/// with a move that is not captured, with the part turned, and where a second placement has a face at
+/// a hole's start.
 #[test]
 fn a_thread_for_a_folder_of_holes_keeps_the_saved_places() {
-    for second in [false, true] {
+    for case in ["pending move", "turned", "second placement"] {
         let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "u", "expression": "30 mm"})).unwrap();
         h.app.run("component.create", json!({"name": "Drilled", "grounded": false})).unwrap();
         let block = json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18, "operation": "new", "body_name": "Drill"});
         h.app.run("solid.box", block).unwrap();
         for (name, hole) in [
             ("Picked", json!({"position": [13, 9, 18], "depth": 12})),
             ("Free", json!({"position": [15, 23, 50], "direction": [0, 0, -1], "depth": 44})),
+            ("Written", json!({"position": ["u", "9 mm", "18 mm"], "depth": 12})),
+            ("Written to", json!({"position": ["u", "23 mm", "18 mm"], "to": [46, 16, 4]})),
         ] {
             let mut hole = hole;
             hole["diameter"] = json!(5);
@@ -1017,17 +1021,20 @@ fn a_thread_for_a_folder_of_holes_keeps_the_saved_places() {
             h.app.run("solid.hole", hole).unwrap();
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
-        if second {
-            h.app.run("occurrence.copy", json!({"component": "Drilled", "translate": [5, 0, 32]})).unwrap();
-        } else {
-            h.app.run("occurrence.move", json!({"occurrence": "Drilled:1", "translate": [5, 0, -5], "capture": false})).unwrap();
-        }
-        h.app.run("timeline.group", json!({"name": "Holes", "features": ["Picked", "Free"]})).unwrap();
+        let moved = match case {
+            "second placement" => h.app.run("occurrence.copy", json!({"component": "Drilled", "translate": [5, 0, 32]})),
+            "turned" => {
+                h.app.run("occurrence.move", json!({"occurrence": "Drilled:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [30, -5, -40]}))
+            }
+            _ => h.app.run("occurrence.move", json!({"occurrence": "Drilled:1", "translate": [5, 0, -5], "capture": false})),
+        };
+        moved.unwrap();
+        h.app.run("timeline.group", json!({"name": "Holes", "features": ["Picked", "Free", "Written", "Written to"]})).unwrap();
         h.settle();
         let saved = |h: &Harness| -> Vec<serde_json::Value> {
             let holes = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. }));
             let kinds = holes.map(|f| serde_json::to_value(&f.kind).unwrap());
-            kinds.map(|k| json!([k["position"], k["direction"], k["position_in_component"]])).collect()
+            kinds.map(|k| json!([k["position"], k["at"], k["direction"], k["position_in_component"], k["to"]])).collect()
         };
         let before = saved(&h);
         h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
@@ -1041,10 +1048,10 @@ fn a_thread_for_a_folder_of_holes_keeps_the_saved_places() {
         }
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.settle();
-        assert!(h.app.dialog.is_none(), "{second}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
-        assert_eq!(saved(&h), before, "{second}");
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(saved(&h), before, "{case}");
         let tapped = h.app.session.doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::Hole { thread: Some(_), .. }));
-        assert_eq!(tapped.count(), 2, "{second}: both have the thread");
+        assert_eq!(tapped.count(), 4, "{case}: all have the thread");
     }
 }
 
