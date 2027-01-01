@@ -137,6 +137,9 @@ pub(crate) struct Counts {
     pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
+    /// Bodies whose faces were named from their history without measuring, pieces told apart
+    /// ([`crate::history_names::derive_exact_no_mesh`]), whether that gave names or not.
+    pub exact_namings: usize,
 }
 
 thread_local! {
@@ -203,6 +206,7 @@ thread_local! {
             pick_edge_measures: 0,
             level_shell_cuts: 0,
             faces_alone: 0,
+            exact_namings: 0,
         })
     };
 }
@@ -441,6 +445,7 @@ pub(crate) fn add(delta: Counts) {
         pick_edge_measures,
         level_shell_cuts,
         faces_alone,
+        exact_namings,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -504,6 +509,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_edge_measures += pick_edge_measures;
         c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
+        c.exact_namings += exact_namings;
     });
 }
 
@@ -25314,4 +25320,67 @@ fn the_check_of_a_designs_kernel_copies_none_of_its_own_bodies() {
     let copies = |kernel: WorkKernel| kernel.run(|| body_clones(|| crate::kernel_stamp::BodiesBefore::of(&bodies)).1);
     assert_eq!(copies(WorkKernel::solidcore()), 0);
     assert_eq!(copies(WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel))), 3);
+}
+
+/// Two 10 mm squares of one sketch on the ground and an arch standing across their front edges,
+/// each patched and all sewn into one open sheet: the design, its model, and the sheet's name. The
+/// squares have one name and the arch alone beside each, so only where they lie tells them apart.
+pub(crate) fn two_like_squares_sewn_to_an_arch() -> (Document, Model, String) {
+    let sketch = |plane: &str, loops: &[&[[f64; 2]]]| {
+        let mut sk = Sketch::new();
+        for corners in loops {
+            let p: Vec<usize> = corners.iter().map(|&[x, y]| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            for k in 0..p.len() {
+                sk.add_line_pts(p[k], p[(k + 1) % p.len()], None).unwrap();
+            }
+        }
+        FeatureKind::Sketch { plane: PlaneRef::Origin { name: plane.into() }, sketch: sk }
+    };
+    let squares = sketch("XY", &[&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]], &[[20., 0.], [30., 0.], [30., 10.], [20., 10.]]]);
+    let arch = sketch("XZ", &[&[[0., 0.], [10., 0.], [10., 2.], [20., 2.], [20., 0.], [30., 0.], [30., 5.], [0., 5.]]]);
+    let mut doc = Document::new("sewn");
+    for outline in [squares, arch] {
+        let drawn = doc.add_feature(outline, None).unwrap();
+        doc.add_feature(patch_of(drawn), None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let sheets: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(sheets.len(), 3);
+    let stitch = serde_json::json!({"type": "stitch", "bodies": sheets, "tolerance": "0.01", "allow_open": true});
+    doc.add_feature(serde_json::from_value(stitch).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let state = model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 3);
+    let name = state.bodies[0].name.clone();
+    (doc, model, name)
+}
+
+/// The profiles of sketch `sketch`, patched.
+fn patch_of(sketch: u64) -> FeatureKind {
+    serde_json::from_value(serde_json::json!({"type": "patch", "sketch": sketch, "profiles": {"type": "all"}})).unwrap()
+}
+
+/// A stitched body whose faces only measuring tells apart is not named again from its history at
+/// every later step, which took 0.1 s a step on a sheet of 1,000 faces (#46427).
+#[test]
+fn steps_after_a_stitch_do_not_name_its_faces_again() {
+    let (mut doc, mut model, sewn) = two_like_squares_sewn_to_an_arch();
+    for k in 0..3 {
+        let at = -20.0 * f64::from(k + 1);
+        let square = rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(at, 0.0), Vec2::new(at + 10.0, 10.0));
+        let drawn = doc.add_feature(square, None).unwrap();
+        // A sketch makes no body: nothing is there to name.
+        assert_eq!(measure(|| model.evaluate(&doc)).1.exact_namings, 0, "sketch {k}");
+        doc.add_feature(patch_of(drawn), None).unwrap();
+        // The new patch alone.
+        assert_eq!(measure(|| model.evaluate(&doc)).1.exact_namings, 1, "patch {k}");
+    }
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    // Asked for, the names are still worked out: the arch's from its history, the squares' by place.
+    let names = crate::naming::names(model.state().body(&sewn).unwrap());
+    let numbered = |end: &str| names.faces.iter().filter(|n| n.ends_with(end)).count();
+    assert_eq!((names.faces.len(), numbered("#1"), numbered("#2")), (3, 1, 1), "{:?}", names.faces);
 }
