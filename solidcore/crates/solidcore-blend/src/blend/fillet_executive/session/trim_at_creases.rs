@@ -3287,32 +3287,40 @@ impl SessionObjects<'_> {
                         } else {
                             // not the fork's: an end face that is not planar but continues as
                             // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
-                            // surface continued past the fillet's corners at this end, a cone as
-                            // deep as they lie (not the opposite end of the edge, whose corners
-                            // can pull a partial surface of revolution backwards across its
-                            // tangent edge into the fillet's middle, #34106)
+                            // surface continued past the fillet's corners, a cone as deep as they
+                            // lie. Of a partial surface of revolution only those at this end
+                            // count: the opposite end's can pull it backwards across its tangent
+                            // edge into the fillet's middle (#34106). A full turn cannot grow
+                            // round its axis, and where the axis leans along the edge the
+                            // corners at this end can all lie higher on it than the fillet's
+                            // foot, so it is continued past every corner (#45133).
                             let mut all_corners = Vec::new();
                             for &f in &sheet_faces {
                                 for fv in face::p4::vertices(&sheet, f, None, false, None)? {
                                     all_corners.push(vertex::point(&sheet, fv)?);
                                 }
                             }
-                            let other_vertex_point = edge::other_vertex(target, fil_edge, Some(v))?
-                                .filter(|&w| w != v)
-                                .map(|w| vertex::point(target, w))
-                                .transpose()?;
-                            let corners = end_continuation_corners(
-                                &all_corners,
-                                vertex::point(target, v)?,
-                                other_vertex_point,
-                            );
+                            let partial_rot = partial_revolution_rot_dir(surface);
+                            let corners = if partial_rot.is_some() {
+                                let other_vertex_point =
+                                    edge::other_vertex(target, fil_edge, Some(v))?
+                                        .filter(|&w| w != v)
+                                        .map(|w| vertex::point(target, w))
+                                        .transpose()?;
+                                end_continuation_corners(
+                                    &all_corners,
+                                    vertex::point(target, v)?,
+                                    other_vertex_point,
+                                )
+                            } else {
+                                all_corners.clone()
+                            };
                             let continue_to = |corners: &[Point3]| {
                                 let mut deep = corners.to_vec();
                                 deep.extend(cone_at_heights_of(k, target, end_face, corners)?);
                                 continued_surface(k, target, end_face, &deep, solver_tol)
                             };
                             let base_dom = surface.natural_uv_domain_with_nurb(k)?;
-                            let partial_rot = partial_revolution_rot_dir(surface);
                             let surface = continue_to(&corners)?;
                             let rot_grew = match partial_rot {
                                 Some(rot) => {
@@ -6114,7 +6122,8 @@ fn domain_grew_along(
     c_lo < b_lo - eps || c_hi > b_hi + eps
 }
 
-/// Fillet-face corners used to size a non-planar end face's continuation at `end_vertex` (#34106):
+/// Fillet-face corners used to size the continuation of a partial surface of revolution, the
+/// surface of an end face, at `end_vertex` (#34106):
 /// when the filleted edge has a distinct opposite vertex `other_vertex`, keep only corners at
 /// least as close to `end_vertex` as to `other_vertex` so opposite-end corners do not pull a
 /// partial surface of revolution backwards past its tangent boundary. Falls back to all corners if
