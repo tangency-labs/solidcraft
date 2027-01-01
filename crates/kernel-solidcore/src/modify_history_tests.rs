@@ -1266,6 +1266,50 @@ fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #41831: a plate with a disc about its corner at the origin, drawn in one outline, its side x = 0
+/// moved in along the disc past the whole of the bevel at its other end. The disc stays whole, and of
+/// the plate what lies past x = d outside it: a quarter of the disc, less its strip up to x = d, is
+/// in both. 0.78.0 refused such moves where the side goes far round the disc. The last two are
+/// built with "Certify geometry" off, the app's default; with it on they are refused, as in 0.77.0.
+#[test]
+fn a_side_moves_along_a_disc_past_the_whole_of_the_bevel_beside_it() {
+    use crate::rigor::{Rigor, with_rigor};
+    let (r, wide, deep, bevel, high) = (14.0f64, 50.0, 44.0, 4.0, 10.0);
+    let corners = [[0.0, -r], [0.0, bevel - deep], [bevel, -deep], [wide, -deep], [wide, 0.0], [r, 0.0]].map(|[x, y]| Vec2::new(x, y));
+    let mut segs = vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: 1.5 * std::f64::consts::PI }];
+    segs.extend(corners.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }));
+    let b = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, high).unwrap().remove(0);
+    let at = Vec3::new(0.0, -27.0, 5.0);
+    let mut wrong = Vec::new();
+    let certified = [4.5, 8.0, 12.0, 12.5, 13.0, 13.5].map(|d| (d, Rigor::Certified));
+    for (d, rigor) in certified.into_iter().chain([(13.9, Rigor::Fast), (13.99, Rigor::Fast)]) {
+        let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).det_asin());
+        let want = high * (0.75 * std::f64::consts::PI * r * r + strip + (wide - d) * deep);
+        let offset = with_rigor(rigor, || crate::offset_faces(&b, &[at], -d));
+        let shifted = with_rigor(rigor, || crate::transform_face(&b, at, Vec3::X * d, at, Vec3::Z, 0.0));
+        for (how, moved) in [("offset", offset), ("move", shifted)] {
+            match moved {
+                Err(e) => wrong.push(format!("{how} by {d}: {e}")),
+                Ok(moved) => {
+                    let got = volume(&moved);
+                    // the disc's wall, the four sides left, the top and the bottom
+                    if (got - want).abs() > 1e-6 || moved.face_count() != 7 {
+                        wrong.push(format!("{how} by {d}: {got} with {} faces, not {want}", moved.face_count()));
+                    }
+                    moved.history().unwrap().check(&moved, &[&b]).unwrap();
+                    // the wall is round: its far point and two more on it
+                    for turn in [45.0f64, 135.0, 200.0] {
+                        let (sin, cos) = turn.to_radians().det_sin_cos();
+                        let p = Vec3::new(r * cos, r * sin, 3.0);
+                        assert!(moved.face_at_point(p).unwrap().is_some(), "{how} by {d}: no wall at {p:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
 /// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
 /// each pad, 2 in and 2 up from the middle of its front lower edge.
@@ -1938,6 +1982,11 @@ mod smlib {
             };
             assert!(e.contains(&format!("{why}; a wall of 0.79375 mm builds")), "{e}");
         }
+        // a result that closes but that a check refuses is not said to be open (#40400)
+        let refused = SmError::ResultRefused(solidcore_ops::Error::NotSolid);
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {refused}"));
+        let e = thinner_shell_hint(1.5875, &refused, first, |w| w <= 0.8).to_string();
+        assert!(e.contains("the walls offset from this body come out with a faulty face or edge; a wall of 0.79375 mm builds"), "{e}");
     }
 
     /// The kernel's typed causes as the shell's hint names them (#18284, #18239): an edge of the
@@ -2163,25 +2212,56 @@ mod smlib {
     }
 
     /// #18239's S0711 in small: a 30 long prism whose section is a 20 wide base rising in
-    /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10. Shelled closed,
-    /// the crest's offset shortens by about 0.89 of the wall and closes to nothing past about
-    /// 2.25: at 3 an edge of the offset vanishes (the kernel's `EdgeVanishes`), and the hint
-    /// names that, never a face curving too tightly (the crest's radius is 20) nor a body that
-    /// is not a solid. A wall of 1.5 keeps the crest and builds.
-    #[test]
-    fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
+    /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10.
+    fn round_crested_prism() -> Body {
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
         let start = top.det_atan2(1.0);
-        let section = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
-                Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
-                Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
-                Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
-            ],
-        };
-        let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
+            Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
+        ];
+        extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap()
+    }
+
+    /// [`round_crested_prism`]'s base under a crest of three flats, 3 wide: a bevel either side, from
+    /// (±1.5, 9.7) up to (±0.7, 10), and a flat top between them. A wall of 3 uses up both bevels
+    /// and then the flat between them, which the kernel still refuses. The hollow would be a
+    /// triangle: the flanks moved in meet at 6.860, under the top moved in, at 7.
+    fn bevelled_crest_prism() -> Body {
+        let at = [(-10.0, 0.0), (10.0, 0.0), (1.5, 9.7), (0.7, 10.0), (-0.7, 10.0), (-1.5, 9.7)].map(|(x, y)| Vec2::new(x, y));
+        let segs = (0..at.len()).map(|i| solidcore_record::profile::Seg2::Line { a: at[i], b: at[(i + 1) % at.len()] }).collect();
+        extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap()
+    }
+
+    /// A wall of 3 uses up the round crest along its whole length: the flanks moved in by 3 meet
+    /// at height 6.627, under the crest's own offset at 7.025, so the hollow is a prism over a
+    /// triangle. With n = sqrt(181) the length of a flank, the flanks moved in are
+    /// x = ±(10 - 0.9 y - 0.3 n): they meet at y = (10 - 0.3 n) / 0.9 and stand
+    /// w = 7.3 - 0.3 n either side of the middle at y = 3, so the triangle's area is w² / 0.9 and
+    /// the hollow, 24 long, 284.083 mm³. The part is 30 (110 + 400 a - sqrt(399)), a = asin(1/20),
+    /// and the shell the difference, 3016.917 mm³.
+    #[test]
+    fn a_closed_shell_whose_round_crest_is_used_up_closes_along_a_ridge() {
+        let shelled = offset_backend::shell(&round_crested_prism(), &[], 3.0).unwrap();
+        let w = 7.3 - 0.3 * 181f64.sqrt();
+        let a = (1.0f64 / 20.0).det_asin();
+        let want = 30.0 * (110.0 + 400.0 * a - 399f64.sqrt()) - 24.0 * w * w / 0.9;
+        assert!((want - 3016.917).abs() < 1e-3);
+        let volume = crate::measure(&shelled).unwrap().volume;
+        assert!((volume - want).abs() < 1e-3, "{volume} against {want}");
+    }
+
+    /// Shelled closed, each bevel of the crest shortens by tan(14.11°) + tan(10.28°) = 0.433 of
+    /// the wall, half the turns at its two ends, and with its length of 0.854 closes to nothing
+    /// past about 1.98: at 3 an edge of the offset vanishes (the kernel's `EdgeVanishes`), and the
+    /// hint names that, never a face that curves nor a body that is not a solid. A wall of 1.5
+    /// keeps the crest and builds.
+    #[test]
+    fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
+        let b = bevelled_crest_prism();
         let refusal = closed_shell_refusal(&b, 3.0);
         let vanishes = |r: &solidcore_ops::Error| {
             matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
@@ -2206,18 +2286,7 @@ mod smlib {
     #[test]
     fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
-        use solidcore_record::profile::Seg2;
-        let top = 399f64.sqrt();
-        let start = top.det_atan2(1.0);
-        let section = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
-                Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
-                Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
-                Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
-            ],
-        };
-        let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
+        let b = bevelled_crest_prism();
         let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
         let retry = CertifiedRetry::follows(true);

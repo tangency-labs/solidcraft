@@ -16,7 +16,7 @@
 //! resolve through them say so. Names are worked out lazily, on first request.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Vec2, Vec3};
@@ -34,6 +34,28 @@ pub struct NamingOrigin {
     pub depth: usize,
     /// Instance transforms of a pattern or mirror (its copies are named after their sources).
     pub mats: Vec<crate::Mat>,
+}
+
+impl NamingOrigin {
+    /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
+    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), the one a Solid
+    /// Sweep carries, and the plates of a Tab Slot, as a tab ends level with the plate it goes through.
+    /// None for any other feature, whose history names the faces of its tools.
+    pub(crate) fn tools_without_history(&self) -> Vec<&str> {
+        match &self.feature.kind {
+            FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } => {
+                let named = tool.iter().map(|face| &face.body).chain(tool_bodies).map(AsRef::as_ref);
+                named.chain(tool_body_features.iter().flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            FeatureKind::SolidSweep { tool, .. } => vec![tool.as_ref()],
+            FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
+                let named = tab_plates.iter().chain(slot_plates).map(|plate| plate.body.as_ref());
+                let made = tab_plate_features.iter().chain(slot_plate_features);
+                named.chain(made.flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Cached persistent edge names of a body, with an O(1) exact-name index.
@@ -180,7 +202,8 @@ pub struct NameCell {
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
     /// The motion from that body, where it is known.
-    copy_moved: Option<crate::Mat>,
+    /// Share the matrix across timeline snapshots. An unknown motion differs from a known identity.
+    copy_moved: Option<Arc<crate::Mat>>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
@@ -237,17 +260,17 @@ impl NameCell {
     }
     /// These names of a copy, which its source moved by `m` is.
     pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
-        self.copy_moved = Some(*m);
+        self.copy_moved = Some(Arc::new(*m));
         self
     }
     /// These names of a copy, moved from its source as the copy named by `before` was.
     pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
-        self.copy_moved = before.copy_moved;
+        self.copy_moved.clone_from(&before.copy_moved);
         self
     }
     /// The body this one is a moved copy of, with the motion from it.
     pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
-        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_deref()?))
     }
     /// The body whose names a moved copy has.
     pub(crate) fn copied(&self) -> Option<&ModelBody> {
@@ -327,7 +350,7 @@ impl NameCell {
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
-        cell.copy_moved = self.copy_moved;
+        cell.copy_moved = self.copy_moved.clone();
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
         cell
@@ -1203,13 +1226,14 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
 }
 
 /// Whether a feature of this kind makes a new body on its own, so that the body, until a later
-/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
-/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+/// feature changes it, carries only that feature's faces: a box, an extrusion, a revolve (#6870) or
+/// a solid loft (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
 pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
     )
 }
@@ -1298,17 +1322,32 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names)
+    geometric_names_from(b, o, nf, &face_names, None).0
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says.
-pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
+/// [`geometric_names`] after the faces of the bodies of the model before that `among` names alone,
+/// and whether that can give other names than [`geometric_names`]: whether a body it leaves out
+/// could lend a face its name.
+pub(crate) fn geometric_names_among(b: &ModelBody, o: &NamingOrigin, nf: usize, among: &BTreeSet<&str>) -> (Vec<String>, bool) {
+    geometric_names_from(b, o, nf, &face_names, Some(among))
+}
+
+/// [`geometric_names`] with the input bodies' faces named as `named` says, after the faces of the
+/// bodies `among` names alone (`None`: of any body), and whether a body it leaves out so could lend
+/// a face its name.
+pub(crate) fn geometric_names_from(
+    b: &ModelBody,
+    o: &NamingOrigin,
+    nf: usize,
+    named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
+    among: Option<&BTreeSet<&str>>,
+) -> (Vec<String>, bool) {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
     if matches!(o.feature.kind, FeatureKind::Move { .. })
         && let Some(input) = o.before.body(&b.name)
     {
-        return named(input).as_ref().clone();
+        return (named(input).as_ref().clone(), false);
     }
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
@@ -1341,17 +1380,21 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
     );
+    // Whether a body lends its faces' names: never a mesh, and only one of those asked for.
+    let lends = |x: &ModelBody| !x.body.is_mesh() && among.is_none_or(|own| own.contains(x.name.as_str()));
+    let left_out = |x: &ModelBody| !x.body.is_mesh() && !lends(x);
     let inputs: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> = o
         .before
         .bodies
         .iter()
-        .filter(|x| !independent_solid && !x.body.is_mesh() && overlaps(x))
+        .filter(|x| !independent_solid && lends(x) && overlaps(x))
         .take(64)
         .map(|x| {
             let n = face_count(x);
             (x, FaceIndex::new(&x.mesh(), n), named(x))
         })
         .collect();
+    let mut others = !independent_solid && o.before.bodies.iter().any(|x| left_out(x) && overlaps(x));
     let fid = o.feature.id;
     let ns = normals(&m, nf);
     let mut names: Vec<Option<String>> = pts.iter().zip(&sample_ns).map(|(ps, sns)| vote_with_normals(ps, sns, &inputs, tol, None)).collect();
@@ -1359,7 +1402,8 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
     let found = names.iter().filter(|n| n.is_some()).count();
     if !o.mats.is_empty() && found * 2 < nf.max(1) {
         let all: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> =
-            o.before.bodies.iter().filter(|x| !x.body.is_mesh()).take(64).map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), named(x))).collect();
+            o.before.bodies.iter().filter(|x| lends(x)).take(64).map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), named(x))).collect();
+        others |= o.before.bodies.iter().any(left_out);
         let mut best: Option<(usize, usize, Vec<Option<String>>)> = None;
         for (k, mat) in o.mats.iter().enumerate() {
             let Some(inv) = crate::mat_inverse(mat) else { continue };
@@ -1433,7 +1477,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             })
         })
         .collect();
-    names
+    (names, others)
 }
 
 /// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each
@@ -2021,6 +2065,33 @@ pub(crate) fn moved_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body, m
     }
     let edge = now.get(first)?.0 as usize;
     Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != other_way }))
+}
+
+/// The anchor of `from` on `to`, the same sheet after a step that keeps its sides: some of them
+/// lengthened or pushed out (Surface Extend), or its face turned over (Reverse Normal). A side that
+/// isn't pushed out still runs through its old middle, so those sides tell where each of the others
+/// is now, the anchor's too when it is the one pushed out (#40636). `None` where the sheet has
+/// another number of sides, or those found don't follow one another as they did.
+pub(crate) fn kept_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body) -> Option<Arc<RimAnchor>> {
+    let anchor = from.rim_anchor.as_ref()?;
+    let (was, now) = (simple_rim(&from.body)?, simple_rim(to)?);
+    let sides = was.len();
+    if now.len() != sides {
+        return None;
+    }
+    let place = |edge: u32| {
+        let at = solidcraft_kernel::edge_middle(&from.body, edge as usize).ok()??;
+        let (distance, edge) = solidcraft_kernel::comb_edge_near(to, at).ok()??;
+        now.iter().position(|&(e, _)| e as usize == edge).filter(|_| distance <= to.tolerance())
+    };
+    let found: Vec<(usize, usize)> = was.iter().enumerate().filter_map(|(k, &(edge, _))| Some((k, place(edge)?))).collect();
+    let &(k0, at0) = found.first()?;
+    // Where side `k` is, counted from the first one found the way the loop ran, or against it.
+    let there = |k: usize, back: bool| if back { (at0 + k0 + sides - k) % sides } else { (at0 + sides + k - k0) % sides };
+    let back = [false, true].into_iter().find(|&back| found.iter().all(|&(k, at)| there(k, back) == at))?;
+    let first = was.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let edge = now.get(there(first, back))?.0 as usize;
+    Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != back }))
 }
 
 /// The single cycle of free edges. A seam, pole or hole has no such order.
@@ -2707,6 +2778,27 @@ mod tests {
     fn same_hit(a: &FaceHit, b: &FaceHit) {
         assert_eq!((a.body, a.face, a.point), (b.body, b.face, b.point));
         assert_eq!((a.verified, a.on_point), (b.verified, b.on_point));
+    }
+
+    #[test]
+    fn copied_names_share_the_exact_motion_across_snapshots_and_renames() {
+        let body = ModelBody::new("Box".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let unknown = NameCell::same(&body);
+        assert!(unknown.moved_source().is_none());
+        let mut shifted = crate::IDENTITY;
+        shifted[3][0] = 12.5;
+        shifted[3][1] = -0.0;
+        for motion in [crate::IDENTITY, shifted] {
+            let names = unknown.clone().moved_by(&motion);
+            let (_, original) = names.moved_source().unwrap();
+            assert_eq!(original.map(|col| col.map(f64::to_bits)), motion.map(|col| col.map(f64::to_bits)));
+            for snapshot in [names.clone(), names.renamed("Box", "Plate"), unknown.clone().moved_as(&names)] {
+                let (source, kept) = snapshot.moved_source().unwrap();
+                assert_eq!(source.name, "Box");
+                assert!(std::ptr::eq(original, kept));
+            }
+        }
+        assert!(unknown.moved_source().is_none());
     }
 
     #[test]
