@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::Value;
 use solidcraft_sketch::{LinkSource, Sketch};
 
 use crate::annotations::PlaneSource;
@@ -59,8 +60,9 @@ impl Document {
 
     /// Give the points of 3D curves that the design names from outside their sketch, as
     /// `curve:index`, the name `rename` has for them, after an edit of the curve numbered its points
-    /// again (#46406). Only a pick ([`GeoRef::SketchPoint`]) and a weld's place name one: what else
-    /// holds a sketch point by its id ([`Document::sketch_point_users`]) takes a point of the sketch plane.
+    /// again (#46406). Only a pick ([`GeoRef::SketchPoint`]), a weld's place and a saved selection name
+    /// one: what else holds a sketch point by its id ([`Document::sketch_point_users`]) takes a point of
+    /// the sketch plane.
     pub(crate) fn rename_3d_curve_points(&mut self, rename: Rename<'_>) {
         let hit = |on: PickOn<'_>| matches!(on, PickOn::SketchPoint { sketch, point } if rename(sketch, point).is_some());
         // The features are shared with the design before the edit until one is changed.
@@ -103,6 +105,21 @@ impl Document {
                 && let Some(name) = rename(tie.sketch, &tie.point)
             {
                 tie.point = name;
+            }
+        }
+        for item in self.named_selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
+            let point = matches!(item.get("type").and_then(Value::as_str), Some("sketch_point" | "placed_sketch_point" | "external_sketch_point"));
+            let Some(id) = item.get("id").and_then(Value::as_str).filter(|_| point) else { continue };
+            // The sketch is beside the point's id, or in front of it: `<sketch id>:<point id>`.
+            let beside = item.get("sketch").and_then(Value::as_u64).and_then(|sketch| rename(sketch, id));
+            let in_front = || {
+                let (sketch, point) = id.split_once(':')?;
+                Some(format!("{sketch}:{}", rename(sketch.parse().ok()?, point)?))
+            };
+            if let Some(name) = beside.or_else(in_front)
+                && let Some(item) = item.as_object_mut()
+            {
+                item.insert("id".into(), Value::String(name));
             }
         }
     }
@@ -362,6 +379,9 @@ mod tests {
             let cut = json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "cut",
                 "placement": [{"type": "concentric", "target": away, "tool": flat}]});
             doc.add_feature(read(cut), Some("Fit")).unwrap();
+            let align = json!({"type": "align", "bodies": ["A"], "from": [0, 0, 0], "to": [0, 0, 0], "to_frame": {"type": "origin", "origin": flat}});
+            doc.add_feature(read(align), Some("Lined up")).unwrap();
+            doc.assembly.origins.push(read(json!({"name": "Tip", "origin": flat})));
             let joint = json!({"id": 1, "name": "Turn", "kind": "revolute", "a": on_axis(sketch, point), "b": between(sketch, point)});
             doc.assembly.joints.push(read(joint));
             let link = |coupling: serde_json::Value| json!({"a": 1, "b": 2, "ratio": 1.0, "coupling": coupling});
@@ -370,6 +390,8 @@ mod tests {
             doc.assembly.traces.push(read(json!({"sketch": 9, "wire": "w1", "occurrence": [], "point": flat,
                 "motion": {"type": "joint", "joint": 1, "index": 0, "from": 0.0, "to": 90.0}, "samples": null, "seeds": []})));
             let through = plane(at(sketch, point));
+            doc.canvases.push(read(json!({"id": 1, "name": "Photo", "format": "png", "pixels": [2, 1], "plane": through,
+                "center": [0, 0], "width": 10})));
             let mirror = OccurrenceMirror { occurrence: 7, source: 6, plane: read(through.clone()), frame: 0, local: crate::IDENTITY };
             doc.assembly.mirrors.push(mirror);
             doc.annotations.planes.push(read(json!({"id": 8, "name": "Notes", "on": {"plane": {"plane": through}}})));
@@ -377,6 +399,8 @@ mod tests {
             let mut tack: WeldRecord = read(json!({"id": 1, "number": 1, "settings": WeldSettings::default()}));
             tack.settings.picks.insert("point".into(), vec![read(pick)]);
             doc.welds.push(tack);
+            doc.named_selections.push(read(json!({"name": "End", "items": [{"type": "sketch_point", "sketch": sketch, "id": point},
+                {"type": "sketch_point", "id": format!("{sketch}:{point}")}, {"type": "sketch_curve", "sketch": sketch, "id": "w1"}]})));
             doc
         };
         let rename = |sketch: u64, point: &str| (sketch == 3 && point == "w1:9").then(|| "w1:4".to_string());
@@ -387,7 +411,9 @@ mod tests {
             assert!(doc.features.iter().map(|f| &f.kind).eq(want.features.iter().map(|f| &f.kind)), "{sketch} {was}: {:?}", doc.features);
             assert_eq!(doc.assembly, want.assembly, "{sketch} {was}");
             assert_eq!(doc.annotations, want.annotations, "{sketch} {was}");
+            assert_eq!(doc.canvases, want.canvases, "{sketch} {was}");
             assert_eq!(doc.welds, want.welds, "{sketch} {was}");
+            assert_eq!(doc.named_selections, want.named_selections, "{sketch} {was}");
         }
     }
 
