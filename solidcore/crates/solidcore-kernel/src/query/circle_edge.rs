@@ -303,9 +303,9 @@ mod tests {
     #[test]
     fn arcs_make_a_whole_rim_when_they_go_once_round_one_circle() {
         use std::f64::consts::{PI, TAU};
-        let arc = |radius, z, from: f64, angle| {
+        let arc = |radius, z, [x, y]: [f64; 2], angle| {
             let center = Point3::new(20.0, 15.0, z);
-            let start = center + Vec3::new(from.cos(), from.sin(), 0.0) * radius;
+            let start = center + Vec3::new(x, y, 0.0) * radius;
             SupportArc {
                 start,
                 center,
@@ -313,12 +313,14 @@ mod tests {
                 angle,
             }
         };
-        let half = arc(3.3, 3.0, 0.0, PI);
+        // Unit directions from the centre, 0, 120 and 180 degrees round.
+        let (at_0, at_120, at_180) = ([1.0, 0.0], [-0.5, 0.75_f64.sqrt()], [-1.0, 0.0]);
+        let half = arc(3.3, 3.0, at_0, PI);
         let whole = [
-            [half, arc(3.3, 3.0, PI, PI)],
+            [half, arc(3.3, 3.0, at_180, PI)],
             [
-                arc(3.3, 3.0, 0.0, TAU / 3.0),
-                arc(3.3, 3.0, TAU / 3.0, 2.0 * TAU / 3.0),
+                arc(3.3, 3.0, at_0, TAU / 3.0),
+                arc(3.3, 3.0, at_120, 2.0 * TAU / 3.0),
             ],
         ];
         for arcs in whole {
@@ -328,9 +330,9 @@ mod tests {
             assert!(rim.point.distance(Point3::new(23.3, 15.0, 3.0)) < 1e-12);
         }
         for other in [
-            arc(3.3, 3.0, PI, PI - 0.1),
-            arc(3.4, 3.0, PI, PI),
-            arc(3.3, 2.0, PI, PI),
+            arc(3.3, 3.0, at_180, PI - 0.1),
+            arc(3.4, 3.0, at_180, PI),
+            arc(3.3, 2.0, at_180, PI),
         ] {
             assert!(joined_support_rim(7, &[half, other], 1e-6).is_none());
         }
