@@ -840,9 +840,9 @@ reads the same way.
 
 Where leaving a face undrafted can help, as with undercuts and holes that may need a core, click the
 face in the list to add it to **Keep undrafted**, or click the **+** beside the reason to add all its
-faces at once. One Undo takes either back. Rounds that can't follow the drafted walls, and walls that
-would collide, have neither: follow the advice under the reason. Under **Can't be kept undrafted**,
-click a face to take it out of **Keep undrafted**.
+faces at once. Ctrl+Z (Cmd+Z on a Mac) takes either back in one step. Rounds that can't follow the
+drafted walls, and walls that would collide, have neither: follow the advice under the reason. Under
+**Can't be kept undrafted**, click a face to take it out of **Keep undrafted**.
 
 Scripts and MCP use `solid.parting_draft`. This example drafts a block crossing XY at 3° above
 the plane and 12° below it. Omit `angle2` to use `angle` on both sides.
