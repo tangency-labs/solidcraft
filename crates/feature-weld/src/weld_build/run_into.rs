@@ -4,7 +4,8 @@
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, BoolOp, PointClass, half_space};
 
-use super::{INSIDE_SHARE, TOUCH, arr, boxes_cross, cross, dot, vadd, vscale, vsub, vunit};
+use super::{INSIDE_SHARE, TOUCH, arr, box_beyond, boxes_cross, cross, dot, vadd, vscale, vsub, vunit};
+use crate::weld_joints::DEFAULT_REACH_MM;
 
 type P3 = [f64; 3];
 
@@ -21,12 +22,13 @@ pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> (Vec<
         match cut_off(&piece, part) {
             Some(rest) => {
                 cut = true;
-                left.extend(rest);
+                // (by the piece's own root: by the whole bead's, the other joints' stretches went as crumbs, B18-1)
+                left.extend(rooted(&piece, rest, part, parts));
             }
             None => left.push(piece),
         }
     }
-    if cut { (rooted(&bead, left, part, parts), true) } else { (vec![bead], false) }
+    if cut { (left, true) } else { (vec![bead], false) }
 }
 
 /// What is left of `bead` outside `part`; `None` where it stays whole.
@@ -46,6 +48,13 @@ fn cut_off(bead: &Body, part: &Body) -> Option<Vec<Body>> {
         Ok(None) => Some(Vec::new()),
         Err(_) => by_its_flats(bead, part),
     }
+}
+
+/// Whether `bead` shares nothing at all with `part`, as the kernel says: not where it cannot say.
+/// shortcut: a hair shared counts as sharing, and the whole weld is asked about that part; measure it
+/// against [`INSIDE_SHARE`] here if a timing shows beads left for it.
+pub(super) fn shares_nothing(bead: &Body, part: &Body) -> bool {
+    !boxes_cross(bead, part) || matches!(solidcraft_kernel::boolean(bead, part, BoolOp::Intersect), Ok(None))
 }
 
 fn pieces(body: Body) -> Vec<Body> {
@@ -110,10 +119,18 @@ fn flats(body: &Body) -> Vec<(P3, P3)> {
 /// the part left out. `None` where a face of the part beside the bead is not flat, a split is refused
 /// too, or nothing lies inside.
 fn by_its_flats(bead: &Body, part: &Body) -> Option<Vec<Body>> {
+    let [outside, inside] = split_by_flats(bead, part)?;
+    (!inside.is_empty()).then(|| rejoined(outside))
+}
+
+/// The pieces of `bead` along the planes of the part's flat faces: those outside `part`, and those inside it. `None`
+/// where a face of the part beside the bead is not flat, or a split is refused.
+pub(super) fn split_by_flats(bead: &Body, part: &Body) -> Option<[Vec<Body>; 2]> {
     let bounds = bead.exact_bounds().ok()?;
     let (lo, hi) = (arr(bounds.min), arr(bounds.max));
     let edges = part.edge_faces_and_points();
-    let mut cells = vec![bead.clone()];
+    // (every face looked at before the first split: one that is not flat makes the splits for nothing)
+    let mut planes: Vec<(P3, P3)> = Vec::new();
     for f in 0..part.face_count() {
         let own = edges.iter().filter(|(on, _)| on.iter().any(|&g| g as usize == f));
         let rim: Vec<P3> = own.flat_map(|(_, points)| points.iter().map(|p| arr(*p))).collect();
@@ -127,22 +144,25 @@ fn by_its_flats(bead: &Body, part: &Body) -> Option<Vec<Body>> {
             continue;
         }
         let normal = part.face_plane_normal(f).ok()??.value;
-        let at = *rim.first()?;
+        planes.push((*rim.first()?, normal));
+    }
+    let mut cells = vec![bead.clone()];
+    for (at, normal) in planes {
         let mut next = Vec::new();
         for cell in cells {
             next.extend(split(cell, at, normal)?);
         }
         cells = next;
     }
-    let (mut kept, mut inside) = (Vec::new(), false);
+    let (mut outside, mut inside) = (Vec::new(), Vec::new());
     for cell in cells {
         match part.classify_point(Vec3::from(point_in(&cell)?)) {
-            Ok(PointClass::Inside) => inside = true,
-            Ok(PointClass::Outside) => kept.push(cell),
+            Ok(PointClass::Inside) => inside.push(cell),
+            Ok(PointClass::Outside) => outside.push(cell),
             _ => return None,
         }
     }
-    inside.then(|| rejoined(kept))
+    Some([outside, inside])
 }
 
 /// `cell` in its pieces each side of the plane through `at` square to `normal`; whole where it does
@@ -183,7 +203,7 @@ fn point_in(cell: &Body) -> Option<P3> {
 }
 
 /// `cells` with those that lie face to face one again; two the kernel does not unite stay apart.
-fn rejoined(cells: Vec<Body>) -> Vec<Body> {
+pub(super) fn rejoined(cells: Vec<Body>) -> Vec<Body> {
     let mut out: Vec<Body> = Vec::new();
     for mut cell in cells {
         let mut k = 0;
@@ -213,7 +233,9 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     // such (its back corner may stand flush with the bead's end, up the wall there); else on any two
     let on = |p: P3, own: bool| {
         let parts = parts.iter().filter(|(_, part)| own || !std::ptr::eq(*part, cut));
-        parts.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
+        // (a part whose box is well clear of the point does not have it on its skin: not asked)
+        let near = parts.filter(|(_, part)| !box_beyond(part, p, DEFAULT_REACH_MM));
+        near.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
     };
     let lines = |body: &Body| -> Vec<Vec<P3>> {
         let all = body.edge_faces_and_points().into_iter().map(|(_, points)| points.into_iter().map(arr).collect::<Vec<P3>>());
@@ -242,17 +264,17 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     left.into_iter().zip(held).filter_map(|(piece, held)| held.then_some(piece)).collect()
 }
 
-fn length(v: P3) -> f64 {
+pub(super) fn length(v: P3) -> f64 {
     dot(v, v).sqrt()
 }
 
 /// The point halfway along `line` (two points or more).
-fn middle_of(line: &[P3]) -> P3 {
+pub(super) fn middle_of(line: &[P3]) -> P3 {
     if let [a, b] = line { vscale(vadd(*a, *b), 0.5) } else { line[line.len() / 2] }
 }
 
 /// How far `p` lies off the straight stretches of `line`.
-fn off_line(p: P3, line: &[P3]) -> f64 {
+pub(super) fn off_line(p: P3, line: &[P3]) -> f64 {
     line.windows(2)
         .map(|w| {
             let (along, to) = (vsub(w[1], w[0]), vsub(p, w[0]));

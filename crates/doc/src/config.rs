@@ -221,6 +221,17 @@ impl Document {
         self.remove_configuration_columns(|c| matches!(c, Column::SuppressWeld(id) if ids.contains(id)));
     }
 
+    /// Take the welds `ids` out of the design with all it says of them: their configuration columns, their places in the
+    /// weld sequence (the welds after them move up) and the weld of a weld-on part, which keeps standing without it.
+    pub fn remove_welds(&mut self, ids: &[u64]) {
+        self.welds.retain(|w| !ids.contains(&w.id));
+        self.remove_configuration_welds(ids);
+        self.weld_sequence.retain(|id| !ids.contains(id));
+        for part in self.weld_parts.values_mut().filter(|part| part.weld.is_some_and(|w| ids.contains(&w))) {
+            part.weld = None;
+        }
+    }
+
     /// Maintain columns and row cell alignment when joints are deleted.
     pub fn remove_configuration_joints(&mut self, ids: &[u64]) {
         self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
