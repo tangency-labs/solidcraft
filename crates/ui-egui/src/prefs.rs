@@ -8669,7 +8669,7 @@ mod tests {
                     let mut raw = [0_i16; 6];
                     raw[step.axis] = if step.positive { 300 } else { -300 };
                     hold(wizard, raw, 0.5);
-                    hold(wizard, [0; 6], 0.1);
+                    hold(wizard, [0; 6], 1.2);
                 }
                 assert!(matches!(wizard.result(), Some(Ok(_))), "the calibration reached its result screen");
             }
@@ -8688,6 +8688,51 @@ mod tests {
             windows.push(crate::scenario::rect_of("dialog:window").expect("the window is drawn"));
         }
         assert!(windows.windows(2).all(|pair| pair[0] == pair[1]), "the window changes with the readings: {windows:?}");
+    }
+
+    /// Between two motions the window says it waits (#32862), and the message changes nothing else:
+    /// the window is the same size with it and without, also where it is narrow.
+    #[test]
+    fn the_calibration_window_says_when_it_pauses_between_two_motions() {
+        for width in [360.0_f32, 900.0] {
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.space_mouse.device = Some("hid 046d:c62b".into());
+            crate::space_mouse_calibration::start(&mut app);
+            let ctx = crate::fonts::test_context();
+            let hold = |app: &mut crate::SolveApp, reading: [i16; 6], seconds: f64| {
+                let wizard = &mut app.space_mouse.calibrating.as_mut().unwrap().1;
+                for _ in 0..(seconds / 0.02).round() as usize {
+                    wizard.feed(reading, 0.02);
+                }
+            };
+            let shown = |app: &mut crate::SolveApp| {
+                for _ in 0..4 {
+                    crate::scenario::clear_handles();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
+                        focused: true,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| crate::space_mouse_calibration::show(app, ui.ctx()));
+                    output.textures_delta.clear();
+                }
+                let window = crate::scenario::rect_of("dialog:window").expect("the window is drawn");
+                (crate::scenario::rect_of("dialog:note:space_mouse_pause"), window)
+            };
+            app.space_mouse.calibrating.as_mut().unwrap().1.choose(solidcraft_space_mouse::Kind::ReturnToCenter);
+            hold(&mut app, [0; 6], 1.6);
+            hold(&mut app, [0; 6], 2.6);
+            assert_eq!(shown(&mut app).0, None, "width {width}: the first motion counts at once");
+            hold(&mut app, [300, 0, 0, 0, 0, 0], 0.5);
+            hold(&mut app, [0; 6], 0.1);
+            let (message, pausing) = shown(&mut app);
+            let message = message.expect("the window says it waits");
+            assert!(pausing.contains_rect(message), "width {width}: {message:?} leaves {pausing:?}");
+            hold(&mut app, [0; 6], solidcraft_space_mouse::PAUSE_SECONDS);
+            let (message, listening) = shown(&mut app);
+            assert_eq!(message, None, "width {width}: the pause is over");
+            assert_eq!(pausing, listening, "width {width}: the window changes with the message");
+        }
     }
 
     /// One button job this build can't read (a newer release's) costs that button, not the lot.
