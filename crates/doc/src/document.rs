@@ -13388,6 +13388,7 @@ impl Document {
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
         self.apply_dimension_values(vals, sk)?;
+        let source_moves_last = sk.new_distance_moves_sources();
         // A text built anew since it was stored (an expression gave it other words) has other
         // outline entities: the stored sketch is taken with this sketch's, so the points still
         // pair up for the side checks and the walk below.
@@ -13471,6 +13472,13 @@ impl Document {
                     *sk = retry;
                     report = retried;
                 }
+            }
+            // Solved, but an offset beside one with a size stands where their source was before the
+            // last solve (#46120). Once more from here is what a rebuild of the stored sketch does.
+            if source_moves_last && report.keeps_orientation() {
+                readings.restore_angles(sk);
+                let here = sk.driving_values();
+                return self.solve_sketch_once(vals, sk, &here, None, analysis);
             }
         }
         // The 3D constraints (#10608), reported apart: the planar report is the planar sketch's,

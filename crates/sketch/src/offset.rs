@@ -442,6 +442,22 @@ impl Sketch {
         self.offset_is_driven(index) || self.offset_needs_held_distance(index)
     }
 
+    /// Whether a new distance leaves an offset behind its source in the next solve, refresh and
+    /// solve, so that they are needed once more (#46120). An offset with a size or free ends is
+    /// solved at its stored distance and takes the new one in the refresh. Only the solve after
+    /// that moves its source, and the refresh has put the offsets that just follow beside the
+    /// place the source had before.
+    pub fn new_distance_moves_sources(&self) -> bool {
+        let changed = |c: &crate::Constraint| {
+            let ConstraintKind::OffsetDistance { output, value, reverse } = &c.kind else { return false };
+            let distance = if *reverse { -*value } else { *value };
+            // The offset a refresh gives the distance to.
+            let Some((index, offset)) = self.offsets.iter().enumerate().find(|(_, o)| o.owns_output(output)) else { return false };
+            !c.driven && offset.distance != distance && self.offset_needs_held_distance(index)
+        };
+        self.constraints.iter().any(changed) && (self.has_freeform_offsets() || (0..self.offsets.len()).any(|i| !self.offset_is_solved(i)))
+    }
+
     /// Offset `index` as a solve reads it: `None` unless each source is a line, an arc or a
     /// lone circle with its output of the same kind round the same centre.
     pub(crate) fn offset_as_solved(&self, index: usize) -> Option<DrivenOffset> {

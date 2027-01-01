@@ -1,0 +1,1 @@
+sketch: an offset follows its source on a new distance where another offset of that source has a size, where it stayed beside the place the source had before (#46120)
